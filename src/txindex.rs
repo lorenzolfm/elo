@@ -1520,7 +1520,35 @@ fn scan_data_block_for_prefix(
     Ok(())
 }
 
-fn find_prefix_in_table<G: GridReader>(
+trait GridBlockSource {
+    fn read_grid_block(
+        &self,
+        pointer: crate::grid::BlockPointer,
+        expected_kind: crate::grid::UserBlockKind,
+    ) -> Result<Vec<u8>, crate::grid::GridError>;
+}
+
+impl<G: GridReader> GridBlockSource for G {
+    fn read_grid_block(
+        &self,
+        pointer: crate::grid::BlockPointer,
+        expected_kind: crate::grid::UserBlockKind,
+    ) -> Result<Vec<u8>, crate::grid::GridError> {
+        GridReader::read_block(self, pointer, expected_kind)
+    }
+}
+
+impl GridBlockSource for crate::grid::OwnedGridBlockReader {
+    fn read_grid_block(
+        &self,
+        pointer: crate::grid::BlockPointer,
+        expected_kind: crate::grid::UserBlockKind,
+    ) -> Result<Vec<u8>, crate::grid::GridError> {
+        crate::grid::OwnedGridBlockReader::read_block(self, pointer, expected_kind)
+    }
+}
+
+fn find_prefix_in_table<G: GridBlockSource>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
@@ -1532,7 +1560,7 @@ fn find_prefix_in_table<G: GridReader>(
     find_prefix_in_overlapping_table(grid, meta, prefix, out)
 }
 
-fn find_prefix_in_overlapping_table<G: GridReader>(
+fn find_prefix_in_overlapping_table<G: GridBlockSource>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
@@ -1547,7 +1575,7 @@ fn find_prefix_in_overlapping_table<G: GridReader>(
     let high = TxidKey::prefix_max(prefix);
     match &meta.storage {
         TxidTableStorage::SingleBlock { root } => {
-            let raw = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
+            let raw = grid.read_grid_block(*root, crate::grid::UserBlockKind::TableData)?;
             let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
             scan_data_block_for_prefix(&keys, prefix, out)?;
         }
@@ -1558,7 +1586,8 @@ fn find_prefix_in_overlapping_table<G: GridReader>(
                 if chunk.first_key > high {
                     break;
                 }
-                let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+                let raw =
+                    grid.read_grid_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
                 let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
                 scan_data_block_for_prefix(&keys, prefix, out)?;
             }
@@ -1690,6 +1719,46 @@ impl PreparedTxidUpdate {
     }
 }
 
+fn find_candidates_with_reader<G: GridBlockSource>(
+    manifest: &TxidManifest,
+    reader: &G,
+    prefix: [u8; TXID_PREFIX_BYTES],
+) -> Result<Vec<TxNum>, TxidError> {
+    let mut candidates = Vec::new();
+    for meta in manifest.levels[0].iter() {
+        find_prefix_in_table(reader, meta, prefix, &mut candidates)?;
+    }
+    let low = TxidKey::prefix_min(prefix);
+    let high = TxidKey::prefix_max(prefix);
+    for level in &manifest.levels[1..] {
+        let start = level.partition_point(|table| table.max_key < low);
+        for meta in &level[start..] {
+            if meta.min_key > high {
+                break;
+            }
+            find_prefix_in_overlapping_table(reader, meta, prefix, &mut candidates)?;
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    Ok(candidates)
+}
+
+#[derive(Debug)]
+pub(crate) struct TxidLsmReadPlan {
+    manifest: TxidManifest,
+    reader: crate::grid::OwnedGridBlockReader,
+}
+
+impl TxidLsmReadPlan {
+    pub(crate) fn find_candidates(
+        &self,
+        prefix: [u8; TXID_PREFIX_BYTES],
+    ) -> Result<Vec<TxNum>, TxidError> {
+        find_candidates_with_reader(&self.manifest, &self.reader, prefix)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TxidLsm {
     grid: crate::grid::ExternalGrid,
@@ -1770,6 +1839,18 @@ impl TxidLsm {
         }
     }
 
+    pub(crate) fn read_plan(
+        &self,
+        reader: std::sync::Arc<dyn crate::storage::SectorReader>,
+    ) -> TxidLsmReadPlan {
+        assert!(!self.grid.needs_recovery());
+        let reader = self.grid.block_reader_with_sector_reader(reader);
+        TxidLsmReadPlan {
+            manifest: self.manifest.clone(),
+            reader,
+        }
+    }
+
     pub(crate) fn find_candidates(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -1781,30 +1862,18 @@ impl TxidLsm {
             ));
         }
         let reader = self.grid.as_reader(storage);
-        let mut candidates = Vec::new();
-        for meta in self.manifest.levels[0].iter() {
-            find_prefix_in_table(&reader, meta, prefix, &mut candidates)?;
-        }
-        let low = TxidKey::prefix_min(prefix);
-        let high = TxidKey::prefix_max(prefix);
-        for level in &self.manifest.levels[1..] {
-            let start = level.partition_point(|table| table.max_key < low);
-            for meta in &level[start..] {
-                if meta.min_key > high {
-                    break;
-                }
-                find_prefix_in_overlapping_table(&reader, meta, prefix, &mut candidates)?;
-            }
-        }
-        candidates.sort_unstable();
-        candidates.dedup();
-        Ok(candidates)
+        find_candidates_with_reader(&self.manifest, &reader, prefix)
     }
 
-    pub(crate) fn prepare_append(
+    fn prepare_update(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
-        mut keys: Vec<TxidKey>,
+        build: impl FnOnce(
+            &mut crate::grid::ExternalGrid,
+            &mut dyn crate::storage::Storage,
+            &mut TxidManifest,
+            &mut Vec<crate::grid::BlockAddress>,
+        ) -> Result<(), TxidError>,
     ) -> Result<PreparedTxidUpdate, TxidError> {
         if self.grid.needs_recovery() {
             return Err(TxidError::Checkpoint(
@@ -1812,136 +1881,23 @@ impl TxidLsm {
             ));
         }
         assert!(!self.has_pending_checkpoint);
-        assert!(!keys.is_empty());
-        keys.sort_unstable();
-        keys.dedup();
 
         let mut next_manifest = self.manifest.clone();
         let mut release_addresses = Vec::new();
 
-        let outcome = (|| -> Result<(crate::grid::BlockPointer, Vec<crate::grid::BlockPointer>), TxidError> {
-            {
-                let mut writer = self.grid.as_writer(storage);
-                for batch in keys.chunks(self.config.target_table_keys) {
-                    let table_id = next_manifest.next_table_id;
-                    next_manifest.next_table_id =
-                        table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
-                    let meta = write_table_to_grid(&mut writer, table_id, batch)?;
-                    std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
-                }
-            }
-
-            drop(keys);
-            for _ in 0..TXID_COMPACTION_STEPS_MAX {
-                if !compact_manifest_once(
-                    &mut self.grid,
-                    storage,
-                    &mut next_manifest,
-                    self.config,
-                    &mut release_addresses,
-                )? {
-                    break;
-                }
-            }
-
-            let manifest_payload = next_manifest.encode_payload()?;
-            let mut writer = self.grid.as_writer(storage);
-            write_manifest_to_grid(&mut writer, &manifest_payload)
-        })();
-
-        let (new_manifest_root, new_manifest_blocks) = match outcome {
-            Ok(result) => result,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(error);
-            }
-        };
-
-        for old_ptr in &self.manifest_blocks {
-            release_addresses.push(old_ptr.address);
-        }
-        let mut seen_release = std::collections::BTreeSet::new();
-        for address in release_addresses {
-            if seen_release.insert(address) {
-                self.grid.release_block(address);
-            }
-        }
-
-        let prepared_grid = match self
-            .grid
-            .prepare_checkpoint(storage, Some(new_manifest_root))
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(TxidError::Checkpoint(error));
-            }
-        };
-        self.has_pending_checkpoint = true;
-        Ok(PreparedTxidUpdate {
-            prepared_grid,
-            next_manifest,
-            new_manifest_blocks,
-        })
-    }
-
-    pub(crate) fn prepare_rewind(
-        &mut self,
-        storage: &mut dyn crate::storage::Storage,
-        target_tx_num: u64,
-    ) -> Result<PreparedTxidUpdate, TxidError> {
-        if self.grid.needs_recovery() {
-            return Err(TxidError::Checkpoint(
-                crate::grid::GridCheckpointError::NeedsRecovery,
-            ));
-        }
-        assert!(!self.has_pending_checkpoint);
-        assert!(target_tx_num <= TX_NUM_COUNT_MAX);
-
-        let mut next_manifest = self.manifest.clone();
-        let mut release_addresses = Vec::new();
-
-        let outcome = (|| -> Result<(Option<crate::grid::BlockPointer>, Vec<crate::grid::BlockPointer>), TxidError> {
-            for level_index in 0..TXID_LSM_LEVELS {
-                if self.manifest.levels[level_index]
-                    .iter()
-                    .all(|table| table.max_tx_num < target_tx_num)
-                {
-                    continue;
-                }
-                let mut next_level = Vec::new();
-                for table in self.manifest.levels[level_index].iter() {
-                    if table.max_tx_num < target_tx_num {
-                        next_level.push(std::sync::Arc::clone(table));
-                    } else if table.min_tx_num >= target_tx_num {
-                        collect_table_block_addresses(table, &mut release_addresses);
-                    } else {
-                        let (keys, old_blocks) = {
-                            let reader = self.grid.as_reader(storage);
-                            read_table_keys_and_blocks(&reader, table)?
-                        };
-                        release_addresses.extend_from_slice(&old_blocks);
-                        let kept: Vec<TxidKey> = keys
-                            .into_iter()
-                            .filter(|key| key.tx_num().get() < target_tx_num)
-                            .collect();
-                        assert!(!kept.is_empty());
-                        let table_id = next_manifest.next_table_id;
-                        next_manifest.next_table_id =
-                            table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
-                        let mut writer = self.grid.as_writer(storage);
-                        let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
-                        next_level.push(rebuilt);
-                    }
-                }
-                assert!(
-                    level_index == 0
-                        || next_level
-                            .windows(2)
-                            .all(|pair| pair[0].max_key < pair[1].min_key)
-                );
-                next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
-            }
+        let outcome = (|| -> Result<
+            (
+                Option<crate::grid::BlockPointer>,
+                Vec<crate::grid::BlockPointer>,
+            ),
+            TxidError,
+        > {
+            build(
+                &mut self.grid,
+                storage,
+                &mut next_manifest,
+                &mut release_addresses,
+            )?;
 
             if next_manifest.table_count() == 0 {
                 return Ok((None, Vec::new()));
@@ -1983,6 +1939,99 @@ impl TxidLsm {
             next_manifest,
             new_manifest_blocks,
         })
+    }
+
+    pub(crate) fn prepare_append(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        mut keys: Vec<TxidKey>,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        let config = self.config;
+        self.prepare_update(
+            storage,
+            |grid, storage, next_manifest, release_addresses| {
+                assert!(!keys.is_empty());
+                keys.sort_unstable();
+                keys.dedup();
+                {
+                    let mut writer = grid.as_writer(storage);
+                    for batch in keys.chunks(config.target_table_keys) {
+                        let table_id = next_manifest.next_table_id;
+                        next_manifest.next_table_id =
+                            table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                        let meta = write_table_to_grid(&mut writer, table_id, batch)?;
+                        std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
+                    }
+                }
+
+                drop(keys);
+                for _ in 0..TXID_COMPACTION_STEPS_MAX {
+                    if !compact_manifest_once(
+                        grid,
+                        storage,
+                        next_manifest,
+                        config,
+                        release_addresses,
+                    )? {
+                        break;
+                    }
+                }
+                assert_ne!(next_manifest.table_count(), 0);
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn prepare_rewind(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        target_tx_num: u64,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        self.prepare_update(
+            storage,
+            |grid, storage, next_manifest, release_addresses| {
+                assert!(target_tx_num <= TX_NUM_COUNT_MAX);
+                for level_index in 0..TXID_LSM_LEVELS {
+                    let level = std::sync::Arc::clone(&next_manifest.levels[level_index]);
+                    if level.iter().all(|table| table.max_tx_num < target_tx_num) {
+                        continue;
+                    }
+                    let mut next_level = Vec::new();
+                    for table in level.iter() {
+                        if table.max_tx_num < target_tx_num {
+                            next_level.push(std::sync::Arc::clone(table));
+                        } else if table.min_tx_num >= target_tx_num {
+                            collect_table_block_addresses(table, release_addresses);
+                        } else {
+                            let (keys, old_blocks) = {
+                                let reader = grid.as_reader(storage);
+                                read_table_keys_and_blocks(&reader, table)?
+                            };
+                            release_addresses.extend_from_slice(&old_blocks);
+                            let kept: Vec<TxidKey> = keys
+                                .into_iter()
+                                .filter(|key| key.tx_num().get() < target_tx_num)
+                                .collect();
+                            assert!(!kept.is_empty());
+                            let table_id = next_manifest.next_table_id;
+                            next_manifest.next_table_id =
+                                table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                            let mut writer = grid.as_writer(storage);
+                            let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
+                            next_level.push(rebuilt);
+                        }
+                    }
+                    assert!(
+                        level_index == 0
+                            || next_level
+                                .windows(2)
+                                .all(|pair| pair[0].max_key < pair[1].min_key)
+                    );
+                    next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn finish_update(&mut self, prepared: PreparedTxidUpdate) {
@@ -2566,6 +2615,10 @@ mod tests {
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
         }
     }
 

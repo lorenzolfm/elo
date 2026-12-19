@@ -112,6 +112,8 @@ pub(crate) enum IndexErrorKind {
         height: usize,
     },
     CorruptTxid,
+    ChangedDuringRead,
+    ReadTaskFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,26 @@ pub struct IndexError(IndexErrorKind);
 impl IndexError {
     pub const fn is_storage(self) -> bool {
         matches!(self.0, IndexErrorKind::Storage(_))
+    }
+
+    pub(crate) const fn is_corrupt(self) -> bool {
+        match self.0 {
+            IndexErrorKind::CorruptBlockMeta { .. }
+            | IndexErrorKind::CorruptBlock { .. }
+            | IndexErrorKind::CorruptUndo { .. }
+            | IndexErrorKind::CorruptFilterMeta { .. }
+            | IndexErrorKind::CorruptFilter { .. }
+            | IndexErrorKind::CorruptTxposMeta { .. }
+            | IndexErrorKind::CorruptTxpos { .. }
+            | IndexErrorKind::CorruptTxidMeta { .. }
+            | IndexErrorKind::CorruptTxid => true,
+            IndexErrorKind::ChainClosed
+            | IndexErrorKind::AlreadyRunning
+            | IndexErrorKind::NoStore
+            | IndexErrorKind::Storage(_)
+            | IndexErrorKind::ChangedDuringRead
+            | IndexErrorKind::ReadTaskFailed => false,
+        }
     }
 
     pub(crate) const fn new(kind: IndexErrorKind) -> IndexError {
@@ -170,6 +192,10 @@ impl std::fmt::Display for IndexError {
                 write!(f, "stored txid metadata at height {height} is corrupt")
             }
             IndexErrorKind::CorruptTxid => write!(f, "stored txid index is corrupt"),
+            IndexErrorKind::ChangedDuringRead => {
+                write!(f, "index changed during the read, try again")
+            }
+            IndexErrorKind::ReadTaskFailed => write!(f, "index read task failed"),
         }
     }
 }
@@ -4280,6 +4306,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -5313,6 +5340,10 @@ mod tests {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5397,6 +5428,10 @@ mod tests {
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
         }
     }
 
@@ -5719,6 +5754,10 @@ mod tests {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5805,6 +5844,10 @@ mod tests {
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
         }
     }
 

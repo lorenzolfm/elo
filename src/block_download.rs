@@ -922,7 +922,7 @@ impl BlockDownloader {
         assert!(entry.positions.len() < crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
         let insert_at = entry
             .positions
-            .binary_search_by_key(&position.height(), |existing| existing.height())
+            .binary_search_by_key(&position.height(), crate::chain::BlockPosition::height)
             .expect_err("duplicate in-flight height for peer");
         entry.positions.insert(insert_at, position);
     }
@@ -2157,6 +2157,10 @@ mod tests {
 
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
+            }
+
+            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+                self.inner.index_sector_reader()
             }
         }
 

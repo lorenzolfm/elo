@@ -1,6 +1,6 @@
 pub const RECONNECT_WAIT_MIN: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+pub const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_mins(1);
 
 const MANAGER_TICK_ACTIVE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -4120,6 +4120,7 @@ mod tests {
         runtime().block_on(async {
             let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
                 crate::chainparams::Network::Regtest,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
@@ -9783,6 +9784,7 @@ mod tests {
         runtime().block_on(async {
             let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
                 crate::chainparams::Network::Regtest,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();

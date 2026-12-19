@@ -819,22 +819,23 @@ impl UtxoSet {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn coin_out_num_with_storage(
+    pub(crate) fn coin(
         &self,
         storage: Option<&dyn crate::storage::Storage>,
         outpoint: crate::transaction::NonNullOutPoint,
-    ) -> Option<crate::utxo_forest::OutNum> {
-        match &self.backend {
-            CoinBackend::NurseryOnly { .. } => self.coin_out_num(outpoint),
-            CoinBackend::Forest { forest, .. } => forest
-                .get(storage.expect("forest lookup requires storage"), outpoint)
-                .unwrap()
-                .map(|coin| coin.out_num()),
+    ) -> Result<Option<crate::utxo_forest::ForestCoin>, crate::storage::StorageError> {
+        if let Some(coin) = self.nursery_coin(outpoint) {
+            return Ok(Some(coin.clone()));
         }
+        let CoinBackend::Forest { forest, .. } = &self.backend else {
+            return Ok(None);
+        };
+        let found = forest
+            .prefetch(storage.ok_or_else(missing_storage)?, &[outpoint], 1)
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(found.get(outpoint).flatten().cloned())
     }
 
-    #[cfg(any(test, fuzzing))]
     fn nursery_coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -926,16 +927,8 @@ impl UtxoSet {
                 }
             }
             CoinBackend::Forest { forest, .. } => {
-                let Some(storage) = storage else {
-                    let io = std::io::Error::other("missing storage for forest stats");
-                    return Err(crate::storage::StorageError::from_io(
-                        crate::storage::FileId::UtxoGrid,
-                        crate::storage::Operation::Read,
-                        &io,
-                    ));
-                };
                 forest
-                    .for_each_coin(storage, visit)
+                    .for_each_coin(storage.ok_or_else(missing_storage)?, visit)
                     .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
             }
         }
@@ -1005,14 +998,7 @@ impl UtxoSet {
             }
             (CoinBackend::NurseryOnly { .. }, _) => None,
             (CoinBackend::Forest { .. }, None) => {
-                let io = std::io::Error::other("missing storage for forest lookup");
-                return Err(ConnectError::Storage(
-                    crate::storage::StorageError::from_io(
-                        crate::storage::FileId::UtxoGrid,
-                        crate::storage::Operation::Read,
-                        &io,
-                    ),
-                ));
+                return Err(ConnectError::Storage(missing_storage()));
             }
         };
         Ok(PrefetchedBlock {
@@ -1669,6 +1655,14 @@ impl PartialEq for UtxoSet {
 
 #[cfg(any(test, fuzzing))]
 impl Eq for UtxoSet {}
+
+fn missing_storage() -> crate::storage::StorageError {
+    crate::storage::StorageError::from_io(
+        crate::storage::FileId::UtxoGrid,
+        crate::storage::Operation::Read,
+        &std::io::Error::other("missing storage for the UTXO forest"),
+    )
+}
 
 enum OverlayBase<'a> {
     NurseryOnly(&'a crate::utxo_forest::Nursery),
@@ -7834,6 +7828,26 @@ mod tests {
         for _ in 3..=super::COINBASE_MATURITY_BLOCKS {
             connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
         }
+        let absent = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: first,
+            vout: 9,
+        })
+        .unwrap();
+        assert_eq!(nursery_utxo.coin(None, absent), Ok(None));
+        let created = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: first,
+            vout: 1,
+        })
+        .unwrap();
+        let coin = nursery_utxo.coin(None, created).unwrap().unwrap();
+        assert_eq!(coin.output().value().satoshis(), 3_000_000_000);
+        assert_eq!(forest_utxo.coin(Some(&storage), created), Ok(Some(coin)));
+        assert_eq!(forest_utxo.coin(Some(&storage), absent), Ok(None));
+        assert_eq!(
+            forest_utxo.coin(None, absent),
+            Err(super::missing_storage())
+        );
+
         let before_spends = nursery_utxo.clone();
 
         let split = spend(

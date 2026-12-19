@@ -93,7 +93,7 @@ Consensus software earns trust through verification, not promises:
   `gh attestation verify`.
 - **Continuous fuzzing & mutation testing:** Every PR replays committed corpora across the
   libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC,
-  TOML config, cluster linearization, transaction graph, and the simulator), backed by
+  TOML config, cluster linearization, transaction graph, mempool, and the simulator), backed by
   dedicated `elo-fuzz` and `elo-mutants` images for continuous fuzzing and `cargo-mutants`
   runs.
 

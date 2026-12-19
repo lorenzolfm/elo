@@ -1,6 +1,14 @@
 name: audit
 
 on:
+  pull_request:
+    paths: &audit_paths
+      - "Cargo.lock"
+      - "fuzz/Cargo.lock"
+      - ".github/workflows/audit.yaml"
+  push:
+    branches: [main]
+    paths: *audit_paths
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
@@ -10,7 +18,7 @@ permissions:
 
 concurrency:
   group: audit-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   audit:

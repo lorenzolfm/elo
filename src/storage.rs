@@ -976,6 +976,12 @@ pub(crate) type BlockSectorReader = std::sync::Arc<dyn BlockRead>;
 pub(crate) trait BlockRead: std::fmt::Debug + Send + Sync {
     fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError>;
     fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError>;
+    fn read_block_part(
+        &self,
+        meta: &BlockMeta,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError>;
 }
 
 impl<T: Storage> BlockRead for T {
@@ -990,6 +996,74 @@ impl<T: Storage> BlockRead for T {
             meta.blk_sector,
             meta.blk_len,
         )
+    }
+
+    fn read_block_part(
+        &self,
+        meta: &BlockMeta,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        read_block_part_with(meta, offset, len, |start_sector, sectors| {
+            self.read_sectors(
+                FileId::BlockSegment(meta.blk_segment),
+                start_sector,
+                sectors,
+            )
+        })
+    }
+}
+
+pub(crate) type IndexSectorReader = std::sync::Arc<dyn IndexRead>;
+
+pub(crate) trait IndexRead: std::fmt::Debug + Send + Sync {
+    fn read_sector(
+        &self,
+        file: FileId,
+        index: u64,
+        sector: &mut Sector,
+    ) -> Result<(), StorageError>;
+
+    fn read_filter_payload(
+        &self,
+        segment: u32,
+        start_sector: u32,
+        byte_len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError>;
+
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader>;
+}
+
+#[derive(Debug)]
+struct StorageTxidGridReader<T>(std::sync::Arc<T>);
+
+impl<T: Storage> SectorReader for StorageTxidGridReader<T> {
+    fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
+        self.0.read_sectors(FileId::TxidGrid, start_sector, out)
+    }
+}
+
+impl<T: Storage + 'static> IndexRead for T {
+    fn read_sector(
+        &self,
+        file: FileId,
+        index: u64,
+        sector: &mut Sector,
+    ) -> Result<(), StorageError> {
+        self.read_sectors(file, index, std::slice::from_mut(sector))
+    }
+
+    fn read_filter_payload(
+        &self,
+        segment: u32,
+        start_sector: u32,
+        byte_len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        read_payload_sectors(self, FileId::FilterSegment(segment), start_sector, byte_len)
+    }
+
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader> {
+        std::sync::Arc::new(StorageTxidGridReader(self))
     }
 }
 
@@ -1115,6 +1189,8 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     ) -> Result<(), StorageError>;
 
     fn block_sector_reader(&self) -> BlockSectorReader;
+
+    fn index_sector_reader(&self) -> IndexSectorReader;
 }
 
 #[derive(Debug)]
@@ -1149,6 +1225,78 @@ impl BlockRead for PosixBlockSectorReader {
         read_payload_chunks(None, meta.blk_sector, meta.blk_len, |start_sector, out| {
             read_aligned_bytes_from_handle(&handle, file, start_sector, out)
         })
+    }
+
+    fn read_block_part(
+        &self,
+        meta: &BlockMeta,
+        offset: u32,
+        len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        let file = FileId::BlockSegment(meta.blk_segment);
+        let path = self
+            .dir
+            .join(SegmentKind::Block.file_name(meta.blk_segment));
+        let handle = match open_read_only_file(&path, file) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReadBlockError::Corrupt);
+            }
+            Err(error) => return Err(ReadBlockError::Io(error)),
+        };
+        read_block_part_with(meta, offset, len, |start_sector, sectors| {
+            read_sectors_from_handle(&handle, file, start_sector, sectors, None)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct PosixIndexSectorReader {
+    dir: std::path::PathBuf,
+    txid_grid: std::sync::Arc<PosixTxidGridReader>,
+}
+
+impl IndexRead for PosixIndexSectorReader {
+    fn read_sector(
+        &self,
+        file: FileId,
+        index: u64,
+        sector: &mut Sector,
+    ) -> Result<(), StorageError> {
+        assert!(matches!(
+            file,
+            FileId::FilterMeta | FileId::TxposMeta | FileId::TxposDir | FileId::TxposData
+        ));
+        let path = self.dir.join(file.name());
+        let handle = open_existing_data_file(&path, file)?;
+        read_sectors_from_handle(&handle, file, index, std::slice::from_mut(sector), None)
+    }
+
+    fn read_filter_payload(
+        &self,
+        segment: u32,
+        start_sector: u32,
+        byte_len: u32,
+    ) -> Result<Vec<u8>, ReadBlockError> {
+        let file = FileId::FilterSegment(segment);
+        let path = self
+            .dir
+            .join(SegmentKind::Filter.dir_name())
+            .join(SegmentKind::Filter.file_name(segment));
+        let handle = match open_read_only_file(&path, file) {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(ReadBlockError::Corrupt);
+            }
+            Err(error) => return Err(ReadBlockError::Io(error)),
+        };
+        read_payload_chunks(None, start_sector, byte_len, |start_sector, out| {
+            read_aligned_bytes_from_handle(&handle, file, start_sector, out)
+        })
+    }
+
+    fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader> {
+        self.txid_grid.clone()
     }
 }
 
@@ -1647,6 +1795,48 @@ impl SectorReader for PosixUtxoGridReader {
 }
 
 #[derive(Debug)]
+struct PosixTxidGridReader {
+    dir: std::path::PathBuf,
+    handle: std::sync::OnceLock<std::fs::File>,
+}
+
+impl PosixTxidGridReader {
+    fn new(dir: std::path::PathBuf) -> PosixTxidGridReader {
+        PosixTxidGridReader {
+            dir,
+            handle: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn handle(&self) -> Result<&std::fs::File, StorageError> {
+        if let Some(handle) = self.handle.get() {
+            return Ok(handle);
+        }
+        let path = self.dir.join(FileId::TxidGrid.name());
+        let opened = open_existing_data_file(&path, FileId::TxidGrid)?;
+        let _ = self.handle.set(opened);
+        Ok(self.handle.get().expect("txid grid handle initialized"))
+    }
+}
+
+impl SectorReader for PosixTxidGridReader {
+    fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
+        assert!(!out.is_empty());
+        let handle = self.handle()?;
+        read_sectors_from_handle(handle, FileId::TxidGrid, start_sector, out, None)
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        let handle = self.handle()?;
+        read_aligned_bytes_from_handle(handle, FileId::TxidGrid, start_sector, out)
+    }
+}
+
+#[derive(Debug)]
 struct PosixSegmentReader {
     dir: std::path::PathBuf,
     block: Option<CachedReadSegment>,
@@ -1834,6 +2024,10 @@ impl Storage for PosixIndexStorage {
     fn block_sector_reader(&self) -> BlockSectorReader {
         panic!("block_sector_reader is not used by off-lock index preparation");
     }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        panic!("index_sector_reader is not used by off-lock index preparation");
+    }
 }
 
 #[derive(Debug)]
@@ -1850,6 +2044,7 @@ pub(crate) struct PosixStorage {
     index_files: std::sync::Arc<PosixIndexFiles>,
     index_io_scratch: [std::sync::Arc<IoScratch>; crate::index::IndexName::COUNT],
     block_sector_reader: BlockSectorReader,
+    index_sector_reader: IndexSectorReader,
     cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
     io_scratch: IoScratch,
 }
@@ -1928,6 +2123,10 @@ impl PosixStorage {
             dir: blocks_dir,
             block_meta: block_meta_reader,
         });
+        let index_sector_reader = std::sync::Arc::new(PosixIndexSectorReader {
+            dir: dir.to_path_buf(),
+            txid_grid: std::sync::Arc::new(PosixTxidGridReader::new(dir.to_path_buf())),
+        });
 
         Ok(PosixStorage {
             dir: dir.to_path_buf(),
@@ -1942,6 +2141,7 @@ impl PosixStorage {
             index_files: std::sync::Arc::new(PosixIndexFiles::default()),
             index_io_scratch: std::array::from_fn(|_| std::sync::Arc::new(IoScratch::default())),
             block_sector_reader,
+            index_sector_reader,
             cached_read_segments: std::sync::Mutex::new([None, None, None]),
             io_scratch: IoScratch::default(),
         })
@@ -2053,24 +2253,23 @@ impl PosixStorage {
                 _ => None,
             }
         };
-        let handle = match cached {
-            Some(handle) => handle,
-            None => {
-                let path = self.segment_path(kind, segment);
-                let opened = std::sync::Arc::new(open_existing_data_file(&path, file)?);
-                let mut cache = self.lock_cached_read_segments();
-                let slot = &mut cache[kind.index()];
-                match slot {
-                    Some(existing) if existing.segment == segment => {
-                        std::sync::Arc::clone(&existing.handle)
-                    }
-                    _ => {
-                        let inserted = slot.insert(CachedReadSegment {
-                            segment,
-                            handle: opened,
-                        });
-                        std::sync::Arc::clone(&inserted.handle)
-                    }
+        let handle = if let Some(handle) = cached {
+            handle
+        } else {
+            let path = self.segment_path(kind, segment);
+            let opened = std::sync::Arc::new(open_existing_data_file(&path, file)?);
+            let mut cache = self.lock_cached_read_segments();
+            let slot = &mut cache[kind.index()];
+            match slot {
+                Some(existing) if existing.segment == segment => {
+                    std::sync::Arc::clone(&existing.handle)
+                }
+                _ => {
+                    let inserted = slot.insert(CachedReadSegment {
+                        segment,
+                        handle: opened,
+                    });
+                    std::sync::Arc::clone(&inserted.handle)
                 }
             }
         };
@@ -2583,6 +2782,10 @@ impl Storage for PosixStorage {
 
     fn block_sector_reader(&self) -> BlockSectorReader {
         self.block_sector_reader.clone()
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        self.index_sector_reader.clone()
     }
 
     fn sector_reader(&self, file: FileId) -> Option<std::sync::Arc<dyn SectorReader>> {
@@ -5400,26 +5603,32 @@ fn write_superblock_copy_versioned(
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
     let start = copy_start_sector_versioned(format_version, copy_index);
-    match format_version.as_legacy() {
-        Some(legacy_version) => {
-            let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
-                LegacyFormatVersion::V3 => {
-                    encode_legacy_v3_superblock(network, copy_index, superblock)
-                }
-                LegacyFormatVersion::V4 => {
-                    encode_legacy_v4_superblock(network, copy_index, superblock)
-                }
-            };
-            storage.write_sectors(
-                FileId::Superblock,
-                start + 1,
-                &[tail, meta_tail, filter_meta_tail],
-            )?;
-            storage.write_sectors(FileId::Superblock, start, &[meta])?;
-        }
-        None => {
-            let [
-                meta,
+    if let Some(legacy_version) = format_version.as_legacy() {
+        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
+            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, copy_index, superblock),
+            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, copy_index, superblock),
+        };
+        storage.write_sectors(
+            FileId::Superblock,
+            start + 1,
+            &[tail, meta_tail, filter_meta_tail],
+        )?;
+        storage.write_sectors(FileId::Superblock, start, &[meta])?;
+    } else {
+        let [
+            meta,
+            tail,
+            meta_tail,
+            filter_meta_tail,
+            txpos_meta_tail,
+            txpos_dir_tail,
+            txpos_data_tail,
+            txid_meta_tail,
+        ] = encode_superblock(network, copy_index, superblock);
+        storage.write_sectors(
+            FileId::Superblock,
+            start + 1,
+            &[
                 tail,
                 meta_tail,
                 filter_meta_tail,
@@ -5427,22 +5636,9 @@ fn write_superblock_copy_versioned(
                 txpos_dir_tail,
                 txpos_data_tail,
                 txid_meta_tail,
-            ] = encode_superblock(network, copy_index, superblock);
-            storage.write_sectors(
-                FileId::Superblock,
-                start + 1,
-                &[
-                    tail,
-                    meta_tail,
-                    filter_meta_tail,
-                    txpos_meta_tail,
-                    txpos_dir_tail,
-                    txpos_data_tail,
-                    txid_meta_tail,
-                ],
-            )?;
-            storage.write_sectors(FileId::Superblock, start, &[meta])?;
-        }
+            ],
+        )?;
+        storage.write_sectors(FileId::Superblock, start, &[meta])?;
     }
     storage.sync(FileId::Superblock)
 }
@@ -6464,10 +6660,10 @@ pub(crate) struct HeaderStore {
     txpos: TxposCursor,
     txpos_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txpos_meta_tail: Vec<TxIndexHeightMeta>,
-    txpos_dir_sector_digests: Vec<[u8; DIGEST_SIZE]>,
-    txpos_dir_tail: Vec<TxposDirEntry>,
-    txpos_data_sector_digests: Vec<[u8; DIGEST_SIZE]>,
-    txpos_data_tail: TxposDataTail,
+    txpos_dir_sector_digests: std::sync::Arc<Vec<[u8; DIGEST_SIZE]>>,
+    txpos_dir_tail: std::sync::Arc<Vec<TxposDirEntry>>,
+    txpos_data_sector_digests: std::sync::Arc<Vec<[u8; DIGEST_SIZE]>>,
+    txpos_data_tail: std::sync::Arc<TxposDataTail>,
     txpos_buffer: TxposWriteBuffer,
     txid: TxidCursor,
     txid_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
@@ -6479,6 +6675,8 @@ pub(crate) struct HeaderStore {
     needs_recovery: bool,
     commit_in_flight: bool,
     reorg_epoch: u64,
+    filter_epoch: u64,
+    tx_index_epoch: u64,
     cached_size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -6538,14 +6736,7 @@ impl MetaSectorRead {
         network: crate::chainparams::Network,
         read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<Vec<T>, ReadBlockError> {
-        let mut sector = Sector::ZERO;
-        match read(self.index, &mut sector) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        }
+        let sector = read_index_sector(self.index, read)?;
         let mut rows = Vec::with_capacity(T::PER_SECTOR);
         let Some(digest) = decode_chained_rows_versioned(
             format_version,
@@ -6562,6 +6753,162 @@ impl MetaSectorRead {
         }
         Ok(rows)
     }
+
+    fn read_tx_index_metas(
+        self,
+        layout: ChainedSectorLayout,
+        network: crate::chainparams::Network,
+        read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<Vec<TxIndexHeightMeta>, ReadBlockError> {
+        let sector = read_index_sector(self.index, read)?;
+        let mut metas = Vec::with_capacity(TX_INDEX_HEIGHT_METAS_PER_SECTOR);
+        let Some(digest) = decode_tx_index_height_meta_sector(
+            layout,
+            network,
+            self.index,
+            self.prev_digest,
+            &sector,
+            &mut metas,
+        ) else {
+            return Err(ReadBlockError::Corrupt);
+        };
+        if digest != self.expected_digest {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Ok(metas)
+    }
+}
+
+fn read_index_sector(
+    index: u64,
+    read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
+) -> Result<Sector, ReadBlockError> {
+    let mut sector = Sector::ZERO;
+    match read(index, &mut sector) {
+        Ok(()) => Ok(sector),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(ReadBlockError::Corrupt)
+        }
+        Err(error) => Err(ReadBlockError::Io(error)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TxposTables<'a> {
+    network: crate::chainparams::Network,
+    cursor: TxposCursor,
+    dir_sector_digests: &'a [[u8; DIGEST_SIZE]],
+    dir_tail: &'a [TxposDirEntry],
+    data_sector_digests: &'a [[u8; DIGEST_SIZE]],
+    data_tail: &'a TxposDataTail,
+}
+
+impl TxposTables<'_> {
+    fn dir_sector(
+        self,
+        sector_index: usize,
+        read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<Vec<TxposDirEntry>, ReadBlockError> {
+        let expected = MetaSectorRead::new(self.dir_sector_digests, sector_index);
+        let sector = read_index_sector(expected.index, |index, out| {
+            read(FileId::TxposDir, index, out)
+        })?;
+        let mut entries = Vec::with_capacity(TXPOS_DIR_PER_SECTOR);
+        let Some(digest) = decode_txpos_dir_sector(
+            self.network,
+            expected.index,
+            expected.prev_digest,
+            &sector,
+            &mut entries,
+        ) else {
+            return Err(ReadBlockError::Corrupt);
+        };
+        if digest != expected.expected_digest {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Ok(entries)
+    }
+
+    fn dir_entry(
+        self,
+        chunk_index: u64,
+        read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<TxposDirEntry, ReadBlockError> {
+        assert!(chunk_index < self.cursor.flushed_chunk_count());
+        let chunk_usize = usize::try_from(chunk_index).expect("chunk index fits in usize");
+        let full_count = self.dir_sector_digests.len() * TXPOS_DIR_PER_SECTOR;
+        if chunk_usize >= full_count {
+            return Ok(self.dir_tail[chunk_usize - full_count]);
+        }
+        let entries = self.dir_sector(chunk_usize / TXPOS_DIR_PER_SECTOR, read)?;
+        Ok(entries[chunk_usize % TXPOS_DIR_PER_SECTOR])
+    }
+
+    fn data_sector(
+        self,
+        sector_index: usize,
+        read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<(u64, Vec<Vec<u8>>, Sector), ReadBlockError> {
+        let expected = MetaSectorRead::new(self.data_sector_digests, sector_index);
+        let sector = read_index_sector(expected.index, |index, out| {
+            read(FileId::TxposData, index, out)
+        })?;
+        let Some((first_chunk_index, chunks, digest)) = decode_txpos_data_sector_chunks(
+            self.network,
+            expected.index,
+            expected.prev_digest,
+            &sector,
+        ) else {
+            return Err(ReadBlockError::Corrupt);
+        };
+        if digest != expected.expected_digest {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Ok((first_chunk_index, chunks, sector))
+    }
+
+    fn persisted_tx_pos(
+        self,
+        tx_num: u64,
+        read: impl Fn(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<crate::txindex::TxPos, ReadBlockError> {
+        assert!(tx_num < self.cursor.tx_count());
+        let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
+        let chunk_index = tx_num / chunk_txs;
+        let slot = (tx_num % chunk_txs) as usize;
+        let total_full_chunks = self.cursor.tx_count() / chunk_txs;
+        let flushed_chunk_count = self.cursor.flushed_chunk_count();
+        let pos = if chunk_index == total_full_chunks {
+            self.data_tail.partial_txs[slot]
+        } else if chunk_index >= flushed_chunk_count {
+            let tail_index = usize::try_from(chunk_index - flushed_chunk_count)
+                .expect("tail chunk index fits in usize");
+            decode_full_txpos_chunk(&self.data_tail.packed_chunks[tail_index])?[slot]
+        } else {
+            let dir = self.dir_entry(chunk_index, &read)?;
+            let sector_index = usize::try_from(dir.data_sector).expect("data sector fits in usize");
+            if sector_index >= self.data_sector_digests.len() {
+                return Err(ReadBlockError::Corrupt);
+            }
+            let (_, _, sector) = self.data_sector(sector_index, &read)?;
+            let start = TXPOS_DATA_HEADER_SIZE + usize::from(dir.offset);
+            let end = start + usize::from(dir.len);
+            assert!(end <= SECTOR_SIZE - DIGEST_SIZE);
+            decode_full_txpos_chunk(&sector.0[start..end])?[slot]
+        };
+        if u64::from(pos.block_height) >= self.cursor.height_count() {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Ok(pos)
+    }
+}
+
+fn decode_full_txpos_chunk(bytes: &[u8]) -> Result<Vec<crate::txindex::TxPos>, ReadBlockError> {
+    let entries = crate::txindex::decode_txpos_chunk(bytes).map_err(|_| ReadBlockError::Corrupt)?;
+    if entries.len() != crate::txindex::TXPOS_CHUNK_TXS {
+        return Err(ReadBlockError::Corrupt);
+    }
+    Ok(entries)
 }
 
 fn read_verified_sector_versioned<T: MetaSectorRow>(
@@ -6593,9 +6940,9 @@ pub(crate) struct StoredBlockReadPlan {
 }
 
 impl StoredBlockReadPlan {
-    pub(crate) fn read(&self) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = match self.meta {
-            StoredBlockMetaSource::Inline(meta) => meta,
+    fn resolve_meta(&self) -> Result<BlockMeta, ReadBlockError> {
+        match self.meta {
+            StoredBlockMetaSource::Inline(meta) => Ok(meta),
             StoredBlockMetaSource::MetaSector {
                 network,
                 sector,
@@ -6605,11 +6952,280 @@ impl StoredBlockReadPlan {
                     sector.read::<BlockMeta>(FormatVersion::V5, network, |index, out| {
                         self.reader.read_meta_sector(index, out)
                     })?;
-                metas[slot]
+                Ok(metas[slot])
             }
-        };
+        }
+    }
+
+    pub(crate) fn read(&self) -> Result<Vec<u8>, ReadBlockError> {
+        let meta = self.resolve_meta()?;
         let payload = self.reader.read_block_payload(&meta)?;
         verify_payload(payload, meta.blk_digest)
+    }
+
+    pub(crate) fn read_part(&self, offset: u32, len: u32) -> Result<Vec<u8>, ReadBlockError> {
+        let meta = self.resolve_meta()?;
+        self.reader.read_block_part(&meta, offset, len)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FilterReadEpoch {
+    pub(crate) reorg_epoch: u64,
+    pub(crate) filter_epoch: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TxIndexReadEpoch {
+    pub(crate) reorg_epoch: u64,
+    pub(crate) tx_index_epoch: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredFilterData {
+    pub(crate) filter_hash: [u8; 32],
+    pub(crate) filter_header: [u8; 32],
+    pub(crate) bytes: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredFilterReadError {
+    Io(StorageError),
+    CorruptMeta,
+    CorruptPayload,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoredFilterMetaSource {
+    Inline(FilterMeta),
+    MetaSector {
+        network: crate::chainparams::Network,
+        sector: MetaSectorRead,
+        slot: usize,
+    },
+}
+
+#[derive(Debug)]
+enum StoredFilterReadPlanInner {
+    Buffered {
+        block_hash: [u8; 32],
+        filter_hash: [u8; 32],
+        filter_header: [u8; 32],
+        bytes: std::sync::Arc<[u8]>,
+    },
+    Persisted {
+        reader: IndexSectorReader,
+        meta: StoredFilterMetaSource,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredFilterReadPlan(StoredFilterReadPlanInner);
+
+impl StoredFilterReadPlan {
+    pub(crate) fn read(
+        &self,
+        expected_block_hash: [u8; 32],
+    ) -> Result<Option<StoredFilterData>, StoredFilterReadError> {
+        match &self.0 {
+            StoredFilterReadPlanInner::Buffered {
+                block_hash,
+                filter_hash,
+                filter_header,
+                bytes,
+            } => {
+                if *block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                Ok(Some(StoredFilterData {
+                    filter_hash: *filter_hash,
+                    filter_header: *filter_header,
+                    bytes: bytes.to_vec(),
+                }))
+            }
+            StoredFilterReadPlanInner::Persisted { reader, meta } => {
+                let meta = match *meta {
+                    StoredFilterMetaSource::Inline(meta) => meta,
+                    StoredFilterMetaSource::MetaSector {
+                        network,
+                        sector,
+                        slot,
+                    } => {
+                        let metas = sector
+                            .read::<FilterMeta>(FormatVersion::V5, network, |index, out| {
+                                reader.read_sector(FileId::FilterMeta, index, out)
+                            })
+                            .map_err(|error| match error {
+                                ReadBlockError::Io(error) => StoredFilterReadError::Io(error),
+                                ReadBlockError::Corrupt => StoredFilterReadError::CorruptMeta,
+                            })?;
+                        metas[slot]
+                    }
+                };
+                if meta.block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                let payload = reader
+                    .read_filter_payload(meta.filter_segment, meta.filter_sector, meta.filter_len)
+                    .map_err(|error| match error {
+                        ReadBlockError::Io(error) => StoredFilterReadError::Io(error),
+                        ReadBlockError::Corrupt => StoredFilterReadError::CorruptPayload,
+                    })?;
+                if *bitcoin_hashes::sha256d::Hash::hash(&payload).as_byte_array()
+                    != meta.filter_hash
+                {
+                    return Err(StoredFilterReadError::CorruptPayload);
+                }
+                Ok(Some(StoredFilterData {
+                    filter_hash: meta.filter_hash,
+                    filter_header: meta.filter_header,
+                    bytes: payload,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoredTxposMetaSource {
+    Inline(TxIndexHeightMeta),
+    MetaSector {
+        network: crate::chainparams::Network,
+        sector: MetaSectorRead,
+        slot: usize,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredTxposMetaReadPlan {
+    reader: IndexSectorReader,
+    meta: StoredTxposMetaSource,
+}
+
+impl StoredTxposMetaReadPlan {
+    pub(crate) fn read(&self) -> Result<TxIndexHeightMeta, ReadBlockError> {
+        match self.meta {
+            StoredTxposMetaSource::Inline(meta) => Ok(meta),
+            StoredTxposMetaSource::MetaSector {
+                network,
+                sector,
+                slot,
+            } => {
+                let metas = sector.read_tx_index_metas(
+                    TXPOS_META_SECTOR_LAYOUT,
+                    network,
+                    |index, out| self.reader.read_sector(FileId::TxposMeta, index, out),
+                )?;
+                Ok(metas[slot])
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxCandidatePos {
+    Persisted {
+        tx_num: u64,
+        pos: crate::txindex::TxPos,
+    },
+    Buffered {
+        tx_num: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxCandidateLookupError {
+    Io(StorageError),
+    CorruptTxid,
+    CorruptTxpos { tx_num: u64 },
+}
+
+fn txid_lookup_error(error: crate::txindex::TxidError) -> ReadBlockError {
+    match error {
+        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(error)) => {
+            ReadBlockError::Io(error)
+        }
+        _ => ReadBlockError::Corrupt,
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredTxIndexLookupPlan {
+    prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
+    epoch: TxIndexReadEpoch,
+    txpos_tip_tx_count: u64,
+    txpos: TxposCursor,
+    network: crate::chainparams::Network,
+    reader: IndexSectorReader,
+    txpos_dir_sector_digests: std::sync::Arc<Vec<[u8; DIGEST_SIZE]>>,
+    txpos_data_sector_digests: std::sync::Arc<Vec<[u8; DIGEST_SIZE]>>,
+    txpos_dir_tail: std::sync::Arc<Vec<TxposDirEntry>>,
+    txpos_data_tail: std::sync::Arc<TxposDataTail>,
+    buffered_txid_candidates: Vec<crate::txindex::TxNum>,
+    txid_lsm: Option<crate::txindex::TxidLsmReadPlan>,
+}
+
+impl StoredTxIndexLookupPlan {
+    pub(crate) fn epoch(&self) -> TxIndexReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn find_candidate_positions(
+        &self,
+    ) -> Result<Vec<TxCandidatePos>, TxCandidateLookupError> {
+        let mut candidates = match &self.txid_lsm {
+            Some(lsm) => lsm
+                .find_candidates(self.prefix)
+                .map_err(txid_lookup_error)
+                .map_err(|error| match error {
+                    ReadBlockError::Io(error) => TxCandidateLookupError::Io(error),
+                    ReadBlockError::Corrupt => TxCandidateLookupError::CorruptTxid,
+                })?,
+            None => Vec::new(),
+        };
+        for &candidate in &self.buffered_txid_candidates {
+            if candidates.len() >= crate::txindex::TXID_PREFIX_CANDIDATES_MAX {
+                return Err(TxCandidateLookupError::CorruptTxid);
+            }
+            candidates.push(candidate);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        assert!(candidates.len() <= crate::txindex::TXID_PREFIX_CANDIDATES_MAX);
+
+        let mut out = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let tx_num = candidate.get();
+            if tx_num >= self.txpos_tip_tx_count {
+                continue;
+            }
+            if tx_num >= self.txpos.tx_count() {
+                out.push(TxCandidatePos::Buffered { tx_num });
+                continue;
+            }
+            let pos = self
+                .read_persisted_tx_pos(tx_num)
+                .map_err(|error| match error {
+                    ReadBlockError::Io(error) => TxCandidateLookupError::Io(error),
+                    ReadBlockError::Corrupt => TxCandidateLookupError::CorruptTxpos { tx_num },
+                })?;
+            out.push(TxCandidatePos::Persisted { tx_num, pos });
+        }
+        Ok(out)
+    }
+
+    fn read_persisted_tx_pos(&self, tx_num: u64) -> Result<crate::txindex::TxPos, ReadBlockError> {
+        TxposTables {
+            network: self.network,
+            cursor: self.txpos,
+            dir_sector_digests: &self.txpos_dir_sector_digests,
+            dir_tail: &self.txpos_dir_tail,
+            data_sector_digests: &self.txpos_data_sector_digests,
+            data_tail: &self.txpos_data_tail,
+        }
+        .persisted_tx_pos(tx_num, |file, index, out| {
+            self.reader.read_sector(file, index, out)
+        })
     }
 }
 
@@ -6959,10 +7575,10 @@ fn finish_migration_to_v5(
         txpos: final_superblock.txpos,
         txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
         txpos_meta_tail: final_superblock.txpos_meta_tail,
-        txpos_dir_sector_digests: tx_indexes.txpos_dir_sector_digests,
-        txpos_dir_tail: final_superblock.txpos_dir_tail,
-        txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
-        txpos_data_tail: final_superblock.txpos_data_tail,
+        txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
+        txpos_dir_tail: std::sync::Arc::new(final_superblock.txpos_dir_tail),
+        txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
+        txpos_data_tail: std::sync::Arc::new(final_superblock.txpos_data_tail),
         txpos_buffer: TxposWriteBuffer::default(),
         txid: final_superblock.txid,
         txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
@@ -6974,6 +7590,8 @@ fn finish_migration_to_v5(
         needs_recovery: false,
         commit_in_flight: false,
         reorg_epoch: 0,
+        filter_epoch: 0,
+        tx_index_epoch: 0,
         cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     store.refresh_cached_size_on_disk();
@@ -7623,10 +8241,12 @@ impl HeaderStore {
                 txpos: active.txpos,
                 txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
                 txpos_meta_tail: active.txpos_meta_tail,
-                txpos_dir_sector_digests: tx_indexes.txpos_dir_sector_digests,
-                txpos_dir_tail: active.txpos_dir_tail,
-                txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
-                txpos_data_tail: active.txpos_data_tail,
+                txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
+                txpos_dir_tail: std::sync::Arc::new(active.txpos_dir_tail),
+                txpos_data_sector_digests: std::sync::Arc::new(
+                    tx_indexes.txpos_data_sector_digests,
+                ),
+                txpos_data_tail: std::sync::Arc::new(active.txpos_data_tail),
                 txpos_buffer: TxposWriteBuffer::default(),
                 txid: active.txid,
                 txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
@@ -7638,6 +8258,8 @@ impl HeaderStore {
                 needs_recovery: false,
                 commit_in_flight: false,
                 reorg_epoch: 0,
+                filter_epoch: 0,
+                tx_index_epoch: 0,
                 cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             };
             store.refresh_cached_size_on_disk();
@@ -7824,10 +8446,10 @@ impl HeaderStore {
             txpos: initial.txpos,
             txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
             txpos_meta_tail: initial.txpos_meta_tail,
-            txpos_dir_sector_digests: tx_indexes.txpos_dir_sector_digests,
-            txpos_dir_tail: initial.txpos_dir_tail,
-            txpos_data_sector_digests: tx_indexes.txpos_data_sector_digests,
-            txpos_data_tail: initial.txpos_data_tail,
+            txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
+            txpos_dir_tail: std::sync::Arc::new(initial.txpos_dir_tail),
+            txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
+            txpos_data_tail: std::sync::Arc::new(initial.txpos_data_tail),
             txpos_buffer: TxposWriteBuffer::default(),
             txid: initial.txid,
             txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
@@ -7839,6 +8461,8 @@ impl HeaderStore {
             needs_recovery: false,
             commit_in_flight: false,
             reorg_epoch: 0,
+            filter_epoch: 0,
+            tx_index_epoch: 0,
             cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         store.refresh_cached_size_on_disk();
@@ -7877,8 +8501,8 @@ impl HeaderStore {
             utxo: self.utxo.clone(),
             txpos: self.txpos,
             txpos_meta_tail: self.txpos_meta_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
+            txpos_dir_tail: (*self.txpos_dir_tail).clone(),
+            txpos_data_tail: (*self.txpos_data_tail).clone(),
             txid: self.txid.clone(),
             txid_meta_tail: self.txid_meta_tail.clone(),
         }
@@ -8045,12 +8669,11 @@ impl HeaderStore {
 
         let header_at = |height: usize| -> crate::block::BlockHeader {
             if height <= fork_height {
-                match kept_below_tip.get(height) {
-                    Some(header) => *header,
-                    None => {
-                        assert_eq!(height, kept_below_tip.len());
-                        *kept_tip
-                    }
+                if let Some(header) = kept_below_tip.get(height) {
+                    *header
+                } else {
+                    assert_eq!(height, kept_below_tip.len());
+                    *kept_tip
                 }
             } else {
                 appended[height - fork_height - 1]
@@ -8177,8 +8800,8 @@ impl HeaderStore {
                 utxo: committed_utxo.clone(),
                 txpos: self.txpos,
                 txpos_meta_tail: self.txpos_meta_tail.clone(),
-                txpos_dir_tail: self.txpos_dir_tail.clone(),
-                txpos_data_tail: self.txpos_data_tail.clone(),
+                txpos_dir_tail: (*self.txpos_dir_tail).clone(),
+                txpos_data_tail: (*self.txpos_data_tail).clone(),
                 txid: self.txid.clone(),
                 txid_meta_tail: self.txid_meta_tail.clone(),
             }
@@ -8489,6 +9112,20 @@ impl HeaderStore {
 
     pub(crate) fn reorg_epoch(&self) -> u64 {
         self.reorg_epoch
+    }
+
+    pub(crate) fn filter_read_epoch(&self) -> FilterReadEpoch {
+        FilterReadEpoch {
+            reorg_epoch: self.reorg_epoch,
+            filter_epoch: self.filter_epoch,
+        }
+    }
+
+    pub(crate) fn tx_index_read_epoch(&self) -> TxIndexReadEpoch {
+        TxIndexReadEpoch {
+            reorg_epoch: self.reorg_epoch,
+            tx_index_epoch: self.tx_index_epoch,
+        }
     }
 
     pub(crate) fn discard_staged_blocks_to(&mut self, target_height: usize) {
@@ -9180,42 +9817,13 @@ impl HeaderStore {
         len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
         let meta = self.block_meta_including_staged(height)?;
-        let Some(end) = offset.checked_add(len) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if end > meta.blk_len {
-            return Err(ReadBlockError::Corrupt);
-        }
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let first_rel_sector = offset / SECTOR_SIZE as u32;
-        let last_rel_sector = (end - 1) / SECTOR_SIZE as u32;
-        let sector_count = (last_rel_sector - first_rel_sector + 1) as usize;
-        let mut sectors = vec![Sector::ZERO; sector_count];
-        match self.storage.read_sectors(
-            FileId::BlockSegment(meta.blk_segment),
-            u64::from(meta.blk_sector) + u64::from(first_rel_sector),
-            &mut sectors,
-        ) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        }
-        let start_in_first = (offset as usize) % SECTOR_SIZE;
-        let mut out = Vec::with_capacity(len as usize);
-        let mut remaining = len as usize;
-        for (index, sector) in sectors.iter().enumerate() {
-            let start = if index == 0 { start_in_first } else { 0 };
-            let take = remaining.min(SECTOR_SIZE - start);
-            out.extend_from_slice(&sector.0[start..start + take]);
-            remaining -= take;
-        }
-        assert_eq!(remaining, 0);
-        assert_eq!(out.len(), len as usize);
-        Ok(out)
+        read_block_part_with(&meta, offset, len, |start_sector, sectors| {
+            self.storage.read_sectors(
+                FileId::BlockSegment(meta.blk_segment),
+                start_sector,
+                sectors,
+            )
+        })
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "until undo readers call it"))]
@@ -9429,6 +10037,35 @@ impl HeaderStore {
         }
     }
 
+    pub(crate) fn filter_read_plan(&self, height: usize) -> StoredFilterReadPlan {
+        assert!(height < self.filter_count());
+        let persisted_count = self.persisted_filter_count();
+        if height >= persisted_count {
+            let entry = self.filter_buffer.entry(height - persisted_count);
+            return StoredFilterReadPlan(StoredFilterReadPlanInner::Buffered {
+                block_hash: entry.block_hash,
+                filter_hash: entry.filter_hash,
+                filter_header: entry.filter_header,
+                bytes: entry.raw_filter.clone(),
+            });
+        }
+        let digests = FilterMeta::digests(self);
+        let full_count = digests.len() * FILTER_METAS_PER_SECTOR;
+        let meta = if height >= full_count {
+            StoredFilterMetaSource::Inline(self.filter_meta_tail[height - full_count])
+        } else {
+            StoredFilterMetaSource::MetaSector {
+                network: self.network,
+                sector: MetaSectorRead::new(digests, height / FILTER_METAS_PER_SECTOR),
+                slot: height % FILTER_METAS_PER_SECTOR,
+            }
+        };
+        StoredFilterReadPlan(StoredFilterReadPlanInner::Persisted {
+            reader: self.storage.index_sector_reader(),
+            meta,
+        })
+    }
+
     pub(crate) fn filter_meta(&self, height: usize) -> Result<FilterRead<'_>, ReadBlockError> {
         assert!(height < self.filter_count());
         let persisted_count = self.persisted_filter_count();
@@ -9469,6 +10106,7 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    #[cfg(test)]
     pub(crate) fn read_filter_payload(
         &self,
         filter: &FilterRead<'_>,
@@ -9727,6 +10365,7 @@ impl HeaderStore {
             .extend_from_slice(&prepared.new_meta_digests);
         self.filter_meta_tail = prepared.new_meta_tail;
         self.filter_buffer.clear();
+        self.filter_epoch = self.filter_epoch.wrapping_add(1);
         let expected_count =
             usize::try_from(new_filter_count).expect("flushed filter count fits in usize");
         assert!(self.filter_buffer.is_empty());
@@ -9834,6 +10473,7 @@ impl HeaderStore {
         if target_count >= persisted_count {
             let keep_buffered = target_count - persisted_count;
             self.filter_buffer.truncate_to(keep_buffered);
+            self.filter_epoch = self.filter_epoch.wrapping_add(1);
             assert_eq!(self.filter_count(), target_count);
             return Ok(());
         }
@@ -9853,6 +10493,7 @@ impl HeaderStore {
             .truncate(target_count / FILTER_METAS_PER_SECTOR);
         self.filter_meta_tail = new_meta_tail;
         self.filter_buffer.clear();
+        self.filter_epoch = self.filter_epoch.wrapping_add(1);
         assert!(self.filter_buffer.is_empty());
         assert_eq!(self.filter_count(), target_count);
 
@@ -10010,6 +10651,49 @@ impl HeaderStore {
         }
     }
 
+    pub(crate) fn txpos_meta_read_plan(&self, height: usize) -> StoredTxposMetaReadPlan {
+        assert!(height < self.txpos_count());
+        let persisted_count = self.persisted_txpos_count();
+        let meta = if height >= persisted_count {
+            StoredTxposMetaSource::Inline(self.txpos_buffer.meta(height - persisted_count))
+        } else {
+            let full_count =
+                self.txpos_meta_sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
+            if height >= full_count {
+                StoredTxposMetaSource::Inline(self.txpos_meta_tail[height - full_count])
+            } else {
+                StoredTxposMetaSource::MetaSector {
+                    network: self.network,
+                    sector: MetaSectorRead::new(
+                        &self.txpos_meta_sector_digests,
+                        height / TX_INDEX_HEIGHT_METAS_PER_SECTOR,
+                    ),
+                    slot: height % TX_INDEX_HEIGHT_METAS_PER_SECTOR,
+                }
+            }
+        };
+        StoredTxposMetaReadPlan {
+            reader: self.storage.index_sector_reader(),
+            meta,
+        }
+    }
+
+    pub(crate) fn buffered_tx_pos(
+        &self,
+        tx_num: u64,
+    ) -> Result<crate::txindex::TxPos, ReadBlockError> {
+        let persisted_tx_count = self.txpos.tx_count();
+        assert!(tx_num >= persisted_tx_count);
+        assert!(tx_num < self.txpos_tx_count());
+        let offset = usize::try_from(tx_num - persisted_tx_count)
+            .expect("buffered txpos offset fits in usize");
+        let pos = self.txpos_buffer.position(offset);
+        if u64::from(pos.block_height) >= (self.txpos_count() as u64) {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Ok(pos)
+    }
+
     pub(crate) fn txpos_meta(&self, height: usize) -> Result<TxIndexHeightMeta, ReadBlockError> {
         assert!(height < self.txpos_count());
         let persisted_count = self.persisted_txpos_count();
@@ -10031,21 +10715,6 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
-    fn read_single_verified_sector(
-        &self,
-        file: FileId,
-        sector_index: u64,
-    ) -> Result<Sector, ReadBlockError> {
-        let mut buf = [Sector::ZERO; 1];
-        match self.storage.read_sectors(file, sector_index, &mut buf) {
-            Ok(()) => Ok(buf[0]),
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
-                Err(ReadBlockError::Corrupt)
-            }
-            Err(error) => Err(ReadBlockError::Io(error)),
-        }
-    }
-
     fn read_tx_index_meta_sector(
         &self,
         file: FileId,
@@ -10053,149 +10722,70 @@ impl HeaderStore {
         digests: &[[u8; DIGEST_SIZE]],
         sector_index: usize,
     ) -> Result<Vec<TxIndexHeightMeta>, ReadBlockError> {
-        assert!(sector_index < digests.len());
-        let prev_digest = if sector_index == 0 {
-            [0; DIGEST_SIZE]
-        } else {
-            digests[sector_index - 1]
-        };
-        let sector_index_u64 = sector_index as u64;
-        let sector = self.read_single_verified_sector(file, sector_index_u64)?;
-        let mut metas = Vec::with_capacity(TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-        let Some(digest) = decode_tx_index_height_meta_sector(
+        MetaSectorRead::new(digests, sector_index).read_tx_index_metas(
             layout,
             self.network,
-            sector_index_u64,
-            prev_digest,
-            &sector,
-            &mut metas,
-        ) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != digests[sector_index] {
-            return Err(ReadBlockError::Corrupt);
+            |index, out| self.read_sector_into(file, index, out),
+        )
+    }
+
+    fn read_sector_into(
+        &self,
+        file: FileId,
+        index: u64,
+        out: &mut Sector,
+    ) -> Result<(), StorageError> {
+        self.storage
+            .read_sectors(file, index, std::slice::from_mut(out))
+    }
+
+    fn txpos_tables(&self) -> TxposTables<'_> {
+        TxposTables {
+            network: self.network,
+            cursor: self.txpos,
+            dir_sector_digests: &self.txpos_dir_sector_digests,
+            dir_tail: &self.txpos_dir_tail,
+            data_sector_digests: &self.txpos_data_sector_digests,
+            data_tail: &self.txpos_data_tail,
         }
-        Ok(metas)
     }
 
     fn txpos_dir_entry(&self, chunk_index: u64) -> Result<TxposDirEntry, ReadBlockError> {
-        assert!(chunk_index < self.txpos.flushed_chunk_count());
-        let chunk_usize = usize::try_from(chunk_index).expect("chunk index fits in usize");
-        let full_count = self.txpos_dir_sector_digests.len() * TXPOS_DIR_PER_SECTOR;
-        if chunk_usize >= full_count {
-            return Ok(self.txpos_dir_tail[chunk_usize - full_count]);
-        }
-        let sector_index = chunk_usize / TXPOS_DIR_PER_SECTOR;
-        let slot = chunk_usize % TXPOS_DIR_PER_SECTOR;
-        let entries = self.read_txpos_dir_sector(sector_index)?;
-        Ok(entries[slot])
+        self.txpos_tables()
+            .dir_entry(chunk_index, |file, index, out| {
+                self.read_sector_into(file, index, out)
+            })
     }
 
     fn read_txpos_dir_sector(
         &self,
         sector_index: usize,
     ) -> Result<Vec<TxposDirEntry>, ReadBlockError> {
-        assert!(sector_index < self.txpos_dir_sector_digests.len());
-        let prev_digest = if sector_index == 0 {
-            [0; DIGEST_SIZE]
-        } else {
-            self.txpos_dir_sector_digests[sector_index - 1]
-        };
-        let sector_index_u64 = sector_index as u64;
-        let sector = self.read_single_verified_sector(FileId::TxposDir, sector_index_u64)?;
-        let mut entries = Vec::with_capacity(TXPOS_DIR_PER_SECTOR);
-        let Some(digest) = decode_txpos_dir_sector(
-            self.network,
-            sector_index_u64,
-            prev_digest,
-            &sector,
-            &mut entries,
-        ) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != self.txpos_dir_sector_digests[sector_index] {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok(entries)
+        self.txpos_tables()
+            .dir_sector(sector_index, |file, index, out| {
+                self.read_sector_into(file, index, out)
+            })
     }
 
     fn read_txpos_data_sector_verified(
         &self,
         sector_index: usize,
     ) -> Result<(u64, Vec<Vec<u8>>, Sector), ReadBlockError> {
-        assert!(sector_index < self.txpos_data_sector_digests.len());
-        let prev_digest = if sector_index == 0 {
-            [0; DIGEST_SIZE]
-        } else {
-            self.txpos_data_sector_digests[sector_index - 1]
-        };
-        let sector_index_u64 = sector_index as u64;
-        let sector = self.read_single_verified_sector(FileId::TxposData, sector_index_u64)?;
-        let Some((first_chunk_index, chunks, digest)) =
-            decode_txpos_data_sector_chunks(self.network, sector_index_u64, prev_digest, &sector)
-        else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != self.txpos_data_sector_digests[sector_index] {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok((first_chunk_index, chunks, sector))
+        self.txpos_tables()
+            .data_sector(sector_index, |file, index, out| {
+                self.read_sector_into(file, index, out)
+            })
     }
 
     pub(crate) fn read_tx_pos(&self, tx_num: u64) -> Result<crate::txindex::TxPos, ReadBlockError> {
         assert!(tx_num < self.txpos_tx_count());
-        let persisted_tx_count = self.txpos.tx_count();
-        if tx_num >= persisted_tx_count {
-            let offset = usize::try_from(tx_num - persisted_tx_count)
-                .expect("buffered txpos offset fits in usize");
-            let pos = self.txpos_buffer.position(offset);
-            if u64::from(pos.block_height) >= (self.txpos_count() as u64) {
-                return Err(ReadBlockError::Corrupt);
-            }
-            return Ok(pos);
+        if tx_num >= self.txpos.tx_count() {
+            return self.buffered_tx_pos(tx_num);
         }
-        let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
-        let chunk_index = tx_num / chunk_txs;
-        let slot = (tx_num % chunk_txs) as usize;
-        let total_full_chunks = persisted_tx_count / chunk_txs;
-        let pos = if chunk_index == total_full_chunks {
-            self.txpos_data_tail.partial_txs[slot]
-        } else {
-            let flushed = self.txpos.flushed_chunk_count();
-            if chunk_index >= flushed {
-                let tail_index =
-                    usize::try_from(chunk_index - flushed).expect("tail chunk index fits in usize");
-                let entries = crate::txindex::decode_txpos_chunk(
-                    &self.txpos_data_tail.packed_chunks[tail_index],
-                )
-                .map_err(|_| ReadBlockError::Corrupt)?;
-                if entries.len() != crate::txindex::TXPOS_CHUNK_TXS {
-                    return Err(ReadBlockError::Corrupt);
-                }
-                entries[slot]
-            } else {
-                let dir = self.txpos_dir_entry(chunk_index)?;
-                let sector_index =
-                    usize::try_from(dir.data_sector).expect("data sector fits in usize");
-                if sector_index >= self.txpos_data_sector_digests.len() {
-                    return Err(ReadBlockError::Corrupt);
-                }
-                let (_, _, sector) = self.read_txpos_data_sector_verified(sector_index)?;
-                let start = TXPOS_DATA_HEADER_SIZE + usize::from(dir.offset);
-                let end = start + usize::from(dir.len);
-                assert!(end <= SECTOR_SIZE - DIGEST_SIZE);
-                let entries = crate::txindex::decode_txpos_chunk(&sector.0[start..end])
-                    .map_err(|_| ReadBlockError::Corrupt)?;
-                if entries.len() != crate::txindex::TXPOS_CHUNK_TXS {
-                    return Err(ReadBlockError::Corrupt);
-                }
-                entries[slot]
-            }
-        };
-        if u64::from(pos.block_height) >= self.txpos.height_count() {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok(pos)
+        self.txpos_tables()
+            .persisted_tx_pos(tx_num, |file, index, out| {
+                self.read_sector_into(file, index, out)
+            })
     }
 
     pub(crate) fn begin_flush_txpos(&self) -> Result<Option<TxposFlushSnapshot>, StorageError> {
@@ -10248,8 +10838,8 @@ impl HeaderStore {
             network: self.network,
             expected_txpos: self.txpos,
             expected_buffer_metas_len: self.txpos_buffer.metas_len(),
-            txpos_data_tail: self.txpos_data_tail.clone(),
-            txpos_dir_tail: self.txpos_dir_tail.clone(),
+            txpos_data_tail: (*self.txpos_data_tail).clone(),
+            txpos_dir_tail: (*self.txpos_dir_tail).clone(),
             txpos_meta_tail: self.txpos_meta_tail.clone(),
             buffered_metas,
             all_positions,
@@ -10469,16 +11059,17 @@ impl HeaderStore {
 
         self.sequence = next_sequence;
         self.txpos = prepared.new_txpos;
-        self.txpos_data_sector_digests
+        std::sync::Arc::make_mut(&mut self.txpos_data_sector_digests)
             .extend_from_slice(&prepared.new_data_digests);
-        self.txpos_dir_sector_digests
+        std::sync::Arc::make_mut(&mut self.txpos_dir_sector_digests)
             .extend_from_slice(&prepared.new_dir_digests);
         self.txpos_meta_sector_digests
             .extend_from_slice(&prepared.new_meta_digests);
-        self.txpos_data_tail = prepared.new_data_tail;
-        self.txpos_dir_tail = prepared.new_dir_tail;
+        self.txpos_data_tail = std::sync::Arc::new(prepared.new_data_tail);
+        self.txpos_dir_tail = std::sync::Arc::new(prepared.new_dir_tail);
         self.txpos_meta_tail = prepared.new_meta_tail;
         self.txpos_buffer.clear();
+        self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
         let expected_count =
             usize::try_from(new_height_count).expect("flushed txpos height count fits in usize");
         assert!(self.txpos_buffer.is_empty());
@@ -10579,6 +11170,7 @@ impl HeaderStore {
             let keep_buffered = target_count - persisted_count;
             self.txpos_buffer
                 .truncate_to(keep_buffered, self.txpos.tx_count());
+            self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
             assert_eq!(self.txpos_count(), target_count);
             return Ok(());
         }
@@ -10605,16 +11197,17 @@ impl HeaderStore {
         self.txpos_meta_sector_digests.truncate(
             usize::try_from(new_txpos.meta_full_sectors()).expect("txpos meta sectors fit usize"),
         );
-        self.txpos_dir_sector_digests.truncate(
+        std::sync::Arc::make_mut(&mut self.txpos_dir_sector_digests).truncate(
             usize::try_from(new_txpos.dir_full_sectors()).expect("txpos dir sectors fit usize"),
         );
-        self.txpos_data_sector_digests.truncate(
+        std::sync::Arc::make_mut(&mut self.txpos_data_sector_digests).truncate(
             usize::try_from(new_txpos.data_full_sectors()).expect("txpos data sectors fit usize"),
         );
         self.txpos_meta_tail = new_meta_tail;
-        self.txpos_dir_tail = new_dir_tail;
-        self.txpos_data_tail = new_data_tail;
+        self.txpos_dir_tail = std::sync::Arc::new(new_dir_tail);
+        self.txpos_data_tail = std::sync::Arc::new(new_data_tail);
         self.txpos_buffer.clear();
+        self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
         assert!(self.txpos_buffer.is_empty());
         assert_eq!(self.txpos_count(), target_count);
 
@@ -10904,7 +11497,7 @@ impl HeaderStore {
                 self.txpos.data_last_digest(),
                 self.txpos.dir_full_sectors(),
                 self.txpos.dir_last_digest(),
-                self.txpos_dir_tail.clone(),
+                (*self.txpos_dir_tail).clone(),
                 new_data_tail,
             )
         };
@@ -11008,6 +11601,47 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    pub(crate) fn tx_index_lookup_plan(
+        &self,
+        prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
+    ) -> Result<Option<StoredTxIndexLookupPlan>, ReadBlockError> {
+        let Some(txpos_tip) = self.txpos_tip() else {
+            return Ok(None);
+        };
+        if self.txid_tip().is_none() {
+            return Ok(None);
+        }
+        if self.needs_recovery {
+            return Err(ReadBlockError::Io(StorageError::needs_recovery()));
+        }
+        self.txid_buffer.assert_invariants(self.txid.tx_count());
+        let mut buffered_txid_candidates = Vec::new();
+        self.txid_buffer
+            .find_prefix(prefix, &mut buffered_txid_candidates)?;
+        let reader = self.storage.index_sector_reader();
+        let txid_lsm = match &self.txid_lsm {
+            Some(lsm) => {
+                assert!(!lsm.needs_recovery());
+                Some(lsm.read_plan(reader.clone().txid_grid()))
+            }
+            None => None,
+        };
+        Ok(Some(StoredTxIndexLookupPlan {
+            prefix,
+            epoch: self.tx_index_read_epoch(),
+            txpos_tip_tx_count: txpos_tip.tx_count,
+            txpos: self.txpos,
+            network: self.network,
+            reader,
+            txpos_dir_sector_digests: std::sync::Arc::clone(&self.txpos_dir_sector_digests),
+            txpos_data_sector_digests: std::sync::Arc::clone(&self.txpos_data_sector_digests),
+            txpos_dir_tail: std::sync::Arc::clone(&self.txpos_dir_tail),
+            txpos_data_tail: std::sync::Arc::clone(&self.txpos_data_tail),
+            buffered_txid_candidates,
+            txid_lsm,
+        }))
+    }
+
     pub(crate) fn find_txid_candidates(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
@@ -11020,12 +11654,7 @@ impl HeaderStore {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
                 lsm.find_candidates(self.storage.as_ref(), prefix)
-                    .map_err(|error| match error {
-                        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(io)) => {
-                            ReadBlockError::Io(io)
-                        }
-                        _ => ReadBlockError::Corrupt,
-                    })?
+                    .map_err(txid_lookup_error)?
             }
             None => Vec::new(),
         };
@@ -11225,6 +11854,7 @@ impl HeaderStore {
             .extend_from_slice(&prepared.new_meta_digests);
         self.txid_meta_tail = prepared.new_meta_tail;
         self.txid_buffer.clear();
+        self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
         let expected_count =
             usize::try_from(new_height_count).expect("flushed txid height count fits in usize");
         assert!(self.txid_buffer.is_empty());
@@ -11324,6 +11954,7 @@ impl HeaderStore {
             let keep_buffered = target_count - persisted_count;
             self.txid_buffer
                 .truncate_to(keep_buffered, self.txid.tx_count());
+            self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
             assert_eq!(self.txid_count(), target_count);
             return Ok(());
         }
@@ -11452,6 +12083,7 @@ impl HeaderStore {
             .truncate(new_meta_full_sectors_usize);
         self.txid_meta_tail = new_meta_tail;
         self.txid_buffer.clear();
+        self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
         assert!(self.txid_buffer.is_empty());
         assert_eq!(self.txid_count(), target_count);
 
@@ -11855,6 +12487,50 @@ fn verify_payload(
     Ok(payload)
 }
 
+fn read_block_part_with(
+    meta: &BlockMeta,
+    offset: u32,
+    len: u32,
+    read_sectors: impl FnOnce(u64, &mut [Sector]) -> Result<(), StorageError>,
+) -> Result<Vec<u8>, ReadBlockError> {
+    let Some(end) = offset.checked_add(len) else {
+        return Err(ReadBlockError::Corrupt);
+    };
+    if end > meta.blk_len {
+        return Err(ReadBlockError::Corrupt);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let first_rel_sector = offset / SECTOR_SIZE as u32;
+    let last_rel_sector = (end - 1) / SECTOR_SIZE as u32;
+    let sector_count = (last_rel_sector - first_rel_sector + 1) as usize;
+    let mut sectors = vec![Sector::ZERO; sector_count];
+    match read_sectors(
+        u64::from(meta.blk_sector) + u64::from(first_rel_sector),
+        &mut sectors,
+    ) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(ReadBlockError::Corrupt);
+        }
+        Err(error) => return Err(ReadBlockError::Io(error)),
+    }
+    let start_in_first = (offset as usize) % SECTOR_SIZE;
+    let mut out = Vec::with_capacity(len as usize);
+    let mut remaining = len as usize;
+    for (index, sector) in sectors.iter().enumerate() {
+        let start = if index == 0 { start_in_first } else { 0 };
+        let take = remaining.min(SECTOR_SIZE - start);
+        out.extend_from_slice(&sector.0[start..start + take]);
+        remaining -= take;
+    }
+    assert_eq!(remaining, 0);
+    assert_eq!(out.len(), len as usize);
+    Ok(out)
+}
+
+#[cfg(test)]
 fn read_filter_payload_verified(
     storage: &dyn Storage,
     file: FileId,
@@ -12862,6 +13538,10 @@ pub(crate) mod test_support {
         fn block_sector_reader(&self) -> super::BlockSectorReader {
             self.0.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
     }
 
     impl Storage for SharedSimStorage {
@@ -12991,6 +13671,10 @@ pub(crate) mod test_support {
         }
 
         fn block_sector_reader(&self) -> super::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
             std::sync::Arc::new(self.clone())
         }
     }
@@ -16032,6 +16716,10 @@ mod tests {
         fn block_sector_reader(&self) -> super::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     #[derive(Debug)]
@@ -16097,6 +16785,10 @@ mod tests {
 
         fn block_sector_reader(&self) -> super::BlockSectorReader {
             self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.inner.index_sector_reader()
         }
     }
 
@@ -19427,6 +20119,10 @@ mod tests {
         fn block_sector_reader(&self) -> super::BlockSectorReader {
             self.inner.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
     }
 
     fn sum_active_and_sealed_segments(
@@ -20174,6 +20870,14 @@ mod tests {
                 .collect();
             store.append_filters(&filter_records).unwrap();
             store.flush_filters().unwrap();
+            for height in [0, super::FILTER_METAS_PER_SECTOR, filters_count - 1] {
+                let filter = store
+                    .filter_read_plan(height)
+                    .read(*full_headers[height].hash().as_byte_array())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(filter.bytes, filter_payloads[height]);
+            }
             drop(store);
             let mut disk = shared.disk().reboot();
             super::test_support::downgrade_sim_disk_to_v3(&mut disk, network);
@@ -20967,6 +21671,10 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> super::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
             std::sync::Arc::new(self.clone())
         }
     }
@@ -22462,8 +23170,9 @@ mod tests {
             64,
         )
         .unwrap();
-        live_store.txpos_data_tail.partial_txs[0].block_height =
-            u32::try_from(live_store.txpos_count()).unwrap();
+        let txpos_count = u32::try_from(live_store.txpos_count()).unwrap();
+        std::sync::Arc::make_mut(&mut live_store.txpos_data_tail).partial_txs[0].block_height =
+            txpos_count;
         assert!(matches!(
             live_store.read_tx_pos(
                 (live_store.txpos.tx_count() / crate::txindex::TXPOS_CHUNK_TXS as u64)
@@ -23269,6 +23978,35 @@ mod tests {
                 .unwrap_err();
         assert_eq!(removed_err.kind(), std::io::ErrorKind::UnexpectedEof);
 
+        let removed_meta = super::BlockMeta {
+            blk_segment: 2,
+            blk_sector: 0,
+            blk_len: 16,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: 1,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+        assert_eq!(
+            super::Storage::block_sector_reader(&posix).read_block_part(&removed_meta, 0, 16),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        let loop_path = posix.segment_path(super::SegmentKind::Block, 2);
+        std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+        assert!(matches!(
+            super::Storage::block_sector_reader(&posix).read_block_part(&removed_meta, 0, 16),
+            Err(super::ReadBlockError::Io(_))
+        ));
+        assert_eq!(
+            super::Storage::index_sector_reader(&posix).read_filter_payload(2, 0, 16),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23844,18 +24582,93 @@ mod tests {
         assert_eq!(lookup_counts.sync_dir_calls, 0);
         assert_eq!(lookup_counts.open_calls, 0);
 
+        for height in 0..240usize {
+            let filter = reopened
+                .filter_read_plan(height)
+                .read(hashes[height])
+                .unwrap()
+                .unwrap();
+            assert_eq!(filter.filter_hash, filter_hashes[height]);
+            assert_eq!(filter.filter_header, filter_headers[height]);
+            assert_eq!(filter.bytes, filter_payloads[height]);
+            assert_eq!(
+                reopened.txpos_meta_read_plan(height).read().unwrap(),
+                reopened.txpos_meta(height).unwrap()
+            );
+            let key = key_storage[height][0];
+            let candidates = reopened
+                .tx_index_lookup_plan(key.prefix())
+                .unwrap()
+                .unwrap()
+                .find_candidate_positions()
+                .unwrap();
+            assert!(candidates.contains(&super::TxCandidatePos::Persisted {
+                tx_num: key.tx_num().get(),
+                pos: pos_storage[height][0],
+            }));
+        }
+
         reopened.truncate_filters_to(40).unwrap();
         reopened.truncate_txpos_to(40).unwrap();
         reopened.truncate_txid_to(40).unwrap();
         drop(reopened);
 
         let verified_storage = super::PosixStorage::open(&dir).unwrap();
-        let (verified, _) =
+        let (mut verified, _) =
             super::HeaderStore::open_with_segment_limit(Box::new(verified_storage), network, 1024)
                 .unwrap();
         assert_eq!(verified.filter_count(), 40);
         assert_eq!(verified.txpos_count(), 40);
         assert_eq!(verified.txid_count(), 40);
+
+        let buffered_filters = [40usize, 41].map(|height| super::FilterRecord {
+            block_hash: hashes[height],
+            filter_hash: filter_hashes[height],
+            filter_header: filter_headers[height],
+            raw_filter: &filter_payloads[height],
+        });
+        verified.append_filters(&buffered_filters).unwrap();
+        assert_eq!(verified.persisted_filter_count(), 40);
+        for height in [39usize, 40, 41] {
+            let plan = verified.filter_read_plan(height);
+            let filter = plan.read(hashes[height]).unwrap().unwrap();
+            assert_eq!(filter.bytes, filter_payloads[height]);
+            assert!(plan.read(hashes[height + 1]).unwrap().is_none());
+        }
+
+        let buffered_txpos = [40usize, 41].map(|height| super::TxposBlockRecord {
+            block_hash: hashes[height],
+            positions: &pos_storage[height],
+        });
+        verified.append_txpos(&buffered_txpos).unwrap();
+        assert_eq!(verified.persisted_txpos_count(), 40);
+        for height in [39usize, 40, 41] {
+            let meta = verified.txpos_meta_read_plan(height).read().unwrap();
+            assert_eq!(meta.block_hash, hashes[height]);
+        }
+
+        let grid_bytes =
+            super::Storage::file_bytes(verified.storage(), super::FileId::TxidGrid).unwrap();
+        let grid_sector_count = usize::try_from(grid_bytes).unwrap() / super::SECTOR_SIZE;
+        let mut expected_grid = vec![super::Sector::ZERO; grid_sector_count];
+        super::Storage::read_sectors(
+            verified.storage(),
+            super::FileId::TxidGrid,
+            0,
+            &mut expected_grid,
+        )
+        .unwrap();
+        assert!(
+            expected_grid
+                .iter()
+                .any(|sector| *sector != super::Sector::ZERO)
+        );
+        let mut plan_grid = vec![super::Sector::ZERO; grid_sector_count];
+        super::Storage::index_sector_reader(verified.storage())
+            .txid_grid()
+            .read_sectors(0, &mut plan_grid)
+            .unwrap();
+        assert!(plan_grid == expected_grid);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

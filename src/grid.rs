@@ -1882,10 +1882,18 @@ impl ExternalGrid {
     ) -> Option<OwnedGridBlockReader> {
         assert!(!self.needs_recovery);
         let reader = storage.sector_reader(self.file)?;
-        Some(OwnedGridBlockReader {
+        Some(self.block_reader_with_sector_reader(reader))
+    }
+
+    pub(crate) fn block_reader_with_sector_reader(
+        &self,
+        reader: std::sync::Arc<dyn crate::storage::SectorReader>,
+    ) -> OwnedGridBlockReader {
+        assert!(!self.needs_recovery);
+        OwnedGridBlockReader {
             block_count_max: self.block_count_max,
             reader,
-        })
+        }
     }
 
     pub(crate) fn as_writer<'a>(
@@ -2875,6 +2883,10 @@ pub(crate) mod sim {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.0.block_sector_reader()
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
     }
 
     impl Storage for SimStorage {
@@ -3034,6 +3046,10 @@ pub(crate) mod sim {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
             std::sync::Arc::new(self.clone())
         }
     }
@@ -5340,6 +5356,10 @@ mod tests {
 
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
+            }
+
+            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+                self.inner.index_sector_reader()
             }
         }
 
