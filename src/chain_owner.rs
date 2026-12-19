@@ -1893,35 +1893,37 @@ mod tests {
             let position = handle.block_position(height).await.unwrap().unwrap();
             checked_blocks.push(check_block_at(block, position));
         }
-        let mut connects = std::collections::VecDeque::new();
-        for checked in checked_blocks {
-            let connect = handle
-                .start_call(|reply| super::ChainCommand::ConnectBlocks {
-                    first: Box::new(checked),
-                    rest: Vec::new(),
-                    reply,
-                })
-                .await
-                .unwrap();
-            connects.push_back(connect);
-        }
-
         let mut replies = vec![0_usize; blocks.len()];
-        while !connects.is_empty() {
+        let mut remaining = checked_blocks.into_iter().zip(&mut replies);
+        let mut connects = std::collections::VecDeque::with_capacity(super::CHAIN_COMMAND_CAPACITY);
+        while remaining.len() > 0 || !connects.is_empty() {
+            let available = super::CHAIN_COMMAND_CAPACITY - connects.len();
+            for (checked, count) in remaining.by_ref().take(available) {
+                let connect = handle
+                    .start_call(|reply| super::ChainCommand::ConnectBlocks {
+                        first: Box::new(checked),
+                        rest: Vec::new(),
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                connects.push_back((connect, count));
+            }
+
             let response = request().await;
             assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-            while let Some(connect) = connects.front_mut() {
+            while let Some((connect, count)) = connects.front_mut() {
                 match connect.try_recv() {
                     Ok(result) => {
                         result.unwrap();
                         connects.pop_front();
                     }
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        **count += 1;
+                        break;
+                    }
                     Err(error) => panic!("chain owner dropped a connect: {error}"),
                 }
-            }
-            if !connects.is_empty() {
-                replies[blocks.len() - connects.len()] += 1;
             }
         }
 
