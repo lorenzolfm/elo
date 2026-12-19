@@ -599,25 +599,22 @@ mod tests {
 
         let chunk = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
         let count = super::DECODE_QUEUE_HIGH_WATER_BYTES / chunk;
-        for _ in 0..count {
+        let remainder = super::DECODE_QUEUE_HIGH_WATER_BYTES % chunk;
+        assert!(remainder >= 1);
+        for bytes in std::iter::repeat_n(chunk, count).chain(std::iter::once(remainder)) {
             let job = make_job(
                 &chain,
                 2,
                 &b2,
                 crate::p2p_bounds::PeerId::new(2),
-                chunk,
+                bytes,
                 false,
             );
             pool.try_submit(job).unwrap();
         }
-        let overflow_non_priority = make_job(
-            &chain,
-            2,
-            &b2,
-            crate::p2p_bounds::PeerId::new(2),
-            chunk,
-            false,
-        );
+        assert_eq!(pool.in_flight_bytes(), super::DECODE_QUEUE_HIGH_WATER_BYTES);
+        let overflow_non_priority =
+            make_job(&chain, 2, &b2, crate::p2p_bounds::PeerId::new(2), 1, false);
         assert_eq!(
             pool.try_submit(overflow_non_priority),
             Err(super::DecodeQueueFull)
@@ -632,6 +629,10 @@ mod tests {
             true,
         );
         pool.try_submit(priority_job).unwrap();
-        assert!(pool.in_flight_bytes() <= super::DECODE_QUEUE_BYTES_MAX);
+        assert_eq!(pool.in_flight_bytes(), super::DECODE_QUEUE_BYTES_MAX);
+
+        let shared = std::sync::Arc::downgrade(&pool.shared);
+        drop(pool);
+        assert!(shared.upgrade().is_none());
     }
 }

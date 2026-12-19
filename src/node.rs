@@ -11160,6 +11160,133 @@ mod tests {
     }
 
     #[test]
+    fn async_pipeline_keeps_a_decode_job_free_for_the_oldest_block() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let blocks = mine_regtest_chain(
+                network.genesis(),
+                1,
+                crate::block_decode_pool::DECODE_QUEUE_BLOCKS_MAX,
+                906,
+            );
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = super::Node::new_with_handle(
+                chain.handle.clone(),
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new([16; 32], network, LoopbackOctetGroup::distinct()),
+                ),
+                DetRng(906),
+                &mode,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap();
+            node.set_decode_pause_gate(Some(
+                crate::block_decode_pool::DecodePauseGate::new_paused(),
+            ));
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let now = tokio::time::Instant::now().into_std();
+            let mut synced_chain = crate::chain::Chain::new(network);
+            let peers = [1, 2].map(crate::peer_manager::PeerId::new);
+            let mut receivers = Vec::new();
+            for (peer_id, address) in peers.into_iter().zip(["127.0.0.109", "127.0.0.110"]) {
+                let syncing = crate::net_processing::SyncingState::new(
+                    &synced_chain,
+                    crate::pow::chain_work_min(network),
+                    crate::headerssync::Salt::new([5, 6], 0),
+                    0,
+                );
+                let (syncing, _, _) = syncing.tick(&synced_chain, now, 1).unwrap();
+                let crate::net_processing::SyncingStateStep::Done(
+                    crate::net_processing::SyncingStateReceived::Synced(synced, _),
+                ) = syncing
+                    .receive_step(
+                        &mut synced_chain,
+                        None,
+                        &test_message(crate::protocol::HEADERS, &[0]),
+                        u64::from(blocks[0].header.time) + 10,
+                        now,
+                    )
+                    .unwrap()
+                else {
+                    panic!("expected synced");
+                };
+                receivers.push(insert_synthetic_peer(
+                    &mut node,
+                    peer_id,
+                    std::net::SocketAddr::new(address.parse().unwrap(), 18444),
+                    crate::peer_manager::PeerRole::OutboundFull,
+                    None,
+                    super::PeerSync::Synced(*synced),
+                ));
+                node.tick_peer(peer_id, &mut on_log).await.unwrap();
+            }
+            let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+            node.handle_peer_message(
+                peers[0],
+                test_message(crate::protocol::HEADERS, &encode_headers_payload(&headers)),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+
+            let oldest_peer = peers
+                .into_iter()
+                .find(|&peer| node.downloader.peer_in_flight_heights(peer).contains(&1))
+                .unwrap();
+            for peer in peers {
+                for height in node.downloader.peer_in_flight_heights(peer) {
+                    if height > 1 {
+                        let mut payload = Vec::new();
+                        blocks[height - 1].encode(&mut payload);
+                        node.handle_peer_message(
+                            peer,
+                            test_message(crate::protocol::BLOCK, &payload),
+                            &mut on_log,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                }
+            }
+            let jobs =
+                |node: &super::Node<'_, _, _>| node.decode_pool.as_ref().unwrap().in_flight_jobs();
+            assert_eq!(
+                jobs(&node),
+                crate::block_decode_pool::DECODE_QUEUE_HIGH_WATER_BLOCKS
+            );
+
+            let mut payload = Vec::new();
+            blocks[0].encode(&mut payload);
+            node.handle_peer_message(
+                oldest_peer,
+                test_message(crate::protocol::BLOCK, &payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                jobs(&node),
+                crate::block_decode_pool::DECODE_QUEUE_BLOCKS_MAX
+            );
+            assert_eq!(node.downloader.in_flight_count(), 0);
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
     fn async_pipeline_clean_shutdown_with_in_flight_decode_and_connect_jobs() {
         runtime().block_on(async {
             let network = crate::chainparams::Network::Regtest;
