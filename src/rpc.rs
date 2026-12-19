@@ -1470,23 +1470,22 @@ impl Server {
                 "Index is not enabled for filtertype basic",
             ));
         }
-        let stored = self
-            .chain
-            .read_filter_by_hash(hash)
+        let read_slot = self.index_read_slot().await;
+        self.chain
+            .read_filter_by_hash(hash, read_slot, block_filter_json)
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-            .map_err(index_error)?;
-        assert_eq!(stored.block_hash, hash);
-        Ok(crate::json::Value::Object(vec![
-            (
-                String::from("filter"),
-                crate::json::Value::String(hex_lower(stored.bytes())),
-            ),
-            (
-                String::from("header"),
-                crate::json::Value::String(stored.filter_header_display().to_string()),
-            ),
-        ]))
+            .map_err(index_error)
+    }
+
+    async fn index_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self
+            .block_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the block read semaphore is never closed");
+        std::sync::Arc::new(permit)
     }
 
     async fn get_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -1519,27 +1518,14 @@ impl Server {
                 "No such mempool transaction. Use --txindex or provide a block hash to enable blockchain transaction queries.",
             ));
         }
-        let indexed = self
-            .chain
-            .read_indexed_transaction(txid)
+        let read_slot = self.index_read_slot().await;
+        self.chain
+            .read_indexed_transaction(txid, read_slot, move |indexed| {
+                indexed_transaction_json(&indexed, verbosity)
+            })
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-            .map_err(index_error)?;
-        assert_eq!(indexed.stored.txid, txid);
-        let bytes = indexed.stored.bytes();
-        Ok(match verbosity {
-            Verbosity::Hex => crate::json::Value::String(hex_lower(bytes)),
-            Verbosity::Json => transaction_json(
-                &indexed.transaction,
-                bytes,
-                TransactionLocation {
-                    source: TransactionSource::Indexed,
-                    hash: indexed.stored.block_hash,
-                    time: indexed.block_time,
-                    confirmations: indexed.confirmations,
-                },
-            ),
-        })
+            .map_err(index_error)
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -1924,6 +1910,39 @@ fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::js
             crate::json::Value::unsigned(best_block_height),
         ),
     ])
+}
+
+fn block_filter_json(stored: crate::index::StoredFilter) -> crate::json::Value {
+    crate::json::Value::Object(vec![
+        (
+            String::from("filter"),
+            crate::json::Value::String(hex_lower(stored.bytes())),
+        ),
+        (
+            String::from("header"),
+            crate::json::Value::String(stored.filter_header_display().to_string()),
+        ),
+    ])
+}
+
+fn indexed_transaction_json(
+    indexed: &crate::chain::IndexedTransaction,
+    verbosity: Verbosity,
+) -> crate::json::Value {
+    let bytes = indexed.stored.bytes();
+    match verbosity {
+        Verbosity::Hex => crate::json::Value::String(hex_lower(bytes)),
+        Verbosity::Json => transaction_json(
+            &indexed.transaction,
+            bytes,
+            TransactionLocation {
+                source: TransactionSource::Indexed,
+                hash: indexed.stored.block_hash,
+                time: indexed.block_time,
+                confirmations: indexed.confirmations,
+            },
+        ),
+    }
 }
 
 fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
@@ -6128,6 +6147,10 @@ mod tests {
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             std::sync::Arc::new(self.clone())
         }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
     }
 
     fn connect_regtest_block_1(
@@ -7392,6 +7415,660 @@ mod tests {
         assert!(format!("{server_on:?}").contains("blockfilterindex: true"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone, Debug)]
+    struct IndexedGateState {
+        armed: bool,
+        in_flight: usize,
+        corrupt_once: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedIndexedStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        state: std::sync::Arc<(std::sync::Mutex<IndexedGateState>, std::sync::Condvar)>,
+    }
+
+    impl GatedIndexedStorage {
+        fn new() -> GatedIndexedStorage {
+            GatedIndexedStorage {
+                inner: crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                ),
+                state: std::sync::Arc::new((
+                    std::sync::Mutex::new(IndexedGateState {
+                        armed: false,
+                        in_flight: 0,
+                        corrupt_once: false,
+                    }),
+                    std::sync::Condvar::new(),
+                )),
+            }
+        }
+
+        fn arm(&self, corrupt_once: bool) {
+            let (lock, condvar) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            state.armed = true;
+            state.corrupt_once = corrupt_once;
+            condvar.notify_all();
+        }
+
+        fn wait_in_flight(&self, target: usize) {
+            let (lock, condvar) = &*self.state;
+            let (state, _) = condvar
+                .wait_timeout_while(lock.lock().unwrap(), READ_GATE_TIMEOUT, |s| {
+                    s.in_flight < target
+                })
+                .unwrap();
+            assert!(
+                state.in_flight >= target,
+                "expected {target} concurrent indexed reads, saw {}",
+                state.in_flight
+            );
+        }
+
+        fn release(&self) {
+            let (lock, condvar) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            state.armed = false;
+            condvar.notify_all();
+        }
+
+        fn maybe_gate(&self, file: crate::storage::FileId) -> bool {
+            if !matches!(
+                file,
+                crate::storage::FileId::FilterSegment(_) | crate::storage::FileId::TxidGrid
+            ) {
+                return false;
+            }
+            let (lock, condvar) = &*self.state;
+            let mut state = lock.lock().unwrap();
+            if !state.armed {
+                return false;
+            }
+            state.in_flight += 1;
+            condvar.notify_all();
+            let (mut state, _) = condvar
+                .wait_timeout_while(state, READ_GATE_TIMEOUT, |s| s.armed)
+                .unwrap();
+            assert!(!state.armed, "indexed read gate was never released");
+            state.in_flight -= 1;
+            let corrupt = state.corrupt_once;
+            if corrupt {
+                state.corrupt_once = false;
+            }
+            condvar.notify_all();
+            corrupt
+        }
+    }
+
+    impl crate::storage::Storage for GatedIndexedStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            let corrupt = self.maybe_gate(file);
+            self.inner.read_sectors(file, start_sector, out)?;
+            if corrupt && !out.is_empty() {
+                out[0].as_bytes_mut()[0] ^= 0xff;
+            }
+            Ok(())
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            self.inner.segment_reader()
+        }
+
+        fn index_storage(
+            &self,
+            name: crate::index::IndexName,
+        ) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.index_storage(name)
+        }
+    }
+
+    struct IndexedGateFixture {
+        gated: GatedIndexedStorage,
+        block_1: crate::block::Block,
+        indexes: crate::index::IndexConfig,
+        owner: crate::chain::ChainOwner,
+        handle: crate::chain::ChainHandle,
+        rt: tokio::runtime::Runtime,
+        server: std::rc::Rc<super::Server>,
+        auth: String,
+        expected_filter_hex: String,
+        expected_tx_hex: String,
+    }
+
+    fn open_indexed_gate(cookie_name: &str) -> IndexedGateFixture {
+        let regtest = crate::chainparams::Network::Regtest;
+        let gated = GatedIndexedStorage::new();
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(gated.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let (block_1, _) = connect_regtest_block_1(&mut chain, regtest);
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let indexes = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+        };
+        let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let expected_filter = rt.block_on(async {
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 1).await;
+            handle.flush().await.unwrap().unwrap();
+            handle.read_block_filter(1).await.unwrap().unwrap().unwrap()
+        });
+        let expected_filter_hex = super::hex_lower(expected_filter.bytes());
+        let mut coinbase_1_bytes = Vec::new();
+        crate::serialize::Encode::encode(coinbase_1, &mut coinbase_1_bytes);
+        let expected_tx_hex = super::hex_lower(&coinbase_1_bytes);
+
+        let path = temp_cookie(cookie_name);
+        let server = std::rc::Rc::new(
+            super::Server::start_with_handle(
+                handle.clone(),
+                path,
+                std::time::Instant::now(),
+                Vec::new,
+                || false,
+            )
+            .unwrap()
+            .with_indexes(indexes),
+        );
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        IndexedGateFixture {
+            gated,
+            block_1,
+            indexes,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        }
+    }
+
+    #[test]
+    fn cancelled_indexed_rpc_holds_its_read_slot_until_the_blocking_read_ends() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes: _,
+            owner,
+            handle: _,
+            rt,
+            server,
+            auth,
+            expected_filter_hex: _,
+            expected_tx_hex: _,
+        } = open_indexed_gate("indexed-cancel");
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let slots_max = super::BLOCK_READ_CONCURRENCY_MAX;
+        let bodies = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblockfilter","params":["{}"]}}"#,
+                crate::chain::hash_display(block_1.header.hash())
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getrawtransaction","params":["{}",false]}}"#,
+                crate::chain::hash_display(coinbase_1.txid())
+            ),
+        ];
+        rt.block_on(async {
+            for body in bodies {
+                gated.arm(false);
+                let mut request = Box::pin(server.answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: body.as_bytes(),
+                }));
+                let gate_waiter = gated.clone();
+                let mut blocked =
+                    tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1));
+                std::future::poll_fn(|context| {
+                    assert!(request.as_mut().poll(context).is_pending());
+                    std::pin::Pin::new(&mut blocked).poll(context)
+                })
+                .await
+                .unwrap();
+                assert_eq!(server.block_reads.available_permits(), slots_max - 1);
+                drop(request);
+                assert_eq!(server.block_reads.available_permits(), slots_max - 1);
+
+                gated.release();
+                let all_slots = server
+                    .block_reads
+                    .acquire_many(u32::try_from(slots_max).unwrap());
+                let all_slots = tokio::time::timeout(READ_GATE_TIMEOUT, all_slots)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(all_slots);
+            }
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn indexed_rpcs_do_not_block_chain_owner_and_run_up_to_max_concurrency() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes: _,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        } = open_indexed_gate("indexed-concurrency");
+        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
+
+        gated.arm(false);
+
+        rt.block_on(async {
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let filter_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+                    );
+                    let tx_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":2,"method":"getrawtransaction","params":["{cb_txid}",false]}}"#
+                    );
+                    let mut tasks = Vec::new();
+                    for idx in 0..super::BLOCK_READ_CONCURRENCY_MAX {
+                        let body = if idx % 2 == 0 {
+                            filter_body.clone()
+                        } else {
+                            tx_body.clone()
+                        };
+                        let auth_clone = auth.clone();
+                        let server_clone = std::rc::Rc::clone(&server);
+                        tasks.push(tokio::task::spawn_local(async move {
+                            server_clone
+                                .answer(crate::http::Request {
+                                    method: "POST",
+                                    target: "/",
+                                    authorization: Some(&auth_clone),
+                                    body: body.as_bytes(),
+                                })
+                                .await
+                        }));
+                    }
+
+                    let gate_waiter = gated.clone();
+                    tokio::task::spawn_blocking(move || {
+                        gate_waiter.wait_in_flight(super::BLOCK_READ_CONCURRENCY_MAX);
+                    })
+                    .await
+                    .unwrap();
+
+                    let hash_from_owner = handle.block_hash(1).await.unwrap();
+                    assert_eq!(hash_from_owner, Some(block_1.header.hash()));
+
+                    let hash_rpc = server
+                        .answer(crate::http::Request {
+                            method: "POST",
+                            target: "/",
+                            authorization: Some(&auth),
+                            body: br#"{"jsonrpc":"2.0","id":3,"method":"getblockhash","params":[1]}"#,
+                        })
+                        .await;
+                    assert_eq!(
+                        field(&ok_json(hash_rpc), "result").as_str(),
+                        Some(block1_hash.as_str())
+                    );
+
+                    gated.release();
+
+                    for (idx, task) in tasks.into_iter().enumerate() {
+                        let response = task.await.unwrap();
+                        let json = ok_json(response);
+                        if idx % 2 == 0 {
+                            assert_eq!(
+                                field(field(&json, "result"), "filter").as_str(),
+                                Some(expected_filter_hex.as_str())
+                            );
+                        } else {
+                            assert_eq!(
+                                field(&json, "result").as_str(),
+                                Some(expected_tx_hex.as_str())
+                            );
+                        }
+                    }
+                })
+                .await;
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn indexed_rpcs_retry_once_on_stale_epoch_and_surface_real_corruption() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        } = open_indexed_gate("indexed-retry");
+        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
+
+        let build_coinbase = |height: usize, tag: &[u8]| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(tag);
+            crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let make_block = |prev: bitcoin_hashes::sha256d::Hash,
+                          time: u32,
+                          coinbase: crate::transaction::Transaction| {
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev,
+                merkle_root: coinbase.txid().to_byte_array(),
+                time,
+                ..block_1.header
+            });
+            let block = crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            };
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(&block, &mut raw);
+            (header, raw)
+        };
+
+        let (header_2a, raw_2a) = make_block(
+            block_1.header.hash(),
+            block_1.header.time + 10,
+            build_coinbase(2, &[0x03, 0x04]),
+        );
+        let (header_2b, raw_2b) = make_block(
+            block_1.header.hash(),
+            block_1.header.time + 12,
+            build_coinbase(2, &[0x05, 0x06]),
+        );
+        let (header_3b, raw_3b) = make_block(
+            header_2b.hash(),
+            header_2b.time + 10,
+            build_coinbase(3, &[0x07, 0x08]),
+        );
+
+        rt.block_on(async {
+            let local = tokio::task::LocalSet::new();
+            local
+                .run_until(async {
+                    let mut index_runner =
+                        crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                            .await
+                            .unwrap();
+
+                    gated.arm(true);
+                    let tx_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{cb_txid}",false]}}"#
+                    );
+                    let tx_auth = auth.clone();
+                    let tx_server = std::rc::Rc::clone(&server);
+                    let tx_task = tokio::task::spawn_local(async move {
+                        tx_server
+                            .answer(crate::http::Request {
+                                method: "POST",
+                                target: "/",
+                                authorization: Some(&tx_auth),
+                                body: tx_body.as_bytes(),
+                            })
+                            .await
+                    });
+                    let gate_waiter = gated.clone();
+                    tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1))
+                        .await
+                        .unwrap();
+
+                    handle
+                        .extend_headers(
+                            crate::fixtures::headers_batch(&[header_2a]),
+                            crate::fixtures::CLOCK,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let pos_2a = handle
+                        .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let checked_2a =
+                        crate::block::CheckedBlock::decode_raw(pos_2a, &raw_2a).unwrap();
+                    handle
+                        .connect_blocks(checked_2a, Vec::new())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    index_runner.run_all_to_height(indexes, 2).await;
+                    handle.flush().await.unwrap().unwrap();
+
+                    gated.release();
+                    let tx_response = tx_task.await.unwrap();
+                    assert_eq!(
+                        field(&ok_json(tx_response), "result").as_str(),
+                        Some(expected_tx_hex.as_str())
+                    );
+
+                    gated.arm(true);
+                    let reorg_filter_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":2,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+                    );
+                    let reorg_filter_auth = auth.clone();
+                    let reorg_filter_server = std::rc::Rc::clone(&server);
+                    let reorg_filter_task = tokio::task::spawn_local(async move {
+                        reorg_filter_server
+                            .answer(crate::http::Request {
+                                method: "POST",
+                                target: "/",
+                                authorization: Some(&reorg_filter_auth),
+                                body: reorg_filter_body.as_bytes(),
+                            })
+                            .await
+                    });
+                    let gate_waiter = gated.clone();
+                    tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1))
+                        .await
+                        .unwrap();
+
+                    handle
+                        .extend_on_locator(
+                            crate::fixtures::headers_batch(&[header_2b, header_3b]),
+                            crate::fixtures::CLOCK,
+                            crate::pow::Work::ZERO,
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let pos_2b = handle
+                        .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let pos_3b = handle
+                        .block_position(std::num::NonZeroUsize::new(3).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let checked_2b =
+                        crate::block::CheckedBlock::decode_raw(pos_2b, &raw_2b).unwrap();
+                    let checked_3b =
+                        crate::block::CheckedBlock::decode_raw(pos_3b, &raw_3b).unwrap();
+                    handle
+                        .connect_blocks(checked_2b, vec![checked_3b])
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    index_runner.run_all_to_height(indexes, 3).await;
+                    handle.flush().await.unwrap().unwrap();
+
+                    gated.release();
+                    let reorg_filter_response = reorg_filter_task.await.unwrap();
+                    assert_eq!(
+                        field(field(&ok_json(reorg_filter_response), "result"), "filter").as_str(),
+                        Some(expected_filter_hex.as_str())
+                    );
+
+                    for body in [
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+                        ),
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"method":"getrawtransaction","params":["{cb_txid}",false]}}"#
+                        ),
+                    ] {
+                        gated.arm(true);
+                        let corrupt_auth = auth.clone();
+                        let corrupt_server = std::rc::Rc::clone(&server);
+                        let corrupt_task = tokio::task::spawn_local(async move {
+                            corrupt_server
+                                .answer(crate::http::Request {
+                                    method: "POST",
+                                    target: "/",
+                                    authorization: Some(&corrupt_auth),
+                                    body: body.as_bytes(),
+                                })
+                                .await
+                        });
+                        let gate_waiter = gated.clone();
+                        tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1))
+                            .await
+                            .unwrap();
+                        gated.release();
+                        let corrupt_json = ok_json(corrupt_task.await.unwrap());
+                        let error = field(&corrupt_json, "error");
+                        assert_eq!(
+                            field(error, "code").as_i64(),
+                            Some(super::RPC_INTERNAL_ERROR)
+                        );
+                        let message = field(error, "message").as_str().unwrap();
+                        assert!(message.contains("corrupt"), "{message}");
+                    }
+
+                    let clean_filter = server
+                        .answer(crate::http::Request {
+                            method: "POST",
+                            target: "/",
+                            authorization: Some(&auth),
+                            body: format!(
+                                r#"{{"jsonrpc":"2.0","id":4,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+                            )
+                            .as_bytes(),
+                        })
+                        .await;
+                    assert_eq!(
+                        field(field(&ok_json(clean_filter), "result"), "filter").as_str(),
+                        Some(expected_filter_hex.as_str())
+                    );
+                })
+                .await;
+            owner.shutdown().await.unwrap();
+        });
     }
 
     #[test]

@@ -166,6 +166,12 @@ pub(crate) enum ReadIndexError {
     Index(crate::index::IndexError),
 }
 
+impl From<crate::index::IndexError> for ReadIndexError {
+    fn from(error: crate::index::IndexError) -> ReadIndexError {
+        ReadIndexError::Index(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct IndexedTransaction {
     pub(crate) stored: crate::index::StoredTransaction,
@@ -2421,10 +2427,36 @@ impl ChainInner {
         }
     }
 
-    pub(crate) fn read_filter_by_hash(
+    pub(crate) fn filter_read_epoch(&self) -> Option<crate::storage::FilterReadEpoch> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        Some(lock_header_store(store).filter_read_epoch())
+    }
+
+    pub(crate) fn filter_read_plan_by_height(&self, height: usize) -> Option<FilterReadPlan> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let store = lock_header_store(store);
+        if height > self.connected_height() || height >= store.filter_count() {
+            return None;
+        }
+        let expected_hash = self.header_at(height).hash();
+        let epoch = store.filter_read_epoch();
+        let plan = store.filter_read_plan(height);
+        Some(FilterReadPlan {
+            height,
+            expected_hash,
+            epoch,
+            plan,
+        })
+    }
+
+    pub(crate) fn filter_read_plan_by_hash(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<crate::index::StoredFilter, ReadIndexError> {
+    ) -> Result<FilterReadPlan, ReadIndexError> {
         if self.is_commit_in_flight() {
             return Err(ReadIndexError::CommitInFlight);
         }
@@ -2434,12 +2466,21 @@ impl ChainInner {
         if height > self.connected_height() {
             return Err(ReadIndexError::BlockNotConnected);
         }
-        let filter = self
-            .read_block_filter(height)
-            .map_err(ReadIndexError::Index)?
-            .ok_or(ReadIndexError::FilterNotFound)?;
-        assert_eq!(filter.block_hash, hash);
-        Ok(filter)
+        let StoreState::Persistent(store) = &self.store else {
+            return Err(ReadIndexError::FilterNotFound);
+        };
+        let store = lock_header_store(store);
+        if height >= store.filter_count() {
+            return Err(ReadIndexError::FilterNotFound);
+        }
+        let epoch = store.filter_read_epoch();
+        let plan = store.filter_read_plan(height);
+        Ok(FilterReadPlan {
+            height,
+            expected_hash: hash,
+            epoch,
+            plan,
+        })
     }
 
     pub(crate) fn filter_height(&self) -> Option<usize> {
@@ -2450,6 +2491,7 @@ impl ChainInner {
         self.active_index_height(tip.height, tip.block_hash)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_block_filter(
         &self,
         height: usize,
@@ -2515,26 +2557,111 @@ impl ChainInner {
         self.active_index_height(tip.height, tip.block_hash)
     }
 
-    pub(crate) fn read_indexed_transaction(
+    pub(crate) fn tx_index_read_epoch(&self) -> Option<crate::storage::TxIndexReadEpoch> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        Some(lock_header_store(store).tx_index_read_epoch())
+    }
+
+    pub(crate) fn tx_index_lookup_plan(
         &self,
-        txid: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<IndexedTransaction, ReadIndexError> {
+        target_txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<TxIndexLookupPlan, ReadIndexError> {
         if self.is_commit_in_flight() {
             return Err(ReadIndexError::CommitInFlight);
         }
-        let (stored, transaction) = self
-            .lookup_transaction(txid)
-            .map_err(ReadIndexError::Index)?
-            .ok_or(ReadIndexError::TransactionNotFound)?;
-        assert_eq!(stored.txid, txid);
-        let header = self.header_at(stored.block_height);
-        assert_eq!(header.hash(), stored.block_hash);
-        Ok(IndexedTransaction {
-            confirmations: self.confirmations(stored.block_height),
-            block_time: header.time,
-            stored,
-            transaction,
-        })
+        let StoreState::Persistent(store) = &self.store else {
+            return Err(ReadIndexError::TransactionNotFound);
+        };
+        let txid = target_txid.as_byte_array();
+        let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
+        prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
+        let store = lock_header_store(store);
+        let plan = match store.tx_index_lookup_plan(prefix) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return Err(ReadIndexError::TransactionNotFound),
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(ReadIndexError::Index(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                )));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(ReadIndexError::Index(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxid,
+                )));
+            }
+        };
+        Ok(TxIndexLookupPlan { plan })
+    }
+
+    pub(crate) fn resolve_tx_candidates(
+        &self,
+        epoch: crate::storage::TxIndexReadEpoch,
+        candidates: &[crate::storage::TxCandidatePos],
+    ) -> Result<TxCandidatesResolution, ReadIndexError> {
+        if self.is_commit_in_flight() {
+            return Err(ReadIndexError::CommitInFlight);
+        }
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(TxCandidatesResolution::Ready(Vec::new()));
+        };
+        let store = lock_header_store(store);
+        if store.tx_index_read_epoch() != epoch {
+            return Ok(TxCandidatesResolution::Stale);
+        }
+        let connected_height = self.connected_height();
+        let txpos_count = store.txpos_count();
+        let mut resolved = Vec::with_capacity(candidates.len());
+        for &candidate in candidates {
+            let (tx_num, pos) = match candidate {
+                crate::storage::TxCandidatePos::Persisted { tx_num, pos } => (tx_num, pos),
+                crate::storage::TxCandidatePos::Buffered { tx_num } => {
+                    let pos = match store.buffered_tx_pos(tx_num) {
+                        Ok(pos) => pos,
+                        Err(crate::storage::ReadBlockError::Io(error)) => {
+                            return Err(ReadIndexError::Index(crate::index::IndexError::new(
+                                crate::index::IndexErrorKind::Storage(error),
+                            )));
+                        }
+                        Err(crate::storage::ReadBlockError::Corrupt) => {
+                            return Err(ReadIndexError::Index(crate::index::IndexError::new(
+                                crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                            )));
+                        }
+                    };
+                    (tx_num, pos)
+                }
+            };
+            let height = usize::try_from(pos.block_height).expect("block height fits in usize");
+            assert!(height < txpos_count);
+            if height > connected_height {
+                continue;
+            }
+            let header = self.header_at(height);
+            let expected_hash = header.hash();
+            let block_time = header.time;
+            let confirmations = self.confirmations(height);
+            let txpos_meta_plan = store.txpos_meta_read_plan(height);
+            let block_source = match std::num::NonZeroUsize::new(height) {
+                None => BlockReadSource::Genesis(self.network()),
+                Some(height_nz) => {
+                    assert_eq!(store.staged_blocks_height(), connected_height);
+                    BlockReadSource::Stored(store.block_read_plan(height_nz))
+                }
+            };
+            resolved.push(ResolvedTxCandidate {
+                tx_num,
+                pos,
+                height,
+                expected_hash,
+                block_time,
+                confirmations,
+                txpos_meta_plan,
+                block_source,
+            });
+        }
+        Ok(TxCandidatesResolution::Ready(resolved))
     }
 
     pub(crate) fn lookup_transaction(
@@ -4602,6 +4729,200 @@ impl BlockReadPlan {
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub(crate) struct FilterReadPlan {
+    height: usize,
+    expected_hash: bitcoin_hashes::sha256d::Hash,
+    epoch: crate::storage::FilterReadEpoch,
+    plan: crate::storage::StoredFilterReadPlan,
+}
+
+impl FilterReadPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::FilterReadEpoch {
+        self.epoch
+    }
+
+    pub(crate) fn read(
+        &self,
+    ) -> Result<Option<crate::index::StoredFilter>, crate::index::IndexError> {
+        let data = match self.plan.read(*self.expected_hash.as_byte_array()) {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(None),
+            Err(crate::storage::StoredFilterReadError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::StoredFilterReadError::CorruptMeta) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilterMeta {
+                        height: self.height,
+                    },
+                ));
+            }
+            Err(crate::storage::StoredFilterReadError::CorruptPayload) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptFilter {
+                        height: self.height,
+                    },
+                ));
+            }
+        };
+        Ok(Some(crate::index::StoredFilter {
+            block_hash: self.expected_hash,
+            filter_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(data.filter_hash),
+            filter_header: bitcoin_hashes::sha256d::Hash::from_byte_array(data.filter_header),
+            bytes: data.bytes,
+        }))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct TxIndexLookupPlan {
+    plan: crate::storage::StoredTxIndexLookupPlan,
+}
+
+impl TxIndexLookupPlan {
+    pub(crate) fn epoch(&self) -> crate::storage::TxIndexReadEpoch {
+        self.plan.epoch()
+    }
+
+    pub(crate) fn find_candidates(
+        &self,
+    ) -> Result<Vec<crate::storage::TxCandidatePos>, crate::index::IndexError> {
+        self.plan
+            .find_candidate_positions()
+            .map_err(|error| match error {
+                crate::storage::TxCandidateLookupError::Io(error) => {
+                    crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error))
+                }
+                crate::storage::TxCandidateLookupError::CorruptTxid => {
+                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid)
+                }
+                crate::storage::TxCandidateLookupError::CorruptTxpos { tx_num } => {
+                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
+                        tx_num,
+                    })
+                }
+            })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ResolvedTxCandidate {
+    tx_num: u64,
+    pos: crate::txindex::TxPos,
+    height: usize,
+    expected_hash: bitcoin_hashes::sha256d::Hash,
+    block_time: u32,
+    confirmations: std::num::NonZeroU64,
+    txpos_meta_plan: crate::storage::StoredTxposMetaReadPlan,
+    block_source: BlockReadSource,
+}
+
+#[derive(Debug)]
+pub(crate) enum TxCandidatesResolution {
+    Stale,
+    Ready(Vec<ResolvedTxCandidate>),
+}
+
+pub(crate) fn resolve_and_verify_tx_candidates(
+    target_txid: bitcoin_hashes::sha256d::Hash,
+    candidates: &[ResolvedTxCandidate],
+) -> Result<Option<IndexedTransaction>, crate::index::IndexError> {
+    for candidate in candidates {
+        let txpos_meta = match candidate.txpos_meta_plan.read() {
+            Ok(meta) => meta,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptTxposMeta {
+                        height: candidate.height,
+                    },
+                ));
+            }
+        };
+        if candidate.tx_num >= txpos_meta.end_tx_num {
+            return Err(crate::index::IndexError::new(
+                crate::index::IndexErrorKind::CorruptTxpos {
+                    tx_num: candidate.tx_num,
+                },
+            ));
+        }
+        if txpos_meta.block_hash != *candidate.expected_hash.as_byte_array() {
+            continue;
+        }
+        let raw_tx = match &candidate.block_source {
+            BlockReadSource::Genesis(network) => {
+                let genesis = network.genesis_block_bytes();
+                let start = usize::try_from(candidate.pos.offset).expect("offset fits in usize");
+                let end = start
+                    .checked_add(usize::try_from(candidate.pos.len).expect("len fits in usize"));
+                let Some(slice) = end.and_then(|end| genesis.get(start..end)) else {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxpos {
+                            tx_num: candidate.tx_num,
+                        },
+                    ));
+                };
+                slice.to_vec()
+            }
+            BlockReadSource::Stored(plan) => {
+                match plan.read_part(candidate.pos.offset, candidate.pos.len) {
+                    Ok(bytes) => bytes,
+                    Err(crate::storage::ReadBlockError::Io(error)) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::Storage(error),
+                        ));
+                    }
+                    Err(crate::storage::ReadBlockError::Corrupt) => {
+                        return Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::CorruptBlock {
+                                height: candidate.height,
+                            },
+                        ));
+                    }
+                }
+            }
+        };
+        let mut slice = raw_tx.as_slice();
+        let Ok(tx) =
+            <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut slice)
+        else {
+            return Err(crate::index::IndexError::new(
+                crate::index::IndexErrorKind::CorruptBlock {
+                    height: candidate.height,
+                },
+            ));
+        };
+        if !slice.is_empty() {
+            return Err(crate::index::IndexError::new(
+                crate::index::IndexErrorKind::CorruptBlock {
+                    height: candidate.height,
+                },
+            ));
+        }
+        if tx.txid() == target_txid {
+            return Ok(Some(IndexedTransaction {
+                stored: crate::index::StoredTransaction {
+                    txid: target_txid,
+                    block_hash: candidate.expected_hash,
+                    block_height: candidate.height,
+                    bytes: raw_tx,
+                },
+                transaction: tx,
+                confirmations: candidate.confirmations,
+                block_time: candidate.block_time,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 fn header_at<'a>(
@@ -9119,6 +9440,10 @@ mod tests {
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            std::sync::Arc::new(self.clone())
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
             std::sync::Arc::new(self.clone())
         }
     }
