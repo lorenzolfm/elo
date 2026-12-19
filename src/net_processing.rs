@@ -851,7 +851,10 @@ impl PendingSyncedStateCommit {
         reorg: &mut dyn BlockReorg,
         completed: crate::chain::CompletedStoreCommit,
     ) -> Result<(SyncedState, SyncedReceived), PeerError> {
-        let mut synced_chain = SyncedChainRef { chain, reorg };
+        let mut synced_chain = ChainWithOptionalBlocks {
+            chain,
+            reorg: Some(reorg),
+        };
         let next = match self.kind {
             SyncedCommitKind::Answer { token } => {
                 let committed = synced_chain
@@ -932,11 +935,6 @@ pub(crate) struct SyncedState {
 
 pub(crate) trait BlockReorg {
     fn reorg(&mut self, fork_height: usize, connected_height: usize);
-}
-
-struct SyncedChainRef<'a, 'b, C> {
-    chain: &'a mut C,
-    reorg: &'b mut dyn BlockReorg,
 }
 
 struct ChainWithOptionalBlocks<'a, 'b, C> {
@@ -1170,28 +1168,16 @@ impl Progress {
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
-        let chain_id = snapshot.chain_id();
-        let tip = snapshot.tip();
-        let utxo = snapshot.utxo();
-        let forest = snapshot.forest();
-        let blocks_connected = snapshot.blocks_connected();
-        assert!(utxo.height() <= tip.height());
-        assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
-        assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-        assert_eq!(forest.flushes_total == 0, forest.flush_bytes_total == 0);
-        if utxo.height() == 0 {
-            assert_eq!(forest.nursery_bytes, 0);
-        }
-        Progress {
-            chain_id,
-            tip,
+        Progress::new(
+            snapshot.chain_id(),
+            snapshot.tip(),
             low_work_download,
-            utxo,
-            forest,
-            blocks_connected,
+            snapshot.utxo(),
+            snapshot.forest(),
+            snapshot.blocks_connected(),
             blocks_in_flight,
             peer_stall,
-        }
+        )
     }
 
     pub(crate) fn from_chain(
@@ -1216,11 +1202,32 @@ impl Progress {
         blocks_in_flight: usize,
         peer_stall: Option<TrackedStall>,
     ) -> Progress {
-        let chain_id = chain.id();
-        let tip = chain.tip();
-        let utxo = chain.utxo_summary();
-        let forest = chain.forest_metrics();
-        let blocks_connected = chain.blocks_connected();
+        Progress::new(
+            chain.id(),
+            chain.tip(),
+            low_work_download,
+            chain.utxo_summary(),
+            chain.forest_metrics(),
+            chain.blocks_connected(),
+            blocks_in_flight,
+            peer_stall,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per field of Progress"
+    )]
+    fn new(
+        chain_id: crate::chain::ChainId,
+        tip: crate::chain::Tip,
+        low_work_download: Option<LowWorkDownload>,
+        utxo: crate::utxo::UtxoSummary,
+        forest: crate::utxo::UtxoForestMetrics,
+        blocks_connected: u64,
+        blocks_in_flight: usize,
+        peer_stall: Option<TrackedStall>,
+    ) -> Progress {
         assert!(utxo.height() <= tip.height());
         assert!(blocks_connected >= u64::try_from(utxo.height()).expect("usize fits in u64"));
         assert!(blocks_in_flight <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
@@ -1433,24 +1440,6 @@ type BlockRequestTick = (
     Option<StallWarning>,
 );
 
-impl<C: crate::chain::ChainAccess> SyncedChainRef<'_, '_, C> {
-    fn chain(&self) -> &C {
-        self.chain
-    }
-
-    fn apply_reorg(&mut self, fork_height: usize) {
-        let connected_height = self.chain.connected_height();
-        assert!(connected_height <= fork_height);
-        self.reorg.reorg(fork_height, connected_height);
-    }
-
-    fn apply_reorg_if_needed(&mut self, extended: &crate::chain::Extended) {
-        if let crate::chain::Extended::Reorged { fork_height, .. } = *extended {
-            self.apply_reorg(fork_height);
-        }
-    }
-}
-
 impl<C: crate::chain::ChainAccess> ChainWithOptionalBlocks<'_, '_, C> {
     fn apply_reorg(&mut self, fork_height: usize) {
         if let Some(reorg) = self.reorg.as_deref_mut() {
@@ -1600,76 +1589,6 @@ impl ChainStore for crate::chain::ChainInner {
 
 impl<C: crate::chain::ChainAccess + ChainStore<Chain = C>> ChainStore
     for ChainWithOptionalBlocks<'_, '_, C>
-{
-    type Chain = C;
-
-    fn chain(&self) -> &C {
-        self.chain
-    }
-
-    fn prepare_extend_on_locator(
-        &mut self,
-        headers: crate::protocol::Headers,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<Option<crate::chain::ExtendStep>, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_on_locator(headers, clock, work_min)?;
-        if let Some(crate::chain::ExtendStep::Done(extended)) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn prepare_extend_branch(
-        &mut self,
-        branch: crate::chain::Branch,
-        headers: crate::protocol::Headers,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_branch(branch, headers, clock, work_min)?;
-        if let crate::chain::ExtendStep::Done(extended) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn prepare_extend_low_work_branch(
-        &mut self,
-        start: crate::chain::SyncStart,
-        headers: Vec<crate::block::BlockHeader>,
-        full: bool,
-        clock: u64,
-        work_min: crate::pow::Work,
-    ) -> Result<crate::chain::ExtendStep, crate::chain::ExtendError> {
-        let step = self
-            .chain
-            .prepare_extend_low_work_branch(start, headers, full, clock, work_min)?;
-        if let crate::chain::ExtendStep::Done(extended) = &step {
-            self.apply_reorg_if_needed(extended);
-        }
-        Ok(step)
-    }
-
-    fn finish_extended(
-        &mut self,
-        token: crate::chain::PendingCommitToken<crate::chain::CommittedExtended>,
-        completed: crate::chain::CompletedStoreCommit,
-    ) -> Result<crate::chain::CommittedExtended, crate::chain::ExtendError> {
-        let committed = self.chain.finish_header_commit(token, completed)?;
-        if let crate::chain::CommittedExtended::Reorged { fork_height, .. } = committed {
-            self.apply_reorg(fork_height);
-        }
-        Ok(committed)
-    }
-}
-
-impl<C: crate::chain::ChainAccess + ChainStore<Chain = C>> ChainStore
-    for SyncedChainRef<'_, '_, C>
 {
     type Chain = C;
 
@@ -2243,7 +2162,10 @@ impl SyncedState {
             mut branch_tip,
             mut chain_sync,
         } = self;
-        let mut synced_chain = SyncedChainRef { chain, reorg };
+        let mut synced_chain = ChainWithOptionalBlocks {
+            chain,
+            reorg: Some(reorg),
+        };
         let next = match sync {
             PostSyncState::Outstanding {
                 download,
