@@ -969,81 +969,26 @@ impl KeyPair {
     }
 }
 
-pub(crate) struct Bip324Cipher {
+pub(crate) struct Bip324SendCipher {
     send_l: FsChaCha20,
-    recv_l: FsChaCha20,
     send_p: FsChaCha20Poly1305,
-    recv_p: FsChaCha20Poly1305,
-    recv_state: RecvState,
     session_id: [u8; SESSION_ID_LEN],
     send_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
-    recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
 }
 
-impl std::fmt::Debug for Bip324Cipher {
+impl std::fmt::Debug for Bip324SendCipher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Bip324Cipher").finish_non_exhaustive()
+        f.debug_struct("Bip324SendCipher").finish_non_exhaustive()
     }
 }
 
-impl Bip324Cipher {
-    pub(crate) fn from_shared_secret(
-        shared_secret: &[u8; KEY_LEN],
-        network: crate::chainparams::Network,
-        role: Role,
-    ) -> Self {
-        let keys = SessionKeys::derive(shared_secret, network);
-        Self::from_session_keys(&keys, role)
-    }
-
-    pub(crate) fn from_session_keys(keys: &SessionKeys, role: Role) -> Self {
-        let (
-            send_l_key,
-            send_p_key,
-            recv_l_key,
-            recv_p_key,
-            send_garbage_terminator,
-            recv_garbage_terminator,
-        ) = match role {
-            Role::Initiator => (
-                &keys.initiator_l,
-                &keys.initiator_p,
-                &keys.responder_l,
-                &keys.responder_p,
-                keys.initiator_garbage_terminator,
-                keys.responder_garbage_terminator,
-            ),
-            Role::Responder => (
-                &keys.responder_l,
-                &keys.responder_p,
-                &keys.initiator_l,
-                &keys.initiator_p,
-                keys.responder_garbage_terminator,
-                keys.initiator_garbage_terminator,
-            ),
-        };
-        Self {
-            send_l: FsChaCha20::new(send_l_key, REKEY_INTERVAL),
-            recv_l: FsChaCha20::new(recv_l_key, REKEY_INTERVAL),
-            send_p: FsChaCha20Poly1305::new(send_p_key, REKEY_INTERVAL),
-            recv_p: FsChaCha20Poly1305::new(recv_p_key, REKEY_INTERVAL),
-            recv_state: RecvState::AwaitingLength,
-            session_id: keys.session_id,
-            send_garbage_terminator,
-            recv_garbage_terminator,
-        }
-    }
-
+impl Bip324SendCipher {
     pub(crate) fn session_id(&self) -> &[u8; SESSION_ID_LEN] {
         &self.session_id
     }
 
     pub(crate) fn send_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
         &self.send_garbage_terminator
-    }
-
-    pub(crate) fn recv_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
-        &self.recv_garbage_terminator
     }
 
     pub(crate) fn encrypt(
@@ -1084,6 +1029,25 @@ impl Bip324Cipher {
         assert_eq!(self.send_l.chunk_counter, self.send_p.packet_counter);
         assert_eq!(self.send_l.rekey_counter, self.send_p.rekey_counter);
         Ok(())
+    }
+}
+
+pub(crate) struct Bip324RecvCipher {
+    recv_l: FsChaCha20,
+    recv_p: FsChaCha20Poly1305,
+    recv_state: RecvState,
+    recv_garbage_terminator: [u8; GARBAGE_TERMINATOR_LEN],
+}
+
+impl std::fmt::Debug for Bip324RecvCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bip324RecvCipher").finish_non_exhaustive()
+    }
+}
+
+impl Bip324RecvCipher {
+    pub(crate) fn recv_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
+        &self.recv_garbage_terminator
     }
 
     pub(crate) fn decrypt_length(&mut self, input: &[u8; LENGTH_LEN]) -> usize {
@@ -1146,6 +1110,121 @@ impl Bip324Cipher {
         } else {
             PacketKind::Genuine
         })
+    }
+}
+
+pub(crate) struct Bip324Cipher {
+    send: Bip324SendCipher,
+    recv: Bip324RecvCipher,
+}
+
+impl std::fmt::Debug for Bip324Cipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bip324Cipher").finish_non_exhaustive()
+    }
+}
+
+impl Bip324Cipher {
+    pub(crate) fn from_shared_secret(
+        shared_secret: &[u8; KEY_LEN],
+        network: crate::chainparams::Network,
+        role: Role,
+    ) -> Self {
+        let keys = SessionKeys::derive(shared_secret, network);
+        Self::from_session_keys(&keys, role)
+    }
+
+    pub(crate) fn from_session_keys(keys: &SessionKeys, role: Role) -> Self {
+        let (
+            send_l_key,
+            send_p_key,
+            recv_l_key,
+            recv_p_key,
+            send_garbage_terminator,
+            recv_garbage_terminator,
+        ) = match role {
+            Role::Initiator => (
+                &keys.initiator_l,
+                &keys.initiator_p,
+                &keys.responder_l,
+                &keys.responder_p,
+                keys.initiator_garbage_terminator,
+                keys.responder_garbage_terminator,
+            ),
+            Role::Responder => (
+                &keys.responder_l,
+                &keys.responder_p,
+                &keys.initiator_l,
+                &keys.initiator_p,
+                keys.responder_garbage_terminator,
+                keys.initiator_garbage_terminator,
+            ),
+        };
+        Self {
+            send: Bip324SendCipher {
+                send_l: FsChaCha20::new(send_l_key, REKEY_INTERVAL),
+                send_p: FsChaCha20Poly1305::new(send_p_key, REKEY_INTERVAL),
+                session_id: keys.session_id,
+                send_garbage_terminator,
+            },
+            recv: Bip324RecvCipher {
+                recv_l: FsChaCha20::new(recv_l_key, REKEY_INTERVAL),
+                recv_p: FsChaCha20Poly1305::new(recv_p_key, REKEY_INTERVAL),
+                recv_state: RecvState::AwaitingLength,
+                recv_garbage_terminator,
+            },
+        }
+    }
+
+    pub(crate) fn split(self) -> (Bip324SendCipher, Bip324RecvCipher) {
+        (self.send, self.recv)
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn session_id(&self) -> &[u8; SESSION_ID_LEN] {
+        self.send.session_id()
+    }
+
+    pub(crate) fn send_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
+        self.send.send_garbage_terminator()
+    }
+
+    pub(crate) fn recv_garbage_terminator(&self) -> &[u8; GARBAGE_TERMINATOR_LEN] {
+        self.recv.recv_garbage_terminator()
+    }
+
+    pub(crate) fn encrypt(
+        &mut self,
+        contents: &[u8],
+        aad: &[u8],
+        kind: PacketKind,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        self.send.encrypt(contents, aad, kind, output)
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn decrypt_length(&mut self, input: &[u8; LENGTH_LEN]) -> usize {
+        self.recv.decrypt_length(input)
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn decrypt(
+        &mut self,
+        input: &[u8],
+        aad: &[u8],
+        contents: &mut [u8],
+    ) -> Result<PacketKind, Error> {
+        self.recv.decrypt(input, aad, contents)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decrypt_in_place(
+        &mut self,
+        buffer: &mut [u8],
+        aad: &[u8],
+    ) -> Result<PacketKind, Error> {
+        self.recv.decrypt_in_place(buffer, aad)
     }
 }
 
@@ -3515,5 +3594,66 @@ mod tests {
         );
         let mut buf = [0u8; super::HEADER_LEN + super::TAG_LEN];
         let _ = receiver.decrypt_in_place(&mut buf, &[]);
+    }
+
+    #[test]
+    fn bip324_split_preserves_independent_send_recv_and_debug() {
+        let secret = [0x5au8; super::KEY_LEN];
+        let init = super::Bip324Cipher::from_shared_secret(
+            &secret,
+            crate::chainparams::Network::Regtest,
+            super::Role::Initiator,
+        );
+        let resp = super::Bip324Cipher::from_shared_secret(
+            &secret,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        );
+        let expected_sid = *init.session_id();
+        let expected_send_term = *init.send_garbage_terminator();
+        let expected_recv_term = *init.recv_garbage_terminator();
+        let (mut init_send, mut init_recv) = init.split();
+        let (mut resp_send, mut resp_recv) = resp.split();
+
+        assert!(format!("{init_send:?}").contains("Bip324SendCipher"));
+        assert!(format!("{init_recv:?}").contains("Bip324RecvCipher"));
+        assert_eq!(init_send.session_id(), &expected_sid);
+        assert_eq!(init_send.send_garbage_terminator(), &expected_send_term);
+        assert_eq!(init_recv.recv_garbage_terminator(), &expected_recv_term);
+
+        let mut init_pkt = vec![0u8; 4 + super::PACKET_EXPANSION];
+        assert_eq!(
+            init_send.encrypt(b"ping", b"", super::PacketKind::Genuine, &mut init_pkt),
+            Ok(())
+        );
+        let mut resp_pkt = vec![0u8; 4 + super::PACKET_EXPANSION];
+        assert_eq!(
+            resp_send.encrypt(b"pong", b"", super::PacketKind::Genuine, &mut resp_pkt),
+            Ok(())
+        );
+
+        let init_len: [u8; super::LENGTH_LEN] = init_pkt[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(resp_recv.decrypt_length(&init_len), 4);
+        let mut init_body = init_pkt[super::LENGTH_LEN..].to_vec();
+        assert_eq!(
+            resp_recv.decrypt_in_place(&mut init_body, b""),
+            Ok(super::PacketKind::Genuine)
+        );
+        assert_eq!(
+            &init_body[super::HEADER_LEN..super::HEADER_LEN + 4],
+            b"ping"
+        );
+
+        let resp_len: [u8; super::LENGTH_LEN] = resp_pkt[..super::LENGTH_LEN].try_into().unwrap();
+        assert_eq!(init_recv.decrypt_length(&resp_len), 4);
+        let mut resp_body = resp_pkt[super::LENGTH_LEN..].to_vec();
+        assert_eq!(
+            init_recv.decrypt_in_place(&mut resp_body, b""),
+            Ok(super::PacketKind::Genuine)
+        );
+        assert_eq!(
+            &resp_body[super::HEADER_LEN..super::HEADER_LEN + 4],
+            b"pong"
+        );
     }
 }
