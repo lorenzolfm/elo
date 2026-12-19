@@ -1470,53 +1470,22 @@ impl Server {
                 "Index is not enabled for filtertype basic",
             ));
         }
-        let mut permit = self
+        let read_slot = self.index_read_slot().await;
+        self.chain
+            .read_filter_by_hash(hash, read_slot, block_filter_json)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(index_error)
+    }
+
+    async fn index_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
+        let permit = self
             .block_reads
             .clone()
             .acquire_owned()
             .await
             .expect("the block read semaphore is never closed");
-        for attempt in 0..=1 {
-            let plan = self
-                .chain
-                .filter_read_plan(hash)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-                .map_err(index_error)?;
-            let epoch = plan.epoch();
-            let (returned_permit, outcome) = tokio::task::spawn_blocking(move || {
-                let outcome = execute_get_block_filter(plan, hash);
-                (permit, outcome)
-            })
-            .await
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Block filter read failed"))?;
-            permit = returned_permit;
-            match outcome {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => {
-                    if attempt == 0
-                        && self.chain.filter_read_epoch().await.map_err(|_| {
-                            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
-                        })? != Some(epoch)
-                    {
-                        continue;
-                    }
-                    return Err(index_error(crate::chain::ReadIndexError::FilterNotFound));
-                }
-                Err(error) => {
-                    if attempt == 0
-                        && crate::chain::is_corrupt_index_error(&error)
-                        && self.chain.filter_read_epoch().await.map_err(|_| {
-                            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
-                        })? != Some(epoch)
-                    {
-                        continue;
-                    }
-                    return Err(index_error(crate::chain::ReadIndexError::Index(error)));
-                }
-            }
-        }
-        unreachable!()
+        std::sync::Arc::new(permit)
     }
 
     async fn get_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -1549,93 +1518,14 @@ impl Server {
                 "No such mempool transaction. Use --txindex or provide a block hash to enable blockchain transaction queries.",
             ));
         }
-        let mut permit = self
-            .block_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the block read semaphore is never closed");
-        for attempt in 0..=1 {
-            let plan = self
-                .chain
-                .tx_index_lookup_plan(txid)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-                .map_err(index_error)?;
-            let epoch = plan.epoch();
-            let (returned_permit, candidates_result) = tokio::task::spawn_blocking(move || {
-                let result = plan.find_candidates();
-                (permit, result)
+        let read_slot = self.index_read_slot().await;
+        self.chain
+            .read_indexed_transaction(txid, read_slot, move |indexed| {
+                indexed_transaction_json(&indexed, verbosity)
             })
             .await
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Transaction index read failed"))?;
-            permit = returned_permit;
-            let candidates = match candidates_result {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    if attempt == 0
-                        && crate::chain::is_corrupt_index_error(&error)
-                        && self.chain.tx_index_read_epoch().await.map_err(|_| {
-                            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
-                        })? != Some(epoch)
-                    {
-                        continue;
-                    }
-                    return Err(index_error(crate::chain::ReadIndexError::Index(error)));
-                }
-            };
-            let resolved = match self
-                .chain
-                .resolve_tx_candidates(epoch, candidates)
-                .await
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-                .map_err(index_error)?
-            {
-                crate::chain::TxCandidatesResolution::Stale => {
-                    if attempt == 0 {
-                        continue;
-                    }
-                    return Err(index_error(
-                        crate::chain::ReadIndexError::TransactionNotFound,
-                    ));
-                }
-                crate::chain::TxCandidatesResolution::Ready(resolved) => resolved,
-            };
-            let (returned_permit, outcome) = tokio::task::spawn_blocking(move || {
-                let outcome = execute_get_indexed_raw_transaction(txid, &resolved, verbosity);
-                (permit, outcome)
-            })
-            .await
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Transaction index read failed"))?;
-            permit = returned_permit;
-            match outcome {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => {
-                    if attempt == 0
-                        && self.chain.tx_index_read_epoch().await.map_err(|_| {
-                            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
-                        })? != Some(epoch)
-                    {
-                        continue;
-                    }
-                    return Err(index_error(
-                        crate::chain::ReadIndexError::TransactionNotFound,
-                    ));
-                }
-                Err(error) => {
-                    if attempt == 0
-                        && crate::chain::is_corrupt_index_error(&error)
-                        && self.chain.tx_index_read_epoch().await.map_err(|_| {
-                            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
-                        })? != Some(epoch)
-                    {
-                        continue;
-                    }
-                    return Err(index_error(crate::chain::ReadIndexError::Index(error)));
-                }
-            }
-        }
-        unreachable!()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(index_error)
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -2022,15 +1912,8 @@ fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::js
     ])
 }
 
-fn execute_get_block_filter(
-    plan: crate::chain::FilterReadPlan,
-    hash: bitcoin_hashes::sha256d::Hash,
-) -> Result<Option<crate::json::Value>, crate::index::IndexError> {
-    let Some(stored) = plan.read()? else {
-        return Ok(None);
-    };
-    assert_eq!(stored.block_hash, hash);
-    Ok(Some(crate::json::Value::Object(vec![
+fn block_filter_json(stored: crate::index::StoredFilter) -> crate::json::Value {
+    crate::json::Value::Object(vec![
         (
             String::from("filter"),
             crate::json::Value::String(hex_lower(stored.bytes())),
@@ -2039,20 +1922,15 @@ fn execute_get_block_filter(
             String::from("header"),
             crate::json::Value::String(stored.filter_header_display().to_string()),
         ),
-    ])))
+    ])
 }
 
-fn execute_get_indexed_raw_transaction(
-    txid: bitcoin_hashes::sha256d::Hash,
-    resolved: &[crate::chain::ResolvedTxCandidate],
+fn indexed_transaction_json(
+    indexed: &crate::chain::IndexedTransaction,
     verbosity: Verbosity,
-) -> Result<Option<crate::json::Value>, crate::index::IndexError> {
-    let Some(indexed) = crate::chain::resolve_and_verify_tx_candidates(txid, resolved)? else {
-        return Ok(None);
-    };
-    assert_eq!(indexed.stored.txid, txid);
+) -> crate::json::Value {
     let bytes = indexed.stored.bytes();
-    Ok(Some(match verbosity {
+    match verbosity {
         Verbosity::Hex => crate::json::Value::String(hex_lower(bytes)),
         Verbosity::Json => transaction_json(
             &indexed.transaction,
@@ -2064,7 +1942,7 @@ fn execute_get_indexed_raw_transaction(
                 confirmations: indexed.confirmations,
             },
         ),
-    }))
+    }
 }
 
 fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
@@ -6273,13 +6151,6 @@ mod tests {
         fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
             std::sync::Arc::new(self.clone())
         }
-
-        fn sector_reader(
-            &self,
-            file: crate::storage::FileId,
-        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-            self.inner.sector_reader(file)
-        }
     }
 
     fn connect_regtest_block_1(
@@ -7633,28 +7504,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct GatedSectorReader {
-        storage: GatedIndexedStorage,
-        file: crate::storage::FileId,
-        inner: std::sync::Arc<dyn crate::storage::SectorReader>,
-    }
-
-    impl crate::storage::SectorReader for GatedSectorReader {
-        fn read_sectors(
-            &self,
-            start_sector: u64,
-            out: &mut [crate::storage::Sector],
-        ) -> Result<(), crate::storage::StorageError> {
-            let corrupt = self.storage.maybe_gate(self.file);
-            self.inner.read_sectors(start_sector, out)?;
-            if corrupt && !out.is_empty() {
-                out[0].as_bytes_mut()[0] ^= 0xff;
-            }
-            Ok(())
-        }
-    }
-
     impl crate::storage::Storage for GatedIndexedStorage {
         fn read_sectors(
             &self,
@@ -7717,18 +7566,6 @@ mod tests {
             std::sync::Arc::new(self.clone())
         }
 
-        fn sector_reader(
-            &self,
-            file: crate::storage::FileId,
-        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-            let inner = self.inner.sector_reader(file)?;
-            Some(std::sync::Arc::new(GatedSectorReader {
-                storage: self.clone(),
-                file,
-                inner,
-            }))
-        }
-
         fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
             self.inner.segment_reader()
         }
@@ -7741,8 +7578,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn indexed_rpcs_do_not_block_chain_owner_and_run_up_to_max_concurrency() {
+    struct IndexedGateFixture {
+        gated: GatedIndexedStorage,
+        block_1: crate::block::Block,
+        indexes: crate::index::IndexConfig,
+        owner: crate::chain::ChainOwner,
+        handle: crate::chain::ChainHandle,
+        rt: tokio::runtime::Runtime,
+        server: std::rc::Rc<super::Server>,
+        auth: String,
+        expected_filter_hex: String,
+        expected_tx_hex: String,
+    }
+
+    fn open_indexed_gate(cookie_name: &str) -> IndexedGateFixture {
         let regtest = crate::chainparams::Network::Regtest;
         let gated = GatedIndexedStorage::new();
         let mut chain = crate::chain::Chain::open_with_storage(
@@ -7752,9 +7601,7 @@ mod tests {
         )
         .unwrap();
         let (block_1, _) = connect_regtest_block_1(&mut chain, regtest);
-        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
         let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
-        let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
         let indexes = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: true,
@@ -7777,7 +7624,7 @@ mod tests {
         crate::serialize::Encode::encode(coinbase_1, &mut coinbase_1_bytes);
         let expected_tx_hex = super::hex_lower(&coinbase_1_bytes);
 
-        let path = temp_cookie("indexed-concurrency");
+        let path = temp_cookie(cookie_name);
         let server = std::rc::Rc::new(
             super::Server::start_with_handle(
                 handle.clone(),
@@ -7793,6 +7640,99 @@ mod tests {
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
         );
+        IndexedGateFixture {
+            gated,
+            block_1,
+            indexes,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        }
+    }
+
+    #[test]
+    fn cancelled_indexed_rpc_holds_its_read_slot_until_the_blocking_read_ends() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes: _,
+            owner,
+            handle: _,
+            rt,
+            server,
+            auth,
+            expected_filter_hex: _,
+            expected_tx_hex: _,
+        } = open_indexed_gate("indexed-cancel");
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let slots_max = super::BLOCK_READ_CONCURRENCY_MAX;
+        let bodies = [
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblockfilter","params":["{}"]}}"#,
+                crate::chain::hash_display(block_1.header.hash())
+            ),
+            format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getrawtransaction","params":["{}",false]}}"#,
+                crate::chain::hash_display(coinbase_1.txid())
+            ),
+        ];
+        rt.block_on(async {
+            for body in bodies {
+                gated.arm(false);
+                let mut request = Box::pin(server.answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: body.as_bytes(),
+                }));
+                let gate_waiter = gated.clone();
+                let mut blocked =
+                    tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1));
+                std::future::poll_fn(|context| {
+                    assert!(request.as_mut().poll(context).is_pending());
+                    std::pin::Pin::new(&mut blocked).poll(context)
+                })
+                .await
+                .unwrap();
+                assert_eq!(server.block_reads.available_permits(), slots_max - 1);
+                drop(request);
+                assert_eq!(server.block_reads.available_permits(), slots_max - 1);
+
+                gated.release();
+                let all_slots = server
+                    .block_reads
+                    .acquire_many(u32::try_from(slots_max).unwrap());
+                let all_slots = tokio::time::timeout(READ_GATE_TIMEOUT, all_slots)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(all_slots);
+            }
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn indexed_rpcs_do_not_block_chain_owner_and_run_up_to_max_concurrency() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes: _,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        } = open_indexed_gate("indexed-concurrency");
+        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
 
         gated.arm(false);
 
@@ -7875,39 +7815,21 @@ mod tests {
 
     #[test]
     fn indexed_rpcs_retry_once_on_stale_epoch_and_surface_real_corruption() {
-        let regtest = crate::chainparams::Network::Regtest;
-        let gated = GatedIndexedStorage::new();
-        let mut chain = crate::chain::Chain::open_with_storage(
-            regtest,
-            Box::new(gated.clone()),
-            crate::fixtures::CLOCK,
-        )
-        .unwrap();
-        let (block_1, _) = connect_regtest_block_1(&mut chain, regtest);
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        } = open_indexed_gate("indexed-retry");
         let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
         let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
         let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
-        let indexes = crate::index::IndexConfig {
-            blockfilterindex: true,
-            txindex: true,
-        };
-        let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let expected_filter = rt.block_on(async {
-            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
-                .await
-                .unwrap();
-            runner.run_all_to_height(indexes, 1).await;
-            handle.flush().await.unwrap().unwrap();
-            handle.read_block_filter(1).await.unwrap().unwrap().unwrap()
-        });
-        let expected_filter_hex = super::hex_lower(expected_filter.bytes());
-        let mut coinbase_1_bytes = Vec::new();
-        crate::serialize::Encode::encode(coinbase_1, &mut coinbase_1_bytes);
-        let expected_tx_hex = super::hex_lower(&coinbase_1_bytes);
 
         let build_coinbase = |height: usize, tag: &[u8]| {
             let mut script_sig =
@@ -7971,23 +7893,6 @@ mod tests {
             header_2b.hash(),
             header_2b.time + 10,
             build_coinbase(3, &[0x07, 0x08]),
-        );
-
-        let path = temp_cookie("indexed-retry");
-        let server = std::rc::Rc::new(
-            super::Server::start_with_handle(
-                handle.clone(),
-                path,
-                std::time::Instant::now(),
-                Vec::new,
-                || false,
-            )
-            .unwrap()
-            .with_indexes(indexes),
-        );
-        let auth = format!(
-            "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
         );
 
         rt.block_on(async {

@@ -166,6 +166,12 @@ pub(crate) enum ReadIndexError {
     Index(crate::index::IndexError),
 }
 
+impl From<crate::index::IndexError> for ReadIndexError {
+    fn from(error: crate::index::IndexError) -> ReadIndexError {
+        ReadIndexError::Index(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct IndexedTransaction {
     pub(crate) stored: crate::index::StoredTransaction,
@@ -4822,10 +4828,6 @@ pub(crate) enum TxCandidatesResolution {
     Ready(Vec<ResolvedTxCandidate>),
 }
 
-pub(crate) fn is_corrupt_index_error(error: &crate::index::IndexError) -> bool {
-    !error.is_storage()
-}
-
 pub(crate) fn resolve_and_verify_tx_candidates(
     target_txid: bitcoin_hashes::sha256d::Hash,
     candidates: &[ResolvedTxCandidate],
@@ -9443,13 +9445,6 @@ mod tests {
 
         fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
             std::sync::Arc::new(self.clone())
-        }
-
-        fn sector_reader(
-            &self,
-            file: crate::storage::FileId,
-        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-            self.inner.sector_reader(file)
         }
     }
 
