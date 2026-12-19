@@ -483,11 +483,11 @@ nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
 
 ## Image
 
-Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and
-`:sha-<commit>`. CI runs one push at a time and drops a push that waits when a newer one comes, so
-a burst of merges gets an image for its last commit only. Before the push, CI runs the image against
-a regtest `bitcoind` until it prints the `tip`. The arguments of the image are the arguments of
-elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
+Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main`,
+`:sha-<commit>` and `:<commit>`. CI runs one push at a time and drops a push that waits when a
+newer one comes, so a burst of merges gets an image for its last commit only. Before the push, CI
+runs the image against a regtest `bitcoind` until it prints the `tip`. The arguments of the image
+are the arguments of elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
 volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
 file with `--rpc`):
 
@@ -500,7 +500,7 @@ elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has
 SIGTERM. So a stop ends elo at once, and the container exits with 0.
 
 CI attaches a GitHub build provenance attestation to each pushed digest. To verify a published
-image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
+image (using `:main`, `:sha-<commit>`, `:<commit>`, or `@sha256:<digest>`):
 
 ```sh
 gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo
