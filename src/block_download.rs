@@ -104,14 +104,37 @@ pub(crate) struct DownloaderTick {
 }
 
 #[derive(Debug)]
+pub(crate) struct PendingConnectBatch {
+    pub(crate) first: Box<crate::block::CheckedBlock>,
+    pub(crate) rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BufferCheckedOutcome {
+    Stale,
+    Buffered,
+    ShedForBufferCap,
+    ReadyToConnect(PendingConnectBatch),
+}
+
+#[derive(Debug)]
 enum WindowSlot {
     Unassigned,
     InFlight {
         position: crate::chain::BlockPosition,
         peer: crate::p2p_bounds::PeerId,
     },
+    Validating {
+        position: crate::chain::BlockPosition,
+        peer: crate::p2p_bounds::PeerId,
+    },
     Buffered {
         block: Box<crate::block::CheckedBlock>,
+        peer: crate::p2p_bounds::PeerId,
+        bytes: usize,
+    },
+    Connecting {
+        position: crate::chain::BlockPosition,
         peer: crate::p2p_bounds::PeerId,
         bytes: usize,
     },
@@ -124,6 +147,8 @@ struct DownloadWindow {
     peers: std::collections::BTreeMap<crate::p2p_bounds::PeerId, PeerInFlight>,
     buffered_count: usize,
     buffered_bytes: usize,
+    connecting_len: usize,
+    connecting_bytes: usize,
     active_stall: Option<WindowStall>,
 }
 
@@ -185,6 +210,7 @@ impl BlockDownloader {
         };
         assert!(window.buffered_count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
         assert!(window.buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        assert!(window.connecting_len <= window.slots.len());
         assert_eq!(window.base_height.get(), connected_height + 1);
         assert!(!window.slots.is_empty());
         assert!(window.slots.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
@@ -197,11 +223,16 @@ impl BlockDownloader {
         let mut seen_buffered_count = 0_usize;
         let mut seen_buffered_bytes = 0_usize;
         let mut seen_in_flight = 0_usize;
+        let mut seen_connecting_count = 0_usize;
+        let mut seen_connecting_bytes = 0_usize;
         for (offset, slot) in window.slots.iter().enumerate() {
             let expected_height = window.base_height.get() + offset;
             match slot {
-                WindowSlot::Unassigned => {}
+                WindowSlot::Unassigned => {
+                    assert!(offset >= window.connecting_len);
+                }
                 WindowSlot::InFlight { position, peer } => {
+                    assert!(offset >= window.connecting_len);
                     assert_eq!(position.height().get(), expected_height);
                     seen_in_flight += 1;
                     let entry = window
@@ -210,16 +241,31 @@ impl BlockDownloader {
                         .expect("in-flight slot peer must be tracked");
                     assert!(entry.positions.contains(position));
                 }
+                WindowSlot::Validating { position, .. } => {
+                    assert!(offset >= window.connecting_len);
+                    assert_eq!(position.height().get(), expected_height);
+                }
                 WindowSlot::Buffered { block, bytes, .. } => {
+                    assert!(offset >= window.connecting_len);
                     assert_eq!(block.position().height().get(), expected_height);
                     assert_eq!(*bytes, block.buffered_bytes());
                     seen_buffered_count += 1;
                     seen_buffered_bytes += *bytes;
                 }
+                WindowSlot::Connecting {
+                    position, bytes, ..
+                } => {
+                    assert!(offset < window.connecting_len);
+                    assert_eq!(position.height().get(), expected_height);
+                    seen_connecting_count += 1;
+                    seen_connecting_bytes += *bytes;
+                }
             }
         }
         assert_eq!(seen_buffered_count, window.buffered_count);
         assert_eq!(seen_buffered_bytes, window.buffered_bytes);
+        assert_eq!(seen_connecting_count, window.connecting_len);
+        assert_eq!(seen_connecting_bytes, window.connecting_bytes);
 
         let mut peer_in_flight_sum = 0_usize;
         for (&peer_id, entry) in &window.peers {
@@ -375,11 +421,33 @@ impl BlockDownloader {
         earliest
     }
 
+    pub(crate) fn buffered_and_connecting_bytes(&self) -> usize {
+        self.window.as_ref().map_or(0, |window| {
+            window
+                .buffered_bytes
+                .saturating_add(window.connecting_bytes)
+        })
+    }
+
     pub(crate) fn match_block(
         &self,
         chain: &impl crate::chain::ChainAccess,
         peer: crate::p2p_bounds::PeerId,
         header: crate::block::BlockHeader,
+    ) -> Option<crate::block::MatchedHeader> {
+        let matched = self.match_block_local(peer, header, chain.connected_height())?;
+        assert_eq!(
+            chain.block_position(matched.position().height()),
+            Some(matched.position())
+        );
+        Some(matched)
+    }
+
+    pub(crate) fn match_block_local(
+        &self,
+        peer: crate::p2p_bounds::PeerId,
+        header: crate::block::BlockHeader,
+        connected_height: usize,
     ) -> Option<crate::block::MatchedHeader> {
         let window = self.window.as_ref()?;
         let entry = window.peers.get(&peer)?;
@@ -389,18 +457,508 @@ impl BlockDownloader {
             .iter()
             .copied()
             .find(|position| position.hash() == hash)?;
-        assert!(position.height().get() > chain.connected_height());
-        let matched = crate::block::MatchedHeader::new(position, header)?;
-        assert_eq!(
-            chain.block_position(matched.position().height()),
-            Some(matched.position())
+        assert!(position.height().get() > connected_height);
+        crate::block::MatchedHeader::new(position, header)
+    }
+
+    pub(crate) fn begin_validation(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        now: std::time::Instant,
+        connected_height: usize,
+    ) -> bool {
+        self.assert_invariants(connected_height);
+        let expected = connected_height + 1;
+        let height = position.height().get();
+        assert!(height >= expected);
+        let offset = height - expected;
+        {
+            let window = self.window.as_ref().expect("in-flight block has window");
+            assert!(matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            ));
+        }
+        self.clear_peer_in_flight_position(peer, position, now);
+        {
+            let window = self.window.as_mut().expect("in-flight block has window");
+            if offset == 0 {
+                window.active_stall = None;
+            }
+            window.slots[offset] = WindowSlot::Validating { position, peer };
+        }
+        self.assert_invariants(connected_height);
+        offset == 0
+    }
+
+    pub(crate) fn shed_in_flight(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        now: std::time::Instant,
+        connected_height: usize,
+    ) {
+        self.assert_invariants(connected_height);
+        let expected = connected_height + 1;
+        let height = position.height().get();
+        assert!(height >= expected);
+        let offset = height - expected;
+        {
+            let window = self.window.as_ref().expect("in-flight block has window");
+            assert!(matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            ));
+        }
+        self.clear_peer_in_flight_position(peer, position, now);
+        {
+            let window = self.window.as_mut().expect("in-flight block has window");
+            if offset == 0 {
+                window.active_stall = None;
+            }
+            window.slots[offset] = WindowSlot::Unassigned;
+        }
+        self.trim_window();
+        self.assert_invariants(connected_height);
+    }
+
+    pub(crate) fn fail_validation(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        connected_height: usize,
+    ) -> bool {
+        self.assert_invariants(connected_height);
+        let expected = connected_height + 1;
+        let Some(offset) = position.height().get().checked_sub(expected) else {
+            return false;
+        };
+        let matched = self.window.as_mut().is_some_and(|window| {
+            let is_match = matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::Validating { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            );
+            if is_match {
+                window.slots[offset] = WindowSlot::Unassigned;
+            }
+            is_match
+        });
+        if matched {
+            self.trim_window();
+            self.assert_invariants(connected_height);
+        }
+        matched
+    }
+
+    pub(crate) fn buffer_checked_block(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        block: crate::block::CheckedBlock,
+        connected_height: usize,
+    ) -> BufferCheckedOutcome {
+        self.assert_invariants(connected_height);
+        let position = block.position();
+        let expected = connected_height + 1;
+        let Some(offset) = position.height().get().checked_sub(expected) else {
+            return BufferCheckedOutcome::Stale;
+        };
+        let is_validating = self.window.as_ref().is_some_and(|window| {
+            matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::Validating { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            )
+        });
+        if !is_validating {
+            return BufferCheckedOutcome::Stale;
+        }
+
+        let block_bytes = block.buffered_bytes();
+        if offset == 0 {
+            let contiguous_len = self.contiguous_buffered_len();
+            let window = self.window.as_mut().expect("oldest block is in window");
+            assert_eq!(window.connecting_len, 0);
+            assert_eq!(window.connecting_bytes, 0);
+            window.slots[0] = WindowSlot::Connecting {
+                position,
+                peer,
+                bytes: block_bytes,
+            };
+            let mut rest = Vec::with_capacity(contiguous_len);
+            let mut connecting_bytes = block_bytes;
+            for slot_index in 1..=contiguous_len {
+                let slot = std::mem::replace(&mut window.slots[slot_index], WindowSlot::Unassigned);
+                let WindowSlot::Buffered {
+                    block: buffered_block,
+                    peer: buffered_peer,
+                    bytes: buffered_bytes,
+                } = slot
+                else {
+                    unreachable!("contiguous prefix slots must be buffered");
+                };
+                assert!(window.buffered_count >= 1);
+                assert!(window.buffered_bytes >= buffered_bytes);
+                window.buffered_count -= 1;
+                window.buffered_bytes -= buffered_bytes;
+                let buffered_position = buffered_block.position();
+                window.slots[slot_index] = WindowSlot::Connecting {
+                    position: buffered_position,
+                    peer: buffered_peer,
+                    bytes: buffered_bytes,
+                };
+                connecting_bytes += buffered_bytes;
+                rest.push((*buffered_block, buffered_peer));
+            }
+            window.connecting_len = 1 + contiguous_len;
+            window.connecting_bytes = connecting_bytes;
+            window.active_stall = None;
+            self.assert_invariants(connected_height);
+            return BufferCheckedOutcome::ReadyToConnect(PendingConnectBatch {
+                first: Box::new(block),
+                rest,
+            });
+        }
+
+        let fits = {
+            let window = self.window.as_ref().expect("validating block has window");
+            window
+                .buffered_bytes
+                .checked_add(block_bytes)
+                .is_some_and(|next| next <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX)
+        };
+        if !fits {
+            let window = self.window.as_mut().expect("validating block has window");
+            window.slots[offset] = WindowSlot::Unassigned;
+            self.trim_window();
+            self.assert_invariants(connected_height);
+            return BufferCheckedOutcome::ShedForBufferCap;
+        }
+        let window = self.window.as_mut().expect("validating block has window");
+        window.slots[offset] = WindowSlot::Buffered {
+            block: Box::new(block),
+            peer,
+            bytes: block_bytes,
+        };
+        window.buffered_count += 1;
+        window.buffered_bytes += block_bytes;
+        self.assert_invariants(connected_height);
+        BufferCheckedOutcome::Buffered
+    }
+
+    fn take_buffered_connect_batch(
+        &mut self,
+        connected_height: usize,
+    ) -> Option<PendingConnectBatch> {
+        let front_buffered = self.window.as_ref().is_some_and(|window| {
+            matches!(window.slots.front(), Some(WindowSlot::Buffered { .. }))
+        });
+        if !front_buffered {
+            self.assert_invariants(connected_height);
+            return None;
+        }
+        let contiguous_len = self.contiguous_buffered_len();
+        let window = self.window.as_mut().expect("buffered front has window");
+        assert_eq!(window.connecting_len, 0);
+        assert_eq!(window.connecting_bytes, 0);
+        let front_slot = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
+        let WindowSlot::Buffered {
+            block: first_block,
+            peer: first_peer,
+            bytes: first_bytes,
+        } = front_slot
+        else {
+            unreachable!("front slot must be buffered");
+        };
+        assert!(window.buffered_count >= 1);
+        assert!(window.buffered_bytes >= first_bytes);
+        window.buffered_count -= 1;
+        window.buffered_bytes -= first_bytes;
+        window.slots[0] = WindowSlot::Connecting {
+            position: first_block.position(),
+            peer: first_peer,
+            bytes: first_bytes,
+        };
+        let mut rest = Vec::with_capacity(contiguous_len);
+        let mut connecting_bytes = first_bytes;
+        for slot_index in 1..=contiguous_len {
+            let slot = std::mem::replace(&mut window.slots[slot_index], WindowSlot::Unassigned);
+            let WindowSlot::Buffered {
+                block: buffered_block,
+                peer: buffered_peer,
+                bytes: buffered_bytes,
+            } = slot
+            else {
+                unreachable!("contiguous prefix slots must be buffered");
+            };
+            assert!(window.buffered_count >= 1);
+            assert!(window.buffered_bytes >= buffered_bytes);
+            window.buffered_count -= 1;
+            window.buffered_bytes -= buffered_bytes;
+            let buffered_position = buffered_block.position();
+            window.slots[slot_index] = WindowSlot::Connecting {
+                position: buffered_position,
+                peer: buffered_peer,
+                bytes: buffered_bytes,
+            };
+            connecting_bytes += buffered_bytes;
+            rest.push((*buffered_block, buffered_peer));
+        }
+        window.connecting_len = 1 + contiguous_len;
+        window.connecting_bytes = connecting_bytes;
+        window.active_stall = None;
+        self.assert_invariants(connected_height);
+        Some(PendingConnectBatch {
+            first: first_block,
+            rest,
+        })
+    }
+
+    pub(crate) fn finish_connect_success(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+    ) -> (ConnectedBatch, Option<PendingConnectBatch>) {
+        let (first_peer, rest_entries, connected_count) = {
+            let window = self
+                .window
+                .as_mut()
+                .expect("connecting batch must come from active window");
+            let expected_len = 1 + rest_connected.len();
+            assert_eq!(window.connecting_len, expected_len);
+            let first_slot = window.slots.pop_front().expect("first connecting slot");
+            let WindowSlot::Connecting {
+                peer: first_peer,
+                bytes: first_bytes,
+                ..
+            } = first_slot
+            else {
+                unreachable!("first drained slot must be connecting");
+            };
+            assert!(window.connecting_bytes >= first_bytes);
+            window.connecting_bytes -= first_bytes;
+
+            let mut rest_entries = Vec::with_capacity(rest_connected.len());
+            for connected_block in rest_connected {
+                let slot = window.slots.pop_front().expect("connecting slot present");
+                let WindowSlot::Connecting { peer, bytes, .. } = slot else {
+                    unreachable!("drained slot must be connecting");
+                };
+                assert!(window.connecting_bytes >= bytes);
+                window.connecting_bytes -= bytes;
+                rest_entries.push(ConnectedEntry {
+                    block: connected_block,
+                    peer,
+                });
+            }
+            window.connecting_len = 0;
+            assert_eq!(window.connecting_bytes, 0);
+            window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
+                .expect("new base height is at least 1");
+            window.active_stall = None;
+            (first_peer, rest_entries, expected_len)
+        };
+        self.trim_window();
+        if new_connected_height >= tip_height {
+            self.stalling_timeout = BLOCK_STALLING_TIMEOUT_DEFAULT;
+        } else {
+            self.stalling_timeout = decay_stalling_timeout(self.stalling_timeout, connected_count);
+        }
+        let next_batch = self.take_buffered_connect_batch(new_connected_height);
+        let batch = ConnectedBatch::new(
+            ConnectedEntry {
+                block: first_connected,
+                peer: first_peer,
+            },
+            rest_entries,
         );
-        Some(matched)
+        (batch, next_batch)
+    }
+
+    pub(crate) fn finish_connect_oldest_invalid(
+        &mut self,
+        connected_height: usize,
+        unconnected: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> crate::p2p_bounds::PeerId {
+        let first_peer = {
+            let window = self
+                .window
+                .as_mut()
+                .expect("connecting batch must come from active window");
+            assert_eq!(window.connecting_len, 1 + unconnected.len());
+            let first_slot = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
+            let WindowSlot::Connecting {
+                peer: first_peer, ..
+            } = first_slot
+            else {
+                unreachable!("first connecting slot must be connecting");
+            };
+            for (index, (block, peer)) in unconnected.into_iter().enumerate() {
+                let slot_index = index + 1;
+                let block_bytes = block.buffered_bytes();
+                let prev = std::mem::replace(
+                    &mut window.slots[slot_index],
+                    WindowSlot::Buffered {
+                        block: Box::new(block),
+                        peer,
+                        bytes: block_bytes,
+                    },
+                );
+                assert!(matches!(prev, WindowSlot::Connecting { .. }));
+                window.buffered_count += 1;
+                window.buffered_bytes += block_bytes;
+            }
+            window.connecting_len = 0;
+            window.connecting_bytes = 0;
+            first_peer
+        };
+        self.trim_window();
+        self.assert_invariants(connected_height);
+        first_peer
+    }
+
+    pub(crate) fn finish_connect_buffered_invalid(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+        unconnected_tail: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> ConnectedBatch {
+        let (first_peer, rest_entries, connected_count) = {
+            let window = self
+                .window
+                .as_mut()
+                .expect("connecting batch must come from active window");
+            let connected_count = 1 + rest_connected.len();
+            assert_eq!(
+                window.connecting_len,
+                connected_count + 1 + unconnected_tail.len()
+            );
+            let first_slot = window.slots.pop_front().expect("first connecting slot");
+            let WindowSlot::Connecting {
+                peer: first_peer, ..
+            } = first_slot
+            else {
+                unreachable!("first drained slot must be connecting");
+            };
+            let mut rest_entries = Vec::with_capacity(rest_connected.len());
+            for connected_block in rest_connected {
+                let slot = window.slots.pop_front().expect("connecting slot present");
+                let WindowSlot::Connecting { peer, .. } = slot else {
+                    unreachable!("drained slot must be connecting");
+                };
+                rest_entries.push(ConnectedEntry {
+                    block: connected_block,
+                    peer,
+                });
+            }
+            let bad_slot = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
+            assert!(matches!(bad_slot, WindowSlot::Connecting { .. }));
+            for (index, (block, peer)) in unconnected_tail.into_iter().enumerate() {
+                let slot_index = index + 1;
+                let block_bytes = block.buffered_bytes();
+                let prev = std::mem::replace(
+                    &mut window.slots[slot_index],
+                    WindowSlot::Buffered {
+                        block: Box::new(block),
+                        peer,
+                        bytes: block_bytes,
+                    },
+                );
+                assert!(matches!(prev, WindowSlot::Connecting { .. }));
+                window.buffered_count += 1;
+                window.buffered_bytes += block_bytes;
+            }
+            window.connecting_len = 0;
+            window.connecting_bytes = 0;
+            window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
+                .expect("new base height is at least 1");
+            window.active_stall = None;
+            (first_peer, rest_entries, connected_count)
+        };
+        self.trim_window();
+        if new_connected_height >= tip_height {
+            self.stalling_timeout = BLOCK_STALLING_TIMEOUT_DEFAULT;
+        } else {
+            self.stalling_timeout = decay_stalling_timeout(self.stalling_timeout, connected_count);
+        }
+        self.assert_invariants(new_connected_height);
+        ConnectedBatch::new(
+            ConnectedEntry {
+                block: first_connected,
+                peer: first_peer,
+            },
+            rest_entries,
+        )
+    }
+
+    pub(crate) fn finish_connect_storage_error(
+        &mut self,
+        connected_before: usize,
+        connected_after: usize,
+    ) {
+        if connected_after != connected_before {
+            assert!(connected_after > connected_before);
+            self.clear();
+        } else if let Some(window) = self.window.as_mut() {
+            let count = window.connecting_len;
+            for slot_index in 0..count {
+                window.slots[slot_index] = WindowSlot::Unassigned;
+            }
+            window.connecting_len = 0;
+            window.connecting_bytes = 0;
+            self.trim_window();
+        }
+        self.assert_invariants(connected_after);
     }
 
     pub(crate) fn assign_blocks(
         &mut self,
         chain: &impl crate::chain::ChainAccess,
+        candidates: &[DownloadCandidate],
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+    ) -> Vec<AssignedRequest> {
+        self.assign_blocks_inner(
+            chain.connected_height(),
+            chain.tip(),
+            |height| chain.block_position(height),
+            candidates,
+            preferred,
+            now,
+        )
+    }
+
+    pub(crate) fn assign_blocks_with_positions(
+        &mut self,
+        connected_height: usize,
+        tip: crate::chain::Tip,
+        positions: &std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
+        candidates: &[DownloadCandidate],
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+    ) -> Vec<AssignedRequest> {
+        self.assign_blocks_inner(
+            connected_height,
+            tip,
+            |height| positions.get(&height.get()).copied(),
+            candidates,
+            preferred,
+            now,
+        )
+    }
+
+    fn assign_blocks_inner(
+        &mut self,
+        connected_height: usize,
+        tip: crate::chain::Tip,
+        lookup_position: impl Fn(std::num::NonZeroUsize) -> Option<crate::chain::BlockPosition>,
         candidates: &[DownloadCandidate],
         preferred: Option<crate::p2p_bounds::PeerId>,
         now: std::time::Instant,
@@ -411,8 +969,6 @@ impl BlockDownloader {
             assert!(seen_candidates.insert(candidate.peer));
         }
 
-        let connected_height = chain.connected_height();
-        let tip = chain.tip();
         let tip_height = tip.height();
         let tip_work = tip.work();
         self.assert_invariants(connected_height);
@@ -467,9 +1023,9 @@ impl BlockDownloader {
                 {
                     let non_zero =
                         std::num::NonZeroUsize::new(height).expect("block height is at least 1");
-                    let position = chain
-                        .block_position(non_zero)
-                        .expect("header exists within tip height");
+                    let Some(position) = lookup_position(non_zero) else {
+                        break;
+                    };
                     picked.push(position);
                 }
                 height += 1;
@@ -724,6 +1280,8 @@ impl BlockDownloader {
         let Some(window) = self.window.as_mut() else {
             return;
         };
+        assert_eq!(window.connecting_len, 0);
+        assert_eq!(window.connecting_bytes, 0);
 
         let Some(keep_len) = fork_height.checked_sub(window.base_height.get() - 1) else {
             self.clear();
@@ -739,7 +1297,7 @@ impl BlockDownloader {
         while window.slots.len() > keep_len {
             let dropped = window.slots.pop_back().expect("slot above keep_len");
             match dropped {
-                WindowSlot::Unassigned => {}
+                WindowSlot::Unassigned | WindowSlot::Validating { .. } => {}
                 WindowSlot::InFlight { position, peer } => {
                     let remove_peer = {
                         let entry = window
@@ -763,6 +1321,9 @@ impl BlockDownloader {
                     assert!(window.buffered_bytes >= bytes);
                     window.buffered_count -= 1;
                     window.buffered_bytes -= bytes;
+                }
+                WindowSlot::Connecting { .. } => {
+                    unreachable!("reorg cannot run with active connect batch");
                 }
             }
         }
@@ -881,7 +1442,12 @@ impl BlockDownloader {
             .expect("height is within download window");
         matches!(
             window.slots.get(offset),
-            Some(WindowSlot::InFlight { .. } | WindowSlot::Buffered { .. })
+            Some(
+                WindowSlot::InFlight { .. }
+                    | WindowSlot::Validating { .. }
+                    | WindowSlot::Buffered { .. }
+                    | WindowSlot::Connecting { .. }
+            )
         )
     }
 
@@ -906,6 +1472,8 @@ impl BlockDownloader {
             peers: std::collections::BTreeMap::new(),
             buffered_count: 0,
             buffered_bytes: 0,
+            connecting_len: 0,
+            connecting_bytes: 0,
             active_stall: None,
         });
         assert_eq!(window.base_height, base_height);
@@ -1039,6 +1607,8 @@ impl BlockDownloader {
                 assert!(window.peers.is_empty());
                 assert_eq!(window.buffered_count, 0);
                 assert_eq!(window.buffered_bytes, 0);
+                assert_eq!(window.connecting_len, 0);
+                assert_eq!(window.connecting_bytes, 0);
                 assert!(window.active_stall.is_none());
                 true
             } else {
