@@ -758,7 +758,7 @@ pub(crate) struct TxGraph {
 
 impl TxGraph {
     pub(crate) fn new(limits: Limits, seed: u64) -> TxGraph {
-        assert!(limits.tx_count <= crate::cluster_linearize::CLUSTER_COUNT_MAX);
+        assert!((1..=crate::cluster_linearize::CLUSTER_COUNT_MAX).contains(&limits.tx_count));
         TxGraph {
             limits,
             rng: crate::cluster_linearize::Rng::new(seed),
@@ -1054,9 +1054,11 @@ impl TxGraph {
         let mut scope = self.scope(Level::Main);
         scope.settled()?;
         scope.all_acceptable()?;
+        let mut rest = self.main.chunks.iter();
         Ok(BlockBuilder {
             main: &self.main,
-            chunks: self.main.chunks.iter().peekable(),
+            chunk: rest.next(),
+            rest,
             skipped: std::collections::BTreeSet::new(),
         })
     }
@@ -1081,31 +1083,28 @@ impl TxGraph {
 
 pub(crate) struct BlockBuilder<'a> {
     main: &'a Graph,
-    chunks: std::iter::Peekable<std::collections::btree_set::Iter<'a, Chunk>>,
+    chunk: Option<&'a Chunk>,
+    rest: std::collections::btree_set::Iter<'a, Chunk>,
     skipped: std::collections::BTreeSet<ClusterId>,
 }
 
 impl BlockBuilder<'_> {
-    pub(crate) fn current(&mut self) -> Option<ChunkTxs> {
-        let skipped = &self.skipped;
-        while self
-            .chunks
-            .next_if(|chunk| skipped.contains(&chunk.cluster))
-            .is_some()
-        {}
-        let chunk = self.chunks.peek()?;
+    pub(crate) fn current(&self) -> Option<ChunkTxs> {
+        let chunk = self.chunk?;
         let cluster = self.main.clusters.get(&chunk.cluster)?;
         Some(cluster.chunk_txs(chunk))
     }
 
     pub(crate) fn include(&mut self) {
-        self.chunks.next();
+        let skipped = &self.skipped;
+        self.chunk = self.rest.find(|chunk| !skipped.contains(&chunk.cluster));
     }
 
     pub(crate) fn skip(&mut self) {
-        if let Some(chunk) = self.chunks.next() {
+        if let Some(chunk) = self.chunk {
             self.skipped.insert(chunk.cluster);
         }
+        self.include();
     }
 }
 
@@ -2575,6 +2574,29 @@ mod tests {
         assert_eq!(builder.current(), None);
         builder.skip();
         assert_eq!(builder.current(), None);
+    }
+
+    #[test]
+    fn block_builder_steps_over_a_skipped_cluster_without_a_read() {
+        let mut graph = TxGraph::new(LIMITS, 1);
+        chain(&mut graph, &[(9, 10), (8, 10)]);
+        chain(&mut graph, &[(7, 10), (6, 10)]);
+        let last = add(&mut graph, &[(5, 10)])[0];
+        let mut builder = graph.block_builder().unwrap();
+        builder.skip();
+        builder.skip();
+        assert_eq!(builder.current().unwrap().txs, [last]);
+        let mut builder = graph.block_builder().unwrap();
+        builder.skip();
+        builder.include();
+        builder.include();
+        assert_eq!(builder.current().unwrap().txs, [last]);
+    }
+
+    #[test]
+    #[should_panic(expected = "limits.tx_count")]
+    fn a_cluster_limit_of_zero_transactions_is_refused() {
+        graph(0, 1000);
     }
 
     #[test]
