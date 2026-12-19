@@ -2768,6 +2768,26 @@ mod tests {
     }
 
     #[test]
+    fn v1_partial_payload_read_stops_before_the_next_frame() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut wire = super::encode(network, crate::protocol::PING, &[7; 8]);
+        wire.extend(super::encode(network, crate::protocol::VERACK, &[]));
+        let (header, rest) = wire.split_at(super::MESSAGE_HEADER_SIZE);
+        let (mut start, mut rest) = rest.split_at(3);
+
+        let mut frame = super::PartialV1Frame::new();
+        frame.read_target().fill(&mut &header[..]);
+        assert_eq!(frame.cut(network), Ok(None));
+        frame.read_target().fill(&mut start);
+        assert!(start.is_empty());
+        frame.read_target().fill(&mut rest);
+        assert_eq!(rest.len(), super::MESSAGE_HEADER_SIZE);
+        let message = frame.cut(network).unwrap().unwrap();
+        assert_eq!(message.payload(), &[7; 8]);
+        assert!(frame.at_boundary());
+    }
+
+    #[test]
     fn v2_payload_allocation_waits_for_read_and_survives_partial_progress() {
         let (mut receiver, sender) =
             establish_v2_pair(crate::chainparams::Network::Regtest, Vec::new(), &[]);
@@ -2801,6 +2821,7 @@ mod tests {
         assert_eq!(remaining, body.len() - 1);
         buf.extend_from_slice(&body[1..]);
         let job = receiver.take_ready_decrypt_job().unwrap();
+        assert_eq!(job.contents_len(), 1 + 8192);
         let message = receiver.finish_decrypt(job.run()).unwrap().unwrap();
         assert_eq!(message.payload.as_ptr(), allocation);
         assert_eq!(message.payload(), &[42; 8192]);

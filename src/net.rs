@@ -4928,6 +4928,38 @@ mod tests {
     }
 
     #[test]
+    fn buffered_part_of_a_v2_payload_keeps_its_permit_while_the_rest_is_unread() {
+        block_on(async {
+            use crate::bip324::{Bip324Cipher, Role};
+            let cipher = |role| {
+                crate::transport::V2Transport::new(Bip324Cipher::from_shared_secret(
+                    &[7; crate::bip324::KEY_LEN],
+                    crate::chainparams::Network::Regtest,
+                    role,
+                ))
+            };
+            let ping = cipher(Role::Responder).encode(crate::protocol::PING, &[9; 8]);
+            let mut receiver = cipher(Role::Initiator);
+            receiver.push_unread(&ping[..crate::bip324::LENGTH_LEN + 1]);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let mut socket = super::PeerSocket::v2(stream, Box::new(receiver));
+            let budget = super::ReceiveBudget::new();
+            let peer = crate::peer_manager::PeerId::new(1);
+            let peer_budget = budget.register_peer(peer).await;
+            {
+                let mut receive = std::pin::pin!(socket.receive_bounded(&peer_budget));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
+            }
+            assert_eq!(budget.peer_receive_bytes(peer), ping.len());
+        });
+    }
+
+    #[test]
     fn receive_budget_enforces_per_peer_byte_and_message_bounds() {
         block_on(async {
             let budget = super::ReceiveBudget::new();
