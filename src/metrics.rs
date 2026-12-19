@@ -2079,7 +2079,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     fn mempool_metrics_follow_the_last_stats_and_the_clock() {
         let mut min_fee = crate::mempool::MinFee::ZERO;
         min_fee.raise(5_000, 0);
-        min_fee.block_connected(43_200, 1_000);
+        min_fee.block_connected(crate::mempool::HalfLife::Hours12, 1_000);
         let (sender, receiver) = tokio::sync::watch::channel(crate::mempool::Stats::EMPTY);
         let mut metrics = metrics();
         metrics.mempool = receiver;

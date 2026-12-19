@@ -182,27 +182,28 @@ struct Entries {
 impl Entries {
     fn insert(&mut self, id: TxId, entry: Box<Entry>) {
         let transaction = &entry.transaction;
-        self.txids.insert(transaction.txid(), id);
-        self.wtxids.insert(transaction.wtxid(), id);
-        self.times.insert((entry.time, id));
+        assert_eq!(self.txids.insert(transaction.txid(), id), None);
+        assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
+        assert!(self.times.insert((entry.time, id)));
         for outpoint in transaction.inputs() {
-            self.spends.insert(outpoint, id);
+            assert_eq!(self.spends.insert(outpoint, id), None);
         }
         self.heap_bytes += transaction.heap_bytes();
-        self.by_id.insert(id, entry);
+        assert!(self.by_id.insert(id, entry).is_none());
     }
 
-    fn remove(&mut self, id: TxId) -> Option<Box<Entry>> {
-        let entry = self.by_id.remove(&id)?;
+    fn remove(&mut self, id: TxId) {
+        let Some(entry) = self.by_id.remove(&id) else {
+            unreachable!("{id:?} has no entry");
+        };
         let transaction = &entry.transaction;
-        self.txids.remove(&transaction.txid());
-        self.wtxids.remove(&transaction.wtxid());
-        self.times.remove(&(entry.time, id));
+        assert_eq!(self.txids.remove(&transaction.txid()), Some(id));
+        assert_eq!(self.wtxids.remove(&transaction.wtxid()), Some(id));
+        assert!(self.times.remove(&(entry.time, id)));
         for outpoint in transaction.inputs() {
-            self.spends.remove(&outpoint);
+            assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
         self.heap_bytes -= transaction.heap_bytes();
-        Some(entry)
     }
 
     fn id(&self, txid: Hash) -> Option<TxId> {
@@ -244,7 +245,8 @@ impl Rate {
         u64::try_from(rounded).unwrap_or(u64::MAX)
     }
 
-    fn after(self, elapsed_secs: u64, half_life_secs: u64) -> Rate {
+    fn after(self, elapsed_secs: u64, half_life: HalfLife) -> Rate {
+        let half_life_secs = half_life.secs();
         let halvings = u32::try_from(elapsed_secs / half_life_secs).unwrap_or(u32::MAX);
         let rest = ((elapsed_secs % half_life_secs) << DECAY_STEPS) / half_life_secs;
         let halved = self.0.checked_shr(halvings).unwrap_or(0);
@@ -261,12 +263,29 @@ impl Rate {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HalfLife {
+    Hours12,
+    Hours6,
+    Hours3,
+}
+
+impl HalfLife {
+    fn secs(self) -> u64 {
+        match self {
+            HalfLife::Hours12 => HALF_LIFE_SECS,
+            HalfLife::Hours6 => HALF_LIFE_SECS / 2,
+            HalfLife::Hours3 => HALF_LIFE_SECS / 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MinFee {
     Held(Rate),
     Falling {
         rate: Rate,
         since: u64,
-        half_life_secs: u64,
+        half_life: HalfLife,
     },
 }
 
@@ -279,8 +298,8 @@ impl MinFee {
             MinFee::Falling {
                 rate,
                 since,
-                half_life_secs,
-            } => rate.after(now.saturating_sub(since), half_life_secs),
+                half_life,
+            } => rate.after(now.saturating_sub(since), half_life),
         }
     }
 
@@ -300,27 +319,24 @@ impl MinFee {
         }
     }
 
-    pub(crate) fn block_connected(&mut self, half_life_secs: u64, now: u64) {
+    pub(crate) fn block_connected(&mut self, half_life: HalfLife, now: u64) {
         if let MinFee::Held(rate) = *self {
             *self = MinFee::Falling {
                 rate,
                 since: now,
-                half_life_secs,
+                half_life,
             };
         }
     }
 
-    fn set_half_life(&mut self, half_life_secs: u64, now: u64) {
-        if let MinFee::Falling {
-            half_life_secs: old,
-            ..
-        } = *self
-            && old != half_life_secs
+    fn set_half_life(&mut self, half_life: HalfLife, now: u64) {
+        if let MinFee::Falling { half_life: old, .. } = *self
+            && old != half_life
         {
             *self = MinFee::Falling {
                 rate: self.rate(now),
                 since: now,
-                half_life_secs,
+                half_life,
             };
         }
     }
@@ -458,8 +474,8 @@ impl Mempool {
     }
 
     pub(crate) fn block_connected(&mut self, now: u64) {
-        let half_life_secs = self.half_life_secs();
-        self.min_fee.block_connected(half_life_secs, now);
+        let half_life = self.half_life();
+        self.min_fee.block_connected(half_life, now);
         self.publish();
     }
 
@@ -474,13 +490,15 @@ impl Mempool {
             let Some(worst) = self.graph.worst_main_chunk()? else {
                 break;
             };
+            assert!(!worst.txs.is_empty());
             let min_fee = evicted_sat_per_kvb(worst.feerate)
                 .saturating_add(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB);
             self.min_fee.raise(min_fee, now);
             self.evictions.size = self.evictions.size.saturating_add(self.evict(worst.txs));
         }
-        let half_life_secs = self.half_life_secs();
-        self.min_fee.set_half_life(half_life_secs, now);
+        assert!(self.bytes() <= self.bytes_max);
+        let half_life = self.half_life();
+        self.min_fee.set_half_life(half_life, now);
         self.publish();
         Ok(())
     }
@@ -489,7 +507,8 @@ impl Mempool {
         let mut evicted = 0;
         for id in ids {
             self.graph.remove_transaction(id);
-            evicted += u64::from(self.entries.remove(id).is_some());
+            self.entries.remove(id);
+            evicted += 1;
         }
         evicted
     }
@@ -498,20 +517,25 @@ impl Mempool {
         self.entries.bytes() + self.graph.main_memory_bytes()
     }
 
-    fn half_life_secs(&mut self) -> u64 {
+    fn half_life(&mut self) -> HalfLife {
         let bytes = self.bytes();
         if bytes < self.bytes_max / 4 {
-            HALF_LIFE_SECS / 4
+            HalfLife::Hours3
         } else if bytes < self.bytes_max / 2 {
-            HALF_LIFE_SECS / 2
+            HalfLife::Hours6
         } else {
-            HALF_LIFE_SECS
+            HalfLife::Hours12
         }
     }
 
     fn publish(&mut self) {
+        let transactions = self.entries.by_id.len();
+        assert_eq!(
+            self.graph.tx_count(crate::txgraph::Level::Main),
+            transactions
+        );
         let stats = Stats {
-            transactions: self.entries.by_id.len(),
+            transactions,
             bytes: self.bytes(),
             min_fee: self.min_fee,
             evictions: self.evictions,
@@ -610,7 +634,8 @@ impl ChangeSet<'_> {
         self.pool.graph.commit_staging()?;
         let mut replaced = 0;
         for &id in &self.removed {
-            replaced += u64::from(self.pool.entries.remove(id).is_some());
+            self.pool.entries.remove(id);
+            replaced += 1;
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
             self.pool.entries.insert(id, entry);
@@ -1265,7 +1290,7 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::support::{self, coin, entry, outpoint, transaction, txid};
-    use super::{Error, Evictions, MinFee, Rate};
+    use super::{Error, Evictions, HalfLife, MinFee, Rate};
 
     const ANYONE: u8 = 0x51;
 
@@ -1441,15 +1466,19 @@ mod tests {
         add(&mut pool, &spend(&[(txid(1), 0)], 1, 0), 1_000);
         let bytes = pool.bytes();
         for (bytes_max, half_life) in [
-            (bytes, 12 * HOUR),
-            (bytes * 2, 12 * HOUR),
-            (bytes * 2 + 2, 6 * HOUR),
-            (bytes * 4, 6 * HOUR),
-            (bytes * 4 + 4, 3 * HOUR),
+            (bytes, HalfLife::Hours12),
+            (bytes * 2, HalfLife::Hours12),
+            (bytes * 2 + 2, HalfLife::Hours6),
+            (bytes * 4, HalfLife::Hours6),
+            (bytes * 4 + 4, HalfLife::Hours3),
         ] {
             pool.bytes_max = bytes_max;
-            assert_eq!(pool.half_life_secs(), half_life, "{bytes_max}");
+            assert_eq!(pool.half_life(), half_life, "{bytes_max}");
         }
+        assert_eq!(
+            [HalfLife::Hours12, HalfLife::Hours6, HalfLife::Hours3].map(HalfLife::secs),
+            [12 * HOUR, 6 * HOUR, 3 * HOUR]
+        );
     }
 
     #[test]
@@ -1465,16 +1494,19 @@ mod tests {
             (64_800, 353_553),
             (86_400, 250_000),
         ] {
-            let decayed = rate.after(elapsed, 43_200).sat_per_kvb();
+            let decayed = rate.after(elapsed, HalfLife::Hours12).sat_per_kvb();
             assert!(decayed.abs_diff(expected) <= 11, "{elapsed} {decayed}");
         }
-        assert_eq!(Rate::from_sat_per_kvb(3).after(1, 1), Rate(3 << 31));
+        assert_eq!(
+            Rate::from_sat_per_kvb(3).after(3 * HOUR, HalfLife::Hours3),
+            Rate(3 << 31)
+        );
         assert_eq!(Rate(3 << 31).sat_per_kvb(), 2);
         assert_eq!(Rate((3 << 31) - 1).sat_per_kvb(), 1);
         let highest = Rate::from_sat_per_kvb(u64::MAX);
         assert_eq!(highest.sat_per_kvb(), u64::MAX);
-        assert!(highest.after(43_199, 43_200) < highest);
-        assert_eq!(highest.after(u64::MAX, 1), Rate(0));
+        assert!(highest.after(43_199, HalfLife::Hours12) < highest);
+        assert_eq!(highest.after(u64::MAX, HalfLife::Hours3), Rate(0));
         assert_eq!(Rate(u128::MAX >> 1).sat_per_kvb(), u64::MAX);
     }
 
@@ -1483,15 +1515,15 @@ mod tests {
         let mut min_fee = MinFee::ZERO;
         assert_eq!(min_fee.sat_per_kvb(0), 0);
         min_fee.raise(1_000, 0);
-        min_fee.block_connected(43_200, 0);
+        min_fee.block_connected(HalfLife::Hours12, 0);
         let falling = min_fee;
         min_fee.raise(500, 43_200);
         assert_eq!(min_fee, falling);
-        min_fee.set_half_life(43_200, 10);
+        min_fee.set_half_life(HalfLife::Hours12, 10);
         assert_eq!(min_fee, falling);
         min_fee.raise(501, 43_200);
         assert_eq!(min_fee, MinFee::Held(Rate::from_sat_per_kvb(501)));
-        min_fee.set_half_life(10_800, 43_200);
+        min_fee.set_half_life(HalfLife::Hours3, 43_200);
         assert_eq!(min_fee, MinFee::Held(Rate::from_sat_per_kvb(501)));
         assert_eq!(MinFee::Held(Rate::from_sat_per_kvb(50)).sat_per_kvb(0), 100);
         assert_eq!(MinFee::Held(Rate((50 << 32) - 1)).sat_per_kvb(0), 0);
