@@ -62,6 +62,7 @@ jobs:
         id: tailscale
         if: ${{ env.TRUSTED_RUN == 'true' }}
         continue-on-error: true
+        timeout-minutes: 1
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
         with:
           oauth-client-id: T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
