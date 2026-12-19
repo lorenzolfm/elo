@@ -12,6 +12,8 @@ pub(crate) const TIME_AHEAD_SECONDS_MAX: u64 = 2 * 60 * 60;
 pub const DEFAULT_NURSERY_BYTES_BUDGET: std::num::NonZeroUsize =
     crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET;
 
+pub const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize = crate::mempool::DEFAULT_MEMPOOL_BYTES;
+
 const UTXO_GRID_BLOCKS_MAX: u64 = 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX;
 
 const COMPACTION_STEPS_PER_CHECKPOINT_MAX: usize = 16;
@@ -1442,7 +1444,11 @@ impl Chain {
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<crate::utxo_forest::OutNum> {
-        self.inner.borrow().coin_out_num(outpoint)
+        self.inner
+            .borrow()
+            .coin(outpoint)
+            .unwrap()
+            .map(|coin| coin.out_num())
     }
 
     pub(crate) fn blocks_connected(&self) -> u64 {
@@ -3873,20 +3879,17 @@ impl ChainInner {
         self.utxo.next_out_num()
     }
 
-    #[cfg(test)]
-    fn coin_out_num(
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the mempool (#378) accepts transactions")
+    )]
+    pub(crate) fn coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
-    ) -> Option<crate::utxo_forest::OutNum> {
-        match &self.store {
-            StoreState::Persistent(store) => {
-                let guard = lock_header_store(store);
-                self.utxo
-                    .coin_out_num_with_storage(Some(guard.storage()), outpoint)
-            }
-            StoreState::Memory => self.utxo.coin_out_num_with_storage(None, outpoint),
-            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
-        }
+    ) -> Result<Option<crate::utxo_forest::ForestCoin>, crate::storage::StorageError> {
+        let guard = self.store.lock_if_persistent();
+        let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+        self.utxo.coin(storage, outpoint)
     }
 
     pub(crate) fn blocks_connected(&self) -> u64 {

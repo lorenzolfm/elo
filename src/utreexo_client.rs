@@ -2734,6 +2734,7 @@ mod tests {
         let network = crate::chainparams::Network::Mainnet;
         let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
             crate::chainparams::Network::Regtest,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

@@ -99,6 +99,7 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
     let body = runtime.block_on(async {
         let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
             elo::chainparams::Network::Regtest,
+            elo::chain::DEFAULT_MEMPOOL_BYTES,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
         )
@@ -952,6 +953,7 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
     runtime.block_on(async {
         let (owner, chain) = elo::chain::ChainOwner::spawn_with_config(
             elo::chainparams::Network::Regtest,
+            elo::chain::DEFAULT_MEMPOOL_BYTES,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
         )
