@@ -140,7 +140,8 @@ impl SystemAddrRng {
         Ok(Self(u64::from_le_bytes(bytes)))
     }
 
-    pub const fn from_seed(seed: u64) -> Self {
+    #[cfg(test)]
+    pub(crate) const fn from_seed(seed: u64) -> Self {
         Self(seed)
     }
 }
@@ -702,13 +703,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
-    pub fn save(&mut self, dir: &std::path::Path) -> Result<(), std::io::Error> {
-        let encoded = self.encode();
-        write_encoded(dir, &encoded)?;
-        self.saved_generation = self.generation;
-        Ok(())
-    }
-
     pub fn is_dirty(&self) -> bool {
         self.generation != self.saved_generation
     }
@@ -767,7 +761,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.saved_generation = self.saved_generation.max(saved.0);
     }
 
-    pub fn encode(&self) -> Vec<u8> {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn encode(&self) -> Vec<u8> {
         self.snapshot().encode()
     }
 
@@ -953,10 +948,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         &self.secret_key
     }
 
-    pub fn group(&self, ip: std::net::IpAddr) -> crate::netgroup::NetGroup {
-        self.mapper.group(ip)
-    }
-
     pub fn group_net(&self, addr: crate::net::NetAddr) -> crate::netgroup::NetGroup {
         self.mapper.group_net(addr)
     }
@@ -969,15 +960,18 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.len() == 0
     }
 
-    pub fn new_len(&self) -> usize {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn new_len(&self) -> usize {
         self.new_count
     }
 
-    pub fn tried_len(&self) -> usize {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn tried_len(&self) -> usize {
         self.tried_count
     }
 
-    pub fn tried_collisions_len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn tried_collisions_len(&self) -> usize {
         self.tried_collisions.len()
     }
 
@@ -1308,7 +1302,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             .count()
     }
 
-    pub fn select(&self, new_only: bool, now: u64, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
+    #[cfg(test)]
+    pub(crate) fn select(
+        &self,
+        new_only: bool,
+        now: u64,
+        rng: &mut impl AddrRng,
+    ) -> Option<SelectedAddr> {
         self.select_filtered(0, new_only, now, rng, |_| true)
     }
 
@@ -1322,7 +1322,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.select_filtered(0, new_only, now, rng, |addr| proxy.allows_net_addr(addr))
     }
 
-    pub fn select_with_services(
+    #[cfg(test)]
+    pub(crate) fn select_with_services(
         &self,
         required_services: u64,
         new_only: bool,
@@ -1409,7 +1410,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         None
     }
 
-    pub fn select_tried_collision(&mut self, rng: &mut impl AddrRng) -> Option<SelectedAddr> {
+    #[cfg(test)]
+    pub(crate) fn select_tried_collision(
+        &mut self,
+        rng: &mut impl AddrRng,
+    ) -> Option<SelectedAddr> {
         let count = self.tried_collisions.len();
         if count == 0 {
             return None;
@@ -1480,7 +1485,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
-    pub fn get_addr(
+    #[cfg(test)]
+    pub(crate) fn get_addr(
         &self,
         max_addresses: usize,
         max_pct: u8,
@@ -3539,7 +3545,8 @@ mod tests {
         let mut rng = super::SystemAddrRng::from_seed(7);
         assert!(am.add(addr, 1, now, src, 0, now, &mut rng));
         assert!(am.good(addr, true, now));
-        am.save(&dir).unwrap();
+        let saved = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(saved);
         assert!(!am.is_dirty());
         assert!(path.exists());
         assert!(!dir.join(super::FILENAME_TMP).exists());
@@ -3594,7 +3601,7 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(am.save(&dir).is_err());
+        assert!(am.snapshot().write(&dir).is_err());
     }
 
     #[test]
