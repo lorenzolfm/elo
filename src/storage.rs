@@ -8714,6 +8714,7 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    #[cfg(test)]
     pub(crate) fn block_out_ranges(
         &self,
         stop_height: usize,

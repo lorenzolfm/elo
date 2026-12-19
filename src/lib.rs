@@ -42,7 +42,7 @@ mod serialize;
 #[cfg(any(test, fuzzing))]
 mod sim;
 mod storage;
-pub mod swiftsync;
+mod swiftsync;
 mod transaction;
 mod transport;
 mod txindex;
