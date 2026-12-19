@@ -1636,7 +1636,9 @@ mod tests {
     #[test]
     fn a_transaction_enters_the_mempool_on_the_chain_thread() {
         let transactions = &crate::fixtures::mempool_accept::TRANSACTIONS;
-        let chain = crate::mempool_accept::support::core_chain();
+        let mut chain = crate::mempool_accept::support::core_chain();
+        let threads = crate::script_pool::ScriptThreads::new(4).unwrap();
+        *chain.script_pool() = crate::script_pool::ScriptPool::new(threads).unwrap();
         let (owner, handle) =
             super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES).unwrap();
         block_on(async {
