@@ -3713,10 +3713,7 @@ impl ChainInner {
     }
 
     fn stored_work(&self, header: &crate::block::BlockHeader) -> crate::pow::Work {
-        match crate::pow::work(header.bits, self.network()) {
-            Some(work) => work,
-            None => panic!("a header of the chain has bits with no target"),
-        }
+        header_work(header, self.network())
     }
 
     fn extend_store(
@@ -3783,21 +3780,7 @@ impl ChainInner {
     }
 
     pub(crate) fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition> {
-        let block_height = height.get();
-        if block_height <= self.below_tip.len() {
-            let header = self.header_at(block_height);
-            let prev_median_time_past =
-                median_time_past_at(&self.below_tip, &self.tip, block_height - 1);
-            assert!(header.time > prev_median_time_past);
-            Some(BlockPosition {
-                network: self.network(),
-                height,
-                hash: header.hash(),
-                prev_median_time_past,
-            })
-        } else {
-            None
-        }
+        block_position_from_headers(self.network(), &self.below_tip, &self.tip, height)
     }
 
     pub(crate) fn id(&self) -> ChainId {
@@ -3918,15 +3901,7 @@ impl ChainInner {
     }
 
     fn bip30_check(&self, height: std::num::NonZeroUsize) -> crate::utxo::Bip30Check {
-        assert!(height.get() <= self.below_tip.len());
-        if self
-            .network()
-            .bip34_implies_bip30(height, |ancestor| self.header_at(ancestor.get()).hash())
-        {
-            crate::utxo::Bip30Check::SkipPostBip34
-        } else {
-            crate::utxo::Bip30Check::Enforce
-        }
+        bip30_check_from_headers(self.network(), &self.below_tip, &self.tip, height)
     }
 
     fn needs_recovery(&self) -> bool {
@@ -4087,44 +4062,136 @@ impl ChainInner {
     > {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         let connected_before = self.utxo.height();
-        let (first_connected, first_undo, first_rollback, first_work) = self
-            .connect_one(first)
-            .map_err(|error| ConnectBlocksError::from_block(0, error))?;
         let has_store = matches!(self.store, StoreState::Persistent(_));
+        let total_blocks = 1 + rest.len();
         let mut undos = if has_store {
-            let mut list = Vec::with_capacity(1 + rest.len());
-            list.push(first_undo);
-            list
+            Vec::with_capacity(total_blocks)
         } else {
             Vec::new()
         };
-        let mut rollbacks = Vec::with_capacity(1 + rest.len());
-        rollbacks.push((first_rollback, first_work));
+        let mut rollbacks = Vec::with_capacity(total_blocks);
+        let mut tx_counts = Vec::with_capacity(total_blocks);
+        let mut first_connected = None;
         let mut rest_connected = Vec::with_capacity(rest.len());
-        for (index, next) in rest.iter().enumerate() {
-            match self.connect_one(next) {
-                Ok((connected, raw_undo, batch_rollback, block_work)) => {
-                    if has_store {
-                        undos.push(raw_undo);
-                    }
-                    rollbacks.push((batch_rollback, block_work));
-                    rest_connected.push(connected);
+
+        let (script_result, non_script_error) = {
+            let mut session = self.script_pool.begin_session();
+            let mut non_script_error = None;
+            let mut stopped_on_script_failure = false;
+            for (block_index, block) in std::iter::once(first)
+                .chain(rest.iter().copied())
+                .enumerate()
+            {
+                if session.has_failure_before(block_index) {
+                    stopped_on_script_failure = true;
+                    break;
                 }
-                Err(error) => {
-                    self.rollback_batch(rollbacks);
-                    assert_eq!(self.utxo.height(), connected_before);
-                    if let StoreState::Persistent(store) = &self.store {
-                        assert_eq!(
-                            self.utxo.next_out_num(),
-                            lock_header_store(store).staged_next_out_num()
-                        );
+                let Ok(tx_count) = std::num::NonZeroU32::try_from(block.transactions_count())
+                else {
+                    non_script_error =
+                        Some((block_index, crate::utxo::ConnectError::OutNumOverflow));
+                    break;
+                };
+                let position = block.position();
+                let height = block.height();
+                let network = self.utxo.network();
+                assert_eq!(height.get(), self.utxo.height() + 1);
+                assert_eq!(
+                    block_position_from_headers(network, &self.below_tip, &self.tip, height),
+                    Some(position)
+                );
+                assert_eq!(block.header().prev, self.utxo.best_block());
+                let block_work =
+                    header_work(header_at(&self.below_tip, &self.tip, height.get()), network);
+                let block_chain_work = self.connected_work.saturating_add(block_work);
+                assert!(block_chain_work <= self.work);
+                let bip30_check =
+                    bip30_check_from_headers(network, &self.below_tip, &self.tip, height);
+
+                let prefetched = {
+                    let guard = self.store.lock_if_persistent();
+                    let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+                    self.utxo.prefetch_block(storage, block, bip30_check)
+                };
+                let prefetched = match prefetched {
+                    Ok(prefetched) => prefetched,
+                    Err(error) => {
+                        non_script_error = Some((block_index, error));
+                        break;
                     }
-                    return Err(ConnectBlocksError::from_block(1 + index, error));
+                };
+
+                let below_tip = &self.below_tip;
+                let tip = &self.tip;
+                let outcome = match self.utxo.connect_prefetched_block(
+                    &prefetched,
+                    |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
+                    &mut session,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        non_script_error = Some((block_index, error));
+                        break;
+                    }
+                };
+
+                assert_eq!(self.utxo.height(), height.get());
+                assert_eq!(self.utxo.best_block(), position.hash());
+                self.connected_work = block_chain_work;
+                tx_counts.push(tx_count);
+                if has_store {
+                    undos.push(outcome.raw_undo);
+                }
+                rollbacks.push((outcome.batch_rollback, block_work));
+                if block_index == 0 {
+                    first_connected = Some(outcome.connected);
+                } else {
+                    rest_connected.push(outcome.connected);
                 }
             }
+            let script_result = match &non_script_error {
+                Some((failed_block, _)) => session.finish_before(*failed_block),
+                None => session.finish(),
+            };
+            if stopped_on_script_failure {
+                assert!(script_result.is_err());
+            }
+            (script_result, non_script_error)
+        };
+
+        let batch_error = match script_result {
+            Err(failure) => {
+                if let Some((failed_block, _)) = &non_script_error {
+                    assert!(failure.block_index < *failed_block);
+                }
+                Some((
+                    failure.block_index,
+                    crate::utxo::ConnectError::Script(failure.error),
+                ))
+            }
+            Ok(()) => non_script_error,
+        };
+        if let Some((failed_index, error)) = batch_error {
+            self.rollback_batch(rollbacks);
+            assert_eq!(self.utxo.height(), connected_before);
+            if let StoreState::Persistent(store) = &self.store {
+                assert_eq!(
+                    self.utxo.next_out_num(),
+                    lock_header_store(store).staged_next_out_num()
+                );
+            }
+            return Err(ConnectBlocksError::from_block(failed_index, error));
         }
+
+        let first_connected = first_connected.expect("first block connected");
+        assert_eq!(rest_connected.len(), rest.len());
+        assert_eq!(tx_counts.len(), total_blocks);
+        for tx_count in tx_counts {
+            self.push_connected_tx_count(tx_count);
+        }
+        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         if let StoreState::Persistent(store) = &self.store {
-            assert_eq!(undos.len(), 1 + rest.len());
+            assert_eq!(undos.len(), total_blocks);
             let mut records = Vec::with_capacity(undos.len());
             for (block, undo) in std::iter::once(first)
                 .chain(rest.iter().copied())
@@ -4190,57 +4257,6 @@ impl ChainInner {
             self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
         }
         Ok((first_connected, rest_connected))
-    }
-
-    fn connect_one(
-        &mut self,
-        block: &crate::block::CheckedBlock,
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<u8>,
-            crate::utxo::BatchBlockRollback,
-            crate::pow::Work,
-        ),
-        crate::utxo::ConnectError,
-    > {
-        let position = block.position();
-        let height = block.height();
-        assert_eq!(height.get(), self.utxo.height() + 1);
-        assert_eq!(self.block_position(height), Some(position));
-        assert_eq!(block.header().prev, self.utxo.best_block());
-        let block_work = self.stored_work(self.header_at(height.get()));
-        let block_chain_work = self.connected_work.saturating_add(block_work);
-        assert!(block_chain_work <= self.work);
-        let bip30_check = self.bip30_check(height);
-        let below_tip = &self.below_tip;
-        let tip = &self.tip;
-        let guard = self.store.lock_if_persistent();
-        let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
-        let outcome = self.utxo.connect_block_with_storage(
-            storage,
-            block,
-            bip30_check,
-            |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
-            &mut self.script_pool,
-        )?;
-        drop(guard);
-        assert_eq!(self.utxo.height(), height.get());
-        assert_eq!(self.utxo.best_block(), position.hash());
-        self.connected_work = block_chain_work;
-        let Ok(tx_count) = std::num::NonZeroU32::try_from(block.transactions_count()) else {
-            self.utxo.rollback_batch_block(outcome.batch_rollback);
-            self.connected_work = self.connected_work.minus(block_work);
-            return Err(crate::utxo::ConnectError::OutNumOverflow);
-        };
-        self.push_connected_tx_count(tx_count);
-        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
-        Ok((
-            outcome.connected,
-            outcome.raw_undo,
-            outcome.batch_rollback,
-            block_work,
-        ))
     }
 
     fn push_connected_tx_count(&mut self, tx_count: std::num::NonZeroU32) {
@@ -4512,6 +4528,44 @@ impl ChainInner {
     }
 }
 
+fn block_position_from_headers(
+    network: crate::chainparams::Network,
+    below_tip: &[crate::block::BlockHeader],
+    tip: &crate::block::BlockHeader,
+    height: std::num::NonZeroUsize,
+) -> Option<BlockPosition> {
+    let block_height = height.get();
+    if block_height <= below_tip.len() {
+        let header = header_at(below_tip, tip, block_height);
+        let prev_median_time_past = median_time_past_at(below_tip, tip, block_height - 1);
+        assert!(header.time > prev_median_time_past);
+        Some(BlockPosition {
+            network,
+            height,
+            hash: header.hash(),
+            prev_median_time_past,
+        })
+    } else {
+        None
+    }
+}
+
+fn bip30_check_from_headers(
+    network: crate::chainparams::Network,
+    below_tip: &[crate::block::BlockHeader],
+    tip: &crate::block::BlockHeader,
+    height: std::num::NonZeroUsize,
+) -> crate::utxo::Bip30Check {
+    assert!(height.get() <= below_tip.len());
+    if network.bip34_implies_bip30(height, |ancestor| {
+        header_at(below_tip, tip, ancestor.get()).hash()
+    }) {
+        crate::utxo::Bip30Check::SkipPostBip34
+    } else {
+        crate::utxo::Bip30Check::Enforce
+    }
+}
+
 #[derive(Debug)]
 enum BlockReadSource {
     Genesis(crate::chainparams::Network),
@@ -4563,6 +4617,16 @@ fn header_at<'a>(
             assert_eq!(height, below_tip.len());
             tip
         }
+    }
+}
+
+fn header_work(
+    header: &crate::block::BlockHeader,
+    network: crate::chainparams::Network,
+) -> crate::pow::Work {
+    match crate::pow::work(header.bits, network) {
+        Some(work) => work,
+        None => panic!("a header of the chain has bits with no target"),
     }
 }
 
@@ -6663,6 +6727,235 @@ mod tests {
         assert_eq!(reopened.connected_height(), 0);
         assert_eq!(reopened.tip().height(), 2);
         assert_eq!(reopened.blocks_connected(), 0);
+    }
+
+    #[test]
+    fn connect_blocks_indexed_rolls_back_batch_on_script_failure_and_deterministically_orders_errors()
+     {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_block = |height: usize,
+                          prev: crate::block::BlockHeader,
+                          coinbase_script: Vec<u8>,
+                          rest: Vec<crate::transaction::Transaction>| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.push(0);
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: coinbase_script,
+                }],
+                0,
+            )
+            .unwrap();
+            let txids = std::iter::once(coinbase.txid().to_byte_array())
+                .chain(rest.iter().map(|tx| tx.txid().to_byte_array()))
+                .collect();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest,
+                }),
+            }
+        };
+
+        let secret = secp256k1::SecretKey::from_secret_bytes([9; 32]).unwrap();
+        let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();
+        let mut p2pk_script = vec![u8::try_from(public_key.len()).unwrap()];
+        p2pk_script.extend_from_slice(&public_key);
+        p2pk_script.push(0xac);
+        let mut bad_sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([5; 32]), &secret)
+            .serialize_der()
+            .to_vec();
+        bad_sig.push(0x01);
+        let mut bad_p2pk_sig = vec![u8::try_from(bad_sig.len()).unwrap()];
+        bad_p2pk_sig.extend_from_slice(&bad_sig);
+
+        let mut base_blocks = Vec::new();
+        let mut prev_header = genesis;
+        for height in 1usize..=104 {
+            let script_pubkey = if height == 2 {
+                p2pk_script.clone()
+            } else if height == 3 {
+                vec![crate::script::OP_1, crate::script::OP_RETURN]
+            } else {
+                vec![crate::script::OP_1]
+            };
+            let block = make_block(height, prev_header, script_pubkey, Vec::new());
+            prev_header = block.header;
+            base_blocks.push(block);
+        }
+
+        let coinbase_1_txid = base_blocks[0].transactions.as_ref().unwrap().first.txid();
+        let coinbase_2_txid = base_blocks[1].transactions.as_ref().unwrap().first.txid();
+        let coinbase_3_txid = base_blocks[2].transactions.as_ref().unwrap().first.txid();
+        let coinbase_4_txid = base_blocks[3].transactions.as_ref().unwrap().first.txid();
+
+        let make_spend = |txid: bitcoin_hashes::sha256d::Hash, script_sig: Vec<u8>| {
+            crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint { txid, vout: 0 },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 4_999_999_000,
+                    script_pubkey: vec![crate::script::OP_1],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let block_105_ok = make_block(
+            105,
+            prev_header,
+            vec![crate::script::OP_1],
+            vec![make_spend(coinbase_1_txid, Vec::new())],
+        );
+        let block_106_bad_script = make_block(
+            106,
+            block_105_ok.header,
+            vec![crate::script::OP_1],
+            vec![make_spend(coinbase_2_txid, bad_p2pk_sig)],
+        );
+        let block_107_ok = make_block(
+            107,
+            block_106_bad_script.header,
+            vec![crate::script::OP_1],
+            vec![make_spend(coinbase_4_txid, Vec::new())],
+        );
+        let block_107_missing_input = make_block(
+            107,
+            block_106_bad_script.header,
+            vec![crate::script::OP_1],
+            vec![make_spend(
+                bitcoin_hashes::sha256d::Hash::from_byte_array([0xee; 32]),
+                Vec::new(),
+            )],
+        );
+        let block_107_fast_bad_script = make_block(
+            107,
+            block_106_bad_script.header,
+            vec![crate::script::OP_1],
+            vec![make_spend(coinbase_3_txid, Vec::new())],
+        );
+
+        let check_block = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            use crate::serialize::Encode;
+            let pos = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            let mut raw = Vec::new();
+            block.encode(&mut raw);
+            crate::block::CheckedBlock::decode_raw(pos, &raw).unwrap()
+        };
+
+        let base_headers: Vec<crate::block::BlockHeader> =
+            base_blocks.iter().map(|b| b.header).collect();
+        let scenarios = [
+            &block_107_ok,
+            &block_107_missing_input,
+            &block_107_fast_bad_script,
+        ];
+
+        for threads in [1usize, 4] {
+            for persistent in [false, true] {
+                for block_107 in scenarios {
+                    let pool = crate::script_pool::ScriptPool::new(
+                        crate::script_pool::ScriptThreads::new(threads).unwrap(),
+                    )
+                    .unwrap();
+                    let mut chain = if persistent {
+                        let storage = crate::storage::test_support::SharedSimStorage::new(
+                            crate::storage::test_support::SimDisk::new(),
+                        );
+                        super::Chain::open_with_storage_work_min(
+                            regtest,
+                            Box::new(storage),
+                            crate::fixtures::CLOCK,
+                            crate::pow::Work::ZERO,
+                            pool,
+                        )
+                        .unwrap()
+                    } else {
+                        super::Chain::with_config(regtest, pool)
+                    };
+
+                    let mut all_headers = base_headers.clone();
+                    all_headers.push(block_105_ok.header);
+                    all_headers.push(block_106_bad_script.header);
+                    all_headers.push(block_107.header);
+                    chain
+                        .extend(
+                            crate::fixtures::headers_batch(&all_headers),
+                            crate::fixtures::CLOCK,
+                        )
+                        .unwrap();
+                    let checked_base: Vec<crate::block::CheckedBlock> = base_blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(offset, block)| check_block(&chain, offset + 1, block))
+                        .collect();
+                    let rest_base: Vec<&crate::block::CheckedBlock> =
+                        checked_base[1..].iter().collect();
+                    chain
+                        .connect_blocks_indexed(&checked_base[0], &rest_base)
+                        .unwrap();
+
+                    let height_before = chain.connected_height();
+                    let work_before = chain.inner.borrow().connected_work;
+                    let summary_before = chain.utxo_summary();
+                    assert_eq!(height_before, 104);
+
+                    let c105 = check_block(&chain, 105, &block_105_ok);
+                    let c106 = check_block(&chain, 106, &block_106_bad_script);
+                    let c107 = check_block(&chain, 107, block_107);
+                    for _ in 0..4 {
+                        let result = chain.connect_blocks_indexed(&c105, &[&c106, &c107]);
+                        assert!(
+                            matches!(
+                                result,
+                                Err(super::ConnectBlocksError::Block {
+                                    index: 1,
+                                    error: crate::utxo::ConnectError::Script(
+                                        crate::script::ScriptError::EvalFalse
+                                    ),
+                                })
+                            ),
+                            "threads={threads} persistent={persistent} result={result:?}"
+                        );
+                        assert_eq!(chain.connected_height(), height_before);
+                        assert_eq!(chain.inner.borrow().connected_work, work_before);
+                        assert_eq!(chain.utxo_summary(), summary_before);
+                        assert_eq!(chain.blocks_connected(), 104);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
