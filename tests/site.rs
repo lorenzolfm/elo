@@ -367,6 +367,11 @@ fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+fn contains_new_tab_notice(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("new tab") || lower.contains("new window")
+}
+
 fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
     assert!(!html.is_empty());
     const { assert!(CODE_BLOCKS_MAX > 0) };
@@ -415,6 +420,16 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
             if !rel_tokens.contains("noopener") || !rel_tokens.contains("noreferrer") {
                 return Err(format!(
                     "target=\"_blank\" element missing noopener noreferrer in rel=\"{rel}\""
+                ));
+            }
+            let inner = rest.split_once("</a>").map_or("", |(body, _)| body);
+            let has_notice = extract_html_attr(tag, "aria-label")
+                .is_some_and(contains_new_tab_notice)
+                || extract_html_attr(tag, "title").is_some_and(contains_new_tab_notice)
+                || contains_new_tab_notice(inner);
+            if !has_notice {
+                return Err(format!(
+                    "target=\"_blank\" element missing new-tab notice: <{tag}>"
                 ));
             }
         }
@@ -894,9 +909,36 @@ fn site_drift_checks_detect_stale_claims() {
     assert_ne!(whitespace_id, html);
     assert!(check_code_blocks_and_links_accessibility(&whitespace_id).is_err());
 
-    let unsafe_blank_link = html.replacen("rel=\"noopener noreferrer\"", "rel=\"noopener\"", 1);
-    assert_ne!(unsafe_blank_link, html);
-    assert!(check_code_blocks_and_links_accessibility(&unsafe_blank_link).is_err());
+    let with_link = |link: &str| html.replacen("</body>", &format!("{link}</body>"), 1);
+    for rejected_link in [
+        r#"<a href="https://example.com" target="_blank" rel="noopener">Example (opens in a new tab)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r#"<a href="HTTPS://example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r#"<a href="//example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r##"<a href="#start" target="_blank" rel="noopener noreferrer">Example</a>"##,
+    ] {
+        let rejected = with_link(rejected_link);
+        assert_ne!(rejected, html);
+        assert!(
+            check_code_blocks_and_links_accessibility(&rejected).is_err(),
+            "accepted {rejected_link}"
+        );
+    }
+    for accepted_link in [
+        r#"<a href="https://example.com">Example</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example (opens in a new tab)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example (opens in a new window)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer" aria-label="Example (opens in a new tab)">Example</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer" title="Opens in a new tab">Example</a>"#,
+    ] {
+        let accepted = with_link(accepted_link);
+        assert_ne!(accepted, html);
+        assert_eq!(
+            check_code_blocks_and_links_accessibility(&accepted),
+            Ok(()),
+            "rejected {accepted_link}"
+        );
+    }
 
     let wrapped_pre = html.replacen(
         "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
