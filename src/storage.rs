@@ -405,6 +405,61 @@ fn aligned_buffer_offset(base_addr: usize) -> usize {
     offset
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PosixIoCounters {
+    sync_dir_calls: usize,
+    open_calls: usize,
+    scratch_allocs: usize,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static POSIX_IO_COUNTERS: std::cell::Cell<PosixIoCounters> =
+        const { std::cell::Cell::new(PosixIoCounters {
+            sync_dir_calls: 0,
+            open_calls: 0,
+            scratch_allocs: 0,
+        }) };
+}
+
+#[cfg(test)]
+fn reset_posix_io_counters() {
+    POSIX_IO_COUNTERS.with(|counters| counters.set(PosixIoCounters::default()));
+}
+
+#[cfg(test)]
+fn posix_io_counters() -> PosixIoCounters {
+    POSIX_IO_COUNTERS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_sync_dir_call() {
+    POSIX_IO_COUNTERS.with(|counters| {
+        let mut current = counters.get();
+        current.sync_dir_calls += 1;
+        counters.set(current);
+    });
+}
+
+#[cfg(test)]
+fn record_open_call() {
+    POSIX_IO_COUNTERS.with(|counters| {
+        let mut current = counters.get();
+        current.open_calls += 1;
+        counters.set(current);
+    });
+}
+
+#[cfg(test)]
+fn record_scratch_alloc() {
+    POSIX_IO_COUNTERS.with(|counters| {
+        let mut current = counters.get();
+        current.scratch_allocs += 1;
+        counters.set(current);
+    });
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct IoScratch {
     buffer: std::sync::Mutex<Option<AlignedSectorBuf>>,
@@ -604,6 +659,25 @@ pub(crate) enum FileId {
     FilterSegment(u32),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexKind {
+    Filter,
+    Txpos,
+    Txid,
+}
+
+impl IndexKind {
+    const fn index(self) -> usize {
+        match self {
+            IndexKind::Filter => 0,
+            IndexKind::Txpos => 1,
+            IndexKind::Txid => 2,
+        }
+    }
+}
+
+const LAZY_FILE_COUNT: usize = 6;
+
 impl FileId {
     const fn name(self) -> &'static str {
         match self {
@@ -636,6 +710,18 @@ impl FileId {
                 | FileId::TxidMeta
                 | FileId::TxidGrid
         )
+    }
+
+    const fn lazy_file_index(self) -> usize {
+        match self {
+            FileId::FilterMeta => 0,
+            FileId::TxposMeta => 1,
+            FileId::TxposDir => 2,
+            FileId::TxposData => 3,
+            FileId::TxidMeta => 4,
+            FileId::TxidGrid => 5,
+            _ => panic!("not a lazy file"),
+        }
     }
 
     pub(crate) const fn is_index_file(self) -> bool {
@@ -1003,6 +1089,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         None
     }
 
+    fn index_storage_for(&self, _kind: IndexKind) -> Option<Box<dyn Storage>> {
+        self.index_storage()
+    }
+
     fn write_sectors(
         &mut self,
         file: FileId,
@@ -1118,7 +1208,189 @@ fn flush_dirty_segment(
 #[derive(Debug)]
 struct CachedReadSegment {
     segment: u32,
-    handle: std::fs::File,
+    handle: std::sync::Arc<std::fs::File>,
+}
+
+#[derive(Debug)]
+struct SharedActiveSegment {
+    segment: u32,
+    handle: std::sync::Arc<std::fs::File>,
+    sync_state: SegmentSyncState,
+}
+
+#[derive(Debug, Default)]
+struct IndexHandleCache {
+    lazy_files: [Option<std::sync::Arc<std::fs::File>>; LAZY_FILE_COUNT],
+    active_filter: Option<SharedActiveSegment>,
+    filter_dir_synced: bool,
+}
+
+#[derive(Debug, Default)]
+struct SharedIndexHandles {
+    inner: std::sync::Mutex<IndexHandleCache>,
+}
+
+impl SharedIndexHandles {
+    fn lock(&self) -> std::sync::MutexGuard<'_, IndexHandleCache> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn cached_lazy_file(&self, file: FileId) -> Option<std::sync::Arc<std::fs::File>> {
+        assert!(file.is_lazy_file());
+        self.lock().lazy_files[file.lazy_file_index()].clone()
+    }
+
+    fn open_existing_lazy_file(
+        &self,
+        dir: &std::path::Path,
+        file: FileId,
+    ) -> Result<Option<std::sync::Arc<std::fs::File>>, StorageError> {
+        assert!(file.is_lazy_file());
+        if let Some(handle) = self.cached_lazy_file(file) {
+            return Ok(Some(handle));
+        }
+        let path = dir.join(file.name());
+        match open_existing_rw_file(&path, file) {
+            Ok(opened) => {
+                let opened = std::sync::Arc::new(opened);
+                let mut cache = self.lock();
+                let slot = &mut cache.lazy_files[file.lazy_file_index()];
+                Ok(Some(std::sync::Arc::clone(slot.get_or_insert(opened))))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn ensure_lazy_file_open(
+        &self,
+        dir: &std::path::Path,
+        file: FileId,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        assert!(file.is_lazy_file());
+        if let Some(handle) = self.cached_lazy_file(file) {
+            return Ok(handle);
+        }
+        let path = dir.join(file.name());
+        let opened = std::sync::Arc::new(open_or_create_data_file(&path, dir, file)?);
+        let mut cache = self.lock();
+        let slot = &mut cache.lazy_files[file.lazy_file_index()];
+        Ok(std::sync::Arc::clone(slot.get_or_insert(opened)))
+    }
+
+    fn ensure_filter_segment_dir(
+        &self,
+        dir: &std::path::Path,
+    ) -> Result<std::path::PathBuf, StorageError> {
+        let dir_path = dir.join(SegmentKind::Filter.dir_name());
+        if self.lock().filter_dir_synced {
+            return Ok(dir_path);
+        }
+        match std::fs::create_dir(&dir_path) {
+            Ok(()) => {
+                sync_dir(dir)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !dir_path.is_dir() {
+                    return Err(StorageError::from_io(
+                        FileId::Directory,
+                        Operation::CreateDir,
+                        &error,
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(StorageError::from_io(
+                    FileId::Directory,
+                    Operation::CreateDir,
+                    &error,
+                ));
+            }
+        }
+        self.lock().filter_dir_synced = true;
+        Ok(dir_path)
+    }
+
+    fn cached_filter_segment(&self, segment: u32) -> Option<std::sync::Arc<std::fs::File>> {
+        self.lock()
+            .active_filter
+            .as_ref()
+            .filter(|active| active.segment == segment)
+            .map(|active| std::sync::Arc::clone(&active.handle))
+    }
+
+    fn ensure_filter_segment_open_for_write(
+        &self,
+        dir: &std::path::Path,
+        segment: u32,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        let previous_dirty = {
+            let mut cache = self.lock();
+            if let Some(active) = &mut cache.active_filter {
+                if active.segment == segment {
+                    active.sync_state = SegmentSyncState::Dirty;
+                    return Ok(std::sync::Arc::clone(&active.handle));
+                }
+                if active.sync_state == SegmentSyncState::Dirty {
+                    Some((active.segment, std::sync::Arc::clone(&active.handle)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((prev_segment, prev_handle)) = previous_dirty {
+            prev_handle.sync_all().map_err(|error| {
+                StorageError::from_io(FileId::FilterSegment(prev_segment), Operation::Sync, &error)
+            })?;
+        }
+        let dir_path = self.ensure_filter_segment_dir(dir)?;
+        let path = dir_path.join(SegmentKind::Filter.file_name(segment));
+        let opened = std::sync::Arc::new(open_segment_file(
+            &path,
+            &dir_path,
+            FileId::FilterSegment(segment),
+        )?);
+        let mut cache = self.lock();
+        cache.active_filter = Some(SharedActiveSegment {
+            segment,
+            handle: std::sync::Arc::clone(&opened),
+            sync_state: SegmentSyncState::Dirty,
+        });
+        Ok(opened)
+    }
+
+    fn sync_filter_segment(&self, dir: &std::path::Path, segment: u32) -> Result<(), StorageError> {
+        let file = FileId::FilterSegment(segment);
+        if let Some(handle) = self.cached_filter_segment(segment) {
+            handle
+                .sync_all()
+                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
+            let mut cache = self.lock();
+            if let Some(active) = &mut cache.active_filter
+                && active.segment == segment
+            {
+                active.sync_state = SegmentSyncState::Clean;
+            }
+            return Ok(());
+        }
+        let dir_path = self.ensure_filter_segment_dir(dir)?;
+        let path = dir_path.join(SegmentKind::Filter.file_name(segment));
+        let handle = open_segment_file(&path, &dir_path, file)?;
+        handle
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn invalidate_filter_segments_above(&self, max_segment: u32) {
+        let mut cache = self.lock();
+        if matches!(&cache.active_filter, Some(active) if active.segment > max_segment) {
+            cache.active_filter = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1169,11 +1441,11 @@ impl PosixSegmentReader {
             Some(cached) if cached.segment == segment => cached,
             _ => {
                 let path = self.dir.join(kind.dir_name()).join(kind.file_name(segment));
-                let handle = open_existing_data_file(&path, file)?;
+                let handle = std::sync::Arc::new(open_existing_data_file(&path, file)?);
                 slot.insert(CachedReadSegment { segment, handle })
             }
         };
-        read(&cached.handle)
+        read(cached.handle.as_ref())
     }
 }
 
@@ -1205,136 +1477,47 @@ impl SegmentReader for PosixSegmentReader {
 #[derive(Debug)]
 struct PosixIndexStorage {
     dir: std::path::PathBuf,
-    filter_meta: Option<std::fs::File>,
-    txpos_meta: Option<std::fs::File>,
-    txpos_dir: Option<std::fs::File>,
-    txpos_data: Option<std::fs::File>,
-    txid_meta: Option<std::fs::File>,
-    txid_grid: Option<std::fs::File>,
-    active_filter: Option<ActiveSegment>,
-    io_scratch: IoScratch,
+    handles: std::sync::Arc<SharedIndexHandles>,
+    io_scratch: std::sync::Arc<IoScratch>,
 }
 
 impl PosixIndexStorage {
-    fn new(dir: std::path::PathBuf) -> PosixIndexStorage {
+    fn with_shared(
+        dir: std::path::PathBuf,
+        handles: std::sync::Arc<SharedIndexHandles>,
+        io_scratch: std::sync::Arc<IoScratch>,
+    ) -> PosixIndexStorage {
         PosixIndexStorage {
             dir,
-            filter_meta: None,
-            txpos_meta: None,
-            txpos_dir: None,
-            txpos_data: None,
-            txid_meta: None,
-            txid_grid: None,
-            active_filter: None,
-            io_scratch: IoScratch::default(),
+            handles,
+            io_scratch,
         }
     }
 
-    fn lazy_file(&self, file: FileId) -> &Option<std::fs::File> {
-        match file {
-            FileId::FilterMeta => &self.filter_meta,
-            FileId::TxposMeta => &self.txpos_meta,
-            FileId::TxposDir => &self.txpos_dir,
-            FileId::TxposData => &self.txpos_data,
-            FileId::TxidMeta => &self.txid_meta,
-            FileId::TxidGrid => &self.txid_grid,
-            _ => panic!("not an index lazy file: {file:?}"),
-        }
+    #[cfg(test)]
+    fn new(dir: std::path::PathBuf) -> PosixIndexStorage {
+        PosixIndexStorage::with_shared(
+            dir,
+            std::sync::Arc::new(SharedIndexHandles::default()),
+            std::sync::Arc::new(IoScratch::default()),
+        )
     }
 
-    fn lazy_file_mut(&mut self, file: FileId) -> &mut Option<std::fs::File> {
-        match file {
-            FileId::FilterMeta => &mut self.filter_meta,
-            FileId::TxposMeta => &mut self.txpos_meta,
-            FileId::TxposDir => &mut self.txpos_dir,
-            FileId::TxposData => &mut self.txpos_data,
-            FileId::TxidMeta => &mut self.txid_meta,
-            FileId::TxidGrid => &mut self.txid_grid,
-            _ => panic!("not an index lazy file: {file:?}"),
-        }
-    }
-
-    fn ensure_lazy_file_open(&mut self, file: FileId) -> Result<&std::fs::File, StorageError> {
-        assert!(file.is_lazy_file());
-        if self.lazy_file(file).is_none() {
-            let path = self.dir.join(file.name());
-            let opened = open_data_file(&path, file)?;
-            sync_dir(&self.dir)?;
-            return Ok(self.lazy_file_mut(file).insert(opened));
-        }
-        Ok(self
-            .lazy_file(file)
-            .as_ref()
-            .expect("index lazy file checked open"))
-    }
-
-    fn ensure_filter_segment_dir(&self) -> Result<std::path::PathBuf, StorageError> {
-        let dir_path = self.dir.join(SegmentKind::Filter.dir_name());
-        std::fs::create_dir_all(&dir_path).map_err(|error| {
-            StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
-        })?;
-        sync_dir(&self.dir)?;
-        Ok(dir_path)
-    }
-
-    fn ensure_filter_segment_open_for_write(
-        &mut self,
-        segment: u32,
-    ) -> Result<&std::fs::File, StorageError> {
-        let needs_open = match &self.active_filter {
-            Some(active) => active.segment != segment,
-            None => true,
-        };
-        if needs_open {
-            flush_dirty_segment(self.active_filter.as_mut(), SegmentKind::Filter)?;
-            let dir_path = self.ensure_filter_segment_dir()?;
-            let path = dir_path.join(SegmentKind::Filter.file_name(segment));
-            let handle = open_segment_file(&path, &dir_path, FileId::FilterSegment(segment))?;
-            self.active_filter = Some(ActiveSegment {
-                segment,
-                handle,
-                sync_state: SegmentSyncState::Dirty,
-            });
-        }
-        let active = self
-            .active_filter
-            .as_mut()
-            .expect("active filter segment just opened");
-        assert_eq!(active.segment, segment);
-        active.sync_state = SegmentSyncState::Dirty;
-        Ok(&active.handle)
-    }
-
-    fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
+    fn write_handle(&self, file: FileId) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
         assert!(file.is_index_file());
         match file {
-            FileId::FilterSegment(segment) => {
-                self.ensure_filter_segment_open_for_write(segment)?;
-                let active = self
-                    .active_filter
-                    .as_ref()
-                    .expect("filter segment just opened for write");
-                Ok((&active.handle, &self.io_scratch))
-            }
-            file => {
-                self.ensure_lazy_file_open(file)?;
-                let handle = self
-                    .lazy_file(file)
-                    .as_ref()
-                    .expect("index lazy file just opened for write");
-                Ok((handle, &self.io_scratch))
-            }
+            FileId::FilterSegment(segment) => self
+                .handles
+                .ensure_filter_segment_open_for_write(&self.dir, segment),
+            file => self.handles.ensure_lazy_file_open(&self.dir, file),
         }
     }
 
-    fn cached_handle(&self, file: FileId) -> Option<&std::fs::File> {
+    #[cfg(test)]
+    fn cached_handle(&self, file: FileId) -> Option<std::sync::Arc<std::fs::File>> {
         match file {
-            FileId::FilterSegment(segment) => self
-                .active_filter
-                .as_ref()
-                .filter(|active| active.segment == segment)
-                .map(|active| &active.handle),
-            file => self.lazy_file(file).as_ref(),
+            FileId::FilterSegment(segment) => self.handles.cached_filter_segment(segment),
+            file => self.handles.cached_lazy_file(file),
         }
     }
 
@@ -1354,17 +1537,28 @@ impl PosixIndexStorage {
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         assert!(file.is_index_file());
-        if let Some(handle) = self.cached_handle(file) {
-            return read(handle);
+        match file {
+            FileId::FilterSegment(segment) => {
+                if let Some(handle) = self.handles.cached_filter_segment(segment) {
+                    return read(handle.as_ref());
+                }
+                let handle = open_existing_data_file(&self.path(file), file)?;
+                read(&handle)
+            }
+            file => {
+                let Some(handle) = self.handles.open_existing_lazy_file(&self.dir, file)? else {
+                    let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                    return Err(StorageError::from_io(file, Operation::Read, &eof));
+                };
+                read(handle.as_ref())
+            }
         }
-        let handle = open_existing_data_file(&self.path(file), file)?;
-        read(&handle)
     }
 }
 
 impl Storage for PosixIndexStorage {
     fn io_scratch(&self) -> Option<&IoScratch> {
-        Some(&self.io_scratch)
+        Some(self.io_scratch.as_ref())
     }
 
     fn read_sectors(
@@ -1401,8 +1595,8 @@ impl Storage for PosixIndexStorage {
         assert!(file.is_index_file());
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        let (handle, scratch) = self.write_handle(file)?;
-        write_sectors_to_handle(handle, file, range, data, scratch)
+        let handle = self.write_handle(file)?;
+        write_sectors_to_handle(handle.as_ref(), file, range, data, self.io_scratch.as_ref())
     }
 
     fn write_aligned_bytes(
@@ -1413,8 +1607,8 @@ impl Storage for PosixIndexStorage {
     ) -> Result<(), StorageError> {
         assert!(file.is_index_file());
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
-        let (handle, _) = self.write_handle(file)?;
-        write_aligned_bytes_to_handle(handle, file, range, data)
+        let handle = self.write_handle(file)?;
+        write_aligned_bytes_to_handle(handle.as_ref(), file, range, data)
     }
 
     fn write_padded_bytes(
@@ -1427,42 +1621,20 @@ impl Storage for PosixIndexStorage {
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        let (handle, scratch) = self.write_handle(file)?;
-        write_padded_bytes_to_handle(handle, file, range, data, scratch)
+        let handle = self.write_handle(file)?;
+        write_padded_bytes_to_handle(handle.as_ref(), file, range, data, self.io_scratch.as_ref())
     }
 
     #[cfg_attr(false, mutants::skip)]
     fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
         assert!(file.is_index_file());
         match file {
-            FileId::FilterSegment(segment) => {
-                if let Some(active) = &mut self.active_filter
-                    && active.segment == segment
-                {
-                    active
-                        .handle
-                        .sync_all()
-                        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
-                    active.sync_state = SegmentSyncState::Clean;
-                    return Ok(());
-                }
-                let dir_path = self.ensure_filter_segment_dir()?;
-                let path = dir_path.join(SegmentKind::Filter.file_name(segment));
-                let handle = open_segment_file(&path, &dir_path, file)?;
-                handle
-                    .sync_all()
-                    .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
-            }
+            FileId::FilterSegment(segment) => self.handles.sync_filter_segment(&self.dir, segment),
             file => {
-                if self.lazy_file(file).is_none() {
-                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    if !exists {
-                        return Ok(());
-                    }
-                }
-                self.ensure_lazy_file_open(file)?
+                let Some(handle) = self.handles.open_existing_lazy_file(&self.dir, file)? else {
+                    return Ok(());
+                };
+                handle
                     .sync_all()
                     .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
             }
@@ -1473,17 +1645,19 @@ impl Storage for PosixIndexStorage {
         assert!(file.is_index_file());
         let byte_len = sector_byte_offset(sector_count);
         let handle = match file {
-            FileId::FilterSegment(segment) => self.ensure_filter_segment_open_for_write(segment)?,
+            FileId::FilterSegment(segment) => self
+                .handles
+                .ensure_filter_segment_open_for_write(&self.dir, segment)?,
             file => {
-                if sector_count == 0 && self.lazy_file(file).is_none() {
-                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    if !exists {
+                if sector_count == 0 {
+                    let Some(handle) = self.handles.open_existing_lazy_file(&self.dir, file)?
+                    else {
                         return Ok(());
-                    }
+                    };
+                    handle
+                } else {
+                    self.handles.ensure_lazy_file_open(&self.dir, file)?
                 }
-                self.ensure_lazy_file_open(file)?
             }
         };
         handle
@@ -1493,14 +1667,27 @@ impl Storage for PosixIndexStorage {
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
         assert!(file.is_index_file());
-        let metadata = match self.cached_handle(file) {
-            Some(handle) => handle.metadata(),
-            None => std::fs::metadata(self.path(file)),
-        };
-        match metadata {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+        match file {
+            FileId::FilterSegment(segment) => {
+                let metadata = match self.handles.cached_filter_segment(segment) {
+                    Some(handle) => handle.metadata(),
+                    None => std::fs::metadata(self.path(file)),
+                };
+                match metadata {
+                    Ok(metadata) => Ok(metadata.len()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+                    Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+                }
+            }
+            file => {
+                let Some(handle) = self.handles.open_existing_lazy_file(&self.dir, file)? else {
+                    return Ok(0);
+                };
+                let metadata = handle
+                    .metadata()
+                    .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+                Ok(metadata.len())
+            }
         }
     }
 
@@ -1526,16 +1713,11 @@ pub(crate) struct PosixStorage {
     headers: std::fs::File,
     reorg: std::fs::File,
     block_meta: std::fs::File,
-    filter_meta: Option<std::fs::File>,
-    txpos_meta: Option<std::fs::File>,
-    txpos_dir: Option<std::fs::File>,
-    txpos_data: Option<std::fs::File>,
-    txid_meta: Option<std::fs::File>,
-    txid_grid: Option<std::fs::File>,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
-    active_filter: Option<ActiveSegment>,
+    index_handles: std::sync::Arc<SharedIndexHandles>,
+    index_io_scratch: [std::sync::Arc<IoScratch>; 3],
     block_sector_reader: BlockSectorReader,
     cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
     io_scratch: IoScratch,
@@ -1616,16 +1798,11 @@ impl PosixStorage {
             headers,
             reorg,
             block_meta,
-            filter_meta: None,
-            txpos_meta: None,
-            txpos_dir: None,
-            txpos_data: None,
-            txid_meta: None,
-            txid_grid: None,
             utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
             active_block: None,
             active_undo: None,
-            active_filter: None,
+            index_handles: std::sync::Arc::new(SharedIndexHandles::default()),
+            index_io_scratch: std::array::from_fn(|_| std::sync::Arc::new(IoScratch::default())),
             block_sector_reader,
             cached_read_segments: std::sync::Mutex::new([None, None, None]),
             io_scratch: IoScratch::default(),
@@ -1640,7 +1817,7 @@ impl PosixStorage {
         match kind {
             SegmentKind::Block => self.active_block.as_ref(),
             SegmentKind::Undo => self.active_undo.as_ref(),
-            SegmentKind::Filter => self.active_filter.as_ref(),
+            SegmentKind::Filter => panic!("filter segments use shared index handles"),
         }
     }
 
@@ -1648,61 +1825,24 @@ impl PosixStorage {
         match kind {
             SegmentKind::Block => &mut self.active_block,
             SegmentKind::Undo => &mut self.active_undo,
-            SegmentKind::Filter => &mut self.active_filter,
+            SegmentKind::Filter => panic!("filter segments use shared index handles"),
         }
+    }
+
+    #[cfg(test)]
+    fn lazy_file(&self, file: FileId) -> Option<std::sync::Arc<std::fs::File>> {
+        self.index_handles.cached_lazy_file(file)
     }
 
     fn flush_active_segment_if_dirty(&mut self, kind: SegmentKind) -> Result<bool, StorageError> {
         flush_dirty_segment(self.active_segment_mut(kind).as_mut(), kind)
     }
 
-    fn lazy_file(&self, file: FileId) -> &Option<std::fs::File> {
-        match file {
-            FileId::FilterMeta => &self.filter_meta,
-            FileId::TxposMeta => &self.txpos_meta,
-            FileId::TxposDir => &self.txpos_dir,
-            FileId::TxposData => &self.txpos_data,
-            FileId::TxidMeta => &self.txid_meta,
-            FileId::TxidGrid => &self.txid_grid,
-            _ => panic!("not a lazy file: {file:?}"),
-        }
-    }
-
-    fn lazy_file_mut(&mut self, file: FileId) -> &mut Option<std::fs::File> {
-        match file {
-            FileId::FilterMeta => &mut self.filter_meta,
-            FileId::TxposMeta => &mut self.txpos_meta,
-            FileId::TxposDir => &mut self.txpos_dir,
-            FileId::TxposData => &mut self.txpos_data,
-            FileId::TxidMeta => &mut self.txid_meta,
-            FileId::TxidGrid => &mut self.txid_grid,
-            _ => panic!("not a lazy file: {file:?}"),
-        }
-    }
-
-    fn ensure_lazy_file_open(&mut self, file: FileId) -> Result<&std::fs::File, StorageError> {
-        assert!(file.is_lazy_file());
-        if self.lazy_file(file).is_none() {
-            let path = self.dir.join(file.name());
-            let opened = open_data_file(&path, file)?;
-            sync_dir(&self.dir)?;
-            return Ok(self.lazy_file_mut(file).insert(opened));
-        }
-        Ok(self
-            .lazy_file(file)
-            .as_ref()
-            .expect("lazy file checked open"))
-    }
-
     fn ensure_segment_dir(&self, kind: SegmentKind) -> Result<std::path::PathBuf, StorageError> {
-        let dir_path = self.dir.join(kind.dir_name());
         if kind == SegmentKind::Filter {
-            std::fs::create_dir_all(&dir_path).map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::CreateDir, &error)
-            })?;
-            sync_dir(&self.dir)?;
+            return self.index_handles.ensure_filter_segment_dir(&self.dir);
         }
-        Ok(dir_path)
+        Ok(self.dir.join(kind.dir_name()))
     }
 
     fn lock_cached_read_segments(
@@ -1732,6 +1872,7 @@ impl PosixStorage {
         kind: SegmentKind,
         segment: u32,
     ) -> Result<&std::fs::File, StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
         self.invalidate_cached_read_segment(kind, segment);
         let needs_open = match self.active_segment(kind) {
             Some(active) => active.segment != segment,
@@ -1758,6 +1899,9 @@ impl PosixStorage {
     }
 
     fn sync_segment(&mut self, kind: SegmentKind, segment: u32) -> Result<(), StorageError> {
+        if kind == SegmentKind::Filter {
+            return self.index_handles.sync_filter_segment(&self.dir, segment);
+        }
         let file = kind.file_id(segment);
         if let Some(active) = self.active_segment_mut(kind)
             && active.segment == segment
@@ -1806,28 +1950,28 @@ impl PosixStorage {
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         assert!(file.is_lazy_file());
-        if let Some(handle) = self.lazy_file(file) {
-            return read(handle);
-        }
-        let path = self.dir.join(file.name());
-        let handle = open_existing_data_file(&path, file)?;
-        read(&handle)
+        let Some(handle) = self
+            .index_handles
+            .open_existing_lazy_file(&self.dir, file)?
+        else {
+            let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+            return Err(StorageError::from_io(file, Operation::Read, &eof));
+        };
+        read(handle.as_ref())
     }
 
     fn lazy_file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
         assert!(file.is_lazy_file());
-        if let Some(handle) = self.lazy_file(file) {
-            let metadata = handle
-                .metadata()
-                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
-            return Ok(metadata.len());
-        }
-        let path = self.dir.join(file.name());
-        match std::fs::metadata(&path) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-        }
+        let Some(handle) = self
+            .index_handles
+            .open_existing_lazy_file(&self.dir, file)?
+        else {
+            return Ok(0);
+        };
+        let metadata = handle
+            .metadata()
+            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+        Ok(metadata.len())
     }
 
     fn with_segment_read_handle<R>(
@@ -1837,22 +1981,46 @@ impl PosixStorage {
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
         let file = kind.file_id(segment);
-        if let Some(active) = self.active_segment(kind)
+        if kind == SegmentKind::Filter {
+            if let Some(handle) = self.index_handles.cached_filter_segment(segment) {
+                return read(handle.as_ref());
+            }
+        } else if let Some(active) = self.active_segment(kind)
             && active.segment == segment
         {
             return read(&active.handle);
         }
-        let mut cache = self.lock_cached_read_segments();
-        let slot = &mut cache[kind.index()];
-        let cached = match slot {
-            Some(cached) if cached.segment == segment => cached,
-            _ => {
-                let path = self.segment_path(kind, segment);
-                let handle = open_existing_data_file(&path, file)?;
-                slot.insert(CachedReadSegment { segment, handle })
+        let cached = {
+            let cache = self.lock_cached_read_segments();
+            match &cache[kind.index()] {
+                Some(cached) if cached.segment == segment => {
+                    Some(std::sync::Arc::clone(&cached.handle))
+                }
+                _ => None,
             }
         };
-        read(&cached.handle)
+        let handle = match cached {
+            Some(handle) => handle,
+            None => {
+                let path = self.segment_path(kind, segment);
+                let opened = std::sync::Arc::new(open_existing_data_file(&path, file)?);
+                let mut cache = self.lock_cached_read_segments();
+                let slot = &mut cache[kind.index()];
+                match slot {
+                    Some(existing) if existing.segment == segment => {
+                        std::sync::Arc::clone(&existing.handle)
+                    }
+                    _ => {
+                        let inserted = slot.insert(CachedReadSegment {
+                            segment,
+                            handle: opened,
+                        });
+                        std::sync::Arc::clone(&inserted.handle)
+                    }
+                }
+            }
+        };
+        read(handle.as_ref())
     }
 
     fn with_read_handle<R>(
@@ -1875,33 +2043,55 @@ impl PosixStorage {
         }
     }
 
-    fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
-        let (kind, segment) = match file {
-            FileId::BlockSegment(segment) => (SegmentKind::Block, segment),
-            FileId::UndoSegment(segment) => (SegmentKind::Undo, segment),
-            FileId::FilterSegment(segment) => (SegmentKind::Filter, segment),
+    fn with_write_handle<R>(
+        &mut self,
+        file: FileId,
+        write: impl FnOnce(&std::fs::File, &IoScratch) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        match file {
             file if file.is_lazy_file() => {
-                self.ensure_lazy_file_open(file)?;
-                let handle = self
-                    .lazy_file(file)
-                    .as_ref()
-                    .expect("lazy file just opened for write");
-                return Ok((handle, &self.io_scratch));
+                let handle = self.index_handles.ensure_lazy_file_open(&self.dir, file)?;
+                write(handle.as_ref(), &self.io_scratch)
             }
-            other => return Ok((self.fixed_file(other), &self.io_scratch)),
-        };
-        self.ensure_segment_open_for_write(kind, segment)?;
-        let active = self
-            .active_segment(kind)
-            .expect("segment just opened for write");
-        assert_eq!(active.segment, segment);
-        assert_eq!(active.sync_state, SegmentSyncState::Dirty);
-        Ok((&active.handle, &self.io_scratch))
+            FileId::FilterSegment(segment) => {
+                self.invalidate_cached_read_segment(SegmentKind::Filter, segment);
+                let handle = self
+                    .index_handles
+                    .ensure_filter_segment_open_for_write(&self.dir, segment)?;
+                write(handle.as_ref(), &self.io_scratch)
+            }
+            FileId::BlockSegment(segment) => {
+                self.ensure_segment_open_for_write(SegmentKind::Block, segment)?;
+                let active = self
+                    .active_segment(SegmentKind::Block)
+                    .expect("segment just opened for write");
+                assert_eq!(active.segment, segment);
+                assert_eq!(active.sync_state, SegmentSyncState::Dirty);
+                write(&active.handle, &self.io_scratch)
+            }
+            FileId::UndoSegment(segment) => {
+                self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?;
+                let active = self
+                    .active_segment(SegmentKind::Undo)
+                    .expect("segment just opened for write");
+                assert_eq!(active.segment, segment);
+                assert_eq!(active.sync_state, SegmentSyncState::Dirty);
+                write(&active.handle, &self.io_scratch)
+            }
+            other => write(self.fixed_file(other), &self.io_scratch),
+        }
     }
 
     fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
         let file = kind.file_id(segment);
-        if let Some(active) = self.active_segment(kind)
+        if kind == SegmentKind::Filter {
+            if let Some(handle) = self.index_handles.cached_filter_segment(segment) {
+                let metadata = handle
+                    .metadata()
+                    .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+                return Ok(metadata.len());
+            }
+        } else if let Some(active) = self.active_segment(kind)
             && active.segment == segment
         {
             let metadata = active
@@ -1925,13 +2115,13 @@ fn open_segment_file(
     dir: &std::path::Path,
     file: FileId,
 ) -> Result<std::fs::File, StorageError> {
-    let opened = open_data_file(path, file)?;
-    sync_dir(dir)?;
-    Ok(opened)
+    open_or_create_data_file(path, dir, file)
 }
 
 #[cfg_attr(false, mutants::skip)]
 fn sync_dir(path: &std::path::Path) -> Result<(), StorageError> {
+    #[cfg(test)]
+    record_sync_dir_call();
     let dir_file = std::fs::File::open(path)
         .map_err(|error| StorageError::from_io(FileId::Directory, Operation::Open, &error))?;
     dir_file
@@ -1940,40 +2130,91 @@ fn sync_dir(path: &std::path::Path) -> Result<(), StorageError> {
 }
 
 #[cfg_attr(false, mutants::skip)]
-fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File, StorageError> {
+fn open_with_direct_fallback(
+    path: &std::path::Path,
+    file: FileId,
+    configure: impl Fn(&mut std::fs::OpenOptions),
+) -> Result<std::fs::File, StorageError> {
+    #[cfg(test)]
+    record_open_call();
     #[cfg(target_os = "linux")]
     {
-        let direct = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(O_DIRECT)
-            .open(path);
-        match direct {
+        let mut direct = std::fs::OpenOptions::new();
+        configure(&mut direct);
+        direct.custom_flags(O_DIRECT);
+        match direct.open(path) {
             Ok(opened) => Ok(opened),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(path)
-                    .map_err(|fallback| StorageError::from_io(file, Operation::Open, &fallback))
+                let mut fallback = std::fs::OpenOptions::new();
+                configure(&mut fallback);
+                fallback.open(path).map_err(|fallback_error| {
+                    StorageError::from_io(file, Operation::Open, &fallback_error)
+                })
             }
             Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
+        let mut options = std::fs::OpenOptions::new();
+        configure(&mut options);
+        options
             .open(path)
             .map_err(|error| StorageError::from_io(file, Operation::Open, &error))
     }
+}
+
+#[cfg_attr(false, mutants::skip)]
+fn open_existing_rw_file(
+    path: &std::path::Path,
+    file: FileId,
+) -> Result<std::fs::File, StorageError> {
+    open_with_direct_fallback(path, file, |options| {
+        options.read(true).write(true);
+    })
+}
+
+#[cfg_attr(false, mutants::skip)]
+fn create_new_data_file(
+    path: &std::path::Path,
+    file: FileId,
+) -> Result<std::fs::File, StorageError> {
+    open_with_direct_fallback(path, file, |options| {
+        options.read(true).write(true).create_new(true);
+    })
+}
+
+#[cfg_attr(false, mutants::skip)]
+fn open_or_create_data_file(
+    path: &std::path::Path,
+    dir: &std::path::Path,
+    file: FileId,
+) -> Result<std::fs::File, StorageError> {
+    match open_existing_rw_file(path, file) {
+        Ok(opened) => Ok(opened),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match create_new_data_file(path, file) {
+                Ok(created) => {
+                    sync_dir(dir)?;
+                    Ok(created)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let opened = open_existing_rw_file(path, file)?;
+                    sync_dir(dir)?;
+                    Ok(opened)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg_attr(false, mutants::skip)]
+fn open_data_file(path: &std::path::Path, file: FileId) -> Result<std::fs::File, StorageError> {
+    open_with_direct_fallback(path, file, |options| {
+        options.read(true).write(true).create(true).truncate(false);
+    })
 }
 
 #[cfg_attr(false, mutants::skip)]
@@ -1994,30 +2235,9 @@ fn open_read_only_file(
     path: &std::path::Path,
     file: FileId,
 ) -> Result<std::fs::File, StorageError> {
-    #[cfg(target_os = "linux")]
-    {
-        let direct = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_DIRECT)
-            .open(path);
-        match direct {
-            Ok(opened) => Ok(opened),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                std::fs::OpenOptions::new()
-                    .read(true)
-                    .open(path)
-                    .map_err(|fallback| StorageError::from_io(file, Operation::Open, &fallback))
-            }
-            Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .open(path)
-            .map_err(|error| StorageError::from_io(file, Operation::Open, &error))
-    }
+    open_with_direct_fallback(path, file, |options| {
+        options.read(true);
+    })
 }
 
 fn parse_segment_file_name(kind: SegmentKind, name: &str) -> Option<u32> {
@@ -2146,11 +2366,17 @@ fn with_io_scratch<R>(
             Err(std::sync::TryLockError::WouldBlock) => None,
         };
         if let Some(mut guard) = guard {
-            let buf = guard.get_or_insert_with(|| AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX));
+            let buf = guard.get_or_insert_with(|| {
+                #[cfg(test)]
+                record_scratch_alloc();
+                AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX)
+            });
             assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
             return f(buf);
         }
     }
+    #[cfg(test)]
+    record_scratch_alloc();
     let mut fallback = AlignedSectorBuf::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
     f(&mut fallback)
 }
@@ -2347,7 +2573,15 @@ impl Storage for PosixStorage {
     }
 
     fn index_storage(&self) -> Option<Box<dyn Storage>> {
-        Some(Box::new(PosixIndexStorage::new(self.dir.clone())))
+        self.index_storage_for(IndexKind::Filter)
+    }
+
+    fn index_storage_for(&self, kind: IndexKind) -> Option<Box<dyn Storage>> {
+        Some(Box::new(PosixIndexStorage::with_shared(
+            self.dir.clone(),
+            std::sync::Arc::clone(&self.index_handles),
+            std::sync::Arc::clone(&self.index_io_scratch[kind.index()]),
+        )))
     }
 
     fn write_sectors(
@@ -2358,8 +2592,9 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        let (handle, scratch) = self.write_handle(file)?;
-        write_sectors_to_handle(handle, file, range, data, scratch)
+        self.with_write_handle(file, |handle, scratch| {
+            write_sectors_to_handle(handle, file, range, data, scratch)
+        })
     }
 
     fn write_aligned_bytes(
@@ -2369,8 +2604,9 @@ impl Storage for PosixStorage {
         data: &AlignedSectorBuf,
     ) -> Result<(), StorageError> {
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
-        let (handle, _) = self.write_handle(file)?;
-        write_aligned_bytes_to_handle(handle, file, range, data)
+        self.with_write_handle(file, |handle, _| {
+            write_aligned_bytes_to_handle(handle, file, range, data)
+        })
     }
 
     fn write_padded_bytes(
@@ -2382,23 +2618,22 @@ impl Storage for PosixStorage {
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        let (handle, scratch) = self.write_handle(file)?;
-        write_padded_bytes_to_handle(handle, file, range, data, scratch)
+        self.with_write_handle(file, |handle, scratch| {
+            write_padded_bytes_to_handle(handle, file, range, data, scratch)
+        })
     }
 
     #[cfg_attr(false, mutants::skip)]
     fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
         match file {
             file if file.is_lazy_file() => {
-                if self.lazy_file(file).is_none() {
-                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    if !exists {
-                        return Ok(());
-                    }
-                }
-                self.ensure_lazy_file_open(file)?
+                let Some(handle) = self
+                    .index_handles
+                    .open_existing_lazy_file(&self.dir, file)?
+                else {
+                    return Ok(());
+                };
+                handle
                     .sync_all()
                     .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
             }
@@ -2414,32 +2649,45 @@ impl Storage for PosixStorage {
 
     fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
         let byte_len = sector_byte_offset(sector_count);
-        let handle = match file {
+        match file {
             file if file.is_lazy_file() => {
-                if sector_count == 0 && self.lazy_file(file).is_none() {
-                    let exists = self.dir.join(file.name()).try_exists().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                    if !exists {
+                let handle = if sector_count == 0 {
+                    let Some(handle) = self
+                        .index_handles
+                        .open_existing_lazy_file(&self.dir, file)?
+                    else {
                         return Ok(());
-                    }
-                }
-                self.ensure_lazy_file_open(file)?
-            }
-            FileId::BlockSegment(segment) => {
-                self.ensure_segment_open_for_write(SegmentKind::Block, segment)?
-            }
-            FileId::UndoSegment(segment) => {
-                self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?
+                    };
+                    handle
+                } else {
+                    self.index_handles.ensure_lazy_file_open(&self.dir, file)?
+                };
+                handle
+                    .set_len(byte_len)
+                    .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
             }
             FileId::FilterSegment(segment) => {
-                self.ensure_segment_open_for_write(SegmentKind::Filter, segment)?
+                self.invalidate_cached_read_segment(SegmentKind::Filter, segment);
+                let handle = self
+                    .index_handles
+                    .ensure_filter_segment_open_for_write(&self.dir, segment)?;
+                handle
+                    .set_len(byte_len)
+                    .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
             }
-            other => self.fixed_file(other),
-        };
-        handle
-            .set_len(byte_len)
-            .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+            FileId::BlockSegment(segment) => self
+                .ensure_segment_open_for_write(SegmentKind::Block, segment)?
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error)),
+            FileId::UndoSegment(segment) => self
+                .ensure_segment_open_for_write(SegmentKind::Undo, segment)?
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error)),
+            other => self
+                .fixed_file(other)
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error)),
+        }
     }
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
@@ -2464,7 +2712,10 @@ impl Storage for PosixStorage {
         max_segment: u32,
     ) -> Result<(), StorageError> {
         self.invalidate_cached_read_segments_above(kind, max_segment);
-        if matches!(
+        if kind == SegmentKind::Filter {
+            self.index_handles
+                .invalidate_filter_segments_above(max_segment);
+        } else if matches!(
             self.active_segment(kind),
             Some(active) if active.segment > max_segment
         ) {
@@ -9268,7 +9519,7 @@ impl HeaderStore {
         assert!(new_filter_count <= HEADER_COUNT_MAX);
         let index_storage = self
             .storage
-            .index_storage()
+            .index_storage_for(IndexKind::Filter)
             .expect("storage exposes index storage handle");
         Ok(FilterFlushSnapshot {
             network: self.network,
@@ -9980,7 +10231,7 @@ impl HeaderStore {
         );
         let index_storage = self
             .storage
-            .index_storage()
+            .index_storage_for(IndexKind::Txpos)
             .expect("storage exposes index storage handle");
         Ok(TxposFlushSnapshot {
             network: self.network,
@@ -10833,7 +11084,7 @@ impl HeaderStore {
         };
         let index_storage = self
             .storage
-            .index_storage()
+            .index_storage_for(IndexKind::Txid)
             .expect("storage exposes index storage handle");
         Ok(TxidFlushSnapshot {
             network: self.network,
@@ -23045,6 +23296,457 @@ mod tests {
             super::Storage::read_sectors(&posix, file, 0, &mut out).unwrap();
             assert_eq!(out[0].as_bytes()[0], 0x5a);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_index_handles_share_fds_skip_redundant_sync_dir_and_reuse_scratch() {
+        use super::{FileId, IndexKind, PosixStorage, Sector, Storage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-shared-index-handles-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = PosixStorage::open(&dir).unwrap();
+        let mut two_sectors = [Sector::ZERO; 2];
+        two_sectors[0].as_bytes_mut()[0] = 0x11;
+        two_sectors[1].as_bytes_mut()[0] = 0x22;
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterMeta, 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterMeta).unwrap();
+        }
+        let first_filter_meta = super::posix_io_counters();
+        assert_eq!(first_filter_meta.sync_dir_calls, 1);
+        assert_eq!(first_filter_meta.scratch_allocs, 1);
+        assert!(storage.lazy_file(FileId::FilterMeta).is_some());
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterMeta, 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterMeta).unwrap();
+        }
+        let second_filter_meta = super::posix_io_counters();
+        assert_eq!(second_filter_meta.sync_dir_calls, 0);
+        assert_eq!(second_filter_meta.open_calls, 0);
+        assert_eq!(second_filter_meta.scratch_allocs, 0);
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterSegment(0)).unwrap();
+        }
+        let first_filter_seg0 = super::posix_io_counters();
+        assert_eq!(first_filter_seg0.sync_dir_calls, 2);
+        assert_eq!(first_filter_seg0.scratch_allocs, 0);
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterSegment(0)).unwrap();
+        }
+        let second_filter_seg0 = super::posix_io_counters();
+        assert_eq!(second_filter_seg0.sync_dir_calls, 0);
+        assert_eq!(second_filter_seg0.open_calls, 0);
+        assert_eq!(second_filter_seg0.scratch_allocs, 0);
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterSegment(1), 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterSegment(1)).unwrap();
+        }
+        let first_filter_seg1 = super::posix_io_counters();
+        assert_eq!(first_filter_seg1.sync_dir_calls, 1);
+        assert_eq!(first_filter_seg1.scratch_allocs, 0);
+
+        let txpos_files = [FileId::TxposMeta, FileId::TxposDir, FileId::TxposData];
+        super::reset_posix_io_counters();
+        {
+            let mut txpos_writer = storage.index_storage_for(IndexKind::Txpos).unwrap();
+            for file in txpos_files {
+                txpos_writer.write_sectors(file, 0, &two_sectors).unwrap();
+                txpos_writer.sync(file).unwrap();
+            }
+        }
+        let first_txpos = super::posix_io_counters();
+        assert_eq!(first_txpos.sync_dir_calls, txpos_files.len());
+        assert_eq!(first_txpos.scratch_allocs, 1);
+
+        super::reset_posix_io_counters();
+        {
+            let mut txpos_writer = storage.index_storage_for(IndexKind::Txpos).unwrap();
+            for file in txpos_files {
+                txpos_writer.write_sectors(file, 0, &two_sectors).unwrap();
+                txpos_writer.sync(file).unwrap();
+            }
+        }
+        let second_txpos = super::posix_io_counters();
+        assert_eq!(second_txpos.sync_dir_calls, 0);
+        assert_eq!(second_txpos.open_calls, 0);
+        assert_eq!(second_txpos.scratch_allocs, 0);
+
+        let txid_files = [FileId::TxidMeta, FileId::TxidGrid];
+        super::reset_posix_io_counters();
+        {
+            let mut txid_writer = storage.index_storage_for(IndexKind::Txid).unwrap();
+            for file in txid_files {
+                txid_writer.write_sectors(file, 0, &two_sectors).unwrap();
+                txid_writer.sync(file).unwrap();
+            }
+        }
+        let first_txid = super::posix_io_counters();
+        assert_eq!(first_txid.sync_dir_calls, txid_files.len());
+        assert_eq!(first_txid.scratch_allocs, 1);
+
+        super::reset_posix_io_counters();
+        {
+            let mut txid_writer = storage.index_storage_for(IndexKind::Txid).unwrap();
+            for file in txid_files {
+                txid_writer.write_sectors(file, 0, &two_sectors).unwrap();
+                txid_writer.sync(file).unwrap();
+            }
+        }
+        let second_txid = super::posix_io_counters();
+        assert_eq!(second_txid.sync_dir_calls, 0);
+        assert_eq!(second_txid.open_calls, 0);
+        assert_eq!(second_txid.scratch_allocs, 0);
+
+        drop(storage);
+
+        let reopened = PosixStorage::open(&dir).unwrap();
+        let all_lazy = [
+            FileId::FilterMeta,
+            FileId::TxposMeta,
+            FileId::TxposDir,
+            FileId::TxposData,
+            FileId::TxidMeta,
+            FileId::TxidGrid,
+        ];
+        super::reset_posix_io_counters();
+        let mut out = [Sector::ZERO; 2];
+        for file in all_lazy {
+            assert_eq!(
+                reopened.file_bytes(file).unwrap(),
+                (2 * super::SECTOR_SIZE) as u64
+            );
+            reopened.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[0].as_bytes()[0], 0x11);
+            assert!(reopened.lazy_file(file).is_some());
+        }
+        let first_reopen_reads = super::posix_io_counters();
+        assert_eq!(first_reopen_reads.open_calls, all_lazy.len());
+        assert_eq!(first_reopen_reads.sync_dir_calls, 0);
+
+        super::reset_posix_io_counters();
+        for file in all_lazy {
+            assert_eq!(
+                reopened.file_bytes(file).unwrap(),
+                (2 * super::SECTOR_SIZE) as u64
+            );
+            reopened.read_sectors(file, 0, &mut out).unwrap();
+            assert_eq!(out[1].as_bytes()[0], 0x22);
+        }
+        let repeated_reopen_reads = super::posix_io_counters();
+        assert_eq!(repeated_reopen_reads.open_calls, 0);
+        assert_eq!(repeated_reopen_reads.sync_dir_calls, 0);
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = reopened.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterSegment(0)).unwrap();
+        }
+        let reopen_existing_seg = super::posix_io_counters();
+        assert_eq!(reopen_existing_seg.sync_dir_calls, 0);
+        assert_eq!(reopen_existing_seg.open_calls, 1);
+
+        super::reset_posix_io_counters();
+        {
+            let mut filter_writer = reopened.index_storage_for(IndexKind::Filter).unwrap();
+            filter_writer
+                .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
+                .unwrap();
+            filter_writer.sync(FileId::FilterSegment(0)).unwrap();
+        }
+        let steady_existing_seg = super::posix_io_counters();
+        assert_eq!(steady_existing_seg.sync_dir_calls, 0);
+        assert_eq!(steady_existing_seg.open_calls, 0);
+        assert_eq!(steady_existing_seg.scratch_allocs, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_remove_segments_above_evicts_shared_filter_handle() {
+        use super::{FileId, IndexKind, PosixStorage, Sector, SegmentKind, Storage};
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-evict-shared-filter-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut storage = PosixStorage::open(&dir).unwrap();
+        let mut seg0_data = Sector::ZERO;
+        seg0_data.as_bytes_mut().fill(0x33);
+        let mut seg1_data = Sector::ZERO;
+        seg1_data.as_bytes_mut().fill(0x44);
+
+        {
+            let mut writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            writer
+                .write_sectors(FileId::FilterSegment(0), 0, &[seg0_data])
+                .unwrap();
+            writer
+                .write_sectors(FileId::FilterSegment(1), 0, &[seg1_data])
+                .unwrap();
+            writer.sync(FileId::FilterSegment(1)).unwrap();
+        }
+
+        super::reset_posix_io_counters();
+        let mut out = [Sector::ZERO];
+        storage
+            .read_sectors(FileId::FilterSegment(1), 0, &mut out)
+            .unwrap();
+        assert_eq!(out[0].as_bytes(), seg1_data.as_bytes());
+        assert_eq!(super::posix_io_counters().open_calls, 0);
+
+        storage
+            .remove_segments_above(SegmentKind::Filter, 0)
+            .unwrap();
+        assert!(
+            !dir.join(SegmentKind::Filter.dir_name())
+                .join(SegmentKind::Filter.file_name(1))
+                .exists()
+        );
+        let missing = storage
+            .read_sectors(FileId::FilterSegment(1), 0, &mut out)
+            .unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::UnexpectedEof);
+        let reader = storage.index_storage_for(IndexKind::Filter).unwrap();
+        let missing_index = reader
+            .read_sectors(FileId::FilterSegment(1), 0, &mut out)
+            .unwrap_err();
+        assert_eq!(missing_index.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let mut replacement = Sector::ZERO;
+        replacement.as_bytes_mut().fill(0x55);
+        super::reset_posix_io_counters();
+        {
+            let mut writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            writer
+                .write_sectors(FileId::FilterSegment(1), 0, &[replacement])
+                .unwrap();
+            writer.sync(FileId::FilterSegment(1)).unwrap();
+        }
+        assert_eq!(super::posix_io_counters().sync_dir_calls, 1);
+        storage
+            .read_sectors(FileId::FilterSegment(1), 0, &mut out)
+            .unwrap();
+        assert_eq!(out[0].as_bytes(), replacement.as_bytes());
+
+        let bad_dir = std::env::temp_dir().join(format!(
+            "elo-posix-filter-file-conflict-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        let bad_storage = PosixStorage::open(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join(SegmentKind::Filter.dir_name()), b"not a dir").unwrap();
+        let mut bad_writer = bad_storage.index_storage_for(IndexKind::Filter).unwrap();
+        let err = bad_writer
+            .write_sectors(FileId::FilterSegment(0), 0, &[seg0_data])
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn posix_header_store_flushes_reopen_verification_and_reorg_reuse_cached_handles() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-header-store-shared-handles-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(239);
+        let hashes: Vec<[u8; 32]> = headers
+            .iter()
+            .map(|header| header.hash().to_byte_array())
+            .collect();
+
+        let mut filter_payloads = Vec::with_capacity(headers.len());
+        let mut filter_hashes = Vec::with_capacity(headers.len());
+        let mut filter_headers = Vec::with_capacity(headers.len());
+        let mut prev_filter_header = bitcoin_hashes::sha256d::Hash::from_byte_array([0u8; 32]);
+        let mut pos_storage = Vec::with_capacity(headers.len());
+        let mut key_storage = Vec::with_capacity(headers.len());
+        let mut next_tx_num = 0u64;
+        for height in 0..headers.len() {
+            let filter = synthetic_payload((height % 251) as u8, 200);
+            let fhash = bitcoin_hashes::sha256d::Hash::hash(&filter);
+            let fhdr = crate::blockfilter::filter_header(fhash, prev_filter_header);
+            prev_filter_header = fhdr;
+            filter_payloads.push(filter);
+            filter_hashes.push(*fhash.as_byte_array());
+            filter_headers.push(*fhdr.as_byte_array());
+
+            let count = if height == 0 { 1 } else { 4 };
+            let mut positions = Vec::with_capacity(count);
+            let mut keys = Vec::with_capacity(count);
+            let mut offset = 82u32;
+            for slot in 0..count {
+                let len = 100 + (slot as u32) * 16;
+                positions.push(crate::txindex::TxPos {
+                    block_height: height as u32,
+                    offset,
+                    len,
+                });
+                offset += len;
+                let tx_num = crate::txindex::TxNum::new(next_tx_num).unwrap();
+                let mut txid_bytes = [0u8; 32];
+                txid_bytes[..8].copy_from_slice(&next_tx_num.to_le_bytes());
+                txid_bytes[8..16].copy_from_slice(&(height as u64).to_le_bytes());
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+                keys.push(crate::txindex::TxidKey::from_txid(txid, tx_num));
+                next_tx_num += 1;
+            }
+            pos_storage.push(positions);
+            key_storage.push(keys);
+        }
+
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(storage), network, 1024).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let dummy_block = synthetic_payload(13, 180);
+        let dummy_undo = synthetic_payload(14, 64);
+        let block_records: Vec<_> = (1..headers.len())
+            .map(|_| super::BlockRecord {
+                raw_block: &dummy_block,
+                raw_undo: &dummy_undo,
+                tx_count: 4,
+                out_count: 4,
+            })
+            .collect();
+        store.append_blocks(&block_records).unwrap();
+
+        for (start, end) in [(0usize, 120usize), (120usize, 240usize)] {
+            if start == 120 {
+                super::reset_posix_io_counters();
+            }
+            let filter_batch: Vec<super::FilterRecord<'_>> = (start..end)
+                .map(|height| super::FilterRecord {
+                    block_hash: hashes[height],
+                    filter_hash: filter_hashes[height],
+                    filter_header: filter_headers[height],
+                    raw_filter: &filter_payloads[height],
+                })
+                .collect();
+            store.append_filters(&filter_batch).unwrap();
+            store.flush_filters().unwrap();
+
+            let txpos_batch: Vec<super::TxposBlockRecord<'_>> = (start..end)
+                .map(|height| super::TxposBlockRecord {
+                    block_hash: hashes[height],
+                    positions: &pos_storage[height],
+                })
+                .collect();
+            store.append_txpos(&txpos_batch).unwrap();
+            store.flush_txpos().unwrap();
+
+            let txid_batch: Vec<super::TxidBlockRecord<'_>> = (start..end)
+                .map(|height| super::TxidBlockRecord {
+                    block_hash: hashes[height],
+                    keys: &key_storage[height],
+                })
+                .collect();
+            store.append_txid(&txid_batch).unwrap();
+            store.flush_txid().unwrap();
+
+            if start == 120 {
+                let steady = super::posix_io_counters();
+                assert_eq!(steady.sync_dir_calls, 0);
+                assert_eq!(steady.open_calls, 0);
+                assert_eq!(steady.scratch_allocs, 0);
+            }
+        }
+        drop(store);
+
+        let reopened_storage = super::PosixStorage::open(&dir).unwrap();
+        super::reset_posix_io_counters();
+        let (mut reopened, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(reopened_storage), network, 1024)
+                .unwrap();
+        let startup_counts = super::posix_io_counters();
+        assert_eq!(startup_counts.sync_dir_calls, 0);
+        assert!(startup_counts.open_calls <= 6);
+
+        super::reset_posix_io_counters();
+        for height in [0usize, 50, 120, 239] {
+            let filter_meta = reopened.filter_meta(height).unwrap();
+            assert_eq!(filter_meta.block_hash, hashes[height]);
+            let txpos_meta = reopened.txpos_meta(height).unwrap();
+            assert_eq!(txpos_meta.block_hash, hashes[height]);
+            let txid_meta = reopened.txid_meta(height).unwrap();
+            assert_eq!(txid_meta.block_hash, hashes[height]);
+            let key = key_storage[height][0];
+            assert!(
+                reopened
+                    .find_txid_candidates(key.prefix())
+                    .unwrap()
+                    .contains(&key.tx_num())
+            );
+            assert_eq!(
+                reopened.read_tx_pos(key.tx_num().get()).unwrap(),
+                pos_storage[height][0]
+            );
+        }
+        let lookup_counts = super::posix_io_counters();
+        assert_eq!(lookup_counts.sync_dir_calls, 0);
+        assert_eq!(lookup_counts.open_calls, 0);
+
+        reopened.truncate_filters_to(40).unwrap();
+        reopened.truncate_txpos_to(40).unwrap();
+        reopened.truncate_txid_to(40).unwrap();
+        drop(reopened);
+
+        let verified_storage = super::PosixStorage::open(&dir).unwrap();
+        let (verified, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(verified_storage), network, 1024)
+                .unwrap();
+        assert_eq!(verified.filter_count(), 40);
+        assert_eq!(verified.txpos_count(), 40);
+        assert_eq!(verified.txid_count(), 40);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
