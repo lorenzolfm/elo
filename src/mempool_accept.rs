@@ -132,16 +132,11 @@ impl Rejects {
 
     pub(crate) fn count(&mut self, reject: Reject) {
         let count = match reject {
-            Reject::Rule(rule) => Rule::ALL
-                .iter()
-                .zip(&mut self.rules)
-                .find_map(|(&known, count)| (known == rule).then_some(count)),
-            Reject::PolicyScript(_) => Some(&mut self.policy_script),
-            Reject::ConsensusScript(_) => Some(&mut self.consensus_script),
+            Reject::Rule(rule) => &mut self.rules[rule as usize],
+            Reject::PolicyScript(_) => &mut self.policy_script,
+            Reject::ConsensusScript(_) => &mut self.consensus_script,
         };
-        if let Some(count) = count {
-            *count = count.saturating_add(1);
-        }
+        *count = count.saturating_add(1);
     }
 
     pub(crate) fn by_reason(&self) -> impl Iterator<Item = (&'static str, u64)> {
@@ -206,7 +201,11 @@ impl NextBlock {
         const { assert!(usize::BITS >= u32::BITS) };
         match coin {
             Coin::Unconfirmed(_) => self.height.get(),
-            Coin::Confirmed(coin) => coin.height().get() as usize,
+            Coin::Confirmed(coin) => {
+                let height = coin.height().get() as usize;
+                assert!(height < self.height.get());
+                height
+            }
         }
     }
 
@@ -310,6 +309,7 @@ fn check_scripts(
     transaction: crate::transaction::CheckedRegularTransaction,
     coins: &[Coin],
 ) -> Result<(), Reject> {
+    assert_eq!(coins.len(), transaction.inputs_count().get());
     let consensus = crate::chainparams::next_script_flags(chain.network(), next.height);
     let transactions: std::sync::Arc<[_]> = std::sync::Arc::from([transaction]);
     let mut session = chain.script_pool().begin_session();
@@ -328,7 +328,10 @@ fn check_scripts(
         .finish()
         .map_err(|failure| match failure.block_index {
             0 => Reject::PolicyScript(failure.error),
-            _ => Reject::ConsensusScript(failure.error),
+            index => {
+                assert_eq!(index, 1);
+                Reject::ConsensusScript(failure.error)
+            }
         })
 }
 

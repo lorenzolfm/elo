@@ -21,7 +21,7 @@ pub(crate) const INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
 const MIN_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
-const VBYTES_PER_KVB: u64 = 1_000;
+pub(crate) const VBYTES_PER_KVB: u64 = 1_000;
 
 const DUST_RELAY_FEE_SAT_PER_KVB: i64 = 3_000;
 

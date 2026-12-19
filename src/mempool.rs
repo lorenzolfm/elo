@@ -10,8 +10,6 @@ const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
 const POST_CHANGE_COST: u64 = 5 * crate::txgraph::ACCEPTABLE_COST;
 
-const VBYTES_PER_KVB: u64 = 1_000;
-
 const RATE_FRACTION_BITS: u32 = 32;
 
 const DECAY_STEPS: u32 = 16;
@@ -361,7 +359,7 @@ fn evicted_sat_per_kvb(chunk: crate::cluster_linearize::FeeFrac) -> u64 {
         .div_ceil(crate::transaction::WITNESS_SCALE_FACTOR)
         .max(1);
     const { assert!(usize::BITS <= u128::BITS) };
-    let rate = fee * u128::from(VBYTES_PER_KVB) / virtual_size as u128;
+    let rate = fee * u128::from(crate::policy::VBYTES_PER_KVB) / virtual_size as u128;
     u64::try_from(rate).unwrap_or(u64::MAX)
 }
 
