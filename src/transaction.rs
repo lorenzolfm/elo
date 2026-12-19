@@ -1924,6 +1924,125 @@ impl Decode for Transaction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawTransactionSpan<'a> {
+    raw: &'a [u8],
+    transfers: Option<&'a [u8]>,
+}
+
+impl<'a> RawTransactionSpan<'a> {
+    pub(crate) fn raw(self) -> &'a [u8] {
+        self.raw
+    }
+
+    pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
+        assert!(self.raw.len() >= Transaction::SIZE_MIN);
+        match self.transfers {
+            None => bitcoin_hashes::sha256d::Hash::hash(self.raw),
+            Some(transfers) => {
+                let version = &self.raw[..size_of::<u32>()];
+                let lock_time = &self.raw[self.raw.len() - size_of::<u32>()..];
+                let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+                engine.input(version);
+                engine.input(transfers);
+                engine.input(lock_time);
+                assert_eq!(
+                    engine.n_bytes_hashed(),
+                    u64::try_from(size_of::<u32>() + transfers.len() + size_of::<u32>())
+                        .expect("transaction size fits in u64")
+                );
+                bitcoin_hashes::sha256d::Hash::from_engine(engine)
+            }
+        }
+    }
+}
+
+fn skip_fixed<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], crate::serialize::Error> {
+    let (bytes, rest) = input
+        .split_at_checked(count)
+        .ok_or(crate::serialize::Error::UnexpectedEnd)?;
+    *input = rest;
+    Ok(bytes)
+}
+
+fn skip_inputs(input: &mut &[u8], count: usize) -> Result<(), crate::serialize::Error> {
+    for _ in 0..count {
+        let start = input.len();
+        skip_fixed(input, 32 + size_of::<u32>())?;
+        crate::serialize::read_bytes(input)?;
+        skip_fixed(input, size_of::<u32>())?;
+        assert!(start - input.len() >= TxIn::SIZE_MIN);
+    }
+    Ok(())
+}
+
+fn skip_outputs(input: &mut &[u8], count: usize) -> Result<(), crate::serialize::Error> {
+    for _ in 0..count {
+        let start = input.len();
+        skip_fixed(input, size_of::<i64>())?;
+        crate::serialize::read_bytes(input)?;
+        assert!(start - input.len() >= TxOut::SIZE_MIN);
+    }
+    Ok(())
+}
+
+fn skip_witness_stack(input: &mut &[u8]) -> Result<bool, crate::serialize::Error> {
+    let count = crate::serialize::read_compact_size(input)?;
+    for _ in 0..count {
+        crate::serialize::read_bytes(input)?;
+    }
+    Ok(count > 0)
+}
+
+pub(crate) fn scan_raw<'a>(
+    input: &mut &'a [u8],
+) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
+    let start = *input;
+    skip_fixed(input, size_of::<u32>())?;
+    let input_count = crate::serialize::read_compact_size(input)?;
+    let transfers = if input_count > 0 {
+        skip_inputs(input, input_count)?;
+        let output_count = crate::serialize::read_compact_size(input)?;
+        skip_outputs(input, output_count)?;
+        None
+    } else {
+        let flags = u8::decode(input)?;
+        if flags == 0 {
+            None
+        } else {
+            let transfers_start = *input;
+            let witness_input_count = crate::serialize::read_compact_size(input)?;
+            skip_inputs(input, witness_input_count)?;
+            let output_count = crate::serialize::read_compact_size(input)?;
+            skip_outputs(input, output_count)?;
+            let transfers = &transfers_start[..transfers_start.len() - input.len()];
+            if flags & WITNESS_FLAG == 0 {
+                return Err(crate::serialize::Error::TransactionFlags(flags));
+            }
+            if witness_input_count == 0 {
+                return Err(crate::serialize::Error::SuperfluousWitness);
+            }
+            let mut has_witness = false;
+            for _ in 0..witness_input_count {
+                if skip_witness_stack(input)? {
+                    has_witness = true;
+                }
+            }
+            if !has_witness {
+                return Err(crate::serialize::Error::SuperfluousWitness);
+            }
+            if flags & !WITNESS_FLAG != 0 {
+                return Err(crate::serialize::Error::TransactionFlags(flags));
+            }
+            Some(transfers)
+        }
+    };
+    skip_fixed(input, size_of::<u32>())?;
+    let raw = &start[..start.len() - input.len()];
+    assert!(raw.len() >= Transaction::SIZE_MIN);
+    Ok(RawTransactionSpan { raw, transfers })
+}
+
 pub(crate) trait SizeMin {
     const SIZE_MIN: usize;
 }
@@ -3338,6 +3457,91 @@ mod tests {
             let hashed = super::HashedTransaction::new(transaction);
             assert_eq!(hashed.txid(), expected_txid);
             assert_eq!(hashed.wtxid(), expected_wtxid);
+        }
+    }
+
+    #[test]
+    fn scan_raw_matches_decode_and_txid_across_transaction_kinds() {
+        let coinbase = transaction(
+            vec![tx_in(
+                super::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                vec![0x01, 0x67],
+                u32::MAX,
+            )],
+            vec![tx_out(5_000_000_000, vec![0x51])],
+            0,
+        );
+        let empty = transaction(Vec::new(), Vec::new(), 7);
+        let multi_input_legacy = transaction(
+            vec![
+                tx_in(outpoint(1, 0), vec![0x01, 0x51], 0xffff_fffe),
+                tx_in(outpoint(2, 3), vec![0x52, 0x53], 0x1234_5678),
+            ],
+            vec![tx_out(10_000, vec![0x76, 0xa9]), tx_out(20_000, vec![0x51])],
+            99,
+        );
+        let mut witness_input = &[0x02_u8, 0x02, 0xde, 0xad, 0x02, 0xbe, 0xef][..];
+        let mut witnessed = tx_in(outpoint(3, 1), vec![0x01, 0xaa], 1);
+        witnessed.witness = Decode::decode(&mut witness_input).unwrap();
+        assert!(witness_input.is_empty());
+        let multi_input_segwit = super::Transaction::new(
+            2,
+            vec![tx_in(outpoint(4, 0), Vec::new(), 0xffff_fffd), witnessed],
+            vec![
+                tx_out(50_000, vec![0x00, 0x14, 0x11, 0x22]),
+                tx_out(0, vec![crate::script::OP_RETURN, 0x01, 0x33]),
+            ],
+            123_456,
+        )
+        .unwrap();
+
+        let mut stream = Vec::new();
+        let mut expected = Vec::new();
+        for tx in [coinbase, empty, multi_input_legacy, multi_input_segwit] {
+            let start = stream.len();
+            tx.encode(&mut stream);
+            expected.push((start..stream.len(), tx.txid()));
+        }
+
+        let mut cursor = stream.as_slice();
+        for (range, expected_txid) in expected {
+            let span = super::scan_raw(&mut cursor).unwrap();
+            assert_eq!(span.raw(), &stream[range]);
+            assert_eq!(span.txid(), expected_txid);
+        }
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn scan_raw_rejects_malformed_and_invalid_witness_encodings() {
+        let valid_segwit = spend(super::WITNESS_FLAG, &[0x01, 0x02, 0xaa, 0xbb]);
+        let mut cursor = valid_segwit.as_slice();
+        let span = super::scan_raw(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
+        assert_eq!(span.raw(), valid_segwit.as_slice());
+        assert_eq!(span.txid(), decode(&valid_segwit).unwrap().txid());
+
+        let invalid_cases = [
+            spend(0x02, &[0x01, 0x01, 0xaa]),
+            spend(0x03, &[0x01, 0x01, 0xaa]),
+            spend(super::WITNESS_FLAG, &[0x00]),
+            vec![
+                0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+            vec![0x02, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x00],
+            valid_segwit[..valid_segwit.len() - 1].to_vec(),
+            valid_segwit[..3].to_vec(),
+        ];
+
+        for bytes in invalid_cases {
+            let mut decode_cursor = bytes.as_slice();
+            let decode_err = super::Transaction::decode(&mut decode_cursor).unwrap_err();
+            let mut scan_cursor = bytes.as_slice();
+            let scan_err = super::scan_raw(&mut scan_cursor).unwrap_err();
+            assert_eq!(scan_err, decode_err);
         }
     }
 }
