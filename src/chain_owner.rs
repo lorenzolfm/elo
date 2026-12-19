@@ -1357,6 +1357,8 @@ mod tests {
     const RESPONSIVENESS_NURSERY_BYTES: std::num::NonZeroUsize =
         std::num::NonZeroUsize::new(1024 * 1024).unwrap();
 
+    const METADATA_REPLIES_MEDIAN_MIN: usize = 4;
+
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -1702,80 +1704,64 @@ mod tests {
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
-            let done = std::cell::Cell::new(false);
-            let meta_latencies = std::cell::RefCell::new(Vec::new());
+            let mut checked_blocks = Vec::with_capacity(blocks.len());
+            for (index, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                let position = handle.block_position(height).await.unwrap().unwrap();
+                checked_blocks.push(check_block_at(block, position));
+            }
+            let mut metadata_replies = vec![0_usize; blocks.len()];
 
             {
                 let server =
                     rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let work = async {
-                    let connect_handle = handle.clone();
-                    let connector = async {
-                        for (index, block) in blocks.iter().enumerate() {
-                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
-                            let pos = connect_handle
-                                .block_position(height)
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            let checked = check_block_at(block, pos);
-                            connect_handle
-                                .connect_blocks(checked, Vec::new())
-                                .await
-                                .unwrap()
-                                .unwrap();
-                        }
-                        done.set(true);
-                    };
-                    let client = async {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_millis(25));
-                        loop {
-                            interval.tick().await;
-                            for body in [
-                                r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
-                                r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
-                            ] {
-                                let start = std::time::Instant::now();
-                                let response = rpc_post(rpc_addr, &auth, body).await;
-                                let elapsed = start.elapsed();
-                                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                                meta_latencies.borrow_mut().push(elapsed);
-                            }
-                            if done.get() {
-                                break;
-                            }
-                        }
+                    let mut connects = std::collections::VecDeque::new();
+                    for checked in checked_blocks {
+                        let connect = handle
+                            .start_call(|reply| super::ChainCommand::ConnectBlocks {
+                                first: Box::new(checked),
+                                rest: Vec::new(),
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                        connects.push_back(connect);
+                    }
 
-                        let tip_hash =
-                            crate::chain::hash_display(blocks.last().unwrap().header.hash())
-                                .to_string();
-                        let getblock_body = format!(
-                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
-                        );
-                        let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    let mut bodies = [
+                        r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
+                    ]
+                    .into_iter()
+                    .cycle();
+                    while !connects.is_empty() {
+                        let response = rpc_post(rpc_addr, &auth, bodies.next().unwrap()).await;
                         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                        assert!(response.contains(&tip_hash), "{response}");
-                        assert!(response.contains("\"height\":32"), "{response}");
-                    };
-                    let mut connector = std::pin::pin!(connector);
-                    let mut client = std::pin::pin!(client);
-                    let mut connector_done = false;
-                    let mut client_done = false;
-                    std::future::poll_fn(|cx| {
-                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
-                            connector_done = true;
+                        while let Some(connect) = connects.front_mut() {
+                            match connect.try_recv() {
+                                Ok(result) => {
+                                    result.unwrap();
+                                    connects.pop_front();
+                                }
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+                                Err(error) => panic!("chain owner dropped a connect: {error}"),
+                            }
                         }
-                        if !client_done && client.as_mut().poll(cx).is_ready() {
-                            client_done = true;
+                        if !connects.is_empty() {
+                            metadata_replies[blocks.len() - connects.len()] += 1;
                         }
-                        if connector_done && client_done {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
+                    }
+
+                    let tip_hash = crate::chain::hash_display(blocks.last().unwrap().header.hash())
+                        .to_string();
+                    let getblock_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
+                    );
+                    let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    assert!(response.contains(&tip_hash), "{response}");
+                    assert!(response.contains("\"height\":32"), "{response}");
                 };
 
                 let mut server = std::pin::pin!(server);
@@ -1790,13 +1776,11 @@ mod tests {
                 .await;
             }
 
-            let mut samples = meta_latencies.into_inner();
-            assert!(!samples.is_empty());
-            samples.sort_unstable();
-            let p99 = samples[(samples.len() * 99) / 100];
+            metadata_replies.sort_unstable();
+            let median = metadata_replies[metadata_replies.len() / 2];
             assert!(
-                p99 < std::time::Duration::from_millis(20),
-                "metadata RPC p99 latency {p99:?} exceeded 20ms"
+                median >= METADATA_REPLIES_MEDIAN_MIN,
+                "metadata RPCs waited for block connects: sorted replies per connect {metadata_replies:?}"
             );
             assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
 

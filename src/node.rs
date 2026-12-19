@@ -2995,10 +2995,11 @@ mod tests {
     }
 
     async fn spawn_mock_peer(
-        ip: std::net::Ipv4Addr,
+        advertised_ip: std::net::Ipv4Addr,
         behavior: MockPeerBehavior,
     ) -> std::sync::Arc<MockPeerHandle> {
-        let (addr, metrics, _trigger_fork, task) = spawn_mock_peer_with_fork(ip, behavior).await;
+        let (addr, metrics, _trigger_fork, task) =
+            spawn_mock_peer_with_fork(advertised_ip, behavior).await;
         std::sync::Arc::new(MockPeerHandle {
             addr,
             metrics,
@@ -3007,7 +3008,7 @@ mod tests {
     }
 
     async fn spawn_mock_peer_with_fork(
-        ip: std::net::Ipv4Addr,
+        advertised_ip: std::net::Ipv4Addr,
         behavior: MockPeerBehavior,
     ) -> (
         std::net::SocketAddr,
@@ -3015,8 +3016,11 @@ mod tests {
         std::sync::Arc<tokio::sync::Notify>,
         tokio::task::JoinHandle<()>,
     ) {
-        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr =
+            std::net::SocketAddr::from((advertised_ip, listener.local_addr().unwrap().port()));
         let metrics = std::sync::Arc::new(MockPeerMetrics::new());
         let trigger_fork = std::sync::Arc::new(tokio::sync::Notify::new());
         let metrics_clone = std::sync::Arc::clone(&metrics);
@@ -3047,6 +3051,47 @@ mod tests {
         });
 
         (addr, metrics, trigger_fork, task)
+    }
+
+    async fn spawn_socks5_proxy(peers: Vec<std::net::SocketAddr>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let peers = peers.clone();
+                tokio::spawn(async move {
+                    let _ = run_socks5_connection(stream, &peers).await;
+                });
+            }
+        });
+        proxy_addr
+    }
+
+    async fn run_socks5_connection(
+        mut client: tokio::net::TcpStream,
+        peers: &[std::net::SocketAddr],
+    ) -> Result<(), std::io::Error> {
+        let mut greeting = [0u8; 4];
+        client.read_exact(&mut greeting).await?;
+        assert_eq!(greeting, [5, 2, 2, 0]);
+        client.write_all(&[5, 0]).await?;
+
+        let mut request = [0u8; 10];
+        client.read_exact(&mut request).await?;
+        let [5, 1, 0, 1, a, b, c, d, port_high, port_low] = request else {
+            panic!("expected a SOCKS5 IPv4 connect request, got {request:?}");
+        };
+        let port = u16::from_be_bytes([port_high, port_low]);
+        if !peers.contains(&std::net::SocketAddr::from(([a, b, c, d], port))) {
+            return client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+        }
+        let mut peer =
+            tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+        tokio::io::copy_bidirectional(&mut client, &mut peer).await?;
+        Ok(())
     }
 
     async fn run_mock_connection(
@@ -3399,20 +3444,35 @@ mod tests {
                     crate::net::PeerAddress::new(manual_peer.addr).unwrap(),
                 )],
             };
-            let policy = mode.build_policy(anchor_addrs).unwrap();
+            let proxy_addr = spawn_socks5_proxy(
+                anchors
+                    .iter()
+                    .chain(&full_peers)
+                    .chain([&manual_peer])
+                    .map(|peer| peer.addr)
+                    .collect(),
+            )
+            .await;
+            let proxy = crate::net::ProxyConfig {
+                proxy: Some(proxy_addr),
+                ..crate::net::ProxyConfig::default()
+            };
+            let policy = mode.build_policy(anchor_addrs).unwrap().with_proxy(proxy);
             let peer_manager = crate::peer_manager::PeerManager::new(policy, addrman);
 
-            let mut node = new_test_node(
-                &chain,
+            let mut node = super::Node::new_with_handle(
+                chain.handle.clone(),
                 peer_manager,
                 rng,
                 &mode,
                 crate::net::Transport::V1Only,
+                proxy,
                 &metrics,
                 &rpc_peers,
                 &rpc_peers_stale,
                 Some(dir.path().to_path_buf()),
-            );
+            )
+            .unwrap();
 
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
@@ -3519,18 +3579,12 @@ mod tests {
     #[test]
     fn connect_only_mode_is_exclusive_supports_named_peer_and_skips_anchors() {
         runtime().block_on(async {
-            let static_peer = spawn_mock_peer(
-                std::net::Ipv4Addr::new(127, 0, 0, 20),
-                MockPeerBehavior::idle(),
-            )
-            .await;
+            let static_peer =
+                spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, MockPeerBehavior::idle()).await;
             let named_peer =
                 spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, MockPeerBehavior::idle()).await;
-            let unconfigured_peer = spawn_mock_peer(
-                std::net::Ipv4Addr::new(127, 0, 0, 22),
-                MockPeerBehavior::idle(),
-            )
-            .await;
+            let unconfigured_peer =
+                spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, MockPeerBehavior::idle()).await;
 
             let dir = TempDir::new("connect-only");
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
@@ -3651,13 +3705,13 @@ mod tests {
             let mut behavior_a = MockPeerBehavior::idle();
             behavior_a.blocks = chain_a.clone();
             behavior_a.drop_after_blocks = Some(1);
-            let peer_a = spawn_mock_peer(std::net::Ipv4Addr::new(127, 0, 0, 30), behavior_a).await;
+            let peer_a = spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, behavior_a).await;
 
             let mut behavior_b = MockPeerBehavior::idle();
             behavior_b.blocks = chain_a.clone();
             behavior_b.extra_fork = Some(chain_b.clone());
             let (peer_b_addr, _peer_b_metrics, fork_notify, peer_b_task) =
-                spawn_mock_peer_with_fork(std::net::Ipv4Addr::new(127, 0, 0, 31), behavior_b).await;
+                spawn_mock_peer_with_fork(std::net::Ipv4Addr::LOCALHOST, behavior_b).await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
@@ -3744,8 +3798,7 @@ mod tests {
         runtime().block_on(async {
             let mut wrong_behavior = MockPeerBehavior::idle();
             wrong_behavior.network = crate::chainparams::Network::Mainnet;
-            let wrong_peer =
-                spawn_mock_peer(std::net::Ipv4Addr::new(127, 0, 0, 40), wrong_behavior).await;
+            let wrong_peer = spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, wrong_behavior).await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
@@ -3783,11 +3836,8 @@ mod tests {
                 "expected fatal wrong-network stop, got {stop:?}"
             );
 
-            let good_peer = spawn_mock_peer(
-                std::net::Ipv4Addr::new(127, 0, 0, 41),
-                MockPeerBehavior::idle(),
-            )
-            .await;
+            let good_peer =
+                spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, MockPeerBehavior::idle()).await;
             let chain2 = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let chain2 = crate::chain_owner::test_support::TestChain::from_chain(chain2);
             let metrics2 = crate::metrics::Metrics::from_handle(&chain2.handle);
@@ -3861,13 +3911,9 @@ mod tests {
         runtime().block_on(async {
             let mut bad_behavior = MockPeerBehavior::idle();
             bad_behavior.post_connect_addr = Some(vec![0xff]);
-            let bad_peer =
-                spawn_mock_peer(std::net::Ipv4Addr::new(127, 0, 0, 50), bad_behavior).await;
-            let good_peer = spawn_mock_peer(
-                std::net::Ipv4Addr::new(127, 0, 0, 51),
-                MockPeerBehavior::idle(),
-            )
-            .await;
+            let bad_peer = spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, bad_behavior).await;
+            let good_peer =
+                spawn_mock_peer(std::net::Ipv4Addr::LOCALHOST, MockPeerBehavior::idle()).await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
             let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
