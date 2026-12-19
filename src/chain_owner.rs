@@ -1258,6 +1258,98 @@ fn owner_loop(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) struct TestChain {
+        owner: Option<super::ChainOwner>,
+        pub(crate) handle: super::ChainHandle,
+    }
+
+    impl TestChain {
+        pub(crate) fn from_chain(chain: crate::chain::Chain) -> Self {
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            Self {
+                owner: Some(owner),
+                handle,
+            }
+        }
+
+        pub(crate) fn new(network: crate::chainparams::Network) -> Self {
+            Self::from_chain(crate::chain::Chain::new(network))
+        }
+
+        pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        pub(crate) fn extend(&self, headers: &[crate::block::BlockHeader]) {
+            self.extend_at(headers, crate::fixtures::CLOCK);
+        }
+
+        pub(crate) fn extend_at(&self, headers: &[crate::block::BlockHeader], clock: u64) {
+            self.block_on(
+                self.handle
+                    .extend_headers(crate::fixtures::headers_batch(headers), clock),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        pub(crate) fn connect_range(&self, start_height: usize, blocks: &[crate::block::Block]) {
+            self.block_on(self.handle.connect_range(start_height, blocks));
+        }
+
+        pub(crate) fn read_block_filter(
+            &self,
+            height: usize,
+        ) -> Option<crate::index::StoredFilter> {
+            self.block_on(self.handle.read_block_filter(height))
+                .unwrap()
+                .unwrap()
+        }
+
+        pub(crate) fn flush(&self) {
+            self.block_on(self.handle.flush()).unwrap().unwrap();
+        }
+    }
+
+    impl Drop for TestChain {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.take() {
+                let stopped = owner.shutdown_without_flush_blocking();
+                if !std::thread::panicking() {
+                    stopped.unwrap();
+                }
+            }
+        }
+    }
+
+    impl super::ChainHandle {
+        pub(crate) async fn connect_range(
+            &self,
+            start_height: usize,
+            blocks: &[crate::block::Block],
+        ) {
+            let mut checked = std::collections::VecDeque::with_capacity(blocks.len());
+            for (offset, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(start_height + offset).unwrap();
+                let position = self.block_position(height).await.unwrap().unwrap();
+                let mut raw = Vec::new();
+                crate::serialize::Encode::encode(block, &mut raw);
+                checked.push_back(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
+            }
+            let first = checked.pop_front().unwrap();
+            self.connect_blocks(first, checked.into())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use crate::serialize::Encode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2295,7 +2387,7 @@ mod tests {
                     .unwrap();
             }
 
-            runner.run_all_to_height(2).await;
+            runner.run_all_to_height(index_config, 2).await;
 
             let snapshot = handle.snapshot();
             assert_eq!(snapshot.indexes.blockfilter, Some(2));

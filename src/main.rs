@@ -2930,8 +2930,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let _metrics = elo::metrics::Metrics::from_handle(&chain);
-            drop(_metrics);
+            let metrics = elo::metrics::Metrics::from_handle(&chain);
+            drop(metrics);
             drop(chain);
             owner.shutdown().await.unwrap();
 
@@ -2945,8 +2945,8 @@ mod tests {
             )
             .await
             .unwrap();
-            let _metrics = elo::metrics::Metrics::from_handle(&reopened);
-            drop(_metrics);
+            let metrics = elo::metrics::Metrics::from_handle(&reopened);
+            drop(metrics);
             drop(reopened);
             reopened_owner.shutdown_without_flush().await.unwrap();
         });

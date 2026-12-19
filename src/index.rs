@@ -1154,32 +1154,14 @@ fn prepare_shared_batch_on_inner(
     consumers: &[&dyn IndexConsumer],
     batch_max: usize,
 ) -> Result<Option<PlannedBatch>, IndexError> {
-    prepare_shared_batch_from(
-        chain.is_commit_in_flight(),
-        chain.shared_store(),
-        chain.network(),
-        |height| chain.header_hash_at(height),
-        consumers,
-        batch_max,
-    )
-}
-
-fn prepare_shared_batch_from(
-    commit_in_flight: bool,
-    shared_store: Option<crate::chain::SharedHeaderStore>,
-    network: crate::chainparams::Network,
-    header_hash_at: impl Fn(usize) -> bitcoin_hashes::sha256d::Hash,
-    consumers: &[&dyn IndexConsumer],
-    batch_max: usize,
-) -> Result<Option<PlannedBatch>, IndexError> {
     assert!(!consumers.is_empty());
     assert!(consumers.len() <= IndexName::COUNT);
     assert!(batch_max >= 1);
     assert!(batch_max <= BATCH_BLOCKS_MAX);
-    if commit_in_flight {
+    if chain.is_commit_in_flight() {
         return Ok(None);
     }
-    let Some(store) = shared_store else {
+    let Some(store) = chain.shared_store() else {
         return Err(IndexError::new(IndexErrorKind::NoStore));
     };
     let (committed_height, reorg_epoch) = {
@@ -1191,7 +1173,7 @@ fn prepare_shared_batch_from(
         (guard.staged_blocks_height(), guard.reorg_epoch())
     };
     let committed_hash =
-        |height: usize| (height <= committed_height).then(|| header_hash_at(height));
+        |height: usize| (height <= committed_height).then(|| chain.header_hash_at(height));
 
     for (index, consumer) in consumers.iter().enumerate() {
         if let Some(tip) = consumer.committed_tip()
@@ -1267,10 +1249,10 @@ fn prepare_shared_batch_from(
         let Some(start_nz) = std::num::NonZeroUsize::new(start_height) else {
             unreachable!("connected block height is nonzero");
         };
-        let first_hash = header_hash_at(start_height);
+        let first_hash = chain.header_hash_at(start_height);
         let mut rest_hashes = Vec::with_capacity(end_height - start_height);
         for height in (start_height + 1)..=end_height {
-            rest_hashes.push(header_hash_at(height));
+            rest_hashes.push(chain.header_hash_at(height));
         }
         AdvancePlan::Blocks {
             include_genesis,
@@ -1284,7 +1266,7 @@ fn prepare_shared_batch_from(
         batch: ConsumerBatch::Advance {
             store,
             reorg_epoch,
-            network,
+            network: chain.network(),
             committed_height,
             plan,
         },
@@ -1794,8 +1776,6 @@ pub struct IndexRunner {
     chain: crate::chain::ChainHandle,
     watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     in_flight: Option<IndexBatchReply>,
-    #[cfg(test)]
-    config: IndexConfig,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -1855,8 +1835,6 @@ impl IndexRunner {
                     chain,
                     watch,
                     in_flight: None,
-                    #[cfg(test)]
-                    config,
                     _guard: guard,
                 };
                 Ok((runner, heights))
@@ -1897,12 +1875,12 @@ impl IndexRunner {
     }
 
     #[cfg(test)]
-    pub(crate) async fn run_all_to_height(&mut self, height: usize) {
+    pub(crate) async fn run_all_to_height(&mut self, config: IndexConfig, height: usize) {
         let active = self.chain.snapshot().indexes;
         let mut caught_up = [
-            !self.config.blockfilterindex || active.blockfilter.is_some_and(|h| h >= height),
-            !self.config.txindex || active.txpos.is_some_and(|h| h >= height),
-            !self.config.txindex || active.txid.is_some_and(|h| h >= height),
+            !config.blockfilterindex || active.blockfilter.is_some_and(|h| h >= height),
+            !config.txindex || active.txpos.is_some_and(|h| h >= height),
+            !config.txindex || active.txid.is_some_and(|h| h >= height),
         ];
         if caught_up.iter().all(|&ready| ready) {
             return;
@@ -2667,21 +2645,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let mut checked = Vec::with_capacity(blocks.len());
-        for (offset, block) in blocks.iter().enumerate() {
-            let position = handle
-                .block_position(std::num::NonZeroUsize::new(start_height + offset).unwrap())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut raw = Vec::new();
-            crate::serialize::Encode::encode(block, &mut raw);
-            checked.push(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
-        }
-        let mut iter = checked.into_iter();
-        let first = iter.next().unwrap();
-        let rest: Vec<_> = iter.collect();
-        handle.connect_blocks(first, rest).await.unwrap().unwrap();
+        handle.connect_range(start_height, blocks).await;
     }
 
     #[test]
@@ -3222,7 +3186,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_if_below_preserves_generation_and_wakes_multiple_waiters() {
+    fn restart_if_below_publishes_the_reset_tip_once() {
         let network = crate::chainparams::Network::Regtest;
         let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
         let cb1 = make_coinbase(
@@ -3241,15 +3205,15 @@ mod tests {
             )
             .unwrap();
 
-        let gen_before = chain.change_generation();
+        let mut snapshots = chain.watch_snapshots();
+        assert_eq!(snapshots.borrow().tip().height(), 1);
         let high_work = crate::pow::Work::from_be_bytes([0xff; 32]);
         chain.restart_if_below(high_work).unwrap();
-
-        let gen_after_first = chain.change_generation();
-        assert_eq!(gen_after_first, gen_before + 1);
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(snapshots.borrow_and_update().tip().height(), 0);
 
         chain.restart_if_below(high_work).unwrap();
-        assert_eq!(chain.change_generation(), gen_after_first + 1);
+        assert!(!snapshots.has_changed().unwrap());
     }
 
     #[test]
@@ -3297,11 +3261,13 @@ mod tests {
             super::StepOutcome::Idle
         );
 
-        let gen_in_flight = chain.change_generation();
+        let mut snapshots = chain.watch_snapshots();
+        assert_eq!(snapshots.borrow_and_update().tip().height(), 1);
         let completed = commit.run();
         chain.finish_header_commit(token, completed).unwrap();
         assert!(!chain.is_commit_in_flight());
-        assert_eq!(chain.change_generation(), gen_in_flight + 1);
+        assert!(snapshots.has_changed().unwrap());
+        assert_eq!(snapshots.borrow().tip().height(), 2);
         assert_eq!(
             super::step_consumer(&chain, &mut consumer, 2).unwrap(),
             super::StepOutcome::Advanced { height: 1 }
@@ -4323,7 +4289,6 @@ mod tests {
             _guard: chain.indexes.clone().try_lock_owned().unwrap(),
             chain,
             in_flight: Some(batch),
-            config: super::IndexConfig::default(),
         };
         let error = super::IndexError::from(crate::storage::StorageError::from_io(
             crate::storage::FileId::FilterMeta,
@@ -5073,7 +5038,7 @@ mod tests {
             .await
             .unwrap();
             crashed_shared.disk().clear_trace();
-            runner.run_all_to_height(200).await;
+            runner.run_all_to_height(ALL_INDEXES, 200).await;
             assert_eq!(handle.filter_height().await.unwrap(), Some(200));
             assert_eq!(handle.txpos_height().await.unwrap(), Some(200));
             assert_eq!(handle.txid_height().await.unwrap(), Some(200));
@@ -5447,6 +5412,51 @@ mod tests {
         )
         .unwrap();
         (chain, storage)
+    }
+
+    #[test]
+    fn failed_tip_flush_surfaces_from_the_runner_and_the_next_run_completes_it() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            let store = chain.shared_store().unwrap();
+            let buffer_is_empty =
+                || crate::chain::lock_header_store(&store).filter_buffer_is_empty();
+            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
+            let mut runner = super::IndexRunner::with_block_filter_handle(handle.clone())
+                .await
+                .unwrap();
+
+            storage
+                .disk()
+                .set_fail_once_at(0, std::io::ErrorKind::StorageFull);
+            let failed = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                runner.run(|_| panic!("a failed flush must not report progress")),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(failed, Err(super::RunError::Index(error)) if error.is_storage()));
+            assert_eq!(handle.filter_height().await.unwrap(), Some(0));
+            assert!(!buffer_is_empty());
+            let (before_retry, _) = open_sim_chain(storage.disk().reboot());
+            assert_eq!(before_retry.filter_height(), None);
+
+            {
+                let mut retry = std::pin::pin!(runner.run(|_| panic!("unexpected progress")));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(std::future::Future::poll(retry.as_mut(), &mut context).is_pending());
+            }
+            runner.drain().await.unwrap();
+            assert_eq!(handle.filter_height().await.unwrap(), Some(0));
+            assert!(buffer_is_empty());
+            let (after_retry, _) = open_sim_chain(storage.disk().reboot());
+            assert_eq!(after_retry.filter_height(), Some(0));
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 
     #[test]
@@ -5891,7 +5901,8 @@ mod tests {
         let baseline_wait = lock_start.elapsed();
         baseline_worker.join().unwrap();
 
-        let postfix_view = setup_chain(block_read_delay, txid_grid_delay);
+        let mut postfix_view = setup_chain(block_read_delay, txid_grid_delay);
+        let postfix_snapshots = postfix_view.watch_snapshots();
         let mut consumer = postfix_view.with_store(super::TxidConsumer::open).unwrap();
         let batch = super::prepare_consumer_batch(&postfix_view, &consumer, 64)
             .unwrap()
@@ -5908,7 +5919,9 @@ mod tests {
         const SAMPLES_MAX: usize = 5000;
         for _ in 0..SAMPLES_MAX {
             let info_start = std::time::Instant::now();
-            let info = postfix_view.blockchain_info(crate::fixtures::CLOCK);
+            let info = postfix_snapshots
+                .borrow()
+                .blockchain_info(crate::fixtures::CLOCK);
             postfix_info_waits.push(info_start.elapsed());
             assert!(info.size_on_disk > 0);
 
@@ -5963,6 +5976,11 @@ mod tests {
         }
         blocks
     }
+
+    const ALL_INDEXES: super::IndexConfig = super::IndexConfig {
+        blockfilterindex: true,
+        txindex: true,
+    };
 
     async fn run_runner_until(
         runner: &mut super::IndexRunner,
@@ -6034,7 +6052,7 @@ mod tests {
             assert_eq!(handle.txid_height().await.unwrap(), None);
 
             storage.disk().corrupt_bit(segment, offset, 0);
-            runner.run_all_to_height(2).await;
+            runner.run_all_to_height(ALL_INDEXES, 2).await;
             assert_eq!(handle.filter_height().await.unwrap(), Some(2));
             assert_eq!(handle.txpos_height().await.unwrap(), Some(2));
             assert_eq!(handle.txid_height().await.unwrap(), Some(2));
@@ -6067,7 +6085,7 @@ mod tests {
             )
             .await
             .unwrap();
-            runner.run_all_to_height(block_count).await;
+            runner.run_all_to_height(ALL_INDEXES, block_count).await;
 
             let reads = storage.disk().reads;
             assert_eq!(reads.block_calls, block_count);
@@ -6434,7 +6452,7 @@ mod tests {
             )
             .await
             .unwrap();
-            all_runner.run_all_to_height(block_count).await;
+            all_runner.run_all_to_height(ALL_INDEXES, block_count).await;
             let all_elapsed = all_start.elapsed();
             let all_reads = all_storage.disk().reads;
             assert_eq!(all_reads.block_calls, block_count);

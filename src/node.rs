@@ -488,51 +488,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     next_manager_tick: tokio::time::Instant,
     start_instant: tokio::time::Instant,
     start_unix_secs: u64,
-}
-
-pub struct HandleNode<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> {
-    node: Node<'a, G, R>,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> HandleNode<'_, G, R> {
-    pub async fn run(
-        &mut self,
-        on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
-    ) -> RunStop {
-        self.node.run(on_log).await
-    }
-
-    pub async fn shutdown(
-        &mut self,
-        anchors_dir: Option<&std::path::Path>,
-    ) -> Result<(), ShutdownError> {
-        self.node.shutdown(anchors_dir).await
-    }
-
-    pub async fn drain_background(&mut self) {
-        self.node.drain_background().await;
-    }
-}
-
-#[cfg(test)]
-impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> std::ops::Deref
-    for HandleNode<'a, G, R>
-{
-    type Target = Node<'a, G, R>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.node
-    }
-}
-
-#[cfg(test)]
-impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> std::ops::DerefMut
-    for HandleNode<'a, G, R>
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.node
-    }
+    _peers_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Drop for Node<'_, G, R> {
@@ -549,41 +505,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     pub fn new_with_handle(
         chain: crate::chain_owner::ChainHandle,
         peer_manager: crate::peer_manager::PeerManager<G>,
-        rng: R,
-        mode: &PeerMode,
-        transport: crate::net::Transport,
-        proxy: crate::net::ProxyConfig,
-        metrics: &'a crate::metrics::Metrics,
-        rpc_peers: &'a RpcPeers,
-        rpc_stale_tip: &'a RpcStaleTip,
-        addrman_dir: Option<std::path::PathBuf>,
-    ) -> Result<HandleNode<'a, G, R>, tokio::sync::TryLockError> {
-        let guard = chain.peers.clone().try_lock_owned()?;
-        let node = Self::new_inner(
-            chain,
-            peer_manager,
-            rng,
-            mode,
-            transport,
-            proxy,
-            metrics,
-            rpc_peers,
-            rpc_stale_tip,
-            addrman_dir,
-        );
-        Ok(HandleNode {
-            node,
-            _guard: guard,
-        })
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "node owner task coordinates chain, peer manager, rng, transport, proxy, targets, metrics, rpc peers, and addrman persistence"
-    )]
-    fn new_inner(
-        chain: crate::chain_owner::ChainHandle,
-        peer_manager: crate::peer_manager::PeerManager<G>,
         mut rng: R,
         mode: &PeerMode,
         transport: crate::net::Transport,
@@ -592,7 +513,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         rpc_peers: &'a RpcPeers,
         rpc_stale_tip: &'a RpcStaleTip,
         addrman_dir: Option<std::path::PathBuf>,
-    ) -> Self {
+    ) -> Result<Node<'a, G, R>, tokio::sync::TryLockError> {
+        let peers_guard = chain.peers.clone().try_lock_owned()?;
         let network = chain.network();
         let work_min = crate::pow::chain_work_min(network);
         let now_secs = crate::net::clock();
@@ -625,7 +547,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let next_addrman_save = addrman_dir
             .as_ref()
             .map(|_| now_instant + crate::addrman::SAVE_INTERVAL);
-        Self {
+        Ok(Self {
             chain,
             peer_manager,
             rng,
@@ -653,7 +575,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             next_manager_tick: now_instant,
             start_instant: now_instant,
             start_unix_secs: now_secs,
-        }
+            _peers_guard: peers_guard,
+        })
     }
 
     fn now_secs(&self, now_instant: tokio::time::Instant) -> u64 {
@@ -2786,38 +2709,12 @@ mod tests {
     use crate::serialize::Encode;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-    struct TestChain {
-        owner: Option<crate::chain_owner::ChainOwner>,
-        handle: crate::chain::ChainHandle,
-    }
-
-    impl TestChain {
-        fn from_chain(chain: crate::chain::Chain) -> Self {
-            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_from_chain(chain);
-            Self {
-                owner: Some(owner),
-                handle,
-            }
-        }
-    }
-
-    impl Drop for TestChain {
-        fn drop(&mut self) {
-            if let Some(owner) = self.owner.take() {
-                let res = owner.shutdown_without_flush_blocking();
-                if !std::thread::panicking() {
-                    res.unwrap();
-                }
-            }
-        }
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "test helper mirrors Node::new_with_handle"
     )]
     fn new_test_node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>(
-        chain: &TestChain,
+        chain: &crate::chain_owner::test_support::TestChain,
         peer_manager: crate::peer_manager::PeerManager<G>,
         rng: R,
         mode: &super::PeerMode,
@@ -2827,7 +2724,7 @@ mod tests {
         rpc_stale_tip: &'a super::RpcStaleTip,
         addrman_dir: Option<std::path::PathBuf>,
     ) -> super::Node<'a, G, R> {
-        super::Node::new_inner(
+        super::Node::new_with_handle(
             chain.handle.clone(),
             peer_manager,
             rng,
@@ -2839,6 +2736,7 @@ mod tests {
             rpc_stale_tip,
             addrman_dir,
         )
+        .unwrap()
     }
 
     async fn make_synced_on_handle(
@@ -3459,7 +3357,7 @@ mod tests {
 
             let dir = TempDir::new("auto-8-2");
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -3636,7 +3534,7 @@ mod tests {
 
             let dir = TempDir::new("connect-only");
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -3762,7 +3660,7 @@ mod tests {
                 spawn_mock_peer_with_fork(std::net::Ipv4Addr::new(127, 0, 0, 31), behavior_b).await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -3850,7 +3748,7 @@ mod tests {
                 spawn_mock_peer(std::net::Ipv4Addr::new(127, 0, 0, 40), wrong_behavior).await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -3891,7 +3789,7 @@ mod tests {
             )
             .await;
             let chain2 = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain2 = TestChain::from_chain(chain2);
+            let chain2 = crate::chain_owner::test_support::TestChain::from_chain(chain2);
             let metrics2 = crate::metrics::Metrics::from_handle(&chain2.handle);
             let rpc_peers2 = super::RpcPeers::default();
             let rpc_peers2_stale = super::RpcStaleTip::default();
@@ -3972,7 +3870,7 @@ mod tests {
             .await;
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -4233,7 +4131,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -4498,7 +4396,7 @@ mod tests {
     fn automatic_tick_interval_and_sync_progress_logging_and_retry_at() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -4782,7 +4680,7 @@ mod tests {
     fn seed_fallback_drives_dns_fixed_seeds_and_wait_backoff() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -5023,7 +4921,7 @@ mod tests {
             node.abort_all_tasks();
 
             let chain_empty = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain_empty = TestChain::from_chain(chain_empty);
+            let chain_empty = crate::chain_owner::test_support::TestChain::from_chain(chain_empty);
             let metrics_empty = crate::metrics::Metrics::from_handle(&chain_empty.handle);
             let rpc_empty = super::RpcPeers::default();
             let rpc_empty_stale = super::RpcStaleTip::default();
@@ -5072,7 +4970,7 @@ mod tests {
             );
             node2.abort_all_tasks();
             let chain2b = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain2b = TestChain::from_chain(chain2b);
+            let chain2b = crate::chain_owner::test_support::TestChain::from_chain(chain2b);
             let metrics2b = crate::metrics::Metrics::from_handle(&chain2b.handle);
             let rpc2b = super::RpcPeers::default();
             let rpc2b_stale = super::RpcStaleTip::default();
@@ -5118,7 +5016,7 @@ mod tests {
 
             let before_wait = tokio::time::Instant::now();
             let chain3 = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain3 = TestChain::from_chain(chain3);
+            let chain3 = crate::chain_owner::test_support::TestChain::from_chain(chain3);
             let metrics3 = crate::metrics::Metrics::from_handle(&chain3.handle);
             let rpc3 = super::RpcPeers::default();
             let rpc3_stale = super::RpcStaleTip::default();
@@ -5197,7 +5095,7 @@ mod tests {
             assert!(node3.seed.as_ref().unwrap().retry_at().unwrap() > before_wait);
 
             let chain4 = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain4 = TestChain::from_chain(chain4);
+            let chain4 = crate::chain_owner::test_support::TestChain::from_chain(chain4);
             let metrics4 = crate::metrics::Metrics::from_handle(&chain4.handle);
             let rpc4 = super::RpcPeers::default();
             let rpc4_stale = super::RpcStaleTip::default();
@@ -5298,7 +5196,7 @@ mod tests {
                 .unwrap();
             assert_eq!(chain.tip().height(), 1);
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -5491,7 +5389,7 @@ mod tests {
         runtime().block_on(async {
             let dir = TempDir::new("timers-addrman");
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -5628,7 +5526,7 @@ mod tests {
             let dir = TempDir::new("shutdown-addrman");
             let network = crate::chainparams::Network::Regtest;
             let chain = crate::chain::Chain::new(network);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -5742,7 +5640,7 @@ mod tests {
             assert!(chain.forest_metrics().nursery_bytes > 0);
             assert_eq!(chain.forest_metrics().flushes_total, 0);
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -5848,7 +5746,7 @@ mod tests {
             chain.connect_blocks(&b1, &[&b2]).unwrap();
             assert_eq!(chain.connected_height(), 2);
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -6122,7 +6020,7 @@ mod tests {
     fn discouraged_seed_results_rotate_and_misbehavior_drop_does_not_refresh_addrman() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Signet);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -6427,7 +6325,7 @@ mod tests {
     fn chained_peer_drops_during_recovery_unwind_iteratively() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -6641,7 +6539,7 @@ mod tests {
     fn fixed_seeds_respect_onlynet_proxy_filter_in_drive_seeds() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Mainnet);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -6691,7 +6589,7 @@ mod tests {
     fn proxied_named_manual_peers_stay_distinct_and_do_not_pollute_addrman() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -6799,7 +6697,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -7041,7 +6939,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -7414,7 +7312,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -7601,7 +7499,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -7740,7 +7638,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -7986,7 +7884,7 @@ mod tests {
                 ],
             };
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -8257,7 +8155,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -8442,7 +8340,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_peers_stale = super::RpcStaleTip::default();
@@ -8613,20 +8511,74 @@ mod tests {
                     .hash(),
                 fork_blocks[0].header.hash()
             );
-            assert!(
-                !node
-                    .downloader
-                    .has_in_flight_hash(id3, b2_bad.header.hash())
-            );
+            let mut b2_bad_payload = Vec::new();
+            b2_bad.encode(&mut b2_bad_payload);
+            let downloader = Box::new(std::mem::take(&mut node.downloader));
+            let (downloader, received) = node
+                .chain
+                .node_receive_block(
+                    downloader,
+                    id3,
+                    b2_bad.header,
+                    test_message(crate::protocol::BLOCK, &b2_bad_payload),
+                    crate::block::BLOCK_HEADER_SIZE,
+                    start,
+                )
+                .await
+                .unwrap();
+            node.downloader = *downloader;
+            assert!(matches!(
+                received,
+                Ok(crate::chain_owner::NodeReceiveBlockOutcome::Unmatched)
+            ));
 
             node.drain_background().await;
         });
     }
 
     #[test]
+    fn a_chain_handle_serves_one_node_at_a_time() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let open = || {
+                super::Node::new_with_handle(
+                    chain.handle.clone(),
+                    crate::peer_manager::PeerManager::new(
+                        mode.build_policy(Vec::new()).unwrap(),
+                        crate::addrman::AddrMan::new(
+                            [56; 32],
+                            network,
+                            LoopbackOctetGroup::distinct(),
+                        ),
+                    ),
+                    DetRng(560),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+            };
+            let first = open().unwrap();
+            assert!(open().is_err());
+            drop(first);
+            assert!(open().is_ok());
+        });
+    }
+
+    #[test]
     fn run_errors_count_each_disconnect_once_and_separate_block_timeouts_from_protocol_errors() {
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-        let chain = TestChain::from_chain(chain);
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
         let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
         for error in [
             crate::net::RunError::Closed,
@@ -8652,7 +8604,7 @@ mod tests {
     fn execute_peer_actions_maps_all_twelve_disconnect_reasons_and_updates_metrics() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -8751,7 +8703,7 @@ mod tests {
         runtime().block_on(async {
             tokio::time::pause();
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -8990,7 +8942,7 @@ mod tests {
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .unwrap();
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -9113,7 +9065,7 @@ mod tests {
                 )
                 .unwrap();
 
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -9207,7 +9159,7 @@ mod tests {
             let feeler_addr: std::net::SocketAddr = "9.9.9.9:8333".parse().unwrap();
 
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = std::rc::Rc::new(super::RpcPeers::default());
             let rpc_stale_tip = std::rc::Rc::new(super::RpcStaleTip::default());
@@ -9359,7 +9311,8 @@ mod tests {
             node.drain_background().await;
 
             let chain_no_asmap = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain_no_asmap = TestChain::from_chain(chain_no_asmap);
+            let chain_no_asmap =
+                crate::chain_owner::test_support::TestChain::from_chain(chain_no_asmap);
             let metrics_no_asmap = crate::metrics::Metrics::from_handle(&chain_no_asmap.handle);
             let rpc_peers_no_asmap = std::rc::Rc::new(super::RpcPeers::default());
             let rpc_stale_no_asmap = std::rc::Rc::new(super::RpcStaleTip::default());
@@ -9447,7 +9400,7 @@ mod tests {
      {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();
@@ -9639,7 +9592,7 @@ mod tests {
     fn run_error_handlers_preserve_fatal_stop_abort_and_misbehavior_semantics() {
         runtime().block_on(async {
             let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
-            let chain = TestChain::from_chain(chain);
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
             let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
             let rpc_peers = super::RpcPeers::default();
             let rpc_stale_tip = super::RpcStaleTip::default();

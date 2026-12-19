@@ -539,8 +539,6 @@ pub(crate) struct ChainInner {
     blocks_connected: u64,
     work_min: crate::pow::Work,
     store: StoreState,
-    #[cfg(test)]
-    change_generation: u64,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
 }
 
@@ -883,7 +881,6 @@ impl Chain {
         ))
     }
 
-    #[cfg(test)]
     pub(crate) fn with_work_min(
         network: crate::chainparams::Network,
         work_min: crate::pow::Work,
@@ -930,70 +927,6 @@ impl Chain {
         )
     }
 
-    pub async fn open_async(
-        network: crate::chainparams::Network,
-        dir: std::path::PathBuf,
-        clock: u64,
-        script_pool: crate::script_pool::ScriptPool,
-    ) -> Result<Chain, crate::storage::OpenError> {
-        Chain::open_async_with_nursery_bytes(
-            network,
-            dir,
-            clock,
-            DEFAULT_NURSERY_BYTES_BUDGET,
-            script_pool,
-        )
-        .await
-    }
-
-    pub async fn open_async_with_nursery_bytes(
-        network: crate::chainparams::Network,
-        dir: std::path::PathBuf,
-        clock: u64,
-        nursery_bytes_budget: std::num::NonZeroUsize,
-        script_pool: crate::script_pool::ScriptPool,
-    ) -> Result<Chain, crate::storage::OpenError> {
-        match Chain::open_async_with_nursery_bytes_and_progress(
-            network,
-            dir,
-            clock,
-            nursery_bytes_budget,
-            script_pool,
-            |_| Ok::<(), std::convert::Infallible>(()),
-        )
-        .await
-        {
-            Ok(chain) => Ok(chain),
-            Err(OpenProgressError::Open(error)) => Err(error),
-            Err(OpenProgressError::Progress(never)) => match never {},
-        }
-    }
-
-    pub async fn open_async_with_nursery_bytes_and_progress<E: Send + 'static>(
-        network: crate::chainparams::Network,
-        dir: std::path::PathBuf,
-        clock: u64,
-        nursery_bytes_budget: std::num::NonZeroUsize,
-        script_pool: crate::script_pool::ScriptPool,
-        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
-    ) -> Result<Chain, OpenProgressError<E>> {
-        let inner = tokio::task::spawn_blocking(move || {
-            let storage = crate::storage::PosixStorage::open(&dir)?;
-            ChainInner::open_with_storage_work_min_and_nursery(
-                network,
-                Box::new(storage),
-                clock,
-                crate::pow::chain_work_min(network),
-                nursery_bytes_budget,
-                script_pool,
-                &mut on_migration,
-            )
-        })
-        .await
-        .expect("storage open task panicked")?;
-        Ok(Chain::wrap(inner))
-    }
-
     pub fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         self.inner.borrow_mut().flush()
     }
@@ -1002,7 +935,6 @@ impl Chain {
         self.inner.borrow().utxo_stats()
     }
 
-    #[cfg(test)]
     pub fn produce_hintsfile(
         &self,
         height: usize,
@@ -1010,7 +942,6 @@ impl Chain {
         self.inner.borrow().produce_hintsfile(height)
     }
 
-    #[cfg(test)]
     pub fn write_hintsfile(
         &self,
         height: usize,
@@ -1021,7 +952,6 @@ impl Chain {
         Ok(())
     }
 
-    #[cfg(test)]
     pub fn with_spent_bitset<R>(
         &self,
         f: impl FnOnce(&crate::swiftsync::SpentBitset) -> R,
@@ -1060,7 +990,7 @@ impl Chain {
     }
 
     pub(crate) fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
-        self.inner.borrow().blockchain_info(clock)
+        self.inner.borrow().snapshot().blockchain_info(clock)
     }
 
     pub(crate) fn read_raw_block(
@@ -1126,11 +1056,13 @@ impl Chain {
         Some(f(&mut guard))
     }
 
-    pub(crate) fn change_generation(&self) -> u64 {
-        self.inner.borrow().change_generation
+    pub(crate) fn watch_snapshots(&mut self) -> tokio::sync::watch::Receiver<ChainSnapshot> {
+        let mut inner = self.inner.borrow_mut();
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(inner.snapshot());
+        inner.attach_snapshot_sender(snapshot_tx);
+        snapshot_rx
     }
 
-    #[cfg(test)]
     pub(crate) fn open_with_storage_and_nursery_bytes(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1147,7 +1079,6 @@ impl Chain {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn open_with_storage(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1162,7 +1093,6 @@ impl Chain {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn replace_store_for_test(&mut self, store: crate::storage::HeaderStore) {
         let mut inner = self.inner.borrow_mut();
         inner.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(store)));
@@ -1199,7 +1129,6 @@ impl Chain {
             .map(|(stored, _)| stored))
     }
 
-    #[cfg(test)]
     pub(crate) fn open_with_storage_work_min(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1240,7 +1169,6 @@ impl Chain {
         }
     }
 
-    #[cfg(test)]
     fn open_with_storage_work_min_nursery_and_progress<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1276,7 +1204,6 @@ impl Chain {
         self.inner.borrow_mut().finish_restart(completed)
     }
 
-    #[cfg(test)]
     pub(crate) fn restart_if_below(
         &mut self,
         work_min: crate::pow::Work,
@@ -1352,7 +1279,6 @@ impl Chain {
             .finish_header_commit(token, completed)
     }
 
-    #[cfg(test)]
     pub(crate) fn extend(
         &mut self,
         headers: crate::protocol::Headers,
@@ -1367,7 +1293,6 @@ impl Chain {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn extend_on_locator(
         &mut self,
         headers: crate::protocol::Headers,
@@ -1385,7 +1310,6 @@ impl Chain {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn extend_branch(
         &mut self,
         branch: Branch,
@@ -1403,7 +1327,6 @@ impl Chain {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn extend_low_work_branch(
         &mut self,
         start: SyncStart,
@@ -1474,12 +1397,10 @@ impl Chain {
         self.inner.borrow().is_commit_in_flight()
     }
 
-    #[cfg(test)]
     fn next_out_num(&self) -> u64 {
         self.inner.borrow().next_out_num()
     }
 
-    #[cfg(test)]
     fn coin_out_num(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -1491,7 +1412,6 @@ impl Chain {
         self.inner.borrow().blocks_connected()
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1525,7 +1445,7 @@ impl Chain {
     }
 
     pub fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.inner.borrow().best_block_hash()
+        self.inner.borrow().snapshot().best_block_hash()
     }
 
     pub(crate) fn tip_time(&self) -> u32 {
@@ -2287,8 +2207,6 @@ impl ChainInner {
             blocks_connected: 0,
             work_min,
             store: StoreState::Memory,
-            #[cfg(test)]
-            change_generation: 0,
             snapshot_tx: None,
         }
     }
@@ -2385,14 +2303,6 @@ impl ChainInner {
             StoreState::Persistent(store) => Some(f(&mut lock_header_store(store))),
             StoreState::Memory | StoreState::CommitInFlight => None,
         }
-    }
-
-    fn notify_change(&mut self) {
-        #[cfg(test)]
-        {
-            self.change_generation = self.change_generation.wrapping_add(1);
-        }
-        self.publish_snapshot();
     }
 
     fn active_index_height(
@@ -2711,7 +2621,7 @@ impl ChainInner {
             self.connected_work = genesis_work;
             self.truncate_connected_tx_counts(1);
             self.blocks_connected = 0;
-            self.notify_change();
+            self.publish_snapshot();
         }
         Ok(None)
     }
@@ -2744,13 +2654,13 @@ impl ChainInner {
                 self.truncate_connected_tx_counts(1);
                 self.blocks_connected = 0;
                 self.store = StoreState::Persistent(completed.store);
-                self.notify_change();
+                self.publish_snapshot();
                 assert!(self.below_tip.is_empty());
                 Ok(())
             }
             Err(error) => {
                 self.store = StoreState::Persistent(completed.store);
-                self.notify_change();
+                self.publish_snapshot();
                 Err(error)
             }
         }
@@ -3318,14 +3228,14 @@ impl ChainInner {
             {
                 forest.mark_needs_recovery();
             }
-            self.notify_change();
+            self.publish_snapshot();
             return Err(ExtendError::Storage(error));
         }
         let is_tip = matches!(*token.update, ValidatedUpdate::Tip(_));
         let mut work_cache = crate::pow::WorkCache::new(self.network());
         let should_compact_after_reorg = self.apply_validated(*token.update, &mut work_cache);
         if is_tip {
-            self.notify_change();
+            self.publish_snapshot();
         }
         if should_compact_after_reorg {
             self.maybe_compact().map_err(ExtendError::Storage)?;
@@ -3470,7 +3380,7 @@ impl ChainInner {
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
                 );
-                self.notify_change();
+                self.publish_snapshot();
                 should_compact_after_reorg
             }
         }
@@ -3935,7 +3845,7 @@ impl ChainInner {
     pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         self.checkpoint_utxo()?;
-        self.notify_change();
+        self.publish_snapshot();
         self.maybe_compact()?;
         if let StoreState::Persistent(store) = &self.store {
             crate::index::flush_indexes(store)?;
@@ -4180,7 +4090,7 @@ impl ChainInner {
         assert!(
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
-        self.notify_change();
+        self.publish_snapshot();
         if flushed {
             self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
         }
@@ -4391,11 +4301,6 @@ impl ChainInner {
         }
     }
 
-    #[cfg(test)]
-    fn best_block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.header_at(self.connected_height()).hash()
-    }
-
     pub(crate) fn block_hash(&self, height: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         (height <= self.connected_height()).then(|| self.header_at(height).hash())
     }
@@ -4451,51 +4356,6 @@ impl ChainInner {
             chain_work,
             prev_hash,
         })
-    }
-
-    #[cfg(test)]
-    fn blockchain_info(&self, clock: u64) -> BlockchainInfo {
-        let blocks = self.connected_height();
-        let headers = self.below_tip.len();
-        assert!(blocks <= headers);
-        assert!(self.connected_work <= self.work);
-        if blocks == headers {
-            assert_eq!(self.connected_work, self.work);
-        }
-        let header = *self.header_at(blocks);
-        let network = self.network();
-        let target = crate::pow::target_bytes(header.bits, network)
-            .expect("a header of the chain has bits with no target");
-        let median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
-        let initial_block_download = self.connected_work < self.work_min
-            || u64::from(header.time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX);
-        const { assert!(usize::BITS <= u64::BITS) };
-        assert!(self.connected_tx_total >= self.connected_tx_counts.len() as u64);
-        let verification_progress = verification_progress(
-            network.chain_tx_data(),
-            self.connected_tx_total,
-            header.time,
-            headers - blocks,
-            clock,
-        );
-        let size_on_disk = match &self.store {
-            StoreState::Persistent(store) => store.size_on_disk(),
-            StoreState::Memory | StoreState::CommitInFlight => 0,
-        };
-        BlockchainInfo {
-            network,
-            blocks,
-            headers,
-            best_block_hash: header.hash(),
-            bits: header.bits,
-            target,
-            time: header.time,
-            median_time,
-            chain_work: self.connected_work,
-            initial_block_download,
-            verification_progress,
-            size_on_disk,
-        }
     }
 
     fn block_read_source_at(&self, height: usize) -> Result<BlockReadSource, ReadStoredBlockError> {
@@ -5297,7 +5157,6 @@ mod tests {
             blocks_connected: 0,
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
-            change_generation: 0,
             snapshot_tx: None,
         })
     }
