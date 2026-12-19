@@ -570,12 +570,12 @@ fn css_base_property<'a>(mut css: &'a str, selector: &str, property: &str) -> Op
     value
 }
 
-fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
-    for (selector, property, expected) in [
-        (".code-wrap", "min-width", "0"),
-        (".code-wrap pre", "white-space", "pre-wrap"),
-        (".code-wrap pre", "overflow-wrap", "anywhere"),
-    ] {
+fn check_css_base_declarations(
+    css: &str,
+    declarations: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    assert!(!declarations.is_empty());
+    for &(selector, property, expected) in declarations {
         let actual = css_base_property(css, selector, property);
         if actual != Some(expected) {
             return Err(format!(
@@ -584,6 +584,30 @@ fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
+    check_css_base_declarations(
+        css,
+        &[
+            (".code-wrap", "min-width", "0"),
+            (".code-wrap pre", "white-space", "pre-wrap"),
+            (".code-wrap pre", "overflow-wrap", "anywhere"),
+        ],
+    )
+}
+
+fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
+    check_css_base_declarations(
+        css,
+        &[
+            (".hero h1", "font-size", "clamp(1.75rem, 3.8vw, 3rem)"),
+            (".hero h1", "overflow-wrap", "break-word"),
+            (".btn", "max-width", "100%"),
+            (".btn", "text-align", "center"),
+            (".btn", "overflow-wrap", "anywhere"),
+        ],
+    )
 }
 
 #[test]
@@ -745,6 +769,43 @@ fn site_code_block_wrapping_detects_drift() {
     assert!(check_code_blocks_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_code_blocks_wrapping(&print_only).is_err());
+}
+
+#[test]
+fn site_hero_and_buttons_reflow() {
+    let css = manifest_file("site/styles.css");
+    check_reflow_and_button_wrapping(&css).unwrap();
+}
+
+#[test]
+fn site_reflow_checks_detect_drift() {
+    let css = ".hero h1 { font-size: clamp(1.75rem, 3.8vw, 3rem); overflow-wrap: break-word; }
+               .btn { max-width: 100%; text-align: center; overflow-wrap: anywhere; }";
+    check_reflow_and_button_wrapping(css).unwrap();
+
+    for declaration in [
+        "font-size: clamp(1.75rem, 3.8vw, 3rem);",
+        "overflow-wrap: break-word;",
+        "max-width: 100%;",
+        "text-align: center;",
+        "overflow-wrap: anywhere;",
+    ] {
+        let missing = css.replace(declaration, "");
+        assert_ne!(missing, css);
+        assert!(
+            check_reflow_and_button_wrapping(&missing).is_err(),
+            "{declaration}"
+        );
+    }
+
+    let overridden = format!("{css} .hero h1 {{ overflow-wrap: normal; }}");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let overridden = format!("{css} .btn {{ overflow-wrap: normal; }}");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let overridden = css.replace("1.75rem", "2.15rem");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let print_only = format!("@media print {{ {css} }}");
+    assert!(check_reflow_and_button_wrapping(&print_only).is_err());
 }
 
 #[test]
