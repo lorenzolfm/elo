@@ -289,6 +289,21 @@ pub(crate) enum CheckedOutput {
     Unspendable(UnspendableOutput),
 }
 
+impl CheckedOutput {
+    pub(crate) fn hash_into<E: bitcoin_hashes::HashEngine>(&self, engine: &mut E) {
+        match self {
+            CheckedOutput::Spendable(output) => {
+                hash_amount(engine, output.value());
+                hash_script(engine, output.script_pubkey().as_slice());
+            }
+            CheckedOutput::Unspendable(output) => {
+                hash_amount(engine, output.value);
+                hash_script(engine, output.script_pubkey.as_slice());
+            }
+        }
+    }
+}
+
 impl Encode for CheckedOutput {
     fn encode(&self, out: &mut Vec<u8>) {
         let start = out.len();
@@ -931,7 +946,7 @@ mod cached_sha256 {
 
 use cached_sha256::CachedSha256;
 
-fn hash_amount(engine: &mut bitcoin_hashes::sha256::HashEngine, amount: Amount) {
+fn hash_amount(engine: &mut impl bitcoin_hashes::HashEngine, amount: Amount) {
     assert!(amount.0 >= 0);
     assert!(amount.0 <= MONEY_MAX);
     let before = engine.n_bytes_hashed();
@@ -942,7 +957,7 @@ fn hash_amount(engine: &mut bitcoin_hashes::sha256::HashEngine, amount: Amount) 
     );
 }
 
-fn hash_script(engine: &mut bitcoin_hashes::sha256::HashEngine, script: &[u8]) {
+fn hash_script(engine: &mut impl bitcoin_hashes::HashEngine, script: &[u8]) {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
     let before = engine.n_bytes_hashed();
     let length = crate::serialize::encode_compact_size(script.len());
@@ -992,16 +1007,7 @@ fn hash_outputs(outputs: &CheckedOutputs) -> [u8; 32] {
     assert!(outputs_count <= TX_OUTPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
     for output in outputs.iter() {
-        match output {
-            CheckedOutput::Spendable(output) => {
-                hash_amount(&mut engine, output.value());
-                hash_script(&mut engine, output.script_pubkey().as_slice());
-            }
-            CheckedOutput::Unspendable(output) => {
-                hash_amount(&mut engine, output.value);
-                hash_script(&mut engine, output.script_pubkey.as_slice());
-            }
-        }
+        output.hash_into(&mut engine);
     }
     assert!(
         engine.n_bytes_hashed()
