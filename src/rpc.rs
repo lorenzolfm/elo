@@ -229,6 +229,22 @@ const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     description: "The command to get help on. Omit it or pass an empty string to list all commands.",
 }];
 
+macro_rules! block_header_help_fields {
+    () => {
+        "  \"height\": n,                   (numeric) The block height
+  \"version\": n,                  (numeric) The block version
+  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
+  \"merkleroot\": \"hex\",           (string) The merkle root
+  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
+  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
+  \"nonce\": n,                    (numeric) The nonce
+  \"bits\": \"hex\",                 (string) The bits
+  \"target\": \"hex\",               (string) The difficulty target
+  \"difficulty\": n,               (numeric) The difficulty
+  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)\n"
+    };
+}
+
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
         RpcMethod::GetBestBlockHash,
@@ -278,26 +294,17 @@ impl RpcMethod {
                 synopsis: "getblock \"blockhash\" ( verbosity )",
                 description: "Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir.",
                 args: &GET_BLOCK_ARGS,
-                result: "\
+                result: concat!(
+                    "\
 For verbosity = 0:
 \"hex\"    (string) Serialized, hex-encoded data for block 'hash'.
 
 For verbosity = 1:
 {
   \"hash\": \"hex\",                 (string) The block hash
-  \"confirmations\": n,            (numeric) Number of confirmations on the active chain
-  \"height\": n,                   (numeric) The block height
-  \"version\": n,                  (numeric) The block version
-  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
-  \"merkleroot\": \"hex\",           (string) The merkle root
-  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
-  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
-  \"nonce\": n,                    (numeric) The nonce
-  \"bits\": \"hex\",                 (string) The bits
-  \"target\": \"hex\",               (string) The difficulty target
-  \"difficulty\": n,               (numeric) The difficulty
-  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
-  \"nTx\": n,                      (numeric) The number of transactions in the block
+  \"confirmations\": n,            (numeric) Number of confirmations on the active chain\n",
+                    block_header_help_fields!(),
+                    "  \"nTx\": n,                      (numeric) The number of transactions in the block
   \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
   \"nextblockhash\": \"hex\",        (string, optional) The hash of the next block
   \"strippedsize\": n,             (numeric) The block size excluding witness data
@@ -315,6 +322,7 @@ For verbosity = 1:
     ...
   ]
 }",
+                ),
             },
             RpcMethod::GetBlockchainInfo => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -378,29 +386,21 @@ For verbosity = 1:
                 synopsis: "getblockheader \"blockhash\" ( verbose )",
                 description: "If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'.",
                 args: &GET_BLOCK_HEADER_ARGS,
-                result: "\
+                result: concat!(
+                    "\
 For verbose = false:
 \"hex\"    (string) Serialized, hex-encoded data for blockheader 'hash'.
 
 For verbose = true:
 {
   \"hash\": \"hex\",                 (string) The block hash
-  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain
-  \"height\": n,                   (numeric) The block height
-  \"version\": n,                  (numeric) The block version
-  \"versionHex\": \"hex\",           (string) The block version formatted in hexadecimal
-  \"merkleroot\": \"hex\",           (string) The merkle root
-  \"time\": n,                     (numeric) The block time in UNIX epoch seconds
-  \"mediantime\": n,               (numeric) The median block time in UNIX epoch seconds
-  \"nonce\": n,                    (numeric) The nonce
-  \"bits\": \"hex\",                 (string) The bits
-  \"target\": \"hex\",               (string) The difficulty target
-  \"difficulty\": n,               (numeric) The difficulty
-  \"chainwork\": \"hex\",            (string) Expected number of hashes required to produce the chain up to this block (in hex)
-  \"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header
+  \"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain\n",
+                    block_header_help_fields!(),
+                    "  \"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header
   \"previousblockhash\": \"hex\",    (string, optional) The hash of the previous block
   \"nextblockhash\": \"hex\"         (string, optional) The hash of the next block
 }",
+                ),
             },
             RpcMethod::GetChainTips => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -1410,15 +1410,7 @@ impl Server {
 
     async fn get_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbosity_value] = take_params(params, &GET_BLOCK_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Json)?;
         self.with_block(hash, move |plan| execute_get_block(plan, verbosity))
             .await
@@ -1480,15 +1472,7 @@ impl Server {
 
     async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, verbose_value] = take_params(params, &GET_BLOCK_HEADER_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let verbose = match verbose_value {
             None => true,
             Some(value) if value.is_null() => true,
@@ -1606,12 +1590,7 @@ impl Server {
 
     fn get_index_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
-        let filter_name = match index_name_value.as_ref() {
-            None | Some(crate::json::Value::Null) => "",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let filter_name = optional_str_param(index_name_value.as_ref())?.unwrap_or("");
         let txindex = self.indexes.txindex && matches!(filter_name, "" | "txindex");
         let blockfilter =
             self.indexes.blockfilterindex && matches!(filter_name, "" | "basic block filter index");
@@ -1637,21 +1616,8 @@ impl Server {
 
     async fn get_block_filter(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hash_value, filtertype_value] = take_params(params, &GET_BLOCK_FILTER_ARGS)?;
-        let hash_value = hash_value
-            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: blockhash"))?;
-        let Some(hash_str) = hash_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let hash = parse_display_hash(hash_str)?;
-        let filtertype = match filtertype_value.as_ref() {
-            None | Some(crate::json::Value::Null) => "basic",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
+        let filtertype = optional_str_param(filtertype_value.as_ref())?.unwrap_or("basic");
         if filtertype != "basic" {
             return Err(RpcError::new(
                 RPC_INVALID_ADDRESS_OR_KEY,
@@ -1681,28 +1647,11 @@ impl Server {
     async fn get_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [txid_value, verbosity_value, blockhash_value] =
             take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
-        let txid_value =
-            txid_value.ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: txid"))?;
-        let Some(txid_str) = txid_value.as_str() else {
-            return Err(RpcError::new(
-                RPC_TYPE_ERROR,
-                "JSON value is not a string as expected",
-            ));
-        };
-        let txid = parse_hash_argument("txid", txid_str)?;
+        let txid = require_hash_param(txid_value.as_ref(), "txid")?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Hex)?;
-        let blockhash = match blockhash_value.as_ref() {
-            None | Some(crate::json::Value::Null) => None,
-            Some(value) => {
-                let Some(blockhash_str) = value.as_str() else {
-                    return Err(RpcError::new(
-                        RPC_TYPE_ERROR,
-                        "JSON value is not a string as expected",
-                    ));
-                };
-                Some(parse_display_hash(blockhash_str)?)
-            }
-        };
+        let blockhash = optional_str_param(blockhash_value.as_ref())?
+            .map(parse_display_hash)
+            .transpose()?;
 
         let network = match &self.chain {
             RpcChain::View(view) => view.network(),
@@ -1985,13 +1934,7 @@ impl Server {
 
     fn help(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [command_value] = take_params(params, &HELP_ARGS)?;
-        let command = match command_value.as_ref() {
-            None => "",
-            Some(value) if value.is_null() => "",
-            Some(value) => value.as_str().ok_or_else(|| {
-                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected")
-            })?,
-        };
+        let command = optional_str_param(command_value.as_ref())?.unwrap_or("");
         if command.is_empty() {
             let mut out = String::new();
             let mut current_category: Option<HelpCategory> = None;
@@ -2091,6 +2034,35 @@ fn parse_verbosity(
             "Verbosity must be 0 or 1",
         )),
     }
+}
+
+fn require_str_param<'a>(
+    value: Option<&'a crate::json::Value>,
+    name: &str,
+) -> Result<&'a str, RpcError> {
+    let value =
+        value.ok_or_else(|| RpcError::new(RPC_MISC_ERROR, format!("Missing parameter: {name}")))?;
+    value
+        .as_str()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected"))
+}
+
+fn optional_str_param(value: Option<&crate::json::Value>) -> Result<Option<&str>, RpcError> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_str()
+        .map(Some)
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not a string as expected"))
+}
+
+fn require_hash_param(
+    value: Option<&crate::json::Value>,
+    name: &str,
+) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
+    let text = require_str_param(value, name)?;
+    parse_hash_argument(name, text)
 }
 
 fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::json::Value {
@@ -7579,5 +7551,273 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn string_and_hash_param_helpers_handle_missing_null_and_wrong_types() {
+        let string_value = crate::json::Value::String(String::from("hello"));
+        let empty_value = crate::json::Value::String(String::new());
+        let null_value = crate::json::Value::Null;
+        let bool_value = crate::json::Value::Bool(true);
+        let number_value = crate::json::Value::unsigned(7);
+        let array_value = crate::json::Value::Array(Vec::new());
+        let object_value = crate::json::Value::Object(Vec::new());
+        let type_error = super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not a string as expected",
+        );
+
+        assert_eq!(
+            super::require_str_param(None, "blockhash"),
+            Err(super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ))
+        );
+        assert_eq!(
+            super::require_str_param(Some(&null_value), "blockhash"),
+            Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ))
+        );
+        for wrong in [&bool_value, &number_value, &array_value, &object_value] {
+            assert_eq!(
+                super::require_str_param(Some(wrong), "txid"),
+                Err(super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not a string as expected",
+                ))
+            );
+            assert_eq!(
+                super::optional_str_param(Some(wrong)),
+                Err(super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not a string as expected",
+                ))
+            );
+        }
+        assert_eq!(
+            super::require_str_param(Some(&string_value), "blockhash"),
+            Ok("hello")
+        );
+        assert_eq!(
+            super::require_str_param(Some(&empty_value), "blockhash"),
+            Ok("")
+        );
+
+        assert_eq!(super::optional_str_param(None), Ok(None));
+        assert_eq!(super::optional_str_param(Some(&null_value)), Ok(None));
+        assert_eq!(
+            super::optional_str_param(Some(&string_value)),
+            Ok(Some("hello"))
+        );
+        assert_eq!(super::optional_str_param(Some(&empty_value)), Ok(Some("")));
+
+        let valid_hex = "0000000000000000000000000000000000000000000000000000000000000001";
+        let valid_hash_value = crate::json::Value::String(String::from(valid_hex));
+        let short_hash_value = crate::json::Value::String(String::from("abcd"));
+        let non_hex_value = crate::json::Value::String("g".repeat(64));
+
+        assert_eq!(
+            super::require_hash_param(None, "txid"),
+            Err(super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                "Missing parameter: txid",
+            ))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&null_value), "blockhash"),
+            Err(type_error)
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&short_hash_value), "txid"),
+            Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "txid must be of length 64 (not 4)",
+            ))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&non_hex_value), "blockhash"),
+            Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "blockhash must be hexadecimal string",
+            ))
+        );
+        assert_eq!(
+            super::require_hash_param(Some(&valid_hash_value), "blockhash"),
+            super::parse_display_hash(valid_hex)
+        );
+    }
+
+    #[test]
+    fn rpc_handlers_return_exact_param_errors_and_block_header_help_text() {
+        let path = temp_cookie("param_helpers");
+        let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let server = super::Server::start(
+            chain.view(),
+            path,
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+        let valid_hex = "0000000000000000000000000000000000000000000000000000000000000001";
+
+        let error_cases = [
+            (
+                r#"{"jsonrpc":"2.0","id":1,"method":"getblock","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":2,"method":"getblock","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"getblock","params":[123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":4,"method":"getblockheader","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":5,"method":"getblockheader","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":6,"method":"getblockheader","params":[false]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"getindexinfo","params":[42]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":8,"method":"getblockfilter","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":9,"method":"getblockfilter","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":10,"method":"getblockfilter","params":["0000000000000000000000000000000000000000000000000000000000000001",123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":11,"method":"getrawtransaction","params":[]}"#,
+                super::RPC_MISC_ERROR,
+                "Missing parameter: txid",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":12,"method":"getrawtransaction","params":[null]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":13,"method":"getrawtransaction","params":["0000000000000000000000000000000000000000000000000000000000000001",false,123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":14,"method":"help","params":[123]}"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            ),
+        ];
+        for (request, expected_code, expected_message) in error_cases {
+            let response = call(request);
+            let error = field(&response, "error");
+            assert_eq!(
+                field(error, "code").as_i64(),
+                Some(expected_code),
+                "{request}"
+            );
+            assert_eq!(
+                field(error, "message").as_str(),
+                Some(expected_message),
+                "{request}"
+            );
+        }
+
+        let null_index =
+            call(r#"{"jsonrpc":"2.0","id":15,"method":"getindexinfo","params":[null]}"#);
+        assert_eq!(
+            field(&null_index, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let null_filtertype = call(&format!(
+            r#"{{"jsonrpc":"2.0","id":16,"method":"getblockfilter","params":["{valid_hex}",null]}}"#
+        ));
+        assert_eq!(
+            field(field(&null_filtertype, "error"), "code").as_i64(),
+            Some(super::RPC_MISC_ERROR)
+        );
+        assert_eq!(
+            field(field(&null_filtertype, "error"), "message").as_str(),
+            Some("Index is not enabled for filtertype basic")
+        );
+
+        let help_null = call(r#"{"jsonrpc":"2.0","id":17,"method":"help","params":[null]}"#);
+        let help_empty = call(r#"{"jsonrpc":"2.0","id":18,"method":"help","params":[]}"#);
+        assert_eq!(field(&help_null, "result"), field(&help_empty, "result"));
+
+        let help_getblock =
+            call(r#"{"jsonrpc":"2.0","id":19,"method":"help","params":["getblock"]}"#);
+        let help_getblock_text = field(&help_getblock, "result").as_str().unwrap();
+        assert!(help_getblock_text.contains(block_header_help_fields!()));
+        assert!(help_getblock_text.contains(
+            "\"confirmations\": n,            (numeric) Number of confirmations on the active chain\n"
+        ));
+        assert!(help_getblock_text.contains(
+            "\"nTx\": n,                      (numeric) The number of transactions in the block\n"
+        ));
+        assert!(help_getblock_text.contains(
+            "\"nextblockhash\": \"hex\",        (string, optional) The hash of the next block\n"
+        ));
+        assert_eq!(
+            super::hex_lower(
+                bitcoin_hashes::sha256::Hash::hash(help_getblock_text.as_bytes()).as_byte_array()
+            ),
+            "6c644ee95098877d307310587f48f826e84b0c046207a2d6c6b67776166161a6"
+        );
+
+        let help_getblockheader =
+            call(r#"{"jsonrpc":"2.0","id":20,"method":"help","params":["getblockheader"]}"#);
+        let help_getblockheader_text = field(&help_getblockheader, "result").as_str().unwrap();
+        assert!(help_getblockheader_text.contains(block_header_help_fields!()));
+        assert!(help_getblockheader_text.contains(
+            "\"confirmations\": n,            (numeric) Confirmations, or -1 if not on the active chain\n"
+        ));
+        assert!(help_getblockheader_text.contains(
+            "\"nTx\": n,                      (numeric) Transaction count, or 0 for an unconnected header\n"
+        ));
+        assert!(help_getblockheader_text.contains(
+            "\"nextblockhash\": \"hex\"         (string, optional) The hash of the next block\n}"
+        ));
+        assert_eq!(
+            super::hex_lower(
+                bitcoin_hashes::sha256::Hash::hash(help_getblockheader_text.as_bytes())
+                    .as_byte_array()
+            ),
+            "b57779d133cb77e7bcfb29809444fb08abaa1d5ca6f145e44896adcfae0ffd22"
+        );
     }
 }
