@@ -2060,6 +2060,63 @@ mod tests {
     }
 
     #[test]
+    fn depgraph_changes_a_fee_in_range() {
+        let mut depgraph = graph(&[((1, 1), &[]), ((2, 3), &[0])]);
+        assert_eq!(depgraph.set_fee(1, -super::FEE_MAX), Ok(()));
+        assert_eq!(depgraph.fee_rate(1), fee(-super::FEE_MAX, 3));
+        assert_eq!(depgraph.fee_rate(0), fee(1, 1));
+        assert_eq!(
+            depgraph.set_fee(1, super::FEE_MAX + 1),
+            Err(super::Error::FeeOutOfRange)
+        );
+        assert_eq!(depgraph.set_fee(2, 1), Err(super::Error::UnknownPosition));
+        assert_eq!(depgraph.fee_rate(1), fee(-super::FEE_MAX, 3));
+    }
+
+    #[test]
+    fn depgraph_finds_connected_components() {
+        let depgraph = graph(&[
+            ((1, 1), &[]),
+            ((2, 1), &[]),
+            ((3, 1), &[0]),
+            ((4, 1), &[0]),
+            ((5, 1), &[1]),
+        ]);
+        let all = depgraph.positions();
+        assert_eq!(depgraph.connected_component(all), set(&[0, 2, 3]));
+        assert_eq!(depgraph.connected_component(set(&[1, 2, 4])), set(&[1, 4]));
+        assert_eq!(depgraph.connected_component(set(&[2, 3])), set(&[2]));
+        assert_eq!(
+            depgraph.connected_component(super::TxSet::EMPTY),
+            super::TxSet::EMPTY
+        );
+    }
+
+    #[test]
+    fn depgraph_selects_and_appends_transactions() {
+        let chain = graph(&[((1, 1), &[]), ((2, 1), &[0]), ((3, 1), &[1])]);
+        assert_eq!(
+            chain.select(&[2, 0]),
+            graph(&[((3, 1), &[1]), ((1, 1), &[])])
+        );
+        assert_eq!(chain.select(&[]), super::DepGraph::new());
+        let mut joined = graph(&[((7, 1), &[])]);
+        assert_eq!(joined.append(&chain), Ok(()));
+        assert_eq!(
+            joined,
+            graph(&[((7, 1), &[]), ((1, 1), &[]), ((2, 1), &[1]), ((3, 1), &[2])])
+        );
+        let half = graph(&[((1, 1), [].as_slice()); 32]);
+        let mut full = half.clone();
+        assert_eq!(full.append(&half), Ok(()));
+        assert_eq!(full.tx_count(), 64);
+        assert_eq!(full.append(&super::DepGraph::new()), Ok(()));
+        let before = full.clone();
+        assert_eq!(full.append(&joined), Err(super::Error::Full));
+        assert_eq!(full, before);
+    }
+
+    #[test]
     fn depgraph_checks_linearizations() {
         let depgraph = graph(&[((1, 1), &[]), ((1, 1), &[0]), ((1, 1), &[])]);
         assert!(depgraph.is_topological(&[0, 1, 2]));

@@ -2470,6 +2470,25 @@ mod tests {
     }
 
     #[test]
+    fn do_work_caps_the_cost_of_a_stale_cluster() {
+        let limits = Limits {
+            acceptable_cost: 0,
+            ..LIMITS
+        };
+        let mut graph = TxGraph::new(limits, 1);
+        for _ in 0..2 {
+            let feerates: Vec<(i64, i32)> = (0..20).map(|i| (i * 7 % 11, 10)).collect();
+            chain(&mut graph, &feerates);
+        }
+        let mut alone = graph.clone();
+        alone.is_oversized(Level::Main);
+        let cluster = alone.main.clusters.values().next().unwrap();
+        let (_, cost) = cluster.linearized(0, &limits, 1).unwrap();
+        assert_eq!(graph.do_work(cost + 1), Ok(false));
+        assert_eq!(qualities(&graph), [super::Quality::Acceptable; 2]);
+    }
+
+    #[test]
     fn diagrams_leave_out_clusters_that_staging_did_not_change() {
         let mut graph = TxGraph::new(LIMITS, 1);
         let untouched = chain(&mut graph, &[(1, 10), (5, 10)]);
@@ -2517,6 +2536,25 @@ mod tests {
             graph.compare_main_order(ids[0], better),
             Err(Error::UnknownTransaction)
         );
+    }
+
+    #[test]
+    fn chunks_of_one_cluster_compare_in_mining_order() {
+        let mut graph = TxGraph::new(LIMITS, 1);
+        chain(&mut graph, &[(9, 10), (7, 10), (7, 10), (1, 10)]);
+        assert_eq!(graph.do_work(u64::MAX), Ok(true));
+        let chunks: Vec<super::Chunk> = graph.main.chunks.iter().copied().collect();
+        assert_eq!(chunks.len(), 4);
+        for pair in chunks.windows(2) {
+            assert!(pair[0] < pair[1]);
+            assert_ne!(pair[0], pair[1]);
+        }
+        let later = super::Chunk {
+            cluster: chunks[0].cluster.next(),
+            ..chunks[0]
+        };
+        assert!(chunks[0] < later);
+        assert_ne!(chunks[0], later);
     }
 
     #[test]
