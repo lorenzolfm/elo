@@ -1749,10 +1749,17 @@ impl TxidLsm {
         Ok(candidates)
     }
 
-    pub(crate) fn prepare_append(
+    fn prepare_update(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
-        mut keys: Vec<TxidKey>,
+        build: impl FnOnce(
+            &mut crate::grid::ExternalGrid,
+            &mut dyn crate::storage::Storage,
+            &TxidManifest,
+            TxidLsmConfig,
+            &mut TxidManifest,
+            &mut Vec<crate::grid::BlockAddress>,
+        ) -> Result<(), TxidError>,
     ) -> Result<PreparedTxidUpdate, TxidError> {
         if self.grid.needs_recovery() {
             return Err(TxidError::Checkpoint(
@@ -1760,137 +1767,25 @@ impl TxidLsm {
             ));
         }
         assert!(!self.has_pending_checkpoint);
-        assert!(!keys.is_empty());
-        keys.sort_unstable();
-        keys.dedup();
 
         let mut next_manifest = self.manifest.clone();
         let mut release_addresses = Vec::new();
 
-        let outcome = (|| -> Result<(crate::grid::BlockPointer, Vec<crate::grid::BlockPointer>), TxidError> {
-            {
-                let mut writer = self.grid.as_writer(storage);
-                for batch in keys.chunks(self.config.target_table_keys) {
-                    let table_id = next_manifest.next_table_id;
-                    next_manifest.next_table_id =
-                        table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
-                    let meta = write_table_to_grid(&mut writer, table_id, batch)?;
-                    std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
-                }
-            }
-
-            drop(keys);
-            for _ in 0..TXID_COMPACTION_STEPS_MAX {
-                if !compact_manifest_once(
-                    &mut self.grid,
-                    storage,
-                    &mut next_manifest,
-                    self.config,
-                    &mut release_addresses,
-                )? {
-                    break;
-                }
-            }
-
-            let manifest_payload = next_manifest.encode_payload()?;
-            let mut writer = self.grid.as_writer(storage);
-            write_manifest_to_grid(&mut writer, &manifest_payload)
-        })();
-
-        let (new_manifest_root, new_manifest_blocks) = match outcome {
-            Ok(result) => result,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(error);
-            }
-        };
-
-        for old_ptr in &self.manifest_blocks {
-            release_addresses.push(old_ptr.address);
-        }
-        let mut seen_release = std::collections::BTreeSet::new();
-        for address in release_addresses {
-            if seen_release.insert(address) {
-                self.grid.release_block(address);
-            }
-        }
-
-        let prepared_grid = match self
-            .grid
-            .prepare_checkpoint(storage, Some(new_manifest_root))
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(TxidError::Checkpoint(error));
-            }
-        };
-        self.has_pending_checkpoint = true;
-        Ok(PreparedTxidUpdate {
-            prepared_grid,
-            next_manifest,
-            new_manifest_blocks,
-        })
-    }
-
-    pub(crate) fn prepare_rewind(
-        &mut self,
-        storage: &mut dyn crate::storage::Storage,
-        target_tx_num: u64,
-    ) -> Result<PreparedTxidUpdate, TxidError> {
-        if self.grid.needs_recovery() {
-            return Err(TxidError::Checkpoint(
-                crate::grid::GridCheckpointError::NeedsRecovery,
-            ));
-        }
-        assert!(!self.has_pending_checkpoint);
-        assert!(target_tx_num <= TX_NUM_COUNT_MAX);
-
-        let mut next_manifest = self.manifest.clone();
-        let mut release_addresses = Vec::new();
-
-        let outcome = (|| -> Result<(Option<crate::grid::BlockPointer>, Vec<crate::grid::BlockPointer>), TxidError> {
-            for level_index in 0..TXID_LSM_LEVELS {
-                if self.manifest.levels[level_index]
-                    .iter()
-                    .all(|table| table.max_tx_num < target_tx_num)
-                {
-                    continue;
-                }
-                let mut next_level = Vec::new();
-                for table in self.manifest.levels[level_index].iter() {
-                    if table.max_tx_num < target_tx_num {
-                        next_level.push(std::sync::Arc::clone(table));
-                    } else if table.min_tx_num >= target_tx_num {
-                        let reader = self.grid.as_reader(storage);
-                        collect_table_block_addresses(&reader, table, &mut release_addresses)?;
-                    } else {
-                        let (keys, old_blocks) = {
-                            let reader = self.grid.as_reader(storage);
-                            read_table_keys_and_blocks(&reader, table)?
-                        };
-                        release_addresses.extend_from_slice(&old_blocks);
-                        let kept: Vec<TxidKey> = keys
-                            .into_iter()
-                            .filter(|key| key.tx_num().get() < target_tx_num)
-                            .collect();
-                        assert!(!kept.is_empty());
-                        let table_id = next_manifest.next_table_id;
-                        next_manifest.next_table_id =
-                            table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
-                        let mut writer = self.grid.as_writer(storage);
-                        let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
-                        next_level.push(rebuilt);
-                    }
-                }
-                assert!(
-                    level_index == 0
-                        || next_level
-                            .windows(2)
-                            .all(|pair| pair[0].max_key < pair[1].min_key)
-                );
-                next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
-            }
+        let outcome = (|| -> Result<
+            (
+                Option<crate::grid::BlockPointer>,
+                Vec<crate::grid::BlockPointer>,
+            ),
+            TxidError,
+        > {
+            build(
+                &mut self.grid,
+                storage,
+                &self.manifest,
+                self.config,
+                &mut next_manifest,
+                &mut release_addresses,
+            )?;
 
             if next_manifest.table_count() == 0 {
                 return Ok((None, Vec::new()));
@@ -1932,6 +1827,100 @@ impl TxidLsm {
             next_manifest,
             new_manifest_blocks,
         })
+    }
+
+    pub(crate) fn prepare_append(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        mut keys: Vec<TxidKey>,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        self.prepare_update(
+            storage,
+            |grid, storage, _manifest, config, next_manifest, release_addresses| {
+                assert!(!keys.is_empty());
+                keys.sort_unstable();
+                keys.dedup();
+                {
+                    let mut writer = grid.as_writer(storage);
+                    for batch in keys.chunks(config.target_table_keys) {
+                        let table_id = next_manifest.next_table_id;
+                        next_manifest.next_table_id =
+                            table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                        let meta = write_table_to_grid(&mut writer, table_id, batch)?;
+                        std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
+                    }
+                }
+
+                drop(keys);
+                for _ in 0..TXID_COMPACTION_STEPS_MAX {
+                    if !compact_manifest_once(
+                        grid,
+                        storage,
+                        next_manifest,
+                        config,
+                        release_addresses,
+                    )? {
+                        break;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    pub(crate) fn prepare_rewind(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        target_tx_num: u64,
+    ) -> Result<PreparedTxidUpdate, TxidError> {
+        self.prepare_update(
+            storage,
+            |grid, storage, manifest, _config, next_manifest, release_addresses| {
+                assert!(target_tx_num <= TX_NUM_COUNT_MAX);
+                for level_index in 0..TXID_LSM_LEVELS {
+                    if manifest.levels[level_index]
+                        .iter()
+                        .all(|table| table.max_tx_num < target_tx_num)
+                    {
+                        continue;
+                    }
+                    let mut next_level = Vec::new();
+                    for table in manifest.levels[level_index].iter() {
+                        if table.max_tx_num < target_tx_num {
+                            next_level.push(std::sync::Arc::clone(table));
+                        } else if table.min_tx_num >= target_tx_num {
+                            let reader = grid.as_reader(storage);
+                            collect_table_block_addresses(&reader, table, release_addresses)?;
+                        } else {
+                            let (keys, old_blocks) = {
+                                let reader = grid.as_reader(storage);
+                                read_table_keys_and_blocks(&reader, table)?
+                            };
+                            release_addresses.extend_from_slice(&old_blocks);
+                            let kept: Vec<TxidKey> = keys
+                                .into_iter()
+                                .filter(|key| key.tx_num().get() < target_tx_num)
+                                .collect();
+                            assert!(!kept.is_empty());
+                            let table_id = next_manifest.next_table_id;
+                            next_manifest.next_table_id =
+                                table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
+                            let mut writer = grid.as_writer(storage);
+                            let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
+                            next_level.push(rebuilt);
+                        }
+                    }
+                    assert!(
+                        level_index == 0
+                            || next_level
+                                .windows(2)
+                                .all(|pair| pair[0].max_key < pair[1].min_key)
+                    );
+                    next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn finish_update(&mut self, prepared: PreparedTxidUpdate) {
