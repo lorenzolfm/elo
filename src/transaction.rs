@@ -201,6 +201,8 @@ impl Encode for Amount {
     }
 }
 
+const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(std::sync::Arc<[u8]>);
 
@@ -324,6 +326,14 @@ impl CheckedOutputs {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CheckedOutput> {
         std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    fn allocations(&self) -> impl Iterator<Item = usize> {
+        let scripts = self.iter().map(|output| match output {
+            CheckedOutput::Spendable(output) => ARC_HEADER_BYTES + output.script_pubkey.0.len(),
+            CheckedOutput::Unspendable(output) => output.script_pubkey.0.capacity(),
+        });
+        std::iter::once(self.rest.capacity() * size_of::<CheckedOutput>()).chain(scripts)
     }
 }
 
@@ -1640,6 +1650,20 @@ impl CheckedCoinbase {
 impl CheckedRegularTransaction {
     pub(crate) fn version(&self) -> u32 {
         self.version
+    }
+
+    pub(crate) fn allocations(&self) -> impl Iterator<Item = usize> {
+        let inputs = self.inputs().flat_map(|input| {
+            let witness = match &input.witness.0 {
+                WitnessStack::Empty => 0,
+                WitnessStack::NonEmpty { bytes, .. } => bytes.capacity(),
+            };
+            [input.script_sig.capacity(), witness]
+        });
+        std::iter::once(self.rest_inputs.capacity() * size_of::<RegularTxIn>())
+            .chain(inputs)
+            .chain(self.outputs.allocations())
+            .filter(|&bytes| bytes > 0)
     }
 
     pub(crate) fn resolve_inputs<C>(

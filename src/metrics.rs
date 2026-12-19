@@ -87,6 +87,26 @@ const UTXO_COMPACTION_BYTES: Definition = Definition::counter(
     "The table bytes written by UTXO Coin Forest compactions.",
 );
 
+const MEMPOOL_TRANSACTIONS: Definition = Definition::gauge(
+    "elo_mempool_transactions",
+    "The unconfirmed transactions in the mempool.",
+);
+
+const MEMPOOL_BYTES: Definition = Definition::gauge(
+    "elo_mempool_bytes",
+    "The estimated bytes that the mempool holds in memory, at most --mempool-bytes.",
+);
+
+const MEMPOOL_MIN_FEE_RATE: Definition = Definition::gauge(
+    "elo_mempool_min_fee_rate",
+    "The rolling minimum fee rate in satoshis per 1000 virtual bytes, or 0 when no eviction for size holds it up.",
+);
+
+const MEMPOOL_EVICTIONS: Definition = Definition::counter(
+    "elo_mempool_evictions_total",
+    "The transactions evicted from the mempool, by cause.",
+);
+
 const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
     "elo_utreexo_blocks_waiting_proof",
     "The blocks waiting on a utreexo proof before they can be verified and connected.",
@@ -216,6 +236,7 @@ pub struct Metrics {
     tip: std::cell::Cell<crate::chain::Tip>,
     progress: std::cell::Cell<crate::net_processing::Progress>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+    mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     indexes: crate::index::IndexConfig,
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
@@ -370,6 +391,7 @@ impl Metrics {
             tip: std::cell::Cell::new(progress.tip()),
             progress: std::cell::Cell::new(progress),
             snapshot,
+            mempool: handle.watch_mempool(),
             indexes,
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
@@ -554,7 +576,7 @@ impl Metrics {
     }
 
     pub(crate) fn text(&self) -> String {
-        self.text_at(std::time::Instant::now())
+        self.text_at(std::time::Instant::now(), crate::net::clock())
     }
 
     #[cfg(test)]
@@ -562,7 +584,7 @@ impl Metrics {
         self.text()
     }
 
-    fn text_at(&self, now: std::time::Instant) -> String {
+    fn text_at(&self, now: std::time::Instant, clock: u64) -> String {
         let tip = self.tip.get();
         let mut text = Text::new();
         text.family(TIP_HEIGHT).sample(tip.height());
@@ -576,6 +598,7 @@ impl Metrics {
             stored_progress.peer_stall(),
         );
         let heights = snapshot.indexes;
+        let mempool = *self.mempool.borrow();
         assert_eq!(progress.chain_id(), self.chain_id);
         text.family(CHAIN_HEIGHT).sample(progress.tip().height());
         let (presync_height, redownload_height) = match progress.low_work_download() {
@@ -612,6 +635,19 @@ impl Metrics {
             .sample(forest.flush_bytes_total);
         text.family(UTXO_COMPACTION_BYTES)
             .sample(forest.compaction_bytes_total);
+        text.family(MEMPOOL_TRANSACTIONS)
+            .sample(mempool.transactions);
+        text.family(MEMPOOL_BYTES).sample(mempool.bytes);
+        text.family(MEMPOOL_MIN_FEE_RATE)
+            .sample(mempool.min_fee.sat_per_kvb(clock));
+        let mut family = text.family(MEMPOOL_EVICTIONS);
+        for (cause, count) in [
+            ("size", mempool.evictions.size),
+            ("expiry", mempool.evictions.expiry),
+            ("replaced", mempool.evictions.replaced),
+        ] {
+            family.sample_labelled("cause", cause, count);
+        }
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
         let indexes = crate::index::IndexName::ALL.map(|name| {
@@ -976,6 +1012,20 @@ elo_utxo_flush_bytes_total 0
 # HELP elo_utxo_compaction_bytes_total The table bytes written by UTXO Coin Forest compactions.
 # TYPE elo_utxo_compaction_bytes_total counter
 elo_utxo_compaction_bytes_total 0
+# HELP elo_mempool_transactions The unconfirmed transactions in the mempool.
+# TYPE elo_mempool_transactions gauge
+elo_mempool_transactions 0
+# HELP elo_mempool_bytes The estimated bytes that the mempool holds in memory, at most --mempool-bytes.
+# TYPE elo_mempool_bytes gauge
+elo_mempool_bytes 0
+# HELP elo_mempool_min_fee_rate The rolling minimum fee rate in satoshis per 1000 virtual bytes, or 0 when no eviction for size holds it up.
+# TYPE elo_mempool_min_fee_rate gauge
+elo_mempool_min_fee_rate 0
+# HELP elo_mempool_evictions_total The transactions evicted from the mempool, by cause.
+# TYPE elo_mempool_evictions_total counter
+elo_mempool_evictions_total{cause=\"size\"} 0
+elo_mempool_evictions_total{cause=\"expiry\"} 0
+elo_mempool_evictions_total{cause=\"replaced\"} 0
 # HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
 # TYPE elo_utreexo_blocks_waiting_proof gauge
 elo_utreexo_blocks_waiting_proof 0
@@ -1948,17 +1998,17 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             recorded_at,
         );
         metrics.progress(chain.progress_with_peer(None, 7, Some(stall)));
-        let text = metrics.text_at(recorded_at);
+        let text = metrics.text_at(recorded_at, 0);
         assert!(text.contains("elo_blocks_in_flight 7\n"), "{text}");
         assert!(text.contains("elo_peer_stall_seconds 135\n"), "{text}");
         assert!(text.len() <= super::BODY_LENGTH_MAX);
 
-        let later = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        let later = metrics.text_at(recorded_at + std::time::Duration::from_secs(40), 0);
         assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
         assert!(later.len() <= super::BODY_LENGTH_MAX);
 
         metrics.progress(chain.progress());
-        let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
+        let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40), 0);
         assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
         assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
     }
@@ -2023,6 +2073,40 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "{reset}"
         );
         assert!(reset.contains("elo_peer_v2_fallbacks_total 1\n"), "{reset}");
+    }
+
+    #[test]
+    fn mempool_metrics_follow_the_last_stats_and_the_clock() {
+        let mut min_fee = crate::mempool::MinFee::ZERO;
+        min_fee.raise(5_000, 0);
+        min_fee.block_connected(43_200, 1_000);
+        let (sender, receiver) = tokio::sync::watch::channel(crate::mempool::Stats::EMPTY);
+        let mut metrics = metrics();
+        metrics.mempool = receiver;
+        sender.send_replace(crate::mempool::Stats {
+            transactions: 3,
+            bytes: 4_096,
+            min_fee,
+            evictions: crate::mempool::Evictions {
+                size: 5,
+                expiry: 6,
+                replaced: 7,
+            },
+        });
+        let now = std::time::Instant::now();
+        let text = metrics.text_at(now, 1_000);
+        for sample in [
+            "elo_mempool_transactions 3\n",
+            "elo_mempool_bytes 4096\n",
+            "elo_mempool_min_fee_rate 5000\n",
+            "elo_mempool_evictions_total{cause=\"size\"} 5\n",
+            "elo_mempool_evictions_total{cause=\"expiry\"} 6\n",
+            "elo_mempool_evictions_total{cause=\"replaced\"} 7\n",
+        ] {
+            assert!(text.contains(sample), "{sample} {text}");
+        }
+        let later = metrics.text_at(now, 44_200);
+        assert!(later.contains("elo_mempool_min_fee_rate 2500\n"), "{later}");
     }
 
     #[test]

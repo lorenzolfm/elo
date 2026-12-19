@@ -5276,6 +5276,7 @@ fn assert_stdout_failure_preserves_format(version: u32) {
                 .unwrap()
                 .as_secs(),
             elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::chain::DEFAULT_MEMPOOL_BYTES,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
             move |event| elo::logging::Event::Migrate(event).write(&mut writer),

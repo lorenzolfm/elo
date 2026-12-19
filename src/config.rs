@@ -186,6 +186,7 @@ pub struct Section {
     pub blockfilterindex: Option<Spanned<bool>>,
     pub txindex: Option<Spanned<bool>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
+    pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
@@ -235,7 +236,10 @@ pub enum ConfigErrorKind {
     },
     TooManyPeers(&'static str),
     MissingRegtestPeer,
-    InvalidNurseryBytes(String),
+    InvalidBytes {
+        key: &'static str,
+        value: String,
+    },
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
     RpcRequiresDatadirOrCookie,
@@ -306,9 +310,9 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
             ),
-            ConfigErrorKind::InvalidNurseryBytes(value) => write!(
+            ConfigErrorKind::InvalidBytes { key, value } => write!(
                 f,
-                "invalid value '{value}' for 'nursery-bytes' (expected positive integer)"
+                "invalid value '{value}' for '{key}' (expected positive integer)"
             ),
             ConfigErrorKind::InvalidScriptThreads(value) => write!(
                 f,
@@ -547,6 +551,7 @@ impl Config {
             blockfilterindex: specific.blockfilterindex.or(self.global.blockfilterindex),
             txindex: specific.txindex.or(self.global.txindex),
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
+            mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
             metrics: specific.metrics.or(self.global.metrics),
             rpc: specific.rpc.or(self.global.rpc),
             rpc_cookie: specific
@@ -842,6 +847,13 @@ fn set_once<T>(
     Ok(())
 }
 
+fn expect_bytes(key: &'static str, value: TomlValue) -> Result<NonZeroUsize, ConfigErrorKind> {
+    let value = expect_integer(key, value)?;
+    value
+        .parse()
+        .map_err(|_| ConfigErrorKind::InvalidBytes { key, value })
+}
+
 fn apply_key(
     section: &mut Section,
     key: &str,
@@ -867,11 +879,12 @@ fn apply_key(
             set_once(&mut section.txindex, "txindex", flag, line)
         }
         "nursery-bytes" => {
-            let digits = expect_integer("nursery-bytes", value)?;
-            let bytes = digits
-                .parse()
-                .map_err(|_| ConfigErrorKind::InvalidNurseryBytes(digits))?;
+            let bytes = expect_bytes("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", bytes, line)
+        }
+        "mempool-bytes" => {
+            let bytes = expect_bytes("mempool-bytes", value)?;
+            set_once(&mut section.mempool_bytes, "mempool-bytes", bytes, line)
         }
         "metrics" => {
             let address = expect_address("metrics", value)?;
@@ -953,6 +966,7 @@ pub(crate) mod fuzz {
             blockfilterindex,
             txindex,
             nursery_bytes,
+            mempool_bytes,
             metrics,
             rpc,
             rpc_cookie,
@@ -974,6 +988,10 @@ pub(crate) mod fuzz {
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
             assert!(i64::try_from(nursery_bytes.value.get()).is_ok());
+        }
+        if let Some(mempool_bytes) = mempool_bytes {
+            assert!(mempool_bytes.line.get() <= line_count);
+            assert!(i64::try_from(mempool_bytes.value.get()).is_ok());
         }
         if let Some(metrics) = metrics {
             assert!(metrics.line.get() <= line_count);
@@ -1029,6 +1047,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.nursery_bytes.as_ref().map(|entry| &entry.value),
             right.nursery_bytes.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.mempool_bytes.as_ref().map(|entry| &entry.value),
+            right.mempool_bytes.as_ref().map(|entry| &entry.value)
         );
         assert_eq!(
             left.metrics.as_ref().map(|entry| &entry.value),
@@ -1143,6 +1165,7 @@ pub(crate) mod fuzz {
             blockfilterindex,
             txindex,
             nursery_bytes,
+            mempool_bytes,
             metrics,
             rpc,
             rpc_cookie,
@@ -1173,6 +1196,11 @@ pub(crate) mod fuzz {
         if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");
             out.push_str(&nursery_bytes.value.to_string());
+            out.push('\n');
+        }
+        if let Some(mempool_bytes) = mempool_bytes {
+            out.push_str("mempool-bytes = ");
+            out.push_str(&mempool_bytes.value.to_string());
             out.push('\n');
         }
         if let Some(metrics) = metrics {
@@ -1281,6 +1309,10 @@ pub(crate) mod fuzz {
                     assert_eq!(
                         resolved.nursery_bytes,
                         specific.nursery_bytes.or(config.global.nursery_bytes)
+                    );
+                    assert_eq!(
+                        resolved.mempool_bytes,
+                        specific.mempool_bytes.or(config.global.mempool_bytes)
                     );
                     assert_eq!(resolved.metrics, specific.metrics.or(config.global.metrics));
                     assert_eq!(resolved.rpc, specific.rpc.or(config.global.rpc));
@@ -1415,7 +1447,7 @@ rpc-cookie = '/run/elo/.cookie'
 v1 = true
 script-threads = 4
 asmap = \"/etc/elo/asmap.dat\"
-
+mempool-bytes = 300_000_000
 [main] # mainnet overrides
 metrics = 9091
 v1 = false
@@ -1434,6 +1466,7 @@ rpc = \"127.0.0.1:38332\"
 [regtest]
 no-asmap = false
 script-threads = 2
+mempool-bytes = 5_000_000
 ";
         let config = parse(toml).unwrap();
         assert_eq!(config.path, std::path::Path::new("elo.toml"));
@@ -1450,6 +1483,13 @@ script-threads = 2
             Some(Spanned::new(
                 std::num::NonZeroUsize::new(67_108_864).unwrap(),
                 6
+            ))
+        );
+        assert_eq!(
+            main.mempool_bytes,
+            Some(Spanned::new(
+                std::num::NonZeroUsize::new(300_000_000).unwrap(),
+                13
             ))
         );
         assert_eq!(
@@ -2045,7 +2085,13 @@ connect = [ # comment after open
             "/etc/elo/elo.toml:3: invalid address 'bad' for 'rpc' (expected <port> or <ip>:<port>)"
         );
         assert_eq!(
-            render(5, ConfigErrorKind::InvalidNurseryBytes("0".to_owned())),
+            render(
+                5,
+                ConfigErrorKind::InvalidBytes {
+                    key: "nursery-bytes",
+                    value: "0".to_owned(),
+                }
+            ),
             "/etc/elo/elo.toml:5: invalid value '0' for 'nursery-bytes' (expected positive integer)"
         );
         assert_eq!(

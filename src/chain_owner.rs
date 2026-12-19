@@ -348,6 +348,7 @@ pub struct ChainHandle {
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+    mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
 }
 
 #[derive(Debug)]
@@ -359,42 +360,46 @@ pub struct ChainOwner {
 impl ChainOwner {
     pub fn spawn_with_config(
         network: crate::chainparams::Network,
+        mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
-        let mut inner = crate::chain::ChainInner::new_with_config(network, script_pool);
-        let initial = inner.snapshot();
-        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
-        inner.attach_snapshot_sender(snapshot_tx);
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
-        let join = std::thread::Builder::new()
-            .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || owner_loop(inner, cmd_rx))
-            .map_err(ChainThreadError::Spawn)?;
-        Ok(Self::with_handle(cmd_tx, snapshot_rx, join))
+        let inner = crate::chain::ChainInner::new_with_config(network, script_pool);
+        Self::spawn(inner, mempool_bytes)
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
-        let mut inner = chain.into_inner();
+        Self::spawn(chain.into_inner(), crate::mempool::DEFAULT_MEMPOOL_BYTES)
+            .expect("spawn test chain thread")
+    }
+
+    fn spawn(
+        mut inner: crate::chain::ChainInner,
+        mempool_bytes: std::num::NonZeroUsize,
+    ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
         let initial = inner.snapshot();
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
         inner.attach_snapshot_sender(snapshot_tx);
+        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mempool_rx = mempool.watch_stats();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || owner_loop(inner, cmd_rx))
-            .expect("spawn test chain thread");
-        Self::with_handle(cmd_tx, snapshot_rx, join)
+            .spawn(move || owner_loop(inner, mempool, cmd_rx))
+            .map_err(ChainThreadError::Spawn)?;
+        Ok(Self::with_handle(cmd_tx, snapshot_rx, mempool_rx, join))
     }
 
     fn with_handle(
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
             tx: tx.clone(),
             snapshot,
+            mempool,
             peers: Default::default(),
             indexes: Default::default(),
         };
@@ -413,6 +418,7 @@ impl ChainOwner {
             dir,
             clock,
             nursery_bytes_budget,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             script_pool,
             |_| Ok::<(), std::convert::Infallible>(()),
         )
@@ -429,11 +435,14 @@ impl ChainOwner {
         dir: std::path::PathBuf,
         clock: u64,
         nursery_bytes_budget: std::num::NonZeroUsize,
+        mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
+        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mempool_rx = mempool.watch_stats();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -458,7 +467,7 @@ impl ChainOwner {
                         if open_tx.send(Ok(snapshot_rx)).is_err() {
                             return;
                         }
-                        owner_loop(inner, cmd_rx);
+                        owner_loop(inner, mempool, cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -468,7 +477,7 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, join)),
+            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, mempool_rx, join)),
             Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
                 OpenChainProgressError::Open(OpenChainError::Open(error))
             }
@@ -548,6 +557,10 @@ impl ChainHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<crate::chain::ChainSnapshot> {
         self.snapshot.clone()
+    }
+
+    pub(crate) fn watch_mempool(&self) -> tokio::sync::watch::Receiver<crate::mempool::Stats> {
+        self.mempool.clone()
     }
 
     async fn start_call<R>(
@@ -916,6 +929,11 @@ impl ChainHandle {
 
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
+    #[expect(
+        unused_variables,
+        reason = "until the mempool (#378) accepts transactions"
+    )]
+    mempool: crate::mempool::Mempool,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
@@ -2156,6 +2174,7 @@ mod tests {
     fn snapshot_metrics_cover_the_whole_download_window() {
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             crate::chainparams::Network::Regtest,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2184,6 +2203,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, mut handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2235,6 +2255,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2256,6 +2277,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

@@ -2969,6 +2969,7 @@ pub(crate) mod fuzz {
             let network = crate::chainparams::Network::Regtest;
             let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
                 network,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
                 crate::script_pool::ScriptPool::single_thread(),
             )
             .expect("rpc fuzz chain owner");
@@ -6675,6 +6676,7 @@ mod tests {
         let genesis_hex = crate::chain::hash_display(genesis.hash()).to_string();
         let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
             regtest,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
