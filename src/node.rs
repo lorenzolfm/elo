@@ -60,8 +60,7 @@ impl PeerEnd {
                 crate::net::HandshakeError::Salt(_)
                 | crate::net::HandshakeError::Entropy(_)
                 | crate::net::HandshakeError::Storage(_)
-                | crate::net::HandshakeError::ChainClosed
-                | crate::net::HandshakeError::ChainBusy,
+                | crate::net::HandshakeError::ChainClosed,
             )
             | PeerEnd::Run(crate::net::RunError::Storage(_) | crate::net::RunError::ChainClosed) => {
                 false
@@ -2294,6 +2293,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         Ok((next, crate::net_processing::SyncedReceived::Tip(tip))) => {
                             Ok((PeerSync::Synced(next), PeerMessageOutcome::Tip(tip)))
                         }
+                        #[cfg(any(test, fuzzing))]
                         Ok((_, crate::net_processing::SyncedReceived::Blocks(_))) => {
                             unreachable!("non-block message cannot return connected blocks");
                         }
@@ -2845,12 +2845,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     Ok((next, tick_outbound, wake)) => {
                         let (iter, tick_stalls) = tick_outbound.into_parts();
                         outbounds.extend(iter);
-                        if let Some((first, mut rest)) = tick_stalls.into_non_empty() {
-                            stalls.push(first);
-                            while let Some(next_stall) = rest.pop_front() {
-                                stalls.push(next_stall);
-                            }
-                        }
+                        stalls.extend(tick_stalls.iter());
                         Ok((PeerSync::Synced(next), wake))
                     }
                     Err(error) => Err(error),
@@ -4433,6 +4428,52 @@ mod tests {
             },
         );
         rx
+    }
+
+    #[test]
+    fn one_chain_handle_drives_one_node_at_a_time() {
+        runtime().block_on(async {
+            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: vec![super::PeerTarget::Address(
+                    crate::net::PeerAddress::new("127.0.0.1:18444".parse().unwrap()).unwrap(),
+                )],
+            };
+            let open = || {
+                let addrman = crate::addrman::AddrMan::new(
+                    [7u8; 32],
+                    crate::chainparams::Network::Regtest,
+                    LoopbackOctetGroup::distinct(),
+                );
+                super::Node::new_with_handle(
+                    handle.clone(),
+                    crate::peer_manager::PeerManager::new(
+                        mode.build_policy(Vec::new()).unwrap(),
+                        addrman,
+                    ),
+                    DetRng(7),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+            };
+            let first = open().unwrap();
+            assert!(open().is_err());
+            drop(first);
+            drop(open().unwrap());
+            owner.shutdown().await.unwrap();
+        });
     }
 
     #[test]
