@@ -2394,6 +2394,9 @@ mod tests {
         assert!(graph.is_oversized(Level::Main));
         graph.set_fee(ids[0], 9).unwrap();
         assert!(graph.main.settled);
+        graph.start_staging().unwrap();
+        assert!(graph.staging.as_ref().unwrap().graph.settled);
+        graph.abort_staging().unwrap();
         graph.remove_transaction(ids[2]);
         assert!(!graph.main.settled);
         assert_eq!(graph.cluster(ids[0], Level::Main), Ok(ids[..2].to_vec()));
