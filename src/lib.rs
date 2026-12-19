@@ -23,11 +23,8 @@ mod http;
 pub mod index;
 mod json;
 pub mod logging;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 mod mempool;
+mod mempool_accept;
 mod merkle;
 pub mod metrics;
 pub mod misbehavior;
@@ -84,6 +81,7 @@ pub mod fuzz {
     pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
     pub use crate::mempool::fuzz::mempool;
+    pub use crate::mempool_accept::fuzz::mempool_accept;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
     pub use crate::policy::fuzz::policy;

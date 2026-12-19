@@ -186,4 +186,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "mempool_accept"
+path = "fuzz_targets/mempool_accept.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

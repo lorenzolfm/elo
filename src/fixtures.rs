@@ -4,6 +4,8 @@ pub(crate) mod blockfilters;
 
 pub(crate) mod cluster_linearize;
 
+pub(crate) mod mempool_accept;
+
 pub(crate) mod script;
 
 pub(crate) mod script_assets;
@@ -402,6 +404,14 @@ pub(crate) fn block(s: &str) -> crate::block::Block {
     let block = crate::block::Block::decode(&mut input).unwrap();
     assert!(input.is_empty());
     block
+}
+
+pub(crate) fn transaction(s: &str) -> crate::transaction::Transaction {
+    let bytes = hex(s);
+    let mut input = bytes.as_slice();
+    let transaction = crate::transaction::Transaction::decode(&mut input).unwrap();
+    assert!(input.is_empty());
+    transaction
 }
 
 pub(crate) fn header(s: &str) -> crate::block::BlockHeader {
