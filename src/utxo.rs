@@ -664,7 +664,7 @@ impl UtxoSet {
         Ok(bitset)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn nursery_out_ranges(&self) -> Option<Vec<crate::swiftsync::BlockOutRange>> {
         match &self.backend {
             CoinBackend::NurseryOnly { undo, .. } => {
@@ -685,32 +685,6 @@ impl UtxoSet {
         assert_eq!(bitset.len(), self.next_out_num);
         assert_eq!(bitset.unspent_count(), self.coins_count);
         bitset
-    }
-
-    #[cfg(fuzzing)]
-    pub(crate) fn nursery_bitset_and_out_ranges(
-        &self,
-    ) -> Option<(
-        &crate::swiftsync::SpentBitset,
-        Vec<crate::swiftsync::BlockOutRange>,
-    )> {
-        match &self.backend {
-            CoinBackend::NurseryOnly {
-                undo,
-                spent_bitset: Some(spent_bitset),
-                ..
-            } => {
-                assert_eq!(undo.len(), self.height);
-                assert_eq!(spent_bitset.len(), self.next_out_num);
-                assert_eq!(spent_bitset.unspent_count(), self.coins_count);
-                let ranges = undo.iter().map(|block_undo| block_undo.out_range).collect();
-                Some((spent_bitset, ranges))
-            }
-            CoinBackend::NurseryOnly {
-                spent_bitset: None, ..
-            }
-            | CoinBackend::Forest { .. } => None,
-        }
     }
 
     pub(crate) fn forest_metrics(&self) -> UtxoForestMetrics {
@@ -2722,8 +2696,11 @@ pub(crate) mod fuzz {
                     );
                     let mut seen_out_nums = std::collections::HashSet::new();
                     let live_coins = utxo.nursery_live_coins();
-                    let (bitset, ranges) = utxo
-                        .nursery_bitset_and_out_ranges()
+                    let bitset = utxo
+                        .spent_bitset()
+                        .expect("fuzz utxo tracks the spent bitset");
+                    let ranges = utxo
+                        .nursery_out_ranges()
                         .expect("fuzz utxo uses NurseryOnly");
                     for (_, coin) in &live_coins {
                         assert!(coin.out_num().get() < utxo.next_out_num());
