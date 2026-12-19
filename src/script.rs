@@ -2314,9 +2314,9 @@ fn check_multisig(
         encoding,
         ScriptError::SigCount,
     )?;
-    let dummy_index = index_from_top(stack, keys_count + signatures_count + 3)?;
+    let signatures_start = index_from_top(stack, keys_count + signatures_count + 2)?;
     let keys = &stack[signatures_count_index + 1..keys_count_index];
-    let signatures = &stack[dummy_index + 1..signatures_count_index];
+    let signatures = &stack[signatures_start..signatures_count_index];
     assert_eq!(keys.len(), keys_count);
     assert_eq!(signatures.len(), signatures_count);
     let script_code = match checker.sig_version {
@@ -2351,6 +2351,9 @@ fn check_multisig(
     for signature in signatures {
         check_null_fail(success, signature, checker.flags)?;
     }
+    let dummy_index = signatures_start
+        .checked_sub(1)
+        .ok_or(ScriptError::InvalidStackOperation)?;
     if checker.flags.eval.nulldummy && !stack[dummy_index].as_slice().is_empty() {
         return Err(ScriptError::SigNullDummy);
     }
@@ -3510,6 +3513,33 @@ mod tests {
             Err(super::ScriptError::UnsatisfiedLockTime)
         );
         assert_eq!(run(1, 0, 10, [11, 0, 0, 0x80, 0], csv), Ok(()));
+    }
+
+    #[test]
+    fn multisig_checks_signatures_before_requiring_the_dummy() {
+        let script = [
+            super::OP_1,
+            super::OP_0,
+            super::OP_1,
+            super::OP_CHECKMULTISIG,
+        ];
+        let signature = [super::OP_1];
+        assert_eq!(
+            verify(&signature, &script, core_flags("DERSIG")),
+            Err(super::ScriptError::SigDer)
+        );
+        assert_eq!(
+            verify(&signature, &script, core_flags("NULLFAIL")),
+            Err(super::ScriptError::SigNullFail)
+        );
+        assert_eq!(
+            verify(&signature, &script, NONE),
+            Err(super::ScriptError::InvalidStackOperation)
+        );
+        assert_eq!(
+            verify(&[], &script, core_flags("DERSIG")),
+            Err(super::ScriptError::InvalidStackOperation)
+        );
     }
 
     #[test]
