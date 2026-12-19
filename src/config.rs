@@ -125,7 +125,7 @@ impl PeerConfig {
         network: Option<crate::chainparams::Network>,
     ) -> Result<(), Spanned<ConfigErrorKind>> {
         assert!(self.entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
-        let default = network.map(|network| network.default_port());
+        let default = network.map(crate::chainparams::Network::default_port);
         for (index, entry) in self.entries.iter().enumerate() {
             if self.entries[..index].iter().any(|prior| {
                 prior.value.host == entry.value.host

@@ -1035,14 +1035,11 @@ impl Server {
             };
         }
 
-        let mut value = match crate::json::parse(request.body) {
-            Ok(value) => value,
-            Err(_) => {
-                return legacy_error_response(
-                    RpcError::new(RPC_PARSE_ERROR, "Parse error"),
-                    crate::json::Value::Null,
-                );
-            }
+        let Ok(mut value) = crate::json::parse(request.body) else {
+            return legacy_error_response(
+                RpcError::new(RPC_PARSE_ERROR, "Parse error"),
+                crate::json::Value::Null,
+            );
         };
 
         match &mut value {
@@ -1622,7 +1619,7 @@ impl Server {
             ),
             (
                 String::from("localservices"),
-                crate::json::Value::String(format!("{:016x}", local_services)),
+                crate::json::Value::String(format!("{local_services:016x}")),
             ),
             (
                 String::from("localservicesnames"),

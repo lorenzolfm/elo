@@ -13,7 +13,7 @@ const PING_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(20);
 
 const _: () = assert!(!PING_TIMEOUT.is_zero());
 
-const PING_STALL_WARN: std::time::Duration = std::time::Duration::from_secs(60);
+const PING_STALL_WARN: std::time::Duration = std::time::Duration::from_mins(1);
 
 const _: () = assert!(!PING_STALL_WARN.is_zero());
 const _: () = assert!(PING_STALL_WARN.as_secs() < PING_TIMEOUT.as_secs());
@@ -40,7 +40,7 @@ pub(crate) const BLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_
 
 const _: () = assert!(!BLOCK_TIMEOUT.is_zero());
 
-pub(crate) const BLOCK_STALL_WARN: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const BLOCK_STALL_WARN: std::time::Duration = std::time::Duration::from_mins(1);
 
 const _: () = assert!(!BLOCK_STALL_WARN.is_zero());
 const _: () = assert!(BLOCK_STALL_WARN.as_secs() < BLOCK_TIMEOUT.as_secs());
@@ -3151,36 +3151,33 @@ fn finish_syncing_state_headers(
     best: Option<PeerBest>,
     next: Option<InitialDownload>,
 ) -> SyncingStateReceived {
-    match next {
-        Some(download) => {
-            let state = SyncingState {
-                activity,
-                sync: InitialSync::Due(download),
-                sync_timer,
-                work_min,
-                salt,
-                branch_tip,
+    if let Some(download) = next {
+        let state = SyncingState {
+            activity,
+            sync: InitialSync::Due(download),
+            sync_timer,
+            work_min,
+            salt,
+            branch_tip,
+            best,
+        };
+        SyncingStateReceived::NoReply(state)
+    } else {
+        let tip = chain.tip();
+        assert!(tip.work() >= work_min);
+        let state = SyncedState {
+            activity,
+            sync: PostSyncState::Synced,
+            send_headers: SendHeadersState::Unsent,
+            work_min,
+            salt,
+            branch_tip,
+            chain_sync: ChainSync {
                 best,
-            };
-            SyncingStateReceived::NoReply(state)
-        }
-        None => {
-            let tip = chain.tip();
-            assert!(tip.work() >= work_min);
-            let state = SyncedState {
-                activity,
-                sync: PostSyncState::Synced,
-                send_headers: SendHeadersState::Unsent,
-                work_min,
-                salt,
-                branch_tip,
-                chain_sync: ChainSync {
-                    best,
-                    timer: ChainSyncTimer::Off,
-                },
-            };
-            SyncingStateReceived::Synced(Box::new(state), tip)
-        }
+                timer: ChainSyncTimer::Off,
+            },
+        };
+        SyncingStateReceived::Synced(Box::new(state), tip)
     }
 }
 
@@ -3198,33 +3195,30 @@ fn finish_synced_state_headers(
     chain_sync: ChainSync,
     next: Option<PostSyncDownload>,
 ) -> (SyncedState, SyncedReceived) {
-    match next {
-        Some(download) => {
-            let state = SyncedState {
-                activity,
-                sync: PostSyncState::Due(download),
-                send_headers,
-                work_min,
-                salt,
-                branch_tip,
-                chain_sync,
-            };
-            (state, SyncedReceived::NoReply)
-        }
-        None => {
-            let tip = chain.tip();
-            assert!(tip.work() >= work_min);
-            let state = SyncedState {
-                activity,
-                sync: PostSyncState::Synced,
-                send_headers,
-                work_min,
-                salt,
-                branch_tip,
-                chain_sync,
-            };
-            (state, SyncedReceived::Tip(tip))
-        }
+    if let Some(download) = next {
+        let state = SyncedState {
+            activity,
+            sync: PostSyncState::Due(download),
+            send_headers,
+            work_min,
+            salt,
+            branch_tip,
+            chain_sync,
+        };
+        (state, SyncedReceived::NoReply)
+    } else {
+        let tip = chain.tip();
+        assert!(tip.work() >= work_min);
+        let state = SyncedState {
+            activity,
+            sync: PostSyncState::Synced,
+            send_headers,
+            work_min,
+            salt,
+            branch_tip,
+            chain_sync,
+        };
+        (state, SyncedReceived::Tip(tip))
     }
 }
 

@@ -286,10 +286,11 @@ h3 code,
 
 .hero h1 {
   margin: 0 0 1.15rem;
-  font-size: clamp(2.15rem, 3.8vw, 3rem);
+  font-size: clamp(1.75rem, 3.8vw, 3rem);
   line-height: 1.08;
   letter-spacing: -0.035em;
   font-weight: 750;
+  overflow-wrap: break-word;
 }
 
 .hero-lead {
@@ -319,11 +320,14 @@ h3 code,
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  max-width: 100%;
   padding: 0.7rem 1.25rem;
   border-radius: var(--radius);
   font-weight: 600;
   font-size: 0.95rem;
+  text-align: center;
   text-decoration: none;
+  overflow-wrap: anywhere;
   border: 1px solid transparent;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }

@@ -44,7 +44,7 @@ pub(crate) const TEST_WINDOW_SECS: u64 = 2_400;
 pub(crate) const COLLISION_TRY_GRACE_SECS: u64 = 60;
 pub(crate) const TRIED_COLLISIONS_MAX: usize = 10;
 
-pub const SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(900);
+pub const SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_mins(15);
 pub const ADDR_TIME_PENALTY_SECS: u64 = 7_200;
 
 const FILENAME: &str = "addrman.dat";
@@ -1191,39 +1191,35 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
 
         let net_idx = addr_network_index(canonical_addr.addr());
-        let id = match existing {
-            Some((existing_id, refs)) => {
-                let refs = refs.saturating_add(1);
-                assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
-                let Some(entry) = self.entries.get_mut(&existing_id) else {
-                    return false;
-                };
-                entry.table = Table::New { refs };
-                existing_id
-            }
-            None => {
-                let new_id = AddrId(self.next_id);
-                self.next_id = self.next_id.saturating_add(1);
-                let entry = AddrEntry {
-                    addr: canonical_addr,
-                    services,
-                    source: canonical_source,
-                    last_seen: last_seen.saturating_sub(penalty),
-                    last_try: None,
-                    last_count_attempt: None,
-                    last_success: None,
-                    attempts: 0,
-                    table: Table::New {
-                        refs: std::num::NonZeroU8::MIN,
-                    },
-                };
-                self.entries.insert(new_id, entry);
-                self.addr_to_id.insert(canonical_addr, new_id);
-                self.new_count = self.new_count.saturating_add(1);
-                self.new_network_counts[net_idx] =
-                    self.new_network_counts[net_idx].saturating_add(1);
-                new_id
-            }
+        let id = if let Some((existing_id, refs)) = existing {
+            let refs = refs.saturating_add(1);
+            assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
+            let Some(entry) = self.entries.get_mut(&existing_id) else {
+                return false;
+            };
+            entry.table = Table::New { refs };
+            existing_id
+        } else {
+            let new_id = AddrId(self.next_id);
+            self.next_id = self.next_id.saturating_add(1);
+            let entry = AddrEntry {
+                addr: canonical_addr,
+                services,
+                source: canonical_source,
+                last_seen: last_seen.saturating_sub(penalty),
+                last_try: None,
+                last_count_attempt: None,
+                last_success: None,
+                attempts: 0,
+                table: Table::New {
+                    refs: std::num::NonZeroU8::MIN,
+                },
+            };
+            self.entries.insert(new_id, entry);
+            self.addr_to_id.insert(canonical_addr, new_id);
+            self.new_count = self.new_count.saturating_add(1);
+            self.new_network_counts[net_idx] = self.new_network_counts[net_idx].saturating_add(1);
+            new_id
         };
         self.set_new_slot(bucket, pos, id, net_idx);
         self.mark_dirty();
