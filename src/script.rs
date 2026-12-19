@@ -730,10 +730,6 @@ impl ScriptFlags {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the mempool accept slices of #372 call it")
-    )]
     pub(crate) const STANDARD: ScriptFlags = ScriptFlags {
         redeem: Redeem::P2shWitnessAndTaproot,
         eval: EvalFlags {
@@ -813,6 +809,84 @@ pub enum ScriptError {
     DiscourageUpgradableTaprootVersion,
     DiscourageOpSuccess,
     DiscourageUpgradablePubkeyType,
+}
+
+impl std::fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ScriptError::ScriptSize => "Script is too big",
+            ScriptError::PushSize => "Push value size limit exceeded",
+            ScriptError::OpCount => "Operation limit exceeded",
+            ScriptError::StackSize => "Stack size limit exceeded",
+            ScriptError::BadOpcode => "Opcode missing or not understood",
+            ScriptError::DisabledOpcode => "Attempted to use a disabled opcode",
+            ScriptError::UnbalancedConditional => "Invalid OP_IF construction",
+            ScriptError::InvalidStackOperation => "Operation not valid with the current stack size",
+            ScriptError::InvalidAltstackOperation => {
+                "Operation not valid with the current altstack size"
+            }
+            ScriptError::ScriptNum => "Script number overflowed or is non-minimally encoded",
+            ScriptError::Verify => "Script failed an OP_VERIFY operation",
+            ScriptError::EqualVerify => "Script failed an OP_EQUALVERIFY operation",
+            ScriptError::NumEqualVerify => "Script failed an OP_NUMEQUALVERIFY operation",
+            ScriptError::OpReturn => "OP_RETURN was encountered",
+            ScriptError::EvalFalse => {
+                "Script evaluated without error but finished with a false/empty top stack element"
+            }
+            ScriptError::SigPushOnly => "Only push operators allowed in signatures",
+            ScriptError::SigDer => "Non-canonical DER signature",
+            ScriptError::SigNullDummy => "Dummy CHECKMULTISIG argument must be zero",
+            ScriptError::PubkeyCount => "Pubkey count negative or limit exceeded",
+            ScriptError::SigCount => "Signature count negative or greater than pubkey count",
+            ScriptError::CheckSigVerify => "Script failed an OP_CHECKSIGVERIFY operation",
+            ScriptError::CheckMultiSigVerify => "Script failed an OP_CHECKMULTISIGVERIFY operation",
+            ScriptError::NegativeLockTime => "Negative locktime",
+            ScriptError::UnsatisfiedLockTime => "Locktime requirement not satisfied",
+            ScriptError::CleanStack => "Stack size must be exactly one after execution",
+            ScriptError::WitnessProgramWrongLength => "Witness program has incorrect length",
+            ScriptError::WitnessProgramWitnessEmpty => {
+                "Witness program was passed an empty witness"
+            }
+            ScriptError::WitnessProgramMismatch => "Witness program hash mismatch",
+            ScriptError::WitnessMalleated => "Witness requires empty scriptSig",
+            ScriptError::WitnessMalleatedP2sh => "Witness requires only-redeemscript scriptSig",
+            ScriptError::WitnessUnexpected => "Witness provided for non-witness script",
+            ScriptError::SchnorrSigSize => "Invalid Schnorr signature size",
+            ScriptError::SchnorrSigHashType => "Invalid Schnorr signature hash type",
+            ScriptError::SchnorrSig => "Invalid Schnorr signature",
+            ScriptError::TaprootWrongControlSize => "Invalid Taproot control block size",
+            ScriptError::TapscriptEmptyPubkey => "Empty public key in tapscript",
+            ScriptError::TapscriptCheckMultiSig => {
+                "OP_CHECKMULTISIG(VERIFY) is not available in tapscript"
+            }
+            ScriptError::TapscriptMinimalIf => "OP_IF/NOTIF argument must be minimal in tapscript",
+            ScriptError::TapscriptValidationWeight => {
+                "Too much signature validation relative to witness weight"
+            }
+            ScriptError::SigHashType => "Signature hash type missing or not understood",
+            ScriptError::SigHighS => "Non-canonical signature: S value is unnecessarily high",
+            ScriptError::PubkeyType => "Public key is neither compressed or uncompressed",
+            ScriptError::WitnessPubkeyType => "Using non-compressed keys in segwit",
+            ScriptError::MinimalData => "Data push larger than necessary",
+            ScriptError::MinimalIf => "OP_IF/NOTIF argument must be minimal",
+            ScriptError::SigNullFail => {
+                "Signature must be zero for failed CHECK(MULTI)SIG operation"
+            }
+            ScriptError::OpCodeSeparator => "Using OP_CODESEPARATOR in non-witness script",
+            ScriptError::SigFindAndDelete => "Signature is found in scriptCode",
+            ScriptError::DiscourageUpgradableNops => "NOPx reserved for soft-fork upgrades",
+            ScriptError::DiscourageUpgradableWitnessProgram => {
+                "Witness version reserved for soft-fork upgrades"
+            }
+            ScriptError::DiscourageUpgradableTaprootVersion => {
+                "Taproot version reserved for soft-fork upgrades"
+            }
+            ScriptError::DiscourageOpSuccess => "OP_SUCCESSx reserved for soft-fork upgrades",
+            ScriptError::DiscourageUpgradablePubkeyType => {
+                "Public key version reserved for soft-fork upgrades"
+            }
+        })
+    }
 }
 
 mod element {

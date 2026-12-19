@@ -4,7 +4,7 @@ const PATH: &str = "/metrics";
 
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const BODY_LENGTH_MAX: usize = 16 * 1024;
+const BODY_LENGTH_MAX: usize = 32 * 1024;
 
 const SCRAPE_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -105,6 +105,16 @@ const MEMPOOL_MIN_FEE_RATE: Definition = Definition::gauge(
 const MEMPOOL_EVICTIONS: Definition = Definition::counter(
     "elo_mempool_evictions_total",
     "The transactions evicted from the mempool, by cause.",
+);
+
+const MEMPOOL_ACCEPTS: Definition = Definition::counter(
+    "elo_mempool_accepts_total",
+    "The transactions that passed all checks and entered the mempool.",
+);
+
+const MEMPOOL_REJECTS: Definition = Definition::counter(
+    "elo_mempool_rejects_total",
+    "The transactions that the mempool refused, by reason.",
 );
 
 const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
@@ -648,6 +658,11 @@ impl Metrics {
         ] {
             family.sample_labelled("cause", cause, count);
         }
+        text.family(MEMPOOL_ACCEPTS).sample(mempool.accepts);
+        let mut family = text.family(MEMPOOL_REJECTS);
+        for (reason, count) in mempool.rejects.by_reason() {
+            family.sample_labelled("reason", reason, count);
+        }
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
         let indexes = crate::index::IndexName::ALL.map(|name| {
@@ -1026,6 +1041,47 @@ elo_mempool_min_fee_rate 0
 elo_mempool_evictions_total{cause=\"size\"} 0
 elo_mempool_evictions_total{cause=\"expiry\"} 0
 elo_mempool_evictions_total{cause=\"replaced\"} 0
+# HELP elo_mempool_accepts_total The transactions that passed all checks and entered the mempool.
+# TYPE elo_mempool_accepts_total counter
+elo_mempool_accepts_total 0
+# HELP elo_mempool_rejects_total The transactions that the mempool refused, by reason.
+# TYPE elo_mempool_rejects_total counter
+elo_mempool_rejects_total{reason=\"bad-txns-vin-empty\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-vout-empty\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-oversize\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-vout-negative\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-vout-toolarge\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-txouttotal-toolarge\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-inputs-duplicate\"} 0
+elo_mempool_rejects_total{reason=\"bad-cb-length\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-prevout-null\"} 0
+elo_mempool_rejects_total{reason=\"coinbase\"} 0
+elo_mempool_rejects_total{reason=\"version\"} 0
+elo_mempool_rejects_total{reason=\"tx-size\"} 0
+elo_mempool_rejects_total{reason=\"scriptsig-size\"} 0
+elo_mempool_rejects_total{reason=\"scriptsig-not-pushonly\"} 0
+elo_mempool_rejects_total{reason=\"scriptpubkey\"} 0
+elo_mempool_rejects_total{reason=\"dust\"} 0
+elo_mempool_rejects_total{reason=\"tx-size-small\"} 0
+elo_mempool_rejects_total{reason=\"non-final\"} 0
+elo_mempool_rejects_total{reason=\"txn-already-in-mempool\"} 0
+elo_mempool_rejects_total{reason=\"txn-same-nonwitness-data-in-mempool\"} 0
+elo_mempool_rejects_total{reason=\"bip125-replacement-disallowed\"} 0
+elo_mempool_rejects_total{reason=\"txn-already-known\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-inputs-missingorspent\"} 0
+elo_mempool_rejects_total{reason=\"non-BIP68-final\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-premature-spend-of-coinbase\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-inputvalues-outofrange\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-in-belowout\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-nonstandard-inputs\"} 0
+elo_mempool_rejects_total{reason=\"bad-witness-nonstandard\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-too-many-sigops\"} 0
+elo_mempool_rejects_total{reason=\"mempool min fee not met\"} 0
+elo_mempool_rejects_total{reason=\"min relay fee not met\"} 0
+elo_mempool_rejects_total{reason=\"too-large-cluster\"} 0
+elo_mempool_rejects_total{reason=\"mempool full\"} 0
+elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 0
+elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 0
 # HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
 # TYPE elo_utreexo_blocks_waiting_proof gauge
 elo_utreexo_blocks_waiting_proof 0
@@ -1820,14 +1876,17 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     fn text_whose_values_can_grow_past_the_maximum_is_a_bug() {
         let text = |samples| {
             let mut text = super::Text::new();
-            let mut family = text.family(super::Definition::gauge("elo_a", "AAAAAAAAAAAAAAAA"));
+            let mut family = text.family(super::Definition::gauge(
+                "elo_a",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            ));
             for _ in 0..samples {
                 family.sample(0_u64);
             }
             text.end()
         };
-        assert_eq!(text(605).len() + 605 * 19, super::BODY_LENGTH_MAX);
-        let ended = std::panic::catch_unwind(|| text(606));
+        assert_eq!(text(1_211).len() + 1_211 * 19, super::BODY_LENGTH_MAX);
+        let ended = std::panic::catch_unwind(|| text(1_212));
         assert!(ended.is_err());
     }
 
@@ -2080,6 +2139,18 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let mut min_fee = crate::mempool::MinFee::ZERO;
         min_fee.raise(5_000, 0);
         min_fee.block_connected(crate::mempool::HalfLife::Hours12, 1_000);
+        let mut rejects = crate::mempool_accept::Rejects::NONE;
+        for reject in [
+            crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MissingInputs),
+            crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MissingInputs),
+            crate::mempool_accept::Reject::Rule(crate::mempool_accept::Rule::MempoolFull),
+            crate::mempool_accept::Reject::PolicyScript(crate::script::ScriptError::MinimalData),
+            crate::mempool_accept::Reject::ConsensusScript(crate::script::ScriptError::OpReturn),
+            crate::mempool_accept::Reject::ConsensusScript(crate::script::ScriptError::EvalFalse),
+            crate::mempool_accept::Reject::ConsensusScript(crate::script::ScriptError::EvalFalse),
+        ] {
+            rejects.count(reject);
+        }
         let (sender, receiver) = tokio::sync::watch::channel(crate::mempool::Stats::EMPTY);
         let mut metrics = metrics();
         metrics.mempool = receiver;
@@ -2092,6 +2163,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 expiry: 6,
                 replaced: 7,
             },
+            accepts: 8,
+            rejects,
         });
         let now = std::time::Instant::now();
         let text = metrics.text_at(now, 1_000);
@@ -2102,6 +2175,12 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "elo_mempool_evictions_total{cause=\"size\"} 5\n",
             "elo_mempool_evictions_total{cause=\"expiry\"} 6\n",
             "elo_mempool_evictions_total{cause=\"replaced\"} 7\n",
+            "elo_mempool_accepts_total 8\n",
+            "elo_mempool_rejects_total{reason=\"bad-txns-inputs-missingorspent\"} 2\n",
+            "elo_mempool_rejects_total{reason=\"mempool full\"} 1\n",
+            "elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 1\n",
+            "elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 3\n",
+            "elo_mempool_rejects_total{reason=\"too-large-cluster\"} 0\n",
         ] {
             assert!(text.contains(sample), "{sample} {text}");
         }

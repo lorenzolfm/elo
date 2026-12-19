@@ -4006,10 +4006,6 @@ impl ChainInner {
         self.utxo.next_out_num()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-    )]
     pub(crate) fn coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -4017,6 +4013,48 @@ impl ChainInner {
         let guard = self.store.lock_if_persistent();
         let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         self.utxo.coin(storage, outpoint)
+    }
+
+    pub(crate) fn has_nursery_coin(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
+        self.utxo.nursery_coin(outpoint).is_some()
+    }
+
+    pub(crate) fn median_time_past(&self, height: usize) -> u32 {
+        median_time_past_at(&self.below_tip, &self.tip, height)
+    }
+
+    pub(crate) fn script_pool(&mut self) -> &mut crate::script_pool::ScriptPool {
+        &mut self.script_pool
+    }
+
+    #[cfg(any(test, fuzzing))]
+    #[cfg_attr(false, mutants::skip)]
+    pub(crate) fn with_coins(
+        network: crate::chainparams::Network,
+        headers: &[crate::block::BlockHeader],
+        coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+    ) -> ChainInner {
+        let mut chain =
+            ChainInner::new_with_config(network, crate::script_pool::ScriptPool::single_thread());
+        for header in headers {
+            assert_eq!(header.prev, chain.tip.hash());
+            chain.below_tip.push(chain.tip);
+            chain.below_tip_work.push(chain.work);
+            chain.tip = *header;
+            chain
+                .header_heights
+                .insert(header.hash(), chain.below_tip.len());
+            chain.work = chain.work.saturating_add(chain.stored_work(header));
+            chain.push_connected_tx_count(std::num::NonZeroU32::MIN);
+        }
+        chain.connected_work = chain.work;
+        chain.utxo =
+            crate::utxo::UtxoSet::with_coins(network, headers.len(), chain.tip.hash(), coins);
+        chain.blocks_connected = chain.utxo.coins_count().max(headers.len() as u64);
+        chain
     }
 
     pub(crate) fn blocks_connected(&self) -> u64 {
