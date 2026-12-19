@@ -106,14 +106,28 @@ impl crate::net_processing::BlockReorg for RecordReorg {
     }
 }
 
-pub(crate) enum NodeReceiveBlockOutcome {
-    Unmatched,
-    Buffered,
-    Connected(crate::block_download::ConnectedBatch),
-    ConnectedAndDropCulprit {
-        prefix: crate::block_download::ConnectedBatch,
-        culprit: crate::p2p_bounds::PeerId,
+pub(crate) enum NodeConnectBlocksOutcome {
+    Connected {
+        first: crate::utxo::ConnectedBlock,
+        rest: Vec<crate::utxo::ConnectedBlock>,
+        connected_height: usize,
+        tip_height: usize,
+    },
+    OldestInvalid {
         error: crate::utxo::ConnectError,
+        unconnected: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    },
+    BufferedInvalid {
+        first: crate::utxo::ConnectedBlock,
+        rest: Vec<crate::utxo::ConnectedBlock>,
+        error: crate::utxo::ConnectError,
+        connected_height: usize,
+        tip_height: usize,
+        unconnected_tail: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    },
+    Storage {
+        error: crate::storage::StorageError,
+        connected_height: usize,
     },
 }
 
@@ -137,16 +151,6 @@ type NodeSyncedReceiveNonBlockResult = (
         ),
         crate::net_processing::PeerError,
     >,
-);
-
-type NodeReceiveBlockResult = (
-    Box<crate::block_download::BlockDownloader>,
-    Result<NodeReceiveBlockOutcome, crate::net::RunError>,
-);
-
-type NodeAssignBlocksResult = (
-    Box<crate::block_download::BlockDownloader>,
-    Vec<crate::block_download::AssignedRequest>,
 );
 
 type NodeSyncingTickResult = Result<
@@ -290,21 +294,19 @@ enum ChainCommand {
         now: std::time::Instant,
         reply: tokio::sync::oneshot::Sender<NodeSyncedReceiveNonBlockResult>,
     },
-    NodeReceiveBlock {
-        downloader: Box<crate::block_download::BlockDownloader>,
-        peer_id: crate::p2p_bounds::PeerId,
-        header: crate::block::BlockHeader,
-        message: crate::transport::Message,
-        rest_offset: usize,
-        now: std::time::Instant,
-        reply: tokio::sync::oneshot::Sender<NodeReceiveBlockResult>,
+    NodeConnectBlocks {
+        first: Box<crate::block::CheckedBlock>,
+        rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+        reply: tokio::sync::oneshot::Sender<NodeConnectBlocksOutcome>,
     },
-    NodeAssignBlocks {
-        downloader: Box<crate::block_download::BlockDownloader>,
-        candidates: Vec<crate::block_download::DownloadCandidate>,
-        preferred: Option<crate::p2p_bounds::PeerId>,
-        now: std::time::Instant,
-        reply: tokio::sync::oneshot::Sender<NodeAssignBlocksResult>,
+    NodeWindowPositions {
+        start_height: std::num::NonZeroUsize,
+        count: usize,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::chain::BlockPosition>>,
+    },
+    #[cfg(test)]
+    SetConnectPauseGate {
+        gate: Option<crate::block_decode_pool::DecodePauseGate>,
     },
     NodeSyncingTick {
         state: Box<crate::net_processing::SyncingState>,
@@ -1022,42 +1024,38 @@ impl ChainHandle {
         .await
     }
 
-    pub(crate) async fn node_receive_block(
+    pub(crate) async fn start_node_connect_blocks(
         &self,
-        downloader: Box<crate::block_download::BlockDownloader>,
-        peer_id: crate::p2p_bounds::PeerId,
-        header: crate::block::BlockHeader,
-        message: crate::transport::Message,
-        rest_offset: usize,
-        now: std::time::Instant,
-    ) -> Result<NodeReceiveBlockResult, ChainCallError> {
-        self.call(|reply| ChainCommand::NodeReceiveBlock {
-            downloader,
-            peer_id,
-            header,
-            message,
-            rest_offset,
-            now,
+        first: Box<crate::block::CheckedBlock>,
+        rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> Result<tokio::sync::oneshot::Receiver<NodeConnectBlocksOutcome>, ChainCallError> {
+        self.start_call(|reply| ChainCommand::NodeConnectBlocks { first, rest, reply })
+            .await
+    }
+
+    pub(crate) async fn node_window_positions(
+        &self,
+        start_height: std::num::NonZeroUsize,
+        count: usize,
+    ) -> Result<Vec<crate::chain::BlockPosition>, ChainCallError> {
+        assert!(count <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+        self.call(|reply| ChainCommand::NodeWindowPositions {
+            start_height,
+            count,
             reply,
         })
         .await
     }
 
-    pub(crate) async fn node_assign_blocks(
+    #[cfg(test)]
+    pub(crate) async fn set_connect_pause_gate(
         &self,
-        downloader: Box<crate::block_download::BlockDownloader>,
-        candidates: Vec<crate::block_download::DownloadCandidate>,
-        preferred: Option<crate::p2p_bounds::PeerId>,
-        now: std::time::Instant,
-    ) -> Result<NodeAssignBlocksResult, ChainCallError> {
-        self.call(|reply| ChainCommand::NodeAssignBlocks {
-            downloader,
-            candidates,
-            preferred,
-            now,
-            reply,
-        })
-        .await
+        gate: Option<crate::block_decode_pool::DecodePauseGate>,
+    ) -> Result<(), ChainCallError> {
+        self.tx
+            .send(ChainCommand::SetConnectPauseGate { gate })
+            .await
+            .map_err(|_| ChainCallError::Closed)
     }
 
     pub(crate) async fn node_syncing_tick(
@@ -1154,12 +1152,85 @@ impl ChainHandle {
     }
 }
 
+pub(crate) fn connect_window_blocks(
+    inner: &mut crate::chain::ChainInner,
+    first: &crate::block::CheckedBlock,
+    mut rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+) -> NodeConnectBlocksOutcome {
+    assert!(rest.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+    let height_before = inner.connected_height();
+    let mut connected = Vec::with_capacity(1 + rest.len());
+    let mut end = 1 + rest.len();
+    let mut failure = None;
+    {
+        let blocks: Vec<&crate::block::CheckedBlock> = std::iter::once(first)
+            .chain(rest.iter().map(|(block, _)| block))
+            .collect();
+        while connected.len() < end {
+            let start = connected.len();
+            match inner.connect_blocks_indexed_up_to_flush(blocks[start], &blocks[start + 1..end]) {
+                Ok((step_first, step_rest)) => {
+                    connected.push(step_first);
+                    connected.extend(step_rest);
+                    assert!(connected.len() <= end);
+                }
+                Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+                    return NodeConnectBlocksOutcome::Storage {
+                        error,
+                        connected_height: inner.connected_height(),
+                    };
+                }
+                Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+                    assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                    assert!(start + index < end);
+                    end = start + index;
+                    failure = Some(error);
+                }
+            }
+            assert_eq!(inner.connected_height(), height_before + connected.len());
+        }
+    }
+    assert_eq!(connected.len(), end);
+
+    let connected_height = inner.connected_height();
+    let tip_height = crate::chain::ChainAccess::tip(inner).height();
+    let mut connected = connected.into_iter();
+    match (connected.next(), failure) {
+        (Some(first), None) => NodeConnectBlocksOutcome::Connected {
+            first,
+            rest: connected.collect(),
+            connected_height,
+            tip_height,
+        },
+        (Some(first), Some(error)) => {
+            let unconnected_tail = rest.split_off(end);
+            NodeConnectBlocksOutcome::BufferedInvalid {
+                first,
+                rest: connected.collect(),
+                error,
+                connected_height,
+                tip_height,
+                unconnected_tail,
+            }
+        }
+        (None, Some(error)) => NodeConnectBlocksOutcome::OldestInvalid {
+            error,
+            unconnected: rest,
+        },
+        (None, None) => unreachable!("a batch with no failure connects its first block"),
+    }
+}
+
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut mempool: crate::mempool::Mempool,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
+    #[cfg(test)]
+    let mut connect_pause_gate: Option<crate::block_decode_pool::DecodePauseGate> = None;
+    #[cfg(test)]
+    let never_stopped = std::sync::atomic::AtomicBool::new(false);
 
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
@@ -1350,80 +1421,41 @@ fn owner_loop(
                 inner.publish_snapshot();
                 let _ = reply.send((reorg.reorgs, result));
             }
-            ChainCommand::NodeReceiveBlock {
-                mut downloader,
-                peer_id,
-                header,
-                message,
-                rest_offset,
-                now,
-                reply,
-            } => {
-                let result = match downloader.match_block(&inner, peer_id, header) {
-                    None => Ok(NodeReceiveBlockOutcome::Unmatched),
-                    Some(matched) => {
-                        let mut rest = &message.payload()[rest_offset..];
-                        let checked = matched
-                            .decode_body(&mut rest)
-                            .map_err(crate::net_processing::PeerError::Block)
-                            .and_then(|block| {
-                                block.check().map_err(|error| match error {
-                                    crate::block::CheckError::Mutated(error) => {
-                                        crate::net_processing::PeerError::BlockMutation(error)
-                                    }
-                                    crate::block::CheckError::Invalid(error) => {
-                                        crate::net_processing::PeerError::BlockInvalid(error)
-                                    }
-                                })
-                            })
-                            .map_err(crate::net::RunError::from);
-                        match checked {
-                            Ok(checked) => {
-                                match downloader.accept_block(&mut inner, peer_id, checked, now) {
-                                    Ok(
-                                        crate::block_download::AcceptOutcome::Buffered
-                                        | crate::block_download::AcceptOutcome::ShedForBufferCap,
-                                    ) => Ok(NodeReceiveBlockOutcome::Buffered),
-                                    Ok(crate::block_download::AcceptOutcome::Connected(batch)) => {
-                                        Ok(NodeReceiveBlockOutcome::Connected(batch))
-                                    }
-                                    Err(accept_error) => match *accept_error {
-                                        crate::block_download::AcceptError::Storage(error) => {
-                                            Err(crate::net::RunError::Storage(error))
-                                        }
-                                        crate::block_download::AcceptError::OldestInvalid(
-                                            error,
-                                        ) => Err(crate::net::RunError::from(
-                                            crate::net_processing::PeerError::BlockConnect(error),
-                                        )),
-                                        crate::block_download::AcceptError::BufferedInvalid {
-                                            culprit,
-                                            error,
-                                            connected_prefix,
-                                        } => Ok(NodeReceiveBlockOutcome::ConnectedAndDropCulprit {
-                                            prefix: connected_prefix,
-                                            culprit,
-                                            error,
-                                        }),
-                                    },
-                                }
-                            }
-                            Err(error) => Err(error),
-                        }
-                    }
-                };
+            ChainCommand::NodeConnectBlocks { first, rest, reply } => {
+                #[cfg(test)]
+                if let Some(gate) = &connect_pause_gate {
+                    gate.wait_if_paused_for_chain(&never_stopped);
+                }
+                let outcome = connect_window_blocks(&mut inner, &first, rest);
                 inner.publish_snapshot();
-                let _ = reply.send((downloader, result));
+                let _ = reply.send(outcome);
             }
-            ChainCommand::NodeAssignBlocks {
-                mut downloader,
-                candidates,
-                preferred,
-                now,
+            ChainCommand::NodeWindowPositions {
+                start_height,
+                count,
                 reply,
             } => {
-                let assigned = downloader.assign_blocks(&inner, &candidates, preferred, now);
-                let _ = reply.send((downloader, assigned));
+                assert!(count <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+                let mut positions = Vec::with_capacity(count);
+                let base = start_height.get();
+                for offset in 0..count {
+                    let Some(height) = base
+                        .checked_add(offset)
+                        .and_then(std::num::NonZeroUsize::new)
+                    else {
+                        break;
+                    };
+                    let Some(position) = crate::chain::ChainAccess::block_position(&inner, height)
+                    else {
+                        break;
+                    };
+                    positions.push(position);
+                }
+                let _ = reply.send(positions);
+            }
+            #[cfg(test)]
+            ChainCommand::SetConnectPauseGate { gate } => {
+                connect_pause_gate = gate;
             }
             ChainCommand::NodeSyncingTick {
                 state,

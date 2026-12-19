@@ -484,17 +484,6 @@ pub(crate) trait ChainAccess {
         ),
         crate::utxo::ConnectError,
     >;
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    >;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1489,6 +1478,14 @@ impl Chain {
         self.inner.borrow_mut().connect_blocks_indexed(first, rest)
     }
 
+    pub(crate) fn connect_window_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> crate::chain_owner::NodeConnectBlocksOutcome {
+        crate::chain_owner::connect_window_blocks(&mut self.inner.borrow_mut(), first, rest)
+    }
+
     pub fn tip(&self) -> Tip {
         self.inner.borrow().tip()
     }
@@ -1602,20 +1599,6 @@ impl ChainAccess for Chain {
     > {
         Chain::connect_blocks(self, first, rest)
     }
-
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
-        Chain::connect_blocks_indexed(self, first, rest)
-    }
 }
 
 impl ChainAccess for ChainInner {
@@ -1716,20 +1699,6 @@ impl ChainAccess for ChainInner {
         crate::utxo::ConnectError,
     > {
         ChainInner::connect_blocks(self, first, rest)
-    }
-
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
-        ChainInner::connect_blocks_indexed(self, first, rest)
     }
 }
 
@@ -4212,10 +4181,40 @@ impl ChainInner {
             .map_err(ConnectBlocksError::into_connect_error)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks_indexed(
         &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        self.connect_blocks_indexed_inner(first, rest, false)
+    }
+
+    pub(crate) fn connect_blocks_indexed_up_to_flush(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        self.connect_blocks_indexed_inner(first, rest, true)
+    }
+
+    fn connect_blocks_indexed_inner(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+        stop_on_flush: bool,
     ) -> Result<
         (
             crate::utxo::ConnectedBlock,
@@ -4236,7 +4235,6 @@ impl ChainInner {
         let mut tx_counts = Vec::with_capacity(total_blocks);
         let mut first_connected = None;
         let mut rest_connected = Vec::with_capacity(rest.len());
-
         let (script_result, non_script_error) = {
             let mut session = self.script_pool.begin_session();
             let mut non_script_error = None;
@@ -4311,6 +4309,9 @@ impl ChainInner {
                 } else {
                     rest_connected.push(outcome.connected);
                 }
+                if stop_on_flush && self.utxo.needs_flush() {
+                    break;
+                }
             }
             let script_result = match &non_script_error {
                 Some((failed_block, _)) => session.finish_before(*failed_block),
@@ -4347,17 +4348,26 @@ impl ChainInner {
         }
 
         let first_connected = first_connected.expect("first block connected");
-        assert_eq!(rest_connected.len(), rest.len());
-        assert_eq!(tx_counts.len(), total_blocks);
+        let connected_rest_len = rest_connected.len();
+        let connected_blocks = 1 + connected_rest_len;
+        if stop_on_flush {
+            assert!(connected_rest_len <= rest.len());
+            if connected_rest_len < rest.len() {
+                assert!(self.utxo.needs_flush());
+            }
+        } else {
+            assert_eq!(connected_rest_len, rest.len());
+        }
+        assert_eq!(tx_counts.len(), connected_blocks);
         for tx_count in tx_counts {
             self.push_connected_tx_count(tx_count);
         }
         assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         if let StoreState::Persistent(store) = &self.store {
-            assert_eq!(undos.len(), total_blocks);
+            assert_eq!(undos.len(), connected_blocks);
             let mut records = Vec::with_capacity(undos.len());
             for (block, undo) in std::iter::once(first)
-                .chain(rest.iter().copied())
+                .chain(rest[..connected_rest_len].iter().copied())
                 .zip(&undos)
             {
                 let tx_count = u32::try_from(block.transactions_count().get())
@@ -4375,7 +4385,12 @@ impl ChainInner {
                 assert_eq!(self.utxo.height() - connected_before, records.len());
                 assert_eq!(
                     self.utxo.best_block(),
-                    rest.last().copied().unwrap_or(first).position().hash()
+                    rest[..connected_rest_len]
+                        .last()
+                        .copied()
+                        .unwrap_or(first)
+                        .position()
+                        .hash()
                 );
                 match guard.stage_blocks(&records) {
                     Ok(()) => {
@@ -4393,7 +4408,7 @@ impl ChainInner {
             }
         }
         const { assert!(usize::BITS <= u64::BITS) };
-        let count = (1 + rest_connected.len()) as u64;
+        let count = (1 + connected_rest_len) as u64;
         let mut flushed = false;
         if self.utxo.needs_flush() {
             if let Err(error) = self.checkpoint_utxo() {

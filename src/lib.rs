@@ -6,6 +6,7 @@ pub mod anchors;
 pub mod asmap;
 mod bip324;
 mod block;
+mod block_decode_pool;
 mod block_download;
 mod blockfilter;
 pub mod chain;

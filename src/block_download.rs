@@ -29,6 +29,11 @@ const _: () = assert!(
     OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES >= 15 * (crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize)
 );
 
+pub(crate) const WINDOW_BLOCK_BYTES_MAX: usize = crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX
+    + crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
+
+const _: () = assert!(WINDOW_BLOCK_BYTES_MAX <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DownloadCandidate {
     pub(crate) peer: crate::p2p_bounds::PeerId,
@@ -75,24 +80,6 @@ impl ConnectedBatch {
     }
 }
 
-#[derive(Debug)]
-pub(crate) enum AcceptOutcome {
-    Buffered,
-    ShedForBufferCap,
-    Connected(ConnectedBatch),
-}
-
-#[derive(Debug)]
-pub(crate) enum AcceptError {
-    Storage(crate::storage::StorageError),
-    OldestInvalid(crate::utxo::ConnectError),
-    BufferedInvalid {
-        culprit: crate::p2p_bounds::PeerId,
-        error: crate::utxo::ConnectError,
-        connected_prefix: ConnectedBatch,
-    },
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct DownloaderTick {
     pub(crate) disconnects: Vec<(crate::p2p_bounds::PeerId, crate::net_processing::PeerError)>,
@@ -104,14 +91,37 @@ pub(crate) struct DownloaderTick {
 }
 
 #[derive(Debug)]
+pub(crate) struct PendingConnectBatch {
+    pub(crate) first: Box<crate::block::CheckedBlock>,
+    pub(crate) rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BufferCheckedOutcome {
+    Stale,
+    Buffered,
+    ShedForBufferCap,
+    ReadyToConnect(PendingConnectBatch),
+}
+
+#[derive(Debug)]
 enum WindowSlot {
     Unassigned,
     InFlight {
         position: crate::chain::BlockPosition,
         peer: crate::p2p_bounds::PeerId,
     },
+    Validating {
+        position: crate::chain::BlockPosition,
+        peer: crate::p2p_bounds::PeerId,
+    },
     Buffered {
         block: Box<crate::block::CheckedBlock>,
+        peer: crate::p2p_bounds::PeerId,
+        bytes: usize,
+    },
+    Connecting {
+        position: crate::chain::BlockPosition,
         peer: crate::p2p_bounds::PeerId,
         bytes: usize,
     },
@@ -124,7 +134,29 @@ struct DownloadWindow {
     peers: std::collections::BTreeMap<crate::p2p_bounds::PeerId, PeerInFlight>,
     buffered_count: usize,
     buffered_bytes: usize,
+    connecting_len: usize,
+    connecting_bytes: usize,
     active_stall: Option<WindowStall>,
+}
+
+impl DownloadWindow {
+    fn pop_connecting(&mut self, block: crate::utxo::ConnectedBlock) -> ConnectedEntry {
+        let slot = self.slots.pop_front().expect("connecting slot present");
+        let WindowSlot::Connecting {
+            position,
+            peer,
+            bytes,
+        } = slot
+        else {
+            unreachable!("drained slot must be connecting");
+        };
+        assert_eq!(position.height(), block.height());
+        assert!(self.connecting_len >= 1);
+        assert!(self.connecting_bytes >= bytes);
+        self.connecting_len -= 1;
+        self.connecting_bytes -= bytes;
+        ConnectedEntry { block, peer }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,6 +217,8 @@ impl BlockDownloader {
         };
         assert!(window.buffered_count <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BLOCKS_MAX);
         assert!(window.buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        assert!(window.buffered_bytes + window.connecting_bytes <= WINDOW_BLOCK_BYTES_MAX);
+        assert!(window.connecting_len <= window.slots.len());
         assert_eq!(window.base_height.get(), connected_height + 1);
         assert!(!window.slots.is_empty());
         assert!(window.slots.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
@@ -197,11 +231,16 @@ impl BlockDownloader {
         let mut seen_buffered_count = 0_usize;
         let mut seen_buffered_bytes = 0_usize;
         let mut seen_in_flight = 0_usize;
+        let mut seen_connecting_count = 0_usize;
+        let mut seen_connecting_bytes = 0_usize;
         for (offset, slot) in window.slots.iter().enumerate() {
             let expected_height = window.base_height.get() + offset;
             match slot {
-                WindowSlot::Unassigned => {}
+                WindowSlot::Unassigned => {
+                    assert!(offset >= window.connecting_len);
+                }
                 WindowSlot::InFlight { position, peer } => {
+                    assert!(offset >= window.connecting_len);
                     assert_eq!(position.height().get(), expected_height);
                     seen_in_flight += 1;
                     let entry = window
@@ -210,16 +249,31 @@ impl BlockDownloader {
                         .expect("in-flight slot peer must be tracked");
                     assert!(entry.positions.contains(position));
                 }
+                WindowSlot::Validating { position, .. } => {
+                    assert!(offset >= window.connecting_len);
+                    assert_eq!(position.height().get(), expected_height);
+                }
                 WindowSlot::Buffered { block, bytes, .. } => {
+                    assert!(offset >= window.connecting_len);
                     assert_eq!(block.position().height().get(), expected_height);
                     assert_eq!(*bytes, block.buffered_bytes());
                     seen_buffered_count += 1;
                     seen_buffered_bytes += *bytes;
                 }
+                WindowSlot::Connecting {
+                    position, bytes, ..
+                } => {
+                    assert!(offset < window.connecting_len);
+                    assert_eq!(position.height().get(), expected_height);
+                    seen_connecting_count += 1;
+                    seen_connecting_bytes += *bytes;
+                }
             }
         }
         assert_eq!(seen_buffered_count, window.buffered_count);
         assert_eq!(seen_buffered_bytes, window.buffered_bytes);
+        assert_eq!(seen_connecting_count, window.connecting_len);
+        assert_eq!(seen_connecting_bytes, window.connecting_bytes);
 
         let mut peer_in_flight_sum = 0_usize;
         for (&peer_id, entry) in &window.peers {
@@ -375,11 +429,20 @@ impl BlockDownloader {
         earliest
     }
 
-    pub(crate) fn match_block(
+    pub(crate) fn buffered_and_connecting_bytes(&self) -> usize {
+        let bytes = self
+            .window
+            .as_ref()
+            .map_or(0, |window| window.buffered_bytes + window.connecting_bytes);
+        assert!(bytes <= WINDOW_BLOCK_BYTES_MAX);
+        bytes
+    }
+
+    pub(crate) fn match_block_local(
         &self,
-        chain: &impl crate::chain::ChainAccess,
         peer: crate::p2p_bounds::PeerId,
         header: crate::block::BlockHeader,
+        connected_height: usize,
     ) -> Option<crate::block::MatchedHeader> {
         let window = self.window.as_ref()?;
         let entry = window.peers.get(&peer)?;
@@ -389,18 +452,402 @@ impl BlockDownloader {
             .iter()
             .copied()
             .find(|position| position.hash() == hash)?;
-        assert!(position.height().get() > chain.connected_height());
-        let matched = crate::block::MatchedHeader::new(position, header)?;
-        assert_eq!(
-            chain.block_position(matched.position().height()),
-            Some(matched.position())
-        );
-        Some(matched)
+        assert!(position.height().get() > connected_height);
+        crate::block::MatchedHeader::new(position, header)
     }
 
+    pub(crate) fn begin_validation(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        now: std::time::Instant,
+        connected_height: usize,
+    ) {
+        self.replace_in_flight(
+            peer,
+            position,
+            now,
+            connected_height,
+            WindowSlot::Validating { position, peer },
+        );
+        self.assert_invariants(connected_height);
+    }
+
+    pub(crate) fn shed_in_flight(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        now: std::time::Instant,
+        connected_height: usize,
+    ) {
+        self.replace_in_flight(
+            peer,
+            position,
+            now,
+            connected_height,
+            WindowSlot::Unassigned,
+        );
+        self.trim_window();
+        self.assert_invariants(connected_height);
+    }
+
+    fn replace_in_flight(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        now: std::time::Instant,
+        connected_height: usize,
+        next: WindowSlot,
+    ) {
+        self.assert_invariants(connected_height);
+        self.clear_peer_in_flight_position(peer, position, now);
+        let window = self.window.as_mut().expect("in-flight block has window");
+        let offset = position
+            .height()
+            .get()
+            .checked_sub(window.base_height.get())
+            .expect("in-flight height at or above base");
+        let previous = std::mem::replace(&mut window.slots[offset], next);
+        assert!(matches!(
+            previous,
+            WindowSlot::InFlight { position: slot_pos, peer: slot_peer }
+                if slot_pos == position && slot_peer == peer
+        ));
+        if offset == 0 {
+            window.active_stall = None;
+        }
+    }
+
+    pub(crate) fn fail_validation(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        position: crate::chain::BlockPosition,
+        connected_height: usize,
+    ) -> bool {
+        self.assert_invariants(connected_height);
+        let expected = connected_height + 1;
+        let Some(offset) = position.height().get().checked_sub(expected) else {
+            return false;
+        };
+        let matched = self.window.as_mut().is_some_and(|window| {
+            let is_match = matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::Validating { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            );
+            if is_match {
+                window.slots[offset] = WindowSlot::Unassigned;
+            }
+            is_match
+        });
+        if matched {
+            self.trim_window();
+            self.assert_invariants(connected_height);
+        }
+        matched
+    }
+
+    pub(crate) fn buffer_checked_block(
+        &mut self,
+        peer: crate::p2p_bounds::PeerId,
+        block: crate::block::CheckedBlock,
+        connected_height: usize,
+    ) -> BufferCheckedOutcome {
+        self.assert_invariants(connected_height);
+        let position = block.position();
+        let expected = connected_height + 1;
+        let Some(offset) = position.height().get().checked_sub(expected) else {
+            return BufferCheckedOutcome::Stale;
+        };
+        let is_validating = self.window.as_ref().is_some_and(|window| {
+            matches!(
+                window.slots.get(offset),
+                Some(WindowSlot::Validating { position: slot_pos, peer: slot_peer })
+                    if *slot_pos == position && *slot_peer == peer
+            )
+        });
+        if !is_validating {
+            return BufferCheckedOutcome::Stale;
+        }
+
+        let block_bytes = block.buffered_bytes();
+        if offset > 0
+            && self.buffered_and_connecting_bytes() + block_bytes
+                > crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX
+        {
+            assert!(self.is_buffer_full());
+            let window = self.window.as_mut().expect("validating block has window");
+            window.slots[offset] = WindowSlot::Unassigned;
+            self.trim_window();
+            self.assert_invariants(connected_height);
+            return BufferCheckedOutcome::ShedForBufferCap;
+        }
+        let window = self.window.as_mut().expect("validating block has window");
+        window.slots[offset] = WindowSlot::Buffered {
+            block: Box::new(block),
+            peer,
+            bytes: block_bytes,
+        };
+        window.buffered_count += 1;
+        window.buffered_bytes += block_bytes;
+        if offset == 0 {
+            let batch = self
+                .take_buffered_connect_batch(connected_height)
+                .expect("oldest block is buffered");
+            return BufferCheckedOutcome::ReadyToConnect(batch);
+        }
+        self.assert_invariants(connected_height);
+        BufferCheckedOutcome::Buffered
+    }
+
+    fn take_buffered_connect_batch(
+        &mut self,
+        connected_height: usize,
+    ) -> Option<PendingConnectBatch> {
+        let front_buffered = self.window.as_ref().is_some_and(|window| {
+            matches!(window.slots.front(), Some(WindowSlot::Buffered { .. }))
+        });
+        if !front_buffered {
+            self.assert_invariants(connected_height);
+            return None;
+        }
+        let contiguous_len = self.contiguous_buffered_len();
+        let window = self.window.as_mut().expect("buffered front has window");
+        assert_eq!(window.connecting_len, 0);
+        assert_eq!(window.connecting_bytes, 0);
+        let front_slot = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
+        let WindowSlot::Buffered {
+            block: first_block,
+            peer: first_peer,
+            bytes: first_bytes,
+        } = front_slot
+        else {
+            unreachable!("front slot must be buffered");
+        };
+        assert!(window.buffered_count >= 1);
+        assert!(window.buffered_bytes >= first_bytes);
+        window.buffered_count -= 1;
+        window.buffered_bytes -= first_bytes;
+        window.slots[0] = WindowSlot::Connecting {
+            position: first_block.position(),
+            peer: first_peer,
+            bytes: first_bytes,
+        };
+        let mut rest = Vec::with_capacity(contiguous_len);
+        let mut connecting_bytes = first_bytes;
+        for slot_index in 1..=contiguous_len {
+            let slot = std::mem::replace(&mut window.slots[slot_index], WindowSlot::Unassigned);
+            let WindowSlot::Buffered {
+                block: buffered_block,
+                peer: buffered_peer,
+                bytes: buffered_bytes,
+            } = slot
+            else {
+                unreachable!("contiguous prefix slots must be buffered");
+            };
+            assert!(window.buffered_count >= 1);
+            assert!(window.buffered_bytes >= buffered_bytes);
+            window.buffered_count -= 1;
+            window.buffered_bytes -= buffered_bytes;
+            let buffered_position = buffered_block.position();
+            window.slots[slot_index] = WindowSlot::Connecting {
+                position: buffered_position,
+                peer: buffered_peer,
+                bytes: buffered_bytes,
+            };
+            connecting_bytes += buffered_bytes;
+            rest.push((*buffered_block, buffered_peer));
+        }
+        window.connecting_len = 1 + contiguous_len;
+        window.connecting_bytes = connecting_bytes;
+        window.active_stall = None;
+        self.assert_invariants(connected_height);
+        Some(PendingConnectBatch {
+            first: first_block,
+            rest,
+        })
+    }
+
+    pub(crate) fn finish_connect_success(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+    ) -> (ConnectedBatch, Option<PendingConnectBatch>) {
+        let batch = self.drain_connected(
+            first_connected,
+            rest_connected,
+            new_connected_height,
+            tip_height,
+        );
+        assert!(
+            self.window
+                .as_ref()
+                .is_some_and(|window| window.connecting_len == 0)
+        );
+        self.trim_window();
+        let next_batch = self.take_buffered_connect_batch(new_connected_height);
+        (batch, next_batch)
+    }
+
+    pub(crate) fn finish_connect_oldest_invalid(
+        &mut self,
+        connected_height: usize,
+        unconnected: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> crate::p2p_bounds::PeerId {
+        let culprit = self.release_invalid_front(unconnected);
+        self.assert_invariants(connected_height);
+        culprit
+    }
+
+    pub(crate) fn finish_connect_buffered_invalid(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+        unconnected_tail: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> (ConnectedBatch, crate::p2p_bounds::PeerId) {
+        let batch = self.drain_connected(
+            first_connected,
+            rest_connected,
+            new_connected_height,
+            tip_height,
+        );
+        let culprit = self.release_invalid_front(unconnected_tail);
+        self.assert_invariants(new_connected_height);
+        (batch, culprit)
+    }
+
+    fn drain_connected(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+    ) -> ConnectedBatch {
+        let window = self
+            .window
+            .as_mut()
+            .expect("connecting batch must come from active window");
+        assert!(window.active_stall.is_none());
+        let connected_count = 1 + rest_connected.len();
+        assert!(connected_count <= window.connecting_len);
+        assert_eq!(
+            window.base_height.get() + connected_count,
+            new_connected_height + 1
+        );
+        let first = window.pop_connecting(first_connected);
+        let rest = rest_connected
+            .into_iter()
+            .map(|block| window.pop_connecting(block))
+            .collect();
+        window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
+            .expect("new base height is at least 1");
+        self.stalling_timeout = if new_connected_height >= tip_height {
+            BLOCK_STALLING_TIMEOUT_DEFAULT
+        } else {
+            decay_stalling_timeout(self.stalling_timeout, connected_count)
+        };
+        ConnectedBatch::new(first, rest)
+    }
+
+    fn release_invalid_front(
+        &mut self,
+        unconnected: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> crate::p2p_bounds::PeerId {
+        let window = self
+            .window
+            .as_mut()
+            .expect("connecting batch must come from active window");
+        assert_eq!(window.connecting_len, 1 + unconnected.len());
+        let invalid = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
+        let WindowSlot::Connecting { peer: culprit, .. } = invalid else {
+            unreachable!("first connecting slot must be connecting");
+        };
+        for (index, (block, peer)) in unconnected.into_iter().enumerate() {
+            let bytes = block.buffered_bytes();
+            let previous = std::mem::replace(
+                &mut window.slots[index + 1],
+                WindowSlot::Buffered {
+                    block: Box::new(block),
+                    peer,
+                    bytes,
+                },
+            );
+            assert!(matches!(previous, WindowSlot::Connecting { .. }));
+            window.buffered_count += 1;
+            window.buffered_bytes += bytes;
+        }
+        window.connecting_len = 0;
+        window.connecting_bytes = 0;
+        self.trim_window();
+        culprit
+    }
+
+    pub(crate) fn finish_connect_storage_error(
+        &mut self,
+        connected_before: usize,
+        connected_after: usize,
+    ) {
+        if connected_after != connected_before {
+            assert!(connected_after > connected_before);
+            self.clear();
+        } else if let Some(window) = self.window.as_mut() {
+            let count = window.connecting_len;
+            for slot_index in 0..count {
+                window.slots[slot_index] = WindowSlot::Unassigned;
+            }
+            window.connecting_len = 0;
+            window.connecting_bytes = 0;
+            self.trim_window();
+        }
+        self.assert_invariants(connected_after);
+    }
+
+    #[cfg(test)]
     pub(crate) fn assign_blocks(
         &mut self,
         chain: &impl crate::chain::ChainAccess,
+        candidates: &[DownloadCandidate],
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+    ) -> Vec<AssignedRequest> {
+        self.assign_blocks_inner(
+            chain.connected_height(),
+            chain.tip(),
+            |height| chain.block_position(height),
+            candidates,
+            preferred,
+            now,
+        )
+    }
+
+    pub(crate) fn assign_blocks_with_positions(
+        &mut self,
+        connected_height: usize,
+        tip: crate::chain::Tip,
+        positions: &std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
+        candidates: &[DownloadCandidate],
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        now: std::time::Instant,
+    ) -> Vec<AssignedRequest> {
+        self.assign_blocks_inner(
+            connected_height,
+            tip,
+            |height| positions.get(&height.get()).copied(),
+            candidates,
+            preferred,
+            now,
+        )
+    }
+
+    fn assign_blocks_inner(
+        &mut self,
+        connected_height: usize,
+        tip: crate::chain::Tip,
+        lookup_position: impl Fn(std::num::NonZeroUsize) -> Option<crate::chain::BlockPosition>,
         candidates: &[DownloadCandidate],
         preferred: Option<crate::p2p_bounds::PeerId>,
         now: std::time::Instant,
@@ -411,8 +858,6 @@ impl BlockDownloader {
             assert!(seen_candidates.insert(candidate.peer));
         }
 
-        let connected_height = chain.connected_height();
-        let tip = chain.tip();
         let tip_height = tip.height();
         let tip_work = tip.work();
         self.assert_invariants(connected_height);
@@ -467,9 +912,9 @@ impl BlockDownloader {
                 {
                     let non_zero =
                         std::num::NonZeroUsize::new(height).expect("block height is at least 1");
-                    let position = chain
-                        .block_position(non_zero)
-                        .expect("header exists within tip height");
+                    let Some(position) = lookup_position(non_zero) else {
+                        break;
+                    };
                     picked.push(position);
                 }
                 height += 1;
@@ -504,194 +949,6 @@ impl BlockDownloader {
         requests
     }
 
-    pub(crate) fn accept_block(
-        &mut self,
-        chain: &mut impl crate::chain::ChainAccess,
-        peer: crate::p2p_bounds::PeerId,
-        block: crate::block::CheckedBlock,
-        now: std::time::Instant,
-    ) -> Result<AcceptOutcome, Box<AcceptError>> {
-        let connected_before = chain.connected_height();
-        self.assert_invariants(connected_before);
-
-        let position = block.position();
-        let height = position.height().get();
-        let expected = connected_before + 1;
-        assert!(height >= expected);
-        assert!(height < expected + crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-
-        let offset = height - expected;
-        {
-            let window = self.window.as_ref().expect("in-flight block has window");
-            assert!(matches!(
-                window.slots.get(offset),
-                Some(WindowSlot::InFlight { position: slot_pos, peer: slot_peer })
-                    if *slot_pos == position && *slot_peer == peer
-            ));
-        }
-        self.clear_peer_in_flight_position(peer, position, now);
-        if height == expected {
-            let window = self.window.as_mut().expect("in-flight block has window");
-            window.active_stall = None;
-        }
-
-        if height > expected {
-            let block_bytes = block.buffered_bytes();
-            let fits = {
-                let window = self.window.as_ref().expect("in-flight block has window");
-                window
-                    .buffered_bytes
-                    .checked_add(block_bytes)
-                    .is_some_and(|next| next <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX)
-            };
-            if !fits {
-                assert!(self.is_buffer_full());
-                let window = self.window.as_mut().expect("in-flight block has window");
-                window.slots[offset] = WindowSlot::Unassigned;
-                self.trim_window();
-                self.assert_invariants(connected_before);
-                return Ok(AcceptOutcome::ShedForBufferCap);
-            }
-            let window = self.window.as_mut().expect("in-flight block has window");
-            window.slots[offset] = WindowSlot::Buffered {
-                block: Box::new(block),
-                peer,
-                bytes: block_bytes,
-            };
-            window.buffered_count += 1;
-            window.buffered_bytes += block_bytes;
-            self.assert_invariants(connected_before);
-            return Ok(AcceptOutcome::Buffered);
-        }
-
-        assert_eq!(height, expected);
-        let contiguous_len = self.contiguous_buffered_len();
-        let result = {
-            let window = self.window.as_ref().expect("oldest block is in window");
-            let mut buffered_blocks = Vec::with_capacity(contiguous_len);
-            for slot in window.slots.iter().skip(1).take(contiguous_len) {
-                let WindowSlot::Buffered { block, .. } = slot else {
-                    unreachable!("contiguous prefix slots must be buffered");
-                };
-                buffered_blocks.push(block.as_ref());
-            }
-            chain.connect_blocks_indexed(&block, &buffered_blocks)
-        };
-
-        match result {
-            Ok((first_connected, rest_connected)) => {
-                assert_eq!(rest_connected.len(), contiguous_len);
-                let batch = self.consume_connected_prefix(
-                    first_connected,
-                    peer,
-                    rest_connected,
-                    chain.connected_height(),
-                    chain.tip().height(),
-                );
-                self.assert_invariants(chain.connected_height());
-                Ok(AcceptOutcome::Connected(batch))
-            }
-            Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-                self.recover_slot_zero_after_error(connected_before, chain.connected_height());
-                self.assert_invariants(chain.connected_height());
-                Err(Box::new(AcceptError::Storage(error)))
-            }
-            Err(crate::chain::ConnectBlocksError::Block { index: 0, error }) => {
-                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
-                assert_eq!(chain.connected_height(), connected_before);
-                self.recover_slot_zero_after_error(connected_before, chain.connected_height());
-                self.assert_invariants(chain.connected_height());
-                Err(Box::new(AcceptError::OldestInvalid(error)))
-            }
-            Err(crate::chain::ConnectBlocksError::Block {
-                index: failed_index,
-                error,
-            }) => {
-                assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
-                assert_eq!(chain.connected_height(), connected_before);
-                assert!(failed_index >= 1);
-                assert!(failed_index <= contiguous_len);
-                let culprit = {
-                    let window = self.window.as_ref().expect("oldest block is in window");
-                    let WindowSlot::Buffered { peer: bad_peer, .. } = window.slots[failed_index]
-                    else {
-                        unreachable!("failed buffered index must be buffered");
-                    };
-                    bad_peer
-                };
-
-                let valid_buffered_count = failed_index - 1;
-                let prefix_result = {
-                    let window = self.window.as_ref().expect("oldest block is in window");
-                    let mut prefix_blocks = Vec::with_capacity(valid_buffered_count);
-                    for slot in window.slots.iter().skip(1).take(valid_buffered_count) {
-                        let WindowSlot::Buffered { block, .. } = slot else {
-                            unreachable!("valid prefix slots must be buffered");
-                        };
-                        prefix_blocks.push(block.as_ref());
-                    }
-                    chain.connect_blocks_indexed(&block, &prefix_blocks)
-                };
-                let (first_connected, rest_connected) = match prefix_result {
-                    Ok(connected) => connected,
-                    Err(crate::chain::ConnectBlocksError::Storage(prefix_error)) => {
-                        self.recover_slot_zero_after_error(
-                            connected_before,
-                            chain.connected_height(),
-                        );
-                        self.assert_invariants(chain.connected_height());
-                        return Err(Box::new(AcceptError::Storage(prefix_error)));
-                    }
-                    Err(crate::chain::ConnectBlocksError::Block {
-                        error: prefix_error,
-                        ..
-                    }) => {
-                        assert!(!matches!(
-                            prefix_error,
-                            crate::utxo::ConnectError::Storage(_)
-                        ));
-                        assert_eq!(chain.connected_height(), connected_before);
-                        self.recover_slot_zero_after_error(
-                            connected_before,
-                            chain.connected_height(),
-                        );
-                        self.assert_invariants(chain.connected_height());
-                        return Err(Box::new(AcceptError::OldestInvalid(prefix_error)));
-                    }
-                };
-                assert_eq!(rest_connected.len(), valid_buffered_count);
-                let connected_prefix = self.consume_connected_prefix(
-                    first_connected,
-                    peer,
-                    rest_connected,
-                    chain.connected_height(),
-                    chain.tip().height(),
-                );
-                {
-                    let window = self
-                        .window
-                        .as_mut()
-                        .expect("bad buffered block remains at slot 0");
-                    let bad_slot = std::mem::replace(&mut window.slots[0], WindowSlot::Unassigned);
-                    let WindowSlot::Buffered { bytes, .. } = bad_slot else {
-                        unreachable!("bad buffered block must be at slot 0");
-                    };
-                    assert!(window.buffered_count >= 1);
-                    assert!(window.buffered_bytes >= bytes);
-                    window.buffered_count -= 1;
-                    window.buffered_bytes -= bytes;
-                }
-                self.trim_window();
-                self.assert_invariants(chain.connected_height());
-                Err(Box::new(AcceptError::BufferedInvalid {
-                    culprit,
-                    error,
-                    connected_prefix,
-                }))
-            }
-        }
-    }
-
     pub(crate) fn remove_peer(&mut self, peer: crate::p2p_bounds::PeerId, connected_height: usize) {
         self.assert_invariants(connected_height);
         if let Some(window) = self.window.as_mut() {
@@ -724,6 +981,8 @@ impl BlockDownloader {
         let Some(window) = self.window.as_mut() else {
             return;
         };
+        assert_eq!(window.connecting_len, 0);
+        assert_eq!(window.connecting_bytes, 0);
 
         let Some(keep_len) = fork_height.checked_sub(window.base_height.get() - 1) else {
             self.clear();
@@ -739,7 +998,7 @@ impl BlockDownloader {
         while window.slots.len() > keep_len {
             let dropped = window.slots.pop_back().expect("slot above keep_len");
             match dropped {
-                WindowSlot::Unassigned => {}
+                WindowSlot::Unassigned | WindowSlot::Validating { .. } => {}
                 WindowSlot::InFlight { position, peer } => {
                     let remove_peer = {
                         let entry = window
@@ -763,6 +1022,9 @@ impl BlockDownloader {
                     assert!(window.buffered_bytes >= bytes);
                     window.buffered_count -= 1;
                     window.buffered_bytes -= bytes;
+                }
+                WindowSlot::Connecting { .. } => {
+                    unreachable!("reorg cannot run with active connect batch");
                 }
             }
         }
@@ -860,17 +1122,6 @@ impl BlockDownloader {
         tick
     }
 
-    fn recover_slot_zero_after_error(&mut self, connected_before: usize, connected_after: usize) {
-        if connected_after != connected_before {
-            assert!(connected_after > connected_before);
-            self.clear();
-        } else {
-            let window = self.window.as_mut().expect("oldest block is in window");
-            window.slots[0] = WindowSlot::Unassigned;
-            self.trim_window();
-        }
-    }
-
     fn is_slot_occupied(&self, connected_height: usize, height: usize) -> bool {
         let Some(window) = &self.window else {
             return false;
@@ -881,7 +1132,12 @@ impl BlockDownloader {
             .expect("height is within download window");
         matches!(
             window.slots.get(offset),
-            Some(WindowSlot::InFlight { .. } | WindowSlot::Buffered { .. })
+            Some(
+                WindowSlot::InFlight { .. }
+                    | WindowSlot::Validating { .. }
+                    | WindowSlot::Buffered { .. }
+                    | WindowSlot::Connecting { .. }
+            )
         )
     }
 
@@ -906,6 +1162,8 @@ impl BlockDownloader {
             peers: std::collections::BTreeMap::new(),
             buffered_count: 0,
             buffered_bytes: 0,
+            connecting_len: 0,
+            connecting_bytes: 0,
             active_stall: None,
         });
         assert_eq!(window.base_height, base_height);
@@ -976,60 +1234,6 @@ impl BlockDownloader {
         len
     }
 
-    fn consume_connected_prefix(
-        &mut self,
-        first_connected: crate::utxo::ConnectedBlock,
-        first_peer: crate::p2p_bounds::PeerId,
-        rest_connected: Vec<crate::utxo::ConnectedBlock>,
-        new_connected_height: usize,
-        tip_height: usize,
-    ) -> ConnectedBatch {
-        let (connected_count, rest_entries) = {
-            let window = self
-                .window
-                .as_mut()
-                .expect("connected block must come from active window");
-            let oldest = window.slots.pop_front().expect("oldest slot present");
-            assert!(matches!(oldest, WindowSlot::InFlight { .. }));
-
-            let mut rest_entries = Vec::with_capacity(rest_connected.len());
-            for connected_block in rest_connected {
-                let slot = window.slots.pop_front().expect("buffered slot present");
-                let WindowSlot::Buffered { peer, bytes, .. } = slot else {
-                    unreachable!("drained slot must be buffered");
-                };
-                assert!(window.buffered_count >= 1);
-                assert!(window.buffered_bytes >= bytes);
-                window.buffered_count -= 1;
-                window.buffered_bytes -= bytes;
-                rest_entries.push(ConnectedEntry {
-                    block: connected_block,
-                    peer,
-                });
-            }
-
-            let connected_count = 1 + rest_entries.len();
-            window.base_height = std::num::NonZeroUsize::new(new_connected_height + 1)
-                .expect("new base height is at least 1");
-            window.active_stall = None;
-            (connected_count, rest_entries)
-        };
-        self.trim_window();
-        if new_connected_height >= tip_height {
-            self.stalling_timeout = BLOCK_STALLING_TIMEOUT_DEFAULT;
-        } else {
-            self.stalling_timeout = decay_stalling_timeout(self.stalling_timeout, connected_count);
-        }
-
-        ConnectedBatch::new(
-            ConnectedEntry {
-                block: first_connected,
-                peer: first_peer,
-            },
-            rest_entries,
-        )
-    }
-
     fn trim_window(&mut self) {
         let is_empty = if let Some(window) = self.window.as_mut() {
             while matches!(window.slots.back(), Some(WindowSlot::Unassigned)) {
@@ -1039,6 +1243,8 @@ impl BlockDownloader {
                 assert!(window.peers.is_empty());
                 assert_eq!(window.buffered_count, 0);
                 assert_eq!(window.buffered_bytes, 0);
+                assert_eq!(window.connecting_len, 0);
+                assert_eq!(window.connecting_bytes, 0);
                 assert!(window.active_stall.is_none());
                 true
             } else {
@@ -1053,12 +1259,7 @@ impl BlockDownloader {
     }
 
     fn is_buffer_full(&self) -> bool {
-        let buffered_bytes = self
-            .window
-            .as_ref()
-            .map_or(0, |window| window.buffered_bytes);
-        assert!(buffered_bytes <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
-        buffered_bytes > OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
+        self.buffered_and_connecting_bytes() > OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES
     }
 
     fn refresh_window_stall(
@@ -1206,6 +1407,87 @@ pub(crate) fn decay_stalling_timeout(
 #[cfg(test)]
 mod tests {
     use crate::serialize::Encode;
+
+    #[derive(Debug)]
+    enum AcceptOutcome {
+        Buffered,
+        ShedForBufferCap,
+        Connected(super::ConnectedBatch),
+    }
+
+    #[derive(Debug)]
+    enum AcceptError {
+        Storage,
+        BufferedInvalid {
+            culprit: crate::p2p_bounds::PeerId,
+            error: crate::utxo::ConnectError,
+            connected_prefix: super::ConnectedBatch,
+        },
+    }
+
+    impl super::BlockDownloader {
+        fn accept_block(
+            &mut self,
+            chain: &mut crate::chain::Chain,
+            peer: crate::p2p_bounds::PeerId,
+            block: crate::block::CheckedBlock,
+            now: std::time::Instant,
+        ) -> Result<AcceptOutcome, AcceptError> {
+            let connected_before = chain.connected_height();
+            self.begin_validation(peer, block.position(), now, connected_before);
+            let batch = match self.buffer_checked_block(peer, block, connected_before) {
+                super::BufferCheckedOutcome::Stale => panic!("accepted block must be in flight"),
+                super::BufferCheckedOutcome::Buffered => return Ok(AcceptOutcome::Buffered),
+                super::BufferCheckedOutcome::ShedForBufferCap => {
+                    return Ok(AcceptOutcome::ShedForBufferCap);
+                }
+                super::BufferCheckedOutcome::ReadyToConnect(batch) => batch,
+            };
+            match chain.connect_window_blocks(&batch.first, batch.rest) {
+                crate::chain_owner::NodeConnectBlocksOutcome::Connected {
+                    first,
+                    rest,
+                    connected_height,
+                    tip_height,
+                } => {
+                    let (batch, next_batch) =
+                        self.finish_connect_success(first, rest, connected_height, tip_height);
+                    assert!(next_batch.is_none());
+                    Ok(AcceptOutcome::Connected(batch))
+                }
+                crate::chain_owner::NodeConnectBlocksOutcome::OldestInvalid { error, .. } => {
+                    panic!("unexpected invalid oldest block: {error:?}")
+                }
+                crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid {
+                    first,
+                    rest,
+                    error,
+                    connected_height,
+                    tip_height,
+                    unconnected_tail,
+                } => {
+                    let (connected_prefix, culprit) = self.finish_connect_buffered_invalid(
+                        first,
+                        rest,
+                        connected_height,
+                        tip_height,
+                        unconnected_tail,
+                    );
+                    Err(AcceptError::BufferedInvalid {
+                        culprit,
+                        error,
+                        connected_prefix,
+                    })
+                }
+                crate::chain_owner::NodeConnectBlocksOutcome::Storage {
+                    connected_height, ..
+                } => {
+                    self.finish_connect_storage_error(connected_before, connected_height);
+                    Err(AcceptError::Storage)
+                }
+            }
+        }
+    }
 
     struct MinedBlock {
         header: crate::block::BlockHeader,
@@ -1445,7 +1727,7 @@ mod tests {
         let out = downloader
             .accept_block(&mut chain, crate::p2p_bounds::PeerId::new(2), b17, t0)
             .unwrap();
-        assert!(matches!(out, super::AcceptOutcome::Buffered));
+        assert!(matches!(out, AcceptOutcome::Buffered));
         assert_eq!(downloader.buffered_count(), 1);
         assert_eq!(chain.connected_height(), 0);
 
@@ -1464,7 +1746,7 @@ mod tests {
                 .accept_block(&mut chain, crate::p2p_bounds::PeerId::new(1), blk, t0)
                 .unwrap();
             match outcome {
-                super::AcceptOutcome::Connected(batch) => {
+                AcceptOutcome::Connected(batch) => {
                     if height < 16 {
                         assert_eq!(batch.len(), 1);
                     } else {
@@ -1511,7 +1793,7 @@ mod tests {
                 let out = downloader
                     .accept_block(&mut chain, p_fast, blk, now)
                     .unwrap();
-                assert!(matches!(out, super::AcceptOutcome::Buffered));
+                assert!(matches!(out, AcceptOutcome::Buffered));
             }
             let _ = downloader.assign_blocks(&chain, &candidates, None, now);
         }
@@ -1578,7 +1860,7 @@ mod tests {
             let outcome = downloader
                 .accept_block(&mut chain, current_staller, blk, now)
                 .unwrap();
-            assert!(matches!(outcome, super::AcceptOutcome::Connected(_)));
+            assert!(matches!(outcome, AcceptOutcome::Connected(_)));
         }
         assert_eq!(
             chain.connected_height(),
@@ -1630,9 +1912,9 @@ mod tests {
             for height in p2_heights {
                 let blk = checked_block(&chain, height, &mined[height - 1]);
                 match downloader.accept_block(&mut chain, p2, blk, now).unwrap() {
-                    super::AcceptOutcome::Buffered => buffered += 1,
-                    super::AcceptOutcome::ShedForBufferCap => shed += 1,
-                    super::AcceptOutcome::Connected(_) => panic!("unexpected connect"),
+                    AcceptOutcome::Buffered => buffered += 1,
+                    AcceptOutcome::ShedForBufferCap => shed += 1,
+                    AcceptOutcome::Connected(_) => panic!("unexpected connect"),
                 }
             }
             let _ = downloader.assign_blocks(&chain, &candidates, None, now);
@@ -1660,7 +1942,7 @@ mod tests {
 
         let b1 = checked_block(&chain, 1, &mined[0]);
         let out = downloader.accept_block(&mut chain, p2, b1, now).unwrap();
-        let super::AcceptOutcome::Connected(batch) = out else {
+        let AcceptOutcome::Connected(batch) = out else {
             panic!("expected Connected");
         };
         assert_eq!(batch.len(), 1);
@@ -1671,7 +1953,7 @@ mod tests {
             assert_eq!(downloader.peer_in_flight_heights(p2), vec![height]);
             let blk = checked_block(&chain, height, &mined[height - 1]);
             let out = downloader.accept_block(&mut chain, p2, blk, now).unwrap();
-            let super::AcceptOutcome::Connected(step_batch) = out else {
+            let AcceptOutcome::Connected(step_batch) = out else {
                 panic!("expected Connected at height {height}");
             };
             if height < 16 {
@@ -1714,13 +1996,13 @@ mod tests {
             downloader
                 .accept_block(&mut chain, p_evil, b17, now)
                 .unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         assert!(matches!(
             downloader
                 .accept_block(&mut chain, p_evil, b18, now)
                 .unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
 
         for height in 1..=15 {
@@ -1729,7 +2011,7 @@ mod tests {
                 downloader
                     .accept_block(&mut chain, p_honest, blk, now)
                     .unwrap(),
-                super::AcceptOutcome::Connected(_)
+                AcceptOutcome::Connected(_)
             ));
         }
 
@@ -1737,11 +2019,11 @@ mod tests {
         let err = downloader
             .accept_block(&mut chain, p_honest, b16, now)
             .unwrap_err();
-        let super::AcceptError::BufferedInvalid {
+        let AcceptError::BufferedInvalid {
             culprit,
             error,
             connected_prefix,
-        } = *err
+        } = err
         else {
             panic!("expected BufferedInvalid, got {err:?}");
         };
@@ -1751,6 +2033,235 @@ mod tests {
         assert_eq!(chain.connected_height(), 17);
         assert_eq!(downloader.buffered_count(), 0);
         assert_eq!(downloader.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn buffer_stays_under_the_byte_cap_when_an_invalid_batch_returns_its_tail() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mut mined =
+            mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 1, 0);
+        mined.push(mine_block_with_invalid_spend(mined[0].header, 2));
+        let chunk_bytes = 990_000_usize;
+        let batch_len = 66_usize;
+        let cap_height = 70_usize;
+        let total = 5 * crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
+        let small_bytes: usize = mined
+            .iter()
+            .map(|block| crate::block::BLOCK_HEADER_SIZE + encode_block_body(block).len())
+            .sum();
+        let cap_bytes = crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX
+            - small_bytes
+            - (cap_height - 3) * chunk_bytes;
+        for height in 3..=total {
+            let prev = mined.last().unwrap().header;
+            let bytes = if height == cap_height {
+                cap_bytes
+            } else {
+                chunk_bytes
+            };
+            mined.push(mine_block_with_exact_bytes(prev, height, bytes));
+        }
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let now = std::time::Instant::now();
+        let candidates: Vec<_> = (1..=5).map(candidate_unknown).collect();
+        let requests = downloader.assign_blocks(&chain, &candidates, None, now);
+        assert_eq!(requests.len(), candidates.len());
+        let sender = |height: usize| {
+            let index = (height - 1) / crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX;
+            crate::p2p_bounds::PeerId::new(index as u64 + 1)
+        };
+
+        for height in 2..=batch_len {
+            let block = checked_block(&chain, height, &mined[height - 1]);
+            assert!(matches!(
+                downloader
+                    .accept_block(&mut chain, sender(height), block, now)
+                    .unwrap(),
+                AcceptOutcome::Buffered
+            ));
+        }
+        let first = checked_block(&chain, 1, &mined[0]);
+        downloader.begin_validation(sender(1), first.position(), now, 0);
+        let super::BufferCheckedOutcome::ReadyToConnect(batch) =
+            downloader.buffer_checked_block(sender(1), first, 0)
+        else {
+            panic!("the oldest block must be ready to connect");
+        };
+        assert_eq!(batch.rest.len(), batch_len - 1);
+        assert_eq!(downloader.buffered_count(), 0);
+
+        let mut buffered = 0_usize;
+        let mut shed = 0_usize;
+        for height in batch_len + 1..=total {
+            let block = checked_block(&chain, height, &mined[height - 1]);
+            downloader.begin_validation(sender(height), block.position(), now, 0);
+            match downloader.buffer_checked_block(sender(height), block, 0) {
+                super::BufferCheckedOutcome::Buffered => buffered += 1,
+                super::BufferCheckedOutcome::ShedForBufferCap => shed += 1,
+                other => panic!("unexpected outcome at height {height}: {other:?}"),
+            }
+        }
+        assert_eq!((buffered, shed), (4, 10));
+        assert_eq!(
+            downloader.buffered_and_connecting_bytes(),
+            crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX
+        );
+        assert!(
+            downloader
+                .assign_blocks(&chain, &candidates, None, now)
+                .is_empty()
+        );
+
+        let crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid {
+            first,
+            rest,
+            error,
+            connected_height,
+            tip_height,
+            unconnected_tail,
+        } = chain.connect_window_blocks(&batch.first, batch.rest)
+        else {
+            panic!("the second block must be invalid");
+        };
+        assert_eq!(error, crate::utxo::ConnectError::MissingInputs);
+        assert_eq!(unconnected_tail.len(), batch_len - 2);
+        let (prefix, culprit) = downloader.finish_connect_buffered_invalid(
+            first,
+            rest,
+            connected_height,
+            tip_height,
+            unconnected_tail,
+        );
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(culprit, sender(2));
+        assert_eq!(downloader.buffered_count(), batch_len - 2 + buffered);
+        assert!(downloader.buffered_bytes() <= crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX);
+        assert_eq!(
+            downloader.buffered_and_connecting_bytes(),
+            downloader.buffered_bytes()
+        );
+    }
+
+    #[test]
+    fn shed_in_flight_frees_the_slot_for_a_new_request() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mined = mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 3, 0);
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let now = std::time::Instant::now();
+        let peer = crate::p2p_bounds::PeerId::new(1);
+        let _ = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        for (height, left) in [(2, vec![1, 3]), (3, vec![1]), (1, vec![])] {
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            downloader.shed_in_flight(peer, position, now, 0);
+            assert_eq!(downloader.peer_in_flight_heights(peer), left);
+        }
+        let retry = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(downloader.peer_in_flight_heights(peer), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn invalid_oldest_block_returns_the_rest_of_its_batch_to_the_buffer() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mut mined = vec![mine_block_with_invalid_spend(
+            crate::chainparams::Network::Regtest.genesis(),
+            1,
+        )];
+        mined.extend(mine_regtest_blocks(mined[0].header, 2, 2, 0));
+        extend_chain(&mut chain, &mined);
+
+        let mut downloader = super::BlockDownloader::new();
+        let now = std::time::Instant::now();
+        let peer = crate::p2p_bounds::PeerId::new(1);
+        let _ = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        for height in 2..=3 {
+            let block = checked_block(&chain, height, &mined[height - 1]);
+            assert!(matches!(
+                downloader
+                    .accept_block(&mut chain, peer, block, now)
+                    .unwrap(),
+                AcceptOutcome::Buffered
+            ));
+        }
+        let bytes_before = downloader.buffered_bytes();
+        let first = checked_block(&chain, 1, &mined[0]);
+        downloader.begin_validation(peer, first.position(), now, 0);
+        let super::BufferCheckedOutcome::ReadyToConnect(batch) =
+            downloader.buffer_checked_block(peer, first, 0)
+        else {
+            panic!("the oldest block must be ready to connect");
+        };
+        let crate::chain_owner::NodeConnectBlocksOutcome::OldestInvalid { error, unconnected } =
+            chain.connect_window_blocks(&batch.first, batch.rest)
+        else {
+            panic!("the oldest block must be invalid");
+        };
+        assert_eq!(error, crate::utxo::ConnectError::MissingInputs);
+        assert_eq!(chain.connected_height(), 0);
+        assert_eq!(
+            downloader.finish_connect_oldest_invalid(0, unconnected),
+            peer
+        );
+        assert_eq!(downloader.buffered_count(), 2);
+        assert_eq!(downloader.buffered_bytes(), bytes_before);
+        let retry = downloader.assign_blocks(&chain, &[candidate_unknown(1)], None, now);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(downloader.peer_in_flight_heights(peer), vec![1]);
+    }
+
+    #[test]
+    fn connect_window_blocks_keeps_flushed_steps_before_an_invalid_block() {
+        let mut chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            )),
+            crate::fixtures::CLOCK,
+            std::num::NonZeroUsize::new(64).unwrap(),
+        )
+        .unwrap();
+        let mut mined =
+            mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 5, 0);
+        mined.push(mine_block_with_invalid_spend(mined[4].header, 6));
+        mined.extend(mine_regtest_blocks(mined[5].header, 7, 2, 0));
+        extend_chain(&mut chain, &mined);
+
+        let peer = crate::p2p_bounds::PeerId::new(1);
+        let first = checked_block(&chain, 1, &mined[0]);
+        let rest = (2..=mined.len())
+            .map(|height| (checked_block(&chain, height, &mined[height - 1]), peer))
+            .collect();
+        let crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid {
+            first,
+            rest,
+            error,
+            connected_height,
+            tip_height,
+            unconnected_tail,
+        } = chain.connect_window_blocks(&first, rest)
+        else {
+            panic!("the sixth block must be invalid");
+        };
+        assert_eq!(error, crate::utxo::ConnectError::MissingInputs);
+        let heights: Vec<usize> = std::iter::once(&first)
+            .chain(&rest)
+            .map(|block| block.height().get())
+            .collect();
+        assert_eq!(heights, vec![1, 2, 3, 4, 5]);
+        assert_eq!(connected_height, 5);
+        assert_eq!(chain.connected_height(), 5);
+        assert_eq!(tip_height, 8);
+        let tail: Vec<usize> = unconnected_tail
+            .iter()
+            .map(|(block, _)| block.height().get())
+            .collect();
+        assert_eq!(tail, vec![7, 8]);
     }
 
     #[test]
@@ -1770,11 +2281,11 @@ mod tests {
         let b18 = checked_block(&chain, 18, &mined[17]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p2, b17, now).unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         assert!(matches!(
             downloader.accept_block(&mut chain, p2, b18, now).unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
 
         downloader.reorg(17, 0);
@@ -1853,7 +2364,7 @@ mod tests {
         let b2 = checked_block(&chain, 2, &mined[1]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p1, b2, t1).unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         assert_eq!(
             downloader.next_wake(),
@@ -1864,7 +2375,7 @@ mod tests {
         let b1 = checked_block(&chain, 1, &mined[0]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p1, b1, t2).unwrap(),
-            super::AcceptOutcome::Connected(_)
+            AcceptOutcome::Connected(_)
         ));
         assert_eq!(
             downloader.next_wake(),
@@ -1924,7 +2435,7 @@ mod tests {
                 let blk = checked_block(&chain, height, &mined_window[height - 1]);
                 assert!(matches!(
                     downloader.accept_block(&mut chain, p2, blk, t0).unwrap(),
-                    super::AcceptOutcome::Buffered
+                    AcceptOutcome::Buffered
                 ));
             }
             let _ = downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_tip], None, t0);
@@ -1977,7 +2488,7 @@ mod tests {
             downloader
                 .accept_block(&mut chain, p2, b1, t_stall)
                 .unwrap(),
-            super::AcceptOutcome::Connected(_)
+            AcceptOutcome::Connected(_)
         ));
         assert_eq!(
             downloader.stalling_timeout(),
@@ -1989,14 +2500,14 @@ mod tests {
             downloader
                 .accept_block(&mut chain, p2, b3, t_stall)
                 .unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         let b2 = checked_block(&chain, 2, &mined_window[1]);
         assert!(matches!(
             downloader
                 .accept_block(&mut chain, p2, b2, t_stall)
                 .unwrap(),
-            super::AcceptOutcome::Connected(_)
+            AcceptOutcome::Connected(_)
         ));
         assert_eq!(
             downloader.stalling_timeout(),
@@ -2009,7 +2520,7 @@ mod tests {
                 downloader
                     .accept_block(&mut chain, p2, blk, t_stall)
                     .unwrap(),
-                super::AcceptOutcome::Connected(_)
+                AcceptOutcome::Connected(_)
             ));
         }
         assert_eq!(chain.connected_height(), total);
@@ -2024,7 +2535,7 @@ mod tests {
                 downloader
                     .accept_block(&mut chain, p2, blk, t_stall)
                     .unwrap(),
-                super::AcceptOutcome::Connected(_)
+                AcceptOutcome::Connected(_)
             ));
         }
         assert_eq!(chain.connected_height(), total + 20);
@@ -2058,7 +2569,7 @@ mod tests {
         let b1 = checked_block(&chain, 1, &mined[0]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p1, b1, now).unwrap(),
-            super::AcceptOutcome::Connected(_)
+            AcceptOutcome::Connected(_)
         ));
         assert_eq!(chain.connected_height(), 1);
         assert_eq!(
@@ -2195,7 +2706,7 @@ mod tests {
         let pre_err = downloader
             .accept_block(&mut chain, p1, b1, now)
             .unwrap_err();
-        assert!(matches!(*pre_err, super::AcceptError::Storage(_)));
+        assert!(matches!(pre_err, AcceptError::Storage));
         assert_eq!(chain.connected_height(), 0);
         assert_eq!(downloader.peer_in_flight_heights(p1), vec![2, 3, 4]);
 
@@ -2206,7 +2717,7 @@ mod tests {
             downloader
                 .accept_block(&mut chain, p1, b1_retry, now)
                 .unwrap(),
-            super::AcceptOutcome::Connected(_)
+            AcceptOutcome::Connected(_)
         ));
         assert_eq!(chain.connected_height(), 1);
         assert_eq!(downloader.peer_in_flight_heights(p1), vec![2, 3, 4]);
@@ -2219,7 +2730,7 @@ mod tests {
         let post_err = downloader
             .accept_block(&mut chain, p1, b2, now)
             .unwrap_err();
-        assert!(matches!(*post_err, super::AcceptError::Storage(_)));
+        assert!(matches!(post_err, AcceptError::Storage));
         assert_eq!(chain.connected_height(), 2);
         assert_eq!(downloader.in_flight_count(), 0);
         assert_eq!(downloader.buffered_count(), 0);
@@ -2336,7 +2847,7 @@ mod tests {
                 let blk = checked_block(&chain, height, &mined[height - 1]);
                 assert!(matches!(
                     downloader.accept_block(&mut chain, p2, blk, t0).unwrap(),
-                    super::AcceptOutcome::Buffered
+                    AcceptOutcome::Buffered
                 ));
             }
             if downloader.buffered_bytes() < super::OUT_OF_ORDER_BUFFER_HIGH_WATER_BYTES {
@@ -2361,7 +2872,7 @@ mod tests {
         let b81 = checked_block(&chain, 81, &mined[80]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p2, b81, t0).unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         assert_eq!(
             downloader.buffered_bytes(),
@@ -2405,7 +2916,7 @@ mod tests {
         let b2 = checked_block(&chain, 2, &mined[1]);
         assert!(matches!(
             downloader.accept_block(&mut chain, p1, b2, t1).unwrap(),
-            super::AcceptOutcome::Buffered
+            AcceptOutcome::Buffered
         ));
         assert_eq!(downloader.active_stalling_peer(), Some(p1));
         assert_eq!(downloader.next_wake(), Some(stall_deadline));
