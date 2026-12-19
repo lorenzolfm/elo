@@ -703,14 +703,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn save(&mut self, dir: &std::path::Path) -> Result<(), std::io::Error> {
-        let encoded = self.encode();
-        write_encoded(dir, &encoded)?;
-        self.saved_generation = self.generation;
-        Ok(())
-    }
-
     pub fn is_dirty(&self) -> bool {
         self.generation != self.saved_generation
     }
@@ -3553,7 +3545,8 @@ mod tests {
         let mut rng = super::SystemAddrRng::from_seed(7);
         assert!(am.add(addr, 1, now, src, 0, now, &mut rng));
         assert!(am.good(addr, true, now));
-        am.save(&dir).unwrap();
+        let saved = am.snapshot_if_dirty().unwrap().write(&dir).unwrap();
+        am.mark_saved(saved);
         assert!(!am.is_dirty());
         assert!(path.exists());
         assert!(!dir.join(super::FILENAME_TMP).exists());
@@ -3608,7 +3601,7 @@ mod tests {
         std::fs::remove_dir(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(am.save(&dir).is_err());
+        assert!(am.snapshot().write(&dir).is_err());
     }
 
     #[test]

@@ -482,11 +482,13 @@ pub struct ConnectedPeer {
 }
 
 impl ConnectedPeer {
-    pub const fn peer(&self) -> PeerId {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) const fn peer(&self) -> PeerId {
         self.peer
     }
 
-    pub fn addr(&self) -> &crate::net::RemoteAddr {
+    #[cfg(test)]
+    pub(crate) fn addr(&self) -> &crate::net::RemoteAddr {
         &self.addr
     }
 
@@ -733,7 +735,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .map(|active| Self::to_connected_peer(peer, active))
     }
 
-    pub fn peers(&self) -> impl Iterator<Item = ConnectedPeer> + '_ {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn peers(&self) -> impl Iterator<Item = ConnectedPeer> + '_ {
         self.peers
             .iter()
             .map(|(&peer, active)| Self::to_connected_peer(peer, active))
