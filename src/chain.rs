@@ -3990,6 +3990,35 @@ impl ChainInner {
         ),
         ConnectBlocksError,
     > {
+        self.connect_blocks_indexed_inner(first, rest, false)
+    }
+
+    pub(crate) fn connect_blocks_indexed_up_to_flush(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        self.connect_blocks_indexed_inner(first, rest, true)
+    }
+
+    fn connect_blocks_indexed_inner(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+        stop_on_flush: bool,
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         let connected_before = self.utxo.height();
         let (first_connected, first_undo, first_rollback, first_work) = self
@@ -4006,33 +4035,39 @@ impl ChainInner {
         let mut rollbacks = Vec::with_capacity(1 + rest.len());
         rollbacks.push((first_rollback, first_work));
         let mut rest_connected = Vec::with_capacity(rest.len());
-        for (index, next) in rest.iter().enumerate() {
-            match self.connect_one(next) {
-                Ok((connected, raw_undo, batch_rollback, block_work)) => {
-                    if has_store {
-                        undos.push(raw_undo);
+        if !(stop_on_flush && self.utxo.needs_flush()) {
+            for (index, next) in rest.iter().enumerate() {
+                match self.connect_one(next) {
+                    Ok((connected, raw_undo, batch_rollback, block_work)) => {
+                        if has_store {
+                            undos.push(raw_undo);
+                        }
+                        rollbacks.push((batch_rollback, block_work));
+                        rest_connected.push(connected);
+                        if stop_on_flush && self.utxo.needs_flush() {
+                            break;
+                        }
                     }
-                    rollbacks.push((batch_rollback, block_work));
-                    rest_connected.push(connected);
-                }
-                Err(error) => {
-                    self.rollback_batch(rollbacks);
-                    assert_eq!(self.utxo.height(), connected_before);
-                    if let StoreState::Persistent(store) = &self.store {
-                        assert_eq!(
-                            self.utxo.next_out_num(),
-                            lock_header_store(store).staged_next_out_num()
-                        );
+                    Err(error) => {
+                        self.rollback_batch(rollbacks);
+                        assert_eq!(self.utxo.height(), connected_before);
+                        if let StoreState::Persistent(store) = &self.store {
+                            assert_eq!(
+                                self.utxo.next_out_num(),
+                                lock_header_store(store).staged_next_out_num()
+                            );
+                        }
+                        return Err(ConnectBlocksError::from_block(1 + index, error));
                     }
-                    return Err(ConnectBlocksError::from_block(1 + index, error));
                 }
             }
         }
+        let connected_rest_len = rest_connected.len();
         if let StoreState::Persistent(store) = &self.store {
-            assert_eq!(undos.len(), 1 + rest.len());
+            assert_eq!(undos.len(), 1 + connected_rest_len);
             let mut records = Vec::with_capacity(undos.len());
             for (block, undo) in std::iter::once(first)
-                .chain(rest.iter().copied())
+                .chain(rest[..connected_rest_len].iter().copied())
                 .zip(&undos)
             {
                 let tx_count = u32::try_from(block.transactions_count().get())
@@ -4050,7 +4085,12 @@ impl ChainInner {
                 assert_eq!(self.utxo.height() - connected_before, records.len());
                 assert_eq!(
                     self.utxo.best_block(),
-                    rest.last().copied().unwrap_or(first).position().hash()
+                    rest[..connected_rest_len]
+                        .last()
+                        .copied()
+                        .unwrap_or(first)
+                        .position()
+                        .hash()
                 );
                 match guard.stage_blocks(&records) {
                     Ok(()) => {
@@ -4068,7 +4108,7 @@ impl ChainInner {
             }
         }
         const { assert!(usize::BITS <= u64::BITS) };
-        let count = (1 + rest_connected.len()) as u64;
+        let count = (1 + connected_rest_len) as u64;
         let mut flushed = false;
         if self.utxo.needs_flush() {
             if let Err(error) = self.checkpoint_utxo() {
