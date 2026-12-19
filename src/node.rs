@@ -8673,7 +8673,7 @@ mod tests {
             assert!(scraped.contains("elo_peer_block_stall_disconnects_total 2\n"));
             assert_eq!(
                 node.downloader.stalling_timeout(),
-                std::time::Duration::from_secs(15)
+                std::time::Duration::from_secs(8)
             );
 
             let survivor = if reassigned_holder == id_fast {
