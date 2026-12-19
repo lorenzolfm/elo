@@ -150,6 +150,12 @@ impl NonNullOutPoint {
     pub(crate) fn outpoint(self) -> OutPoint {
         self.0
     }
+
+    pub(crate) fn hash_into(self, engine: &mut impl bitcoin_hashes::HashEngine) {
+        assert!(!self.0.is_null());
+        engine.input(self.0.txid.as_byte_array());
+        engine.input(&self.0.vout.to_le_bytes());
+    }
 }
 
 impl Encode for NonNullOutPoint {
@@ -290,7 +296,7 @@ pub(crate) enum CheckedOutput {
 }
 
 impl CheckedOutput {
-    pub(crate) fn hash_into<E: bitcoin_hashes::HashEngine>(&self, engine: &mut E) {
+    pub(crate) fn hash_into(&self, engine: &mut impl bitcoin_hashes::HashEngine) {
         match self {
             CheckedOutput::Spendable(output) => {
                 hash_amount(engine, output.value());
@@ -975,10 +981,7 @@ fn hash_prevouts(transaction: &CheckedRegularTransaction) -> [u8; 32] {
     assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
     for input in transaction.inputs() {
-        let outpoint = input.previous_output().outpoint();
-        assert!(!outpoint.is_null());
-        engine.input(outpoint.txid.as_byte_array());
-        engine.input(&outpoint.vout.to_le_bytes());
+        input.previous_output().hash_into(&mut engine);
     }
     assert_eq!(
         engine.n_bytes_hashed(),

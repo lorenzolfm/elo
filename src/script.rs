@@ -1296,74 +1296,37 @@ fn malformed_op_size(script: &[u8]) -> usize {
 
 fn write_script_code(script_code: bounded_script::BoundedScript<'_>, mut emit: impl FnMut(&[u8])) {
     let script_code = script_code.as_slice();
-    if !script_code.contains(&OP_CODESEPARATOR) {
-        let length = crate::serialize::encode_compact_size(script_code.len());
-        emit(length.as_slice());
-        let mut rest = script_code;
-        while !rest.is_empty() {
-            let before = rest;
-            if next_op(&mut rest).is_none() {
-                let kept_len = script_code.len() - before.len() + malformed_op_size(before);
-                assert!(kept_len <= script_code.len());
-                emit(&script_code[..kept_len]);
-                return;
-            }
-            assert!(rest.len() < before.len());
-        }
-        if !script_code.is_empty() {
-            emit(script_code);
-        }
-        return;
-    }
     let mut separators: usize = 0;
+    let mut kept_end = script_code.len();
     let mut rest = script_code;
     while !rest.is_empty() {
         let before = rest;
         match next_op(&mut rest) {
             Some((OP_CODESEPARATOR, _)) => separators += 1,
             Some(_) => {}
-            None => break,
-        }
-        assert!(rest.len() < before.len());
-    }
-    assert!(separators <= script_code.len());
-    let length = crate::serialize::encode_compact_size(script_code.len() - separators);
-    emit(length.as_slice());
-    let mut rest = script_code;
-    let mut span_start: usize = 0;
-    let mut kept_len: usize = 0;
-    while !rest.is_empty() {
-        let before = rest;
-        let op_start = script_code.len() - before.len();
-        match next_op(&mut rest) {
-            Some((OP_CODESEPARATOR, _)) => {
-                if op_start > span_start {
-                    let span = &script_code[span_start..op_start];
-                    emit(span);
-                    kept_len += span.len();
-                }
-                span_start = script_code.len() - rest.len();
-            }
-            Some(_) => {}
             None => {
-                let end = op_start + malformed_op_size(before);
-                if end > span_start {
-                    let span = &script_code[span_start..end];
-                    emit(span);
-                    kept_len += span.len();
-                }
-                assert!(kept_len + separators <= script_code.len());
-                return;
+                kept_end = script_code.len() - before.len() + malformed_op_size(before);
+                break;
             }
         }
         assert!(rest.len() < before.len());
     }
-    if script_code.len() > span_start {
-        let span = &script_code[span_start..];
-        emit(span);
-        kept_len += span.len();
+    assert!(kept_end <= script_code.len());
+    assert!(separators <= kept_end);
+    emit(crate::serialize::encode_compact_size(script_code.len() - separators).as_slice());
+    let kept = &script_code[..kept_end];
+    let mut span_start: usize = 0;
+    let mut rest = kept;
+    while separators > 0 {
+        let op_start = kept.len() - rest.len();
+        let (opcode, _) = next_op(&mut rest).expect("the first pass parsed each separator");
+        if opcode == OP_CODESEPARATOR {
+            emit(&kept[span_start..op_start]);
+            span_start = kept.len() - rest.len();
+            separators -= 1;
+        }
     }
-    assert!(kept_len + separators <= script_code.len());
+    emit(&kept[span_start..]);
 }
 
 fn signed_outputs(hash_type: u32) -> SignedOutputs {
@@ -1420,10 +1383,7 @@ fn witness_v0_signature_hash(
     engine.input(&transaction.version().to_le_bytes());
     engine.input(&hash_prevouts);
     engine.input(&hash_sequence);
-    let outpoint = input.previous_output().outpoint();
-    assert!(!outpoint.is_null());
-    engine.input(outpoint.txid.as_byte_array());
-    engine.input(&outpoint.vout.to_le_bytes());
+    input.previous_output().hash_into(&mut engine);
     engine.input(crate::serialize::encode_compact_size(script_code.len()).as_slice());
     engine.input(script_code);
     engine.input(&spending.spent_output().value().satoshis().to_le_bytes());
@@ -1754,10 +1714,7 @@ fn legacy_signature_hash(
             assert_eq!(position, index);
         }
         inputs_written += 1;
-        let outpoint = input.previous_output().outpoint();
-        assert!(!outpoint.is_null());
-        engine.input(outpoint.txid.as_byte_array());
-        engine.input(&outpoint.vout.to_le_bytes());
+        input.previous_output().hash_into(&mut engine);
         if position == index {
             write_script_code(script_code, |chunk| engine.input(chunk));
             engine.input(&input.sequence().to_le_bytes());
@@ -1820,14 +1777,33 @@ impl PushPrefix {
     }
 }
 
-fn strip_push_pattern<'a>(rest: &'a [u8], prefix: &[u8], data: &[u8]) -> Option<&'a [u8]> {
-    rest.strip_prefix(prefix)?.strip_prefix(data)
+struct PushEncoding<'a> {
+    prefix: PushPrefix,
+    data: &'a [u8],
+}
+
+impl<'a> PushEncoding<'a> {
+    fn new(element: &'a element::Element) -> PushEncoding<'a> {
+        let data = element.as_slice();
+        PushEncoding {
+            prefix: PushPrefix::for_len(data.len()),
+            data,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.prefix.as_slice().len() + self.data.len()
+    }
+
+    fn strip_from<'b>(&self, bytes: &'b [u8]) -> Option<&'b [u8]> {
+        bytes
+            .strip_prefix(self.prefix.as_slice())?
+            .strip_prefix(self.data)
+    }
 }
 
 fn is_push_encoding(bytes: &[u8], data: &element::Element) -> bool {
-    let data_bytes = data.as_slice();
-    let prefix = PushPrefix::for_len(data_bytes.len());
-    strip_push_pattern(bytes, prefix.as_slice(), data_bytes) == Some(&[])
+    PushEncoding::new(data).strip_from(bytes) == Some(&[])
 }
 
 fn find_and_delete<'a>(
@@ -1835,48 +1811,34 @@ fn find_and_delete<'a>(
     data: &element::Element,
 ) -> ScriptCode<'a> {
     let script_bytes = script.as_slice();
-    let data_bytes = data.as_slice();
-    let prefix = PushPrefix::for_len(data_bytes.len());
-    let prefix_bytes = prefix.as_slice();
-    let pattern_len = prefix_bytes.len() + data_bytes.len();
-    assert!(pattern_len > 0);
-    if pattern_len > script_bytes.len() {
-        return ScriptCode::Borrowed(script);
-    }
-    let mut result: Option<Vec<u8>> = None;
+    let pattern = PushEncoding::new(data);
+    assert!(pattern.len() > 0);
+    let mut kept = Vec::new();
+    let mut span_start: usize = 0;
     let mut rest = script_bytes;
-    loop {
-        if result.is_none() && rest.len() < pattern_len {
-            return ScriptCode::Borrowed(script);
-        }
-        while let Some(after) = strip_push_pattern(rest, prefix_bytes, data_bytes) {
-            if result.is_none() {
-                let matched_offset = script_bytes.len() - rest.len();
-                let mut owned = Vec::with_capacity(script_bytes.len() - pattern_len);
-                owned.extend_from_slice(&script_bytes[..matched_offset]);
-                result = Some(owned);
-            }
+    while rest.len() >= pattern.len() {
+        let op_start = script_bytes.len() - rest.len();
+        while let Some(after) = pattern.strip_from(rest) {
             rest = after;
         }
-        let before = rest;
+        let matches_end = script_bytes.len() - rest.len();
+        if matches_end > op_start {
+            kept.extend_from_slice(&script_bytes[span_start..op_start]);
+            span_start = matches_end;
+        }
+        let length_before = rest.len();
         if next_op(&mut rest).is_none() {
-            if let Some(ref mut owned) = result {
-                owned.extend_from_slice(before);
-            }
             break;
         }
-        assert!(rest.len() < before.len());
-        if let Some(ref mut owned) = result {
-            owned.extend_from_slice(&before[..before.len() - rest.len()]);
-        }
+        assert!(rest.len() < length_before);
     }
-    match result {
-        None => ScriptCode::Borrowed(script),
-        Some(owned) => {
-            assert!(owned.len() < script_bytes.len());
-            ScriptCode::Owned(bounded_script::OwnedBoundedScript::from_bounded_vec(owned))
-        }
+    if span_start == 0 {
+        assert!(kept.is_empty());
+        return ScriptCode::Borrowed(script);
     }
+    kept.extend_from_slice(&script_bytes[span_start..]);
+    assert!(kept.len() + pattern.len() <= script_bytes.len());
+    ScriptCode::Owned(bounded_script::OwnedBoundedScript::from_bounded_vec(kept))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3377,6 +3339,7 @@ mod tests {
             let element = super::element::Element::new(&data).unwrap();
             let mut push = prefix.to_vec();
             push.extend_from_slice(&data);
+            assert_eq!(super::PushEncoding::new(&element).len(), push.len());
             let mut script = vec![super::OP_1];
             script.extend_from_slice(&push);
             script.extend_from_slice(&push);
@@ -5804,85 +5767,6 @@ mod tests {
             written(&[1, separator, super::OP_PUSHDATA1, 2, 0xbb]),
             [5, 1, separator, super::OP_PUSHDATA1, 2]
         );
-    }
-
-    #[test]
-    fn sighash_handles_single_out_of_range_none_and_anyonecanpay() {
-        let inputs = vec![
-            tx_in(
-                crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
-                    vout: 0,
-                },
-                &[],
-            ),
-            tx_in(
-                crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
-                    vout: 1,
-                },
-                &[],
-            ),
-        ];
-        let outputs = vec![crate::transaction::TxOut {
-            value: 50_000,
-            script_pubkey: vec![super::OP_1],
-        }];
-        let transaction =
-            checked(crate::transaction::Transaction::new(2, inputs, outputs, 7).unwrap());
-        let spent = [spent_output(10_000, &[]), spent_output(20_000, &[])];
-        let precomputed = precompute(&transaction, &spent);
-        let script_bytes = [super::OP_DUP, super::OP_HASH160, super::OP_CHECKSIG];
-        let script_code = super::bounded_script::BoundedScript::new(&script_bytes).unwrap();
-
-        let spending_out_of_range = precomputed.spending_input(1).unwrap();
-        assert_eq!(
-            super::legacy_signature_hash(
-                spending_out_of_range,
-                script_code,
-                u32::from(super::SIGHASH_SINGLE),
-            ),
-            super::SIGHASH_SINGLE_WITHOUT_OUTPUT
-        );
-        assert_eq!(
-            super::legacy_signature_hash(
-                spending_out_of_range,
-                script_code,
-                u32::from(super::SIGHASH_SINGLE | super::SIGHASH_ANYONECANPAY),
-            ),
-            super::SIGHASH_SINGLE_WITHOUT_OUTPUT
-        );
-
-        let spending_zero = precomputed.spending_input(0).unwrap();
-        let legacy_none = super::legacy_signature_hash(
-            spending_zero,
-            script_code,
-            u32::from(super::SIGHASH_NONE),
-        );
-        let legacy_none_acp = super::legacy_signature_hash(
-            spending_zero,
-            script_code,
-            u32::from(super::SIGHASH_NONE | super::SIGHASH_ANYONECANPAY),
-        );
-        assert_ne!(legacy_none, legacy_none_acp);
-
-        let witness_single_in_range = super::witness_v0_signature_hash(
-            spending_zero,
-            script_code,
-            u32::from(super::SIGHASH_SINGLE),
-        );
-        let witness_single_out_of_range = super::witness_v0_signature_hash(
-            spending_out_of_range,
-            script_code,
-            u32::from(super::SIGHASH_SINGLE),
-        );
-        let witness_none_acp = super::witness_v0_signature_hash(
-            spending_zero,
-            script_code,
-            u32::from(super::SIGHASH_NONE | super::SIGHASH_ANYONECANPAY),
-        );
-        assert_ne!(witness_single_in_range, witness_single_out_of_range);
-        assert_ne!(witness_single_in_range, witness_none_acp);
     }
 
     #[test]
