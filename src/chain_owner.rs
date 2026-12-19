@@ -203,6 +203,23 @@ enum ChainCommand {
             Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
         >,
     },
+    UtxoStats {
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>,
+        >,
+    },
+    TxposHeight {
+        reply: tokio::sync::oneshot::Sender<Option<usize>>,
+    },
+    TxidHeight {
+        reply: tokio::sync::oneshot::Sender<Option<usize>>,
+    },
+    ReadTransactionByTxid {
+        txid: [u8; 32],
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+        >,
+    },
     ReadFilterByHash {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
@@ -359,6 +376,20 @@ impl ChainOwner {
         Ok(Self::with_handle(cmd_tx, snapshot_rx, join))
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
+        let mut inner = chain.into_inner();
+        let initial = inner.snapshot();
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
+        inner.attach_snapshot_sender(snapshot_tx);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+        let join = std::thread::Builder::new()
+            .name(String::from(CHAIN_THREAD_NAME))
+            .spawn(move || owner_loop(inner, cmd_rx))
+            .expect("spawn test chain thread");
+        Self::with_handle(cmd_tx, snapshot_rx, join)
+    }
+
     fn with_handle(
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
@@ -460,6 +491,36 @@ impl ChainOwner {
 
     pub async fn shutdown_without_flush(self) -> Result<(), ChainShutdownError> {
         self.shutdown_inner(false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_without_flush_blocking(self) -> Result<(), ChainShutdownError> {
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let mut command = ChainCommand::Shutdown {
+            flush: false,
+            reply,
+        };
+        let sent = loop {
+            match self.tx.try_send(command) {
+                Ok(()) => break true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(unsent)) => {
+                    command = unsent;
+                    std::thread::yield_now();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break false,
+            }
+        };
+        drop(self.tx);
+        self.join
+            .join()
+            .map_err(|_| ChainShutdownError::ThreadPanicked)?;
+        if !sent {
+            return Err(ChainShutdownError::ChannelClosed);
+        }
+        result
+            .try_recv()
+            .map_err(|_| ChainShutdownError::ChannelClosed)?
+            .map_err(ChainShutdownError::Storage)
     }
 
     async fn shutdown_inner(self, flush: bool) -> Result<(), ChainShutdownError> {
@@ -564,6 +625,32 @@ impl ChainHandle {
     ) -> Result<Result<Option<crate::index::StoredFilter>, crate::index::IndexError>, ChainCallError>
     {
         self.call(|reply| ChainCommand::ReadBlockFilter { height, reply })
+            .await
+    }
+
+    pub async fn utxo_stats(
+        &self,
+    ) -> Result<Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::UtxoStats { reply }).await
+    }
+
+    pub async fn txpos_height(&self) -> Result<Option<usize>, ChainCallError> {
+        self.call(|reply| ChainCommand::TxposHeight { reply }).await
+    }
+
+    pub async fn txid_height(&self) -> Result<Option<usize>, ChainCallError> {
+        self.call(|reply| ChainCommand::TxidHeight { reply }).await
+    }
+
+    pub async fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<
+        Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ReadTransactionByTxid { txid, reply })
             .await
     }
 
@@ -860,6 +947,22 @@ fn owner_loop(
             }
             ChainCommand::ReadBlockFilter { height, reply } => {
                 let _ = reply.send(inner.read_block_filter(height));
+            }
+            ChainCommand::UtxoStats { reply } => {
+                let _ = reply.send(inner.utxo_stats());
+            }
+            ChainCommand::TxposHeight { reply } => {
+                let _ = reply.send(inner.txpos_height());
+            }
+            ChainCommand::TxidHeight { reply } => {
+                let _ = reply.send(inner.txid_height());
+            }
+            ChainCommand::ReadTransactionByTxid { txid, reply } => {
+                let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+                let result = inner
+                    .lookup_transaction(hash)
+                    .map(|found| found.map(|(stored, _)| stored));
+                let _ = reply.send(result);
             }
             ChainCommand::ReadFilterByHash { hash, reply } => {
                 let _ = reply.send(inner.read_filter_by_hash(hash));
@@ -1208,6 +1311,98 @@ fn owner_loop(
                 let _ = reply.send(result);
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) struct TestChain {
+        owner: Option<super::ChainOwner>,
+        pub(crate) handle: super::ChainHandle,
+    }
+
+    impl TestChain {
+        pub(crate) fn from_chain(chain: crate::chain::Chain) -> Self {
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            Self {
+                owner: Some(owner),
+                handle,
+            }
+        }
+
+        pub(crate) fn new(network: crate::chainparams::Network) -> Self {
+            Self::from_chain(crate::chain::Chain::new(network))
+        }
+
+        pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        pub(crate) fn extend(&self, headers: &[crate::block::BlockHeader]) {
+            self.extend_at(headers, crate::fixtures::CLOCK);
+        }
+
+        pub(crate) fn extend_at(&self, headers: &[crate::block::BlockHeader], clock: u64) {
+            self.block_on(
+                self.handle
+                    .extend_headers(crate::fixtures::headers_batch(headers), clock),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        pub(crate) fn connect_range(&self, start_height: usize, blocks: &[crate::block::Block]) {
+            self.block_on(self.handle.connect_range(start_height, blocks));
+        }
+
+        pub(crate) fn read_block_filter(
+            &self,
+            height: usize,
+        ) -> Option<crate::index::StoredFilter> {
+            self.block_on(self.handle.read_block_filter(height))
+                .unwrap()
+                .unwrap()
+        }
+
+        pub(crate) fn flush(&self) {
+            self.block_on(self.handle.flush()).unwrap().unwrap();
+        }
+    }
+
+    impl Drop for TestChain {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.take() {
+                let stopped = owner.shutdown_without_flush_blocking();
+                if !std::thread::panicking() {
+                    stopped.unwrap();
+                }
+            }
+        }
+    }
+
+    impl super::ChainHandle {
+        pub(crate) async fn connect_range(
+            &self,
+            start_height: usize,
+            blocks: &[crate::block::Block],
+        ) {
+            let mut checked = std::collections::VecDeque::with_capacity(blocks.len());
+            for (offset, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(start_height + offset).unwrap();
+                let position = self.block_position(height).await.unwrap().unwrap();
+                let mut raw = Vec::new();
+                crate::serialize::Encode::encode(block, &mut raw);
+                checked.push_back(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
+            }
+            let first = checked.pop_front().unwrap();
+            self.connect_blocks(first, checked.into())
+                .await
+                .unwrap()
+                .unwrap();
         }
     }
 }
@@ -2250,7 +2445,7 @@ mod tests {
                     .unwrap();
             }
 
-            runner.run_all_to_height(2).await;
+            runner.run_all_to_height(index_config, 2).await;
 
             let snapshot = handle.snapshot();
             assert_eq!(snapshot.indexes.blockfilter, Some(2));

@@ -2920,30 +2920,37 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let chain = elo::chain::Chain::open_async(
+            let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
                 elo::chainparams::Network::Regtest,
                 network_dir.clone(),
                 super::clock(),
+                elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
                 elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                     .unwrap(),
             )
             .await
             .unwrap();
-            let _metrics = elo::metrics::Metrics::new(&chain);
+            let metrics = elo::metrics::Metrics::from_handle(&chain);
+            drop(metrics);
             drop(chain);
+            owner.shutdown().await.unwrap();
+
+            let (reopened_owner, reopened) = elo::chain::ChainOwner::open_with_nursery_bytes(
+                elo::chainparams::Network::Regtest,
+                network_dir.clone(),
+                super::clock(),
+                elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            let metrics = elo::metrics::Metrics::from_handle(&reopened);
+            drop(metrics);
+            drop(reopened);
+            reopened_owner.shutdown_without_flush().await.unwrap();
         });
         runtime.shutdown_timeout(std::time::Duration::from_secs(5));
-
-        let reopened = elo::chain::Chain::open(
-            elo::chainparams::Network::Regtest,
-            &network_dir,
-            super::clock(),
-            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        let _metrics = elo::metrics::Metrics::new(&reopened);
-        drop(reopened);
 
         let code = super::stop(super::Signal::Terminate);
         assert_eq!(

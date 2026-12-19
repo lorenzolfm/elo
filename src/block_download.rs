@@ -75,6 +75,7 @@ impl ConnectedBatch {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum AcceptOutcome {
     Buffered,
@@ -82,9 +83,18 @@ pub(crate) enum AcceptOutcome {
     Connected(ConnectedBatch),
 }
 
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) enum AcceptError {
+    #[expect(
+        dead_code,
+        reason = "retained for Debug diagnostics in block_download unit tests"
+    )]
     Storage(crate::storage::StorageError),
+    #[expect(
+        dead_code,
+        reason = "retained for Debug diagnostics in block_download unit tests"
+    )]
     OldestInvalid(crate::utxo::ConnectError),
     BufferedInvalid {
         culprit: crate::p2p_bounds::PeerId,
@@ -427,20 +437,6 @@ impl BlockDownloader {
                 .buffered_bytes
                 .saturating_add(window.connecting_bytes)
         })
-    }
-
-    pub(crate) fn match_block(
-        &self,
-        chain: &impl crate::chain::ChainAccess,
-        peer: crate::p2p_bounds::PeerId,
-        header: crate::block::BlockHeader,
-    ) -> Option<crate::block::MatchedHeader> {
-        let matched = self.match_block_local(peer, header, chain.connected_height())?;
-        assert_eq!(
-            chain.block_position(matched.position().height()),
-            Some(matched.position())
-        );
-        Some(matched)
     }
 
     pub(crate) fn match_block_local(
@@ -918,6 +914,7 @@ impl BlockDownloader {
         self.assert_invariants(connected_after);
     }
 
+    #[cfg(test)]
     pub(crate) fn assign_blocks(
         &mut self,
         chain: &impl crate::chain::ChainAccess,
@@ -1060,6 +1057,7 @@ impl BlockDownloader {
         requests
     }
 
+    #[cfg(test)]
     pub(crate) fn accept_block(
         &mut self,
         chain: &mut impl crate::chain::ChainAccess,
@@ -1421,6 +1419,7 @@ impl BlockDownloader {
         tick
     }
 
+    #[cfg(test)]
     fn recover_slot_zero_after_error(&mut self, connected_before: usize, connected_after: usize) {
         if connected_after != connected_before {
             assert!(connected_after > connected_before);
@@ -1544,6 +1543,7 @@ impl BlockDownloader {
         len
     }
 
+    #[cfg(test)]
     fn consume_connected_prefix(
         &mut self,
         first_connected: crate::utxo::ConnectedBlock,

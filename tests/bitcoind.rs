@@ -1495,15 +1495,25 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
         .unwrap()
         .as_secs();
     let regtest_dir = datadir.0.join("regtest");
-    let chain = elo::chain::Chain::open(
-        elo::chainparams::Network::Regtest,
-        &regtest_dir,
-        now,
-        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    let stats = chain.utxo_stats().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let stats = runtime.block_on(async {
+        let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
+            elo::chainparams::Network::Regtest,
+            regtest_dir,
+            now,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let stats = chain.utxo_stats().await.unwrap().unwrap();
+        drop(chain);
+        owner.shutdown_without_flush().await.unwrap();
+        stats
+    });
     assert_eq!(stats.height(), expected_height);
     assert_eq!(hash_hex(stats.best_block()), expected_bestblock);
     assert_eq!(stats.transactions(), expected_transactions);
@@ -1768,15 +1778,26 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let persisted = elo::chain::Chain::open(
-        elo::chainparams::Network::Regtest,
-        &datadir.0.join("regtest"),
-        now,
-        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(persisted.utxo_stats().unwrap().height(), 5);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let persisted_height = runtime.block_on(async {
+        let (owner, persisted) = elo::chain::ChainOwner::open_with_nursery_bytes(
+            elo::chainparams::Network::Regtest,
+            datadir.0.join("regtest"),
+            now,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let height = persisted.utxo_stats().await.unwrap().unwrap().height();
+        drop(persisted);
+        owner.shutdown_without_flush().await.unwrap();
+        height
+    });
+    assert_eq!(persisted_height, 5);
 }
 
 #[test]
@@ -2249,42 +2270,53 @@ fn blockfilterindex_matches_bitcoind_getblockfilter_across_spends_restart_and_re
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let chain = elo::chain::Chain::open(
-        elo::chainparams::Network::Regtest,
-        &datadir.0.join("regtest"),
-        now,
-        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(chain.filter_height(), Some(106));
-    for height in 0..=106 {
-        let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
-        let block_hash = block_hash.trim_end();
-        let rpc_filter = bitcoind.cli(&["getblockfilter", block_hash, "basic"]);
-        let expected_filter = string_field(&rpc_filter, "filter");
-        let expected_header = string_field(&rpc_filter, "header");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
+            elo::chainparams::Network::Regtest,
+            datadir.0.join("regtest"),
+            now,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chain.filter_height().await.unwrap(), Some(106));
+        for height in 0..=106 {
+            let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+            let block_hash = block_hash.trim_end();
+            let rpc_filter = bitcoind.cli(&["getblockfilter", block_hash, "basic"]);
+            let expected_filter = string_field(&rpc_filter, "filter");
+            let expected_header = string_field(&rpc_filter, "header");
 
-        let stored = chain
-            .read_block_filter(height)
-            .unwrap()
-            .unwrap_or_else(|| panic!("missing filter at height {height}"));
-        assert_eq!(
-            stored.block_hash_display().to_string(),
-            block_hash,
-            "height {height}"
-        );
-        assert_eq!(
-            hex_bytes(stored.bytes()),
-            expected_filter,
-            "filter mismatch at height {height}"
-        );
-        assert_eq!(
-            stored.filter_header_display().to_string(),
-            expected_header,
-            "filter header mismatch at height {height}"
-        );
-    }
+            let stored = chain
+                .read_block_filter(height)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing filter at height {height}"));
+            assert_eq!(
+                stored.block_hash_display().to_string(),
+                block_hash,
+                "height {height}"
+            );
+            assert_eq!(
+                hex_bytes(stored.bytes()),
+                expected_filter,
+                "filter mismatch at height {height}"
+            );
+            assert_eq!(
+                stored.filter_header_display().to_string(),
+                expected_header,
+                "filter header mismatch at height {height}"
+            );
+        }
+        drop(chain);
+        owner.shutdown_without_flush().await.unwrap();
+    });
 }
 
 fn array_strings<'a>(object: &'a str, field: &str) -> Vec<&'a str> {
@@ -2547,64 +2579,83 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let chain = elo::chain::Chain::open(
-        elo::chainparams::Network::Regtest,
-        &datadir.0.join("regtest"),
-        now,
-        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(chain.txpos_height(), Some(106));
-    assert_eq!(chain.txid_height(), Some(106));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
+            elo::chainparams::Network::Regtest,
+            datadir.0.join("regtest"),
+            now,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(chain.txpos_height().await.unwrap(), Some(106));
+        assert_eq!(chain.txid_height().await.unwrap(), Some(106));
 
-    for height in 0..=106 {
-        let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
-        let block_hash = block_hash.trim_end();
-        let block_json = bitcoind.cli(&["getblock", block_hash, "1"]);
-        let txids = array_strings(&block_json, "tx");
-        assert!(!txids.is_empty(), "empty tx list at height {height}");
-        for txid_hex in txids {
-            let txid = display_hex_to_bytes(txid_hex);
-            let stored = chain
-                .read_transaction_by_txid(txid)
-                .unwrap()
-                .unwrap_or_else(|| panic!("missing tx {txid_hex} at height {height}"));
-            assert_eq!(stored.block_height(), height, "tx {txid_hex}");
-            assert_eq!(
-                stored.block_hash_display().to_string(),
-                block_hash,
-                "height {height} tx {txid_hex}"
-            );
-            if height == 0 {
-                let raw_genesis = bitcoind.cli(&["getblock", block_hash, "0"]);
-                let raw_genesis = raw_genesis.trim_end();
-                assert!(
-                    raw_genesis.ends_with(&hex_bytes(stored.bytes())),
-                    "genesis tx bytes mismatch"
-                );
-            } else {
-                let expected_raw = bitcoind.cli(&["getrawtransaction", txid_hex, "false"]);
-                let expected_raw = expected_raw.trim_end();
+        for height in 0..=106 {
+            let block_hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+            let block_hash = block_hash.trim_end();
+            let block_json = bitcoind.cli(&["getblock", block_hash, "1"]);
+            let txids = array_strings(&block_json, "tx");
+            assert!(!txids.is_empty(), "empty tx list at height {height}");
+            for txid_hex in txids {
+                let txid = display_hex_to_bytes(txid_hex);
+                let stored = chain
+                    .read_transaction_by_txid(txid)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("missing tx {txid_hex} at height {height}"));
+                assert_eq!(stored.block_height(), height, "tx {txid_hex}");
                 assert_eq!(
-                    hex_bytes(stored.bytes()),
-                    expected_raw,
-                    "raw tx mismatch at height {height} tx {txid_hex}"
+                    stored.block_hash_display().to_string(),
+                    block_hash,
+                    "height {height} tx {txid_hex}"
                 );
+                if height == 0 {
+                    let raw_genesis = bitcoind.cli(&["getblock", block_hash, "0"]);
+                    let raw_genesis = raw_genesis.trim_end();
+                    assert!(
+                        raw_genesis.ends_with(&hex_bytes(stored.bytes())),
+                        "genesis tx bytes mismatch"
+                    );
+                } else {
+                    let expected_raw = bitcoind.cli(&["getrawtransaction", txid_hex, "false"]);
+                    let expected_raw = expected_raw.trim_end();
+                    assert_eq!(
+                        hex_bytes(stored.bytes()),
+                        expected_raw,
+                        "raw tx mismatch at height {height} tx {txid_hex}"
+                    );
+                }
             }
         }
-    }
-
-    for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
+        for stale_txid in stale_104_txids.iter().chain(stale_105_txids.iter()) {
+            assert_eq!(
+                chain
+                    .read_transaction_by_txid(display_hex_to_bytes(stale_txid))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                None,
+                "stale tx {stale_txid} should be unwound after reorg"
+            );
+        }
         assert_eq!(
             chain
-                .read_transaction_by_txid(display_hex_to_bytes(stale_txid))
+                .read_transaction_by_txid([0xaa; 32])
+                .await
+                .unwrap()
                 .unwrap(),
-            None,
-            "stale tx {stale_txid} should be unwound after reorg"
+            None
         );
-    }
-    assert_eq!(chain.read_transaction_by_txid([0xaa; 32]).unwrap(), None);
+        drop(chain);
+        owner.shutdown_without_flush().await.unwrap();
+    });
 }
 
 fn bytes_to_display_hex(bytes: &[u8; 32]) -> String {
@@ -5217,7 +5268,7 @@ fn assert_stdout_failure_preserves_format(version: u32) {
         .build()
         .unwrap();
     let result = runtime.block_on(
-        elo::chain::Chain::open_async_with_nursery_bytes_and_progress(
+        elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
             network,
             regtest_dir.clone(),
             std::time::SystemTime::now()
@@ -5232,7 +5283,7 @@ fn assert_stdout_failure_preserves_format(version: u32) {
     );
     assert!(matches!(
         result,
-        Err(elo::chain::OpenProgressError::Progress(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
+        Err(elo::chain::OpenChainProgressError::Progress(error)) if error.kind() == std::io::ErrorKind::BrokenPipe
     ));
     let sb_after = std::fs::read(regtest_dir.join("superblock")).unwrap();
     assert_eq!(
@@ -5864,21 +5915,38 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let chain = elo::chain::Chain::open(
-        elo::chainparams::Network::Regtest,
-        &regtest_dir,
-        clock,
-        elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-            .unwrap(),
-    )
-    .expect("open migrated regtest store");
-    assert_eq!(chain.txpos_height(), Some((FIXTURE_HEIGHT + 5) as usize));
-    assert_eq!(chain.txid_height(), Some((FIXTURE_HEIGHT + 5) as usize));
-    let stored_tx = chain
-        .read_transaction_by_txid(display_hex_to_bytes(FIXTURE_TX2_TXID))
-        .unwrap()
-        .expect("tx2 present in txindex after format 4 migration");
-    assert_eq!(stored_tx.block_height(), 104);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
+            elo::chainparams::Network::Regtest,
+            regtest_dir,
+            clock,
+            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
+                .unwrap(),
+        )
+        .await
+        .expect("open migrated regtest store");
+        assert_eq!(
+            chain.txpos_height().await.unwrap(),
+            Some((FIXTURE_HEIGHT + 5) as usize)
+        );
+        assert_eq!(
+            chain.txid_height().await.unwrap(),
+            Some((FIXTURE_HEIGHT + 5) as usize)
+        );
+        let stored_tx = chain
+            .read_transaction_by_txid(display_hex_to_bytes(FIXTURE_TX2_TXID))
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("tx2 present in txindex after format 4 migration");
+        assert_eq!(stored_tx.block_height(), 104);
+        drop(chain);
+        owner.shutdown_without_flush().await.unwrap();
+    });
 }
 
 #[test]
