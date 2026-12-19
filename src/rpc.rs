@@ -1934,7 +1934,6 @@ fn indexed_transaction_json(
         Verbosity::Hex => crate::json::Value::String(hex_lower(bytes)),
         Verbosity::Json => transaction_json(
             &indexed.transaction,
-            indexed.stored.txid,
             bytes,
             TransactionLocation {
                 source: TransactionSource::Indexed,
@@ -2050,11 +2049,11 @@ struct TransactionLocation {
 }
 
 fn transaction_json(
-    tx: &crate::transaction::Transaction,
-    txid: bitcoin_hashes::sha256d::Hash,
+    hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
     location: TransactionLocation,
 ) -> crate::json::Value {
+    let tx = hashed.transaction();
     let size = raw_tx.len();
     assert_eq!(tx.size_with_witness(), size);
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
@@ -2139,15 +2138,14 @@ fn transaction_json(
         confirmations,
     } = location;
     let block_time = u64::from(time);
-    let wtxid = if tx.has_witness() { tx.wtxid() } else { txid };
     let mut fields = vec![
         (
             String::from("txid"),
-            crate::json::Value::String(crate::chain::hash_display(txid).to_string()),
+            crate::json::Value::String(crate::chain::hash_display(hashed.txid()).to_string()),
         ),
         (
             String::from("hash"),
-            crate::json::Value::String(crate::chain::hash_display(wtxid).to_string()),
+            crate::json::Value::String(crate::chain::hash_display(hashed.wtxid()).to_string()),
         ),
         (
             String::from("version"),
@@ -2254,12 +2252,13 @@ fn execute_get_raw_transaction_bytes(
             )
             .expect("validated raw transaction span decodes");
             assert!(tx_input.is_empty());
+            let hashed = crate::transaction::HashedTransaction::new(tx);
+            assert_eq!(hashed.txid(), txid);
             let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
                 unreachable!("block_read_plan only returns connected blocks");
             };
             Ok(transaction_json(
-                &tx,
-                txid,
+                &hashed,
                 raw_tx,
                 TransactionLocation {
                     source: TransactionSource::Explicit,
@@ -7388,8 +7387,7 @@ mod tests {
             &mut regular_raw,
         );
         let regular_json = super::transaction_json(
-            &regular_tx,
-            regular_tx.txid(),
+            &crate::transaction::HashedTransaction::new(regular_tx),
             &regular_raw,
             super::TransactionLocation {
                 source: super::TransactionSource::Indexed,
@@ -8231,8 +8229,7 @@ mod tests {
             )
             .unwrap();
             let expected_json = super::transaction_json(
-                tx,
-                txid,
+                &crate::transaction::HashedTransaction::new(tx.clone()),
                 &expected_raw,
                 super::TransactionLocation {
                     source: super::TransactionSource::Explicit,

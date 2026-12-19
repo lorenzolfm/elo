@@ -928,7 +928,62 @@ pub(crate) mod fuzz {
         crate::chainparams::Network::Regtest,
     ];
 
+    fn assert_raw_scan_matches_decode(data: &[u8]) {
+        let mut input = data;
+        if super::BlockHeader::decode(&mut input).is_err() {
+            return;
+        }
+        let Ok(count) = crate::serialize::read_compact_size(&mut input) else {
+            return;
+        };
+        for _ in 0..count {
+            let start = input;
+            let mut scan_input = start;
+            let scanned = crate::transaction::scan_raw(&mut scan_input);
+            let decoded = crate::transaction::Transaction::decode(&mut input);
+            let (span, transaction) = match (scanned, decoded) {
+                (Ok(span), Ok(transaction)) => (span, transaction),
+                (scanned, decoded) => {
+                    assert_eq!(scanned.err(), decoded.err());
+                    return;
+                }
+            };
+            assert_eq!(scan_input, input);
+            assert_eq!(span.raw(), &start[..start.len() - input.len()]);
+            assert_eq!(span.txid(), transaction.txid());
+        }
+    }
+
+    fn assert_find_matches_decode_exact(data: &[u8]) {
+        let find = |target| super::Block::find_raw_transaction(data, target);
+        let missing = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        let Some(block) = super::Block::decode_exact(data) else {
+            assert_eq!(find(missing), Err(super::RawBlockTransactionError::Decode));
+            return;
+        };
+        let Some(transactions) = block.transactions else {
+            assert_eq!(find(missing), Err(super::RawBlockTransactionError::Empty));
+            return;
+        };
+        assert_eq!(find(missing), Ok(None));
+        let target = transactions
+            .rest
+            .last()
+            .unwrap_or(&transactions.first)
+            .txid();
+        let mut encoded = Vec::new();
+        transactions
+            .iter()
+            .find(|transaction| transaction.txid() == target)
+            .expect("the target is a txid of this block")
+            .encode(&mut encoded);
+        assert_eq!(find(target), Ok(Some(encoded.as_slice())));
+    }
+
     pub fn block(data: &[u8]) {
+        assert_raw_scan_matches_decode(data);
+        assert_find_matches_decode_exact(data);
+
         let mut input = data;
         let Ok(block) = super::Block::decode(&mut input) else {
             return;

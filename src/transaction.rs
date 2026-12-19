@@ -1300,6 +1300,7 @@ impl Transaction {
         bitcoin_hashes::sha256d::Hash::from_engine(engine)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
         self.wtxid_if_witness().unwrap_or_else(|| self.txid())
     }
@@ -1966,12 +1967,11 @@ impl<'a> RawTransactionSpan<'a> {
     }
 }
 
-fn skip_fixed<'a>(input: &mut &'a [u8], count: usize) -> Result<&'a [u8], crate::serialize::Error> {
-    let (bytes, rest) = input
-        .split_at_checked(count)
+fn skip_fixed(input: &mut &[u8], size: usize) -> Result<(), crate::serialize::Error> {
+    *input = input
+        .get(size..)
         .ok_or(crate::serialize::Error::UnexpectedEnd)?;
-    *input = rest;
-    Ok(bytes)
+    Ok(())
 }
 
 fn skip_inputs(input: &mut &[u8], count: usize) -> Result<(), crate::serialize::Error> {
@@ -3534,6 +3534,7 @@ mod tests {
         assert_eq!(span.txid(), decode(&valid_segwit).unwrap().txid());
 
         let invalid_cases = [
+            spend(0x02, &[0x00]),
             spend(0x02, &[0x01, 0x01, 0xaa]),
             spend(0x03, &[0x01, 0x01, 0xaa]),
             spend(super::WITNESS_FLAG, &[0x00]),
