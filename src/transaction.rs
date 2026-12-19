@@ -202,7 +202,7 @@ impl Encode for Amount {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SpendableScript(Vec<u8>);
+pub(crate) struct SpendableScript(std::sync::Arc<[u8]>);
 
 pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
     script_pubkey.first() != Some(&crate::script::OP_RETURN)
@@ -212,10 +212,15 @@ pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
 impl SpendableScript {
     pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
         if is_spendable_script(&script_pubkey) {
-            Ok(SpendableScript(script_pubkey))
+            Ok(SpendableScript(std::sync::Arc::from(script_pubkey)))
         } else {
             Err(UnspendableScript(script_pubkey))
         }
+    }
+
+    pub(crate) fn from_slice(script_pubkey: &[u8]) -> Option<SpendableScript> {
+        is_spendable_script(script_pubkey)
+            .then(|| SpendableScript(std::sync::Arc::from(script_pubkey)))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -2616,6 +2621,15 @@ mod tests {
             ])
             .is_err()
         );
+        let shared = super::SpendableScript::new(vec![0x76, 0xa9, 0x14, 0x88, 0xac]).unwrap();
+        let cloned = shared.clone();
+        assert!(std::ptr::eq(
+            shared.as_slice().as_ptr(),
+            cloned.as_slice().as_ptr()
+        ));
+        let from_slice = super::SpendableScript::from_slice(shared.as_slice()).unwrap();
+        assert_eq!(from_slice, shared);
+        assert!(super::SpendableScript::from_slice(&[crate::script::OP_RETURN]).is_none());
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(
             super::Amount::from_satoshis(super::MONEY_MAX)
