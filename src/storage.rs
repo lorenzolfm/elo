@@ -659,23 +659,6 @@ pub(crate) enum FileId {
     FilterSegment(u32),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IndexKind {
-    Filter,
-    Txpos,
-    Txid,
-}
-
-impl IndexKind {
-    const fn index(self) -> usize {
-        match self {
-            IndexKind::Filter => 0,
-            IndexKind::Txpos => 1,
-            IndexKind::Txid => 2,
-        }
-    }
-}
-
 const LAZY_FILE_COUNT: usize = 6;
 
 impl FileId {
@@ -1085,12 +1068,8 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         None
     }
 
-    fn index_storage(&self) -> Option<Box<dyn Storage>> {
+    fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
         None
-    }
-
-    fn index_storage_for(&self, _kind: IndexKind) -> Option<Box<dyn Storage>> {
-        self.index_storage()
     }
 
     fn write_sectors(
@@ -1717,7 +1696,7 @@ pub(crate) struct PosixStorage {
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     index_handles: std::sync::Arc<SharedIndexHandles>,
-    index_io_scratch: [std::sync::Arc<IoScratch>; 3],
+    index_io_scratch: [std::sync::Arc<IoScratch>; crate::index::IndexName::COUNT],
     block_sector_reader: BlockSectorReader,
     cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
     io_scratch: IoScratch,
@@ -1767,6 +1746,13 @@ impl PosixStorage {
         sync_dir(dir)?;
         sync_dir(&blocks_dir)?;
         sync_dir(&undo_dir)?;
+        let filter_dir = dir.join(SegmentKind::Filter.dir_name());
+        let filter_dir_exists = filter_dir.try_exists().map_err(|error| {
+            StorageError::from_io(FileId::Directory, Operation::Metadata, &error)
+        })?;
+        if filter_dir_exists {
+            sync_dir(&filter_dir)?;
+        }
 
         superblock
             .sync_all()
@@ -1838,13 +1824,6 @@ impl PosixStorage {
         flush_dirty_segment(self.active_segment_mut(kind).as_mut(), kind)
     }
 
-    fn ensure_segment_dir(&self, kind: SegmentKind) -> Result<std::path::PathBuf, StorageError> {
-        if kind == SegmentKind::Filter {
-            return self.index_handles.ensure_filter_segment_dir(&self.dir);
-        }
-        Ok(self.dir.join(kind.dir_name()))
-    }
-
     fn lock_cached_read_segments(
         &self,
     ) -> std::sync::MutexGuard<'_, [Option<CachedReadSegment>; 3]> {
@@ -1881,7 +1860,7 @@ impl PosixStorage {
         if needs_open {
             let _flushed = self.flush_active_segment_if_dirty(kind)?;
             let path = self.segment_path(kind, segment);
-            let dir_path = self.ensure_segment_dir(kind)?;
+            let dir_path = self.dir.join(kind.dir_name());
             let handle = open_segment_file(&path, &dir_path, kind.file_id(segment))?;
             *self.active_segment_mut(kind) = Some(ActiveSegment {
                 segment,
@@ -1914,7 +1893,7 @@ impl PosixStorage {
             return Ok(());
         }
         let path = self.segment_path(kind, segment);
-        let dir_path = self.ensure_segment_dir(kind)?;
+        let dir_path = self.dir.join(kind.dir_name());
         let handle = open_segment_file(&path, &dir_path, file)?;
         handle
             .sync_all()
@@ -2043,6 +2022,21 @@ impl PosixStorage {
         }
     }
 
+    fn with_segment_write_handle<R>(
+        &mut self,
+        kind: SegmentKind,
+        segment: u32,
+        write: impl FnOnce(&std::fs::File, &IoScratch) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        self.ensure_segment_open_for_write(kind, segment)?;
+        let active = self
+            .active_segment(kind)
+            .expect("segment just opened for write");
+        assert_eq!(active.segment, segment);
+        assert_eq!(active.sync_state, SegmentSyncState::Dirty);
+        write(&active.handle, &self.io_scratch)
+    }
+
     fn with_write_handle<R>(
         &mut self,
         file: FileId,
@@ -2061,22 +2055,10 @@ impl PosixStorage {
                 write(handle.as_ref(), &self.io_scratch)
             }
             FileId::BlockSegment(segment) => {
-                self.ensure_segment_open_for_write(SegmentKind::Block, segment)?;
-                let active = self
-                    .active_segment(SegmentKind::Block)
-                    .expect("segment just opened for write");
-                assert_eq!(active.segment, segment);
-                assert_eq!(active.sync_state, SegmentSyncState::Dirty);
-                write(&active.handle, &self.io_scratch)
+                self.with_segment_write_handle(SegmentKind::Block, segment, write)
             }
             FileId::UndoSegment(segment) => {
-                self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?;
-                let active = self
-                    .active_segment(SegmentKind::Undo)
-                    .expect("segment just opened for write");
-                assert_eq!(active.segment, segment);
-                assert_eq!(active.sync_state, SegmentSyncState::Dirty);
-                write(&active.handle, &self.io_scratch)
+                self.with_segment_write_handle(SegmentKind::Undo, segment, write)
             }
             other => write(self.fixed_file(other), &self.io_scratch),
         }
@@ -2572,15 +2554,11 @@ impl Storage for PosixStorage {
         Some(Box::new(PosixSegmentReader::new(self.dir.clone())))
     }
 
-    fn index_storage(&self) -> Option<Box<dyn Storage>> {
-        self.index_storage_for(IndexKind::Filter)
-    }
-
-    fn index_storage_for(&self, kind: IndexKind) -> Option<Box<dyn Storage>> {
+    fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
         Some(Box::new(PosixIndexStorage::with_shared(
             self.dir.clone(),
             std::sync::Arc::clone(&self.index_handles),
-            std::sync::Arc::clone(&self.index_io_scratch[kind.index()]),
+            std::sync::Arc::clone(&self.index_io_scratch[name.slot()]),
         )))
     }
 
@@ -9519,7 +9497,7 @@ impl HeaderStore {
         assert!(new_filter_count <= HEADER_COUNT_MAX);
         let index_storage = self
             .storage
-            .index_storage_for(IndexKind::Filter)
+            .index_storage(crate::index::IndexName::BlockFilter)
             .expect("storage exposes index storage handle");
         Ok(FilterFlushSnapshot {
             network: self.network,
@@ -10231,7 +10209,7 @@ impl HeaderStore {
         );
         let index_storage = self
             .storage
-            .index_storage_for(IndexKind::Txpos)
+            .index_storage(crate::index::IndexName::Txpos)
             .expect("storage exposes index storage handle");
         Ok(TxposFlushSnapshot {
             network: self.network,
@@ -11084,7 +11062,7 @@ impl HeaderStore {
         };
         let index_storage = self
             .storage
-            .index_storage_for(IndexKind::Txid)
+            .index_storage(crate::index::IndexName::Txid)
             .expect("storage exposes index storage handle");
         Ok(TxidFlushSnapshot {
             network: self.network,
@@ -12868,7 +12846,7 @@ pub(crate) mod test_support {
             Some(Box::new(self.clone()))
         }
 
-        fn index_storage(&self) -> Option<Box<dyn Storage>> {
+        fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
             Some(Box::new(SharedSimIndexStorage(self.clone())))
         }
 
@@ -19365,8 +19343,8 @@ mod tests {
             self.inner.segment_reader()
         }
 
-        fn index_storage(&self) -> Option<Box<dyn super::Storage>> {
-            self.inner.index_storage()
+        fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn super::Storage>> {
+            self.inner.index_storage(name)
         }
 
         fn read_sectors(
@@ -22938,7 +22916,9 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("elo-posix-index-files-{}", std::process::id()));
         let storage = super::PosixStorage::open(&dir).unwrap();
-        let mut writer = storage.index_storage().unwrap();
+        let mut writer = storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
         let files = [
             FileId::FilterMeta,
             FileId::TxposMeta,
@@ -22977,7 +22957,9 @@ mod tests {
         }
         drop(writer);
 
-        let mut reader = storage.index_storage().unwrap();
+        let mut reader = storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
         for (index, file) in files.into_iter().enumerate() {
             assert_eq!(
                 reader.file_bytes(file).unwrap(),
@@ -23025,7 +23007,9 @@ mod tests {
             .write_aligned_bytes(FileId::TxidGrid, 1, &data)
             .unwrap();
         let mut out = AlignedSectorBuf::new(count);
-        let reader = storage.index_storage().unwrap();
+        let reader = storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
         reader
             .read_aligned_bytes(FileId::TxidGrid, 1, out.read_buffer(count))
             .unwrap();
@@ -23301,7 +23285,7 @@ mod tests {
 
     #[test]
     fn posix_index_handles_share_fds_skip_redundant_sync_dir_and_reuse_scratch() {
-        use super::{FileId, IndexKind, PosixStorage, Sector, Storage};
+        use super::{FileId, PosixStorage, Sector, Storage};
 
         let dir = std::env::temp_dir().join(format!(
             "elo-posix-shared-index-handles-{}",
@@ -23315,7 +23299,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterMeta, 0, &two_sectors)
                 .unwrap();
@@ -23328,7 +23314,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterMeta, 0, &two_sectors)
                 .unwrap();
@@ -23341,7 +23329,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
                 .unwrap();
@@ -23353,7 +23343,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
                 .unwrap();
@@ -23366,7 +23358,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterSegment(1), 0, &two_sectors)
                 .unwrap();
@@ -23379,7 +23373,9 @@ mod tests {
         let txpos_files = [FileId::TxposMeta, FileId::TxposDir, FileId::TxposData];
         super::reset_posix_io_counters();
         {
-            let mut txpos_writer = storage.index_storage_for(IndexKind::Txpos).unwrap();
+            let mut txpos_writer = storage
+                .index_storage(crate::index::IndexName::Txpos)
+                .unwrap();
             for file in txpos_files {
                 txpos_writer.write_sectors(file, 0, &two_sectors).unwrap();
                 txpos_writer.sync(file).unwrap();
@@ -23391,7 +23387,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut txpos_writer = storage.index_storage_for(IndexKind::Txpos).unwrap();
+            let mut txpos_writer = storage
+                .index_storage(crate::index::IndexName::Txpos)
+                .unwrap();
             for file in txpos_files {
                 txpos_writer.write_sectors(file, 0, &two_sectors).unwrap();
                 txpos_writer.sync(file).unwrap();
@@ -23405,7 +23403,9 @@ mod tests {
         let txid_files = [FileId::TxidMeta, FileId::TxidGrid];
         super::reset_posix_io_counters();
         {
-            let mut txid_writer = storage.index_storage_for(IndexKind::Txid).unwrap();
+            let mut txid_writer = storage
+                .index_storage(crate::index::IndexName::Txid)
+                .unwrap();
             for file in txid_files {
                 txid_writer.write_sectors(file, 0, &two_sectors).unwrap();
                 txid_writer.sync(file).unwrap();
@@ -23417,7 +23417,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut txid_writer = storage.index_storage_for(IndexKind::Txid).unwrap();
+            let mut txid_writer = storage
+                .index_storage(crate::index::IndexName::Txid)
+                .unwrap();
             for file in txid_files {
                 txid_writer.write_sectors(file, 0, &two_sectors).unwrap();
                 txid_writer.sync(file).unwrap();
@@ -23469,7 +23471,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = reopened.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = reopened
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
                 .unwrap();
@@ -23481,7 +23485,9 @@ mod tests {
 
         super::reset_posix_io_counters();
         {
-            let mut filter_writer = reopened.index_storage_for(IndexKind::Filter).unwrap();
+            let mut filter_writer = reopened
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             filter_writer
                 .write_sectors(FileId::FilterSegment(0), 0, &two_sectors)
                 .unwrap();
@@ -23496,8 +23502,35 @@ mod tests {
     }
 
     #[test]
+    fn posix_open_syncs_the_filter_directory_when_it_exists() {
+        use super::Storage;
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-open-filter-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        super::reset_posix_io_counters();
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let without_filters = super::posix_io_counters().sync_dir_calls;
+        storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap()
+            .write_sectors(super::FileId::FilterSegment(0), 0, &[super::Sector::ZERO])
+            .unwrap();
+        drop(storage);
+
+        super::reset_posix_io_counters();
+        let reopened = super::PosixStorage::open(&dir).unwrap();
+        let with_filters = super::posix_io_counters().sync_dir_calls;
+        assert_eq!(with_filters, without_filters + 1);
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn posix_remove_segments_above_evicts_shared_filter_handle() {
-        use super::{FileId, IndexKind, PosixStorage, Sector, SegmentKind, Storage};
+        use super::{FileId, PosixStorage, Sector, SegmentKind, Storage};
 
         let dir = std::env::temp_dir().join(format!(
             "elo-posix-evict-shared-filter-{}",
@@ -23511,7 +23544,9 @@ mod tests {
         seg1_data.as_bytes_mut().fill(0x44);
 
         {
-            let mut writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             writer
                 .write_sectors(FileId::FilterSegment(0), 0, &[seg0_data])
                 .unwrap();
@@ -23541,7 +23576,9 @@ mod tests {
             .read_sectors(FileId::FilterSegment(1), 0, &mut out)
             .unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::UnexpectedEof);
-        let reader = storage.index_storage_for(IndexKind::Filter).unwrap();
+        let reader = storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
         let missing_index = reader
             .read_sectors(FileId::FilterSegment(1), 0, &mut out)
             .unwrap_err();
@@ -23551,7 +23588,9 @@ mod tests {
         replacement.as_bytes_mut().fill(0x55);
         super::reset_posix_io_counters();
         {
-            let mut writer = storage.index_storage_for(IndexKind::Filter).unwrap();
+            let mut writer = storage
+                .index_storage(crate::index::IndexName::BlockFilter)
+                .unwrap();
             writer
                 .write_sectors(FileId::FilterSegment(1), 0, &[replacement])
                 .unwrap();
@@ -23570,7 +23609,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bad_dir);
         let bad_storage = PosixStorage::open(&bad_dir).unwrap();
         std::fs::write(bad_dir.join(SegmentKind::Filter.dir_name()), b"not a dir").unwrap();
-        let mut bad_writer = bad_storage.index_storage_for(IndexKind::Filter).unwrap();
+        let mut bad_writer = bad_storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
         let err = bad_writer
             .write_sectors(FileId::FilterSegment(0), 0, &[seg0_data])
             .unwrap_err();
