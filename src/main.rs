@@ -1465,53 +1465,50 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
-    let storage = match datadir {
-        Some((datadir, source)) => Some((
+    let storage = if let Some((datadir, source)) = datadir {
+        Some((
             StorageOptions {
                 datadir,
                 blockfilterindex: blockfilterindex.is_some(),
                 txindex: txindex.is_some(),
                 nursery_bytes: nursery_bytes
-                    .map(|(bytes, _)| bytes)
-                    .unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
+                    .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
             },
             source,
-        )),
-        None => {
-            if let Some(source) = blockfilterindex {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--blockfilterindex"),
-                    ConfigErrorKind::RequiresDatadir("blockfilterindex"),
-                ));
-            }
-            if let Some(source) = txindex {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--txindex"),
-                    ConfigErrorKind::RequiresDatadir("txindex"),
-                ));
-            }
-            if let Some((_, source)) = nursery_bytes {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--nursery-bytes"),
-                    ConfigErrorKind::RequiresDatadir("nursery-bytes"),
-                ));
-            }
-            None
+        ))
+    } else {
+        if let Some(source) = blockfilterindex {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--blockfilterindex"),
+                ConfigErrorKind::RequiresDatadir("blockfilterindex"),
+            ));
         }
+        if let Some(source) = txindex {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--txindex"),
+                ConfigErrorKind::RequiresDatadir("txindex"),
+            ));
+        }
+        if let Some((_, source)) = nursery_bytes {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--nursery-bytes"),
+                ConfigErrorKind::RequiresDatadir("nursery-bytes"),
+            ));
+        }
+        None
     };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some((address, rpc_source)), cookie) => {
-            let (cookie, source, key) = match cookie {
-                Some((path, source)) => (path, source, "rpc-cookie"),
-                None => {
-                    let Some((storage, source)) = &storage else {
-                        return Err(rpc_source.error(
-                            ParseError::RpcRequiresDatadirOrCookie,
-                            ConfigErrorKind::RpcRequiresDatadirOrCookie,
-                        ));
-                    };
-                    (network.cookie_path(&storage.datadir), *source, "datadir")
-                }
+            let (cookie, source, key) = if let Some((path, source)) = cookie {
+                (path, source, "rpc-cookie")
+            } else {
+                let Some((storage, source)) = &storage else {
+                    return Err(rpc_source.error(
+                        ParseError::RpcRequiresDatadirOrCookie,
+                        ConfigErrorKind::RpcRequiresDatadirOrCookie,
+                    ));
+                };
+                (network.cookie_path(&storage.datadir), *source, "datadir")
             };
             if let Some((config, _)) = &loaded
                 && cookie_overwrites_config(&config.path, &cookie)?
@@ -1541,8 +1538,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             let peers = parse_peer_targets("--connect", &raw, network)?;
             elo::node::PeerMode::ConnectOnly { peers }
         }
-        None => match config_peers {
-            Some((config, entry)) => {
+        None => {
+            if let Some((config, entry)) = config_peers {
                 let mode = entry
                     .value
                     .into_mode(network)
@@ -1553,8 +1550,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     ));
                 }
                 mode
-            }
-            None => {
+            } else {
                 if network == elo::chainparams::Network::Regtest {
                     return Err(ParseError::MissingRegtestPeer);
                 }
@@ -1562,7 +1558,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     manual_peers: Vec::new(),
                 }
             }
-        },
+        }
     };
     let config = loaded.map(|(config, source)| ConfigFile {
         path: config.path,
