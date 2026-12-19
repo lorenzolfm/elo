@@ -2003,14 +2003,6 @@ async fn v2_handshake_stream(
     }
 }
 
-pub(crate) async fn run_commit(
-    commit: crate::chain::StoreCommit,
-) -> crate::chain::CompletedStoreCommit {
-    tokio::task::spawn_blocking(move || commit.run())
-        .await
-        .expect("storage commit task panicked")
-}
-
 fn map_read_error(error: crate::transport::ReadError) -> ReceiveError {
     match error {
         crate::transport::ReadError::Io(error) => ReceiveError::Io(error),
