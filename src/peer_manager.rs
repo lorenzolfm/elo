@@ -715,11 +715,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         {
             return Some(selected.addr);
         }
-        let selected =
-            self.addrman
-                .select_reachable_filtered(self.proxy, true, now_secs, rng, |addr| {
-                    self.is_feeler_candidate_eligible(addr)
-                })?;
+        let selected = self
+            .addrman
+            .select_reachable(self.proxy, true, now_secs, rng, |addr| {
+                self.is_feeler_candidate_eligible(addr)
+            })?;
         Some(selected.addr)
     }
 
@@ -1742,11 +1742,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<crate::net::NetSocketAddr> {
-        let selected =
-            self.addrman
-                .select_reachable_filtered(self.proxy, false, now_secs, rng, |addr| {
-                    self.is_automatic_candidate_eligible(addr)
-                })?;
+        let selected = self
+            .addrman
+            .select_reachable(self.proxy, false, now_secs, rng, |addr| {
+                self.is_automatic_candidate_eligible(addr)
+            })?;
         Some(canonical_socket(selected.addr))
     }
 

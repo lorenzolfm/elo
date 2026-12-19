@@ -97,10 +97,12 @@ const ALL_NETWORKS: [crate::addr_relay::AddrNetwork; NETWORK_COUNT] = [
     crate::addr_relay::AddrNetwork::Ipv6,
     crate::addr_relay::AddrNetwork::Onion,
 ];
-#[cfg(test)]
-const ALL_ALLOWED_NETWORKS: [bool; NETWORK_COUNT] = [true; NETWORK_COUNT];
 
 const _: () = assert!(BUCKET_SIZE == u64::BITS as usize);
+const _: () = assert!(SELECT_INELIGIBLE_MAX > 0);
+const _: () = assert!(network_index(ALL_NETWORKS[0]) == 0);
+const _: () = assert!(network_index(ALL_NETWORKS[1]) == 1);
+const _: () = assert!(network_index(ALL_NETWORKS[2]) == 2);
 const _: () = assert!(REPLACEMENT_SECS == 14_400);
 const _: () = assert!(TEST_WINDOW_SECS == 2_400);
 const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
@@ -647,20 +649,105 @@ pub(crate) struct TableShare {
     pub(crate) tried_buckets_matching: usize,
 }
 
+struct BucketTable {
+    slots: Vec<[Option<AddrId>; BUCKET_SIZE]>,
+    masks: Vec<[u64; NETWORK_COUNT]>,
+    entry_counts: [usize; NETWORK_COUNT],
+}
+
+impl BucketTable {
+    fn new(bucket_count: usize) -> Self {
+        assert!(bucket_count > 0);
+        Self {
+            slots: vec![[None; BUCKET_SIZE]; bucket_count],
+            masks: vec![[0; NETWORK_COUNT]; bucket_count],
+            entry_counts: [0; NETWORK_COUNT],
+        }
+    }
+
+    fn bucket_count(&self) -> usize {
+        assert_eq!(self.slots.len(), self.masks.len());
+        self.slots.len()
+    }
+
+    fn slot(&self, bucket: usize, pos: usize) -> Option<AddrId> {
+        self.slots[bucket][pos]
+    }
+
+    fn set_slot(
+        &mut self,
+        bucket: usize,
+        pos: usize,
+        id: AddrId,
+        network: crate::addr_relay::AddrNetwork,
+    ) {
+        let bit = slot_bit(pos);
+        assert_eq!(self.slots[bucket][pos], None);
+        assert_eq!(
+            self.mask_allowed(bucket, crate::net::AllowedNetworks::ALL) & bit,
+            0
+        );
+        self.slots[bucket][pos] = Some(id);
+        self.masks[bucket][network_index(network)] |= bit;
+    }
+
+    fn clear_slot(
+        &mut self,
+        bucket: usize,
+        pos: usize,
+        id: AddrId,
+        network: crate::addr_relay::AddrNetwork,
+    ) {
+        let mask = &mut self.masks[bucket][network_index(network)];
+        let bit = slot_bit(pos);
+        assert_eq!(self.slots[bucket][pos], Some(id));
+        assert_ne!(*mask & bit, 0);
+        self.slots[bucket][pos] = None;
+        *mask &= !bit;
+    }
+
+    fn count_entry(&mut self, network: crate::addr_relay::AddrNetwork) {
+        self.entry_counts[network_index(network)] += 1;
+    }
+
+    fn uncount_entry(&mut self, network: crate::addr_relay::AddrNetwork) {
+        let count = &mut self.entry_counts[network_index(network)];
+        assert!(*count > 0);
+        *count -= 1;
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entry_counts.iter().sum()
+    }
+
+    fn entry_count_allowed(&self, allowed: crate::net::AllowedNetworks) -> usize {
+        ALL_NETWORKS
+            .into_iter()
+            .filter(|&network| allowed.allows_network(network))
+            .map(|network| self.entry_counts[network_index(network)])
+            .sum()
+    }
+
+    fn mask_allowed(&self, bucket: usize, allowed: crate::net::AllowedNetworks) -> u64 {
+        let masks = &self.masks[bucket];
+        let mut combined = 0_u64;
+        for network in ALL_NETWORKS {
+            if allowed.allows_network(network) {
+                combined |= masks[network_index(network)];
+            }
+        }
+        combined
+    }
+}
+
 pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     secret_key: [u8; 32],
     network: crate::chainparams::Network,
     mapper: G,
     next_id: u64,
     last_good: Option<u64>,
-    new_count: usize,
-    tried_count: usize,
-    new_network_counts: [usize; NETWORK_COUNT],
-    tried_network_counts: [usize; NETWORK_COUNT],
-    new_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
-    tried_buckets: Vec<[Option<AddrId>; BUCKET_SIZE]>,
-    new_bucket_masks: Vec<[u64; NETWORK_COUNT]>,
-    tried_bucket_masks: Vec<[u64; NETWORK_COUNT]>,
+    new_table: BucketTable,
+    tried_table: BucketTable,
     entries: std::collections::BTreeMap<AddrId, AddrEntry>,
     addr_to_id: std::collections::BTreeMap<crate::net::NetSocketAddr, AddrId>,
     tried_collisions: std::collections::BTreeSet<AddrId>,
@@ -676,14 +763,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             mapper,
             next_id: 1,
             last_good: None,
-            new_count: 0,
-            tried_count: 0,
-            new_network_counts: [0; NETWORK_COUNT],
-            tried_network_counts: [0; NETWORK_COUNT],
-            new_buckets: vec![[None; BUCKET_SIZE]; NEW_BUCKET_COUNT],
-            tried_buckets: vec![[None; BUCKET_SIZE]; TRIED_BUCKET_COUNT],
-            new_bucket_masks: vec![[0; NETWORK_COUNT]; NEW_BUCKET_COUNT],
-            tried_bucket_masks: vec![[0; NETWORK_COUNT]; TRIED_BUCKET_COUNT],
+            new_table: BucketTable::new(NEW_BUCKET_COUNT),
+            tried_table: BucketTable::new(TRIED_BUCKET_COUNT),
             entries: std::collections::BTreeMap::new(),
             addr_to_id: std::collections::BTreeMap::new(),
             tried_collisions: std::collections::BTreeSet::new(),
@@ -726,24 +807,26 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     fn snapshot(&self) -> Snapshot {
-        assert!(self.tried_count <= TRIED_CAPACITY);
-        assert!(self.new_count <= NEW_CAPACITY);
-        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
+        let tried_count = self.tried_table.entry_count();
+        let new_count = self.new_table.entry_count();
+        assert!(tried_count <= TRIED_CAPACITY);
+        assert!(new_count <= NEW_CAPACITY);
+        assert_eq!(self.new_table.bucket_count(), NEW_BUCKET_COUNT);
         assert_eq!(self.entries.len(), self.addr_to_id.len());
         assert_eq!(self.len(), self.entries.len());
         assert!(self.saved_generation <= self.generation);
 
-        let mut tried_entries = Vec::with_capacity(self.tried_count);
-        let mut new_entries = Vec::with_capacity(self.new_count);
+        let mut tried_entries = Vec::with_capacity(tried_count);
+        let mut new_entries = Vec::with_capacity(new_count);
         for (&id, entry) in &self.entries {
             let snapshot_entry = SnapshotEntry::from(entry);
             match entry.table {
                 Table::Tried => {
-                    assert!(tried_entries.len() < self.tried_count);
+                    assert!(tried_entries.len() < tried_count);
                     tried_entries.push(snapshot_entry);
                 }
                 Table::New { refs } => {
-                    assert!(new_entries.len() < self.new_count);
+                    assert!(new_entries.len() < new_count);
                     new_entries.push(SnapshotNewEntry {
                         id,
                         refs: BucketRefCount::new(refs),
@@ -752,8 +835,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 }
             }
         }
-        assert_eq!(tried_entries.len(), self.tried_count);
-        assert_eq!(new_entries.len(), self.new_count);
+        assert_eq!(tried_entries.len(), tried_count);
+        assert_eq!(new_entries.len(), new_count);
 
         Snapshot {
             network: self.network,
@@ -762,7 +845,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             generation: self.generation,
             tried_entries,
             new_entries,
-            new_buckets: self.new_buckets.clone(),
+            new_buckets: self.new_table.slots.clone(),
         }
     }
 
@@ -837,14 +920,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             mapper,
             next_id: 1,
             last_good,
-            new_count: 0,
-            tried_count: 0,
-            new_network_counts: [0; NETWORK_COUNT],
-            tried_network_counts: [0; NETWORK_COUNT],
-            new_buckets: vec![[None; BUCKET_SIZE]; NEW_BUCKET_COUNT],
-            tried_buckets: vec![[None; BUCKET_SIZE]; TRIED_BUCKET_COUNT],
-            new_bucket_masks: vec![[0; NETWORK_COUNT]; NEW_BUCKET_COUNT],
-            tried_bucket_masks: vec![[0; NETWORK_COUNT]; TRIED_BUCKET_COUNT],
+            new_table: BucketTable::new(NEW_BUCKET_COUNT),
+            tried_table: BucketTable::new(TRIED_BUCKET_COUNT),
             entries: std::collections::BTreeMap::new(),
             addr_to_id: std::collections::BTreeMap::new(),
             tried_collisions: std::collections::BTreeSet::new(),
@@ -864,15 +941,14 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let group = am.mapper.group_net(entry.addr.addr());
             let bucket = tried_bucket(&am.secret_key, entry.addr, group);
             let pos = bucket_position(&am.secret_key, false, bucket, entry.addr);
-            if am.tried_buckets[bucket][pos].is_none() {
+            if am.tried_table.slot(bucket, pos).is_none() {
                 let id = AddrId(am.next_id);
                 am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
-                let net_idx = addr_network_index(entry.addr.addr());
-                am.set_tried_slot(bucket, pos, id, net_idx);
+                let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
+                am.tried_table.set_slot(bucket, pos, id, network);
                 assert!(am.entries.insert(id, entry).is_none());
                 assert!(am.addr_to_id.insert(entry.addr, id).is_none());
-                am.tried_count += 1;
-                am.tried_network_counts[net_idx] += 1;
+                am.tried_table.count_entry(network);
             } else {
                 demoted.push(entry);
             }
@@ -911,7 +987,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 }
                 prev_bucket = Some(bucket_u16);
                 let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
-                if am.new_buckets[bucket][pos].is_some() {
+                if am.new_table.slot(bucket, pos).is_some() {
                     return Err(DecodeError::BucketCollision);
                 }
                 placements.push((bucket, pos));
@@ -919,14 +995,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
             let id = AddrId(am.next_id);
             am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
-            let net_idx = addr_network_index(entry.addr.addr());
+            let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
             for (bucket, pos) in placements {
-                am.set_new_slot(bucket, pos, id, net_idx);
+                am.new_table.set_slot(bucket, pos, id, network);
             }
             assert!(am.entries.insert(id, entry).is_none());
             assert!(am.addr_to_id.insert(entry.addr, id).is_none());
-            am.new_count += 1;
-            am.new_network_counts[net_idx] += 1;
+            am.new_table.count_entry(network);
         }
 
         if !cursor.is_empty() {
@@ -942,26 +1017,25 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                     am.mapper.group_net(entry.source),
                 );
                 let pos = bucket_position(&am.secret_key, true, bucket, entry.addr);
-                if am.new_buckets[bucket][pos].is_none() {
+                if am.new_table.slot(bucket, pos).is_none() {
                     let id = AddrId(am.next_id);
                     am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
-                    let net_idx = addr_network_index(entry.addr.addr());
+                    let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
                     entry.table = Table::New {
                         refs: std::num::NonZeroU8::MIN,
                     };
-                    am.set_new_slot(bucket, pos, id, net_idx);
+                    am.new_table.set_slot(bucket, pos, id, network);
                     assert!(am.entries.insert(id, entry).is_none());
                     assert!(am.addr_to_id.insert(entry.addr, id).is_none());
-                    am.new_count += 1;
-                    am.new_network_counts[net_idx] += 1;
+                    am.new_table.count_entry(network);
                 }
             }
         }
 
         assert_eq!(am.entries.len(), am.addr_to_id.len());
         assert_eq!(am.len(), am.entries.len());
-        assert!(am.tried_count <= TRIED_CAPACITY);
-        assert!(am.new_count <= NEW_CAPACITY);
+        assert!(am.tried_table.entry_count() <= TRIED_CAPACITY);
+        assert!(am.new_table.entry_count() <= NEW_CAPACITY);
         Ok(am)
     }
 
@@ -981,7 +1055,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub fn len(&self) -> usize {
-        self.new_count.saturating_add(self.tried_count)
+        self.new_table.entry_count() + self.tried_table.entry_count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -990,12 +1064,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
     #[cfg(any(test, fuzzing))]
     pub(crate) fn new_len(&self) -> usize {
-        self.new_count
+        self.new_table.entry_count()
     }
 
     #[cfg(any(test, fuzzing))]
     pub(crate) fn tried_len(&self) -> usize {
-        self.tried_count
+        self.tried_table.entry_count()
     }
 
     #[cfg(test)]
@@ -1011,8 +1085,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
     #[cfg(test)]
     pub(crate) fn table_share(&self, matches: impl Fn(&AddrEntry) -> bool) -> TableShare {
-        assert_eq!(self.new_buckets.len(), NEW_BUCKET_COUNT);
-        assert_eq!(self.tried_buckets.len(), TRIED_BUCKET_COUNT);
+        assert_eq!(self.new_table.bucket_count(), NEW_BUCKET_COUNT);
+        assert_eq!(self.tried_table.bucket_count(), TRIED_BUCKET_COUNT);
         let mut share = TableShare::default();
         let mut expected_new_slots = 0_usize;
         for entry in self.entries.values() {
@@ -1034,7 +1108,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
         }
         let mut new_slots = 0_usize;
-        for bucket in &self.new_buckets {
+        for bucket in &self.new_table.slots {
             let mut used = false;
             let mut matched = false;
             for id in bucket.iter().flatten() {
@@ -1054,7 +1128,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
         }
         let mut tried_slots = 0_usize;
-        for bucket in &self.tried_buckets {
+        for bucket in &self.tried_table.slots {
             let mut used = false;
             let mut matched = false;
             for id in bucket.iter().flatten() {
@@ -1073,8 +1147,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 share.tried_buckets_matching += 1;
             }
         }
-        assert_eq!(share.new_entries, self.new_count);
-        assert_eq!(share.tried_entries, self.tried_count);
+        assert_eq!(share.new_entries, self.new_len());
+        assert_eq!(share.tried_entries, self.tried_len());
         assert_eq!(new_slots, expected_new_slots);
         assert_eq!(tried_slots, share.tried_entries);
         assert!(share.new_matching <= share.new_entries);
@@ -1175,7 +1249,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let bucket = new_bucket(&self.secret_key, addr_group, source_group);
         let pos = bucket_position(&self.secret_key, true, bucket, canonical_addr);
 
-        if let Some(occupant_id) = self.new_buckets[bucket][pos] {
+        if let Some(occupant_id) = self.new_table.slot(bucket, pos) {
             if existing.is_some_and(|(existing_id, _)| existing_id == occupant_id) {
                 return false;
             }
@@ -1190,7 +1264,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             self.clear_new(bucket, pos);
         }
 
-        let net_idx = addr_network_index(canonical_addr.addr());
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(canonical_addr.addr());
         let id = if let Some((existing_id, refs)) = existing {
             let refs = refs.saturating_add(1);
             assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
@@ -1217,11 +1291,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             };
             self.entries.insert(new_id, entry);
             self.addr_to_id.insert(canonical_addr, new_id);
-            self.new_count = self.new_count.saturating_add(1);
-            self.new_network_counts[net_idx] = self.new_network_counts[net_idx].saturating_add(1);
+            self.new_table.count_entry(network);
             new_id
         };
-        self.set_new_slot(bucket, pos, id, net_idx);
+        self.new_table.set_slot(bucket, pos, id, network);
         self.mark_dirty();
         true
     }
@@ -1255,7 +1328,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let bucket = tried_bucket(&self.secret_key, canonical, group);
         let pos = bucket_position(&self.secret_key, false, bucket, canonical);
 
-        if test_before_evict && self.tried_buckets[bucket][pos].is_some() {
+        if test_before_evict && self.tried_table.slot(bucket, pos).is_some() {
             if self.tried_collisions.len() < TRIED_COLLISIONS_MAX {
                 self.tried_collisions.insert(id);
             }
@@ -1323,16 +1396,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     pub fn reachable_len(&self, proxy: crate::net::ProxyConfig) -> usize {
-        let mut total = 0_usize;
-        for network in ALL_NETWORKS {
-            if proxy.is_network_reachable(network) {
-                let idx = network_index(network);
-                total = total
-                    .saturating_add(self.new_network_counts[idx])
-                    .saturating_add(self.tried_network_counts[idx]);
-            }
-        }
-        total
+        let allowed = proxy.reachable_networks();
+        self.new_table.entry_count_allowed(allowed) + self.tried_table.entry_count_allowed(allowed)
     }
 
     #[cfg(test)]
@@ -1342,20 +1407,17 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         now: u64,
         rng: &mut impl AddrRng,
     ) -> Option<SelectedAddr> {
-        self.select_filtered(0, new_only, now, rng, ALL_ALLOWED_NETWORKS, |_| true)
+        self.select_filtered(
+            0,
+            new_only,
+            now,
+            rng,
+            crate::net::AllowedNetworks::ALL,
+            |_| true,
+        )
     }
 
     pub fn select_reachable(
-        &self,
-        proxy: crate::net::ProxyConfig,
-        new_only: bool,
-        now: u64,
-        rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
-        self.select_reachable_filtered(proxy, new_only, now, rng, |_| true)
-    }
-
-    pub fn select_reachable_filtered(
         &self,
         proxy: crate::net::ProxyConfig,
         new_only: bool,
@@ -1368,7 +1430,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             new_only,
             now,
             rng,
-            allowed_networks_for_proxy(proxy),
+            proxy.reachable_networks(),
             allow_socket,
         )
     }
@@ -1388,7 +1450,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             new_only,
             now,
             rng,
-            ALL_ALLOWED_NETWORKS,
+            crate::net::AllowedNetworks::ALL,
             |_| true,
         )
     }
@@ -1399,28 +1461,23 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         new_only: bool,
         now: u64,
         rng: &mut impl AddrRng,
-        allowed_networks: [bool; NETWORK_COUNT],
+        allowed_networks: crate::net::AllowedNetworks,
         allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
     ) -> Option<SelectedAddr> {
-        let allowed_new = self.table_allowed_count(false, allowed_networks);
+        let allowed_new = self.new_table.entry_count_allowed(allowed_networks);
         let allowed_tried = if new_only {
             0
         } else {
-            self.table_allowed_count(true, allowed_networks)
+            self.tried_table.entry_count_allowed(allowed_networks)
         };
-        if allowed_new == 0 && allowed_tried == 0 {
-            return None;
-        }
-        let both_tables = allowed_tried > 0 && allowed_new > 0;
-        let tables: &[bool] = if allowed_tried == 0 {
-            &[false]
-        } else if allowed_new == 0 {
-            &[true]
-        } else if (rng.next_u64() & 1) == 0 {
-            &[true, false]
-        } else {
-            &[false, true]
+        let tables: &[bool] = match (allowed_tried, allowed_new) {
+            (0, 0) => return None,
+            (0, _) => &[false],
+            (_, 0) => &[true],
+            _ if (rng.next_u64() & 1) == 0 => &[true, false],
+            _ => &[false, true],
         };
+        let both_tables = tables.len() == 2;
 
         let service_matches = |entry: &AddrEntry| -> bool {
             is_acceptable_services(entry.services)
@@ -1432,20 +1489,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let mut search_tried = initial_table;
             let mut chance_factor_pct = 100_u64;
             for _ in 0..SELECT_ITERS_MAX {
-                let bucket_count = if search_tried {
-                    TRIED_BUCKET_COUNT
-                } else {
-                    NEW_BUCKET_COUNT
-                };
-                let bucket = pick_index(rng.next_u64(), bucket_count);
+                let table = self.table(search_tried);
+                let bucket = pick_index(rng.next_u64(), table.bucket_count());
                 let start_pos = pick_index(rng.next_u64(), BUCKET_SIZE);
-                if let Some(entry) = self.find_in_bucket(
-                    search_tried,
-                    bucket,
-                    start_pos,
-                    allowed_networks,
-                    service_matches,
-                ) {
+                if let Some(entry) =
+                    self.find_in_bucket(table, bucket, start_pos, allowed_networks, service_matches)
+                {
                     let threshold =
                         entry.chance_scaled(now).saturating_mul(chance_factor_pct) / 100;
                     if (rng.next_u64() % CHANCE_SCALE) < threshold {
@@ -1471,16 +1520,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 }
             }
 
-            let bucket_count = if initial_table {
-                TRIED_BUCKET_COUNT
-            } else {
-                NEW_BUCKET_COUNT
-            };
+            let table = self.table(initial_table);
+            let bucket_count = table.bucket_count();
             let start_bucket = pick_index(rng.next_u64(), bucket_count);
             for offset in 0..bucket_count {
                 let bucket = (start_bucket + offset) % bucket_count;
                 if let Some(entry) =
-                    self.find_in_bucket(initial_table, bucket, 0, allowed_networks, |entry| {
+                    self.find_in_bucket(table, bucket, 0, allowed_networks, |entry| {
                         service_matches(entry) && allow_socket(entry.addr)
                     })
                 {
@@ -1515,7 +1561,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let group = self.mapper.group_net(new_entry.addr.addr());
         let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
         let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
-        let old_id = self.tried_buckets[bucket][pos]?;
+        let old_id = self.tried_table.slot(bucket, pos)?;
         let old_entry = self.entries.get(&old_id)?;
         Some(SelectedAddr {
             addr: old_entry.addr,
@@ -1539,7 +1585,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let group = self.mapper.group_net(new_entry.addr.addr());
             let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
             let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
-            match self.tried_buckets[bucket][pos] {
+            match self.tried_table.slot(bucket, pos) {
                 None => {
                     self.good(new_entry.addr, false, now);
                     self.tried_collisions.remove(&new_id);
@@ -1613,99 +1659,35 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         eligible
     }
 
-    fn set_new_slot(&mut self, bucket: usize, pos: usize, id: AddrId, net_idx: usize) {
-        let bit = slot_bit(pos);
-        assert!(self.new_buckets[bucket][pos].is_none());
-        assert_eq!(self.new_bucket_masks[bucket][net_idx] & bit, 0);
-        self.new_buckets[bucket][pos] = Some(id);
-        self.new_bucket_masks[bucket][net_idx] |= bit;
-    }
-
-    fn clear_new_slot(&mut self, bucket: usize, pos: usize, net_idx: usize) {
-        let bit = slot_bit(pos);
-        assert_ne!(self.new_bucket_masks[bucket][net_idx] & bit, 0);
-        self.new_buckets[bucket][pos] = None;
-        self.new_bucket_masks[bucket][net_idx] &= !bit;
-    }
-
-    fn set_tried_slot(&mut self, bucket: usize, pos: usize, id: AddrId, net_idx: usize) {
-        let bit = slot_bit(pos);
-        assert!(self.tried_buckets[bucket][pos].is_none());
-        assert_eq!(self.tried_bucket_masks[bucket][net_idx] & bit, 0);
-        self.tried_buckets[bucket][pos] = Some(id);
-        self.tried_bucket_masks[bucket][net_idx] |= bit;
-    }
-
-    fn clear_tried_slot_mask(&mut self, bucket: usize, pos: usize, net_idx: usize) {
-        let bit = slot_bit(pos);
-        assert_ne!(self.tried_bucket_masks[bucket][net_idx] & bit, 0);
-        self.tried_bucket_masks[bucket][net_idx] &= !bit;
-    }
-
-    fn table_allowed_count(&self, search_tried: bool, allowed: [bool; NETWORK_COUNT]) -> usize {
-        let counts = if search_tried {
-            &self.tried_network_counts
+    fn table(&self, search_tried: bool) -> &BucketTable {
+        if search_tried {
+            &self.tried_table
         } else {
-            &self.new_network_counts
-        };
-        let mut total = 0_usize;
-        for (idx, &is_allowed) in allowed.iter().enumerate() {
-            if is_allowed {
-                total = total.saturating_add(counts[idx]);
-            }
+            &self.new_table
         }
-        total
-    }
-
-    fn bucket_allowed_mask(
-        &self,
-        search_tried: bool,
-        bucket: usize,
-        allowed: [bool; NETWORK_COUNT],
-    ) -> u64 {
-        let masks = if search_tried {
-            &self.tried_bucket_masks[bucket]
-        } else {
-            &self.new_bucket_masks[bucket]
-        };
-        let mut combined = 0_u64;
-        for (idx, &is_allowed) in allowed.iter().enumerate() {
-            if is_allowed {
-                combined |= masks[idx];
-            }
-        }
-        combined
     }
 
     fn find_in_bucket(
         &self,
-        search_tried: bool,
+        table: &BucketTable,
         bucket: usize,
         start_pos: usize,
-        allowed_networks: [bool; NETWORK_COUNT],
+        allowed_networks: crate::net::AllowedNetworks,
         matches: impl Fn(&AddrEntry) -> bool,
     ) -> Option<&AddrEntry> {
-        let mask = self.bucket_allowed_mask(search_tried, bucket, allowed_networks);
-        if mask == 0 {
-            return None;
-        }
-        let slots = if search_tried {
-            &self.tried_buckets[bucket]
-        } else {
-            &self.new_buckets[bucket]
-        };
+        assert!(start_pos < BUCKET_SIZE);
         let start_shift = u32::try_from(start_pos).expect("start_pos fits in u32");
-        let mut rotated = mask.rotate_right(start_shift);
+        let mut rotated = table
+            .mask_allowed(bucket, allowed_networks)
+            .rotate_right(start_shift);
         while rotated != 0 {
             let offset = rotated.trailing_zeros() as usize;
             let pos = (start_pos + offset) % BUCKET_SIZE;
-            if let Some(id) = slots[pos]
-                && let Some(entry) = self.entries.get(&id)
-            {
-                debug_assert!(allowed_networks[addr_network_index(entry.addr.addr())]);
-                if matches(entry) {
-                    return Some(entry);
-                }
+            let id = table.slot(bucket, pos).expect("mask bit matches slot");
+            let entry = self.entries.get(&id).expect("slot id matches entries");
+            assert!(allowed_networks.allows_net_addr(entry.addr.addr()));
+            if matches(entry) {
+                return Some(entry);
             }
             rotated &= rotated - 1;
         }
@@ -1713,18 +1695,17 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     }
 
     fn clear_new(&mut self, bucket: usize, pos: usize) {
-        let Some(old_id) = self.new_buckets[bucket][pos].take() else {
+        let Some(old_id) = self.new_table.slot(bucket, pos) else {
             return;
         };
-        let Some(entry) = self.entries.get_mut(&old_id) else {
-            return;
-        };
-        let net_idx = addr_network_index(entry.addr.addr());
-        let bit = slot_bit(pos);
-        assert_ne!(self.new_bucket_masks[bucket][net_idx] & bit, 0);
-        self.new_bucket_masks[bucket][net_idx] &= !bit;
+        let entry = self
+            .entries
+            .get_mut(&old_id)
+            .expect("slot id matches entries");
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
+        self.new_table.clear_slot(bucket, pos, old_id, network);
         let Table::New { refs } = entry.table else {
-            return;
+            panic!("new slot holds a tried entry");
         };
         match std::num::NonZeroU8::new(refs.get() - 1) {
             Some(refs) => entry.table = Table::New { refs },
@@ -1739,18 +1720,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let removed_id = self.addr_to_id.remove(&removed.addr);
         assert_eq!(removed_id, Some(id));
         self.tried_collisions.remove(&id);
-        let net_idx = addr_network_index(removed.addr.addr());
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(removed.addr.addr());
         match removed.table {
-            Table::New { .. } => {
-                self.new_count = self.new_count.saturating_sub(1);
-                self.new_network_counts[net_idx] =
-                    self.new_network_counts[net_idx].saturating_sub(1);
-            }
-            Table::Tried => {
-                self.tried_count = self.tried_count.saturating_sub(1);
-                self.tried_network_counts[net_idx] =
-                    self.tried_network_counts[net_idx].saturating_sub(1);
-            }
+            Table::New { .. } => self.new_table.uncount_entry(network),
+            Table::Tried => self.tried_table.uncount_entry(network),
         }
     }
 
@@ -1761,7 +1734,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let Table::New { refs } = entry.table else {
             return;
         };
-        let entry_net_idx = addr_network_index(entry.addr.addr());
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
         let start_bucket = new_bucket(
             &self.secret_key,
             self.mapper.group_net(entry.addr.addr()),
@@ -1774,51 +1747,47 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
             let bucket = (start_bucket + offset) % NEW_BUCKET_COUNT;
             let pos = bucket_position(&self.secret_key, true, bucket, entry.addr);
-            if self.new_buckets[bucket][pos] == Some(id) {
-                self.clear_new_slot(bucket, pos, entry_net_idx);
+            if self.new_table.slot(bucket, pos) == Some(id) {
+                self.new_table.clear_slot(bucket, pos, id, network);
                 remaining -= 1;
             }
         }
         assert_eq!(remaining, 0);
-        self.new_count = self.new_count.saturating_sub(1);
-        self.new_network_counts[entry_net_idx] =
-            self.new_network_counts[entry_net_idx].saturating_sub(1);
+        self.new_table.uncount_entry(network);
 
-        if let Some(evicted_id) = self.tried_buckets[target_bucket][target_pos].take() {
-            self.tried_count = self.tried_count.saturating_sub(1);
-            if let Some(&evicted) = self.entries.get(&evicted_id) {
-                assert_eq!(evicted.table, Table::Tried);
-                let evicted_net_idx = addr_network_index(evicted.addr.addr());
-                self.clear_tried_slot_mask(target_bucket, target_pos, evicted_net_idx);
-                self.tried_network_counts[evicted_net_idx] =
-                    self.tried_network_counts[evicted_net_idx].saturating_sub(1);
-                let demote_bucket = new_bucket(
-                    &self.secret_key,
-                    self.mapper.group_net(evicted.addr.addr()),
-                    self.mapper.group_net(evicted.source),
-                );
-                let demote_pos =
-                    bucket_position(&self.secret_key, true, demote_bucket, evicted.addr);
-                self.clear_new(demote_bucket, demote_pos);
-                if let Some(evicted) = self.entries.get_mut(&evicted_id) {
-                    evicted.table = Table::New {
-                        refs: std::num::NonZeroU8::MIN,
-                    };
-                }
-                self.set_new_slot(demote_bucket, demote_pos, evicted_id, evicted_net_idx);
-                self.new_count = self.new_count.saturating_add(1);
-                self.new_network_counts[evicted_net_idx] =
-                    self.new_network_counts[evicted_net_idx].saturating_add(1);
-            }
+        if let Some(evicted_id) = self.tried_table.slot(target_bucket, target_pos) {
+            let evicted = self
+                .entries
+                .get_mut(&evicted_id)
+                .expect("slot id matches entries");
+            assert_eq!(evicted.table, Table::Tried);
+            evicted.table = Table::New {
+                refs: std::num::NonZeroU8::MIN,
+            };
+            let evicted = *evicted;
+            let evicted_network =
+                crate::addr_relay::AddrNetwork::from_net_addr(evicted.addr.addr());
+            self.tried_table
+                .clear_slot(target_bucket, target_pos, evicted_id, evicted_network);
+            self.tried_table.uncount_entry(evicted_network);
+            let demote_bucket = new_bucket(
+                &self.secret_key,
+                self.mapper.group_net(evicted.addr.addr()),
+                self.mapper.group_net(evicted.source),
+            );
+            let demote_pos = bucket_position(&self.secret_key, true, demote_bucket, evicted.addr);
+            self.clear_new(demote_bucket, demote_pos);
+            self.new_table
+                .set_slot(demote_bucket, demote_pos, evicted_id, evicted_network);
+            self.new_table.count_entry(evicted_network);
         }
 
-        self.set_tried_slot(target_bucket, target_pos, id, entry_net_idx);
+        self.tried_table
+            .set_slot(target_bucket, target_pos, id, network);
         if let Some(entry) = self.entries.get_mut(&id) {
             entry.table = Table::Tried;
         }
-        self.tried_count = self.tried_count.saturating_add(1);
-        self.tried_network_counts[entry_net_idx] =
-            self.tried_network_counts[entry_net_idx].saturating_add(1);
+        self.tried_table.count_entry(network);
     }
 }
 
@@ -1828,18 +1797,6 @@ const fn network_index(network: crate::addr_relay::AddrNetwork) -> usize {
         crate::addr_relay::AddrNetwork::Ipv6 => 1,
         crate::addr_relay::AddrNetwork::Onion => 2,
     }
-}
-
-fn addr_network_index(addr: crate::net::NetAddr) -> usize {
-    network_index(crate::addr_relay::AddrNetwork::from_net_addr(addr))
-}
-
-const fn allowed_networks_for_proxy(proxy: crate::net::ProxyConfig) -> [bool; NETWORK_COUNT] {
-    [
-        proxy.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv4),
-        proxy.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv6),
-        proxy.is_network_reachable(crate::addr_relay::AddrNetwork::Onion),
-    ]
 }
 
 const fn slot_bit(pos: usize) -> u64 {
@@ -2088,11 +2045,13 @@ mod tests {
         }
     }
 
+    fn network_index_of(addr: crate::net::NetSocketAddr) -> usize {
+        super::network_index(crate::addr_relay::AddrNetwork::from_net_addr(addr.addr()))
+    }
+
     fn assert_invariants<G: crate::netgroup::GroupMapper>(am: &super::AddrMan<G>) {
-        assert_eq!(am.new_buckets.len(), super::NEW_BUCKET_COUNT);
-        assert_eq!(am.tried_buckets.len(), super::TRIED_BUCKET_COUNT);
-        assert_eq!(am.new_bucket_masks.len(), super::NEW_BUCKET_COUNT);
-        assert_eq!(am.tried_bucket_masks.len(), super::TRIED_BUCKET_COUNT);
+        assert_eq!(am.new_table.bucket_count(), super::NEW_BUCKET_COUNT);
+        assert_eq!(am.tried_table.bucket_count(), super::TRIED_BUCKET_COUNT);
         assert!(am.tried_collisions.len() <= super::TRIED_COLLISIONS_MAX);
         assert_eq!(am.entries.len(), am.addr_to_id.len());
         assert_eq!(am.len(), am.entries.len());
@@ -2101,7 +2060,7 @@ mod tests {
 
         let mut seen_new_refs: std::collections::BTreeMap<super::AddrId, usize> =
             std::collections::BTreeMap::new();
-        for (bucket_idx, bucket) in am.new_buckets.iter().enumerate() {
+        for (bucket_idx, bucket) in am.new_table.slots.iter().enumerate() {
             let mut expected_masks = [0_u64; super::NETWORK_COUNT];
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
@@ -2111,19 +2070,16 @@ mod tests {
                         super::bucket_position(&am.secret_key, true, bucket_idx, entry.addr),
                         pos
                     );
-                    let net_idx = super::addr_network_index(entry.addr.addr());
+                    let net_idx = network_index_of(entry.addr);
                     expected_masks[net_idx] |= super::slot_bit(pos);
                     *seen_new_refs.entry(*id).or_insert(0) += 1;
                 }
             }
-            assert_eq!(am.new_bucket_masks[bucket_idx], expected_masks);
-            assert_eq!(expected_masks[0] & expected_masks[1], 0);
-            assert_eq!(expected_masks[0] & expected_masks[2], 0);
-            assert_eq!(expected_masks[1] & expected_masks[2], 0);
+            assert_eq!(am.new_table.masks[bucket_idx], expected_masks);
         }
 
         let mut seen_tried = 0_usize;
-        for (bucket_idx, bucket) in am.tried_buckets.iter().enumerate() {
+        for (bucket_idx, bucket) in am.tried_table.slots.iter().enumerate() {
             let mut expected_masks = [0_u64; super::NETWORK_COUNT];
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
@@ -2138,15 +2094,12 @@ mod tests {
                         super::bucket_position(&am.secret_key, false, bucket_idx, entry.addr),
                         pos
                     );
-                    let net_idx = super::addr_network_index(entry.addr.addr());
+                    let net_idx = network_index_of(entry.addr);
                     expected_masks[net_idx] |= super::slot_bit(pos);
                     seen_tried += 1;
                 }
             }
-            assert_eq!(am.tried_bucket_masks[bucket_idx], expected_masks);
-            assert_eq!(expected_masks[0] & expected_masks[1], 0);
-            assert_eq!(expected_masks[0] & expected_masks[2], 0);
-            assert_eq!(expected_masks[1] & expected_masks[2], 0);
+            assert_eq!(am.tried_table.masks[bucket_idx], expected_masks);
         }
         assert_eq!(seen_tried, am.tried_len());
 
@@ -2156,7 +2109,7 @@ mod tests {
         let mut counted_tried_networks = [0_usize; super::NETWORK_COUNT];
         for (&id, entry) in &am.entries {
             assert_eq!(am.addr_to_id.get(&entry.addr), Some(&id));
-            let net_idx = super::addr_network_index(entry.addr.addr());
+            let net_idx = network_index_of(entry.addr);
             match entry.table {
                 super::Table::Tried => {
                     counted_tried += 1;
@@ -2176,8 +2129,8 @@ mod tests {
         }
         assert_eq!(counted_new, am.new_len());
         assert_eq!(counted_tried, am.tried_len());
-        assert_eq!(am.new_network_counts, counted_new_networks);
-        assert_eq!(am.tried_network_counts, counted_tried_networks);
+        assert_eq!(am.new_table.entry_counts, counted_new_networks);
+        assert_eq!(am.tried_table.entry_counts, counted_tried_networks);
     }
 
     #[test]
@@ -2983,11 +2936,15 @@ mod tests {
         assert!(am_empty_slot.good(base_addr, true, now));
         assert!(am_empty_slot.add(first_collider, 1, now + 1, src, 0, now + 1, &mut rng));
         assert!(!am_empty_slot.good(first_collider, true, now + 2));
-        let base_net_idx = super::addr_network_index(base_addr.addr());
-        am_empty_slot.tried_buckets[target_bucket][target_pos] = None;
-        am_empty_slot.clear_tried_slot_mask(target_bucket, target_pos, base_net_idx);
-        am_empty_slot.tried_count -= 1;
-        am_empty_slot.tried_network_counts[base_net_idx] -= 1;
+        let base_id = am_empty_slot
+            .tried_table
+            .slot(target_bucket, target_pos)
+            .unwrap();
+        let base_network = crate::addr_relay::AddrNetwork::from_net_addr(base_addr.addr());
+        am_empty_slot
+            .tried_table
+            .clear_slot(target_bucket, target_pos, base_id, base_network);
+        am_empty_slot.tried_table.uncount_entry(base_network);
         am_empty_slot.resolve_collisions(now + 3);
         assert_eq!(am_empty_slot.tried_collisions_len(), 0);
         assert_eq!(
@@ -4438,7 +4395,7 @@ mod tests {
 
         check_reachable_len(&am);
         assert!(
-            am.select_reachable(proxy_ipv6_only, false, now, &mut rng)
+            am.select_reachable(proxy_ipv6_only, false, now, &mut rng, |_| true)
                 .is_none()
         );
 
@@ -4457,23 +4414,23 @@ mod tests {
         assert_eq!(am.reachable_len(proxy_onion_only), 0);
 
         assert!(
-            am.select_reachable(proxy_ipv6_only, false, now, &mut rng)
+            am.select_reachable(proxy_ipv6_only, false, now, &mut rng, |_| true)
                 .is_none()
         );
         assert!(
-            am.select_reachable(proxy_ipv6_only, true, now, &mut rng)
+            am.select_reachable(proxy_ipv6_only, true, now, &mut rng, |_| true)
                 .is_none()
         );
         assert!(
-            am.select_reachable(proxy_onion_only, false, now, &mut rng)
+            am.select_reachable(proxy_onion_only, false, now, &mut rng, |_| true)
                 .is_none()
         );
         assert!(
-            am.select_reachable(proxy_onion_no_proxy, false, now, &mut rng)
+            am.select_reachable(proxy_onion_no_proxy, false, now, &mut rng, |_| true)
                 .is_none()
         );
         assert!(
-            am.select_reachable(proxy_none, false, now, &mut rng)
+            am.select_reachable(proxy_none, false, now, &mut rng, |_| true)
                 .is_none()
         );
 
@@ -4495,19 +4452,19 @@ mod tests {
         assert_eq!(am.reachable_len(proxy_all_with_onion), 4);
 
         assert!(
-            am.select_reachable_filtered(proxy_ipv6_only, false, now, &mut rng, |addr| {
+            am.select_reachable(proxy_ipv6_only, false, now, &mut rng, |addr| {
                 addr != v6_only
             })
             .is_none()
         );
         assert!(
-            am.select_reachable_filtered(proxy_ipv6_only, true, now, &mut rng, |addr| {
+            am.select_reachable(proxy_ipv6_only, true, now, &mut rng, |addr| {
                 addr != v6_only
             })
             .is_none()
         );
         let picked_v6 = am
-            .select_reachable_filtered(proxy_ipv6_only, false, now, &mut rng, |addr| {
+            .select_reachable(proxy_ipv6_only, false, now, &mut rng, |addr| {
                 addr == v6_only
             })
             .unwrap();
@@ -4518,17 +4475,17 @@ mod tests {
         assert!(am.good(tor_only, false, now + 1));
         check_reachable_len(&am);
         assert!(
-            am.select_reachable(proxy_ipv6_only, true, now + 1, &mut rng)
+            am.select_reachable(proxy_ipv6_only, true, now + 1, &mut rng, |_| true)
                 .is_none()
         );
         assert!(
-            am.select_reachable_filtered(proxy_ipv6_only, false, now + 1, &mut rng, |addr| {
+            am.select_reachable(proxy_ipv6_only, false, now + 1, &mut rng, |addr| {
                 addr != v6_only
             })
             .is_none()
         );
         let picked_v6_tried = am
-            .select_reachable_filtered(proxy_ipv6_only, false, now + 1, &mut rng, |_| true)
+            .select_reachable(proxy_ipv6_only, false, now + 1, &mut rng, |_| true)
             .unwrap();
         assert_eq!(picked_v6_tried.addr, v6_only);
         assert!(picked_v6_tried.from_tried);
@@ -4642,24 +4599,192 @@ mod tests {
         assert_invariants(&wrap_am);
 
         let from_61 = wrap_am
-            .find_in_bucket(false, wrap_bucket, 61, super::ALL_ALLOWED_NETWORKS, |_| {
-                true
-            })
+            .find_in_bucket(
+                &wrap_am.new_table,
+                wrap_bucket,
+                61,
+                crate::net::AllowedNetworks::ALL,
+                |_| true,
+            )
             .unwrap();
         assert_eq!(from_61.addr, low_addr);
         let from_6 = wrap_am
-            .find_in_bucket(false, wrap_bucket, 6, super::ALL_ALLOWED_NETWORKS, |_| true)
+            .find_in_bucket(
+                &wrap_am.new_table,
+                wrap_bucket,
+                6,
+                crate::net::AllowedNetworks::ALL,
+                |_| true,
+            )
             .unwrap();
         assert_eq!(from_6.addr, high_addr);
         let from_60 = wrap_am
-            .find_in_bucket(false, wrap_bucket, 60, super::ALL_ALLOWED_NETWORKS, |_| {
-                true
-            })
+            .find_in_bucket(
+                &wrap_am.new_table,
+                wrap_bucket,
+                60,
+                crate::net::AllowedNetworks::ALL,
+                |_| true,
+            )
             .unwrap();
         assert_eq!(from_60.addr, high_addr);
         let from_5 = wrap_am
-            .find_in_bucket(false, wrap_bucket, 5, super::ALL_ALLOWED_NETWORKS, |_| true)
+            .find_in_bucket(
+                &wrap_am.new_table,
+                wrap_bucket,
+                5,
+                crate::net::AllowedNetworks::ALL,
+                |_| true,
+            )
             .unwrap();
         assert_eq!(from_5.addr, low_addr);
+    }
+
+    #[test]
+    fn selection_stops_at_the_ineligible_limit() {
+        let mapper = TestPrefixMapper;
+        let secret = [0x31_u8; 32];
+        let now = 50_000_000_u64;
+        let addr = v4_addr(44, 1, 1, 1, 8333);
+        let source = v4_ip(70, 1, 1, 1);
+        let mut am = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        assert!(am.add(addr, 1, now, source, 0, now, &mut TestRng::new(1)));
+
+        let bucket = super::new_bucket(
+            &secret,
+            crate::netgroup::GroupMapper::group_net(&mapper, addr.addr()),
+            crate::netgroup::GroupMapper::group_net(&mapper, source.into()),
+        );
+        let hit = [u64::try_from(bucket).unwrap(), 0, 0];
+        let calls = std::cell::Cell::new(0_usize);
+        let mut rng = SeqRng::new(hit.repeat(super::SELECT_INELIGIBLE_MAX), u64::MAX);
+        let selected = am.select_reachable(
+            crate::net::ProxyConfig::default(),
+            true,
+            now,
+            &mut rng,
+            |_| {
+                calls.set(calls.get() + 1);
+                false
+            },
+        );
+        assert_eq!(selected, None);
+        assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX);
+        assert_eq!(rng.idx, rng.values.len());
+
+        calls.set(0);
+        let mut rng = SeqRng::new(hit.repeat(super::SELECT_INELIGIBLE_MAX), u64::MAX);
+        let selected = am.select_reachable(
+            crate::net::ProxyConfig::default(),
+            true,
+            now,
+            &mut rng,
+            |_| {
+                calls.set(calls.get() + 1);
+                calls.get() == super::SELECT_INELIGIBLE_MAX
+            },
+        );
+        assert_eq!(selected.unwrap().addr, addr);
+        assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX);
+    }
+
+    #[test]
+    fn ineligible_hit_draws_the_table_again() {
+        let mapper = TestPrefixMapper;
+        let secret = [0x32_u8; 32];
+        let now = 50_000_000_u64;
+        let tried_addr = v4_addr(44, 1, 1, 1, 8333);
+        let new_addr = v4_addr(45, 1, 1, 1, 8333);
+        let source = v4_ip(70, 1, 1, 1);
+        let mut rng = TestRng::new(2);
+        let mut am = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        assert!(am.add(tried_addr, 1, now, source, 0, now, &mut rng));
+        assert!(am.good(tried_addr, false, now));
+        assert!(am.add(new_addr, 1, now, source, 0, now, &mut rng));
+
+        let later = now + super::RECENT_TRY_DEPRIORITIZE_SECS;
+        let tried_bucket = u64::try_from(am.tried_slot(tried_addr).bucket).unwrap();
+        let new_bucket = u64::try_from(super::new_bucket(
+            &secret,
+            crate::netgroup::GroupMapper::group_net(&mapper, new_addr.addr()),
+            crate::netgroup::GroupMapper::group_net(&mapper, source.into()),
+        ))
+        .unwrap();
+        for (draws, rejected, expected, from_tried) in [
+            (
+                vec![0, tried_bucket, 0, 0, 1, new_bucket, 0, 0],
+                tried_addr,
+                new_addr,
+                false,
+            ),
+            (
+                vec![1, new_bucket, 0, 0, 0, tried_bucket, 0, 0],
+                new_addr,
+                tried_addr,
+                true,
+            ),
+        ] {
+            let mut rng = SeqRng::new(draws, u64::MAX);
+            let selected = am
+                .select_reachable(
+                    crate::net::ProxyConfig::default(),
+                    false,
+                    later,
+                    &mut rng,
+                    |addr| addr != rejected,
+                )
+                .unwrap();
+            assert_eq!(selected.addr, expected);
+            assert_eq!(selected.from_tried, from_tried);
+            assert_eq!(rng.idx, rng.values.len());
+        }
+    }
+
+    #[test]
+    fn empty_tables_cost_no_draws() {
+        let mapper = TestPrefixMapper;
+        let secret = [0x33_u8; 32];
+        let now = 50_000_000_u64;
+        let addr = v4_addr(44, 1, 1, 1, 8333);
+        let source = v4_ip(70, 1, 1, 1);
+        let mut am = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
+        assert!(am.add(addr, 1, now, source, 0, now, &mut TestRng::new(3)));
+        assert!(am.good(addr, false, now));
+        let later = now + super::RECENT_TRY_DEPRIORITIZE_SECS;
+
+        let ipv6_only = crate::net::ProxyConfig {
+            onlynet: crate::net::AllowedNetworks {
+                ipv6: true,
+                ..crate::net::AllowedNetworks::NONE
+            },
+            ..crate::net::ProxyConfig::default()
+        };
+        for (proxy, new_only) in [
+            (ipv6_only, false),
+            (ipv6_only, true),
+            (crate::net::ProxyConfig::default(), true),
+        ] {
+            let mut rng = SeqRng::new(Vec::new(), 0);
+            assert_eq!(
+                am.select_reachable(proxy, new_only, later, &mut rng, |_| true),
+                None
+            );
+            assert_eq!(rng.idx, 0);
+        }
+
+        let bucket = u64::try_from(am.tried_slot(addr).bucket).unwrap();
+        let mut rng = SeqRng::new(vec![bucket, 0, 0], u64::MAX);
+        let selected = am
+            .select_reachable(
+                crate::net::ProxyConfig::default(),
+                false,
+                later,
+                &mut rng,
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(selected.addr, addr);
+        assert!(selected.from_tried);
+        assert_eq!(rng.idx, rng.values.len());
     }
 }

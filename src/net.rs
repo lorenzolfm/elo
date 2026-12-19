@@ -923,6 +923,14 @@ impl AllowedNetworks {
             NetAddr::TorV3(_) => self.onion,
         }
     }
+
+    pub const fn allows_network(self, network: crate::addr_relay::AddrNetwork) -> bool {
+        match network {
+            crate::addr_relay::AddrNetwork::Ipv4 => self.ipv4,
+            crate::addr_relay::AddrNetwork::Ipv6 => self.ipv6,
+            crate::addr_relay::AddrNetwork::Onion => self.onion,
+        }
+    }
 }
 
 impl Default for AllowedNetworks {
@@ -976,12 +984,14 @@ impl ProxyConfig {
     }
 
     pub const fn is_network_reachable(self, network: crate::addr_relay::AddrNetwork) -> bool {
-        match network {
-            crate::addr_relay::AddrNetwork::Ipv4 => self.onlynet.ipv4,
-            crate::addr_relay::AddrNetwork::Ipv6 => self.onlynet.ipv6,
-            crate::addr_relay::AddrNetwork::Onion => {
-                self.onlynet.onion && self.onion_proxy().is_some()
-            }
+        self.reachable_networks().allows_network(network)
+    }
+
+    pub const fn reachable_networks(self) -> AllowedNetworks {
+        AllowedNetworks {
+            ipv4: self.onlynet.ipv4,
+            ipv6: self.onlynet.ipv6,
+            onion: self.onlynet.onion && self.onion_proxy().is_some(),
         }
     }
 
