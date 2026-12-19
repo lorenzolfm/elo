@@ -11,7 +11,10 @@ mod blockfilter;
 pub mod chain;
 mod chain_owner;
 pub mod chainparams;
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to the mempool in #374"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "compared by replacement in #380")
+)]
 mod cluster_linearize;
 pub mod config;
 mod grid;
@@ -45,6 +48,8 @@ mod storage;
 mod swiftsync;
 mod transaction;
 mod transport;
+#[cfg_attr(not(test), expect(dead_code, reason = "wired to the mempool in #377"))]
+mod txgraph;
 mod txindex;
 #[cfg(any(test, fuzzing))]
 mod utreexo;
@@ -80,6 +85,7 @@ pub mod fuzz {
     pub use crate::storage::fuzz::storage;
     pub use crate::swiftsync::fuzz::swiftsync;
     pub use crate::transport::fuzz::v2_frame;
+    pub use crate::txgraph::fuzz::txgraph;
     pub use crate::utreexo::fuzz::utreexo;
     pub use crate::utreexo_forest::fuzz::utreexo_forest;
     pub use crate::utxo::fuzz::utxo;
