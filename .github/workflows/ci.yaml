@@ -368,7 +368,7 @@ jobs:
           head="$(git ls-remote --exit-code origin refs/heads/main)"
           head_sha="${head%%[[:space:]]*}"
           [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
-          tags=("sha-$GITHUB_SHA")
+          tags=("sha-$GITHUB_SHA" "$GITHUB_SHA")
           if test "$head_sha" = "$GITHUB_SHA"; then
             tags+=("main")
           fi
@@ -437,6 +437,19 @@ jobs:
           ref: main
           token: ${{ secrets.HOMELAB_REPO_TOKEN }}
           path: homelab
+
+      - name: Refuse to overwrite a held image
+        if: ${{ steps.freshness.outputs.deploy == 'true' }}
+        working-directory: homelab
+        run: |
+          set -euo pipefail
+          pattern='^ +image: ghcr\.io/lorenzolfm/elo:(main|[0-9a-f]{40})@sha256:[0-9a-f]{64}$'
+          for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
+            if test "$(grep --count --extended-regexp "$pattern" "$manifest")" != 1; then
+              echo "$manifest must have one elo image tagged main or <commit>; any other tag holds the deploy" >&2
+              exit 1
+            fi
+          done
 
       - name: Deploy through a homelab pull request
         if: ${{ steps.freshness.outputs.deploy == 'true' }}
