@@ -2,16 +2,13 @@ name: audit
 
 on:
   pull_request:
-    paths:
+    paths: &audit_paths
       - "Cargo.lock"
       - "fuzz/Cargo.lock"
       - ".github/workflows/audit.yaml"
   push:
     branches: [main]
-    paths:
-      - "Cargo.lock"
-      - "fuzz/Cargo.lock"
-      - ".github/workflows/audit.yaml"
+    paths: *audit_paths
   schedule:
     - cron: "0 6 * * 1"
   workflow_dispatch:
