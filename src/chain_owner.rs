@@ -198,6 +198,23 @@ enum ChainCommand {
             Result<Option<crate::index::StoredFilter>, crate::index::IndexError>,
         >,
     },
+    UtxoStats {
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>,
+        >,
+    },
+    TxposHeight {
+        reply: tokio::sync::oneshot::Sender<Option<usize>>,
+    },
+    TxidHeight {
+        reply: tokio::sync::oneshot::Sender<Option<usize>>,
+    },
+    ReadTransactionByTxid {
+        txid: [u8; 32],
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+        >,
+    },
     ReadFilterByHash {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
@@ -356,6 +373,20 @@ impl ChainOwner {
         Ok(Self::with_handle(cmd_tx, snapshot_rx, join))
     }
 
+    #[cfg(test)]
+    pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
+        let mut inner = chain.into_inner();
+        let initial = inner.snapshot();
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
+        inner.attach_snapshot_sender(snapshot_tx);
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+        let join = std::thread::Builder::new()
+            .name(String::from(CHAIN_THREAD_NAME))
+            .spawn(move || owner_loop(inner, cmd_rx))
+            .expect("spawn test chain thread");
+        Self::with_handle(cmd_tx, snapshot_rx, join)
+    }
+
     fn with_handle(
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
@@ -457,6 +488,36 @@ impl ChainOwner {
 
     pub async fn shutdown_without_flush(self) -> Result<(), ChainShutdownError> {
         self.shutdown_inner(false).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shutdown_without_flush_blocking(self) -> Result<(), ChainShutdownError> {
+        let (reply, mut result) = tokio::sync::oneshot::channel();
+        let mut command = ChainCommand::Shutdown {
+            flush: false,
+            reply,
+        };
+        let sent = loop {
+            match self.tx.try_send(command) {
+                Ok(()) => break true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(unsent)) => {
+                    command = unsent;
+                    std::thread::yield_now();
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break false,
+            }
+        };
+        drop(self.tx);
+        self.join
+            .join()
+            .map_err(|_| ChainShutdownError::ThreadPanicked)?;
+        if !sent {
+            return Err(ChainShutdownError::ChannelClosed);
+        }
+        result
+            .try_recv()
+            .map_err(|_| ChainShutdownError::ChannelClosed)?
+            .map_err(ChainShutdownError::Storage)
     }
 
     async fn shutdown_inner(self, flush: bool) -> Result<(), ChainShutdownError> {
@@ -561,6 +622,32 @@ impl ChainHandle {
     ) -> Result<Result<Option<crate::index::StoredFilter>, crate::index::IndexError>, ChainCallError>
     {
         self.call(|reply| ChainCommand::ReadBlockFilter { height, reply })
+            .await
+    }
+
+    pub async fn utxo_stats(
+        &self,
+    ) -> Result<Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::UtxoStats { reply }).await
+    }
+
+    pub async fn txpos_height(&self) -> Result<Option<usize>, ChainCallError> {
+        self.call(|reply| ChainCommand::TxposHeight { reply }).await
+    }
+
+    pub async fn txid_height(&self) -> Result<Option<usize>, ChainCallError> {
+        self.call(|reply| ChainCommand::TxidHeight { reply }).await
+    }
+
+    pub async fn read_transaction_by_txid(
+        &self,
+        txid: [u8; 32],
+    ) -> Result<
+        Result<Option<crate::index::StoredTransaction>, crate::index::IndexError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ReadTransactionByTxid { txid, reply })
             .await
     }
 
@@ -857,6 +944,22 @@ fn owner_loop(
             }
             ChainCommand::ReadBlockFilter { height, reply } => {
                 let _ = reply.send(inner.read_block_filter(height));
+            }
+            ChainCommand::UtxoStats { reply } => {
+                let _ = reply.send(inner.utxo_stats());
+            }
+            ChainCommand::TxposHeight { reply } => {
+                let _ = reply.send(inner.txpos_height());
+            }
+            ChainCommand::TxidHeight { reply } => {
+                let _ = reply.send(inner.txid_height());
+            }
+            ChainCommand::ReadTransactionByTxid { txid, reply } => {
+                let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
+                let result = inner
+                    .lookup_transaction(hash)
+                    .map(|found| found.map(|(stored, _)| stored));
+                let _ = reply.send(result);
             }
             ChainCommand::ReadFilterByHash { hash, reply } => {
                 let _ = reply.send(inner.read_filter_by_hash(hash));
@@ -1155,12 +1258,106 @@ fn owner_loop(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) struct TestChain {
+        owner: Option<super::ChainOwner>,
+        pub(crate) handle: super::ChainHandle,
+    }
+
+    impl TestChain {
+        pub(crate) fn from_chain(chain: crate::chain::Chain) -> Self {
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            Self {
+                owner: Some(owner),
+                handle,
+            }
+        }
+
+        pub(crate) fn new(network: crate::chainparams::Network) -> Self {
+            Self::from_chain(crate::chain::Chain::new(network))
+        }
+
+        pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(future)
+        }
+
+        pub(crate) fn extend(&self, headers: &[crate::block::BlockHeader]) {
+            self.extend_at(headers, crate::fixtures::CLOCK);
+        }
+
+        pub(crate) fn extend_at(&self, headers: &[crate::block::BlockHeader], clock: u64) {
+            self.block_on(
+                self.handle
+                    .extend_headers(crate::fixtures::headers_batch(headers), clock),
+            )
+            .unwrap()
+            .unwrap();
+        }
+
+        pub(crate) fn connect_range(&self, start_height: usize, blocks: &[crate::block::Block]) {
+            self.block_on(self.handle.connect_range(start_height, blocks));
+        }
+
+        pub(crate) fn read_block_filter(
+            &self,
+            height: usize,
+        ) -> Option<crate::index::StoredFilter> {
+            self.block_on(self.handle.read_block_filter(height))
+                .unwrap()
+                .unwrap()
+        }
+
+        pub(crate) fn flush(&self) {
+            self.block_on(self.handle.flush()).unwrap().unwrap();
+        }
+    }
+
+    impl Drop for TestChain {
+        fn drop(&mut self) {
+            if let Some(owner) = self.owner.take() {
+                let stopped = owner.shutdown_without_flush_blocking();
+                if !std::thread::panicking() {
+                    stopped.unwrap();
+                }
+            }
+        }
+    }
+
+    impl super::ChainHandle {
+        pub(crate) async fn connect_range(
+            &self,
+            start_height: usize,
+            blocks: &[crate::block::Block],
+        ) {
+            let mut checked = std::collections::VecDeque::with_capacity(blocks.len());
+            for (offset, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(start_height + offset).unwrap();
+                let position = self.block_position(height).await.unwrap().unwrap();
+                let mut raw = Vec::new();
+                crate::serialize::Encode::encode(block, &mut raw);
+                checked.push_back(crate::block::CheckedBlock::decode_raw(position, &raw).unwrap());
+            }
+            let first = checked.pop_front().unwrap();
+            self.connect_blocks(first, checked.into())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use crate::serialize::Encode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const RESPONSIVENESS_NURSERY_BYTES: std::num::NonZeroUsize =
         std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+
+    const METADATA_REPLIES_MEDIAN_MIN: usize = 4;
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -1507,80 +1704,64 @@ mod tests {
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
-            let done = std::cell::Cell::new(false);
-            let meta_latencies = std::cell::RefCell::new(Vec::new());
+            let mut checked_blocks = Vec::with_capacity(blocks.len());
+            for (index, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                let position = handle.block_position(height).await.unwrap().unwrap();
+                checked_blocks.push(check_block_at(block, position));
+            }
+            let mut metadata_replies = vec![0_usize; blocks.len()];
 
             {
                 let server =
                     rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let work = async {
-                    let connect_handle = handle.clone();
-                    let connector = async {
-                        for (index, block) in blocks.iter().enumerate() {
-                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
-                            let pos = connect_handle
-                                .block_position(height)
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            let checked = check_block_at(block, pos);
-                            connect_handle
-                                .connect_blocks(checked, Vec::new())
-                                .await
-                                .unwrap()
-                                .unwrap();
-                        }
-                        done.set(true);
-                    };
-                    let client = async {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_millis(25));
-                        loop {
-                            interval.tick().await;
-                            for body in [
-                                r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
-                                r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
-                            ] {
-                                let start = std::time::Instant::now();
-                                let response = rpc_post(rpc_addr, &auth, body).await;
-                                let elapsed = start.elapsed();
-                                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                                meta_latencies.borrow_mut().push(elapsed);
-                            }
-                            if done.get() {
-                                break;
-                            }
-                        }
+                    let mut connects = std::collections::VecDeque::new();
+                    for checked in checked_blocks {
+                        let connect = handle
+                            .start_call(|reply| super::ChainCommand::ConnectBlocks {
+                                first: Box::new(checked),
+                                rest: Vec::new(),
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                        connects.push_back(connect);
+                    }
 
-                        let tip_hash =
-                            crate::chain::hash_display(blocks.last().unwrap().header.hash())
-                                .to_string();
-                        let getblock_body = format!(
-                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
-                        );
-                        let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    let mut bodies = [
+                        r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
+                    ]
+                    .into_iter()
+                    .cycle();
+                    while !connects.is_empty() {
+                        let response = rpc_post(rpc_addr, &auth, bodies.next().unwrap()).await;
                         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                        assert!(response.contains(&tip_hash), "{response}");
-                        assert!(response.contains("\"height\":32"), "{response}");
-                    };
-                    let mut connector = std::pin::pin!(connector);
-                    let mut client = std::pin::pin!(client);
-                    let mut connector_done = false;
-                    let mut client_done = false;
-                    std::future::poll_fn(|cx| {
-                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
-                            connector_done = true;
+                        while let Some(connect) = connects.front_mut() {
+                            match connect.try_recv() {
+                                Ok(result) => {
+                                    result.unwrap();
+                                    connects.pop_front();
+                                }
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+                                Err(error) => panic!("chain owner dropped a connect: {error}"),
+                            }
                         }
-                        if !client_done && client.as_mut().poll(cx).is_ready() {
-                            client_done = true;
+                        if !connects.is_empty() {
+                            metadata_replies[blocks.len() - connects.len()] += 1;
                         }
-                        if connector_done && client_done {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
+                    }
+
+                    let tip_hash = crate::chain::hash_display(blocks.last().unwrap().header.hash())
+                        .to_string();
+                    let getblock_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
+                    );
+                    let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    assert!(response.contains(&tip_hash), "{response}");
+                    assert!(response.contains("\"height\":32"), "{response}");
                 };
 
                 let mut server = std::pin::pin!(server);
@@ -1595,13 +1776,11 @@ mod tests {
                 .await;
             }
 
-            let mut samples = meta_latencies.into_inner();
-            assert!(!samples.is_empty());
-            samples.sort_unstable();
-            let p99 = samples[(samples.len() * 99) / 100];
+            metadata_replies.sort_unstable();
+            let median = metadata_replies[metadata_replies.len() / 2];
             assert!(
-                p99 < std::time::Duration::from_millis(20),
-                "metadata RPC p99 latency {p99:?} exceeded 20ms"
+                median >= METADATA_REPLIES_MEDIAN_MIN,
+                "metadata RPCs waited for block connects: sorted replies per connect {metadata_replies:?}"
             );
             assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
 
@@ -2192,7 +2371,7 @@ mod tests {
                     .unwrap();
             }
 
-            runner.run_all_to_height(2).await;
+            runner.run_all_to_height(index_config, 2).await;
 
             let snapshot = handle.snapshot();
             assert_eq!(snapshot.indexes.blockfilter, Some(2));
