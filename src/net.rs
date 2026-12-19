@@ -1985,21 +1985,6 @@ async fn v2_handshake_stream(
         };
         let mut slice = &buf[..count];
         while !slice.is_empty() {
-            if let crate::transport::V2Handshake::Key(mut key) = handshake {
-                if key.feed(&mut slice) {
-                    let (reply, next) =
-                        match tokio::task::spawn_blocking(move || key.derive_reply()).await {
-                            Ok(done) => done,
-                            Err(error) => panic!("v2 key exchange task failed: {error}"),
-                        };
-                    stream.write_all(&reply).await.map_err(HandshakeError::Io)?;
-                    handshake = next;
-                } else {
-                    assert!(slice.is_empty());
-                    handshake = crate::transport::V2Handshake::Key(key);
-                }
-                continue;
-            }
             match handshake
                 .feed(&mut slice)
                 .map_err(HandshakeError::Transport)?
@@ -2008,7 +1993,12 @@ async fn v2_handshake_stream(
                     assert!(slice.is_empty());
                     handshake = next;
                 }
-                crate::transport::V2HandshakeStep::SendReply { reply, next } => {
+                crate::transport::V2HandshakeStep::KeyReceived(key) => {
+                    let (reply, next) =
+                        match tokio::task::spawn_blocking(move || key.derive_reply()).await {
+                            Ok(derived) => derived,
+                            Err(error) => panic!("v2 key exchange task failed: {error}"),
+                        };
                     stream.write_all(&reply).await.map_err(HandshakeError::Io)?;
                     handshake = next;
                 }
@@ -2467,22 +2457,58 @@ pub(crate) fn spawn_seed_lookup(
 
 const OFFLOAD_PAYLOAD_BYTES_MIN: usize = 65_536;
 
-enum PendingDecrypt {
-    V1(tokio::task::JoinHandle<Result<crate::transport::Message, crate::transport::Error>>),
-    V2(
-        tokio::task::JoinHandle<(
-            crate::bip324::Bip324RecvCipher,
-            Result<crate::transport::V2Decrypted, crate::transport::Error>,
-        )>,
-    ),
+enum PayloadJob {
+    V1 {
+        header: crate::transport::MessageHeader,
+        payload: Vec<u8>,
+    },
+    V2(crate::transport::V2DecryptJob),
+}
+
+enum PayloadDone {
+    V1(Result<crate::transport::Message, crate::transport::Error>),
+    V2(crate::transport::V2DecryptDone),
+}
+
+impl PayloadJob {
+    fn payload_bytes(&self) -> usize {
+        match self {
+            PayloadJob::V1 { payload, .. } => payload.len(),
+            PayloadJob::V2(job) => job.contents_len(),
+        }
+    }
+
+    fn run(self) -> PayloadDone {
+        match self {
+            PayloadJob::V1 { header, payload } => {
+                PayloadDone::V1(crate::transport::check_payload(header, payload))
+            }
+            PayloadJob::V2(job) => PayloadDone::V2(job.run()),
+        }
+    }
+}
+
+enum ReceiveProgress {
+    Boundary,
+    Payload(ReceivePermit),
+    Offloaded(tokio::task::JoinHandle<(ReceivePermit, PayloadDone)>),
+}
+
+impl ReceiveProgress {
+    fn take_payload_permit(&mut self) -> ReceivePermit {
+        let ReceiveProgress::Payload(permit) = std::mem::replace(self, ReceiveProgress::Boundary)
+        else {
+            unreachable!("a complete payload holds its receive permit");
+        };
+        permit
+    }
 }
 
 struct PeerSocket {
     stream: tokio::net::TcpStream,
     framing: crate::transport::PeerFraming,
     traffic: PeerTraffic,
-    in_progress_permit: Option<ReceivePermit>,
-    pending_decrypt: Option<PendingDecrypt>,
+    receive_progress: ReceiveProgress,
 }
 
 impl PeerSocket {
@@ -2491,8 +2517,7 @@ impl PeerSocket {
             stream,
             framing: crate::transport::PeerFraming::v1(network),
             traffic: PeerTraffic::default(),
-            in_progress_permit: None,
-            pending_decrypt: None,
+            receive_progress: ReceiveProgress::Boundary,
         }
     }
 
@@ -2504,8 +2529,7 @@ impl PeerSocket {
             stream,
             framing: crate::transport::PeerFraming::v2(transport),
             traffic: PeerTraffic::default(),
-            in_progress_permit: None,
-            pending_decrypt: None,
+            receive_progress: ReceiveProgress::Boundary,
         }
     }
 
@@ -2590,37 +2614,19 @@ impl PeerSocket {
         Ok(message)
     }
 
-    async fn await_pending_decrypt(
+    fn finish_payload(
         &mut self,
-    ) -> Result<Option<crate::transport::Message>, ReceiveError> {
-        let Some(pending) = self.pending_decrypt.as_mut() else {
-            return Ok(None);
-        };
-        let result = match pending {
-            PendingDecrypt::V1(handle) => {
-                let checked = match handle.await {
-                    Ok(done) => done,
-                    Err(error) => panic!("v1 payload checksum task failed: {error}"),
-                };
-                self.pending_decrypt = None;
-                checked.map(Some)
-            }
-            PendingDecrypt::V2(handle) => {
-                let (recv, decrypted) = match handle.await {
-                    Ok(done) => done,
-                    Err(error) => panic!("v2 payload decrypt task failed: {error}"),
-                };
-                self.pending_decrypt = None;
+        done: PayloadDone,
+    ) -> Result<Option<crate::transport::Message>, crate::transport::Error> {
+        match done {
+            PayloadDone::V1(checked) => checked.map(Some),
+            PayloadDone::V2(done) => {
                 let crate::transport::PeerFraming::V2(transport) = &mut self.framing else {
-                    unreachable!("v2 decrypt task requires v2 framing");
+                    unreachable!("a v2 decrypt job comes from v2 framing");
                 };
-                transport.finish_decrypt(recv, decrypted)
+                transport.finish_decrypt(done)
             }
-        };
-        result.map_err(|error| {
-            self.in_progress_permit = None;
-            ReceiveError::Transport(error)
-        })
+        }
     }
 
     async fn receive_bounded(
@@ -2628,150 +2634,98 @@ impl PeerSocket {
         budget: &PeerReceiveBudget,
     ) -> Result<(crate::transport::Message, ReceivePermit), ReceiveError> {
         let (message, permit) = loop {
-            if self.pending_decrypt.is_some() {
-                if let Some(message) = self.await_pending_decrypt().await? {
-                    let Some(permit) = self.in_progress_permit.take() else {
-                        unreachable!("offloaded payload read holds receive permit");
+            let (permit, done) =
+                if let ReceiveProgress::Offloaded(handle) = &mut self.receive_progress {
+                    let finished = match handle.await {
+                        Ok(finished) => finished,
+                        Err(error) => panic!("payload task failed: {error}"),
                     };
-                    assert_eq!(permit.bytes(), message.wire_length());
-                    break (message, permit);
-                }
-                if self.in_progress_permit.take().is_some() {
-                    tokio::task::yield_now().await;
-                }
-                continue;
-            }
-            match &mut self.framing {
-                crate::transport::PeerFraming::V1 { network, frame } => {
-                    let network = *network;
-                    if let Some(header) = frame
-                        .decoded_header(network)
-                        .map_err(ReceiveError::Transport)?
-                    {
-                        let wire_length =
-                            crate::transport::MESSAGE_HEADER_SIZE + header.payload_length();
-                        assert!(self.in_progress_permit.is_none());
-                        let permit = budget.acquire(wire_length).await;
-                        frame.begin_payload(header);
-                        self.in_progress_permit = Some(permit);
-                    }
-                    if let Some((header, payload)) = frame.take_ready_payload() {
-                        assert!(frame.at_boundary());
-                        if payload.len() >= OFFLOAD_PAYLOAD_BYTES_MIN {
-                            let handle = tokio::task::spawn_blocking(move || {
-                                crate::transport::check_payload(header, payload)
-                            });
-                            self.pending_decrypt = Some(PendingDecrypt::V1(handle));
-                            continue;
+                    self.receive_progress = ReceiveProgress::Boundary;
+                    finished
+                } else {
+                    let job = match &mut self.framing {
+                        crate::transport::PeerFraming::V1 { network, frame } => {
+                            if let Some(header) = frame
+                                .decoded_header(*network)
+                                .map_err(ReceiveError::Transport)?
+                            {
+                                let wire_length =
+                                    crate::transport::MESSAGE_HEADER_SIZE + header.payload_length();
+                                assert!(matches!(self.receive_progress, ReceiveProgress::Boundary));
+                                let permit = budget.acquire(wire_length).await;
+                                frame.begin_payload(header);
+                                self.receive_progress = ReceiveProgress::Payload(permit);
+                            }
+                            if let Some((header, payload)) = frame.take_ready_payload() {
+                                assert!(frame.at_boundary());
+                                PayloadJob::V1 { header, payload }
+                            } else {
+                                let count = frame
+                                    .read_target()
+                                    .read(&mut self.stream)
+                                    .await
+                                    .map_err(ReceiveError::Io)?;
+                                if count == 0 {
+                                    return Err(ReceiveError::Closed);
+                                }
+                                continue;
+                            }
                         }
-                        let message =
-                            crate::transport::check_payload(header, payload).map_err(|error| {
-                                self.in_progress_permit = None;
-                                ReceiveError::Transport(error)
-                            })?;
-                        let Some(permit) = self.in_progress_permit.take() else {
-                            unreachable!("v1 payload read holds receive permit");
-                        };
-                        assert_eq!(permit.bytes(), message.wire_length());
-                        break (message, permit);
-                    }
-                    let count = match frame.read_target() {
-                        crate::transport::V1ReadTarget::Header { buf, filled } => {
-                            assert!(!buf.is_empty());
-                            let count = self.stream.read(buf).await.map_err(ReceiveError::Io)?;
-                            *filled += count;
-                            count
-                        }
-                        crate::transport::V1ReadTarget::Payload { buf, remaining } => {
-                            assert!(remaining > 0);
-                            let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
-                            (&mut self.stream)
-                                .take(limit)
-                                .read_buf(buf)
+                        crate::transport::PeerFraming::V2(transport) => {
+                            if let (ReceiveProgress::Boundary, Some(wire_length)) =
+                                (&self.receive_progress, transport.pending_wire_length())
+                            {
+                                let permit = budget.acquire(wire_length).await;
+                                self.receive_progress = ReceiveProgress::Payload(permit);
+                            }
+                            if transport.has_unread() {
+                                let fed = transport.feed_unread_step().map_err(|error| {
+                                    self.receive_progress = ReceiveProgress::Boundary;
+                                    ReceiveError::Transport(error)
+                                })?;
+                                if let Some(message) = fed {
+                                    break (message, self.receive_progress.take_payload_permit());
+                                }
+                                if transport.pending_wire_length().is_none()
+                                    && matches!(self.receive_progress, ReceiveProgress::Payload(_))
+                                {
+                                    self.receive_progress = ReceiveProgress::Boundary;
+                                    tokio::task::yield_now().await;
+                                }
+                                continue;
+                            }
+                            let count = transport
+                                .read_target()
+                                .read(&mut self.stream)
                                 .await
-                                .map_err(ReceiveError::Io)?
+                                .map_err(ReceiveError::Io)?;
+                            if count == 0 {
+                                return Err(ReceiveError::Closed);
+                            }
+                            transport.finish_length().map_err(ReceiveError::Transport)?;
+                            let Some(job) = transport.take_ready_decrypt_job() else {
+                                continue;
+                            };
+                            PayloadJob::V2(job)
                         }
                     };
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                }
-                crate::transport::PeerFraming::V2(transport) => {
-                    if let (None, Some(wire_length)) =
-                        (&self.in_progress_permit, transport.pending_wire_length())
-                    {
-                        self.in_progress_permit = Some(budget.acquire(wire_length).await);
-                    }
-                    if transport.has_unread() {
-                        if let Some(message) = transport.feed_unread_step().map_err(|error| {
-                            self.in_progress_permit = None;
-                            ReceiveError::Transport(error)
-                        })? {
-                            let Some(permit) = self.in_progress_permit.take() else {
-                                unreachable!("v2 payload read holds receive permit");
-                            };
-                            assert_eq!(permit.bytes(), message.wire_length());
-                            break (message, permit);
-                        }
-                        if transport.pending_wire_length().is_none()
-                            && self.in_progress_permit.take().is_some()
-                        {
-                            tokio::task::yield_now().await;
-                        }
+                    let permit = self.receive_progress.take_payload_permit();
+                    if job.payload_bytes() >= OFFLOAD_PAYLOAD_BYTES_MIN {
+                        self.receive_progress =
+                            ReceiveProgress::Offloaded(tokio::task::spawn_blocking(move || {
+                                (permit, job.run())
+                            }));
                         continue;
                     }
-                    let count = match transport.read_target() {
-                        crate::transport::V2ReadTarget::Length { buf, filled } => {
-                            assert!(!buf.is_empty());
-                            let count = self.stream.read(buf).await.map_err(ReceiveError::Io)?;
-                            *filled += count;
-                            count
-                        }
-                        crate::transport::V2ReadTarget::Payload { buf, remaining } => {
-                            assert!(remaining > 0);
-                            let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
-                            (&mut self.stream)
-                                .take(limit)
-                                .read_buf(buf)
-                                .await
-                                .map_err(ReceiveError::Io)?
-                        }
-                    };
-                    if count == 0 {
-                        return Err(ReceiveError::Closed);
-                    }
-                    transport.finish_length().map_err(|error| {
-                        self.in_progress_permit = None;
-                        ReceiveError::Transport(error)
-                    })?;
-                    if let Some(job) = transport.take_ready_decrypt_job() {
-                        if job.contents_len() >= OFFLOAD_PAYLOAD_BYTES_MIN {
-                            let handle = tokio::task::spawn_blocking(move || job.run());
-                            self.pending_decrypt = Some(PendingDecrypt::V2(handle));
-                            continue;
-                        }
-                        let (recv, decrypted) = job.run();
-                        if let Some(message) =
-                            transport.finish_decrypt(recv, decrypted).map_err(|error| {
-                                self.in_progress_permit = None;
-                                ReceiveError::Transport(error)
-                            })?
-                        {
-                            let Some(permit) = self.in_progress_permit.take() else {
-                                unreachable!("v2 payload read holds receive permit");
-                            };
-                            assert_eq!(permit.bytes(), message.wire_length());
-                            break (message, permit);
-                        }
-                        if transport.pending_wire_length().is_none()
-                            && self.in_progress_permit.take().is_some()
-                        {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                }
+                    (permit, job.run())
+                };
+            if let Some(message) = self.finish_payload(done).map_err(ReceiveError::Transport)? {
+                break (message, permit);
             }
+            drop(permit);
+            tokio::task::yield_now().await;
         };
+        assert_eq!(permit.bytes(), message.wire_length());
         self.traffic.record_recv(message.wire_length(), clock());
         Ok((message, permit))
     }
@@ -3222,23 +3176,12 @@ pub(crate) mod fuzz {
                 Ok(None) if unread.is_empty() => break FrameEnd::BytesEnded,
                 Ok(None) => {
                     let size = read_sizes.next().unwrap_or(std::num::NonZeroUsize::MAX);
-                    match frame.read_target() {
-                        crate::transport::V1ReadTarget::Header { buf, filled } => {
-                            assert!(!buf.is_empty());
-                            let count = size.get().min(buf.len()).min(unread.len());
-                            let (read, rest) = unread.split_at(count);
-                            buf[..count].copy_from_slice(read);
-                            *filled += count;
-                            unread = rest;
-                        }
-                        crate::transport::V1ReadTarget::Payload { buf, remaining } => {
-                            assert!(remaining > 0);
-                            let count = size.get().min(remaining).min(unread.len());
-                            let (read, rest) = unread.split_at(count);
-                            buf.extend_from_slice(read);
-                            unread = rest;
-                        }
-                    }
+                    let (mut read, _) = unread.split_at(size.get().min(unread.len()));
+                    let offered_count = read.len();
+                    frame.read_target().fill(&mut read);
+                    let count = offered_count - read.len();
+                    assert!(count > 0);
+                    unread = &unread[count..];
                 }
                 Err(error) => {
                     break FrameEnd::Refused {
@@ -4965,7 +4908,10 @@ mod tests {
                 assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
             }
             assert_eq!(budget.peer_receive_bytes(peer), 0);
-            assert!(socket.in_progress_permit.is_none());
+            assert!(matches!(
+                socket.receive_progress,
+                super::ReceiveProgress::Boundary
+            ));
 
             let (message, permit) =
                 tokio::time::timeout(timeout, socket.receive_bounded(&peer_budget))
@@ -6222,6 +6168,7 @@ mod tests {
             let expected_block = block_payload.clone();
             let mut resp_transport = crate::transport::V2Transport::new(resp_cipher);
             let block_wire = resp_transport.encode(crate::protocol::BLOCK, &block_payload);
+            let block_wire_length = block_wire.len();
             let followup_wire = resp_transport.encode(
                 crate::protocol::PONG,
                 &0x1122_3344_5566_7788u64.to_le_bytes(),
@@ -6259,12 +6206,15 @@ mod tests {
                     });
                     polled.await;
                 }
-                if socket.pending_decrypt.is_some() {
+                if matches!(
+                    socket.receive_progress,
+                    super::ReceiveProgress::Offloaded(_)
+                ) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            assert!(socket.in_progress_permit.is_some());
+            assert_eq!(budget.peer_receive_bytes(peer), block_wire_length);
 
             tx.send(super::OwnerToConn::Send(
                 crate::net_processing::PeerOutbound::Ping(0xdead_beef_cafe_babe),
@@ -6277,7 +6227,10 @@ mod tests {
             else {
                 panic!("expected outbound command while decrypt is in flight");
             };
-            assert!(socket.pending_decrypt.is_some());
+            assert!(matches!(
+                socket.receive_progress,
+                super::ReceiveProgress::Offloaded(_)
+            ));
             let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
             assert_eq!(sent_type, crate::protocol::PING);
 
@@ -6318,8 +6271,16 @@ mod tests {
     }
 
     #[test]
-    fn v2_offload_disconnect_cancels_in_flight_decrypt_without_leaking_permit() {
-        block_on(async {
+    fn v2_offload_disconnect_holds_permit_until_detached_decrypt_ends() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || gate.recv());
             use crate::bip324::{Bip324Cipher, Role};
             use tokio::io::AsyncWriteExt;
             let network = crate::chainparams::Network::Regtest;
@@ -6329,6 +6290,8 @@ mod tests {
 
             let mut resp_transport = crate::transport::V2Transport::new(resp_cipher);
             let block_wire = resp_transport.encode(crate::protocol::BLOCK, &vec![0xcd; 4_000_000]);
+
+            let block_wire_length = block_wire.len();
 
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -6356,12 +6319,15 @@ mod tests {
                     });
                     polled.await;
                 }
-                if socket.pending_decrypt.is_some() {
+                if matches!(
+                    socket.receive_progress,
+                    super::ReceiveProgress::Offloaded(_)
+                ) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            assert!(budget.peer_receive_bytes(peer) > 0);
+            assert_eq!(budget.peer_receive_bytes(peer), block_wire_length);
 
             tx.send(super::OwnerToConn::Disconnect).await.unwrap();
             let event = super::next_conn_event(&mut rx, &mut socket, &peer_budget).await;
@@ -6373,6 +6339,14 @@ mod tests {
             drop(peer_budget);
             peer_task.await.unwrap();
 
+            assert_eq!(budget.peer_receive_bytes(peer), block_wire_length);
+            assert_eq!(budget.tracked_peers(), 1);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+            assert_eq!(budget.tracked_peers(), 0);
             assert_eq!(budget.peer_receive_bytes(peer), 0);
             assert_eq!(budget.global_receive_bytes(), 0);
         });

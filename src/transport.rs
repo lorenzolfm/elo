@@ -1,4 +1,5 @@
 use crate::serialize::{Decode, Encode};
+use tokio::io::AsyncReadExt;
 
 const CHECKSUM_SIZE: usize = 4;
 
@@ -459,8 +460,8 @@ enum PartialV2Packet {
     },
 }
 
-pub(crate) enum V2ReadTarget<'a> {
-    Length {
+pub(crate) enum ReadTarget<'a> {
+    Prefix {
         buf: &'a mut [u8],
         filled: &'a mut usize,
     },
@@ -468,6 +469,45 @@ pub(crate) enum V2ReadTarget<'a> {
         buf: &'a mut Vec<u8>,
         remaining: usize,
     },
+}
+
+impl ReadTarget<'_> {
+    pub(crate) async fn read<S>(self, stream: &mut S) -> std::io::Result<usize>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        match self {
+            Self::Prefix { buf, filled } => {
+                assert!(!buf.is_empty());
+                let count = stream.read(buf).await?;
+                *filled += count;
+                Ok(count)
+            }
+            Self::Payload { buf, remaining } => {
+                assert!(remaining > 0);
+                let limit = u64::try_from(remaining).unwrap_or(u64::MAX);
+                stream.take(limit).read_buf(buf).await
+            }
+        }
+    }
+
+    pub(crate) fn fill(self, input: &mut &[u8]) {
+        match self {
+            Self::Prefix { buf, filled } => {
+                assert!(!buf.is_empty());
+                let (head, tail) = input.split_at(buf.len().min(input.len()));
+                buf[..head.len()].copy_from_slice(head);
+                *filled += head.len();
+                *input = tail;
+            }
+            Self::Payload { buf, remaining } => {
+                assert!(remaining > 0);
+                let (head, tail) = input.split_at(remaining.min(input.len()));
+                buf.extend_from_slice(head);
+                *input = tail;
+            }
+        }
+    }
 }
 
 impl PartialV2Packet {
@@ -499,21 +539,18 @@ impl PartialV2Packet {
         }
     }
 
-    fn read_target(&mut self, reusable_buf: &mut Vec<u8>) -> V2ReadTarget<'_> {
+    fn read_target(&mut self) -> ReadTarget<'_> {
         if let Self::PendingPayload { ciphertext_len } = *self {
             assert!(ciphertext_len >= V2_CIPHERTEXT_OVERHEAD);
-            let mut ciphertext = std::mem::take(reusable_buf);
-            ciphertext.clear();
-            ciphertext.reserve_exact(ciphertext_len);
             *self = Self::Payload {
-                ciphertext,
+                ciphertext: Vec::with_capacity(ciphertext_len),
                 target_len: ciphertext_len,
             };
         }
         match self {
             Self::Length { bytes, filled } => {
                 assert!(*filled < bytes.len());
-                V2ReadTarget::Length {
+                ReadTarget::Prefix {
                     buf: &mut bytes[*filled..],
                     filled,
                 }
@@ -525,7 +562,7 @@ impl PartialV2Packet {
             } => {
                 assert!(ciphertext.len() < *target_len);
                 let remaining = *target_len - ciphertext.len();
-                V2ReadTarget::Payload {
+                ReadTarget::Payload {
                     buf: ciphertext,
                     remaining,
                 }
@@ -574,32 +611,17 @@ impl PartialV2Packet {
         recv: &mut crate::bip324::Bip324RecvCipher,
         aad: &[u8],
         limit: V2PacketLimit,
-        reusable_buf: &mut Vec<u8>,
         input: &mut &[u8],
     ) -> Result<Option<(crate::bip324::PacketKind, Vec<u8>)>, Error> {
         while !input.is_empty() {
-            match self.read_target(reusable_buf) {
-                V2ReadTarget::Length { buf, filled } => {
-                    let take = buf.len().min(input.len());
-                    let (head, tail) = input.split_at(take);
-                    buf[..take].copy_from_slice(head);
-                    *filled += take;
-                    *input = tail;
-                    self.finish_length(recv, limit)?;
-                }
-                V2ReadTarget::Payload { buf, remaining } => {
-                    let take = remaining.min(input.len());
-                    let (head, tail) = input.split_at(take);
-                    buf.extend_from_slice(head);
-                    *input = tail;
-                    if let Some(mut buffer) = self.take_ready_ciphertext() {
-                        let kind = recv
-                            .decrypt_in_place(&mut buffer, aad)
-                            .map_err(|_| Error::DecryptionFailed)?;
-                        buffer.truncate(buffer.len() - crate::bip324::TAG_LEN);
-                        return Ok(Some((kind, buffer)));
-                    }
-                }
+            self.read_target().fill(input);
+            self.finish_length(recv, limit)?;
+            if let Some(mut buffer) = self.take_ready_ciphertext() {
+                let kind = recv
+                    .decrypt_in_place(&mut buffer, aad)
+                    .map_err(|_| Error::DecryptionFailed)?;
+                buffer.truncate(buffer.len() - crate::bip324::TAG_LEN);
+                return Ok(Some((kind, buffer)));
             }
         }
         Ok(None)
@@ -615,20 +637,16 @@ pub(crate) struct V2KeyExchange {
     filled: usize,
 }
 
-impl V2KeyExchange {
-    pub(crate) fn feed(&mut self, input: &mut &[u8]) -> bool {
-        assert!(self.filled < crate::bip324::ELLSWIFT_PUBKEY_LEN);
-        let need = crate::bip324::ELLSWIFT_PUBKEY_LEN - self.filled;
-        let take = need.min(input.len());
-        let (head, tail) = input.split_at(take);
-        self.their_key[self.filled..self.filled + take].copy_from_slice(head);
-        self.filled += take;
-        *input = tail;
-        self.filled == crate::bip324::ELLSWIFT_PUBKEY_LEN
-    }
+#[derive(Debug)]
+pub(crate) struct V2KeyReceived {
+    network: crate::chainparams::Network,
+    key_pair: crate::bip324::KeyPair,
+    our_garbage: Vec<u8>,
+    their_key: [u8; crate::bip324::ELLSWIFT_PUBKEY_LEN],
+}
 
+impl V2KeyReceived {
     pub(crate) fn derive_reply(self) -> ([u8; V2_HANDSHAKE_REPLY_LEN], V2Handshake) {
-        assert_eq!(self.filled, crate::bip324::ELLSWIFT_PUBKEY_LEN);
         let mut cipher = self.key_pair.derive_cipher(
             &self.their_key,
             self.network,
@@ -646,10 +664,10 @@ impl V2KeyExchange {
         assert_eq!(encrypted, Ok(()));
         (
             reply,
-            V2Handshake::Garbage(V2GarbageScan {
+            V2Handshake::Garbage(Box::new(V2GarbageScan {
                 cipher,
                 buffer: Vec::new(),
-            }),
+            })),
         )
     }
 }
@@ -671,32 +689,25 @@ pub(crate) struct V2VersionRecv {
 #[derive(Debug)]
 pub(crate) enum V2Handshake {
     Key(V2KeyExchange),
-    Garbage(V2GarbageScan),
-    Version(V2VersionRecv),
+    Garbage(Box<V2GarbageScan>),
+    Version(Box<V2VersionRecv>),
 }
 
 #[derive(Debug)]
 pub(crate) enum V2HandshakeStep {
     NeedMore(V2Handshake),
-    SendReply {
-        reply: [u8; V2_HANDSHAKE_REPLY_LEN],
-        next: V2Handshake,
-    },
+    KeyReceived(V2KeyReceived),
     Ready(Box<V2Transport>),
 }
 
 impl V2VersionRecv {
-    fn feed(mut self, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
+    fn feed(mut self: Box<Self>, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
         assert!(self.aad.len() <= GARBAGE_LEN_MAX);
-        let mut scratch = Vec::new();
         while !input.is_empty() {
-            if let Some((kind, _contents)) = self.packet.feed(
-                &mut self.recv,
-                &self.aad,
-                V2PacketLimit::Standard,
-                &mut scratch,
-                input,
-            )? {
+            if let Some((kind, _contents)) =
+                self.packet
+                    .feed(&mut self.recv, &self.aad, V2PacketLimit::Standard, input)?
+            {
                 self.aad = Vec::new();
                 if kind == crate::bip324::PacketKind::Genuine {
                     return Ok(V2HandshakeStep::Ready(Box::new(V2Transport::from_halves(
@@ -741,9 +752,19 @@ impl V2Handshake {
     pub(crate) fn feed(self, input: &mut &[u8]) -> Result<V2HandshakeStep, Error> {
         match self {
             Self::Key(mut key) => {
-                if key.feed(input) {
-                    let (reply, next) = key.derive_reply();
-                    Ok(V2HandshakeStep::SendReply { reply, next })
+                assert!(key.filled < key.their_key.len());
+                ReadTarget::Prefix {
+                    buf: &mut key.their_key[key.filled..],
+                    filled: &mut key.filled,
+                }
+                .fill(input);
+                if key.filled == key.their_key.len() {
+                    Ok(V2HandshakeStep::KeyReceived(V2KeyReceived {
+                        network: key.network,
+                        key_pair: key.key_pair,
+                        our_garbage: key.our_garbage,
+                        their_key: key.their_key,
+                    }))
                 } else {
                     Ok(V2HandshakeStep::NeedMore(Self::Key(key)))
                 }
@@ -770,13 +791,14 @@ impl V2Handshake {
                     }
                 }
                 if matched {
-                    let (send, recv) = scan.cipher.split();
-                    V2VersionRecv {
+                    let V2GarbageScan { cipher, buffer } = *scan;
+                    let (send, recv) = cipher.split();
+                    Box::new(V2VersionRecv {
                         send,
                         recv,
-                        aad: scan.buffer,
+                        aad: buffer,
                         packet: PartialV2Packet::new(),
-                    }
+                    })
                     .feed(input)
                 } else {
                     Ok(V2HandshakeStep::NeedMore(Self::Garbage(scan)))
@@ -794,15 +816,14 @@ enum Unread {
 }
 
 pub(crate) struct V2DecryptJob {
-    recv: crate::bip324::Bip324RecvCipher,
+    recv: Box<crate::bip324::Bip324RecvCipher>,
     ciphertext: Vec<u8>,
-    aad: Vec<u8>,
     limit: V2PacketLimit,
 }
 
-pub(crate) enum V2Decrypted {
-    Message(Message),
-    Decoy(Vec<u8>),
+pub(crate) struct V2DecryptDone {
+    recv: Box<crate::bip324::Bip324RecvCipher>,
+    decrypted: Result<Option<Message>, Error>,
 }
 
 impl V2DecryptJob {
@@ -810,31 +831,30 @@ impl V2DecryptJob {
         self.ciphertext.len() - V2_CIPHERTEXT_OVERHEAD
     }
 
-    pub(crate) fn run(mut self) -> (crate::bip324::Bip324RecvCipher, Result<V2Decrypted, Error>) {
-        let result = match self.recv.decrypt_in_place(&mut self.ciphertext, &self.aad) {
+    pub(crate) fn run(mut self) -> V2DecryptDone {
+        let decrypted = match self.recv.decrypt_in_place(&mut self.ciphertext, &[]) {
             Ok(crate::bip324::PacketKind::Genuine) => {
                 self.ciphertext
                     .truncate(self.ciphertext.len() - crate::bip324::TAG_LEN);
-                decode_v2_contents(self.ciphertext, self.limit).map(V2Decrypted::Message)
+                decode_v2_contents(self.ciphertext, self.limit).map(Some)
             }
-            Ok(crate::bip324::PacketKind::Decoy) => {
-                self.ciphertext.clear();
-                Ok(V2Decrypted::Decoy(self.ciphertext))
-            }
+            Ok(crate::bip324::PacketKind::Decoy) => Ok(None),
             Err(_) => Err(Error::DecryptionFailed),
         };
-        (self.recv, result)
+        V2DecryptDone {
+            recv: self.recv,
+            decrypted,
+        }
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct V2Transport {
     send: crate::bip324::Bip324SendCipher,
-    recv: Option<crate::bip324::Bip324RecvCipher>,
+    recv: Option<Box<crate::bip324::Bip324RecvCipher>>,
     packet: PartialV2Packet,
     unread: Unread,
     limit: V2PacketLimit,
-    reusable_buf: Vec<u8>,
 }
 
 impl V2Transport {
@@ -844,11 +864,10 @@ impl V2Transport {
     ) -> Self {
         Self {
             send,
-            recv: Some(recv),
+            recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
             limit: V2PacketLimit::Standard,
-            reusable_buf: Vec::new(),
         }
     }
 
@@ -863,11 +882,10 @@ impl V2Transport {
         let (send, recv) = cipher.split();
         Self {
             send,
-            recv: Some(recv),
+            recv: Some(Box::new(recv)),
             packet: PartialV2Packet::new(),
             unread: Unread::Empty,
             limit: V2PacketLimit::Utreexo,
-            reusable_buf: Vec::new(),
         }
     }
 
@@ -928,9 +946,9 @@ impl V2Transport {
         self.packet.next_read_len()
     }
 
-    pub(crate) fn read_target(&mut self) -> V2ReadTarget<'_> {
+    pub(crate) fn read_target(&mut self) -> ReadTarget<'_> {
         assert!(matches!(self.unread, Unread::Empty));
-        self.packet.read_target(&mut self.reusable_buf)
+        self.packet.read_target()
     }
 
     pub(crate) fn finish_length(&mut self) -> Result<(), Error> {
@@ -950,25 +968,14 @@ impl V2Transport {
         Some(V2DecryptJob {
             recv,
             ciphertext,
-            aad: Vec::new(),
             limit: self.limit,
         })
     }
 
-    pub(crate) fn finish_decrypt(
-        &mut self,
-        recv: crate::bip324::Bip324RecvCipher,
-        result: Result<V2Decrypted, Error>,
-    ) -> Result<Option<Message>, Error> {
+    pub(crate) fn finish_decrypt(&mut self, done: V2DecryptDone) -> Result<Option<Message>, Error> {
         assert!(self.recv.is_none());
-        self.recv = Some(recv);
-        match result? {
-            V2Decrypted::Message(message) => Ok(Some(message)),
-            V2Decrypted::Decoy(buffer) => {
-                self.reusable_buf = buffer;
-                Ok(None)
-            }
-        }
+        self.recv = Some(done.recv);
+        done.decrypted
     }
 
     pub(crate) fn pending_wire_length(&self) -> Option<usize> {
@@ -1008,13 +1015,7 @@ impl V2Transport {
         let remaining = &bytes[*pos..];
         let mut slice = &remaining[..self.packet.next_read_len().min(remaining.len())];
         let start_len = slice.len();
-        let result = feed_app(
-            recv,
-            &mut self.packet,
-            self.limit,
-            &mut self.reusable_buf,
-            &mut slice,
-        );
+        let result = feed_app(recv, &mut self.packet, self.limit, &mut slice);
         let consumed = start_len - slice.len();
         assert!(consumed > 0);
         *pos += consumed;
@@ -1030,13 +1031,7 @@ impl V2Transport {
         let Some(recv) = self.recv.as_mut() else {
             unreachable!("v2 receive cipher must be present when feeding input");
         };
-        feed_app(
-            recv,
-            &mut self.packet,
-            self.limit,
-            &mut self.reusable_buf,
-            input,
-        )
+        feed_app(recv, &mut self.packet, self.limit, input)
     }
 }
 
@@ -1044,16 +1039,13 @@ fn feed_app(
     recv: &mut crate::bip324::Bip324RecvCipher,
     packet: &mut PartialV2Packet,
     limit: V2PacketLimit,
-    reusable_buf: &mut Vec<u8>,
     input: &mut &[u8],
 ) -> Result<Option<Message>, Error> {
     while !input.is_empty() {
-        if let Some((kind, mut buffer)) = packet.feed(recv, &[], limit, reusable_buf, input)? {
-            if kind == crate::bip324::PacketKind::Genuine {
-                return decode_v2_contents(buffer, limit).map(Some);
-            }
-            buffer.clear();
-            *reusable_buf = buffer;
+        if let Some((kind, buffer)) = packet.feed(recv, &[], limit, input)?
+            && kind == crate::bip324::PacketKind::Genuine
+        {
+            return decode_v2_contents(buffer, limit).map(Some);
         }
     }
     Ok(None)
@@ -1071,17 +1063,6 @@ pub(crate) enum PartialV1Frame {
     },
 }
 
-pub(crate) enum V1ReadTarget<'a> {
-    Header {
-        buf: &'a mut [u8],
-        filled: &'a mut usize,
-    },
-    Payload {
-        buf: &'a mut Vec<u8>,
-        remaining: usize,
-    },
-}
-
 impl PartialV1Frame {
     pub(crate) fn new() -> Self {
         Self::Header {
@@ -1094,11 +1075,11 @@ impl PartialV1Frame {
         matches!(self, Self::Header { filled: 0, .. })
     }
 
-    pub(crate) fn read_target(&mut self) -> V1ReadTarget<'_> {
+    pub(crate) fn read_target(&mut self) -> ReadTarget<'_> {
         match self {
             Self::Header { bytes, filled } => {
                 assert!(*filled < bytes.len());
-                V1ReadTarget::Header {
+                ReadTarget::Prefix {
                     buf: &mut bytes[*filled..],
                     filled,
                 }
@@ -1106,7 +1087,7 @@ impl PartialV1Frame {
             Self::Payload { header, payload } => {
                 let target_len = header.payload_length();
                 assert!(payload.len() < target_len);
-                V1ReadTarget::Payload {
+                ReadTarget::Payload {
                     remaining: target_len - payload.len(),
                     buf: payload,
                 }
@@ -1277,48 +1258,8 @@ impl PeerFraming {
                             return std::task::Poll::Ready(Err(ReadError::Transport(error)));
                         }
                     }
-                    let count = match frame.read_target() {
-                        V1ReadTarget::Header { buf, filled } => {
-                            assert!(!buf.is_empty());
-                            let mut read_buf = tokio::io::ReadBuf::new(buf);
-                            match tokio::io::AsyncRead::poll_read(
-                                std::pin::Pin::new(&mut *stream),
-                                cx,
-                                &mut read_buf,
-                            ) {
-                                std::task::Poll::Pending => return std::task::Poll::Pending,
-                                std::task::Poll::Ready(Err(error)) => {
-                                    return std::task::Poll::Ready(Err(ReadError::Io(error)));
-                                }
-                                std::task::Poll::Ready(Ok(())) => {
-                                    let count = read_buf.filled().len();
-                                    *filled += count;
-                                    count
-                                }
-                            }
-                        }
-                        V1ReadTarget::Payload { buf, remaining } => {
-                            assert!(remaining > 0);
-                            let mut chunk = [0u8; V2_READ_BUF_LEN];
-                            let limit = remaining.min(chunk.len());
-                            let mut read_buf = tokio::io::ReadBuf::new(&mut chunk[..limit]);
-                            match tokio::io::AsyncRead::poll_read(
-                                std::pin::Pin::new(&mut *stream),
-                                cx,
-                                &mut read_buf,
-                            ) {
-                                std::task::Poll::Pending => return std::task::Poll::Pending,
-                                std::task::Poll::Ready(Err(error)) => {
-                                    return std::task::Poll::Ready(Err(ReadError::Io(error)));
-                                }
-                                std::task::Poll::Ready(Ok(())) => {
-                                    let filled = read_buf.filled();
-                                    buf.extend_from_slice(filled);
-                                    filled.len()
-                                }
-                            }
-                        }
-                    };
+                    let read = std::pin::pin!(frame.read_target().read(stream)).poll(cx);
+                    let count = std::task::ready!(read).map_err(ReadError::Io)?;
                     if count == 0 {
                         let error = if frame.at_boundary() {
                             ReadError::Closed
@@ -1352,48 +1293,8 @@ impl PeerFraming {
                         }
                         continue;
                     }
-                    let count = match transport.read_target() {
-                        V2ReadTarget::Length { buf, filled } => {
-                            assert!(!buf.is_empty());
-                            let mut read_buf = tokio::io::ReadBuf::new(buf);
-                            match tokio::io::AsyncRead::poll_read(
-                                std::pin::Pin::new(&mut *stream),
-                                cx,
-                                &mut read_buf,
-                            ) {
-                                std::task::Poll::Pending => return std::task::Poll::Pending,
-                                std::task::Poll::Ready(Err(error)) => {
-                                    return std::task::Poll::Ready(Err(ReadError::Io(error)));
-                                }
-                                std::task::Poll::Ready(Ok(())) => {
-                                    let count = read_buf.filled().len();
-                                    *filled += count;
-                                    count
-                                }
-                            }
-                        }
-                        V2ReadTarget::Payload { buf, remaining } => {
-                            assert!(remaining > 0);
-                            let mut chunk = [0u8; V2_READ_BUF_LEN];
-                            let limit = remaining.min(chunk.len());
-                            let mut read_buf = tokio::io::ReadBuf::new(&mut chunk[..limit]);
-                            match tokio::io::AsyncRead::poll_read(
-                                std::pin::Pin::new(&mut *stream),
-                                cx,
-                                &mut read_buf,
-                            ) {
-                                std::task::Poll::Pending => return std::task::Poll::Pending,
-                                std::task::Poll::Ready(Err(error)) => {
-                                    return std::task::Poll::Ready(Err(ReadError::Io(error)));
-                                }
-                                std::task::Poll::Ready(Ok(())) => {
-                                    let filled = read_buf.filled();
-                                    buf.extend_from_slice(filled);
-                                    filled.len()
-                                }
-                            }
-                        }
-                    };
+                    let read = std::pin::pin!(transport.read_target().read(stream)).poll(cx);
+                    let count = std::task::ready!(read).map_err(ReadError::Io)?;
                     if count == 0 {
                         let error = if transport.at_packet_boundary() {
                             ReadError::Closed
@@ -1404,14 +1305,12 @@ impl PeerFraming {
                     }
                     steps_left = steps_left.saturating_sub(count.div_ceil(V2_READ_BUF_LEN));
                     transport.finish_length().map_err(ReadError::Transport)?;
-                    if let Some(job) = transport.take_ready_decrypt_job() {
-                        let (recv, decrypted) = job.run();
-                        if let Some(message) = transport
-                            .finish_decrypt(recv, decrypted)
+                    if let Some(job) = transport.take_ready_decrypt_job()
+                        && let Some(message) = transport
+                            .finish_decrypt(job.run())
                             .map_err(ReadError::Transport)?
-                        {
-                            return std::task::Poll::Ready(Ok(message));
-                        }
+                    {
+                        return std::task::Poll::Ready(Ok(message));
                     }
                 }
                 cx.waker().wake_by_ref();
@@ -1524,7 +1423,8 @@ pub(crate) mod fuzz {
                     super::V2HandshakeStep::NeedMore(next) => {
                         *phase = SessionPhase::Handshake(Box::new(next));
                     }
-                    super::V2HandshakeStep::SendReply { reply: out, next } => {
+                    super::V2HandshakeStep::KeyReceived(key) => {
+                        let (out, next) = key.derive_reply();
                         assert!(reply.is_none());
                         *reply = Some(out);
                         *phase = SessionPhase::Handshake(Box::new(next));
@@ -1833,11 +1733,10 @@ mod tests {
         resp_wire.extend_from_slice(&resp_ver);
 
         let mut cursor = resp_wire.as_slice();
-        let super::V2HandshakeStep::SendReply { reply, next } =
-            handshake.feed(&mut cursor).unwrap()
-        else {
-            panic!("expected SendReply");
+        let super::V2HandshakeStep::KeyReceived(key) = handshake.feed(&mut cursor).unwrap() else {
+            panic!("expected KeyReceived");
         };
+        let (reply, next) = key.derive_reply();
         assert_eq!(
             &reply[..crate::bip324::GARBAGE_TERMINATOR_LEN],
             resp_cipher.recv_garbage_terminator()
@@ -2268,7 +2167,8 @@ mod tests {
             let mut one = std::slice::from_ref(byte);
             match state.feed(&mut one).unwrap() {
                 super::V2HandshakeStep::NeedMore(next) => state = next,
-                super::V2HandshakeStep::SendReply { next, .. } => {
+                super::V2HandshakeStep::KeyReceived(key) => {
+                    let (_, next) = key.derive_reply();
                     assert!(!got_reply);
                     got_reply = true;
                     state = next;
@@ -2301,10 +2201,10 @@ mod tests {
             resp_kp.derive_cipher(&init_pub, network, crate::bip324::Role::Responder);
 
         let mut cursor = resp_pub.as_slice();
-        let super::V2HandshakeStep::SendReply { next, .. } = handshake.feed(&mut cursor).unwrap()
-        else {
-            panic!("expected SendReply");
+        let super::V2HandshakeStep::KeyReceived(key) = handshake.feed(&mut cursor).unwrap() else {
+            panic!("expected KeyReceived");
         };
+        let (_, next) = key.derive_reply();
         let too_much_garbage = vec![0x99u8; super::GARBAGE_LEN_MAX + 1];
         let mut bad_wire = too_much_garbage;
         bad_wire.extend_from_slice(resp_cipher.send_garbage_terminator());
@@ -2317,10 +2217,10 @@ mod tests {
         let init_kp = test_key_pair(0x31, 0x32);
         let (handshake, _) = super::V2Handshake::start(network, init_kp, Vec::new());
         let mut cursor = resp_pub.as_slice();
-        let super::V2HandshakeStep::SendReply { next, .. } = handshake.feed(&mut cursor).unwrap()
-        else {
-            panic!("expected SendReply");
+        let super::V2HandshakeStep::KeyReceived(key) = handshake.feed(&mut cursor).unwrap() else {
+            panic!("expected KeyReceived");
         };
+        let (_, next) = key.derive_reply();
         let mut wrong_aad_wire = b"real-garbage".to_vec();
         wrong_aad_wire.extend_from_slice(resp_cipher.send_garbage_terminator());
         let mut bad_ver = [0u8; crate::bip324::PACKET_EXPANSION];
@@ -2421,10 +2321,10 @@ mod tests {
         assert!(!after_one.should_reconnect_v1(64));
 
         let mut rest = &[0x42u8; 63][..];
-        let super::V2HandshakeStep::SendReply { next, .. } = after_one.feed(&mut rest).unwrap()
-        else {
-            panic!("expected SendReply");
+        let super::V2HandshakeStep::KeyReceived(key) = after_one.feed(&mut rest).unwrap() else {
+            panic!("expected KeyReceived");
         };
+        let (_, next) = key.derive_reply();
         assert!(!next.should_reconnect_v1(64));
     }
 
@@ -2501,10 +2401,10 @@ mod tests {
         };
         assert!(head.is_empty());
         let mut tail = &resp_wire[10..];
-        let super::V2HandshakeStep::SendReply { next, .. } = handshake.feed(&mut tail).unwrap()
-        else {
-            panic!("expected SendReply");
+        let super::V2HandshakeStep::KeyReceived(key) = handshake.feed(&mut tail).unwrap() else {
+            panic!("expected KeyReceived");
         };
+        let (_, next) = key.derive_reply();
         let super::V2HandshakeStep::Ready(transport) = next.feed(&mut tail).unwrap() else {
             panic!("expected Ready");
         };
@@ -2724,22 +2624,21 @@ mod tests {
                 break;
             }
             match transport.read_target() {
-                super::V2ReadTarget::Length { buf, filled } => {
+                super::ReadTarget::Prefix { buf, filled } => {
                     let take = buf.len().min(step).min(wire.len() - pos);
                     buf[..take].copy_from_slice(&wire[pos..pos + take]);
                     *filled += take;
                     pos += take;
                     transport.finish_length().unwrap();
                 }
-                super::V2ReadTarget::Payload { buf, remaining } => {
+                super::ReadTarget::Payload { buf, remaining } => {
                     let take = remaining.min(step).min(wire.len() - pos);
                     buf.extend_from_slice(&wire[pos..pos + take]);
                     pos += take;
-                    if let Some(job) = transport.take_ready_decrypt_job() {
-                        let (recv, decrypted) = job.run();
-                        if let Some(msg) = transport.finish_decrypt(recv, decrypted).unwrap() {
-                            messages.push(msg);
-                        }
+                    if let Some(job) = transport.take_ready_decrypt_job()
+                        && let Some(msg) = transport.finish_decrypt(job.run()).unwrap()
+                    {
+                        messages.push(msg);
                     }
                 }
             }
@@ -2763,7 +2662,7 @@ mod tests {
             ),
             Ok(())
         );
-        let super::V2ReadTarget::Length {
+        let super::ReadTarget::Prefix {
             buf: len_buf,
             filled,
         } = transport.read_target()
@@ -2774,7 +2673,7 @@ mod tests {
         len_buf.copy_from_slice(&empty_genuine[..crate::bip324::LENGTH_LEN]);
         *filled += crate::bip324::LENGTH_LEN;
         assert_eq!(transport.finish_length(), Ok(()));
-        let super::V2ReadTarget::Payload {
+        let super::ReadTarget::Payload {
             buf: body_buf,
             remaining,
         } = transport.read_target()
@@ -2784,9 +2683,8 @@ mod tests {
         assert_eq!(remaining, super::V2_CIPHERTEXT_OVERHEAD);
         body_buf.extend_from_slice(&empty_genuine[crate::bip324::LENGTH_LEN..]);
         let job = transport.take_ready_decrypt_job().unwrap();
-        let (recv, decrypted) = job.run();
         assert_eq!(
-            transport.finish_decrypt(recv, decrypted),
+            transport.finish_decrypt(job.run()),
             Err(super::Error::MalformedV2Message)
         );
         assert!(transport.at_packet_boundary());
@@ -2805,7 +2703,7 @@ mod tests {
         );
         transport.push_unread(&unread_pkt[..5]);
         assert_eq!(transport.next_message(), Ok(None));
-        let super::V2ReadTarget::Payload {
+        let super::ReadTarget::Payload {
             buf: rest_buf,
             remaining,
         } = transport.read_target()
@@ -2815,8 +2713,7 @@ mod tests {
         assert_eq!(remaining, unread_pkt.len() - 5);
         rest_buf.extend_from_slice(&unread_pkt[5..]);
         let job = transport.take_ready_decrypt_job().unwrap();
-        let (recv, decrypted) = job.run();
-        let pong = transport.finish_decrypt(recv, decrypted).unwrap().unwrap();
+        let pong = transport.finish_decrypt(job.run()).unwrap().unwrap();
         assert_eq!(pong.msg_type(), crate::protocol::PONG);
         assert_eq!(pong.payload(), b"ok");
     }
@@ -2876,7 +2773,7 @@ mod tests {
             establish_v2_pair(crate::chainparams::Network::Regtest, Vec::new(), &[]);
         let wire = super::V2Transport::new(sender).encode(crate::protocol::BLOCK, &[42; 8192]);
         let (length, body) = wire.split_at(crate::bip324::LENGTH_LEN);
-        let super::V2ReadTarget::Length { buf, filled } = receiver.read_target() else {
+        let super::ReadTarget::Prefix { buf, filled } = receiver.read_target() else {
             panic!("expected length target");
         };
         buf.copy_from_slice(length);
@@ -2888,7 +2785,7 @@ mod tests {
         ));
         assert_eq!(receiver.pending_wire_length(), Some(wire.len()));
 
-        let super::V2ReadTarget::Payload { buf, remaining } = receiver.read_target() else {
+        let super::ReadTarget::Payload { buf, remaining } = receiver.read_target() else {
             panic!("expected payload target");
         };
         assert_eq!(remaining, body.len());
@@ -2898,72 +2795,18 @@ mod tests {
         buf.extend_from_slice(&body[..1]);
         assert!(receiver.take_ready_decrypt_job().is_none());
         assert_eq!(receiver.pending_wire_length(), Some(wire.len()));
-        let super::V2ReadTarget::Payload { buf, remaining } = receiver.read_target() else {
+        let super::ReadTarget::Payload { buf, remaining } = receiver.read_target() else {
             panic!("expected payload target");
         };
         assert_eq!(remaining, body.len() - 1);
         buf.extend_from_slice(&body[1..]);
         let job = receiver.take_ready_decrypt_job().unwrap();
-        let (recv, decrypted) = job.run();
-        let message = receiver.finish_decrypt(recv, decrypted).unwrap().unwrap();
+        let message = receiver.finish_decrypt(job.run()).unwrap().unwrap();
         assert_eq!(message.payload.as_ptr(), allocation);
         assert_eq!(message.payload(), &[42; 8192]);
         assert_eq!(message.wire_length(), wire.len());
         assert_eq!(receiver.pending_wire_length(), None);
         assert!(receiver.at_packet_boundary());
-    }
-
-    #[test]
-    fn v2_decoy_packet_retains_buffer_for_reuse() {
-        let (mut receiver, mut sender) =
-            establish_v2_pair(crate::chainparams::Network::Regtest, Vec::new(), &[]);
-        let decoy_contents = vec![0xaa; 4096];
-        let mut decoy_wire = vec![0u8; decoy_contents.len() + crate::bip324::PACKET_EXPANSION];
-        sender
-            .encrypt(
-                &decoy_contents,
-                &[],
-                crate::bip324::PacketKind::Decoy,
-                &mut decoy_wire,
-            )
-            .unwrap();
-        let genuine_wire =
-            super::V2Transport::new(sender).encode(crate::protocol::BLOCK, &[0xbb; 2048]);
-
-        let (decoy_len, decoy_body) = decoy_wire.split_at(crate::bip324::LENGTH_LEN);
-        let super::V2ReadTarget::Length { buf, filled } = receiver.read_target() else {
-            panic!("expected length target");
-        };
-        buf.copy_from_slice(decoy_len);
-        *filled += decoy_len.len();
-        receiver.finish_length().unwrap();
-        let super::V2ReadTarget::Payload { buf, .. } = receiver.read_target() else {
-            panic!("expected payload target");
-        };
-        let decoy_ptr = buf.as_ptr();
-        buf.extend_from_slice(decoy_body);
-        let job = receiver.take_ready_decrypt_job().unwrap();
-        let (recv, decrypted) = job.run();
-        assert_eq!(receiver.finish_decrypt(recv, decrypted), Ok(None));
-
-        let (gen_len, gen_body) = genuine_wire.split_at(crate::bip324::LENGTH_LEN);
-        let super::V2ReadTarget::Length { buf, filled } = receiver.read_target() else {
-            panic!("expected length target");
-        };
-        buf.copy_from_slice(gen_len);
-        *filled += gen_len.len();
-        receiver.finish_length().unwrap();
-        let super::V2ReadTarget::Payload { buf, .. } = receiver.read_target() else {
-            panic!("expected payload target");
-        };
-        assert_eq!(buf.as_ptr(), decoy_ptr);
-        assert_eq!(buf.len(), 0);
-        buf.extend_from_slice(gen_body);
-        let job = receiver.take_ready_decrypt_job().unwrap();
-        let (recv, decrypted) = job.run();
-        let message = receiver.finish_decrypt(recv, decrypted).unwrap().unwrap();
-        assert_eq!(message.payload.as_ptr(), decoy_ptr);
-        assert_eq!(message.payload(), &[0xbb; 2048]);
     }
 
     #[test]
