@@ -321,6 +321,7 @@ struct Graph {
     improvable: std::collections::BTreeSet<(Quality, ClusterId)>,
     heavy: std::collections::BTreeSet<TxId>,
     deps: std::collections::BTreeSet<(TxId, TxId)>,
+    settled: bool,
     next_cluster: ClusterId,
 }
 
@@ -531,12 +532,16 @@ impl Scope<'_> {
         self.discard(location.cluster);
         self.graph.txs.remove(&id);
         self.graph.heavy.remove(&id);
+        self.graph.settled = false;
         for part in parts {
             self.graph.put_new(part);
         }
     }
 
     fn settle(&mut self) {
+        if std::mem::replace(&mut self.graph.settled, true) {
+            return;
+        }
         let mut groups = Groups::default();
         let mut slots = std::collections::BTreeMap::new();
         let mut wanted = Vec::new();
@@ -817,7 +822,9 @@ impl TxGraph {
     }
 
     pub(crate) fn add_dependency(&mut self, parent: TxId, child: TxId) {
-        self.scope(Level::Top).graph.deps.insert((parent, child));
+        let graph = self.scope(Level::Top).graph;
+        graph.deps.insert((parent, child));
+        graph.settled = false;
     }
 
     pub(crate) fn set_fee(&mut self, id: TxId, fee: i64) -> Result<(), Error> {
@@ -867,6 +874,7 @@ impl TxGraph {
             graph: Graph {
                 heavy: self.main.heavy.clone(),
                 deps: self.main.deps.clone(),
+                settled: self.main.settled,
                 next_cluster: self.main.next_cluster,
                 ..Graph::default()
             },
@@ -891,6 +899,7 @@ impl TxGraph {
         }
         self.main.heavy = graph.heavy;
         self.main.deps = graph.deps;
+        self.main.settled = graph.settled;
         self.main.next_cluster = graph.next_cluster;
         Ok(())
     }
@@ -1388,6 +1397,20 @@ mod support {
         }
     }
 
+    fn assert_settled(graph: &TxGraph) {
+        let mut again = graph.clone();
+        for level in [Level::Main, Level::Top] {
+            let scope = again.scope(level);
+            if std::mem::replace(&mut scope.graph.settled, false) {
+                let before = scope.graph.clone();
+                let mut scope = again.scope(level);
+                scope.settle();
+                assert_eq!(scope.graph.clusters, before.clusters);
+                assert_eq!(scope.graph.deps, before.deps);
+            }
+        }
+    }
+
     fn assert_level(graph: &mut TxGraph, level: Level, model: &Model, known: &[TxId]) {
         assert_eq!(graph.tx_count(level), model.count());
         for &id in known.iter().chain(&[FOREIGN]) {
@@ -1573,6 +1596,7 @@ mod support {
 
     fn assert_agrees(graph: &TxGraph, models: &[Model], known: &[TxId], full: bool) {
         assert_structure(graph);
+        assert_settled(graph);
         let [main, top] = [models.first().unwrap(), models.last().unwrap()];
         assert_eq!(graph.has_staging(), models.len() > 1);
         let mut graph = graph.clone();
@@ -1598,6 +1622,7 @@ mod support {
         }
         assert_eq!(graph.main_memory_bytes(), memory);
         assert_structure(&graph);
+        assert_settled(&graph);
     }
 
     fn optimal_order(
@@ -2347,6 +2372,31 @@ mod tests {
             graph.descendants(&[ids[0]], Level::Main),
             Ok(set(&[ids[0], ids[1], child]))
         );
+    }
+
+    #[test]
+    fn a_commit_brings_a_waiting_dependency_to_main() {
+        let mut graph = TxGraph::new(LIMITS, 1);
+        let ids = add(&mut graph, &[(1, 10), (2, 10)]);
+        graph.start_staging().unwrap();
+        graph.add_dependency(ids[0], ids[1]);
+        graph.commit_staging().unwrap();
+        assert_eq!(graph.cluster(ids[0], Level::Main), Ok(ids));
+    }
+
+    #[test]
+    fn reads_group_the_dependencies_of_an_oversized_level_once() {
+        let mut graph = graph(2, 1000);
+        let ids = chain(&mut graph, &[(1, 10), (2, 10), (3, 10)]);
+        assert!(!graph.main.settled);
+        assert!(graph.is_oversized(Level::Main));
+        assert!(graph.main.settled);
+        assert!(graph.is_oversized(Level::Main));
+        graph.set_fee(ids[0], 9).unwrap();
+        assert!(graph.main.settled);
+        graph.remove_transaction(ids[2]);
+        assert!(!graph.main.settled);
+        assert_eq!(graph.cluster(ids[0], Level::Main), Ok(ids[..2].to_vec()));
     }
 
     #[test]
