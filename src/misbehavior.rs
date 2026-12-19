@@ -77,8 +77,7 @@ impl Violation {
             | crate::net::HandshakeError::Salt(_)
             | crate::net::HandshakeError::Entropy(_)
             | crate::net::HandshakeError::Storage(_)
-            | crate::net::HandshakeError::ChainClosed
-            | crate::net::HandshakeError::ChainBusy => None,
+            | crate::net::HandshakeError::ChainClosed => None,
         }
     }
 
