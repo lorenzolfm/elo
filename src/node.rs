@@ -2995,10 +2995,11 @@ mod tests {
     }
 
     async fn spawn_mock_peer(
-        ip: std::net::Ipv4Addr,
+        advertised_ip: std::net::Ipv4Addr,
         behavior: MockPeerBehavior,
     ) -> std::sync::Arc<MockPeerHandle> {
-        let (addr, metrics, _trigger_fork, task) = spawn_mock_peer_with_fork(ip, behavior).await;
+        let (addr, metrics, _trigger_fork, task) =
+            spawn_mock_peer_with_fork(advertised_ip, behavior).await;
         std::sync::Arc::new(MockPeerHandle {
             addr,
             metrics,
@@ -3007,7 +3008,7 @@ mod tests {
     }
 
     async fn spawn_mock_peer_with_fork(
-        ip: std::net::Ipv4Addr,
+        advertised_ip: std::net::Ipv4Addr,
         behavior: MockPeerBehavior,
     ) -> (
         std::net::SocketAddr,
@@ -3018,7 +3019,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
-        let addr = std::net::SocketAddr::from((ip, listener.local_addr().unwrap().port()));
+        let addr =
+            std::net::SocketAddr::from((advertised_ip, listener.local_addr().unwrap().port()));
         let metrics = std::sync::Arc::new(MockPeerMetrics::new());
         let trigger_fork = std::sync::Arc::new(tokio::sync::Notify::new());
         let metrics_clone = std::sync::Arc::clone(&metrics);
