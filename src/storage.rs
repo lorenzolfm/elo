@@ -23963,6 +23963,12 @@ mod tests {
             super::Storage::block_sector_reader(&posix).read_block_part(&removed_meta, 0, 16),
             Err(super::ReadBlockError::Corrupt)
         );
+        let loop_path = posix.segment_path(super::SegmentKind::Block, 2);
+        std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+        assert!(matches!(
+            super::Storage::block_sector_reader(&posix).read_block_part(&removed_meta, 0, 16),
+            Err(super::ReadBlockError::Io(_))
+        ));
         assert_eq!(
             super::Storage::index_sector_reader(&posix).read_filter_payload(2, 0, 16),
             Err(super::ReadBlockError::Corrupt)

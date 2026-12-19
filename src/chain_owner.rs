@@ -2204,6 +2204,7 @@ mod tests {
                     .unwrap(),
                 Err(crate::chain::ReadIndexError::FilterNotFound)
             );
+            assert_eq!(handle.read_block_filter(10).await.unwrap(), Ok(None));
             run_to_height(&mut runner, handle.clone(), 10, &indexed_heights).await;
             assert_eq!(handle.snapshot().indexes.blockfilter, Some(10));
             assert!(

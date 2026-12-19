@@ -8014,33 +8014,41 @@ mod tests {
                         Some(expected_filter_hex.as_str())
                     );
 
-                    gated.arm(true);
-                    let filter_body = format!(
-                        r#"{{"jsonrpc":"2.0","id":3,"method":"getblockfilter","params":["{block1_hash}"]}}"#
-                    );
-                    let filter_auth = auth.clone();
-                    let filter_server = std::rc::Rc::clone(&server);
-                    let filter_task = tokio::task::spawn_local(async move {
-                        filter_server
-                            .answer(crate::http::Request {
-                                method: "POST",
-                                target: "/",
-                                authorization: Some(&filter_auth),
-                                body: filter_body.as_bytes(),
-                            })
+                    for body in [
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblockfilter","params":["{block1_hash}"]}}"#
+                        ),
+                        format!(
+                            r#"{{"jsonrpc":"2.0","id":3,"method":"getrawtransaction","params":["{cb_txid}",false]}}"#
+                        ),
+                    ] {
+                        gated.arm(true);
+                        let corrupt_auth = auth.clone();
+                        let corrupt_server = std::rc::Rc::clone(&server);
+                        let corrupt_task = tokio::task::spawn_local(async move {
+                            corrupt_server
+                                .answer(crate::http::Request {
+                                    method: "POST",
+                                    target: "/",
+                                    authorization: Some(&corrupt_auth),
+                                    body: body.as_bytes(),
+                                })
+                                .await
+                        });
+                        let gate_waiter = gated.clone();
+                        tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1))
                             .await
-                    });
-                    let gate_waiter = gated.clone();
-                    tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1))
-                        .await
-                        .unwrap();
-                    gated.release();
-                    let filter_response = filter_task.await.unwrap();
-                    let filter_json = ok_json(filter_response);
-                    assert_eq!(
-                        field(field(&filter_json, "error"), "code").as_i64(),
-                        Some(super::RPC_INTERNAL_ERROR)
-                    );
+                            .unwrap();
+                        gated.release();
+                        let corrupt_json = ok_json(corrupt_task.await.unwrap());
+                        let error = field(&corrupt_json, "error");
+                        assert_eq!(
+                            field(error, "code").as_i64(),
+                            Some(super::RPC_INTERNAL_ERROR)
+                        );
+                        let message = field(error, "message").as_str().unwrap();
+                        assert!(message.contains("corrupt"), "{message}");
+                    }
 
                     let clean_filter = server
                         .answer(crate::http::Request {
