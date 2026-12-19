@@ -4461,6 +4461,52 @@ mod tests {
     }
 
     #[test]
+    fn one_chain_handle_drives_one_node_at_a_time() {
+        runtime().block_on(async {
+            let (owner, handle) = crate::chain_owner::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: vec![super::PeerTarget::Address(
+                    crate::net::PeerAddress::new("127.0.0.1:18444".parse().unwrap()).unwrap(),
+                )],
+            };
+            let open = || {
+                let addrman = crate::addrman::AddrMan::new(
+                    [7u8; 32],
+                    crate::chainparams::Network::Regtest,
+                    LoopbackOctetGroup::distinct(),
+                );
+                super::Node::new_with_handle(
+                    handle.clone(),
+                    crate::peer_manager::PeerManager::new(
+                        mode.build_policy(Vec::new()).unwrap(),
+                        addrman,
+                    ),
+                    DetRng(7),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    crate::net::ProxyConfig::default(),
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+            };
+            let first = open().unwrap();
+            assert!(open().is_err());
+            drop(first);
+            drop(open().unwrap());
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn node_drop_drain_metrics_rpc_and_manager_tick_intervals() {
         runtime().block_on(async {
             let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);

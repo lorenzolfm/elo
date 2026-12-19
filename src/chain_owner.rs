@@ -2073,6 +2073,68 @@ mod tests {
     }
 
     #[test]
+    fn node_syncing_receive_reports_progress_only_for_headers() {
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, handle) = super::ChainOwner::spawn_with_config(
+            network,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let message = |msg_type, payload: &[u8]| {
+            let frame = crate::transport::encode(network, msg_type, payload);
+            let (header, payload) = frame.split_first_chunk().unwrap();
+            let header = crate::transport::decode_header(network, header).unwrap();
+            crate::transport::check_payload(header, payload.to_vec()).unwrap()
+        };
+        let headers = crate::fixtures::headers_on_genesis(crate::protocol::HEADERS_COUNT_MAX);
+
+        block_on(async {
+            let now = std::time::Instant::now();
+            let clock = crate::fixtures::CLOCK;
+            let state = handle
+                .node_new_syncing(
+                    handle.snapshot().tip().work(),
+                    crate::headerssync::Salt::new([1, 2], 0),
+                    0,
+                )
+                .await
+                .unwrap();
+            let (state, _, _) = handle
+                .node_syncing_tick(state, now, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            let send_headers = message(crate::protocol::SENDHEADERS, &[]);
+            let (_, received) = handle
+                .node_syncing_receive(state, send_headers, clock, now)
+                .await
+                .unwrap();
+            let (crate::net_processing::SyncingStateReceived::NoReply(state), None) =
+                received.unwrap()
+            else {
+                panic!("sendheaders must not report sync progress");
+            };
+            let full_batch = message(
+                crate::protocol::HEADERS,
+                &crate::fixtures::headers_payload_with(&headers),
+            );
+            let (_, received) = handle
+                .node_syncing_receive(state, full_batch, clock, now)
+                .await
+                .unwrap();
+            assert!(matches!(
+                received.unwrap(),
+                (
+                    crate::net_processing::SyncingStateReceived::NoReply(_),
+                    Some(_)
+                )
+            ));
+            assert_eq!(handle.snapshot().tip().height(), headers.len());
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
     fn index_rpcs_and_metrics_work_through_chain_handle() {
         let dir = temp_dir("index_rpc_metrics");
         let cookie_path = dir.join(".cookie");
