@@ -179,6 +179,7 @@ pub(crate) struct ActiveIndexHeights {
     pub(crate) txid: Option<usize>,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
     HeightMismatch { requested: usize, connected: usize },
@@ -187,6 +188,7 @@ pub enum ProduceHintsError {
     CorruptBlockMeta,
 }
 
+#[cfg(test)]
 impl std::fmt::Display for ProduceHintsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -204,6 +206,7 @@ impl std::fmt::Display for ProduceHintsError {
     }
 }
 
+#[cfg(test)]
 impl std::error::Error for ProduceHintsError {}
 
 pub(crate) type SharedHeaderStore = std::sync::Arc<StoreLocks>;
@@ -461,6 +464,7 @@ pub(crate) trait ChainAccess {
         token: PendingCommitToken<T>,
         completed: CompletedStoreCommit,
     ) -> Result<T, ExtendError>;
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -822,6 +826,7 @@ impl ConnectBlocksError {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     fn into_connect_error(self) -> crate::utxo::ConnectError {
         match self {
             Self::Block { error, .. } => error,
@@ -997,6 +1002,7 @@ impl Chain {
         self.inner.borrow().utxo_stats()
     }
 
+    #[cfg(test)]
     pub fn produce_hintsfile(
         &self,
         height: usize,
@@ -1004,6 +1010,7 @@ impl Chain {
         self.inner.borrow().produce_hintsfile(height)
     }
 
+    #[cfg(test)]
     pub fn write_hintsfile(
         &self,
         height: usize,
@@ -1014,6 +1021,7 @@ impl Chain {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn with_spent_bitset<R>(
         &self,
         f: impl FnOnce(&crate::swiftsync::SpentBitset) -> R,
@@ -1233,7 +1241,6 @@ impl Chain {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
     fn open_with_storage_work_min_nursery_and_progress<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1484,6 +1491,7 @@ impl Chain {
         self.inner.borrow().blocks_connected()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1611,6 +1619,7 @@ impl ChainAccess for Chain {
         Chain::finish_header_commit(self, token, completed)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1725,6 +1734,7 @@ impl ChainAccess for ChainInner {
         ChainInner::finish_header_commit(self, token, completed)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,
@@ -1886,7 +1896,6 @@ impl ChainInner {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_storage_work_min_and_nursery<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -4044,6 +4053,7 @@ impl ChainInner {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks(
         &mut self,
         first: &crate::block::CheckedBlock,

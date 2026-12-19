@@ -170,6 +170,7 @@ pub(crate) const fn compact_u64_length(value: u64) -> usize {
     length
 }
 
+#[cfg(any(test, fuzzing))]
 pub(crate) fn write_compact_u64(out: &mut Vec<u8>, value: u64) {
     let start = out.len();
     match value {

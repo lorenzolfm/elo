@@ -3301,6 +3301,8 @@ trait SectorRow: Sized {
     const LAYOUT: ChainedSectorLayout;
     const ROW_SIZE: usize = Self::LAYOUT.row_size;
     const PER_SECTOR: usize = Self::LAYOUT.entry_count as usize;
+    const FILE: FileId;
+    const CORRUPT_SECTOR: CorruptReason;
 
     fn encode_row(&self, out: &mut [u8]);
     fn decode_row(bytes: &[u8]) -> Option<Self>;
@@ -3308,6 +3310,8 @@ trait SectorRow: Sized {
 
 impl SectorRow for crate::block::BlockHeader {
     const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
+    const FILE: FileId = FileId::Headers;
+    const CORRUPT_SECTOR: CorruptReason = CorruptReason::HeaderSector;
 
     fn encode_row(&self, out: &mut [u8]) {
         assert_eq!(out.len(), Self::ROW_SIZE);
@@ -3325,6 +3329,8 @@ impl SectorRow for crate::block::BlockHeader {
 
 impl SectorRow for BlockMeta {
     const LAYOUT: ChainedSectorLayout = BLOCK_META_SECTOR_LAYOUT;
+    const FILE: FileId = FileId::BlockMeta;
+    const CORRUPT_SECTOR: CorruptReason = CorruptReason::BlockMetaSector;
 
     fn encode_row(&self, out: &mut [u8]) {
         self.encode_into(out);
@@ -3337,6 +3343,8 @@ impl SectorRow for BlockMeta {
 
 impl SectorRow for FilterMeta {
     const LAYOUT: ChainedSectorLayout = FILTER_META_SECTOR_LAYOUT;
+    const FILE: FileId = FileId::FilterMeta;
+    const CORRUPT_SECTOR: CorruptReason = CorruptReason::FilterMetaSector;
 
     fn encode_row(&self, out: &mut [u8]) {
         self.encode_into(out);
@@ -6221,14 +6229,10 @@ pub(crate) enum V3MigrationOutcome {
 }
 
 trait MetaSectorRow: SectorRow {
-    const FILE: FileId;
-
     fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]];
 }
 
 impl MetaSectorRow for BlockMeta {
-    const FILE: FileId = FileId::BlockMeta;
-
     fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
         let digests = &store.block_meta_sector_digests;
         assert_eq!(digests.len() as u64, store.blocks.meta_full_sectors);
@@ -6237,8 +6241,6 @@ impl MetaSectorRow for BlockMeta {
 }
 
 impl MetaSectorRow for FilterMeta {
-    const FILE: FileId = FileId::FilterMeta;
-
     fn digests(store: &HeaderStore) -> &[[u8; DIGEST_SIZE]] {
         let digests = &store.filter_meta_sector_digests;
         assert_eq!(digests.len() as u64, store.filters.meta_full_sectors());
@@ -6562,20 +6564,21 @@ fn finish_migration_to_v5(
         } else {
             let pending_sequence = active_sequence.next_pending()?;
             let mut reorg_offset = 0u64;
-            let (header_digests, new_header_last_digest) = stage_migrated_header_sectors(
-                source_version,
-                storage.as_mut(),
-                network,
-                headers_sectors,
-                active.last_sector_digest,
-                reorg_offset,
-            )?;
+            let (header_digests, new_header_last_digest) =
+                stage_migrated_chained_sectors::<crate::block::BlockHeader>(
+                    source_version,
+                    storage.as_mut(),
+                    network,
+                    headers_sectors,
+                    active.last_sector_digest,
+                    reorg_offset,
+                )?;
             reorg_offset = reorg_offset
                 .checked_add(headers_sectors)
                 .expect("migration reorg offset fits in u64");
 
             let (block_meta_digests, new_block_meta_last_digest) =
-                stage_migrated_block_meta_sectors(
+                stage_migrated_chained_sectors::<BlockMeta>(
                     source_version,
                     storage.as_mut(),
                     network,
@@ -6589,7 +6592,7 @@ fn finish_migration_to_v5(
             new_blocks.meta_last_digest = new_block_meta_last_digest;
 
             let (filter_meta_digests, new_filter_meta_last_digest) =
-                stage_migrated_filter_meta_sectors(
+                stage_migrated_chained_sectors::<FilterMeta>(
                     source_version,
                     storage.as_mut(),
                     network,
@@ -7738,7 +7741,10 @@ impl HeaderStore {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commit preparation threads fork height, kept and appended headers, new tip hash and work, and optional utxo checkpoint"
+    )]
     pub(crate) fn prepare_commit_with_utxo(
         &self,
         fork_height: usize,
@@ -11263,7 +11269,10 @@ impl TxIndexHeightMetaCursorCheck {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tx index metadata verification needs storage, file layout, chain identity, expected counts and digests, tail entries, and corruption reasons"
+)]
 fn verify_and_truncate_tx_index_meta_file(
     storage: &mut dyn Storage,
     file: FileId,
@@ -11783,47 +11792,50 @@ fn replay_pending_reorg_versioned(
     Ok(())
 }
 
-fn stage_migrated_chained_sectors(
+fn stage_migrated_chained_sectors<T: SectorRow>(
+    source_version: LegacyFormatVersion,
     storage: &mut dyn Storage,
-    source: FileId,
+    network: crate::chainparams::Network,
     sector_count: u64,
     expected_source_last_digest: [u8; DIGEST_SIZE],
     reorg_start_sector: u64,
-    corrupt_reason: CorruptReason,
-    mut reencode_sector: impl FnMut(
-        u64,
-        [u8; DIGEST_SIZE],
-        [u8; DIGEST_SIZE],
-        &Sector,
-    ) -> Option<([u8; DIGEST_SIZE], Sector, [u8; DIGEST_SIZE])>,
 ) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    assert_ne!(source, FileId::Reorg);
+    const { assert!(!matches!(T::FILE, FileId::Reorg)) };
     assert!(reorg_start_sector.checked_add(sector_count).is_some());
     if sector_count == 0 {
         assert_eq!(expected_source_last_digest, [0; DIGEST_SIZE]);
         return Ok((Vec::new(), [0; DIGEST_SIZE]));
     }
     let count_usize =
-        usize::try_from(sector_count).map_err(|_| OpenError::Corrupt(corrupt_reason))?;
+        usize::try_from(sector_count).map_err(|_| OpenError::Corrupt(T::CORRUPT_SECTOR))?;
     let mut new_digests = Vec::with_capacity(count_usize.min(OPEN_INITIAL_SECTORS_MAX));
     let buffer_sectors = reorg_replay_chunk_sectors(sector_count);
     let mut read_buf = vec![Sector::ZERO; buffer_sectors];
     let mut write_buf = vec![Sector::ZERO; buffer_sectors];
+    let mut scratch: Vec<T> = Vec::with_capacity(T::PER_SECTOR);
     let mut source_prev_digest = [0; DIGEST_SIZE];
     let mut v5_prev_digest = [0; DIGEST_SIZE];
     for sector_offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
         let chunk_sectors = reorg_replay_chunk_sectors(sector_count - sector_offset);
         let read_slice = &mut read_buf[..chunk_sectors];
         let write_slice = &mut write_buf[..chunk_sectors];
-        storage.read_sectors(source, sector_offset, read_slice)?;
+        storage.read_sectors(T::FILE, sector_offset, read_slice)?;
         for (index, (src, dst)) in read_slice.iter().zip(write_slice.iter_mut()).enumerate() {
             let index_u64 = u64::try_from(index).expect("chunk index fits in u64");
             let sector_index = sector_offset + index_u64;
-            let Some((source_digest, encoded, v5_digest)) =
-                reencode_sector(sector_index, source_prev_digest, v5_prev_digest, src)
-            else {
-                return Err(OpenError::Corrupt(corrupt_reason));
+            scratch.clear();
+            let Some(source_digest) = decode_chained_rows_versioned(
+                source_version.as_format_version(),
+                network,
+                sector_index,
+                source_prev_digest,
+                src,
+                &mut scratch,
+            ) else {
+                return Err(OpenError::Corrupt(T::CORRUPT_SECTOR));
             };
+            let (encoded, v5_digest) =
+                encode_chained_rows(network, sector_index, v5_prev_digest, &scratch);
             *dst = encoded;
             new_digests.push(v5_digest);
             source_prev_digest = source_digest;
@@ -11836,123 +11848,42 @@ fn stage_migrated_chained_sectors(
         )?;
     }
     if source_prev_digest != expected_source_last_digest {
-        return Err(OpenError::Corrupt(corrupt_reason));
+        return Err(OpenError::Corrupt(T::CORRUPT_SECTOR));
     }
     assert_eq!(new_digests.len(), count_usize);
     Ok((new_digests, v5_prev_digest))
 }
 
-fn stage_migrated_header_sectors(
-    source_version: LegacyFormatVersion,
-    storage: &mut dyn Storage,
-    network: crate::chainparams::Network,
-    sector_count: u64,
-    expected_source_last_digest: [u8; DIGEST_SIZE],
-    reorg_start_sector: u64,
-) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch: Vec<crate::block::BlockHeader> = Vec::with_capacity(HEADERS_PER_SECTOR);
-    stage_migrated_chained_sectors(
-        storage,
-        FileId::Headers,
-        sector_count,
-        expected_source_last_digest,
-        reorg_start_sector,
-        CorruptReason::HeaderSector,
-        |sector_index, source_prev, v5_prev, sector| {
-            scratch.clear();
-            let source_digest = decode_chained_rows_versioned(
-                source_version.as_format_version(),
-                network,
-                sector_index,
-                source_prev,
-                sector,
-                &mut scratch,
-            )?;
-            let (encoded, v5_digest) =
-                encode_chained_rows(network, sector_index, v5_prev, &scratch);
-            Some((source_digest, encoded, v5_digest))
-        },
-    )
+#[derive(Clone, Copy)]
+enum MigrationStreamMode {
+    Verify,
+    Copy,
 }
 
-fn stage_migrated_block_meta_sectors(
-    source_version: LegacyFormatVersion,
+#[allow(clippy::too_many_arguments)]
+fn replay_migration_stream<T: SectorRow>(
+    mode: MigrationStreamMode,
+    target_version: FormatVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
-    sector_count: u64,
-    expected_source_last_digest: [u8; DIGEST_SIZE],
-    reorg_start_sector: u64,
-) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
-    stage_migrated_chained_sectors(
-        storage,
-        FileId::BlockMeta,
-        sector_count,
-        expected_source_last_digest,
-        reorg_start_sector,
-        CorruptReason::BlockMetaSector,
-        |sector_index, source_prev, v5_prev, sector| {
-            scratch.clear();
-            let source_digest = decode_chained_rows_versioned(
-                source_version.as_format_version(),
-                network,
-                sector_index,
-                source_prev,
-                sector,
-                &mut scratch,
-            )?;
-            let (encoded, v5_digest) =
-                encode_chained_rows(network, sector_index, v5_prev, &scratch);
-            Some((source_digest, encoded, v5_digest))
-        },
-    )
-}
-
-fn stage_migrated_filter_meta_sectors(
-    source_version: LegacyFormatVersion,
-    storage: &mut dyn Storage,
-    network: crate::chainparams::Network,
-    sector_count: u64,
-    expected_source_last_digest: [u8; DIGEST_SIZE],
-    reorg_start_sector: u64,
-) -> Result<(Vec<[u8; DIGEST_SIZE]>, [u8; DIGEST_SIZE]), OpenError> {
-    let mut scratch: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
-    stage_migrated_chained_sectors(
-        storage,
-        FileId::FilterMeta,
-        sector_count,
-        expected_source_last_digest,
-        reorg_start_sector,
-        CorruptReason::FilterMetaSector,
-        |sector_index, source_prev, v5_prev, sector| {
-            scratch.clear();
-            let source_digest = decode_chained_rows_versioned(
-                source_version.as_format_version(),
-                network,
-                sector_index,
-                source_prev,
-                sector,
-                &mut scratch,
-            )?;
-            let (encoded, v5_digest) =
-                encode_chained_rows(network, sector_index, v5_prev, &scratch);
-            Some((source_digest, encoded, v5_digest))
-        },
-    )
-}
-
-fn verify_migration_stream(
-    storage: &dyn Storage,
     reorg_start_sector: u64,
     sector_count: u64,
     expected_last_digest: [u8; DIGEST_SIZE],
     chunk: &mut [Sector],
-    mut verify_sector: impl FnMut(u64, [u8; DIGEST_SIZE], &Sector) -> Option<[u8; DIGEST_SIZE]>,
+    scratch: &mut Vec<T>,
 ) -> Result<(), OpenError> {
+    const { assert!(!matches!(T::FILE, FileId::Reorg)) };
     assert!(reorg_start_sector.checked_add(sector_count).is_some());
     if sector_count == 0 {
-        if expected_last_digest != [0; DIGEST_SIZE] {
-            return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+        match mode {
+            MigrationStreamMode::Verify => {
+                if expected_last_digest != [0; DIGEST_SIZE] {
+                    return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+                }
+            }
+            MigrationStreamMode::Copy => {
+                assert_eq!(expected_last_digest, [0; DIGEST_SIZE]);
+            }
         }
         return Ok(());
     }
@@ -11964,53 +11895,30 @@ fn verify_migration_stream(
         storage.read_sectors(FileId::Reorg, reorg_start_sector + sector_offset, slice)?;
         for (index, sector) in slice.iter().enumerate() {
             let index_u64 = u64::try_from(index).expect("chunk index fits in u64");
-            let Some(digest) = verify_sector(sector_offset + index_u64, prev_digest, sector) else {
+            scratch.clear();
+            let Some(digest) = decode_chained_rows_versioned(
+                target_version,
+                network,
+                sector_offset + index_u64,
+                prev_digest,
+                sector,
+                scratch,
+            ) else {
                 return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
             };
             prev_digest = digest;
+        }
+        if matches!(mode, MigrationStreamMode::Copy) {
+            storage.write_sectors(T::FILE, sector_offset, slice)?;
         }
     }
     if prev_digest != expected_last_digest {
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
-    Ok(())
-}
-
-fn copy_migration_stream(
-    storage: &mut dyn Storage,
-    target: FileId,
-    reorg_start_sector: u64,
-    sector_count: u64,
-    expected_last_digest: [u8; DIGEST_SIZE],
-    chunk: &mut [Sector],
-    mut verify_sector: impl FnMut(u64, [u8; DIGEST_SIZE], &Sector) -> Option<[u8; DIGEST_SIZE]>,
-) -> Result<(), OpenError> {
-    assert_ne!(target, FileId::Reorg);
-    assert!(reorg_start_sector.checked_add(sector_count).is_some());
-    if sector_count == 0 {
-        assert_eq!(expected_last_digest, [0; DIGEST_SIZE]);
-        return Ok(());
+    if matches!(mode, MigrationStreamMode::Copy) {
+        storage.truncate_sectors(T::FILE, sector_count)?;
+        storage.sync(T::FILE)?;
     }
-    assert!(chunk.len() >= reorg_replay_chunk_sectors(sector_count));
-    let mut prev_digest = [0; DIGEST_SIZE];
-    for sector_offset in (0..sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
-        let chunk_sectors = reorg_replay_chunk_sectors(sector_count - sector_offset);
-        let slice = &mut chunk[..chunk_sectors];
-        storage.read_sectors(FileId::Reorg, reorg_start_sector + sector_offset, slice)?;
-        for (index, sector) in slice.iter().enumerate() {
-            let index_u64 = u64::try_from(index).expect("chunk index fits in u64");
-            let Some(digest) = verify_sector(sector_offset + index_u64, prev_digest, sector) else {
-                return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-            };
-            prev_digest = digest;
-        }
-        storage.write_sectors(target, sector_offset, slice)?;
-    }
-    if prev_digest != expected_last_digest {
-        return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-    }
-    storage.truncate_sectors(target, sector_count)?;
-    storage.sync(target)?;
     Ok(())
 }
 
@@ -12057,117 +11965,72 @@ fn replay_pending_migration_versioned(
     let mut scratch_block_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
     let mut scratch_filter_metas: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
 
-    verify_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Verify,
+        target_version,
         storage,
+        network,
         0,
         headers_sectors,
         active.last_sector_digest,
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_headers.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_headers,
-            )
-        },
+        &mut scratch_headers,
     )?;
-    verify_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Verify,
+        target_version,
         storage,
+        network,
         block_meta_reorg_offset,
         block_meta_sectors,
         active.blocks.meta_last_digest,
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_block_metas.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_block_metas,
-            )
-        },
+        &mut scratch_block_metas,
     )?;
-    verify_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Verify,
+        target_version,
         storage,
+        network,
         filter_meta_reorg_offset,
         filter_meta_sectors,
         active.filters.meta_last_digest(),
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_filter_metas.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_filter_metas,
-            )
-        },
+        &mut scratch_filter_metas,
     )?;
 
-    copy_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Copy,
+        target_version,
         storage,
-        FileId::Headers,
+        network,
         0,
         headers_sectors,
         active.last_sector_digest,
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_headers.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_headers,
-            )
-        },
+        &mut scratch_headers,
     )?;
-    copy_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Copy,
+        target_version,
         storage,
-        FileId::BlockMeta,
+        network,
         block_meta_reorg_offset,
         block_meta_sectors,
         active.blocks.meta_last_digest,
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_block_metas.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_block_metas,
-            )
-        },
+        &mut scratch_block_metas,
     )?;
-    copy_migration_stream(
+    replay_migration_stream(
+        MigrationStreamMode::Copy,
+        target_version,
         storage,
-        FileId::FilterMeta,
+        network,
         filter_meta_reorg_offset,
         filter_meta_sectors,
         active.filters.meta_last_digest(),
         &mut chunk,
-        |sector_index, prev_digest, sector| {
-            scratch_filter_metas.clear();
-            decode_chained_rows_versioned(
-                target_version,
-                network,
-                sector_index,
-                prev_digest,
-                sector,
-                &mut scratch_filter_metas,
-            )
-        },
+        &mut scratch_filter_metas,
     )?;
 
     active.state = SuperblockState::Clean {
