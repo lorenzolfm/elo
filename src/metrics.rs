@@ -445,32 +445,6 @@ impl Metrics {
         self.utreexo_blocks_waiting_proof.set(count);
     }
 
-    pub fn peer_dial(&self) {
-        assert_eq!(self.peer.get(), PeerState::Wait);
-        self.peer.set(PeerState::Dial);
-    }
-
-    pub fn peer_sync(&self) {
-        assert_eq!(self.peer.get(), PeerState::Dial);
-        self.peer.set(PeerState::Sync);
-    }
-
-    pub fn peer_synced(&self) {
-        assert_eq!(self.peer.get(), PeerState::Sync);
-        self.peer.set(PeerState::Synced);
-    }
-
-    pub fn peer_wait_handle(&self, handle: &crate::chain::ChainHandle) {
-        assert_ne!(self.peer.get(), PeerState::Wait);
-        let progress = crate::net_processing::Progress::from_snapshot(handle.snapshot(), None);
-        assert_eq!(progress.chain_id(), self.chain_id);
-        assert!(progress.tip().work() >= self.progress.get().tip().work());
-        self.peer.set(PeerState::Wait);
-        self.peer_transport.set(None);
-        self.reconnects.set(self.reconnects.get().saturating_add(1));
-        self.progress.set(progress);
-    }
-
     pub(crate) fn set_peer_state(&self, state: PeerState) {
         self.peer.set(state);
     }
@@ -1228,19 +1202,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         }
     }
 
-    fn move_to(
-        metrics: &super::Metrics,
-        chain: &crate::chain_owner::test_support::TestChain,
-        state: super::PeerState,
-    ) {
-        match state {
-            super::PeerState::Dial => metrics.peer_dial(),
-            super::PeerState::Sync => metrics.peer_sync(),
-            super::PeerState::Synced => metrics.peer_synced(),
-            super::PeerState::Wait => metrics.peer_wait_handle(&chain.handle),
-        }
-    }
-
     fn presync(height: usize) -> Option<crate::net_processing::LowWorkDownload> {
         let height = std::num::NonZeroUsize::new(height).unwrap();
         Some(crate::net_processing::LowWorkDownload::Presync(height))
@@ -1248,24 +1209,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 
     fn redownload(height: usize) -> Option<crate::net_processing::LowWorkDownload> {
         Some(crate::net_processing::LowWorkDownload::Redownload(height))
-    }
-
-    fn metrics_in(
-        state: super::PeerState,
-    ) -> (super::Metrics, crate::chain_owner::test_support::TestChain) {
-        let chain = crate::chain_owner::test_support::TestChain::at(0);
-        let metrics = super::Metrics::from_handle(&chain.handle);
-        let path: &[super::PeerState] = match state {
-            super::PeerState::Dial => &[],
-            super::PeerState::Sync => &[super::PeerState::Sync],
-            super::PeerState::Synced => &[super::PeerState::Sync, super::PeerState::Synced],
-            super::PeerState::Wait => &[super::PeerState::Wait],
-        };
-        for state in path {
-            move_to(&metrics, &chain, *state);
-        }
-        assert_eq!(metrics.peer.get(), state);
-        (metrics, chain)
     }
 
     fn regtest_block(
@@ -1378,23 +1321,25 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn text_has_the_last_tip_the_state_and_each_wait_as_a_reconnect() {
+    fn text_has_the_last_tip_the_last_state_and_each_reconnect() {
         let chain = crate::chain_owner::test_support::TestChain::at(0);
         let metrics = super::Metrics::from_handle(&chain.handle);
         chain.set_height(3);
         metrics.progress(chain.progress());
         metrics.synced();
-        for (state, expected, reconnects) in [
-            (super::PeerState::Wait, states(0, 0, 0, 1), 1),
-            (super::PeerState::Dial, states(1, 0, 0, 0), 1),
-            (super::PeerState::Sync, states(0, 1, 0, 0), 1),
-            (super::PeerState::Wait, states(0, 0, 0, 1), 2),
-            (super::PeerState::Dial, states(1, 0, 0, 0), 2),
-            (super::PeerState::Sync, states(0, 1, 0, 0), 2),
-            (super::PeerState::Synced, states(0, 0, 1, 0), 2),
-            (super::PeerState::Wait, states(0, 0, 0, 1), 3),
+        for (state, reconnected, expected, reconnects) in [
+            (super::PeerState::Wait, false, states(0, 0, 0, 1), 0),
+            (super::PeerState::Dial, false, states(1, 0, 0, 0), 0),
+            (super::PeerState::Wait, true, states(0, 0, 0, 1), 1),
+            (super::PeerState::Sync, false, states(0, 1, 0, 0), 1),
+            (super::PeerState::Synced, false, states(0, 0, 1, 0), 1),
+            (super::PeerState::Synced, true, states(0, 0, 1, 0), 2),
+            (super::PeerState::Wait, true, states(0, 0, 0, 1), 3),
         ] {
-            move_to(&metrics, &chain, state);
+            metrics.set_peer_state(state);
+            if reconnected {
+                metrics.record_reconnect();
+            }
             let text = metrics.text();
             assert!(text.contains("elo_header_tip_height 3\n"), "{text}");
             assert!(text.contains("elo_header_tip_work 8\n"), "{text}");
@@ -1522,27 +1467,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn peer_wait_sets_the_height_of_each_download_to_0_and_the_chain_height_to_the_chain() {
-        for low_work_download in [presync(2_000), redownload(2_000)] {
-            let (metrics, chain) = metrics_in(super::PeerState::Sync);
-            chain.set_height(7);
-            metrics.progress(chain.progress_with(low_work_download));
-            chain.set_height(9);
-            metrics.peer_wait_handle(&chain.handle);
-            let text = metrics.text();
-            for line in [
-                "elo_header_chain_height 9\n",
-                "elo_header_presync_height 0\n",
-                "elo_header_redownload_height 0\n",
-                "elo_header_low_work_download{download=\"presync\"} 0\n",
-                "elo_header_low_work_download{download=\"redownload\"} 0\n",
-            ] {
-                assert!(text.contains(line), "{low_work_download:?}, {line}: {text}");
-            }
-        }
-    }
-
-    #[test]
     fn text_has_each_message_and_its_bytes_with_the_header_by_its_command_and_other_for_an_unknown_one()
      {
         let metrics = metrics();
@@ -1650,41 +1574,6 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn peer_state_moves_only_on_the_steps_of_a_connection() {
-        for before in super::PeerState::ALL {
-            for after in super::PeerState::ALL {
-                let allowed = matches!(
-                    (before, after),
-                    (super::PeerState::Dial, super::PeerState::Sync)
-                        | (super::PeerState::Sync, super::PeerState::Synced)
-                        | (
-                            super::PeerState::Dial
-                                | super::PeerState::Sync
-                                | super::PeerState::Synced,
-                            super::PeerState::Wait
-                        )
-                        | (super::PeerState::Wait, super::PeerState::Dial)
-                );
-                let (metrics, chain) = metrics_in(before);
-                let moved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    move_to(&metrics, &chain, after);
-                }));
-                assert_eq!(moved.is_ok(), allowed, "{before:?} -> {after:?}");
-            }
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "progress.tip().work() >= self.progress.get().tip().work()")]
-    fn peer_wait_with_a_chain_of_less_work_than_the_last_progress_is_a_bug() {
-        let (metrics, chain) = metrics_in(super::PeerState::Sync);
-        chain.set_height(2);
-        metrics.progress(chain.progress());
-        chain.set_height(1);
-        metrics.peer_wait_handle(&chain.handle);
-    }
-
-    #[test]
     #[should_panic(expected = "tip.work() >= self.tip.get().work()")]
     fn synced_tip_with_less_work_than_the_last_is_a_bug() {
         let chain = crate::chain_owner::test_support::TestChain::at(0);
@@ -1716,28 +1605,14 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn peer_wait_and_progress_with_a_different_chain_is_a_bug() {
+    #[should_panic(expected = "left: ChainId(")]
+    fn progress_with_a_different_chain_is_a_bug() {
         let chain = crate::chain_owner::test_support::TestChain::at(0);
         let metrics = super::Metrics::from_handle(&chain.handle);
-        let genesis = crate::chainparams::Network::Regtest.genesis();
-        let block_1 = regtest_block(1, genesis, 1, 1);
-        chain.extend(&[block_1.header]);
-        metrics.progress(chain.progress());
-        chain.connect_range(1, &[block_1]);
-        metrics.progress(chain.progress());
-
         let mainnet_chain = crate::chain_owner::test_support::TestChain::from_chain(
             crate::chain::Chain::new(crate::chainparams::Network::Mainnet),
         );
-        let wait_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            metrics.peer_wait_handle(&mainnet_chain.handle);
-        }));
-        assert!(wait_other.is_err());
-
-        let progress_other = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            metrics.progress(mainnet_chain.progress());
-        }));
-        assert!(progress_other.is_err());
+        metrics.progress(mainnet_chain.progress());
     }
 
     #[test]
@@ -2061,11 +1936,9 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn blocks_in_flight_and_peer_stall_seconds_update_and_reset_on_peer_wait() {
+    fn blocks_in_flight_and_peer_stall_seconds_update_and_reset_on_progress() {
         let chain = crate::chain_owner::test_support::TestChain::at(0);
         let metrics = super::Metrics::from_handle(&chain.handle);
-        metrics.peer_sync();
-        metrics.peer_synced();
         let recorded_at = std::time::Instant::now();
         let stall = crate::net_processing::TrackedStall::new(
             crate::net_processing::StallWarning::new(
@@ -2084,7 +1957,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         assert!(later.contains("elo_peer_stall_seconds 175\n"), "{later}");
         assert!(later.len() <= super::BODY_LENGTH_MAX);
 
-        metrics.peer_wait_handle(&chain.handle);
+        metrics.progress(chain.progress());
         let reset = metrics.text_at(recorded_at + std::time::Duration::from_secs(40));
         assert!(reset.contains("elo_blocks_in_flight 0\n"), "{reset}");
         assert!(reset.contains("elo_peer_stall_seconds 0\n"), "{reset}");
@@ -2113,7 +1986,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     }
 
     #[test]
-    fn peer_transport_updates_and_resets_to_none_on_peer_wait() {
+    fn peer_transport_updates_and_resets_to_none() {
         let chain = crate::chain_owner::test_support::TestChain::at(0);
         let metrics = super::Metrics::from_handle(&chain.handle);
         assert!(metrics.text().contains(
@@ -2139,7 +2012,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "{text}"
         );
         assert!(text.contains("elo_peer_v2_fallbacks_total 1\n"), "{text}");
-        metrics.peer_wait_handle(&chain.handle);
+        metrics.set_peer_transport(None);
         let reset = metrics.text();
         assert!(
             reset.contains(
