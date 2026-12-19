@@ -1,12 +1,6 @@
 use crate::serialize::Decode;
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-    )
-)]
+#[cfg(test)]
 pub(crate) const BASIC_FILTER_TYPE: u8 = 0;
 
 pub(crate) const BASIC_FILTER_P: u8 = 19;
@@ -57,6 +51,7 @@ const _: () = assert!(
         > FILTER_BYTES_MAX as u64
 );
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
     TooLarge { length: usize, max: usize },
@@ -68,6 +63,7 @@ pub(crate) enum DecodeError {
     TrailingData,
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -88,6 +84,7 @@ impl std::fmt::Display for DecodeError {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl std::error::Error for DecodeError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,12 +239,14 @@ impl BitWriter<'_> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 struct BitReader<'a> {
     bytes: &'a [u8],
     buffer: u8,
     remaining_bits: u8,
 }
 
+#[cfg(any(test, fuzzing))]
 impl<'a> BitReader<'a> {
     fn new(bytes: &'a [u8]) -> BitReader<'a> {
         BitReader {
@@ -327,6 +326,7 @@ pub(crate) fn filter_header(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BasicFilter {
     block_hash: bitcoin_hashes::sha256d::Hash,
+    #[cfg(any(test, fuzzing))]
     count: usize,
     encoded: Vec<u8>,
 }
@@ -405,18 +405,13 @@ impl BasicFilter {
         assert!(encoded.len() <= FILTER_BYTES_MAX);
         BasicFilter {
             block_hash,
+            #[cfg(any(test, fuzzing))]
             count,
             encoded,
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(
         block_hash: bitcoin_hashes::sha256d::Hash,
         bytes: &[u8],
@@ -460,13 +455,7 @@ impl BasicFilter {
         self.block_hash
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn element_count(&self) -> usize {
         self.count
     }
@@ -487,13 +476,7 @@ impl BasicFilter {
         filter_header(self.filter_hash(), prev_header)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn match_script(&self, script: &[u8]) -> bool {
         let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
@@ -503,13 +486,7 @@ impl BasicFilter {
         self.match_sorted_hashes(count, &[query])
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn match_any<'a>(&self, scripts: impl IntoIterator<Item = &'a [u8]>) -> bool {
         let Some(count) = std::num::NonZeroUsize::new(self.count) else {
             return false;
@@ -524,6 +501,7 @@ impl BasicFilter {
         self.match_sorted_hashes(count, &hashes)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn match_sorted_hashes(&self, count: std::num::NonZeroUsize, sorted_hashes: &[u64]) -> bool {
         assert_eq!(count.get(), self.count);
         assert!(sorted_hashes.is_sorted());
@@ -560,38 +538,19 @@ impl BasicFilter {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-    )
-)]
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FilterHeaderChain {
     anchor: bitcoin_hashes::sha256d::Hash,
     headers: Vec<bitcoin_hashes::sha256d::Hash>,
 }
 
+#[cfg(test)]
 impl FilterHeaderChain {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn new() -> FilterHeaderChain {
         FilterHeaderChain::from_prev(GENESIS_PREV_FILTER_HEADER)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn from_prev(prev_header: bitcoin_hashes::sha256d::Hash) -> FilterHeaderChain {
         FilterHeaderChain {
             anchor: prev_header,
@@ -599,46 +558,18 @@ impl FilterHeaderChain {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn tip(&self) -> bitcoin_hashes::sha256d::Hash {
         self.headers.last().copied().unwrap_or(self.anchor)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn len(&self) -> usize {
         self.headers.len()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn header_at(&self, index: usize) -> Option<bitcoin_hashes::sha256d::Hash> {
         self.headers.get(index).copied()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn push_hash(
         &mut self,
         filter_hash: bitcoin_hashes::sha256d::Hash,
@@ -651,24 +582,10 @@ impl FilterHeaderChain {
         header
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn push_filter(&mut self, filter: &BasicFilter) -> bitcoin_hashes::sha256d::Hash {
         self.push_hash(filter.filter_hash())
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired to filter segments and P2P messages in follow-up slices of #124"
-        )
-    )]
     pub(crate) fn truncate(&mut self, len: usize) {
         assert!(len <= self.headers.len());
         self.headers.truncate(len);
