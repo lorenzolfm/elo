@@ -367,6 +367,11 @@ fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
+fn contains_new_tab_notice(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("new tab") || lower.contains("new window")
+}
+
 fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
     assert!(!html.is_empty());
     const { assert!(CODE_BLOCKS_MAX > 0) };
@@ -415,6 +420,16 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
             if !rel_tokens.contains("noopener") || !rel_tokens.contains("noreferrer") {
                 return Err(format!(
                     "target=\"_blank\" element missing noopener noreferrer in rel=\"{rel}\""
+                ));
+            }
+            let inner = rest.split_once("</a>").map_or("", |(body, _)| body);
+            let has_notice = extract_html_attr(tag, "aria-label")
+                .is_some_and(contains_new_tab_notice)
+                || extract_html_attr(tag, "title").is_some_and(contains_new_tab_notice)
+                || contains_new_tab_notice(inner);
+            if !has_notice {
+                return Err(format!(
+                    "target=\"_blank\" element missing new-tab notice: <{tag}>"
                 ));
             }
         }
@@ -555,12 +570,12 @@ fn css_base_property<'a>(mut css: &'a str, selector: &str, property: &str) -> Op
     value
 }
 
-fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
-    for (selector, property, expected) in [
-        (".code-wrap", "min-width", "0"),
-        (".code-wrap pre", "white-space", "pre-wrap"),
-        (".code-wrap pre", "overflow-wrap", "anywhere"),
-    ] {
+fn check_css_base_declarations(
+    css: &str,
+    declarations: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    assert!(!declarations.is_empty());
+    for &(selector, property, expected) in declarations {
         let actual = css_base_property(css, selector, property);
         if actual != Some(expected) {
             return Err(format!(
@@ -569,6 +584,30 @@ fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
+    check_css_base_declarations(
+        css,
+        &[
+            (".code-wrap", "min-width", "0"),
+            (".code-wrap pre", "white-space", "pre-wrap"),
+            (".code-wrap pre", "overflow-wrap", "anywhere"),
+        ],
+    )
+}
+
+fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
+    check_css_base_declarations(
+        css,
+        &[
+            (".hero h1", "font-size", "clamp(1.75rem, 3.8vw, 3rem)"),
+            (".hero h1", "overflow-wrap", "break-word"),
+            (".btn", "max-width", "100%"),
+            (".btn", "text-align", "center"),
+            (".btn", "overflow-wrap", "anywhere"),
+        ],
+    )
 }
 
 #[test]
@@ -733,6 +772,43 @@ fn site_code_block_wrapping_detects_drift() {
 }
 
 #[test]
+fn site_hero_and_buttons_reflow() {
+    let css = manifest_file("site/styles.css");
+    check_reflow_and_button_wrapping(&css).unwrap();
+}
+
+#[test]
+fn site_reflow_checks_detect_drift() {
+    let css = ".hero h1 { font-size: clamp(1.75rem, 3.8vw, 3rem); overflow-wrap: break-word; }
+               .btn { max-width: 100%; text-align: center; overflow-wrap: anywhere; }";
+    check_reflow_and_button_wrapping(css).unwrap();
+
+    for declaration in [
+        "font-size: clamp(1.75rem, 3.8vw, 3rem);",
+        "overflow-wrap: break-word;",
+        "max-width: 100%;",
+        "text-align: center;",
+        "overflow-wrap: anywhere;",
+    ] {
+        let missing = css.replace(declaration, "");
+        assert_ne!(missing, css);
+        assert!(
+            check_reflow_and_button_wrapping(&missing).is_err(),
+            "{declaration}"
+        );
+    }
+
+    let overridden = format!("{css} .hero h1 {{ overflow-wrap: normal; }}");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let overridden = format!("{css} .btn {{ overflow-wrap: normal; }}");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let overridden = css.replace("1.75rem", "2.15rem");
+    assert!(check_reflow_and_button_wrapping(&overridden).is_err());
+    let print_only = format!("@media print {{ {css} }}");
+    assert!(check_reflow_and_button_wrapping(&print_only).is_err());
+}
+
+#[test]
 fn site_drift_checks_detect_stale_claims() {
     let html = manifest_file("site/index.html");
     let cargo_toml = manifest_file("Cargo.toml");
@@ -894,9 +970,36 @@ fn site_drift_checks_detect_stale_claims() {
     assert_ne!(whitespace_id, html);
     assert!(check_code_blocks_and_links_accessibility(&whitespace_id).is_err());
 
-    let unsafe_blank_link = html.replacen("rel=\"noopener noreferrer\"", "rel=\"noopener\"", 1);
-    assert_ne!(unsafe_blank_link, html);
-    assert!(check_code_blocks_and_links_accessibility(&unsafe_blank_link).is_err());
+    let with_link = |link: &str| html.replacen("</body>", &format!("{link}</body>"), 1);
+    for rejected_link in [
+        r#"<a href="https://example.com" target="_blank" rel="noopener">Example (opens in a new tab)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r#"<a href="HTTPS://example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r#"<a href="//example.com" target="_blank" rel="noopener noreferrer">Example</a>"#,
+        r##"<a href="#start" target="_blank" rel="noopener noreferrer">Example</a>"##,
+    ] {
+        let rejected = with_link(rejected_link);
+        assert_ne!(rejected, html);
+        assert!(
+            check_code_blocks_and_links_accessibility(&rejected).is_err(),
+            "accepted {rejected_link}"
+        );
+    }
+    for accepted_link in [
+        r#"<a href="https://example.com">Example</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example (opens in a new tab)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer">Example (opens in a new window)</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer" aria-label="Example (opens in a new tab)">Example</a>"#,
+        r#"<a href="https://example.com" target="_blank" rel="noopener noreferrer" title="Opens in a new tab">Example</a>"#,
+    ] {
+        let accepted = with_link(accepted_link);
+        assert_ne!(accepted, html);
+        assert_eq!(
+            check_code_blocks_and_links_accessibility(&accepted),
+            Ok(()),
+            "rejected {accepted_link}"
+        );
+    }
 
     let wrapped_pre = html.replacen(
         "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",

@@ -2882,7 +2882,7 @@ pub(crate) mod sim {
             Some(Box::new(self.clone()))
         }
 
-        fn index_storage(&self) -> Option<Box<dyn Storage>> {
+        fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
             Some(Box::new(SimIndexStorage(self.clone())))
         }
 

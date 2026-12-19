@@ -1489,7 +1489,7 @@ impl BlockDownloader {
         assert!(entry.positions.len() < crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
         let insert_at = entry
             .positions
-            .binary_search_by_key(&position.height(), |existing| existing.height())
+            .binary_search_by_key(&position.height(), crate::chain::BlockPosition::height)
             .expect_err("duplicate in-flight height for peer");
         entry.positions.insert(insert_at, position);
     }

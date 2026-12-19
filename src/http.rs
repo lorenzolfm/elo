@@ -269,9 +269,10 @@ pub(crate) async fn serve_until_async<E>(
                 }
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, _))) => {
-                        let slot_index = match exchanges.iter().position(Option::is_none) {
-                            Some(index) => index,
-                            None => {
+                        let slot_index =
+                            if let Some(index) = exchanges.iter().position(Option::is_none) {
+                                index
+                            } else {
                                 if let Err(error) = failed(Failure::Evicted) {
                                     return std::task::Poll::Ready(Err(error));
                                 }
@@ -283,8 +284,7 @@ pub(crate) async fn serve_until_async<E>(
                                     })
                                     .map(|(index, _)| index)
                                     .expect("EXCHANGES_MAX > 0")
-                            }
-                        };
+                            };
                         let sequence = next_sequence;
                         next_sequence = next_sequence
                             .checked_add(1)

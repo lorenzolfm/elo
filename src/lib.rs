@@ -24,6 +24,11 @@ mod http;
 pub mod index;
 mod json;
 pub mod logging;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
+)]
+mod mempool;
 mod merkle;
 pub mod metrics;
 pub mod misbehavior;
@@ -49,7 +54,10 @@ mod storage;
 mod swiftsync;
 mod transaction;
 mod transport;
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to the mempool in #377"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "compared by replacement in #380")
+)]
 mod txgraph;
 mod txindex;
 #[cfg(any(test, fuzzing))]
@@ -76,6 +84,7 @@ pub mod fuzz {
     pub use crate::cluster_linearize::fuzz::cluster_linearize;
     pub use crate::config::fuzz::config_toml;
     pub use crate::grid::fuzz::grid;
+    pub use crate::mempool::fuzz::mempool;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
     pub use crate::policy::fuzz::policy;

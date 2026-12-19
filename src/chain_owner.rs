@@ -351,6 +351,7 @@ pub struct ChainHandle {
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+    mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
 }
 
 #[derive(Debug)]
@@ -362,42 +363,46 @@ pub struct ChainOwner {
 impl ChainOwner {
     pub fn spawn_with_config(
         network: crate::chainparams::Network,
+        mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
-        let mut inner = crate::chain::ChainInner::new_with_config(network, script_pool);
-        let initial = inner.snapshot();
-        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
-        inner.attach_snapshot_sender(snapshot_tx);
-        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
-        let join = std::thread::Builder::new()
-            .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || owner_loop(inner, cmd_rx))
-            .map_err(ChainThreadError::Spawn)?;
-        Ok(Self::with_handle(cmd_tx, snapshot_rx, join))
+        let inner = crate::chain::ChainInner::new_with_config(network, script_pool);
+        Self::spawn(inner, mempool_bytes)
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
-        let mut inner = chain.into_inner();
+        Self::spawn(chain.into_inner(), crate::mempool::DEFAULT_MEMPOOL_BYTES)
+            .expect("spawn test chain thread")
+    }
+
+    fn spawn(
+        mut inner: crate::chain::ChainInner,
+        mempool_bytes: std::num::NonZeroUsize,
+    ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
         let initial = inner.snapshot();
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
         inner.attach_snapshot_sender(snapshot_tx);
+        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mempool_rx = mempool.watch_stats();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || owner_loop(inner, cmd_rx))
-            .expect("spawn test chain thread");
-        Self::with_handle(cmd_tx, snapshot_rx, join)
+            .spawn(move || owner_loop(inner, mempool, cmd_rx))
+            .map_err(ChainThreadError::Spawn)?;
+        Ok(Self::with_handle(cmd_tx, snapshot_rx, mempool_rx, join))
     }
 
     fn with_handle(
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
+        mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
             tx: tx.clone(),
             snapshot,
+            mempool,
             peers: Default::default(),
             indexes: Default::default(),
         };
@@ -416,6 +421,7 @@ impl ChainOwner {
             dir,
             clock,
             nursery_bytes_budget,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             script_pool,
             |_| Ok::<(), std::convert::Infallible>(()),
         )
@@ -432,11 +438,14 @@ impl ChainOwner {
         dir: std::path::PathBuf,
         clock: u64,
         nursery_bytes_budget: std::num::NonZeroUsize,
+        mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
         mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
+        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mempool_rx = mempool.watch_stats();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -461,7 +470,7 @@ impl ChainOwner {
                         if open_tx.send(Ok(snapshot_rx)).is_err() {
                             return;
                         }
-                        owner_loop(inner, cmd_rx);
+                        owner_loop(inner, mempool, cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -471,7 +480,7 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, join)),
+            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, mempool_rx, join)),
             Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
                 OpenChainProgressError::Open(OpenChainError::Open(error))
             }
@@ -551,6 +560,10 @@ impl ChainHandle {
         &self,
     ) -> tokio::sync::watch::Receiver<crate::chain::ChainSnapshot> {
         self.snapshot.clone()
+    }
+
+    pub(crate) fn watch_mempool(&self) -> tokio::sync::watch::Receiver<crate::mempool::Stats> {
+        self.mempool.clone()
     }
 
     async fn start_call<R>(
@@ -915,6 +928,11 @@ impl ChainHandle {
 
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
+    #[expect(
+        unused_variables,
+        reason = "until the mempool (#378) accepts transactions"
+    )]
+    mempool: crate::mempool::Mempool,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
@@ -1454,6 +1472,8 @@ mod tests {
     const RESPONSIVENESS_NURSERY_BYTES: std::num::NonZeroUsize =
         std::num::NonZeroUsize::new(1024 * 1024).unwrap();
 
+    const METADATA_REPLIES_MEDIAN_MIN: usize = 4;
+
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -1799,80 +1819,64 @@ mod tests {
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
-            let done = std::cell::Cell::new(false);
-            let meta_latencies = std::cell::RefCell::new(Vec::new());
+            let mut checked_blocks = Vec::with_capacity(blocks.len());
+            for (index, block) in blocks.iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                let position = handle.block_position(height).await.unwrap().unwrap();
+                checked_blocks.push(check_block_at(block, position));
+            }
+            let mut metadata_replies = vec![0_usize; blocks.len()];
 
             {
                 let server =
                     rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let work = async {
-                    let connect_handle = handle.clone();
-                    let connector = async {
-                        for (index, block) in blocks.iter().enumerate() {
-                            let height = std::num::NonZeroUsize::new(index + 1).unwrap();
-                            let pos = connect_handle
-                                .block_position(height)
-                                .await
-                                .unwrap()
-                                .unwrap();
-                            let checked = check_block_at(block, pos);
-                            connect_handle
-                                .connect_blocks(checked, Vec::new())
-                                .await
-                                .unwrap()
-                                .unwrap();
-                        }
-                        done.set(true);
-                    };
-                    let client = async {
-                        let mut interval =
-                            tokio::time::interval(std::time::Duration::from_millis(25));
-                        loop {
-                            interval.tick().await;
-                            for body in [
-                                r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
-                                r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
-                            ] {
-                                let start = std::time::Instant::now();
-                                let response = rpc_post(rpc_addr, &auth, body).await;
-                                let elapsed = start.elapsed();
-                                assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                                meta_latencies.borrow_mut().push(elapsed);
-                            }
-                            if done.get() {
-                                break;
-                            }
-                        }
+                    let mut connects = std::collections::VecDeque::new();
+                    for checked in checked_blocks {
+                        let connect = handle
+                            .start_call(|reply| super::ChainCommand::ConnectBlocks {
+                                first: Box::new(checked),
+                                rest: Vec::new(),
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                        connects.push_back(connect);
+                    }
 
-                        let tip_hash =
-                            crate::chain::hash_display(blocks.last().unwrap().header.hash())
-                                .to_string();
-                        let getblock_body = format!(
-                            r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
-                        );
-                        let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    let mut bodies = [
+                        r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
+                        r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash","params":[]}"#,
+                    ]
+                    .into_iter()
+                    .cycle();
+                    while !connects.is_empty() {
+                        let response = rpc_post(rpc_addr, &auth, bodies.next().unwrap()).await;
                         assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                        assert!(response.contains(&tip_hash), "{response}");
-                        assert!(response.contains("\"height\":32"), "{response}");
-                    };
-                    let mut connector = std::pin::pin!(connector);
-                    let mut client = std::pin::pin!(client);
-                    let mut connector_done = false;
-                    let mut client_done = false;
-                    std::future::poll_fn(|cx| {
-                        if !connector_done && connector.as_mut().poll(cx).is_ready() {
-                            connector_done = true;
+                        while let Some(connect) = connects.front_mut() {
+                            match connect.try_recv() {
+                                Ok(result) => {
+                                    result.unwrap();
+                                    connects.pop_front();
+                                }
+                                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => break,
+                                Err(error) => panic!("chain owner dropped a connect: {error}"),
+                            }
                         }
-                        if !client_done && client.as_mut().poll(cx).is_ready() {
-                            client_done = true;
+                        if !connects.is_empty() {
+                            metadata_replies[blocks.len() - connects.len()] += 1;
                         }
-                        if connector_done && client_done {
-                            std::task::Poll::Ready(())
-                        } else {
-                            std::task::Poll::Pending
-                        }
-                    })
-                    .await;
+                    }
+
+                    let tip_hash = crate::chain::hash_display(blocks.last().unwrap().header.hash())
+                        .to_string();
+                    let getblock_body = format!(
+                        r#"{{"jsonrpc":"2.0","id":3,"method":"getblock","params":["{tip_hash}",1]}}"#
+                    );
+                    let response = rpc_post(rpc_addr, &auth, &getblock_body).await;
+                    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+                    assert!(response.contains(&tip_hash), "{response}");
+                    assert!(response.contains("\"height\":32"), "{response}");
                 };
 
                 let mut server = std::pin::pin!(server);
@@ -1887,13 +1891,11 @@ mod tests {
                 .await;
             }
 
-            let mut samples = meta_latencies.into_inner();
-            assert!(!samples.is_empty());
-            samples.sort_unstable();
-            let p99 = samples[(samples.len() * 99) / 100];
+            metadata_replies.sort_unstable();
+            let median = metadata_replies[metadata_replies.len() / 2];
             assert!(
-                p99 < std::time::Duration::from_millis(20),
-                "metadata RPC p99 latency {p99:?} exceeded 20ms"
+                median >= METADATA_REPLIES_MEDIAN_MIN,
+                "metadata RPCs waited for block connects: sorted replies per connect {metadata_replies:?}"
             );
             assert_batched_flushes(handle.snapshot().forest().flushes_total, blocks.len());
 
@@ -2269,6 +2271,7 @@ mod tests {
     fn snapshot_metrics_cover_the_whole_download_window() {
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             crate::chainparams::Network::Regtest,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2297,6 +2300,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, mut handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2348,6 +2352,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -2369,6 +2374,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, handle) = super::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();

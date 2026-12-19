@@ -3581,11 +3581,13 @@ mod tests {
                 .collect();
             let transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> =
                 std::sync::Arc::from(vec![transaction]);
-            let mut batch = pool.begin(std::sync::Arc::clone(&transactions), flags);
+            let mut session = pool.begin_session();
+            let mut batch = session.begin_block(std::sync::Arc::clone(&transactions), flags);
             let mut iter = outputs.iter();
             let resolved = transactions[0].resolve_inputs(|_| iter.next()).unwrap();
             batch.enqueue(0, resolved, |output| output);
-            batch.finish()
+            batch.submit();
+            session.finish().map_err(|failure| failure.error)
         };
 
         for (prevouts, raw, excluded) in crate::fixtures::tx_valid::TX_VALID {

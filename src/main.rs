@@ -39,6 +39,9 @@ Options:
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
+  --mempool-bytes <bytes>
+      Mempool memory bound in bytes (positive integer).
+      Default: 300000000 (300 MB).
   --metrics [<ip>:]<port>
       Serve Prometheus metrics at GET /metrics. Port alone binds 127.0.0.1:<port>.
   --rpc [<ip>:]<port>
@@ -92,8 +95,8 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, nursery-bytes, metrics, rpc,
-rpc-cookie, v1, script-threads, asmap, no-asmap, peer, connect).
+flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
+metrics, rpc, rpc-cookie, v1, script-threads, asmap, no-asmap, peer, connect).
 Use a single-line or multi-line string array for peer or connect, up to 8
 targets per section. An empty peer array clears inherited targets. A connect
 array must have at least one target. CLI flags override the active network
@@ -184,6 +187,7 @@ struct Options {
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     storage: Option<StorageOptions>,
+    mempool_bytes: std::num::NonZeroUsize,
     config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
@@ -234,6 +238,7 @@ async fn run(options: Options) -> std::process::ExitCode {
                     network_dir.clone(),
                     clock(),
                     storage.nursery_bytes,
+                    options.mempool_bytes,
                     script_pool,
                     move |event| {
                         if let Some(&signal) = stop_migration.get() {
@@ -271,7 +276,11 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
             }
         }
-        None => match elo::chain::ChainOwner::spawn_with_config(options.network, script_pool) {
+        None => match elo::chain::ChainOwner::spawn_with_config(
+            options.network,
+            options.mempool_bytes,
+            script_pool,
+        ) {
             Ok(opened) => opened,
             Err(error) => return exit(&format_args!("chain: {error}")),
         },
@@ -773,7 +782,10 @@ enum ParseError {
         value: String,
     },
     InvalidOnlyNet(String),
-    InvalidNurseryBytes(String),
+    InvalidBytes {
+        flag: &'static str,
+        value: String,
+    },
     InvalidScriptThreads(String),
     MissingNetwork,
     UnknownNetwork(String),
@@ -825,9 +837,9 @@ impl std::fmt::Display for ParseError {
                 f,
                 "invalid network '{value}' for '--onlynet' (expected ipv4, ipv6, or onion)"
             ),
-            ParseError::InvalidNurseryBytes(value) => write!(
+            ParseError::InvalidBytes { flag, value } => write!(
                 f,
-                "invalid value '{value}' for '--nursery-bytes' (expected positive integer)"
+                "invalid value '{value}' for '{flag}' (expected positive integer)"
             ),
             ParseError::InvalidScriptThreads(value) => write!(
                 f,
@@ -1003,8 +1015,14 @@ fn parse_onlynet(
     Ok(())
 }
 
-fn parse_nursery_bytes(value: &std::ffi::OsStr) -> Result<std::num::NonZeroUsize, ParseError> {
-    let invalid = || ParseError::InvalidNurseryBytes(value.to_string_lossy().into_owned());
+fn parse_bytes(
+    flag: &'static str,
+    value: &std::ffi::OsStr,
+) -> Result<std::num::NonZeroUsize, ParseError> {
+    let invalid = || ParseError::InvalidBytes {
+        flag,
+        value: value.to_string_lossy().into_owned(),
+    };
     let text = value.to_str().ok_or_else(invalid)?;
     if !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid());
@@ -1108,6 +1126,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut blockfilterindex = None;
     let mut txindex = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
+    let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
@@ -1214,7 +1233,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--nursery-bytes"));
                         }
                         let value = take_value("--nursery-bytes", inline, args, &mut index)?;
-                        nursery_bytes = Some(parse_nursery_bytes(value)?);
+                        nursery_bytes = Some(parse_bytes("--nursery-bytes", value)?);
+                    }
+                    b"--mempool-bytes" => {
+                        if mempool_bytes.is_some() {
+                            return Err(ParseError::DuplicateFlag("--mempool-bytes"));
+                        }
+                        let value = take_value("--mempool-bytes", inline, args, &mut index)?;
+                        mempool_bytes = Some(parse_bytes("--mempool-bytes", value)?);
                     }
                     b"--metrics" => {
                         if metrics.is_some() {
@@ -1444,6 +1470,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         nursery_bytes = nursery_bytes.or(section
             .nursery_bytes
             .map(|entry| (entry.value, source(entry.line))));
+        mempool_bytes = mempool_bytes.or(section.mempool_bytes.map(|entry| entry.value));
         metrics = metrics.or(section.metrics.map(|entry| entry.value));
         rpc_address = rpc_address.or(section.rpc.map(|entry| (entry.value, source(entry.line))));
         rpc_cookie = rpc_cookie.or_else(|| {
@@ -1465,53 +1492,50 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
-    let storage = match datadir {
-        Some((datadir, source)) => Some((
+    let storage = if let Some((datadir, source)) = datadir {
+        Some((
             StorageOptions {
                 datadir,
                 blockfilterindex: blockfilterindex.is_some(),
                 txindex: txindex.is_some(),
                 nursery_bytes: nursery_bytes
-                    .map(|(bytes, _)| bytes)
-                    .unwrap_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET),
+                    .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
             },
             source,
-        )),
-        None => {
-            if let Some(source) = blockfilterindex {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--blockfilterindex"),
-                    ConfigErrorKind::RequiresDatadir("blockfilterindex"),
-                ));
-            }
-            if let Some(source) = txindex {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--txindex"),
-                    ConfigErrorKind::RequiresDatadir("txindex"),
-                ));
-            }
-            if let Some((_, source)) = nursery_bytes {
-                return Err(source.error(
-                    ParseError::RequiresDatadir("--nursery-bytes"),
-                    ConfigErrorKind::RequiresDatadir("nursery-bytes"),
-                ));
-            }
-            None
+        ))
+    } else {
+        if let Some(source) = blockfilterindex {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--blockfilterindex"),
+                ConfigErrorKind::RequiresDatadir("blockfilterindex"),
+            ));
         }
+        if let Some(source) = txindex {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--txindex"),
+                ConfigErrorKind::RequiresDatadir("txindex"),
+            ));
+        }
+        if let Some((_, source)) = nursery_bytes {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--nursery-bytes"),
+                ConfigErrorKind::RequiresDatadir("nursery-bytes"),
+            ));
+        }
+        None
     };
     let rpc = match (rpc_address, rpc_cookie) {
         (Some((address, rpc_source)), cookie) => {
-            let (cookie, source, key) = match cookie {
-                Some((path, source)) => (path, source, "rpc-cookie"),
-                None => {
-                    let Some((storage, source)) = &storage else {
-                        return Err(rpc_source.error(
-                            ParseError::RpcRequiresDatadirOrCookie,
-                            ConfigErrorKind::RpcRequiresDatadirOrCookie,
-                        ));
-                    };
-                    (network.cookie_path(&storage.datadir), *source, "datadir")
-                }
+            let (cookie, source, key) = if let Some((path, source)) = cookie {
+                (path, source, "rpc-cookie")
+            } else {
+                let Some((storage, source)) = &storage else {
+                    return Err(rpc_source.error(
+                        ParseError::RpcRequiresDatadirOrCookie,
+                        ConfigErrorKind::RpcRequiresDatadirOrCookie,
+                    ));
+                };
+                (network.cookie_path(&storage.datadir), *source, "datadir")
             };
             if let Some((config, _)) = &loaded
                 && cookie_overwrites_config(&config.path, &cookie)?
@@ -1541,8 +1565,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             let peers = parse_peer_targets("--connect", &raw, network)?;
             elo::node::PeerMode::ConnectOnly { peers }
         }
-        None => match config_peers {
-            Some((config, entry)) => {
+        None => {
+            if let Some((config, entry)) = config_peers {
                 let mode = entry
                     .value
                     .into_mode(network)
@@ -1553,8 +1577,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     ));
                 }
                 mode
-            }
-            None => {
+            } else {
                 if network == elo::chainparams::Network::Regtest {
                     return Err(ParseError::MissingRegtestPeer);
                 }
@@ -1562,7 +1585,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     manual_peers: Vec::new(),
                 }
             }
-        },
+        }
     };
     let config = loaded.map(|(config, source)| ConfigFile {
         path: config.path,
@@ -1583,6 +1606,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         peers,
         transport,
         storage,
+        mempool_bytes: mempool_bytes.unwrap_or(elo::chain::DEFAULT_MEMPOOL_BYTES),
         config,
         metrics,
         rpc,
@@ -2462,7 +2486,10 @@ mod tests {
         );
         assert_eq!(
             parse_options(&["--datadir", "/tmp/elo", "--nursery-bytes", "0", "mainnet"]),
-            Err(super::ParseError::InvalidNurseryBytes(String::from("0")))
+            Err(super::ParseError::InvalidBytes {
+                flag: "--nursery-bytes",
+                value: String::from("0"),
+            })
         );
         assert_eq!(
             parse_options(&[
@@ -2475,6 +2502,28 @@ mod tests {
                 "mainnet"
             ]),
             Err(super::ParseError::DuplicateFlag("--nursery-bytes"))
+        );
+        assert_eq!(
+            parse_options(&["--mempool-bytes", "5000000", "mainnet"])
+                .unwrap()
+                .mempool_bytes
+                .get(),
+            5_000_000
+        );
+        assert_eq!(
+            parse_options(&["mainnet"]).unwrap().mempool_bytes.get(),
+            300_000_000
+        );
+        assert_eq!(
+            parse_options(&["--mempool-bytes", "0", "mainnet"]),
+            Err(super::ParseError::InvalidBytes {
+                flag: "--mempool-bytes",
+                value: String::from("0"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--mempool-bytes", "1", "--mempool-bytes=2", "mainnet"]),
+            Err(super::ParseError::DuplicateFlag("--mempool-bytes"))
         );
         assert_eq!(
             parse_options(&["--no-asmap", "mainnet"]).unwrap().asmap,
@@ -2638,6 +2687,16 @@ mod tests {
             ),
             (
                 &[
+                    "--mempool-bytes",
+                    "--v1",
+                    "regtest",
+                    "--connect",
+                    "127.0.0.1",
+                ][..],
+                "--mempool-bytes",
+            ),
+            (
+                &[
                     "--script-threads",
                     "--v1",
                     "regtest",
@@ -2784,6 +2843,7 @@ mod tests {
             "--blockfilterindex",
             "--txindex",
             "--nursery-bytes",
+            "--mempool-bytes",
             "--metrics",
             "--rpc",
             "--rpc-cookie",
@@ -2822,7 +2882,10 @@ mod tests {
                 value: String::from("bad"),
             },
             super::ParseError::InvalidOnlyNet(String::from("i2p")),
-            super::ParseError::InvalidNurseryBytes(String::from("0")),
+            super::ParseError::InvalidBytes {
+                flag: "--nursery-bytes",
+                value: String::from("0"),
+            },
             super::ParseError::InvalidScriptThreads(String::from("0")),
             super::ParseError::MissingNetwork,
             super::ParseError::UnknownNetwork(String::from("testnet3")),
@@ -3214,6 +3277,7 @@ datadir = \"/var/lib/elo\"
 blockfilterindex = true
 txindex = true
 nursery-bytes = 1_048_576
+mempool-bytes = 20_000_000
 metrics = 9090
 rpc = \"127.0.0.1:8332\"
 rpc-cookie = \"/run/elo/.cookie\"
@@ -3228,6 +3292,7 @@ txindex = false
 v1 = false
 no-asmap = true
 script-threads = 2
+mempool-bytes = 10_000_000
 
 [regtest]
 no-asmap = false
@@ -3248,6 +3313,7 @@ no-asmap = false
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
+        assert_eq!(main_opts.mempool_bytes.get(), 20_000_000);
         assert_eq!(
             main_opts.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9090)))
@@ -3281,6 +3347,7 @@ no-asmap = false
             elo::script_pool::ScriptThreads::new(2).unwrap()
         );
         assert_eq!(t4_opts.asmap, super::AsmapOption::Disabled);
+        assert_eq!(t4_opts.mempool_bytes.get(), 10_000_000);
 
         let reg_opts = parse_options(&[
             "--conf",
@@ -3306,6 +3373,7 @@ datadir = \"/from/conf\"
 blockfilterindex = false
 txindex = false
 nursery-bytes = 2048
+mempool-bytes = 2048
 metrics = 9090
 rpc = 8332
 rpc-cookie = \"/from/conf/.cookie\"
@@ -3329,6 +3397,8 @@ no-asmap = true
             "--txindex",
             "--nursery-bytes",
             "4096",
+            "--mempool-bytes",
+            "8192",
             "--metrics",
             "9191",
             "--rpc",
@@ -3351,6 +3421,7 @@ no-asmap = true
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
             })
         );
+        assert_eq!(main_opts.mempool_bytes.get(), 8192);
         assert_eq!(
             main_opts.metrics,
             Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9191)))
@@ -3580,7 +3651,10 @@ no-asmap = true
             parse_result(&["--conf", conf_str, "mainnet"]),
             config_err(
                 1,
-                elo::config::ConfigErrorKind::InvalidNurseryBytes("0".to_owned())
+                elo::config::ConfigErrorKind::InvalidBytes {
+                    key: "nursery-bytes",
+                    value: "0".to_owned(),
+                }
             )
         );
 

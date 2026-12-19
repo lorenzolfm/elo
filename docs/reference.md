@@ -119,15 +119,15 @@ connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 13 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
 top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -137,7 +137,7 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes` and `script-threads`. A port alone can be an integer.
+for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every
@@ -173,6 +173,8 @@ elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
+`--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
+No transaction enters the mempool yet, so for now the mempool is always empty.
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
@@ -306,6 +308,10 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_utxo_flushes_total` | counter | The UTXO nursery flushes written to the Coin Forest |
 | `elo_utxo_flush_bytes_total` | counter | The table bytes written by UTXO nursery flushes |
 | `elo_utxo_compaction_bytes_total` | counter | The table bytes written by UTXO Coin Forest compactions |
+| `elo_mempool_transactions` | gauge | The unconfirmed transactions in the mempool |
+| `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
+| `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
+| `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, or `replaced` for a replacement. The descendants of a transaction leave with it and count too |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
@@ -483,11 +489,11 @@ nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
 
 ## Image
 
-Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main` and
-`:sha-<commit>`. CI runs one push at a time and drops a push that waits when a newer one comes, so
-a burst of merges gets an image for its last commit only. Before the push, CI runs the image against
-a regtest `bitcoind` until it prints the `tip`. The arguments of the image are the arguments of
-elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
+Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main`,
+`:sha-<commit>` and `:<commit>`. CI runs one push at a time and drops a push that waits when a
+newer one comes, so a burst of merges gets an image for its last commit only. Before the push, CI
+runs the image against a regtest `bitcoind` until it prints the `tip`. The arguments of the image
+are the arguments of elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
 volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
 file with `--rpc`):
 
@@ -500,7 +506,7 @@ elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has
 SIGTERM. So a stop ends elo at once, and the container exits with 0.
 
 CI attaches a GitHub build provenance attestation to each pushed digest. To verify a published
-image (using `:main`, `:sha-<commit>`, or `@sha256:<digest>`):
+image (using `:main`, `:sha-<commit>`, `:<commit>`, or `@sha256:<digest>`):
 
 ```sh
 gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo

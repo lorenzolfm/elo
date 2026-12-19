@@ -35,7 +35,7 @@ impl IndexName {
         }
     }
 
-    const fn slot(self) -> usize {
+    pub(crate) const fn slot(self) -> usize {
         match self {
             IndexName::BlockFilter => 0,
             IndexName::Txpos => 1,
@@ -4280,6 +4280,7 @@ mod tests {
         let network = crate::chainparams::Network::Regtest;
         let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
             network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
@@ -5337,9 +5338,12 @@ mod tests {
             }))
         }
 
-        fn index_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+        fn index_storage(
+            &self,
+            name: super::IndexName,
+        ) -> Option<Box<dyn crate::storage::Storage>> {
             Some(Box::new(GatedIndexStorage {
-                inner: self.inner.index_storage().unwrap(),
+                inner: self.inner.index_storage(name).unwrap(),
                 index_write_gate: std::sync::Arc::clone(&self.index_write_gate),
             }))
         }
@@ -5733,9 +5737,12 @@ mod tests {
             }))
         }
 
-        fn index_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+        fn index_storage(
+            &self,
+            name: super::IndexName,
+        ) -> Option<Box<dyn crate::storage::Storage>> {
             Some(Box::new(DelayedIndexStorage {
-                inner: self.inner.index_storage().unwrap(),
+                inner: self.inner.index_storage(name).unwrap(),
                 txid_grid_delay: self.txid_grid_delay,
             }))
         }

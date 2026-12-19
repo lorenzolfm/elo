@@ -17,6 +17,8 @@ const SMALL_NUMBER_MAX: u8 = crate::script::OP_16 - crate::script::OP_1_OFFSET;
 const OP_RETURN_RELAY_MAX: usize =
     STANDARD_TX_WEIGHT_MAX / crate::transaction::WITNESS_SCALE_FACTOR;
 
+pub(crate) const INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 100;
+
 const DUST_RELAY_FEE_SAT_PER_KVB: i64 = 3_000;
 
 const DUST_OUTPUTS_MAX: usize = 1;
@@ -210,12 +212,12 @@ pub(crate) fn check_sigops_cost(cost: usize) -> Result<(), Reject> {
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
+pub(crate) fn adjusted_weight(weight: usize, sigops_cost: usize) -> usize {
+    weight.max(sigops_cost.saturating_mul(BYTES_PER_SIGOP))
+}
+
 pub(crate) fn virtual_size(weight: usize, sigops_cost: usize) -> usize {
-    let adjusted = weight.max(sigops_cost.saturating_mul(BYTES_PER_SIGOP));
+    let adjusted = adjusted_weight(weight, sigops_cost);
     let size = adjusted.div_ceil(crate::transaction::WITNESS_SCALE_FACTOR);
     assert!(size >= weight / crate::transaction::WITNESS_SCALE_FACTOR);
     size

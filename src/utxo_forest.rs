@@ -373,9 +373,8 @@ impl ForestCoin {
 
     fn decode_coin(input: &mut &[u8]) -> Result<ForestCoin, TableError> {
         let decoded = ForestCoin::decode_coin_ref(input)?;
-        let script_pubkey =
-            crate::transaction::SpendableScript::new(decoded.script_pubkey.to_vec())
-                .expect("validated spendable script");
+        let script_pubkey = crate::transaction::SpendableScript::from_slice(decoded.script_pubkey)
+            .expect("validated spendable script");
         Ok(ForestCoin::new(
             decoded.value,
             script_pubkey,
