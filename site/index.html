@@ -38,7 +38,7 @@
         <a href="#database">Database</a>
         <a href="#architecture">Architecture</a>
         <a href="#start">Quickstart</a>
-        <a href="https://github.com/lorenzolfm/elo" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/lorenzolfm/elo">GitHub</a>
       </nav>
     </div>
   </header>
@@ -57,7 +57,7 @@
           </p>
           <div class="hero-actions">
             <a class="btn btn-primary" href="#start">Quickstart</a>
-            <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo" target="_blank" rel="noopener noreferrer">Read source on GitHub</a>
+            <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo">Read source on GitHub</a>
           </div>
           <dl class="facts" aria-label="Verified repository facts">
             <div class="fact">
@@ -70,7 +70,7 @@
             </div>
             <div class="fact">
               <dt>Fuzz targets</dt>
-              <dd>24</dd>
+              <dd>25</dd>
             </div>
             <div class="fact">
               <dt>Networks</dt>
@@ -181,7 +181,7 @@
             <div class="principle-body">
               <h3>TigerStyle engineering</h3>
               <p>
-                Safety first, performance second, developer experience third. Channels, block windows, buffers, RPC batches, logs, and disk I/O all carry explicit static upper bounds. Compile-time and runtime assertions verify invariants continuously, state machines run under a deterministic simulator (<code>src/sim.rs</code>) and <code>SIGKILL</code> crash tests, 24 libFuzzer targets replay committed corpora, and an AST lint forbids comments so intent lives in types and tests.
+                Safety first, performance second, developer experience third. Channels, block windows, buffers, RPC batches, logs, and disk I/O all carry explicit static upper bounds. Compile-time and runtime assertions verify invariants continuously, state machines run under a deterministic simulator (<code>src/sim.rs</code>) and <code>SIGKILL</code> crash tests, 25 libFuzzer targets replay committed corpora, and an AST lint forbids comments so intent lives in types and tests.
               </p>
             </div>
           </article>
@@ -466,7 +466,7 @@ nix build</code></pre>
             </p>
             <p class="code-label">Supported keys</p>
             <p class="step-desc" id="config-keys">
-              <code>datadir</code>, <code>blockfilterindex</code>, <code>txindex</code>, <code>nursery-bytes</code>, <code>metrics</code>, <code>rpc</code>, <code>rpc-cookie</code>, <code>v1</code>, <code>script-threads</code>, <code>asmap</code>, <code>no-asmap</code>, <code>peer</code>, <code>connect</code>
+              <code>datadir</code>, <code>blockfilterindex</code>, <code>txindex</code>, <code>nursery-bytes</code>, <code>mempool-bytes</code>, <code>metrics</code>, <code>rpc</code>, <code>rpc-cookie</code>, <code>v1</code>, <code>script-threads</code>, <code>asmap</code>, <code>no-asmap</code>, <code>peer</code>, <code>connect</code>
             </p>
             <div class="code-wrap" data-copy-label="Configure with elo.toml">
               <pre tabindex="0" role="region" aria-labelledby="step-3-heading"><code>datadir = "elo-data"
@@ -508,7 +508,7 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
           <p>
             Need every CLI flag, TOML setting, logfmt event, Prometheus metric, or JSON-RPC method? Pass <code>--help</code> to the binary or container, or browse the full reference on GitHub.
           </p>
-          <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md" target="_blank" rel="noopener noreferrer">Open docs/reference.md</a>
+          <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">Open docs/reference.md</a>
         </div>
 
         <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
@@ -523,25 +523,25 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
         </div>
 
         <div class="links-grid">
-          <a class="link-card" href="https://github.com/lorenzolfm/elo" target="_blank" rel="noopener noreferrer">
+          <a class="link-card" href="https://github.com/lorenzolfm/elo">
             <span class="link-title">GitHub repository</span>
             <span class="link-desc">Browse the Rust source, Nix flake, simulator, and ast-grep rules.</span>
             <span class="link-url">github.com/lorenzolfm/elo</span>
           </a>
 
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md" target="_blank" rel="noopener noreferrer">
+          <a class="link-card" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">
             <span class="link-title">Reference documentation</span>
             <span class="link-desc">Exhaustive CLI, TOML config, logfmt, Prometheus metrics, and JSON-RPC reference.</span>
             <span class="link-url">docs/reference.md</span>
           </a>
 
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/issues" target="_blank" rel="noopener noreferrer">
+          <a class="link-card" href="https://github.com/lorenzolfm/elo/issues">
             <span class="link-title">Issues &amp; roadmap</span>
             <span class="link-desc">Follow design work on storage, P2P, validation, and sync protocols.</span>
             <span class="link-url">github.com/lorenzolfm/elo/issues</span>
           </a>
 
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/pkgs/container/elo" target="_blank" rel="noopener noreferrer">
+          <a class="link-card" href="https://github.com/lorenzolfm/elo/pkgs/container/elo">
             <span class="link-title">Container images (GHCR)</span>
             <span class="link-desc">Rootless OCI images for <code>elo</code>, <code>elo-fuzz</code>, and <code>elo-mutants</code> with signed provenance.</span>
             <span class="link-url">ghcr.io/lorenzolfm/elo</span>
@@ -554,15 +554,15 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
   <footer class="site-footer">
     <div class="container footer-inner">
       <p>
-        <strong>elo</strong> &mdash; An opinionated Bitcoin node daemon by <a href="https://lorenzo.sh" target="_blank" rel="noopener noreferrer">Lorenzo Maturano</a>.
+        <strong>elo</strong> &mdash; An opinionated Bitcoin node daemon by <a href="https://lorenzo.sh">Lorenzo Maturano</a>.
       </p>
       <nav class="footer-nav" aria-label="Footer">
         <a href="#why">Why elo</a>
         <a href="#database">Database</a>
         <a href="#architecture">Architecture</a>
         <a href="#start">Quickstart</a>
-        <a href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md" target="_blank" rel="noopener noreferrer">Reference</a>
-        <a href="https://github.com/lorenzolfm/elo" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">Reference</a>
+        <a href="https://github.com/lorenzolfm/elo">GitHub</a>
       </nav>
     </div>
   </footer>

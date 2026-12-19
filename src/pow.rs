@@ -268,7 +268,7 @@ fn scaled_up_to(mut number: [u8; 32], timespan_seconds: u32, limit: [u8; 32]) ->
     for byte in &mut number {
         let value = (remainder << 8) + u64::from(*byte);
         let quotient = value / divisor;
-        assert!(quotient <= u64::from(u8::MAX));
+        assert!(u8::try_from(quotient).is_ok());
         [.., *byte] = quotient.to_be_bytes();
         remainder = value % divisor;
     }

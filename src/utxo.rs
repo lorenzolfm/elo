@@ -819,22 +819,23 @@ impl UtxoSet {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn coin_out_num_with_storage(
+    pub(crate) fn coin(
         &self,
         storage: Option<&dyn crate::storage::Storage>,
         outpoint: crate::transaction::NonNullOutPoint,
-    ) -> Option<crate::utxo_forest::OutNum> {
-        match &self.backend {
-            CoinBackend::NurseryOnly { .. } => self.coin_out_num(outpoint),
-            CoinBackend::Forest { forest, .. } => forest
-                .get(storage.expect("forest lookup requires storage"), outpoint)
-                .unwrap()
-                .map(|coin| coin.out_num()),
+    ) -> Result<Option<crate::utxo_forest::ForestCoin>, crate::storage::StorageError> {
+        if let Some(coin) = self.nursery_coin(outpoint) {
+            return Ok(Some(coin.clone()));
         }
+        let CoinBackend::Forest { forest, .. } = &self.backend else {
+            return Ok(None);
+        };
+        let found = forest
+            .prefetch(storage.ok_or_else(missing_storage)?, &[outpoint], 1)
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(found.get(outpoint).flatten().cloned())
     }
 
-    #[cfg(any(test, fuzzing))]
     fn nursery_coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -926,16 +927,8 @@ impl UtxoSet {
                 }
             }
             CoinBackend::Forest { forest, .. } => {
-                let Some(storage) = storage else {
-                    let io = std::io::Error::other("missing storage for forest stats");
-                    return Err(crate::storage::StorageError::from_io(
-                        crate::storage::FileId::UtxoGrid,
-                        crate::storage::Operation::Read,
-                        &io,
-                    ));
-                };
                 forest
-                    .for_each_coin(storage, visit)
+                    .for_each_coin(storage.ok_or_else(missing_storage)?, visit)
                     .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
             }
         }
@@ -984,6 +977,37 @@ impl UtxoSet {
         Ok(outcome.connected)
     }
 
+    pub(crate) fn prefetch_block<'block>(
+        &self,
+        storage: Option<&dyn crate::storage::Storage>,
+        block: &'block crate::block::CheckedBlock,
+        bip30_check: Bip30Check,
+    ) -> Result<PrefetchedBlock<'block>, ConnectError> {
+        let position = block.position();
+        assert_eq!(position.network(), self.network);
+        assert_eq!(position.height().get(), self.height() + 1);
+        assert_eq!(block.header().prev, self.best_block());
+        let coins = match (&self.backend, storage) {
+            (CoinBackend::Forest { forest, .. }, Some(storage)) => {
+                let keys = collect_prefetch_outpoints(block, forest, bip30_check);
+                Some(
+                    forest
+                        .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                        .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
+                )
+            }
+            (CoinBackend::NurseryOnly { .. }, _) => None,
+            (CoinBackend::Forest { .. }, None) => {
+                return Err(ConnectError::Storage(missing_storage()));
+            }
+        };
+        Ok(PrefetchedBlock {
+            block,
+            bip30_check,
+            coins,
+        })
+    }
+
     pub(crate) fn connect_block_with_storage(
         &mut self,
         storage: Option<&dyn crate::storage::Storage>,
@@ -992,6 +1016,38 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlockUndo, ConnectError> {
+        let prefetched = self.prefetch_block(storage, block, bip30_check)?;
+        let mut session = script_pool.begin_session();
+        let prepared = self.prepare_block(&prefetched, ancestor_median_time_past, &mut session)?;
+        session.finish().map_err(|failure| {
+            assert_eq!(failure.block_index, 0);
+            ConnectError::Script(failure.error)
+        })?;
+        Ok(self.apply_prepared_block(prepared))
+    }
+
+    pub(crate) fn connect_prefetched_block(
+        &mut self,
+        prefetched: &PrefetchedBlock<'_>,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        session: &mut crate::script_pool::ScriptSession<'_>,
+    ) -> Result<ConnectedBlockUndo, ConnectError> {
+        let prepared = self.prepare_block(prefetched, ancestor_median_time_past, session)?;
+        Ok(self.apply_prepared_block(prepared))
+    }
+
+    fn prepare_block(
+        &self,
+        prefetched: &PrefetchedBlock<'_>,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        session: &mut crate::script_pool::ScriptSession<'_>,
+    ) -> Result<PreparedBlock, ConnectError> {
+        let PrefetchedBlock {
+            block,
+            bip30_check,
+            coins,
+        } = prefetched;
+        let bip30_check = *bip30_check;
         let position = block.position();
         assert_eq!(position.network(), self.network);
         let height = position.height();
@@ -1032,29 +1088,7 @@ impl UtxoSet {
             }
         }
 
-        let prefetched = match (&self.backend, storage) {
-            (CoinBackend::Forest { forest, .. }, Some(storage)) => {
-                let keys = collect_prefetch_outpoints(block, forest, bip30_check);
-                Some(
-                    forest
-                        .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
-                        .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
-                )
-            }
-            (CoinBackend::NurseryOnly { .. }, _) => None,
-            (CoinBackend::Forest { .. }, None) => {
-                let io = std::io::Error::other("missing storage for forest lookup");
-                return Err(ConnectError::Storage(
-                    crate::storage::StorageError::from_io(
-                        crate::storage::FileId::UtxoGrid,
-                        crate::storage::Operation::Read,
-                        &io,
-                    ),
-                ));
-            }
-        };
-
-        let base = match (&self.backend, &prefetched) {
+        let base = match (&self.backend, coins) {
             (CoinBackend::NurseryOnly { nursery, .. }, None) => OverlayBase::NurseryOnly(nursery),
             (CoinBackend::Forest { forest, .. }, Some(prefetched)) => {
                 OverlayBase::Forest { forest, prefetched }
@@ -1122,7 +1156,7 @@ impl UtxoSet {
         )?;
 
         let mut fees = crate::transaction::Amount::ZERO;
-        let mut script_batch = script_pool.begin(block.rest_shared(), script_flags);
+        let mut script_batch = session.begin_block(block.rest_shared(), script_flags);
         for (tx_index, transaction) in rest.iter().enumerate() {
             let resolved = transaction
                 .resolve_inputs(|previous_output| overlay.get(previous_output))
@@ -1198,11 +1232,41 @@ impl UtxoSet {
         if coinbase.value_out() > block_reward {
             return Err(ConnectError::CoinbaseAmount);
         }
-        script_batch.finish().map_err(ConnectError::Script)?;
+        script_batch.submit();
 
+        Ok(PreparedBlock {
+            position,
+            prev_hash,
+            transactions_count: block.transactions_count(),
+            bip30_repeat,
+            first_out_num,
+            out_count,
+            next_out_num,
+            outputs_count,
+            inputs_count,
+            changes: overlay.into_changes(),
+        })
+    }
+
+    fn apply_prepared_block(&mut self, prepared: PreparedBlock) -> ConnectedBlockUndo {
+        let PreparedBlock {
+            position,
+            prev_hash,
+            transactions_count,
+            bip30_repeat,
+            first_out_num,
+            out_count,
+            next_out_num,
+            outputs_count,
+            inputs_count,
+            changes,
+        } = prepared;
+        let height = position.height();
+        assert_eq!(height.get(), self.height() + 1);
+        assert_eq!(prev_hash, self.best_block());
+        assert_eq!(first_out_num.get(), self.next_out_num);
         let block_hash = position.hash();
         let coins_count_before = self.coins_count;
-        let changes = overlay.into_changes();
         let changes_len = changes.len();
         let mut created_pairs = Vec::with_capacity(changes_len.min(outputs_count));
         let mut spent = Vec::with_capacity(changes_len.min(inputs_count));
@@ -1324,10 +1388,10 @@ impl UtxoSet {
             assert_eq!(bitset.unspent_count(), self.coins_count);
         }
 
-        Ok(ConnectedBlockUndo {
+        ConnectedBlockUndo {
             connected: ConnectedBlock {
                 position,
-                transactions_count: block.transactions_count(),
+                transactions_count,
             },
             raw_undo,
             batch_rollback: BatchBlockRollback {
@@ -1337,7 +1401,7 @@ impl UtxoSet {
                 bitset_disconnect,
                 nursery_undo,
             },
-        })
+        }
     }
 
     pub(crate) fn rollback_batch_block(&mut self, rollback: BatchBlockRollback) {
@@ -1592,6 +1656,14 @@ impl PartialEq for UtxoSet {
 #[cfg(any(test, fuzzing))]
 impl Eq for UtxoSet {}
 
+fn missing_storage() -> crate::storage::StorageError {
+    crate::storage::StorageError::from_io(
+        crate::storage::FileId::UtxoGrid,
+        crate::storage::Operation::Read,
+        &std::io::Error::other("missing storage for the UTXO forest"),
+    )
+}
+
 enum OverlayBase<'a> {
     NurseryOnly(&'a crate::utxo_forest::Nursery),
     Forest {
@@ -1640,6 +1712,25 @@ impl<'a> OverlayBase<'a> {
             crate::utxo_forest::NurseryLookup::Coin(_)
         )
     }
+}
+
+pub(crate) struct PrefetchedBlock<'block> {
+    block: &'block crate::block::CheckedBlock,
+    bip30_check: Bip30Check,
+    coins: Option<crate::utxo_forest::PrefetchedCoins>,
+}
+
+struct PreparedBlock {
+    position: crate::chain::BlockPosition,
+    prev_hash: bitcoin_hashes::sha256d::Hash,
+    transactions_count: std::num::NonZeroUsize,
+    bip30_repeat: bool,
+    first_out_num: crate::utxo_forest::OutNum,
+    out_count: std::num::NonZeroU32,
+    next_out_num: u64,
+    outputs_count: usize,
+    inputs_count: usize,
+    changes: std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
 }
 
 enum OverlayEntry {
@@ -7737,6 +7828,26 @@ mod tests {
         for _ in 3..=super::COINBASE_MATURITY_BLOCKS {
             connect(&mut nursery_utxo, &mut forest_utxo, reward(), Vec::new());
         }
+        let absent = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: first,
+            vout: 9,
+        })
+        .unwrap();
+        assert_eq!(nursery_utxo.coin(None, absent), Ok(None));
+        let created = crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint {
+            txid: first,
+            vout: 1,
+        })
+        .unwrap();
+        let coin = nursery_utxo.coin(None, created).unwrap().unwrap();
+        assert_eq!(coin.output().value().satoshis(), 3_000_000_000);
+        assert_eq!(forest_utxo.coin(Some(&storage), created), Ok(Some(coin)));
+        assert_eq!(forest_utxo.coin(Some(&storage), absent), Ok(None));
+        assert_eq!(
+            forest_utxo.coin(None, absent),
+            Err(super::missing_storage())
+        );
+
         let before_spends = nursery_utxo.clone();
 
         let split = spend(

@@ -201,8 +201,10 @@ impl Encode for Amount {
     }
 }
 
+const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SpendableScript(Vec<u8>);
+pub(crate) struct SpendableScript(std::sync::Arc<[u8]>);
 
 pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
     script_pubkey.first() != Some(&crate::script::OP_RETURN)
@@ -212,10 +214,15 @@ pub(crate) fn is_spendable_script(script_pubkey: &[u8]) -> bool {
 impl SpendableScript {
     pub(crate) fn new(script_pubkey: Vec<u8>) -> Result<SpendableScript, UnspendableScript> {
         if is_spendable_script(&script_pubkey) {
-            Ok(SpendableScript(script_pubkey))
+            Ok(SpendableScript(std::sync::Arc::from(script_pubkey)))
         } else {
             Err(UnspendableScript(script_pubkey))
         }
+    }
+
+    pub(crate) fn from_slice(script_pubkey: &[u8]) -> Option<SpendableScript> {
+        is_spendable_script(script_pubkey)
+            .then(|| SpendableScript(std::sync::Arc::from(script_pubkey)))
     }
 
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -319,6 +326,14 @@ impl CheckedOutputs {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &CheckedOutput> {
         std::iter::once(&self.first).chain(&self.rest)
+    }
+
+    fn allocations(&self) -> impl Iterator<Item = usize> {
+        let scripts = self.iter().map(|output| match output {
+            CheckedOutput::Spendable(output) => ARC_HEADER_BYTES + output.script_pubkey.0.len(),
+            CheckedOutput::Unspendable(output) => output.script_pubkey.0.capacity(),
+        });
+        std::iter::once(self.rest.capacity() * size_of::<CheckedOutput>()).chain(scripts)
     }
 }
 
@@ -1637,6 +1652,20 @@ impl CheckedRegularTransaction {
         self.version
     }
 
+    pub(crate) fn allocations(&self) -> impl Iterator<Item = usize> {
+        let inputs = self.inputs().flat_map(|input| {
+            let witness = match &input.witness.0 {
+                WitnessStack::Empty => 0,
+                WitnessStack::NonEmpty { bytes, .. } => bytes.capacity(),
+            };
+            [input.script_sig.capacity(), witness]
+        });
+        std::iter::once(self.rest_inputs.capacity() * size_of::<RegularTxIn>())
+            .chain(inputs)
+            .chain(self.outputs.allocations())
+            .filter(|&bytes| bytes > 0)
+    }
+
     pub(crate) fn resolve_inputs<C>(
         &self,
         lookup: impl FnMut(NonNullOutPoint) -> Option<C>,
@@ -2735,6 +2764,15 @@ mod tests {
             ])
             .is_err()
         );
+        let shared = super::SpendableScript::new(vec![0x76, 0xa9, 0x14, 0x88, 0xac]).unwrap();
+        let cloned = shared.clone();
+        assert!(std::ptr::eq(
+            shared.as_slice().as_ptr(),
+            cloned.as_slice().as_ptr()
+        ));
+        let from_slice = super::SpendableScript::from_slice(shared.as_slice()).unwrap();
+        assert_eq!(from_slice, shared);
+        assert!(super::SpendableScript::from_slice(&[crate::script::OP_RETURN]).is_none());
         assert_eq!(super::Amount::from_satoshis(0).unwrap().satoshis(), 0);
         assert_eq!(
             super::Amount::from_satoshis(super::MONEY_MAX)

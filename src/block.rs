@@ -797,7 +797,7 @@ fn witness_merkle_root(
     after_coinbase: impl Iterator<Item = bitcoin_hashes::sha256d::Hash>,
 ) -> [u8; 32] {
     let coinbase_wtxid = [0; 32];
-    let wtxids = after_coinbase.map(|hash| hash.to_byte_array());
+    let wtxids = after_coinbase.map(bitcoin_hashes::Sha256d::to_byte_array);
     crate::merkle::root(std::iter::once(coinbase_wtxid).chain(wtxids).collect()).hash
 }
 
