@@ -174,7 +174,8 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
-No transaction enters the mempool yet, so for now the mempool is always empty.
+Peers and RPC do not send transactions to the mempool yet, so for now the mempool is
+always empty.
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
@@ -312,6 +313,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
 | `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, or `replaced` for a replacement. The descendants of a transaction leave with it and count too |
+| `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted |
+| `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
 | `elo_utreexo_blocks_waiting_proof` | gauge | The blocks waiting on a utreexo proof before they can be verified and connected |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |

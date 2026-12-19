@@ -1,0 +1,1693 @@
+type Coin = crate::mempool::Coin;
+type Resolved<'a> = crate::transaction::ResolvedInputs<'a, &'a Coin>;
+
+const POLICY_SCRIPT: &str = "mempool-script-verify-flag-failed";
+
+const CONSENSUS_SCRIPT: &str = "block-script-verify-flag-failed";
+
+macro_rules! rules {
+    ($($rule:ident = $name:literal,)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Rule {
+            $($rule,)*
+        }
+
+        impl Rule {
+            const ALL: &[Rule] = &[$(Rule::$rule),*];
+
+            pub(crate) fn name(self) -> &'static str {
+                match self {
+                    $(Rule::$rule => $name,)*
+                }
+            }
+        }
+    };
+}
+
+rules! {
+    InputsEmpty = "bad-txns-vin-empty",
+    OutputsEmpty = "bad-txns-vout-empty",
+    BaseSizeTooLarge = "bad-txns-oversize",
+    OutputNegative = "bad-txns-vout-negative",
+    OutputTooLarge = "bad-txns-vout-toolarge",
+    OutputsTotalTooLarge = "bad-txns-txouttotal-toolarge",
+    DuplicateInputs = "bad-txns-inputs-duplicate",
+    CoinbaseScriptSize = "bad-cb-length",
+    NullOutPoint = "bad-txns-prevout-null",
+    Coinbase = "coinbase",
+    Version = "version",
+    TxSize = "tx-size",
+    ScriptSigSize = "scriptsig-size",
+    ScriptSigNotPushOnly = "scriptsig-not-pushonly",
+    ScriptPubKey = "scriptpubkey",
+    Dust = "dust",
+    TxSizeSmall = "tx-size-small",
+    NonFinal = "non-final",
+    Known = "txn-already-in-mempool",
+    KnownWithOtherWitness = "txn-same-nonwitness-data-in-mempool",
+    Conflict = "bip125-replacement-disallowed",
+    Confirmed = "txn-already-known",
+    MissingInputs = "bad-txns-inputs-missingorspent",
+    NonFinalSequence = "non-BIP68-final",
+    PrematureCoinbaseSpend = "bad-txns-premature-spend-of-coinbase",
+    InputValuesOutOfRange = "bad-txns-inputvalues-outofrange",
+    InputsBelowOutputs = "bad-txns-in-belowout",
+    NonStandardInputs = "bad-txns-nonstandard-inputs",
+    NonStandardWitness = "bad-witness-nonstandard",
+    SigOpsCostTooHigh = "bad-txns-too-many-sigops",
+    BelowMempoolMinFee = "mempool min fee not met",
+    BelowMinRelayFee = "min relay fee not met",
+    ClusterTooLarge = "too-large-cluster",
+    MempoolFull = "mempool full",
+}
+
+impl From<crate::mempool::InvalidTransaction> for Rule {
+    fn from(invalid: crate::mempool::InvalidTransaction) -> Rule {
+        use crate::transaction::TransactionError;
+        match invalid {
+            crate::mempool::InvalidTransaction::Coinbase => Rule::Coinbase,
+            crate::mempool::InvalidTransaction::Transaction(error) => match error {
+                TransactionError::InputsEmpty => Rule::InputsEmpty,
+                TransactionError::OutputsEmpty => Rule::OutputsEmpty,
+                TransactionError::BaseSizeTooLarge => Rule::BaseSizeTooLarge,
+                TransactionError::WeightTooLarge => Rule::TxSize,
+                TransactionError::OutputNegative => Rule::OutputNegative,
+                TransactionError::OutputTooLarge => Rule::OutputTooLarge,
+                TransactionError::OutputsTotalTooLarge => Rule::OutputsTotalTooLarge,
+                TransactionError::DuplicateInputs => Rule::DuplicateInputs,
+                TransactionError::CoinbaseScriptSize => Rule::CoinbaseScriptSize,
+                TransactionError::NullOutPoint => Rule::NullOutPoint,
+            },
+        }
+    }
+}
+
+impl From<crate::policy::Reject> for Rule {
+    fn from(reject: crate::policy::Reject) -> Rule {
+        match reject {
+            crate::policy::Reject::Version => Rule::Version,
+            crate::policy::Reject::TxSize => Rule::TxSize,
+            crate::policy::Reject::ScriptSigSize => Rule::ScriptSigSize,
+            crate::policy::Reject::ScriptSigNotPushOnly => Rule::ScriptSigNotPushOnly,
+            crate::policy::Reject::ScriptPubKey => Rule::ScriptPubKey,
+            crate::policy::Reject::Dust => Rule::Dust,
+            crate::policy::Reject::TxSizeSmall => Rule::TxSizeSmall,
+            crate::policy::Reject::NonStandardInputs => Rule::NonStandardInputs,
+            crate::policy::Reject::NonStandardWitness => Rule::NonStandardWitness,
+            crate::policy::Reject::SigOpsCostTooHigh => Rule::SigOpsCostTooHigh,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reject {
+    Rule(Rule),
+    PolicyScript(crate::script::ScriptError),
+    ConsensusScript(crate::script::ScriptError),
+}
+
+impl std::fmt::Display for Reject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reject::Rule(rule) => f.write_str(rule.name()),
+            Reject::PolicyScript(error) => write!(f, "{POLICY_SCRIPT} ({error})"),
+            Reject::ConsensusScript(error) => write!(f, "{CONSENSUS_SCRIPT} ({error})"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rejects {
+    rules: [u64; Rule::ALL.len()],
+    policy_script: u64,
+    consensus_script: u64,
+}
+
+impl Rejects {
+    pub(crate) const NONE: Rejects = Rejects {
+        rules: [0; Rule::ALL.len()],
+        policy_script: 0,
+        consensus_script: 0,
+    };
+
+    pub(crate) fn count(&mut self, reject: Reject) {
+        let count = match reject {
+            Reject::Rule(rule) => Rule::ALL
+                .iter()
+                .zip(&mut self.rules)
+                .find_map(|(&known, count)| (known == rule).then_some(count)),
+            Reject::PolicyScript(_) => Some(&mut self.policy_script),
+            Reject::ConsensusScript(_) => Some(&mut self.consensus_script),
+        };
+        if let Some(count) = count {
+            *count = count.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn by_reason(&self) -> impl Iterator<Item = (&'static str, u64)> {
+        Rule::ALL
+            .iter()
+            .map(|rule| rule.name())
+            .zip(self.rules)
+            .chain([
+                (POLICY_SCRIPT, self.policy_script),
+                (CONSENSUS_SCRIPT, self.consensus_script),
+            ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Reject(Reject),
+    Storage(crate::storage::StorageError),
+    Mempool(crate::mempool::Error),
+}
+
+impl From<Rule> for Error {
+    fn from(rule: Rule) -> Error {
+        Error::Reject(Reject::Rule(rule))
+    }
+}
+
+impl From<Reject> for Error {
+    fn from(reject: Reject) -> Error {
+        Error::Reject(reject)
+    }
+}
+
+impl From<crate::storage::StorageError> for Error {
+    fn from(error: crate::storage::StorageError) -> Error {
+        Error::Storage(error)
+    }
+}
+
+impl From<crate::mempool::Error> for Error {
+    fn from(error: crate::mempool::Error) -> Error {
+        Error::Mempool(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NextBlock {
+    height: std::num::NonZeroUsize,
+    prev_median_time_past: u32,
+}
+
+impl NextBlock {
+    fn on(chain: &crate::chain::ChainInner) -> NextBlock {
+        let tip_height = chain.connected_height();
+        NextBlock {
+            height: std::num::NonZeroUsize::MIN.saturating_add(tip_height),
+            prev_median_time_past: chain.median_time_past(tip_height),
+        }
+    }
+
+    fn coin_height(self, coin: &Coin) -> usize {
+        const { assert!(usize::BITS >= u32::BITS) };
+        match coin {
+            Coin::Unconfirmed(_) => self.height.get(),
+            Coin::Confirmed(coin) => coin.height().get() as usize,
+        }
+    }
+
+    fn satisfies(self, lock_points: crate::mempool::LockPoints) -> bool {
+        self.height.get() >= lock_points.height_min
+            && u64::from(self.prev_median_time_past) >= lock_points.median_time_past_min
+    }
+}
+
+fn is_coinbase(coin: &Coin) -> bool {
+    match coin {
+        Coin::Unconfirmed(_) => false,
+        Coin::Confirmed(coin) => coin.is_coinbase(),
+    }
+}
+
+fn lock_points(
+    chain: &crate::chain::ChainInner,
+    next: NextBlock,
+    resolved: &Resolved<'_>,
+) -> crate::mempool::LockPoints {
+    let mut points = crate::mempool::LockPoints {
+        height_min: 0,
+        median_time_past_min: 0,
+        highest_input: None,
+    };
+    if resolved.transaction().version() < 2 {
+        return points;
+    }
+    let mut highest = None;
+    for (input, coin) in resolved.pairs() {
+        let height = next.coin_height(coin);
+        match input.relative_lock_time() {
+            crate::transaction::RelativeLockTime::Disabled => continue,
+            crate::transaction::RelativeLockTime::Blocks(blocks) => {
+                points.height_min = points.height_min.max(height + usize::from(blocks));
+            }
+            crate::transaction::RelativeLockTime::Seconds(seconds) => {
+                let coin_time = u64::from(chain.median_time_past(height - 1));
+                points.median_time_past_min = points.median_time_past_min.max(coin_time + seconds);
+            }
+        }
+        if let Coin::Confirmed(_) = coin {
+            highest = highest.max(Some(height));
+        }
+    }
+    points.highest_input = highest.map(|height| crate::mempool::InputBlock {
+        height,
+        hash: chain.header_hash_at(height),
+    });
+    points
+}
+
+fn fee(next: NextBlock, resolved: &Resolved<'_>) -> Result<crate::transaction::Amount, Rule> {
+    let mut value_in = crate::transaction::Amount::ZERO;
+    for (_, coin) in resolved.pairs() {
+        if is_coinbase(coin)
+            && next.height.get() - next.coin_height(coin) < crate::utxo::COINBASE_MATURITY_BLOCKS
+        {
+            return Err(Rule::PrematureCoinbaseSpend);
+        }
+        value_in = value_in
+            .checked_add(coin.output().value())
+            .ok_or(Rule::InputValuesOutOfRange)?;
+    }
+    value_in
+        .checked_sub(resolved.transaction().value_out())
+        .ok_or(Rule::InputsBelowOutputs)
+}
+
+fn check_fee(
+    fee: crate::transaction::Amount,
+    virtual_size: usize,
+    mempool_min_sat_per_kvb: u64,
+) -> Result<(), Rule> {
+    let fee = u64::try_from(fee.satoshis()).unwrap_or(0);
+    if fee < crate::policy::fee_at_rate(mempool_min_sat_per_kvb, virtual_size) {
+        return Err(Rule::BelowMempoolMinFee);
+    }
+    if fee < crate::policy::min_relay_fee(virtual_size) {
+        return Err(Rule::BelowMinRelayFee);
+    }
+    Ok(())
+}
+
+fn is_confirmed(
+    chain: &crate::chain::ChainInner,
+    transaction: &crate::transaction::CheckedRegularTransaction,
+) -> bool {
+    (0..).zip(transaction.outputs().iter()).any(|(vout, _)| {
+        chain.has_nursery_coin(crate::transaction::NonNullOutPoint::from_txid_vout(
+            transaction.txid(),
+            vout,
+        ))
+    })
+}
+
+fn check_scripts(
+    chain: &mut crate::chain::ChainInner,
+    next: NextBlock,
+    transaction: crate::transaction::CheckedRegularTransaction,
+    coins: &[Coin],
+) -> Result<(), Reject> {
+    let consensus = crate::chainparams::next_script_flags(chain.network(), next.height);
+    let transactions: std::sync::Arc<[_]> = std::sync::Arc::from([transaction]);
+    let mut session = chain.script_pool().begin_session();
+    for flags in [crate::script::ScriptFlags::STANDARD, consensus] {
+        let mut batch = session.begin_block(std::sync::Arc::clone(&transactions), flags);
+        for (index, transaction) in transactions.iter().enumerate() {
+            let mut coins = coins.iter();
+            let resolved = transaction
+                .resolve_inputs(|_| coins.next())
+                .ok_or(Reject::Rule(Rule::MissingInputs))?;
+            batch.enqueue(index, resolved, Coin::output);
+        }
+        batch.submit();
+    }
+    session
+        .finish()
+        .map_err(|failure| match failure.block_index {
+            0 => Reject::PolicyScript(failure.error),
+            _ => Reject::ConsensusScript(failure.error),
+        })
+}
+
+impl crate::mempool::Mempool {
+    pub(crate) fn accept(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transaction: crate::transaction::Transaction,
+        now: u64,
+    ) -> Result<(), Error> {
+        let result = self.check_and_add(chain, transaction, now);
+        match result {
+            Ok(()) => self.count_accept(),
+            Err(Error::Reject(reject)) => self.count_reject(reject),
+            Err(Error::Storage(_) | Error::Mempool(_)) => {}
+        }
+        result
+    }
+
+    fn check_and_add(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transaction: crate::transaction::Transaction,
+        now: u64,
+    ) -> Result<(), Error> {
+        let standard = crate::policy::check_transaction(&transaction);
+        let transaction =
+            crate::mempool::UnconfirmedTransaction::new(transaction).map_err(Rule::from)?;
+        standard.map_err(Rule::from)?;
+        let next = NextBlock::on(chain);
+        if !transaction
+            .checked()
+            .is_final(next.height.get(), next.prev_median_time_past)
+        {
+            return Err(Rule::NonFinal.into());
+        }
+        self.check_unknown(&transaction)?;
+
+        let coins = self.coins(chain, transaction.checked())?;
+        let mut found = coins.iter();
+        let Some(resolved) = transaction.checked().resolve_inputs(|_| found.next()) else {
+            return Err(if is_confirmed(chain, transaction.checked()) {
+                Rule::Confirmed.into()
+            } else {
+                Rule::MissingInputs.into()
+            });
+        };
+        let lock_points = lock_points(chain, next, &resolved);
+        if !next.satisfies(lock_points) {
+            return Err(Rule::NonFinalSequence.into());
+        }
+        let fee = fee(next, &resolved)?;
+        crate::policy::check_inputs(&resolved, |coin| coin.output()).map_err(Rule::from)?;
+        let sigops_cost = crate::policy::sigops_cost(&resolved, |coin| coin.output());
+        crate::policy::check_sigops_cost(sigops_cost).map_err(Rule::from)?;
+
+        let entry = crate::mempool::Entry {
+            transaction,
+            fee,
+            sigops_cost,
+            time: now,
+            height: next.height.get() - 1,
+            spends_coinbase: coins.iter().any(is_coinbase),
+            lock_points,
+        };
+        check_fee(fee, entry.virtual_size(), self.min_fee_rate(now))?;
+        let txid = entry.transaction.txid();
+        let transaction = entry.transaction.checked().clone();
+        let mut changes = self.change_set()?;
+        changes.add(entry)?;
+        if changes.is_oversized() {
+            return Err(Rule::ClusterTooLarge.into());
+        }
+        check_scripts(chain, next, transaction, &coins)?;
+        changes.commit(now)?;
+        if self.get(txid).is_none() {
+            return Err(Rule::MempoolFull.into());
+        }
+        Ok(())
+    }
+
+    fn check_unknown(
+        &self,
+        transaction: &crate::mempool::UnconfirmedTransaction,
+    ) -> Result<(), Rule> {
+        if self.get_by_wtxid(transaction.wtxid()).is_some() {
+            return Err(Rule::Known);
+        }
+        if self.get(transaction.txid()).is_some() {
+            return Err(Rule::KnownWithOtherWitness);
+        }
+        let is_spent = |input: &crate::transaction::RegularTxIn| {
+            self.spender(input.previous_output().outpoint()).is_some()
+        };
+        if transaction.checked().inputs().any(is_spent) {
+            return Err(Rule::Conflict);
+        }
+        Ok(())
+    }
+
+    fn coins(
+        &self,
+        chain: &crate::chain::ChainInner,
+        transaction: &crate::transaction::CheckedRegularTransaction,
+    ) -> Result<Vec<Coin>, crate::storage::StorageError> {
+        transaction
+            .inputs()
+            .map(|input| {
+                self.coin(input.previous_output(), |outpoint| chain.coin(outpoint))
+                    .transpose()
+            })
+            .map_while(std::convert::identity)
+            .collect()
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod support {
+    use super::{Error, Reject, Rule};
+    use crate::serialize::Decode;
+
+    type OutPoint = crate::transaction::OutPoint;
+
+    type Input<'a> = crate::mempool::support::Input<'a>;
+
+    type Set = std::collections::BTreeSet<usize>;
+
+    type Reasons = std::collections::BTreeSet<&'static str>;
+
+    pub(crate) const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
+
+    pub(crate) const OP_TRUE: u8 = 0x51;
+
+    const FINAL: u32 = u32::MAX;
+
+    const STEPS_MAX: usize = 100;
+
+    const HEIGHT_MAX: u8 = 128;
+
+    const COINS_MAX: u8 = 24;
+
+    const START: u64 = 1_800_000_000;
+
+    pub(crate) fn chain_at(
+        times: &[u32],
+        coins: Vec<(OutPoint, crate::utxo_forest::ForestCoin)>,
+    ) -> crate::chain::ChainInner {
+        let mut prev = NETWORK.genesis();
+        let headers: Vec<crate::block::BlockHeader> = times
+            .iter()
+            .map(|&time| {
+                prev = crate::block::BlockHeader {
+                    prev: prev.hash(),
+                    time,
+                    ..prev
+                };
+                prev
+            })
+            .collect();
+        let coins = coins
+            .into_iter()
+            .map(|(outpoint, coin)| {
+                let key = crate::transaction::NonNullOutPoint::new(outpoint).unwrap();
+                (key, coin)
+            })
+            .collect();
+        crate::chain::ChainInner::with_coins(NETWORK, &headers, coins)
+    }
+
+    pub(crate) fn coin(
+        script: Vec<u8>,
+        value: i64,
+        height: u32,
+        is_coinbase: bool,
+    ) -> crate::utxo_forest::ForestCoin {
+        crate::utxo_forest::ForestCoin::new(
+            crate::transaction::Amount::from_satoshis(value).unwrap(),
+            crate::transaction::SpendableScript::new(script).unwrap(),
+            std::num::NonZeroU32::new(height).unwrap(),
+            is_coinbase,
+            crate::utxo_forest::OutNum::new(0).unwrap(),
+        )
+    }
+
+    pub(crate) fn witness(items: &[Vec<u8>]) -> crate::transaction::Witness {
+        let mut stack = Vec::new();
+        crate::serialize::write_compact_size(&mut stack, items.len());
+        for item in items {
+            crate::serialize::write_string(&mut stack, item);
+        }
+        crate::transaction::Witness::decode(&mut stack.as_slice()).unwrap()
+    }
+
+    pub(crate) fn witness_script_hash(script: &[u8]) -> Vec<u8> {
+        let hash = bitcoin_hashes::sha256::Hash::hash(script);
+        [&[0, 32], hash.as_byte_array().as_slice()].concat()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn core_chain() -> crate::chain::ChainInner {
+        let genesis = NETWORK.genesis().time;
+        let times: Vec<u32> = (1..=crate::fixtures::mempool_accept::TIP_HEIGHT)
+            .map(|height| genesis + height * crate::fixtures::mempool_accept::BLOCK_SECONDS)
+            .collect();
+        let coins = crate::fixtures::mempool_accept::CONFIRMED
+            .iter()
+            .flat_map(|&(height, hex)| {
+                let transaction = crate::fixtures::transaction(hex);
+                let txid = transaction.txid();
+                let is_coinbase = transaction.coinbase_input().is_some();
+                (0..)
+                    .zip(transaction.outputs().to_vec())
+                    .filter(|(_, output)| {
+                        crate::transaction::is_spendable_script(&output.script_pubkey)
+                    })
+                    .map(move |(vout, output)| {
+                        let coin = coin(output.script_pubkey, output.value, height, is_coinbase);
+                        (OutPoint { txid, vout }, coin)
+                    })
+            })
+            .collect();
+        chain_at(&times, coins)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Kind {
+        WitnessScript,
+        ScriptHash,
+        Anchor,
+        Bare,
+        KeyHash,
+        ReservedNop,
+        SigOps,
+        Data,
+    }
+
+    impl Kind {
+        fn new(byte: u8) -> Kind {
+            match byte {
+                0..=3 => Kind::Bare,
+                4..=11 => Kind::KeyHash,
+                12..=19 => Kind::ReservedNop,
+                20..=69 => Kind::SigOps,
+                70..=99 => Kind::ScriptHash,
+                100..=129 => Kind::Anchor,
+                130..=133 => Kind::Data,
+                _ => Kind::WitnessScript,
+            }
+        }
+
+        fn inner_script(self) -> Vec<u8> {
+            match self {
+                Kind::ReservedNop => vec![0xb9, OP_TRUE],
+                Kind::SigOps => [&[0, 0x63], [0xae; 199].as_slice(), &[0x68, OP_TRUE]].concat(),
+                _ => vec![OP_TRUE],
+            }
+        }
+
+        fn script_pubkey(self) -> Vec<u8> {
+            let inner = self.inner_script();
+            match self {
+                Kind::WitnessScript | Kind::ReservedNop | Kind::SigOps => {
+                    witness_script_hash(&inner)
+                }
+                Kind::ScriptHash => {
+                    let hash = bitcoin_hashes::hash160::Hash::hash(&inner);
+                    [&[0xa9, 20], hash.as_byte_array().as_slice(), &[0x87]].concat()
+                }
+                Kind::Anchor => vec![OP_TRUE, 2, 0x4e, 0x73],
+                Kind::Bare => inner,
+                Kind::KeyHash => [[0, 20].as_slice(), &[7; 20]].concat(),
+                Kind::Data => vec![crate::script::OP_RETURN, 1, 7],
+            }
+        }
+
+        fn script_sig(self) -> Vec<u8> {
+            match self {
+                Kind::ScriptHash => vec![1, OP_TRUE],
+                _ => Vec::new(),
+            }
+        }
+
+        fn sigops_cost(self) -> usize {
+            match self {
+                Kind::SigOps => 199 * 20,
+                Kind::KeyHash => 1,
+                _ => 0,
+            }
+        }
+
+        fn dust_below(self) -> i64 {
+            match self {
+                Kind::WitnessScript | Kind::ReservedNop | Kind::SigOps => 330,
+                Kind::ScriptHash => 540,
+                Kind::Anchor => 240,
+                Kind::KeyHash => 294,
+                Kind::Bare | Kind::Data => 0,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum WitnessShape {
+        Right,
+        Missing,
+        OneMore,
+        LargeItem,
+    }
+
+    impl WitnessShape {
+        fn new(byte: u8) -> WitnessShape {
+            match byte & 15 {
+                0 => WitnessShape::Missing,
+                1 => WitnessShape::OneMore,
+                2 => WitnessShape::LargeItem,
+                _ => WitnessShape::Right,
+            }
+        }
+
+        fn items(self, kind: Kind) -> Vec<Vec<u8>> {
+            let script = kind.inner_script();
+            match (kind, self) {
+                (Kind::ReservedNop | Kind::SigOps, _)
+                | (Kind::WitnessScript, WitnessShape::Right) => vec![script],
+                (Kind::WitnessScript, WitnessShape::OneMore) => vec![vec![1], script],
+                (Kind::WitnessScript, WitnessShape::LargeItem) => vec![vec![7; 81], script],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct Source {
+        kind: Kind,
+        value: i64,
+        confirmed: Option<(u32, bool)>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Plan {
+        version: u32,
+        inputs: Vec<(OutPoint, Kind, u32)>,
+        outputs: Vec<(Kind, i64)>,
+        lock_time: u32,
+        witness: WitnessShape,
+    }
+
+    impl Plan {
+        fn transaction(&self) -> crate::transaction::Transaction {
+            crate::transaction::Transaction::new(
+                self.version,
+                self.inputs
+                    .iter()
+                    .map(
+                        |&(previous_output, kind, sequence)| crate::transaction::TxIn {
+                            previous_output,
+                            script_sig: kind.script_sig(),
+                            sequence,
+                            witness: witness(&self.witness.items(kind)),
+                        },
+                    )
+                    .collect(),
+                self.outputs
+                    .iter()
+                    .map(|&(kind, value)| crate::transaction::TxOut {
+                        value,
+                        script_pubkey: kind.script_pubkey(),
+                    })
+                    .collect(),
+                self.lock_time,
+            )
+            .unwrap()
+        }
+
+        fn stripped_size(&self) -> usize {
+            let inputs: usize = self
+                .inputs
+                .iter()
+                .map(|(_, kind, _)| 41 + kind.script_sig().len())
+                .sum();
+            let outputs: usize = self
+                .outputs
+                .iter()
+                .map(|(kind, _)| 9 + kind.script_pubkey().len())
+                .sum();
+            10 + inputs + outputs
+        }
+
+        fn sigops_cost(&self) -> usize {
+            self.inputs
+                .iter()
+                .map(|(_, kind, _)| kind.sigops_cost())
+                .sum()
+        }
+
+        fn weight(&self) -> usize {
+            self.transaction().weight().max(self.sigops_cost() * 20)
+        }
+
+        fn fee_at(&self, sat_per_kvb: u64) -> i64 {
+            let virtual_size = u64::try_from(self.weight().div_ceil(4)).unwrap();
+            i64::try_from((sat_per_kvb * virtual_size).div_ceil(1_000)).unwrap()
+        }
+
+        fn context_free_reasons(&self) -> Reasons {
+            let mut reasons = Reasons::new();
+            let outpoints: std::collections::BTreeSet<OutPoint> = self
+                .inputs
+                .iter()
+                .map(|&(outpoint, _, _)| outpoint)
+                .collect();
+            let has_null = outpoints.iter().any(OutPoint::is_null);
+            let dust = self
+                .outputs
+                .iter()
+                .filter(|(kind, value)| *value < kind.dust_below())
+                .count();
+            let rules = [
+                (
+                    "bad-txns-inputs-duplicate",
+                    outpoints.len() < self.inputs.len(),
+                ),
+                ("bad-txns-prevout-null", has_null && self.inputs.len() > 1),
+                ("bad-cb-length", has_null && self.inputs.len() == 1),
+                (
+                    "bad-txns-vout-negative",
+                    self.outputs.iter().any(|&(_, value)| value < 0),
+                ),
+                ("version", !(1..=3).contains(&self.version)),
+                (
+                    "scriptpubkey",
+                    self.outputs.iter().any(|&(kind, _)| kind == Kind::Bare),
+                ),
+                ("dust", dust > 1),
+                ("tx-size-small", self.stripped_size() < 65),
+            ];
+            reasons.extend(
+                rules
+                    .iter()
+                    .filter(|(_, broken)| *broken)
+                    .map(|(name, _)| *name),
+            );
+            reasons
+        }
+    }
+
+    struct Made {
+        plan: Plan,
+        txid: bitcoin_hashes::sha256d::Hash,
+        wtxid: bitcoin_hashes::sha256d::Hash,
+    }
+
+    struct Run {
+        chain: crate::chain::ChainInner,
+        times: Vec<u32>,
+        coins: std::collections::BTreeMap<OutPoint, Source>,
+        confirmed_txid: bitcoin_hashes::sha256d::Hash,
+        pool: crate::mempool::Mempool,
+        cluster_count_max: usize,
+        made: Vec<Made>,
+        inside: Set,
+        counts: std::collections::BTreeMap<&'static str, u64>,
+        accepts: u64,
+        now: u64,
+    }
+
+    fn name(reject: Reject) -> &'static str {
+        match reject {
+            Reject::Rule(rule) => rule.name(),
+            Reject::PolicyScript(_) => super::POLICY_SCRIPT,
+            Reject::ConsensusScript(_) => super::CONSENSUS_SCRIPT,
+        }
+    }
+
+    impl Run {
+        fn next_height(&self) -> u32 {
+            u32::try_from(self.times.len()).unwrap()
+        }
+
+        fn median_time(&self, height: u32) -> u32 {
+            let end = usize::try_from(height).unwrap() + 1;
+            let mut times = self.times[end.saturating_sub(11)..end].to_vec();
+            times.sort_unstable();
+            times[times.len() / 2]
+        }
+
+        fn source(&self, outpoint: OutPoint) -> Option<Source> {
+            if let Some(&source) = self.coins.get(&outpoint) {
+                return Some(source);
+            }
+            let &parent = self
+                .inside
+                .iter()
+                .find(|&&at| self.made[at].txid == outpoint.txid)?;
+            let vout = usize::try_from(outpoint.vout).unwrap();
+            let &(kind, value) = self.made[parent].plan.outputs.get(vout)?;
+            (kind != Kind::Data).then_some(Source {
+                kind,
+                value,
+                confirmed: None,
+            })
+        }
+
+        fn is_spent(&self, wanted: OutPoint) -> bool {
+            self.inside
+                .iter()
+                .flat_map(|&at| &self.made[at].plan.inputs)
+                .any(|&(outpoint, _, _)| outpoint == wanted)
+        }
+
+        fn is_below_lock(&self, source: Source, sequence: u32) -> bool {
+            if sequence >> 31 == 1 {
+                return false;
+            }
+            let value = sequence & 0xffff;
+            let next = self.next_height();
+            let height = source.confirmed.map_or(next, |(height, _)| height);
+            if (sequence >> 22) & 1 == 1 {
+                self.median_time(next - 1) - self.median_time(height - 1) < value * 512
+            } else {
+                next - height < value
+            }
+        }
+
+        fn cluster(&self, plan: &Plan) -> (usize, usize) {
+            let spends = |child: &Plan, parent: usize| {
+                let txid = self.made[parent].txid;
+                child
+                    .inputs
+                    .iter()
+                    .any(|(outpoint, _, _)| outpoint.txid == txid)
+            };
+            let mut todo = self.inside.clone();
+            let mut cluster: Vec<usize> = todo
+                .iter()
+                .copied()
+                .filter(|&at| spends(plan, at))
+                .collect();
+            todo.retain(|at| !cluster.contains(at));
+            let mut next = 0;
+            while let Some(&at) = cluster.get(next) {
+                let found: Set = todo
+                    .iter()
+                    .copied()
+                    .filter(|&other| {
+                        spends(&self.made[at].plan, other) || spends(&self.made[other].plan, at)
+                    })
+                    .collect();
+                todo.retain(|other| !found.contains(other));
+                cluster.extend(found);
+                next += 1;
+            }
+            let weight: usize = cluster.iter().map(|&at| self.made[at].plan.weight()).sum();
+            (cluster.len() + 1, weight + plan.weight())
+        }
+
+        fn reasons(&self, made: &Made) -> Reasons {
+            let plan = &made.plan;
+            let mut reasons = plan.context_free_reasons();
+            let next = self.next_height();
+            let clock = if plan.lock_time < 500_000_000 {
+                next
+            } else {
+                self.median_time(next - 1)
+            };
+            if plan.lock_time != 0
+                && plan.lock_time >= clock
+                && plan
+                    .inputs
+                    .iter()
+                    .any(|&(_, _, sequence)| sequence != FINAL)
+            {
+                reasons.insert("non-final");
+            }
+            if let Some(&twin) = self
+                .inside
+                .iter()
+                .find(|&&at| self.made[at].txid == made.txid)
+            {
+                reasons.insert(if self.made[twin].wtxid == made.wtxid {
+                    "txn-already-in-mempool"
+                } else {
+                    "txn-same-nonwitness-data-in-mempool"
+                });
+                return reasons;
+            }
+            if plan
+                .inputs
+                .iter()
+                .any(|&(outpoint, _, _)| self.is_spent(outpoint))
+            {
+                reasons.insert("bip125-replacement-disallowed");
+            }
+            let found: Option<Vec<(Source, u32)>> = plan
+                .inputs
+                .iter()
+                .map(|&(outpoint, _, sequence)| Some((self.source(outpoint)?, sequence)))
+                .collect();
+            let Some(found) = found else {
+                reasons.insert(if made.txid == self.confirmed_txid {
+                    "txn-already-known"
+                } else {
+                    "bad-txns-inputs-missingorspent"
+                });
+                return reasons;
+            };
+            let is_premature = |source: &Source| {
+                source
+                    .confirmed
+                    .is_some_and(|(height, is_coinbase)| is_coinbase && next - height < 100)
+            };
+            let fee = self.fee(plan);
+            let sigops_cost = plan.sigops_cost();
+            let (cluster_count, cluster_weight) = self.cluster(plan);
+            let has = |kind: Kind| found.iter().any(|(source, _)| source.kind == kind);
+            let has_shape = plan.witness != WitnessShape::Right && has(Kind::WitnessScript);
+            let rules = [
+                (
+                    "non-BIP68-final",
+                    plan.version >= 2
+                        && found
+                            .iter()
+                            .any(|&(source, sequence)| self.is_below_lock(source, sequence)),
+                ),
+                (
+                    "bad-txns-premature-spend-of-coinbase",
+                    found.iter().any(|(source, _)| is_premature(source)),
+                ),
+                ("bad-txns-in-belowout", fee < 0),
+                ("bad-txns-nonstandard-inputs", has(Kind::Bare)),
+                (
+                    "bad-witness-nonstandard",
+                    plan.witness == WitnessShape::LargeItem && has(Kind::WitnessScript),
+                ),
+                ("bad-txns-too-many-sigops", sigops_cost > 16_000),
+                (
+                    "mempool min fee not met",
+                    fee < plan.fee_at(self.pool.min_fee_rate(self.now)),
+                ),
+                ("min relay fee not met", fee < plan.fee_at(100)),
+                (
+                    "too-large-cluster",
+                    cluster_count > self.cluster_count_max || cluster_weight > 404_000,
+                ),
+                (
+                    "mempool-script-verify-flag-failed",
+                    has_shape || has(Kind::KeyHash) || has(Kind::ReservedNop),
+                ),
+            ];
+            reasons.extend(
+                rules
+                    .iter()
+                    .filter(|(_, broken)| *broken)
+                    .map(|(name, _)| *name),
+            );
+            reasons
+        }
+
+        fn fee(&self, plan: &Plan) -> i64 {
+            let value_in: i64 = plan
+                .inputs
+                .iter()
+                .filter_map(|&(outpoint, _, _)| self.source(outpoint))
+                .map(|source| source.value)
+                .sum();
+            let value_out: i64 = plan.outputs.iter().map(|(_, value)| value).sum();
+            value_in - value_out
+        }
+
+        fn any_outpoint(&self, input: &mut Input) -> OutPoint {
+            let byte = input.u8();
+            let parent = match byte & 7 {
+                0..=2 => input
+                    .index(self.inside.len())
+                    .and_then(|at| self.inside.iter().nth(at).copied()),
+                3 => input.index(self.made.len()),
+                _ => None,
+            };
+            if let Some(at) = parent {
+                let outputs = u32::try_from(self.made[at].plan.outputs.len()).unwrap();
+                let vout = u32::from(byte >> 3 & 3);
+                return OutPoint {
+                    txid: self.made[at].txid,
+                    vout: if byte >> 5 == 0 { vout } else { vout % outputs },
+                };
+            }
+            if byte == u8::MAX {
+                return OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: FINAL,
+                };
+            }
+            let at = input.index(self.coins.len() + 1).unwrap_or(0);
+            let coin = self
+                .coins
+                .keys()
+                .skip(at)
+                .find(|&&outpoint| byte >> 5 == 0 || !self.is_spent(outpoint));
+            match coin {
+                Some(&outpoint) => outpoint,
+                None => OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32]),
+                    vout: 0,
+                },
+            }
+        }
+
+        fn plan(&self, input: &mut Input) -> Plan {
+            let shape = input.u8();
+            let inputs_count = match shape & 7 {
+                count @ 0..=5 => 1 + count / 2,
+                count => count - 1,
+            };
+            let mut inputs: Vec<(OutPoint, Kind, u32)> = (0..inputs_count)
+                .map(|_| {
+                    let outpoint = self.any_outpoint(input);
+                    let kind = self
+                        .source(outpoint)
+                        .map_or(Kind::WitnessScript, |source| source.kind);
+                    let sequence = match input.u8() & 15 {
+                        0 => u32::from(input.u8()),
+                        1 => 1 << 22 | u32::from(input.u8()),
+                        2 => 1 << 31 | u32::from(input.u8()),
+                        3 => 0,
+                        4..=9 => FINAL - 1,
+                        _ => FINAL,
+                    };
+                    (outpoint, kind, sequence)
+                })
+                .collect();
+            if shape >> 5 & 1 == 0 {
+                let mut seen = std::collections::BTreeSet::new();
+                inputs.retain(|&(outpoint, _, _)| seen.insert(outpoint));
+            }
+            if shape >> 5 == 7 {
+                let sigops: Vec<(OutPoint, Kind, u32)> = self
+                    .coins
+                    .iter()
+                    .filter(|(_, source)| source.kind == Kind::SigOps)
+                    .map(|(&outpoint, source)| (outpoint, source.kind, FINAL))
+                    .take(inputs.len())
+                    .collect();
+                if !sigops.is_empty() {
+                    inputs = sigops;
+                }
+            }
+            let next = self.next_height();
+            let near = |clock: u32, byte: u8| clock - 2 + u32::from(byte & 3);
+            let lock_time = match input.u8() {
+                byte if byte & 7 == 0 => near(next, byte >> 3),
+                byte if byte & 7 == 1 => near(self.median_time(next - 1), byte >> 3),
+                _ => 0,
+            };
+            let outputs = (0..1 + (shape >> 3 & 3))
+                .map(|_| match input.u8() {
+                    byte if byte & 31 == 31 => (Kind::Data, 0),
+                    byte => (Kind::new(byte), 0),
+                })
+                .collect();
+            let mut plan = Plan {
+                version: match input.u8() & 31 {
+                    0 => 0,
+                    1 => 4,
+                    2 => 3,
+                    3..=8 => 1,
+                    _ => 2,
+                },
+                inputs,
+                outputs,
+                lock_time,
+                witness: WitnessShape::new(input.u8()),
+            };
+            let rate = self.pool.min_fee_rate(self.now).max(100);
+            let fee = match input.u8() & 15 {
+                0 => -1,
+                1 => plan.fee_at(rate) - 1,
+                2 => plan.fee_at(100),
+                3..=7 => plan.fee_at(rate),
+                _ => i64::from(input.u16() >> 3),
+            };
+            let rest = self.fee(&plan) - fee;
+            let shares = i64::try_from(plan.outputs.len()).unwrap();
+            for (_, value) in &mut plan.outputs {
+                *value += rest / shares;
+            }
+            if let Some((_, value)) = plan.outputs.last_mut() {
+                *value += rest % shares;
+            }
+            if shape >> 5 == 5 {
+                let moved: i64 = plan.outputs[1..]
+                    .iter_mut()
+                    .map(|(_, value)| std::mem::take(value))
+                    .sum();
+                plan.outputs[0].1 += moved;
+            }
+            plan
+        }
+
+        fn submit(&mut self, plan: Plan) {
+            let transaction = plan.transaction();
+            let made = Made {
+                txid: transaction.txid(),
+                wtxid: transaction.wtxid(),
+                plan,
+            };
+            let expected = self.reasons(&made);
+            let fee = self.fee(&made.plan);
+            let spends_coinbase = made.plan.inputs.iter().any(|&(outpoint, _, _)| {
+                self.source(outpoint)
+                    .and_then(|source| source.confirmed)
+                    .is_some_and(|(_, is_coinbase)| is_coinbase)
+            });
+            let stats = self.pool.watch_stats();
+            let before = *stats.borrow();
+            let result = self.pool.accept(&mut self.chain, transaction, self.now);
+            self.pool.assert_consistent();
+            let after = *stats.borrow();
+            let is_full = match result {
+                Ok(()) => {
+                    assert_eq!(expected, Reasons::new());
+                    self.accepts += 1;
+                    let entry = self.pool.get(made.txid).unwrap();
+                    assert_eq!(entry.transaction.wtxid(), made.wtxid);
+                    assert_eq!(entry.fee.satoshis(), fee);
+                    assert_eq!(entry.sigops_cost, made.plan.sigops_cost());
+                    assert_eq!(entry.time, self.now);
+                    assert_eq!(entry.height + 1, self.times.len());
+                    assert_eq!(entry.spends_coinbase, spends_coinbase);
+                    false
+                }
+                Err(Error::Reject(reject)) => {
+                    *self.counts.entry(name(reject)).or_default() += 1;
+                    let is_full = reject == Reject::Rule(Rule::MempoolFull);
+                    if is_full {
+                        assert_eq!(expected, Reasons::new());
+                        assert_ne!(after.evictions, before.evictions);
+                        assert!(self.pool.get(made.txid).is_none());
+                    } else {
+                        assert!(expected.contains(name(reject)), "{reject} {expected:?}");
+                    }
+                    is_full
+                }
+                Err(error) => panic!("{error:?}"),
+            };
+            if result.is_err() && !is_full {
+                let unchanged = crate::mempool::Stats {
+                    rejects: after.rejects,
+                    ..before
+                };
+                assert_eq!(after, unchanged);
+            }
+            self.made.push(made);
+            if result.is_ok() {
+                self.inside.insert(self.made.len() - 1);
+            }
+            self.after_limit();
+        }
+
+        fn after_limit(&mut self) {
+            let (made, pool) = (&self.made, &self.pool);
+            self.inside.retain(|&at| pool.get(made[at].txid).is_some());
+            assert_eq!(
+                self.inside.len(),
+                self.pool.watch_stats().borrow().transactions
+            );
+        }
+
+        fn step(&mut self, input: &mut Input) {
+            match input.u8() & 15 {
+                0..=10 => {
+                    let plan = self.plan(input);
+                    self.submit(plan);
+                }
+                11 | 12 => {
+                    if let Some(at) = input.index(self.made.len()) {
+                        let mut plan = self.made[at].plan.clone();
+                        for (outpoint, kind, _) in &mut plan.inputs {
+                            *kind = self.source(*outpoint).map_or(*kind, |source| source.kind);
+                        }
+                        if input.u8() & 1 == 1 {
+                            plan.witness = WitnessShape::new(input.u8());
+                        }
+                        self.submit(plan);
+                    }
+                }
+                13 => self.now += u64::from(input.u16()) * 16,
+                14 => self.pool.block_connected(self.now),
+                _ => {
+                    assert_eq!(self.pool.limit(self.now), Ok(()));
+                    self.after_limit();
+                }
+            }
+        }
+    }
+
+    pub(super) fn mempool_accept(data: &[u8]) -> Reasons {
+        let mut input = crate::mempool::support::Input(data);
+        let bytes_max = match input.u16() {
+            u16::MAX => 100_000_000,
+            bytes => 1 + usize::from(bytes) * 4,
+        };
+        let limits = crate::txgraph::Limits {
+            tx_count: 1 + usize::from(input.u8() & 15),
+            ..crate::txgraph::LIMITS
+        };
+        let height = 1 + input.u8() % HEIGHT_MAX;
+        let mut times = vec![NETWORK.genesis().time];
+        let pace = input.u8();
+        for at in 0..height {
+            let last = times[times.len() - 1];
+            let step = u32::from(pace) * 8 + u32::from(at % 5) * 100;
+            times.push(last + step - u32::from(at % 5 == 4) * 350);
+        }
+        let confirmed = Plan {
+            version: 2,
+            inputs: vec![(
+                OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0xff; 32]),
+                    vout: 0,
+                },
+                Kind::WitnessScript,
+                FINAL,
+            )],
+            outputs: vec![(Kind::WitnessScript, 100_000), (Kind::Anchor, 50_000)],
+            lock_time: 0,
+            witness: WitnessShape::Right,
+        };
+        let transaction = confirmed.transaction();
+        let confirmed_txid = transaction.txid();
+        let mut coins: std::collections::BTreeMap<OutPoint, Source> = (0..)
+            .zip(&confirmed.outputs)
+            .map(|(vout, &(kind, value))| {
+                let source = Source {
+                    kind,
+                    value,
+                    confirmed: Some((1, false)),
+                };
+                (
+                    OutPoint {
+                        txid: confirmed_txid,
+                        vout,
+                    },
+                    source,
+                )
+            })
+            .collect();
+        for tag in 1..=COINS_MAX {
+            let kind = match Kind::new(input.u8()) {
+                Kind::Data => Kind::WitnessScript,
+                kind => kind,
+            };
+            let age = input.u8();
+            let source = Source {
+                kind,
+                value: 20_000 << (tag % 12),
+                confirmed: Some((u32::from(1 + age % 128 % height), age >> 5 == 7)),
+            };
+            let outpoint = OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array([tag; 32]),
+                vout: u32::from(tag),
+            };
+            coins.insert(outpoint, source);
+        }
+        let forest_coins = coins
+            .iter()
+            .map(|(&outpoint, source)| {
+                let (height, is_coinbase) = source.confirmed.unwrap();
+                let script = source.kind.script_pubkey();
+                (outpoint, coin(script, source.value, height, is_coinbase))
+            })
+            .collect();
+        let mut run = Run {
+            chain: chain_at(&times[1..], forest_coins),
+            times,
+            coins,
+            confirmed_txid,
+            pool: crate::mempool::Mempool::with_limits(
+                std::num::NonZeroUsize::new(bytes_max).unwrap(),
+                limits,
+                u64::from(input.u8()),
+            ),
+            cluster_count_max: limits.tx_count,
+            made: vec![Made {
+                txid: confirmed_txid,
+                wtxid: transaction.wtxid(),
+                plan: confirmed,
+            }],
+            inside: Set::new(),
+            counts: std::collections::BTreeMap::new(),
+            accepts: 0,
+            now: START,
+        };
+        for _ in 0..STEPS_MAX {
+            if input.0.is_empty() {
+                break;
+            }
+            run.step(&mut input);
+        }
+        let stats = *run.pool.watch_stats().borrow();
+        assert_eq!(stats.accepts, run.accepts);
+        let counts = stats.rejects.by_reason().filter(|&(_, count)| count > 0);
+        assert_eq!(
+            counts.collect::<std::collections::BTreeMap<_, _>>(),
+            run.counts
+        );
+        let mut outcomes: Reasons = run.counts.into_keys().collect();
+        if run.accepts > 0 {
+            outcomes.insert("ok");
+        }
+        outcomes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::support::{self, OP_TRUE, chain_at, coin, core_chain, witness, witness_script_hash};
+
+    type OutPoint = crate::transaction::OutPoint;
+
+    const VALUE: i64 = 100_000;
+
+    const OUTCOMES: [&str; 26] = [
+        "bad-cb-length",
+        "bad-txns-in-belowout",
+        "bad-txns-inputs-duplicate",
+        "bad-txns-inputs-missingorspent",
+        "bad-txns-nonstandard-inputs",
+        "bad-txns-premature-spend-of-coinbase",
+        "bad-txns-prevout-null",
+        "bad-txns-too-many-sigops",
+        "bad-txns-vout-negative",
+        "bad-witness-nonstandard",
+        "bip125-replacement-disallowed",
+        "dust",
+        "mempool full",
+        "mempool min fee not met",
+        "mempool-script-verify-flag-failed",
+        "min relay fee not met",
+        "non-BIP68-final",
+        "non-final",
+        "ok",
+        "scriptpubkey",
+        "too-large-cluster",
+        "tx-size-small",
+        "txn-already-in-mempool",
+        "txn-already-known",
+        "txn-same-nonwitness-data-in-mempool",
+        "version",
+    ];
+
+    fn pool(bytes_max: usize) -> crate::mempool::Mempool {
+        crate::mempool::Mempool::new(std::num::NonZeroUsize::new(bytes_max).unwrap(), 7)
+    }
+
+    fn answer(result: Result<(), super::Error>) -> String {
+        match result {
+            Ok(()) => String::from("ok"),
+            Err(super::Error::Reject(reject)) => reject.to_string(),
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
+    #[test]
+    fn the_answers_are_those_of_core() {
+        let mut chain = core_chain();
+        let mut pool = pool(100_000_000);
+        let mut counts = std::collections::BTreeMap::new();
+        for &(name, hex, expected) in &crate::fixtures::mempool_accept::TRANSACTIONS {
+            let result = pool.accept(&mut chain, crate::fixtures::transaction(hex), 0);
+            assert_eq!(answer(result), expected, "{name}");
+            pool.assert_consistent();
+            let reason = expected.split(" (").next().unwrap();
+            *counts.entry(reason).or_insert(0) += 1;
+        }
+        let stats = *pool.watch_stats().borrow();
+        assert_eq!(counts.remove("ok"), Some(stats.accepts));
+        let rejects: std::collections::BTreeMap<&str, u64> = stats
+            .rejects
+            .by_reason()
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        assert_eq!(rejects, counts);
+        let unseen: Vec<&str> = stats
+            .rejects
+            .by_reason()
+            .filter(|&(_, count)| count == 0)
+            .map(|(reason, _)| reason)
+            .collect();
+        assert_eq!(
+            unseen,
+            [
+                "bad-txns-vin-empty",
+                "bad-txns-oversize",
+                "tx-size",
+                "bad-txns-inputvalues-outofrange",
+                "mempool min fee not met",
+                "too-large-cluster",
+                "mempool full",
+                "block-script-verify-flag-failed",
+            ]
+        );
+    }
+
+    fn confirmed(tag: u8) -> OutPoint {
+        OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([tag; 32]),
+            vout: 0,
+        }
+    }
+
+    fn chain_with(values: &[i64]) -> crate::chain::ChainInner {
+        let genesis = support::NETWORK.genesis().time;
+        let coins = (1..)
+            .zip(values)
+            .map(|(tag, &value)| {
+                let script = witness_script_hash(&[OP_TRUE]);
+                (confirmed(tag), coin(script, value, 1, false))
+            })
+            .collect();
+        chain_at(&[genesis + 1, genesis + 2], coins)
+    }
+
+    fn spend(inputs: &[OutPoint], values: &[i64]) -> crate::transaction::Transaction {
+        let outputs = values
+            .iter()
+            .map(|&value| crate::transaction::TxOut {
+                value,
+                script_pubkey: witness_script_hash(&[OP_TRUE]),
+            })
+            .collect();
+        spend_to(inputs, vec![vec![OP_TRUE]], outputs)
+    }
+
+    fn spend_to(
+        inputs: &[OutPoint],
+        stack: Vec<Vec<u8>>,
+        outputs: Vec<crate::transaction::TxOut>,
+    ) -> crate::transaction::Transaction {
+        let inputs = inputs
+            .iter()
+            .map(|&previous_output| crate::transaction::TxIn {
+                previous_output,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&stack),
+            })
+            .collect();
+        crate::transaction::Transaction::new(2, inputs, outputs, 0).unwrap()
+    }
+
+    fn output_of(transaction: &crate::transaction::Transaction) -> OutPoint {
+        OutPoint {
+            txid: transaction.txid(),
+            vout: 0,
+        }
+    }
+
+    #[test]
+    fn sizes_and_amounts_out_of_range_are_rejected() {
+        let mut chain = chain_with(&[crate::transaction::MONEY_MAX, 1]);
+        let mut pool = pool(100_000_000);
+        let large_script = crate::transaction::TxOut {
+            value: 1,
+            script_pubkey: vec![crate::script::OP_RETURN; 1_000_000],
+        };
+        let small_script = crate::transaction::TxOut {
+            value: VALUE,
+            script_pubkey: witness_script_hash(&[OP_TRUE]),
+        };
+        let stack = vec![vec![7; 400_000], vec![OP_TRUE]];
+        let rows = [
+            (spend(&[], &[]), "bad-txns-vin-empty"),
+            (
+                spend_to(&[confirmed(1)], Vec::new(), vec![large_script]),
+                "bad-txns-oversize",
+            ),
+            (
+                spend_to(&[confirmed(1)], stack, vec![small_script]),
+                "tx-size",
+            ),
+            (
+                spend(&[confirmed(1), confirmed(2)], &[VALUE]),
+                "bad-txns-inputvalues-outofrange",
+            ),
+            (spend(&[confirmed(1)], &[VALUE]), "ok"),
+        ];
+        for (transaction, expected) in rows {
+            assert_eq!(answer(pool.accept(&mut chain, transaction, 0)), expected);
+            pool.assert_consistent();
+        }
+    }
+
+    #[test]
+    fn a_cluster_holds_64_transactions() {
+        let mut chain = chain_with(&[VALUE]);
+        let mut pool = pool(100_000_000);
+        let mut parent = confirmed(1);
+        for count in 1..=65 {
+            let transaction = spend(&[parent], &[VALUE - count * 100]);
+            parent = output_of(&transaction);
+            let expected = if count == 65 {
+                "too-large-cluster"
+            } else {
+                "ok"
+            };
+            assert_eq!(answer(pool.accept(&mut chain, transaction, 0)), expected);
+            pool.assert_consistent();
+        }
+        assert_eq!(pool.watch_stats().borrow().transactions, 64);
+    }
+
+    #[test]
+    fn a_full_pool_rejects_the_worst_transaction_and_then_its_fee() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let mut wide = pool(100_000_000);
+        let [good, cheap, middle] = [(1, 5_000), (2, 1_000), (3, 1_050)]
+            .map(|(tag, fee)| spend(&[confirmed(tag)], &[VALUE - fee]));
+        for transaction in [&good, &cheap] {
+            assert_eq!(wide.accept(&mut chain, transaction.clone(), 0), Ok(()));
+        }
+        let bytes = wide.watch_stats().borrow().bytes;
+
+        let mut pool = pool(bytes - 1);
+        let rows = [
+            (&good, "ok"),
+            (&cheap, "mempool full"),
+            (&cheap, "mempool min fee not met"),
+            (&middle, "mempool full"),
+        ];
+        for (transaction, expected) in rows {
+            let result = pool.accept(&mut chain, transaction.clone(), 0);
+            assert_eq!(answer(result), expected);
+            pool.assert_consistent();
+        }
+        assert!(pool.get(good.txid()).is_some());
+        let stats = *pool.watch_stats().borrow();
+        assert_eq!((stats.accepts, stats.evictions.size), (1, 2));
+    }
+
+    #[test]
+    fn a_consensus_script_failure_has_its_own_reason() {
+        let reject = super::Reject::ConsensusScript(crate::script::ScriptError::EvalFalse);
+        assert_eq!(
+            reject.to_string(),
+            "block-script-verify-flag-failed (Script evaluated without error but finished with \
+             a false/empty top stack element)"
+        );
+        let mut rejects = super::Rejects::NONE;
+        rejects.count(reject);
+        let counted: Vec<_> = rejects
+            .by_reason()
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        assert_eq!(counted, [("block-script-verify-flag-failed", 1)]);
+    }
+
+    #[test]
+    fn an_entry_keeps_the_first_block_that_its_locks_permit() {
+        let genesis = support::NETWORK.genesis().time;
+        let times: Vec<u32> = (1..=120).map(|height| genesis + height * 1_000).collect();
+        let script = witness_script_hash(&[OP_TRUE]);
+        let coins = [
+            (1, 10, true),
+            (2, 50, false),
+            (3, 90, false),
+            (4, 100, false),
+        ]
+        .map(|(tag, height, is_coinbase)| {
+            let coin = coin(script.clone(), VALUE, height, is_coinbase);
+            (confirmed(tag), coin)
+        })
+        .to_vec();
+        let mut chain = chain_at(&times, coins);
+        let parent = spend(&[confirmed(4)], &[VALUE - 1_000]);
+        let unconfirmed = output_of(&parent);
+        const DISABLED: u32 = 1 << 31;
+        const TIME: u32 = 1 << 22;
+        let rows = [
+            (
+                2,
+                vec![
+                    (confirmed(1), 70),
+                    (confirmed(2), DISABLED + 9),
+                    (confirmed(3), u32::MAX),
+                ],
+                (80, 0, Some(10)),
+                true,
+            ),
+            (
+                2,
+                vec![(confirmed(2), TIME + 10), (confirmed(3), 20)],
+                (110, 44_000 + 5_120, Some(90)),
+                false,
+            ),
+            (
+                2,
+                vec![(unconfirmed, 0), (confirmed(2), 0)],
+                (121, 0, Some(50)),
+                false,
+            ),
+            (2, vec![(unconfirmed, TIME)], (0, 115_000, None), false),
+            (1, vec![(confirmed(1), 70)], (0, 0, None), true),
+        ];
+        for (version, inputs, (height_min, time_min, highest), spends_coinbase) in rows {
+            let mut pool = pool(100_000_000);
+            assert_eq!(pool.accept(&mut chain, parent.clone(), 5), Ok(()));
+            let outputs = spend(&[confirmed(1)], &[VALUE / 2]).outputs().to_vec();
+            let inputs = inputs
+                .into_iter()
+                .map(|(previous_output, sequence)| crate::transaction::TxIn {
+                    previous_output,
+                    script_sig: Vec::new(),
+                    sequence,
+                    witness: witness(&[vec![OP_TRUE]]),
+                })
+                .collect();
+            let transaction =
+                crate::transaction::Transaction::new(version, inputs, outputs, 0).unwrap();
+            let txid = transaction.txid();
+            assert_eq!(pool.accept(&mut chain, transaction, 9), Ok(()));
+            let entry = pool.get(txid).unwrap();
+            let median_time_past_min = if time_min == 0 {
+                0
+            } else {
+                u64::from(genesis) + time_min
+            };
+            assert_eq!(
+                entry.lock_points,
+                crate::mempool::LockPoints {
+                    height_min,
+                    median_time_past_min,
+                    highest_input: highest.map(|height| crate::mempool::InputBlock {
+                        height,
+                        hash: chain.header_hash_at(height),
+                    }),
+                }
+            );
+            assert_eq!(entry.spends_coinbase, spends_coinbase);
+            assert_eq!((entry.time, entry.height), (9, 120));
+        }
+    }
+
+    #[test]
+    fn random_transactions_agree_with_the_model() {
+        let mut rng = crate::cluster_linearize::Rng::new(378);
+        let mut outcomes = std::collections::BTreeSet::new();
+        for run in 0..400 {
+            let mut data = Vec::new();
+            for _ in 0..120 {
+                data.extend(rng.next().to_le_bytes());
+            }
+            match run % 3 {
+                0 => data[..2].fill(0xff),
+                1 => data[1] = 0x10,
+                _ => {}
+            }
+            outcomes.extend(support::mempool_accept(&data));
+        }
+        assert!(outcomes.iter().eq(&OUTCOMES), "{outcomes:?}");
+    }
+}

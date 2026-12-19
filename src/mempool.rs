@@ -61,6 +61,10 @@ pub(crate) enum Error {
     Known,
     Conflict,
     ParentRemoved,
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "until replacement in #380")
+    )]
     Unknown,
     Oversized,
     Graph(crate::txgraph::Error),
@@ -92,11 +96,15 @@ impl UnconfirmedTransaction {
     pub(crate) fn new(
         transaction: crate::transaction::Transaction,
     ) -> Result<UnconfirmedTransaction, InvalidTransaction> {
-        if transaction.coinbase_input().is_some() {
-            return Err(InvalidTransaction::Coinbase);
-        }
         let weight = transaction.weight();
+        let is_coinbase = transaction.coinbase_input().is_some();
         let hashed = crate::transaction::HashedTransaction::new(transaction);
+        if is_coinbase {
+            return Err(match hashed.into_checked_coinbase() {
+                Ok(_) => InvalidTransaction::Coinbase,
+                Err(error) => InvalidTransaction::Transaction(error),
+            });
+        }
         let wtxid = hashed.wtxid();
         let checked = hashed
             .into_checked_regular(&mut std::collections::HashSet::new())
@@ -319,6 +327,10 @@ impl MinFee {
         }
     }
 
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "until block connects reach the mempool in #379")
+    )]
     pub(crate) fn block_connected(&mut self, half_life: HalfLife, now: u64) {
         if let MinFee::Held(rate) = *self {
             *self = MinFee::Falling {
@@ -366,6 +378,8 @@ pub(crate) struct Stats {
     pub(crate) bytes: usize,
     pub(crate) min_fee: MinFee,
     pub(crate) evictions: Evictions,
+    pub(crate) accepts: u64,
+    pub(crate) rejects: crate::mempool_accept::Rejects,
 }
 
 impl Stats {
@@ -378,6 +392,8 @@ impl Stats {
             expiry: 0,
             replaced: 0,
         },
+        accepts: 0,
+        rejects: crate::mempool_accept::Rejects::NONE,
     };
 }
 
@@ -403,6 +419,8 @@ pub(crate) struct Mempool {
     entries: Entries,
     min_fee: MinFee,
     evictions: Evictions,
+    accepts: u64,
+    rejects: crate::mempool_accept::Rejects,
     stats: tokio::sync::watch::Sender<Stats>,
 }
 
@@ -414,6 +432,8 @@ impl Mempool {
             entries: Entries::default(),
             min_fee: MinFee::ZERO,
             evictions: Evictions::default(),
+            accepts: 0,
+            rejects: crate::mempool_accept::Rejects::NONE,
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
         }
     }
@@ -473,6 +493,10 @@ impl Mempool {
         })
     }
 
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "until block connects reach the mempool in #379")
+    )]
     pub(crate) fn block_connected(&mut self, now: u64) {
         let half_life = self.half_life();
         self.min_fee.block_connected(half_life, now);
@@ -539,8 +563,20 @@ impl Mempool {
             bytes: self.bytes(),
             min_fee: self.min_fee,
             evictions: self.evictions,
+            accepts: self.accepts,
+            rejects: self.rejects,
         };
         self.stats.send_replace(stats);
+    }
+
+    pub(crate) fn count_accept(&mut self) {
+        self.accepts = self.accepts.saturating_add(1);
+        self.publish();
+    }
+
+    pub(crate) fn count_reject(&mut self, reject: crate::mempool_accept::Reject) {
+        self.rejects.count(reject);
+        self.publish();
     }
 }
 
@@ -556,6 +592,10 @@ impl ChangeSet<'_> {
         id.filter(|id| !self.removed.contains(id))
     }
 
+    #[cfg_attr(
+        not(any(test, fuzzing)),
+        expect(dead_code, reason = "until replacement in #380")
+    )]
     pub(crate) fn remove(&mut self, txid: Hash) -> Result<(), Error> {
         let id = self.pool.entries.id(txid).ok_or(Error::Unknown)?;
         let ids = self
@@ -654,7 +694,7 @@ impl Drop for ChangeSet<'_> {
 
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
-mod support {
+pub(crate) mod support {
     use super::{Entry, Error, Evictions, Hash, Mempool, Stats, TxId, UnconfirmedTransaction};
     use crate::serialize::Decode;
 
@@ -669,6 +709,16 @@ mod support {
     const START: u64 = 1_700_000_000;
 
     impl Mempool {
+        pub(crate) fn with_limits(
+            bytes_max: std::num::NonZeroUsize,
+            limits: crate::txgraph::Limits,
+            seed: u64,
+        ) -> Mempool {
+            let mut pool = Mempool::new(bytes_max, seed);
+            pool.graph = crate::txgraph::TxGraph::new(limits, seed);
+            pool
+        }
+
         pub(crate) fn assert_consistent(&mut self) {
             let entries = &self.entries;
             let by_id = || entries.by_id.iter().map(|(&id, entry)| (id, entry));
@@ -738,6 +788,8 @@ mod support {
                     bytes,
                     min_fee: self.min_fee,
                     evictions: self.evictions,
+                    accepts: self.accepts,
+                    rejects: self.rejects,
                 }
             );
         }
@@ -819,10 +871,10 @@ mod support {
         )
     }
 
-    struct Input<'a>(&'a [u8]);
+    pub(crate) struct Input<'a>(pub(crate) &'a [u8]);
 
     impl Input<'_> {
-        fn u8(&mut self) -> u8 {
+        pub(crate) fn u8(&mut self) -> u8 {
             match self.0.split_first() {
                 Some((&byte, rest)) => {
                     self.0 = rest;
@@ -832,11 +884,11 @@ mod support {
             }
         }
 
-        fn u16(&mut self) -> u16 {
+        pub(crate) fn u16(&mut self) -> u16 {
             u16::from_le_bytes([self.u8(), self.u8()])
         }
 
-        fn index(&mut self, count: usize) -> Option<usize> {
+        pub(crate) fn index(&mut self, count: usize) -> Option<usize> {
             usize::from(self.u8()).checked_rem(count)
         }
     }
@@ -1255,8 +1307,11 @@ mod support {
             acceptable_cost: crate::txgraph::ACCEPTABLE_COST,
         };
         let seed = u64::from(input.u8());
-        let mut pool = Mempool::new(std::num::NonZeroUsize::new(bytes_max).unwrap(), seed);
-        pool.graph = crate::txgraph::TxGraph::new(limits, seed);
+        let pool = Mempool::with_limits(
+            std::num::NonZeroUsize::new(bytes_max).unwrap(),
+            limits,
+            seed,
+        );
         let mut run = Run {
             pool,
             limits,

@@ -19,6 +19,10 @@ const OP_RETURN_RELAY_MAX: usize =
 
 pub(crate) const INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
+const MIN_RELAY_FEE_SAT_PER_KVB: u64 = 100;
+
+const VBYTES_PER_KVB: u64 = 1_000;
+
 const DUST_RELAY_FEE_SAT_PER_KVB: i64 = 3_000;
 
 const DUST_OUTPUTS_MAX: usize = 1;
@@ -89,23 +93,6 @@ pub(crate) enum Reject {
     SigOpsCostTooHigh,
 }
 
-impl std::fmt::Display for Reject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Reject::Version => "version",
-            Reject::TxSize => "tx-size",
-            Reject::ScriptSigSize => "scriptsig-size",
-            Reject::ScriptSigNotPushOnly => "scriptsig-not-pushonly",
-            Reject::ScriptPubKey => "scriptpubkey",
-            Reject::Dust => "dust",
-            Reject::TxSizeSmall => "tx-size-small",
-            Reject::NonStandardInputs => "bad-txns-nonstandard-inputs",
-            Reject::NonStandardWitness => "bad-witness-nonstandard",
-            Reject::SigOpsCostTooHigh => "bad-txns-too-many-sigops",
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutputType {
     NonStandard,
@@ -121,10 +108,6 @@ enum OutputType {
     WitnessUnknown,
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 pub(crate) fn check_transaction(
     transaction: &crate::transaction::Transaction,
 ) -> Result<(), Reject> {
@@ -165,10 +148,6 @@ pub(crate) fn check_transaction(
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 pub(crate) fn check_inputs<C>(
     resolved: &crate::transaction::ResolvedInputs<'_, C>,
     spent_output: impl Fn(&C) -> &crate::transaction::SpendableOutput,
@@ -182,10 +161,6 @@ pub(crate) fn check_inputs<C>(
     Ok(())
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 pub(crate) fn sigops_cost<C>(
     resolved: &crate::transaction::ResolvedInputs<'_, C>,
     spent_output: impl Fn(&C) -> &crate::transaction::SpendableOutput,
@@ -201,10 +176,6 @@ pub(crate) fn sigops_cost<C>(
     cost
 }
 
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 pub(crate) fn check_sigops_cost(cost: usize) -> Result<(), Reject> {
     if cost > STANDARD_TX_SIGOPS_COST_MAX {
         return Err(Reject::SigOpsCostTooHigh);
@@ -221,6 +192,16 @@ pub(crate) fn virtual_size(weight: usize, sigops_cost: usize) -> usize {
     let size = adjusted.div_ceil(crate::transaction::WITNESS_SCALE_FACTOR);
     assert!(size >= weight / crate::transaction::WITNESS_SCALE_FACTOR);
     size
+}
+
+pub(crate) fn min_relay_fee(virtual_size: usize) -> u64 {
+    fee_at_rate(MIN_RELAY_FEE_SAT_PER_KVB, virtual_size)
+}
+
+pub(crate) fn fee_at_rate(sat_per_kvb: u64, virtual_size: usize) -> u64 {
+    const { assert!(usize::BITS <= u64::BITS) };
+    let fee = (u128::from(sat_per_kvb) * virtual_size as u128).div_ceil(u128::from(VBYTES_PER_KVB));
+    u64::try_from(fee).unwrap_or(u64::MAX)
 }
 
 fn dust_threshold(output: &crate::transaction::TxOut) -> i64 {
@@ -1071,8 +1052,12 @@ mod tests {
         )
     }
 
+    fn reject_reason(reject: super::Reject) -> String {
+        crate::mempool_accept::Rule::from(reject).name().to_string()
+    }
+
     fn reason(result: Result<(), super::Reject>) -> String {
-        result.map_or_else(|reject| reject.to_string(), |()| String::from("ok"))
+        result.map_or_else(reject_reason, |()| String::from("ok"))
     }
 
     fn standard(transaction: &crate::transaction::Transaction) -> String {
@@ -1210,7 +1195,7 @@ mod tests {
             (super::Reject::SigOpsCostTooHigh, "bad-txns-too-many-sigops"),
         ];
         for (reject, expected) in reasons {
-            assert_eq!(reject.to_string(), expected);
+            assert_eq!(reject_reason(reject), expected);
         }
     }
 

@@ -1,6 +1,6 @@
 use crate::serialize::{Decode, Encode};
 
-const COINBASE_MATURITY_BLOCKS: usize = 100;
+pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
 
 const BLOCK_SUBSIDY_INITIAL: i64 = 50 * crate::transaction::COIN;
 
@@ -565,6 +565,91 @@ impl UtxoSet {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
+    #[cfg_attr(false, mutants::skip)]
+    pub(crate) fn with_coins(
+        network: crate::chainparams::Network,
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+    ) -> UtxoSet {
+        let coins_count = coins.len() as u64;
+        let next_out_num = coins_count.max(height as u64);
+        let mut nursery = crate::utxo_forest::Nursery::new(
+            crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET.get(),
+        );
+        let created_seed: Vec<_> = coins
+            .into_iter()
+            .enumerate()
+            .map(|(index, (outpoint, coin))| {
+                let renumbered = crate::utxo_forest::ForestCoin::from_output(
+                    coin.output().clone(),
+                    coin.height(),
+                    coin.is_coinbase(),
+                    crate::utxo_forest::OutNum::new(index as u64).unwrap(),
+                );
+                (outpoint, renumbered)
+            })
+            .collect();
+        let mut prev_hash = network.genesis().hash();
+        let mut undo = Vec::with_capacity(height);
+        for index in 0..height {
+            let block_hash = if index + 1 == height {
+                best_block
+            } else {
+                bitcoin_hashes::sha256d::Hash::hash(&index.to_le_bytes())
+            };
+            let created = if index == 0 {
+                created_seed.clone()
+            } else {
+                Vec::new()
+            };
+            let nursery_undo = nursery.apply_block(crate::utxo_forest::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            undo.push(BlockUndo {
+                block_hash,
+                prev_hash,
+                out_range: crate::swiftsync::BlockOutRange::new(
+                    index as u64,
+                    std::num::NonZeroU32::MIN,
+                )
+                .unwrap(),
+                nursery_undo,
+                created: Vec::new(),
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            prev_hash = block_hash;
+        }
+        let mut spent_bitset = crate::swiftsync::SpentBitset::all_spent(next_out_num);
+        for (_, coin) in &created_seed {
+            spent_bitset.mark_unspent(coin.out_num());
+        }
+        UtxoSet {
+            network,
+            height,
+            best_block: if height == 0 {
+                network.genesis().hash()
+            } else {
+                best_block
+            },
+            coins_count,
+            next_out_num,
+            counters: UtxoForestCounters::default(),
+            backend: CoinBackend::NurseryOnly {
+                nursery,
+                undo,
+                spent_bitset: Some(spent_bitset),
+            },
+        }
+    }
+
     pub(crate) fn from_forest(
         network: crate::chainparams::Network,
         height: usize,
@@ -836,7 +921,7 @@ impl UtxoSet {
         Ok(found.get(outpoint).flatten().cloned())
     }
 
-    fn nursery_coin(
+    pub(crate) fn nursery_coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
     ) -> Option<&crate::utxo_forest::ForestCoin> {
@@ -3783,78 +3868,11 @@ mod tests {
         best_block: bitcoin_hashes::sha256d::Hash,
         coins: Vec<(crate::transaction::OutPoint, crate::utxo_forest::ForestCoin)>,
     ) -> super::UtxoSet {
-        let coins_count = coins.len() as u64;
-        let next_out_num = coins_count.max(height as u64);
-        let mut nursery = crate::utxo_forest::Nursery::new(
-            crate::utxo_forest::DEFAULT_NURSERY_BYTES_BUDGET.get(),
-        );
-        let created_seed: Vec<_> = coins
+        let coins = coins
             .into_iter()
-            .enumerate()
-            .map(|(index, (outpoint, coin))| {
-                let renumbered = crate::utxo_forest::ForestCoin::from_output(
-                    coin.output().clone(),
-                    coin.height(),
-                    coin.is_coinbase(),
-                    crate::utxo_forest::OutNum::new(index as u64).unwrap(),
-                );
-                (key(outpoint), renumbered)
-            })
+            .map(|(outpoint, coin)| (key(outpoint), coin))
             .collect();
-        let mut prev_hash = network.genesis().hash();
-        let mut undo = Vec::with_capacity(height);
-        for index in 0..height {
-            let block_hash = if index + 1 == height {
-                best_block
-            } else {
-                bitcoin_hashes::sha256d::Hash::hash(&index.to_le_bytes())
-            };
-            let created = if index == 0 {
-                created_seed.clone()
-            } else {
-                Vec::new()
-            };
-            let nursery_undo = nursery.apply_block(crate::utxo_forest::BlockChanges {
-                created,
-                spent: Vec::new(),
-                overwritten: Vec::new(),
-            });
-            undo.push(super::BlockUndo {
-                block_hash,
-                prev_hash,
-                out_range: crate::swiftsync::BlockOutRange::new(
-                    index as u64,
-                    std::num::NonZeroU32::MIN,
-                )
-                .unwrap(),
-                nursery_undo,
-                created: Vec::new(),
-                spent: Vec::new(),
-                overwritten: Vec::new(),
-            });
-            prev_hash = block_hash;
-        }
-        let mut spent_bitset = crate::swiftsync::SpentBitset::all_spent(next_out_num);
-        for (_, coin) in &created_seed {
-            spent_bitset.mark_unspent(coin.out_num());
-        }
-        super::UtxoSet {
-            network,
-            height,
-            best_block: if height == 0 {
-                network.genesis().hash()
-            } else {
-                best_block
-            },
-            coins_count,
-            next_out_num,
-            counters: super::UtxoForestCounters::default(),
-            backend: super::CoinBackend::NurseryOnly {
-                nursery,
-                undo,
-                spent_bitset: Some(spent_bitset),
-            },
-        }
+        super::UtxoSet::with_coins(network, height, best_block, coins)
     }
 
     #[test]

@@ -720,6 +720,25 @@ pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::scri
             crate::script::Redeem::P2shWitnessAndTaproot
         }
     };
+    script_flags_at(network, height, redeem)
+}
+
+pub(crate) fn next_script_flags(
+    network: Network,
+    height: std::num::NonZeroUsize,
+) -> crate::script::ScriptFlags {
+    script_flags_at(
+        network,
+        height,
+        crate::script::Redeem::P2shWitnessAndTaproot,
+    )
+}
+
+fn script_flags_at(
+    network: Network,
+    height: std::num::NonZeroUsize,
+    redeem: crate::script::Redeem,
+) -> crate::script::ScriptFlags {
     crate::script::ScriptFlags::consensus(
         redeem,
         crate::script::EvalFlags {

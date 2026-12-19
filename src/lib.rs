@@ -23,11 +23,8 @@ mod http;
 pub mod index;
 mod json;
 pub mod logging;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "until the mempool (#378) accepts transactions")
-)]
 mod mempool;
+mod mempool_accept;
 mod merkle;
 pub mod metrics;
 pub mod misbehavior;

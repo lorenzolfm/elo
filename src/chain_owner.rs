@@ -254,6 +254,11 @@ enum ChainCommand {
         work_min: crate::pow::Work,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    AcceptTransaction {
+        transaction: Box<crate::transaction::Transaction>,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::mempool_accept::Error>>,
+    },
     NodeNewSyncing {
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
@@ -920,6 +925,26 @@ impl ChainHandle {
             .await
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "until peers (#382) and RPC (#386) send transactions"
+        )
+    )]
+    pub(crate) async fn accept_transaction(
+        &self,
+        transaction: crate::transaction::Transaction,
+        clock: u64,
+    ) -> Result<Result<(), crate::mempool_accept::Error>, ChainCallError> {
+        self.call(|reply| ChainCommand::AcceptTransaction {
+            transaction: Box::new(transaction),
+            clock,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn node_new_syncing(
         &self,
         work_min: crate::pow::Work,
@@ -1131,11 +1156,7 @@ impl ChainHandle {
 
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
-    #[expect(
-        unused_variables,
-        reason = "until the mempool (#378) accepts transactions"
-    )]
-    mempool: crate::mempool::Mempool,
+    mut mempool: crate::mempool::Mempool,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
@@ -1239,6 +1260,13 @@ fn owner_loop(
                 };
                 inner.publish_snapshot();
                 let _ = reply.send(result);
+            }
+            ChainCommand::AcceptTransaction {
+                transaction,
+                clock,
+                reply,
+            } => {
+                let _ = reply.send(mempool.accept(&mut inner, *transaction, clock));
             }
             ChainCommand::NodeNewSyncing {
                 work_min,
@@ -1603,6 +1631,35 @@ mod tests {
                     .await
                     .expect("chain owner test timed out")
             })
+    }
+
+    #[test]
+    fn a_transaction_enters_the_mempool_on_the_chain_thread() {
+        let transactions = &crate::fixtures::mempool_accept::TRANSACTIONS;
+        let chain = crate::mempool_accept::support::core_chain();
+        let (owner, handle) =
+            super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES).unwrap();
+        block_on(async {
+            for (_, hex, expected) in transactions {
+                let transaction = crate::fixtures::transaction(hex);
+                let answer = match handle.accept_transaction(transaction, 7).await.unwrap() {
+                    Ok(()) => String::from("ok"),
+                    Err(crate::mempool_accept::Error::Reject(reject)) => reject.to_string(),
+                    Err(error) => panic!("{error:?}"),
+                };
+                assert_eq!(answer, *expected);
+            }
+        });
+        let stats = *handle.mempool.borrow();
+        let rejects: u64 = stats.rejects.by_reason().map(|(_, count)| count).sum();
+        let accepts = usize::try_from(stats.accepts).unwrap();
+        assert_eq!(stats.transactions, accepts);
+        assert_eq!(
+            accepts + usize::try_from(rejects).unwrap(),
+            transactions.len()
+        );
+        drop(handle);
+        drop(owner);
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
