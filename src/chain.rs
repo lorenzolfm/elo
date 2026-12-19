@@ -1063,6 +1063,43 @@ impl Chain {
         snapshot_rx
     }
 
+    pub(crate) fn new_with_spent_bitset_tracking(
+        network: crate::chainparams::Network,
+        track_spent_bitset: bool,
+    ) -> Chain {
+        Chain::wrap(ChainInner::from_id_with_nursery_bytes_and_tracking(
+            ChainId::next(),
+            network,
+            crate::pow::chain_work_min(network),
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            crate::script_pool::ScriptPool::single_thread(),
+            track_spent_bitset,
+        ))
+    }
+
+    pub(crate) fn open_with_storage_and_spent_bitset_tracking(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        track_spent_bitset: bool,
+    ) -> Result<Chain, crate::storage::OpenError> {
+        let mut ignore = |_| Ok::<(), std::convert::Infallible>(());
+        match ChainInner::open_with_storage_work_min_nursery_and_tracking(
+            network,
+            storage,
+            clock,
+            crate::pow::chain_work_min(network),
+            DEFAULT_NURSERY_BYTES_BUDGET,
+            crate::script_pool::ScriptPool::single_thread(),
+            track_spent_bitset,
+            &mut ignore,
+        ) {
+            Ok(inner) => Ok(Chain::wrap(inner)),
+            Err(OpenProgressError::Open(error)) => Err(error),
+            Err(OpenProgressError::Progress(infallible)) => match infallible {},
+        }
+    }
+
     pub(crate) fn open_with_storage_and_nursery_bytes(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1684,12 +1721,14 @@ impl ChainAccess for ChainInner {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn restore_ready_utxo_state(
     chain: &mut ChainInner,
     store: &mut crate::storage::HeaderStore,
     loaded: &crate::storage::LoadedHeaders,
     mut forest: crate::utxo_forest::ExternalCoinForest,
     network: crate::chainparams::Network,
+    track_spent_bitset: bool,
     work_cache: &mut crate::pow::WorkCache,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
 ) -> Result<(), crate::storage::OpenError> {
@@ -1720,7 +1759,7 @@ fn restore_ready_utxo_state(
             network.genesis().hash(),
             0,
             0,
-            Some(crate::swiftsync::SpentBitset::new()),
+            track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
             forest,
         );
     } else {
@@ -1738,7 +1777,8 @@ fn restore_ready_utxo_state(
         const { assert!(usize::BITS <= u64::BITS) };
         chain.blocks_connected = stored_blocks as u64;
         let best_block = chain.header_at(stored_blocks).hash();
-        let spent_bitset = (stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
+        let spent_bitset =
+            (track_spent_bitset && stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
         chain.utxo = crate::utxo::UtxoSet::from_forest(
             network,
             stored_blocks,
@@ -1825,18 +1865,42 @@ impl ChainInner {
         script_pool: crate::script_pool::ScriptPool,
         on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
     ) -> Result<ChainInner, OpenProgressError<E>> {
+        ChainInner::open_with_storage_work_min_nursery_and_tracking(
+            network,
+            storage,
+            clock,
+            work_min,
+            nursery_bytes_budget,
+            script_pool,
+            crate::utxo::DEFAULT_TRACK_SPENT_BITSET,
+            on_migration,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn open_with_storage_work_min_nursery_and_tracking<E>(
+        network: crate::chainparams::Network,
+        storage: Box<dyn crate::storage::Storage>,
+        clock: u64,
+        work_min: crate::pow::Work,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+        track_spent_bitset: bool,
+        on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
+    ) -> Result<ChainInner, OpenProgressError<E>> {
         let opened = crate::storage::HeaderStore::open_or_migrate(storage, network)?;
         let loaded = match &opened {
             crate::storage::OpenedStore::Ready { loaded, .. }
             | crate::storage::OpenedStore::LegacyV3 { loaded, .. }
             | crate::storage::OpenedStore::LegacyV4 { loaded, .. } => loaded,
         };
-        let mut chain = ChainInner::from_id_with_nursery_bytes(
+        let mut chain = ChainInner::from_id_with_nursery_bytes_and_tracking(
             ChainId::next(),
             network,
             work_min,
             nursery_bytes_budget,
             script_pool,
+            track_spent_bitset,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
             return Err(OpenProgressError::Open(crate::storage::OpenError::Corrupt(
@@ -1946,6 +2010,7 @@ impl ChainInner {
                     &loaded,
                     forest,
                     network,
+                    track_spent_bitset,
                     &mut work_cache,
                     forest_open_error,
                 )?;
@@ -1984,6 +2049,7 @@ impl ChainInner {
                     &loaded,
                     forest,
                     network,
+                    track_spent_bitset,
                     &mut work_cache,
                     forest_open_error,
                 )?;
@@ -2019,7 +2085,7 @@ impl ChainInner {
                         network.genesis().hash(),
                         0,
                         0,
-                        Some(crate::swiftsync::SpentBitset::new()),
+                        track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
                         forest,
                     );
                     on_migration(crate::storage::MigrationEvent::Done {
@@ -2037,7 +2103,7 @@ impl ChainInner {
                         network.genesis().hash(),
                         0,
                         0,
-                        Some(crate::swiftsync::SpentBitset::new()),
+                        track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
                         forest,
                     );
                     let mut last_grid_checkpoint: Option<crate::grid::GridCheckpoint> = None;
@@ -2186,6 +2252,24 @@ impl ChainInner {
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> ChainInner {
+        ChainInner::from_id_with_nursery_bytes_and_tracking(
+            id,
+            network,
+            work_min,
+            nursery_bytes_budget,
+            script_pool,
+            crate::utxo::DEFAULT_TRACK_SPENT_BITSET,
+        )
+    }
+
+    fn from_id_with_nursery_bytes_and_tracking(
+        id: ChainId,
+        network: crate::chainparams::Network,
+        work_min: crate::pow::Work,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        script_pool: crate::script_pool::ScriptPool,
+        track_spent_bitset: bool,
+    ) -> ChainInner {
         let genesis = network.genesis();
         let Some((genesis_hash, work)) = crate::pow::proven(&genesis, network) else {
             panic!("the genesis of {network:?} has no proof of work");
@@ -2199,7 +2283,11 @@ impl ChainInner {
             tip: genesis,
             header_heights,
             work,
-            utxo: crate::utxo::UtxoSet::new_with_nursery_bytes(network, nursery_bytes_budget),
+            utxo: crate::utxo::UtxoSet::new_with_nursery_bytes_and_tracking(
+                network,
+                nursery_bytes_budget,
+                track_spent_bitset,
+            ),
             script_pool,
             connected_work: work,
             connected_tx_counts: vec![std::num::NonZeroU32::MIN],
@@ -3756,13 +3844,20 @@ impl ChainInner {
         crate::swiftsync::check_hintsfile_height(height).map_err(ProduceHintsError::Hintsfile)?;
         match &self.store {
             StoreState::Memory => {
-                let (bitset, ranges) = self
+                let ranges = self
                     .utxo
-                    .nursery_bitset_and_out_ranges()
+                    .nursery_out_ranges()
                     .expect("in-memory chain uses NurseryOnly backend");
                 assert_eq!(ranges.len(), height);
-                crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
-                    .map_err(ProduceHintsError::Hintsfile)
+                match self.utxo.spent_bitset() {
+                    Some(bitset) => crate::swiftsync::Hintsfile::from_spent_bitset(bitset, &ranges)
+                        .map_err(ProduceHintsError::Hintsfile),
+                    None => {
+                        let rebuilt = self.utxo.rebuild_nursery_spent_bitset();
+                        crate::swiftsync::Hintsfile::from_spent_bitset(&rebuilt, &ranges)
+                            .map_err(ProduceHintsError::Hintsfile)
+                    }
+                }
             }
             StoreState::Persistent(store) => {
                 let store = lock_header_store(store);
@@ -10103,6 +10198,194 @@ mod tests {
             assert_eq!(reset_chain.connected_height(), 0);
             assert_eq!(reset_chain.with_spent_bitset(|b| b.len()), Some(0));
             assert_eq!(reset_chain.produce_hintsfile(0).unwrap().stop_height(), 0);
+        }
+
+        {
+            let mut untracked_mem = super::Chain::new_with_spent_bitset_tracking(network, false);
+            assert_eq!(untracked_mem.with_spent_bitset(|b| b.len()), None);
+
+            let fail_undo = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let untracked_shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let mut untracked_disk = super::Chain::open_with_storage_and_spent_bitset_tracking(
+                network,
+                Box::new(ToggleFailStorage::new(
+                    untracked_shared,
+                    std::sync::Arc::clone(&fail_undo),
+                )),
+                crate::fixtures::CLOCK,
+                false,
+            )
+            .unwrap();
+            assert_eq!(untracked_disk.with_spent_bitset(|b| b.len()), None);
+
+            let mut tracked_disk = super::Chain::open_with_storage_and_spent_bitset_tracking(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    crate::storage::test_support::SimDisk::new(),
+                )),
+                crate::fixtures::CLOCK,
+                true,
+            )
+            .unwrap();
+            assert_eq!(tracked_disk.with_spent_bitset(|b| b.len()), Some(0));
+
+            let b1 = make_block(1, genesis, 701, vec![op_true(5_000_000_000)], Vec::new());
+            let b2 = make_block(2, b1.header, 702, vec![op_true(5_000_000_000)], Vec::new());
+            let b3 = make_block(3, b2.header, 703, vec![op_true(5_000_000_000)], Vec::new());
+            for chain in [&mut untracked_mem, &mut untracked_disk, &mut tracked_disk] {
+                chain
+                    .extend(
+                        crate::fixtures::headers_batch(&[b1.header, b2.header, b3.header]),
+                        crate::fixtures::CLOCK,
+                    )
+                    .unwrap();
+                let c1 = decode_checked(chain, 1, &b1);
+                let c2 = decode_checked(chain, 2, &b2);
+                let c3 = decode_checked(chain, 3, &b3);
+                chain.connect_blocks(&c1, &[&c2, &c3]).unwrap();
+            }
+            assert_eq!(untracked_mem.with_spent_bitset(|b| b.len()), None);
+            assert_eq!(untracked_disk.with_spent_bitset(|b| b.len()), None);
+            assert_eq!(tracked_disk.with_spent_bitset(|b| b.len()), Some(3));
+
+            let expected_hints = tracked_disk.produce_hintsfile(3).unwrap();
+            assert_eq!(untracked_mem.produce_hintsfile(3).unwrap(), expected_hints);
+            assert_eq!(untracked_disk.produce_hintsfile(3).unwrap(), expected_hints);
+
+            let alt1 = make_block(1, genesis, 801, vec![op_true(5_000_000_000)], Vec::new());
+            let alt2 = make_block(
+                2,
+                alt1.header,
+                802,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            let alt3 = make_block(
+                3,
+                alt2.header,
+                803,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            let alt4 = make_block(
+                4,
+                alt3.header,
+                804,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+
+            *fail_undo.lock().unwrap() = Some((
+                crate::storage::FileId::UndoSegment(0),
+                crate::storage::Operation::Read,
+            ));
+            let reorg_to_genesis = untracked_disk
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&[
+                        alt1.header,
+                        alt2.header,
+                        alt3.header,
+                        alt4.header,
+                    ]),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(
+                reorg_to_genesis,
+                Some(super::Extended::Reorged {
+                    full: false,
+                    fork_height: 0,
+                })
+            );
+            assert_eq!(untracked_disk.connected_height(), 0);
+            assert_eq!(untracked_disk.with_spent_bitset(|b| b.len()), None);
+
+            *fail_undo.lock().unwrap() = None;
+            let ca1 = decode_checked(&untracked_disk, 1, &alt1);
+            let ca2 = decode_checked(&untracked_disk, 2, &alt2);
+            untracked_disk.connect_blocks(&ca1, &[&ca2]).unwrap();
+            untracked_disk.flush().unwrap();
+            let ca3 = decode_checked(&untracked_disk, 3, &alt3);
+            let ca4 = decode_checked(&untracked_disk, 4, &alt4);
+            untracked_disk.connect_blocks(&ca3, &[&ca4]).unwrap();
+            assert_eq!(untracked_disk.connected_height(), 4);
+            assert_eq!(untracked_disk.with_spent_bitset(|b| b.len()), None);
+
+            let fork3 = make_block(
+                3,
+                alt2.header,
+                903,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            let fork4 = make_block(
+                4,
+                fork3.header,
+                904,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+            let fork5 = make_block(
+                5,
+                fork4.header,
+                905,
+                vec![op_true(5_000_000_000)],
+                Vec::new(),
+            );
+
+            *fail_undo.lock().unwrap() = Some((
+                crate::storage::FileId::UndoSegment(0),
+                crate::storage::Operation::Read,
+            ));
+            let reorg_to_committed = untracked_disk
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&[fork3.header, fork4.header, fork5.header]),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(
+                reorg_to_committed,
+                Some(super::Extended::Reorged {
+                    full: false,
+                    fork_height: 2,
+                })
+            );
+            assert_eq!(untracked_disk.connected_height(), 2);
+            assert_eq!(untracked_disk.with_spent_bitset(|b| b.len()), None);
+
+            *fail_undo.lock().unwrap() = None;
+            let mut untracked_disk_reset =
+                super::Chain::open_with_storage_and_spent_bitset_tracking(
+                    network,
+                    Box::new(crate::storage::test_support::SharedSimStorage::new(
+                        crate::storage::test_support::SimDisk::new(),
+                    )),
+                    crate::fixtures::CLOCK,
+                    false,
+                )
+                .unwrap();
+            untracked_disk_reset
+                .extend(
+                    crate::fixtures::headers_batch(&[b1.header]),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let cr1 = decode_checked(&untracked_disk_reset, 1, &b1);
+            untracked_disk_reset.connect_blocks(&cr1, &[]).unwrap();
+            untracked_disk_reset.flush().unwrap();
+            untracked_disk_reset
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&[alt1.header, alt2.header]),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(untracked_disk_reset.connected_height(), 0);
+            assert_eq!(untracked_disk_reset.with_spent_bitset(|b| b.len()), None);
         }
 
         {
