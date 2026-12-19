@@ -11209,4 +11209,125 @@ mod tests {
             owner.shutdown().await.unwrap();
         });
     }
+
+    #[test]
+    fn async_pipeline_respects_nursery_budget_and_triggers_compaction_on_batched_sync() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let blocks = mine_regtest_chain(genesis, 1, 120, 905);
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.106:0")
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let dir = std::env::temp_dir().join(format!(
+                "elo-async-nursery-compaction-{}-{}",
+                std::process::id(),
+                addr.port()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+
+            let (owner, handle) = crate::chain_owner::ChainOwner::open_with_nursery_bytes(
+                network,
+                dir.clone(),
+                crate::fixtures::CLOCK,
+                std::num::NonZeroUsize::new(2048).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::ConnectOnly {
+                peers: vec![super::PeerTarget::Address(
+                    crate::net::PeerAddress::new(addr).unwrap(),
+                )],
+            };
+            let addrman =
+                crate::addrman::AddrMan::new([15u8; 32], network, LoopbackOctetGroup::distinct());
+            let mut handle_node = super::Node::new_with_handle(
+                handle.clone(),
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    addrman,
+                ),
+                DetRng(905),
+                &mode,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap();
+
+            let peer_blocks = blocks.clone();
+            let peer_task = tokio::spawn(async move {
+                let mut stream = handshake_v1_peer(listener, 3006).await;
+                let _ = read_until_command(&mut stream, crate::protocol::GETHEADERS).await;
+                let headers: Vec<_> = peer_blocks.iter().map(|b| b.header).collect();
+                write_v1_frame(
+                    &mut stream,
+                    network,
+                    crate::protocol::HEADERS,
+                    &encode_headers_payload(&headers),
+                )
+                .await
+                .unwrap();
+                let mut by_hash = std::collections::HashMap::with_capacity(peer_blocks.len());
+                for block in &peer_blocks {
+                    by_hash.insert(block.header.hash(), block);
+                }
+                let mut sent = 0usize;
+                while sent < peer_blocks.len() {
+                    let payload = read_until_command(&mut stream, crate::protocol::GETDATA).await;
+                    let mut slice = payload.as_slice();
+                    let count = usize::from(slice[0]);
+                    slice = &slice[1..];
+                    for _ in 0..count {
+                        let _inv_type = u32::from_le_bytes(slice[..4].try_into().unwrap());
+                        let mut hash_bytes = [0u8; 32];
+                        hash_bytes.copy_from_slice(&slice[4..36]);
+                        slice = &slice[36..];
+                        if let Some(block) = by_hash.get(&hash_bytes) {
+                            let mut raw = Vec::new();
+                            block.encode(&mut raw);
+                            write_v1_frame(&mut stream, network, crate::protocol::BLOCK, &raw)
+                                .await
+                                .unwrap();
+                            sent += 1;
+                        }
+                    }
+                }
+                stream
+            });
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            assert_eq!(
+                handle_node.drive_dials(&mut on_log).unwrap(),
+                super::DriveDialsOutcome::NoDrop
+            );
+
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            step_handle_node_until(&mut handle_node, deadline, |n| {
+                n.synced_connected_height == 120
+            })
+            .await;
+
+            let forest = handle.snapshot().forest();
+            assert!(forest.flushes_total > 0, "{forest:?}");
+            assert!(forest.flush_bytes_total > 0, "{forest:?}");
+            assert!(forest.compaction_bytes_total > 0, "{forest:?}");
+
+            handle_node.shutdown(None).await.unwrap();
+            let _ = peer_task.await.unwrap();
+            owner.shutdown().await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
 }
