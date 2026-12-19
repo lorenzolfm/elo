@@ -120,7 +120,6 @@ pub(crate) enum NodeConnectBlocksOutcome {
     BufferedInvalid {
         first: crate::utxo::ConnectedBlock,
         rest: Vec<crate::utxo::ConnectedBlock>,
-        culprit: crate::p2p_bounds::PeerId,
         error: crate::utxo::ConnectError,
         connected_height: usize,
         tip_height: usize,
@@ -1153,6 +1152,75 @@ impl ChainHandle {
     }
 }
 
+pub(crate) fn connect_window_blocks(
+    inner: &mut crate::chain::ChainInner,
+    first: &crate::block::CheckedBlock,
+    mut rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+) -> NodeConnectBlocksOutcome {
+    assert!(rest.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+    let height_before = inner.connected_height();
+    let mut connected = Vec::with_capacity(1 + rest.len());
+    let mut end = 1 + rest.len();
+    let mut failure = None;
+    {
+        let blocks: Vec<&crate::block::CheckedBlock> = std::iter::once(first)
+            .chain(rest.iter().map(|(block, _)| block))
+            .collect();
+        while connected.len() < end {
+            let start = connected.len();
+            match inner.connect_blocks_indexed_up_to_flush(blocks[start], &blocks[start + 1..end]) {
+                Ok((step_first, step_rest)) => {
+                    connected.push(step_first);
+                    connected.extend(step_rest);
+                    assert!(connected.len() <= end);
+                }
+                Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+                    return NodeConnectBlocksOutcome::Storage {
+                        error,
+                        connected_height: inner.connected_height(),
+                    };
+                }
+                Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+                    assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                    assert!(start + index < end);
+                    end = start + index;
+                    failure = Some(error);
+                }
+            }
+            assert_eq!(inner.connected_height(), height_before + connected.len());
+        }
+    }
+    assert_eq!(connected.len(), end);
+
+    let connected_height = inner.connected_height();
+    let tip_height = crate::chain::ChainAccess::tip(inner).height();
+    let mut connected = connected.into_iter();
+    match (connected.next(), failure) {
+        (Some(first), None) => NodeConnectBlocksOutcome::Connected {
+            first,
+            rest: connected.collect(),
+            connected_height,
+            tip_height,
+        },
+        (Some(first), Some(error)) => {
+            let unconnected_tail = rest.split_off(end);
+            NodeConnectBlocksOutcome::BufferedInvalid {
+                first,
+                rest: connected.collect(),
+                error,
+                connected_height,
+                tip_height,
+                unconnected_tail,
+            }
+        }
+        (None, Some(error)) => NodeConnectBlocksOutcome::OldestInvalid {
+            error,
+            unconnected: rest,
+        },
+        (None, None) => unreachable!("a batch with no failure connects its first block"),
+    }
+}
+
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut mempool: crate::mempool::Mempool,
@@ -1353,145 +1421,12 @@ fn owner_loop(
                 inner.publish_snapshot();
                 let _ = reply.send((reorg.reorgs, result));
             }
-            ChainCommand::NodeConnectBlocks {
-                first,
-                mut rest,
-                reply,
-            } => {
+            ChainCommand::NodeConnectBlocks { first, rest, reply } => {
                 #[cfg(test)]
                 if let Some(gate) = &connect_pause_gate {
                     gate.wait_if_paused_for_chain(&never_stopped);
                 }
-                let total_blocks = 1 + rest.len();
-                let mut connected_first: Option<crate::utxo::ConnectedBlock> = None;
-                let mut connected_rest = Vec::with_capacity(rest.len());
-                let mut offset = 0usize;
-                let outcome = loop {
-                    if offset == total_blocks {
-                        assert_eq!(connected_rest.len(), rest.len());
-                        break NodeConnectBlocksOutcome::Connected {
-                            first: connected_first.expect("first connected"),
-                            rest: connected_rest,
-                            connected_height: inner.connected_height(),
-                            tip_height: crate::chain::ChainAccess::tip(&inner).height(),
-                        };
-                    }
-                    let connected_before = inner.connected_height();
-                    let sub_first = if offset == 0 {
-                        first.as_ref()
-                    } else {
-                        &rest[offset - 1].0
-                    };
-                    let sub_rest_refs: Vec<&crate::block::CheckedBlock> =
-                        rest[offset..].iter().map(|(block, _)| block).collect();
-                    match inner.connect_blocks_indexed_up_to_flush(sub_first, &sub_rest_refs) {
-                        Ok((step_first, step_rest)) => {
-                            let step_count = 1 + step_rest.len();
-                            assert!(step_count <= 1 + sub_rest_refs.len());
-                            assert_eq!(inner.connected_height(), connected_before + step_count);
-                            if offset == 0 {
-                                assert!(connected_first.is_none());
-                                connected_first = Some(step_first);
-                                connected_rest.extend(step_rest);
-                            } else {
-                                connected_rest.push(step_first);
-                                connected_rest.extend(step_rest);
-                            }
-                            offset += step_count;
-                        }
-                        Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-                            break NodeConnectBlocksOutcome::Storage {
-                                error,
-                                connected_height: inner.connected_height(),
-                            };
-                        }
-                        Err(crate::chain::ConnectBlocksError::Block {
-                            index: local_failed,
-                            error,
-                        }) => {
-                            assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
-                            assert_eq!(inner.connected_height(), connected_before);
-                            let global_failed = offset + local_failed;
-                            if global_failed == 0 {
-                                assert!(connected_first.is_none());
-                                break NodeConnectBlocksOutcome::OldestInvalid {
-                                    error,
-                                    unconnected: rest,
-                                };
-                            }
-                            assert!(global_failed <= rest.len());
-                            let culprit = rest[global_failed - 1].1;
-                            if local_failed > 0 {
-                                let prefix_refs = &sub_rest_refs[..local_failed - 1];
-                                match crate::chain::ChainAccess::connect_blocks_indexed(
-                                    &mut inner,
-                                    sub_first,
-                                    prefix_refs,
-                                ) {
-                                    Ok((prefix_first, prefix_rest)) => {
-                                        assert_eq!(prefix_rest.len(), local_failed - 1);
-                                        if offset == 0 {
-                                            assert!(connected_first.is_none());
-                                            connected_first = Some(prefix_first);
-                                            connected_rest.extend(prefix_rest);
-                                        } else {
-                                            connected_rest.push(prefix_first);
-                                            connected_rest.extend(prefix_rest);
-                                        }
-                                    }
-                                    Err(crate::chain::ConnectBlocksError::Storage(
-                                        prefix_error,
-                                    )) => {
-                                        break NodeConnectBlocksOutcome::Storage {
-                                            error: prefix_error,
-                                            connected_height: inner.connected_height(),
-                                        };
-                                    }
-                                    Err(crate::chain::ConnectBlocksError::Block {
-                                        error: prefix_error,
-                                        ..
-                                    }) => {
-                                        assert!(!matches!(
-                                            prefix_error,
-                                            crate::utxo::ConnectError::Storage(_)
-                                        ));
-                                        assert_eq!(inner.connected_height(), connected_before);
-                                        if offset == 0 {
-                                            break NodeConnectBlocksOutcome::OldestInvalid {
-                                                error: prefix_error,
-                                                unconnected: rest,
-                                            };
-                                        }
-                                        let prefix_culprit = rest[offset - 1].1;
-                                        let unconnected_tail = rest.split_off(offset);
-                                        break NodeConnectBlocksOutcome::BufferedInvalid {
-                                            first: connected_first
-                                                .take()
-                                                .expect("prefix connected"),
-                                            rest: connected_rest,
-                                            culprit: prefix_culprit,
-                                            error: prefix_error,
-                                            connected_height: inner.connected_height(),
-                                            tip_height: crate::chain::ChainAccess::tip(&inner)
-                                                .height(),
-                                            unconnected_tail,
-                                        };
-                                    }
-                                }
-                            }
-                            let unconnected_tail = rest.split_off(global_failed);
-                            break NodeConnectBlocksOutcome::BufferedInvalid {
-                                first: connected_first.take().expect("first connected"),
-                                rest: connected_rest,
-                                culprit,
-                                error,
-                                connected_height: inner.connected_height(),
-                                tip_height: crate::chain::ChainAccess::tip(&inner).height(),
-                                unconnected_tail,
-                            };
-                        }
-                    }
-                };
+                let outcome = connect_window_blocks(&mut inner, &first, rest);
                 inner.publish_snapshot();
                 let _ = reply.send(outcome);
             }

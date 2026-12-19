@@ -468,7 +468,6 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     downloader: crate::block_download::BlockDownloader,
     window_positions: std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
     decode_pool: Option<crate::block_decode_pool::BlockDecodePool>,
-    decode_done_rx: Option<tokio::sync::mpsc::Receiver<crate::block_decode_pool::DecodeOutcome>>,
     in_flight_connect:
         Option<tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>>,
     pending_schedule: bool,
@@ -565,7 +564,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             downloader: crate::block_download::BlockDownloader::new(),
             window_positions: std::collections::BTreeMap::new(),
             decode_pool: None,
-            decode_done_rx: None,
             in_flight_connect: None,
             pending_schedule: false,
             #[cfg(test)]
@@ -666,17 +664,38 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.downloader.clear();
         self.window_positions.clear();
         self.pending_schedule = false;
-        if let Some(mut pool) = self.decode_pool.take() {
-            pool.shutdown();
+        self.decode_pool = None;
+    }
+
+    async fn drain_in_flight_connect(&mut self) -> Result<(), ShutdownError> {
+        let Some(in_flight) = self.in_flight_connect.take() else {
+            return Ok(());
+        };
+        self.downloader.clear();
+        let outcome = in_flight.await;
+        self.synced_connected_height = self.connected_height();
+        match outcome {
+            Ok(
+                crate::chain_owner::NodeConnectBlocksOutcome::Connected { .. }
+                | crate::chain_owner::NodeConnectBlocksOutcome::OldestInvalid { .. }
+                | crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid { .. },
+            ) => Ok(()),
+            Ok(crate::chain_owner::NodeConnectBlocksOutcome::Storage { error, .. }) => {
+                Err(ShutdownError::Storage(error))
+            }
+            Err(_) => Err(ShutdownError::ChainClosed),
         }
-        self.decode_done_rx = None;
+    }
+
+    async fn drain_connect_and_flush(&mut self) -> Result<(), ShutdownError> {
+        let connected = self.drain_in_flight_connect().await;
+        let flushed = self.flush().await;
+        connected.and(flushed)
     }
 
     pub async fn drain_background(&mut self) {
         self.abort_all_tasks();
-        if let Some(in_flight) = self.in_flight_connect.take() {
-            let _ = in_flight.await;
-        }
+        let _ = self.drain_in_flight_connect().await;
         if let Some(handle) = self.in_flight_addrman_save.take() {
             let _ = handle.await;
         }
@@ -691,8 +710,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 
     pub async fn drain_and_flush(&mut self) -> Result<(), ShutdownError> {
+        self.abort_all_tasks();
+        let flushed = self.drain_connect_and_flush().await;
         self.drain_background().await;
-        self.flush().await
+        flushed
     }
 
     pub async fn shutdown(
@@ -718,10 +739,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .filter_map(|session| session.meta.address.net_socket_addr())
             .collect();
         self.abort_all_tasks();
-        if let Some(in_flight) = self.in_flight_connect.take() {
-            let _ = in_flight.await;
-        }
-        if let Err(error) = self.flush().await {
+        if let Err(error) = self.drain_connect_and_flush().await {
             if let Some(handle) = self.in_flight_addrman_save.take() {
                 let _ = handle.await;
             }
@@ -780,13 +798,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     fn ensure_decode_pool(&mut self) -> Result<(), String> {
         if self.decode_pool.is_none() {
             match crate::block_decode_pool::BlockDecodePool::spawn_default() {
-                Ok((pool, rx)) => {
+                Ok(pool) => {
                     #[cfg(test)]
                     if let Some(gate) = self.decode_pause_gate.clone() {
                         pool.set_pause_gate(Some(gate));
                     }
                     self.decode_pool = Some(pool);
-                    self.decode_done_rx = Some(rx);
                 }
                 Err(error) => return Err(format!("block decode pool: {error}")),
             }
@@ -814,7 +831,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 &mut self.inbox_rx,
                 &mut self.in_flight_addrman_save,
                 &mut self.in_flight_connect,
-                &mut self.decode_done_rx,
+                &mut self.decode_pool,
                 next_wake,
             )
             .await;
@@ -1783,10 +1800,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     }
 
     async fn restart_chain_below_work_min(&mut self) -> Result<(), RunStop> {
-        if let Some(in_flight) = self.in_flight_connect.take() {
-            let _ = in_flight.await;
-            self.downloader.clear();
-        }
+        assert!(self.in_flight_connect.is_none());
         match self.chain.restart_if_below(self.work_min).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(RunStop::Storage(format!("storage: {error}"))),
@@ -1833,14 +1847,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
     async fn handle_decode_outcome(
         &mut self,
-        outcome: crate::block_decode_pool::DecodeOutcome,
+        decoded: Result<
+            crate::block_decode_pool::DecodeOutcome,
+            crate::block_decode_pool::DecodePanicked,
+        >,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let Some(pool) = self.decode_pool.as_mut() else {
-            return Ok(());
-        };
-        pool.complete_accounting(outcome.bytes);
-
+        let outcome = decoded.map_err(|crate::block_decode_pool::DecodePanicked| {
+            RunStop::Fatal("block decode worker panicked".to_string())
+        })?;
         match outcome.result {
             Ok(checked) => {
                 let buffered = self.downloader.buffer_checked_block(
@@ -1956,13 +1971,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid {
                 first,
                 rest,
-                culprit,
                 error,
                 connected_height,
                 tip_height,
                 unconnected_tail,
             } => {
-                let prefix = self.downloader.finish_connect_buffered_invalid(
+                let (prefix, culprit) = self.downloader.finish_connect_buffered_invalid(
                     first,
                     rest,
                     connected_height,
@@ -2036,13 +2050,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     self.handle_connect_outcome(outcome, on_log).await?;
                     continue;
                 }
-                if let Some(rx) = self.decode_done_rx.as_mut()
-                    && let Some(outcome) = rx.recv().await
-                {
-                    self.handle_decode_outcome(outcome, on_log).await?;
-                } else {
-                    break;
-                }
+                let pool = self.decode_pool.as_mut().expect("pool has in-flight jobs");
+                let outcome = pool.next_outcome().await;
+                self.handle_decode_outcome(outcome, on_log).await?;
             }
         }
         Ok(())
@@ -2200,8 +2210,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                         let job_bytes = message.payload().len();
                                         let is_oldest = position.height().get()
                                             == self.synced_connected_height + 1;
-                                        let buffered_bytes =
-                                            self.downloader.buffered_and_connecting_bytes();
                                         let pool = self
                                             .decode_pool
                                             .as_mut()
@@ -2214,44 +2222,29 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                             bytes: job_bytes,
                                             priority: is_oldest,
                                         };
-                                        match pool.try_submit(job, buffered_bytes) {
+                                        match pool.try_submit(job) {
                                             Ok(()) => {
-                                                let priority_confirmed =
-                                                    self.downloader.begin_validation(
-                                                        peer_id,
-                                                        position,
-                                                        now,
-                                                        self.synced_connected_height,
-                                                    );
-                                                assert_eq!(priority_confirmed, is_oldest);
-                                                drop(permit.take());
-                                                Ok((
-                                                    PeerSync::Synced(state),
-                                                    PeerMessageOutcome::BlockQueued,
-                                                ))
+                                                self.downloader.begin_validation(
+                                                    peer_id,
+                                                    position,
+                                                    now,
+                                                    self.synced_connected_height,
+                                                );
                                             }
-                                            Err(
-                                                crate::block_decode_pool::DecodeSubmitError::Full,
-                                            ) => {
+                                            Err(crate::block_decode_pool::DecodeQueueFull) => {
                                                 self.downloader.shed_in_flight(
                                                     peer_id,
                                                     position,
                                                     now,
                                                     self.synced_connected_height,
                                                 );
-                                                drop(permit.take());
-                                                Ok((
-                                                    PeerSync::Synced(state),
-                                                    PeerMessageOutcome::BlockQueued,
-                                                ))
-                                            }
-                                            Err(
-                                                crate::block_decode_pool::DecodeSubmitError::Stopped,
-                                            ) => {
-                                                drop(permit.take());
-                                                Err(crate::net::RunError::ChainClosed)
                                             }
                                         }
+                                        drop(permit.take());
+                                        Ok((
+                                            PeerSync::Synced(state),
+                                            PeerMessageOutcome::BlockQueued,
+                                        ))
                                     }
                                 }
                             }
@@ -3058,7 +3051,14 @@ enum OwnerLoopEvent {
             tokio::sync::oneshot::error::RecvError,
         >,
     ),
-    BlockDecoded(Box<crate::block_decode_pool::DecodeOutcome>),
+    BlockDecoded(
+        Box<
+            Result<
+                crate::block_decode_pool::DecodeOutcome,
+                crate::block_decode_pool::DecodePanicked,
+            >,
+        >,
+    ),
     Inbox(Box<crate::net::ConnToOwner>),
     Timer,
 }
@@ -3077,7 +3077,7 @@ async fn next_owner_event(
     in_flight_connect: &mut Option<
         tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>,
     >,
-    decode_done: &mut Option<tokio::sync::mpsc::Receiver<crate::block_decode_pool::DecodeOutcome>>,
+    decode_pool: &mut Option<crate::block_decode_pool::BlockDecodePool>,
     next_wake: tokio::time::Instant,
 ) -> OwnerLoopEvent {
     let mut recv = std::pin::pin!(inbox.recv());
@@ -3097,8 +3097,8 @@ async fn next_owner_event(
             let _ = in_flight_connect.take();
             return std::task::Poll::Ready(OwnerLoopEvent::BlocksConnected(result));
         }
-        if let Some(rx) = decode_done.as_mut()
-            && let std::task::Poll::Ready(Some(outcome)) = rx.poll_recv(context)
+        if let Some(pool) = decode_pool.as_mut()
+            && let std::task::Poll::Ready(outcome) = pool.poll_outcome(context)
         {
             return std::task::Poll::Ready(OwnerLoopEvent::BlockDecoded(Box::new(outcome)));
         }
@@ -3946,7 +3946,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
-                    &mut node.decode_done_rx,
+                    &mut node.decode_pool,
                     wake,
                 )
                 .await;
@@ -4074,7 +4074,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
-                    &mut node.decode_done_rx,
+                    &mut node.decode_pool,
                     wake,
                 )
                 .await;
@@ -4207,7 +4207,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
-                    &mut node.decode_done_rx,
+                    &mut node.decode_pool,
                     wake,
                 )
                 .await;
@@ -4329,7 +4329,7 @@ mod tests {
                     &mut node2.inbox_rx,
                     &mut node2.in_flight_addrman_save,
                     &mut node2.in_flight_connect,
-                    &mut node2.decode_done_rx,
+                    &mut node2.decode_pool,
                     wake,
                 )
                 .await;
@@ -4432,7 +4432,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
-                    &mut node.decode_done_rx,
+                    &mut node.decode_pool,
                     wake,
                 )
                 .await;
@@ -9074,6 +9074,66 @@ mod tests {
     }
 
     #[test]
+    fn decode_panic_is_fatal_and_a_drained_connect_reports_its_storage_error() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = super::Node::new_with_handle(
+                chain.handle.clone(),
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new([57; 32], network, LoopbackOctetGroup::distinct()),
+                ),
+                DetRng(570),
+                &mode,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap();
+
+            let stop = node
+                .handle_decode_outcome(
+                    Err(crate::block_decode_pool::DecodePanicked),
+                    &mut |_: &crate::logging::Event<'_>| Ok(()),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                stop,
+                super::RunStop::Fatal(message) if message == "block decode worker panicked"
+            ));
+
+            let (reply, in_flight) = tokio::sync::oneshot::channel();
+            let sent = reply.send(crate::chain_owner::NodeConnectBlocksOutcome::Storage {
+                error: crate::storage::StorageError::from_io(
+                    crate::storage::FileId::Superblock,
+                    crate::storage::Operation::Write,
+                    &std::io::Error::other("io"),
+                ),
+                connected_height: 0,
+            });
+            assert!(sent.is_ok());
+            node.in_flight_connect = Some(in_flight);
+            assert!(matches!(
+                node.drain_and_flush().await,
+                Err(super::ShutdownError::Storage(_))
+            ));
+            assert!(node.in_flight_connect.is_none());
+            node.drain_and_flush().await.unwrap();
+        });
+    }
+
+    #[test]
     fn run_errors_count_each_disconnect_once_and_separate_block_timeouts_from_protocol_errors() {
         let chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
         let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
@@ -9491,7 +9551,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
-                    &mut node.decode_done_rx,
+                    &mut node.decode_pool,
                     next_wake,
                 )
                 .await
@@ -10394,7 +10454,7 @@ mod tests {
                 &mut node.inbox_rx,
                 &mut node.in_flight_addrman_save,
                 &mut node.in_flight_connect,
-                &mut node.decode_done_rx,
+                &mut node.decode_pool,
                 wake,
             )
             .await;

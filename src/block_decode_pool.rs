@@ -7,21 +7,24 @@ pub(crate) const DECODE_QUEUE_BYTES_MAX: usize = 32 * 1024 * 1024;
 pub(crate) const DECODE_QUEUE_HIGH_WATER_BYTES: usize =
     DECODE_QUEUE_BYTES_MAX - crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
 
+pub(crate) const DECODE_QUEUE_HIGH_WATER_BLOCKS: usize = DECODE_QUEUE_BLOCKS_MAX - 1;
+
 const _: () = assert!(DECODE_WORKERS_MAX >= 1);
 const _: () = assert!(DECODE_QUEUE_BLOCKS_MAX >= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
 const _: () =
     assert!(DECODE_QUEUE_BYTES_MAX >= 2 * (crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize));
 const _: () = assert!(DECODE_QUEUE_HIGH_WATER_BYTES < DECODE_QUEUE_BYTES_MAX);
+const _: () = assert!(DECODE_QUEUE_HIGH_WATER_BLOCKS >= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
 const _: () = assert!(
-    DECODE_QUEUE_BYTES_MAX + crate::p2p_bounds::OUT_OF_ORDER_BUFFER_BYTES_MAX
+    DECODE_QUEUE_BYTES_MAX + crate::block_download::WINDOW_BLOCK_BYTES_MAX
         <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DecodeSubmitError {
-    Full,
-    Stopped,
-}
+pub(crate) struct DecodeQueueFull;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodePanicked;
 
 pub(crate) struct DecodeJob {
     pub(crate) peer_id: crate::p2p_bounds::PeerId,
@@ -36,8 +39,12 @@ pub(crate) struct DecodeJob {
 pub(crate) struct DecodeOutcome {
     pub(crate) peer_id: crate::p2p_bounds::PeerId,
     pub(crate) position: crate::chain::BlockPosition,
-    pub(crate) bytes: usize,
     pub(crate) result: Result<crate::block::CheckedBlock, crate::net_processing::PeerError>,
+}
+
+struct CompletedJob {
+    bytes: usize,
+    outcome: Result<DecodeOutcome, DecodePanicked>,
 }
 
 #[cfg(test)]
@@ -123,47 +130,46 @@ impl DecodePauseGate {
     }
 }
 
-struct DecodeQueueState {
-    queue: std::collections::VecDeque<DecodeJob>,
-    stopped: bool,
-    panicked: bool,
-}
-
 struct SharedDecodePool {
-    state: std::sync::Mutex<DecodeQueueState>,
+    queue: std::sync::Mutex<std::collections::VecDeque<DecodeJob>>,
     worker_cv: std::sync::Condvar,
-    stopped_flag: std::sync::atomic::AtomicBool,
-    outcome_tx: tokio::sync::mpsc::Sender<DecodeOutcome>,
+    stopped: std::sync::atomic::AtomicBool,
+    completed_tx: tokio::sync::mpsc::Sender<CompletedJob>,
     #[cfg(test)]
     pause_gate: std::sync::Mutex<Option<DecodePauseGate>>,
 }
 
-struct WorkerPanicGuard<'a> {
-    shared: &'a SharedDecodePool,
-    armed: bool,
-}
+impl SharedDecodePool {
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, std::collections::VecDeque<DecodeJob>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
-impl Drop for WorkerPanicGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut state = lock_queue(&self.shared.state);
-            state.panicked = true;
-            state.stopped = true;
-            state.queue.clear();
-            self.shared
-                .stopped_flag
-                .store(true, std::sync::atomic::Ordering::Release);
-            self.shared.worker_cv.notify_all();
+    fn next_job(&self) -> Option<DecodeJob> {
+        let mut queue = self.lock_queue();
+        loop {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
+            }
+            assert!(queue.len() <= DECODE_QUEUE_BLOCKS_MAX);
+            if let Some(job) = queue.pop_front() {
+                return Some(job);
+            }
+            queue = self
+                .worker_cv
+                .wait(queue)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
-}
 
-fn lock_queue(
-    mutex: &std::sync::Mutex<DecodeQueueState>,
-) -> std::sync::MutexGuard<'_, DecodeQueueState> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    #[cfg(test)]
+    fn pause_gate(&self) -> Option<DecodePauseGate> {
+        self.pause_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 fn default_worker_count() -> usize {
@@ -196,58 +202,26 @@ fn decode_and_check_job(job: DecodeJob) -> DecodeOutcome {
     DecodeOutcome {
         peer_id: job.peer_id,
         position,
-        bytes: job.bytes,
         result,
     }
 }
 
-fn worker_loop(shared: std::sync::Arc<SharedDecodePool>) {
-    let mut guard = WorkerPanicGuard {
-        shared: &shared,
-        armed: true,
-    };
-    loop {
-        let job = {
-            let mut state = lock_queue(&shared.state);
-            loop {
-                if state.stopped {
-                    guard.armed = false;
-                    return;
-                }
-                if let Some(job) = state.queue.pop_front() {
-                    break job;
-                }
-                state = shared
-                    .worker_cv
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        };
+fn worker_loop(shared: &SharedDecodePool) {
+    while let Some(job) = shared.next_job() {
         #[cfg(test)]
-        {
-            let gate = shared
-                .pause_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(gate) = gate {
-                gate.wait_if_paused(&shared.stopped_flag);
-            }
+        if let Some(gate) = shared.pause_gate() {
+            gate.wait_if_paused(&shared.stopped);
         }
-        if shared
-            .stopped_flag
-            .load(std::sync::atomic::Ordering::Acquire)
+        let bytes = job.bytes;
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode_and_check_job(job)))
+                .map_err(|_| DecodePanicked);
+        match shared
+            .completed_tx
+            .try_send(CompletedJob { bytes, outcome })
         {
-            guard.armed = false;
-            return;
-        }
-        let outcome = decode_and_check_job(job);
-        match shared.outcome_tx.try_send(outcome) {
             Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                guard.armed = false;
-                return;
-            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 unreachable!("decode outcome channel capacity covers all in-flight jobs");
             }
@@ -257,37 +231,34 @@ fn worker_loop(shared: std::sync::Arc<SharedDecodePool>) {
 
 pub(crate) struct BlockDecodePool {
     shared: std::sync::Arc<SharedDecodePool>,
+    completed_rx: tokio::sync::mpsc::Receiver<CompletedJob>,
     workers: Vec<std::thread::JoinHandle<()>>,
     in_flight_jobs: usize,
     in_flight_bytes: usize,
 }
 
 impl BlockDecodePool {
-    pub(crate) fn spawn_default()
-    -> Result<(Self, tokio::sync::mpsc::Receiver<DecodeOutcome>), std::io::Error> {
+    pub(crate) fn spawn_default() -> Result<Self, std::io::Error> {
         Self::spawn(default_worker_count())
     }
 
-    pub(crate) fn spawn(
-        worker_count: usize,
-    ) -> Result<(Self, tokio::sync::mpsc::Receiver<DecodeOutcome>), std::io::Error> {
+    pub(crate) fn spawn(worker_count: usize) -> Result<Self, std::io::Error> {
         assert!(worker_count >= 1);
         assert!(worker_count <= DECODE_WORKERS_MAX);
-        let (outcome_tx, outcome_rx) = tokio::sync::mpsc::channel(DECODE_QUEUE_BLOCKS_MAX);
+        let (completed_tx, completed_rx) = tokio::sync::mpsc::channel(DECODE_QUEUE_BLOCKS_MAX);
         let shared = std::sync::Arc::new(SharedDecodePool {
-            state: std::sync::Mutex::new(DecodeQueueState {
-                queue: std::collections::VecDeque::with_capacity(DECODE_QUEUE_BLOCKS_MAX),
-                stopped: false,
-                panicked: false,
-            }),
+            queue: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                DECODE_QUEUE_BLOCKS_MAX,
+            )),
             worker_cv: std::sync::Condvar::new(),
-            stopped_flag: std::sync::atomic::AtomicBool::new(false),
-            outcome_tx,
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            completed_tx,
             #[cfg(test)]
             pause_gate: std::sync::Mutex::new(None),
         });
         let mut pool = Self {
             shared,
+            completed_rx,
             workers: Vec::with_capacity(worker_count),
             in_flight_jobs: 0,
             in_flight_bytes: 0,
@@ -296,11 +267,11 @@ impl BlockDecodePool {
             let shared = std::sync::Arc::clone(&pool.shared);
             let handle = std::thread::Builder::new()
                 .name(format!("block-decode-{index}"))
-                .spawn(move || worker_loop(shared))?;
+                .spawn(move || worker_loop(&shared))?;
             pool.workers.push(handle);
         }
         assert_eq!(pool.workers.len(), worker_count);
-        Ok((pool, outcome_rx))
+        Ok(pool)
     }
 
     #[cfg(test)]
@@ -314,65 +285,61 @@ impl BlockDecodePool {
         self.in_flight_bytes
     }
 
-    pub(crate) fn try_submit(
-        &mut self,
-        job: DecodeJob,
-        downloader_buffered_bytes: usize,
-    ) -> Result<(), DecodeSubmitError> {
+    pub(crate) fn try_submit(&mut self, job: DecodeJob) -> Result<(), DecodeQueueFull> {
         assert!(self.in_flight_jobs <= DECODE_QUEUE_BLOCKS_MAX);
         assert!(self.in_flight_bytes <= DECODE_QUEUE_BYTES_MAX);
-        assert!(job.bytes <= crate::p2p_bounds::RECEIVE_BUFFER_BYTES_MAX);
+        assert!(job.bytes <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
 
-        if self.in_flight_jobs >= DECODE_QUEUE_BLOCKS_MAX {
-            return Err(DecodeSubmitError::Full);
-        }
-        let byte_limit = if job.priority {
-            DECODE_QUEUE_BYTES_MAX
+        let (jobs_limit, bytes_limit) = if job.priority {
+            (DECODE_QUEUE_BLOCKS_MAX, DECODE_QUEUE_BYTES_MAX)
         } else {
-            DECODE_QUEUE_HIGH_WATER_BYTES
+            (
+                DECODE_QUEUE_HIGH_WATER_BLOCKS,
+                DECODE_QUEUE_HIGH_WATER_BYTES,
+            )
         };
-        let Some(next_bytes) = self.in_flight_bytes.checked_add(job.bytes) else {
-            return Err(DecodeSubmitError::Full);
-        };
-        if next_bytes > byte_limit {
-            return Err(DecodeSubmitError::Full);
-        }
-        let combined_fits = next_bytes
-            .checked_add(downloader_buffered_bytes)
-            .is_some_and(|total| total <= crate::p2p_bounds::GLOBAL_MEMORY_BYTES_MAX);
-        if !combined_fits {
-            return Err(DecodeSubmitError::Full);
+        let jobs_next = self.in_flight_jobs + 1;
+        let bytes_next = self.in_flight_bytes + job.bytes;
+        if jobs_next > jobs_limit || bytes_next > bytes_limit {
+            return Err(DecodeQueueFull);
         }
 
-        let priority = job.priority;
         {
-            let mut state = lock_queue(&self.shared.state);
-            if state.stopped {
-                return Err(DecodeSubmitError::Stopped);
-            }
-            assert!(state.queue.len() < DECODE_QUEUE_BLOCKS_MAX);
-            if priority {
-                state.queue.push_front(job);
+            let mut queue = self.shared.lock_queue();
+            assert!(queue.len() < DECODE_QUEUE_BLOCKS_MAX);
+            if job.priority {
+                queue.push_front(job);
             } else {
-                state.queue.push_back(job);
+                queue.push_back(job);
             }
         }
-        self.in_flight_jobs += 1;
-        self.in_flight_bytes = next_bytes;
-        assert!(self.in_flight_jobs <= DECODE_QUEUE_BLOCKS_MAX);
-        assert!(self.in_flight_bytes <= DECODE_QUEUE_BYTES_MAX);
+        self.in_flight_jobs = jobs_next;
+        self.in_flight_bytes = bytes_next;
         self.shared.worker_cv.notify_one();
         Ok(())
     }
 
-    pub(crate) fn complete_accounting(&mut self, bytes: usize) {
+    pub(crate) fn poll_outcome(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<DecodeOutcome, DecodePanicked>> {
+        let std::task::Poll::Ready(received) = self.completed_rx.poll_recv(context) else {
+            return std::task::Poll::Pending;
+        };
+        let completed = received.expect("pool holds a completed job sender");
         assert!(self.in_flight_jobs >= 1);
-        assert!(self.in_flight_bytes >= bytes);
+        assert!(self.in_flight_bytes >= completed.bytes);
         self.in_flight_jobs -= 1;
-        self.in_flight_bytes -= bytes;
+        self.in_flight_bytes -= completed.bytes;
         if self.in_flight_jobs == 0 {
             assert_eq!(self.in_flight_bytes, 0);
         }
+        std::task::Poll::Ready(completed.outcome)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn next_outcome(&mut self) -> Result<DecodeOutcome, DecodePanicked> {
+        std::future::poll_fn(|context| self.poll_outcome(context)).await
     }
 
     #[cfg(test)]
@@ -383,27 +350,20 @@ impl BlockDecodePool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = gate;
     }
+}
 
-    pub(crate) fn shutdown(&mut self) {
+impl Drop for BlockDecodePool {
+    fn drop(&mut self) {
         {
-            let mut state = lock_queue(&self.shared.state);
-            state.stopped = true;
-            state.queue.clear();
+            let mut queue = self.shared.lock_queue();
+            queue.clear();
+            self.shared
+                .stopped
+                .store(true, std::sync::atomic::Ordering::Release);
         }
-        self.shared
-            .stopped_flag
-            .store(true, std::sync::atomic::Ordering::Release);
         #[cfg(test)]
-        {
-            let gate = self
-                .shared
-                .pause_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            if let Some(gate) = gate {
-                gate.release();
-            }
+        if let Some(gate) = self.shared.pause_gate() {
+            gate.release();
         }
         self.shared.worker_cv.notify_all();
         for handle in self.workers.drain(..) {
@@ -413,14 +373,6 @@ impl BlockDecodePool {
                 "block decode worker thread panicked"
             );
         }
-        self.in_flight_jobs = 0;
-        self.in_flight_bytes = 0;
-    }
-}
-
-impl Drop for BlockDecodePool {
-    fn drop(&mut self) {
-        self.shutdown();
     }
 }
 
@@ -520,9 +472,9 @@ mod tests {
             )
             .unwrap();
 
-        let (mut pool, mut rx) = super::BlockDecodePool::spawn(2).unwrap();
+        let mut pool = super::BlockDecodePool::spawn(2).unwrap();
         let valid_job = make_job(&chain, 1, &b1, crate::p2p_bounds::PeerId::new(1), 512, true);
-        pool.try_submit(valid_job, 0).unwrap();
+        pool.try_submit(valid_job).unwrap();
 
         let tx = b2.transactions.as_ref().unwrap().first.clone();
         b2.transactions.as_mut().unwrap().rest.push(tx);
@@ -534,7 +486,7 @@ mod tests {
             512,
             false,
         );
-        pool.try_submit(mutated_job, 0).unwrap();
+        pool.try_submit(mutated_job).unwrap();
         assert_eq!(pool.in_flight_jobs(), 2);
         assert_eq!(pool.in_flight_bytes(), 1024);
 
@@ -543,14 +495,11 @@ mod tests {
             .build()
             .unwrap();
         let mut outcomes = rt.block_on(async {
-            let first = rx.recv().await.unwrap();
-            let second = rx.recv().await.unwrap();
+            let first = pool.next_outcome().await.unwrap();
+            let second = pool.next_outcome().await.unwrap();
             vec![first, second]
         });
         outcomes.sort_by_key(|outcome| outcome.position.height().get());
-        for outcome in &outcomes {
-            pool.complete_accounting(outcome.bytes);
-        }
         assert_eq!(pool.in_flight_jobs(), 0);
         assert_eq!(pool.in_flight_bytes(), 0);
         assert!(outcomes[0].result.is_ok());
@@ -558,7 +507,76 @@ mod tests {
             outcomes[1].result,
             Err(crate::net_processing::PeerError::BlockMutation(_))
         ));
-        pool.shutdown();
+    }
+
+    #[test]
+    fn decode_pool_reports_a_panicked_job_and_keeps_serving() {
+        let network = crate::chainparams::Network::Regtest;
+        let b1 = regtest_block_at(1, network.genesis(), 1);
+        let mut chain = crate::chain::Chain::new(network);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[b1.header]),
+                u64::from(b1.header.time) + 10,
+            )
+            .unwrap();
+
+        let mut pool = super::BlockDecodePool::spawn(1).unwrap();
+        let peer_id = crate::p2p_bounds::PeerId::new(1);
+        let mut broken = make_job(&chain, 1, &b1, peer_id, 512, true);
+        broken.rest_offset = broken.message.payload().len() + 1;
+        pool.try_submit(broken).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            assert_eq!(
+                pool.next_outcome().await.unwrap_err(),
+                super::DecodePanicked
+            );
+            assert_eq!(pool.in_flight_jobs(), 0);
+            assert_eq!(pool.in_flight_bytes(), 0);
+
+            pool.try_submit(make_job(&chain, 1, &b1, peer_id, 512, true))
+                .unwrap();
+            let outcome = pool.next_outcome().await.unwrap();
+            assert_eq!(outcome.peer_id, peer_id);
+            assert!(outcome.result.is_ok());
+        });
+    }
+
+    #[test]
+    fn decode_pool_reserves_one_job_for_priority() {
+        let network = crate::chainparams::Network::Regtest;
+        let b1 = regtest_block_at(1, network.genesis(), 1);
+        let mut chain = crate::chain::Chain::new(network);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[b1.header]),
+                u64::from(b1.header.time) + 10,
+            )
+            .unwrap();
+
+        let mut pool = super::BlockDecodePool::spawn(1).unwrap();
+        pool.set_pause_gate(Some(super::DecodePauseGate::new_paused()));
+        let peer_id = crate::p2p_bounds::PeerId::new(1);
+        for _ in 0..super::DECODE_QUEUE_HIGH_WATER_BLOCKS {
+            pool.try_submit(make_job(&chain, 1, &b1, peer_id, 512, false))
+                .unwrap();
+        }
+        assert_eq!(
+            pool.try_submit(make_job(&chain, 1, &b1, peer_id, 512, false)),
+            Err(super::DecodeQueueFull)
+        );
+        pool.try_submit(make_job(&chain, 1, &b1, peer_id, 512, true))
+            .unwrap();
+        assert_eq!(pool.in_flight_jobs(), super::DECODE_QUEUE_BLOCKS_MAX);
+        assert_eq!(
+            pool.try_submit(make_job(&chain, 1, &b1, peer_id, 512, true)),
+            Err(super::DecodeQueueFull)
+        );
     }
 
     #[test]
@@ -575,9 +593,9 @@ mod tests {
             )
             .unwrap();
 
-        let (mut pool, mut rx) = super::BlockDecodePool::spawn(1).unwrap();
+        let mut pool = super::BlockDecodePool::spawn(1).unwrap();
         let gate = super::DecodePauseGate::new_paused();
-        pool.set_pause_gate(Some(gate.clone()));
+        pool.set_pause_gate(Some(gate));
 
         let chunk = crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize;
         let count = super::DECODE_QUEUE_HIGH_WATER_BYTES / chunk;
@@ -590,7 +608,7 @@ mod tests {
                 chunk,
                 false,
             );
-            pool.try_submit(job, 0).unwrap();
+            pool.try_submit(job).unwrap();
         }
         let overflow_non_priority = make_job(
             &chain,
@@ -601,8 +619,8 @@ mod tests {
             false,
         );
         assert_eq!(
-            pool.try_submit(overflow_non_priority, 0),
-            Err(super::DecodeSubmitError::Full)
+            pool.try_submit(overflow_non_priority),
+            Err(super::DecodeQueueFull)
         );
 
         let priority_job = make_job(
@@ -613,11 +631,7 @@ mod tests {
             chunk,
             true,
         );
-        pool.try_submit(priority_job, 0).unwrap();
+        pool.try_submit(priority_job).unwrap();
         assert!(pool.in_flight_bytes() <= super::DECODE_QUEUE_BYTES_MAX);
-
-        gate.release();
-        pool.shutdown();
-        while rx.try_recv().is_ok() {}
     }
 }

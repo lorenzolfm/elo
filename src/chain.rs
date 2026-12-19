@@ -484,17 +484,6 @@ pub(crate) trait ChainAccess {
         ),
         crate::utxo::ConnectError,
     >;
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    >;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1489,6 +1478,14 @@ impl Chain {
         self.inner.borrow_mut().connect_blocks_indexed(first, rest)
     }
 
+    pub(crate) fn connect_window_blocks(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    ) -> crate::chain_owner::NodeConnectBlocksOutcome {
+        crate::chain_owner::connect_window_blocks(&mut self.inner.borrow_mut(), first, rest)
+    }
+
     pub fn tip(&self) -> Tip {
         self.inner.borrow().tip()
     }
@@ -1602,20 +1599,6 @@ impl ChainAccess for Chain {
     > {
         Chain::connect_blocks(self, first, rest)
     }
-
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
-        Chain::connect_blocks_indexed(self, first, rest)
-    }
 }
 
 impl ChainAccess for ChainInner {
@@ -1716,20 +1699,6 @@ impl ChainAccess for ChainInner {
         crate::utxo::ConnectError,
     > {
         ChainInner::connect_blocks(self, first, rest)
-    }
-
-    fn connect_blocks_indexed(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
-        ChainInner::connect_blocks_indexed(self, first, rest)
     }
 }
 
@@ -4212,6 +4181,7 @@ impl ChainInner {
             .map_err(ConnectBlocksError::into_connect_error)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks_indexed(
         &mut self,
         first: &crate::block::CheckedBlock,
