@@ -968,7 +968,7 @@ impl SpentBitset {
         }
         self.unspent_count += 1;
         assert!(self.unspent_count <= self.len);
-        assert!(!self.is_spent(index));
+        debug_assert!(!self.is_spent(index));
     }
 
     pub(crate) fn mark_spent(&mut self, out_num: crate::utxo_forest::OutNum) {
@@ -989,7 +989,7 @@ impl SpentBitset {
         }
         assert!(self.unspent_count >= 1);
         self.unspent_count -= 1;
-        assert!(self.is_spent(index));
+        debug_assert!(self.is_spent(index));
     }
 
     pub(crate) fn connect_block(
@@ -1002,10 +1002,42 @@ impl SpentBitset {
         assert_eq!(first_out_num, self.len);
         let next_len = block.end_out_num();
         self.len = next_len;
-        for out_num in unspent_new {
-            assert!(out_num.get() >= first_out_num);
-            assert!(out_num.get() < self.len);
-            self.mark_unspent(out_num);
+        let mut iter = unspent_new.into_iter().peekable();
+        while let Some(first_in_page) = iter.next() {
+            let index = first_in_page.get();
+            assert!(index >= first_out_num);
+            assert!(index < self.len);
+            let page_index = index / SPENT_BITSET_PAGE_BITS_U64;
+            let local_bit = usize::try_from(index % SPENT_BITSET_PAGE_BITS_U64)
+                .expect("remainder fits in usize");
+            let page = match self.pages.entry(page_index) {
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    let page = entry.into_mut();
+                    page.mark_unspent(local_bit);
+                    page.as_mut()
+                }
+                std::collections::btree_map::Entry::Vacant(entry) => entry
+                    .insert(BitsetPage::with_single_unspent(local_bit))
+                    .as_mut(),
+            };
+            debug_assert!(!page.is_spent(local_bit));
+            self.unspent_count += 1;
+            assert!(self.unspent_count <= self.len);
+            while let Some(&next_out) = iter.peek() {
+                let next_index = next_out.get();
+                if next_index / SPENT_BITSET_PAGE_BITS_U64 != page_index {
+                    break;
+                }
+                let _ = iter.next();
+                assert!(next_index >= first_out_num);
+                assert!(next_index < self.len);
+                let next_local_bit = usize::try_from(next_index % SPENT_BITSET_PAGE_BITS_U64)
+                    .expect("remainder fits in usize");
+                page.mark_unspent(next_local_bit);
+                debug_assert!(!page.is_spent(next_local_bit));
+                self.unspent_count += 1;
+                assert!(self.unspent_count <= self.len);
+            }
         }
         for out_num in spent_prior {
             assert!(out_num.get() < first_out_num);
@@ -4284,5 +4316,58 @@ mod tests {
                 u64::from(super::HINTSFILE_HEIGHT_MAX) + 1
             ))
         );
+    }
+
+    #[test]
+    fn spent_bitset_connect_block_page_caching_matches_per_output_updates() {
+        let nz = |value: u32| std::num::NonZeroU32::new(value).unwrap();
+        let range = |first: u64, count: u32| super::BlockOutRange::new(first, nz(count)).unwrap();
+        let out_num = |value: u64| crate::utxo_forest::OutNum::new(value).unwrap();
+        let page_bits = super::SPENT_BITSET_PAGE_BITS_U64;
+
+        let mut cached = super::SpentBitset::new();
+        let mut baseline = super::SpentBitset::new();
+
+        let first_count = u32::try_from(page_bits * 2 + 137).unwrap();
+        let first_range = range(0, first_count);
+        let first_unspent: Vec<_> = (0..u64::from(first_count))
+            .filter(|index| index % 3 != 0)
+            .map(out_num)
+            .collect();
+
+        cached.connect_block(first_range, first_unspent.iter().copied(), []);
+        baseline.len = first_range.end_out_num();
+        for &o in &first_unspent {
+            baseline.mark_unspent(o);
+        }
+        assert_eq!(cached, baseline);
+
+        let second_start = first_range.end_out_num();
+        let second_count = u32::try_from(page_bits + 200).unwrap();
+        let second_range = range(second_start, second_count);
+        let second_unspent = vec![
+            out_num(second_start + page_bits + 10),
+            out_num(second_start + 5),
+            out_num(second_start + 7),
+            out_num(second_start + page_bits + 11),
+            out_num(second_start + page_bits + 199),
+            out_num(second_start),
+        ];
+
+        let spent_prior: Vec<_> = first_unspent.iter().step_by(5).copied().collect();
+
+        cached.connect_block(
+            second_range,
+            second_unspent.iter().copied(),
+            spent_prior.iter().copied(),
+        );
+        baseline.len = second_range.end_out_num();
+        for &o in &second_unspent {
+            baseline.mark_unspent(o);
+        }
+        for &o in &spent_prior {
+            baseline.mark_spent(o);
+        }
+        assert_eq!(cached, baseline);
     }
 }
