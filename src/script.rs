@@ -409,12 +409,6 @@ mod bounded_script {
             assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
             BoundedScript(&self.0)
         }
-
-        #[cfg(test)]
-        pub(super) fn as_slice(&self) -> &[u8] {
-            assert!(self.0.len() <= super::SCRIPT_SIZE_MAX);
-            &self.0
-        }
     }
 }
 
@@ -1300,26 +1294,39 @@ fn malformed_op_size(script: &[u8]) -> usize {
     }
 }
 
-fn write_script_code(out: &mut Vec<u8>, script_code: bounded_script::BoundedScript<'_>) {
+fn write_script_code(script_code: bounded_script::BoundedScript<'_>, mut emit: impl FnMut(&[u8])) {
     let script_code = script_code.as_slice();
-    let mut kept = Vec::with_capacity(script_code.len());
     let mut separators: usize = 0;
+    let mut kept_end = script_code.len();
     let mut rest = script_code;
     while !rest.is_empty() {
         let before = rest;
         match next_op(&mut rest) {
             Some((OP_CODESEPARATOR, _)) => separators += 1,
-            Some(_) => kept.extend_from_slice(&before[..before.len() - rest.len()]),
+            Some(_) => {}
             None => {
-                kept.extend_from_slice(&before[..malformed_op_size(before)]);
+                kept_end = script_code.len() - before.len() + malformed_op_size(before);
                 break;
             }
         }
         assert!(rest.len() < before.len());
     }
-    assert!(kept.len() + separators <= script_code.len());
-    crate::serialize::write_compact_size(out, script_code.len() - separators);
-    out.extend_from_slice(&kept);
+    assert!(kept_end <= script_code.len());
+    assert!(separators <= kept_end);
+    emit(crate::serialize::encode_compact_size(script_code.len() - separators).as_slice());
+    let kept = &script_code[..kept_end];
+    let mut span_start: usize = 0;
+    let mut rest = kept;
+    while separators > 0 {
+        let op_start = kept.len() - rest.len();
+        let (opcode, _) = next_op(&mut rest).expect("the first pass parsed each separator");
+        if opcode == OP_CODESEPARATOR {
+            emit(&kept[span_start..op_start]);
+            span_start = kept.len() - rest.len();
+            separators -= 1;
+        }
+    }
+    emit(&kept[span_start..]);
 }
 
 fn signed_outputs(hash_type: u32) -> SignedOutputs {
@@ -1362,9 +1369,9 @@ fn witness_v0_signature_hash(
                 .iter()
                 .nth(index)
                 .map_or([0; 32], |output| {
-                    let mut bytes = Vec::new();
-                    output.encode(&mut bytes);
-                    bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
+                    let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+                    output.hash_into(&mut engine);
+                    bitcoin_hashes::sha256d::Hash::from_engine(engine).to_byte_array()
                 })
         }
         SignedOutputs::None => [0; 32],
@@ -1372,19 +1379,23 @@ fn witness_v0_signature_hash(
     let size = WITNESS_V0_SIGHASH_PREIMAGE_SIZE_FIXED
         + crate::serialize::compact_size_length(script_code.len())
         + script_code.len();
-    let mut bytes = Vec::with_capacity(size);
-    transaction.version().encode(&mut bytes);
-    bytes.extend_from_slice(&hash_prevouts);
-    bytes.extend_from_slice(&hash_sequence);
-    input.previous_output().encode(&mut bytes);
-    crate::serialize::write_string(&mut bytes, script_code);
-    spending.spent_output().value().encode(&mut bytes);
-    input.sequence().encode(&mut bytes);
-    bytes.extend_from_slice(&hash_outputs);
-    transaction.lock_time().to_u32().encode(&mut bytes);
-    hash_type.encode(&mut bytes);
-    assert_eq!(bytes.len(), size);
-    bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
+    let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+    engine.input(&transaction.version().to_le_bytes());
+    engine.input(&hash_prevouts);
+    engine.input(&hash_sequence);
+    input.previous_output().hash_into(&mut engine);
+    engine.input(crate::serialize::encode_compact_size(script_code.len()).as_slice());
+    engine.input(script_code);
+    engine.input(&spending.spent_output().value().satoshis().to_le_bytes());
+    engine.input(&input.sequence().to_le_bytes());
+    engine.input(&hash_outputs);
+    engine.input(&transaction.lock_time().to_u32().to_le_bytes());
+    engine.input(&hash_type.to_le_bytes());
+    assert_eq!(
+        engine.n_bytes_hashed(),
+        u64::try_from(size).expect("witness v0 sighash preimage size fits in u64")
+    );
+    bitcoin_hashes::sha256d::Hash::from_engine(engine).to_byte_array()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1689,9 +1700,9 @@ fn legacy_signature_hash(
     };
     assert!(inputs_first + inputs_count <= inputs_count_all);
     assert!(outputs_count <= outputs_count_all);
-    let mut bytes = Vec::new();
-    transaction.version().encode(&mut bytes);
-    crate::serialize::write_compact_size(&mut bytes, inputs_count);
+    let mut engine = bitcoin_hashes::sha256d::Hash::engine();
+    engine.input(&transaction.version().to_le_bytes());
+    engine.input(crate::serialize::encode_compact_size(inputs_count).as_slice());
     let mut inputs_written: usize = 0;
     for (position, input) in transaction
         .inputs()
@@ -1703,77 +1714,131 @@ fn legacy_signature_hash(
             assert_eq!(position, index);
         }
         inputs_written += 1;
-        input.previous_output().encode(&mut bytes);
+        input.previous_output().hash_into(&mut engine);
         if position == index {
-            write_script_code(&mut bytes, script_code);
-            input.sequence().encode(&mut bytes);
+            write_script_code(script_code, |chunk| engine.input(chunk));
+            engine.input(&input.sequence().to_le_bytes());
         } else {
-            crate::serialize::write_compact_size(&mut bytes, 0);
+            engine.input(crate::serialize::encode_compact_size(0).as_slice());
             let sequence = match signed_outputs {
                 SignedOutputs::All => input.sequence(),
                 SignedOutputs::None | SignedOutputs::Single => 0,
             };
-            sequence.encode(&mut bytes);
+            engine.input(&sequence.to_le_bytes());
         }
     }
     assert_eq!(inputs_written, inputs_count);
-    crate::serialize::write_compact_size(&mut bytes, outputs_count);
+    engine.input(crate::serialize::encode_compact_size(outputs_count).as_slice());
     let mut outputs_written: usize = 0;
     for (position, output) in transaction.outputs().iter().take(outputs_count).enumerate() {
         outputs_written += 1;
         if signed_outputs == SignedOutputs::Single && position != index {
-            (-1_i64).encode(&mut bytes);
-            crate::serialize::write_compact_size(&mut bytes, 0);
+            engine.input(&(-1_i64).to_le_bytes());
+            engine.input(crate::serialize::encode_compact_size(0).as_slice());
         } else {
-            output.encode(&mut bytes);
+            output.hash_into(&mut engine);
         }
     }
     assert_eq!(outputs_written, outputs_count);
-    transaction.lock_time().to_u32().encode(&mut bytes);
-    hash_type.encode(&mut bytes);
-    bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array()
+    engine.input(&transaction.lock_time().to_u32().to_le_bytes());
+    engine.input(&hash_type.to_le_bytes());
+    bitcoin_hashes::sha256d::Hash::from_engine(engine).to_byte_array()
 }
 
-fn push_encoding(data: &element::Element) -> Vec<u8> {
-    const { assert!(ELEMENT_SIZE_MAX <= u16::MAX as usize) };
-    let data = data.as_slice();
-    let mut script = Vec::with_capacity(1 + size_of::<u16>() + data.len());
-    match u8::try_from(data.len()) {
-        Ok(size) if size < OP_PUSHDATA1 => script.push(size),
-        Ok(size) => script.extend_from_slice(&[OP_PUSHDATA1, size]),
-        Err(_) => {
-            let size = u16::try_from(data.len()).unwrap_or(u16::MAX);
-            script.push(OP_PUSHDATA2);
-            script.extend_from_slice(&size.to_le_bytes());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PushPrefix {
+    One([u8; 1]),
+    Two([u8; 2]),
+    Three([u8; 3]),
+}
+
+impl PushPrefix {
+    fn for_len(len: usize) -> PushPrefix {
+        const { assert!(ELEMENT_SIZE_MAX <= u16::MAX as usize) };
+        assert!(len <= ELEMENT_SIZE_MAX);
+        match u8::try_from(len) {
+            Ok(size) if size < OP_PUSHDATA1 => PushPrefix::One([size]),
+            Ok(size) => PushPrefix::Two([OP_PUSHDATA1, size]),
+            Err(_) => {
+                let [b0, b1] = u16::try_from(len)
+                    .expect("ELEMENT_SIZE_MAX fits in u16")
+                    .to_le_bytes();
+                PushPrefix::Three([OP_PUSHDATA2, b0, b1])
+            }
         }
     }
-    script.extend_from_slice(data);
-    script
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            PushPrefix::One(bytes) => bytes,
+            PushPrefix::Two(bytes) => bytes,
+            PushPrefix::Three(bytes) => bytes,
+        }
+    }
 }
 
-fn find_and_delete(
-    script: bounded_script::BoundedScript<'_>,
+struct PushEncoding<'a> {
+    prefix: PushPrefix,
+    data: &'a [u8],
+}
+
+impl<'a> PushEncoding<'a> {
+    fn new(element: &'a element::Element) -> PushEncoding<'a> {
+        let data = element.as_slice();
+        PushEncoding {
+            prefix: PushPrefix::for_len(data.len()),
+            data,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.prefix.as_slice().len() + self.data.len()
+    }
+
+    fn strip_from<'b>(&self, bytes: &'b [u8]) -> Option<&'b [u8]> {
+        bytes
+            .strip_prefix(self.prefix.as_slice())?
+            .strip_prefix(self.data)
+    }
+}
+
+fn is_push_encoding(bytes: &[u8], data: &element::Element) -> bool {
+    PushEncoding::new(data).strip_from(bytes) == Some(&[])
+}
+
+fn find_and_delete<'a>(
+    script: bounded_script::BoundedScript<'a>,
     data: &element::Element,
-) -> bounded_script::OwnedBoundedScript {
-    let script = script.as_slice();
-    let pattern = push_encoding(data);
-    assert!(!pattern.is_empty());
-    let mut result = Vec::with_capacity(script.len());
-    let mut rest = script;
-    loop {
-        while let Some(after) = rest.strip_prefix(pattern.as_slice()) {
+) -> ScriptCode<'a> {
+    let script_bytes = script.as_slice();
+    let pattern = PushEncoding::new(data);
+    assert!(pattern.len() > 0);
+    let mut kept = Vec::new();
+    let mut span_start: usize = 0;
+    let mut rest = script_bytes;
+    while rest.len() >= pattern.len() {
+        let op_start = script_bytes.len() - rest.len();
+        while let Some(after) = pattern.strip_from(rest) {
             rest = after;
         }
-        let before = rest;
+        let matches_end = script_bytes.len() - rest.len();
+        if matches_end > op_start {
+            kept.extend_from_slice(&script_bytes[span_start..op_start]);
+            span_start = matches_end;
+        }
+        let length_before = rest.len();
         if next_op(&mut rest).is_none() {
-            result.extend_from_slice(before);
             break;
         }
-        assert!(rest.len() < before.len());
-        result.extend_from_slice(&before[..before.len() - rest.len()]);
+        assert!(rest.len() < length_before);
     }
-    assert!(result.len() <= script.len());
-    bounded_script::OwnedBoundedScript::from_bounded_vec(result)
+    if span_start == 0 {
+        assert!(kept.is_empty());
+        return ScriptCode::Borrowed(script);
+    }
+    kept.extend_from_slice(&script_bytes[span_start..]);
+    assert!(kept.len() + pattern.len() <= script_bytes.len());
+    ScriptCode::Owned(bounded_script::OwnedBoundedScript::from_bounded_vec(kept))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1905,13 +1970,17 @@ fn check_null_fail(
     Ok(())
 }
 
-fn find_and_delete_signature(
-    script_code: bounded_script::BoundedScript<'_>,
+fn find_and_delete_signature<'a>(
+    script_code: bounded_script::BoundedScript<'a>,
     signature: &element::Element,
     flags: ScriptFlags,
-) -> Result<bounded_script::OwnedBoundedScript, ScriptError> {
+) -> Result<ScriptCode<'a>, ScriptError> {
     let deleted = find_and_delete(script_code, signature);
-    let found = deleted.as_bounded().as_slice().len() < script_code.as_slice().len();
+    let found = matches!(deleted, ScriptCode::Owned(_));
+    assert_eq!(
+        found,
+        deleted.as_bounded().as_slice().len() < script_code.as_slice().len()
+    );
     if found && flags.policy.const_scriptcode {
         return Err(ScriptError::SigFindAndDelete);
     }
@@ -2178,14 +2247,15 @@ fn check_multisig(
     assert_eq!(signatures.len(), signatures_count);
     let script_code = match checker.sig_version {
         SigVersion::Base => {
-            let mut filtered = bounded_script::OwnedBoundedScript::from_bounded_vec(
-                script_code.as_slice().to_vec(),
-            );
+            let mut filtered = ScriptCode::Borrowed(script_code);
             for signature in signatures.iter().rev() {
-                filtered =
-                    find_and_delete_signature(filtered.as_bounded(), signature, checker.flags)?;
+                if let ScriptCode::Owned(updated) =
+                    find_and_delete_signature(filtered.as_bounded(), signature, checker.flags)?
+                {
+                    filtered = ScriptCode::Owned(updated);
+                }
             }
-            ScriptCode::Owned(filtered)
+            filtered
         }
         SigVersion::WitnessV0 => ScriptCode::Borrowed(script_code),
     };
@@ -2764,7 +2834,7 @@ fn verify_bounded(target: ScriptToVerify<'_>, flags: ScriptFlags) -> Result<(), 
             WitnessProgramPlacement::Bare
         }
         WitnessProgramSource::RedeemScript(redeem_script) => {
-            if script_sig_bytes != push_encoding(redeem_script) {
+            if !is_push_encoding(script_sig_bytes, redeem_script) {
                 return Err(ScriptError::WitnessMalleatedP2sh);
             }
             WitnessProgramPlacement::P2sh
@@ -3223,7 +3293,7 @@ mod tests {
         let written = |script_code: &[u8]| {
             let mut out = Vec::new();
             let bounded = super::bounded_script::BoundedScript::new(script_code).unwrap();
-            super::write_script_code(&mut out, bounded);
+            super::write_script_code(bounded, |chunk| out.extend_from_slice(chunk));
             out
         };
         let separator = super::OP_CODESEPARATOR;
@@ -3269,6 +3339,7 @@ mod tests {
             let element = super::element::Element::new(&data).unwrap();
             let mut push = prefix.to_vec();
             push.extend_from_slice(&data);
+            assert_eq!(super::PushEncoding::new(&element).len(), push.len());
             let mut script = vec![super::OP_1];
             script.extend_from_slice(&push);
             script.extend_from_slice(&push);
@@ -3279,6 +3350,7 @@ mod tests {
                     super::bounded_script::BoundedScript::new(&script).unwrap(),
                     &element
                 )
+                .as_bounded()
                 .as_slice(),
                 [super::OP_1, super::OP_16],
                 "{size}"
@@ -3291,6 +3363,7 @@ mod tests {
                     super::bounded_script::BoundedScript::new(&longer).unwrap(),
                     &element
                 )
+                .as_bounded()
                 .as_slice(),
                 longer,
                 "{size}"
@@ -3303,6 +3376,7 @@ mod tests {
                 super::bounded_script::BoundedScript::new(&inside).unwrap(),
                 &byte
             )
+            .as_bounded()
             .as_slice(),
             inside
         );
@@ -3312,6 +3386,7 @@ mod tests {
                 super::bounded_script::BoundedScript::new(&unparsed).unwrap(),
                 &byte
             )
+            .as_bounded()
             .as_slice(),
             [super::OP_1, super::OP_PUSHDATA1]
         );
@@ -5650,5 +5725,140 @@ mod tests {
             );
             run_script_asset_case(parsed_case, &all_flags);
         }
+    }
+
+    #[test]
+    fn write_script_code_preserves_codeseparator_inside_push_data_and_truncates_malformed_tail() {
+        let written = |script_code: &[u8]| {
+            let mut out = Vec::new();
+            let bounded = super::bounded_script::BoundedScript::new(script_code).unwrap();
+            super::write_script_code(bounded, |chunk| out.extend_from_slice(chunk));
+            out
+        };
+        let separator = super::OP_CODESEPARATOR;
+        assert_eq!(written(&[]), [0]);
+        assert_eq!(
+            written(&[super::OP_1, 1, separator, super::OP_16]),
+            [4, super::OP_1, 1, separator, super::OP_16]
+        );
+        assert_eq!(
+            written(&[
+                super::OP_1,
+                separator,
+                super::OP_PUSHDATA1,
+                2,
+                separator,
+                0xaa,
+                separator,
+                super::OP_16,
+            ]),
+            [
+                6,
+                super::OP_1,
+                super::OP_PUSHDATA1,
+                2,
+                separator,
+                0xaa,
+                super::OP_16,
+            ]
+        );
+        assert_eq!(written(&[super::OP_1, 2, 0xaa]), [3, super::OP_1, 2]);
+        assert_eq!(
+            written(&[1, separator, super::OP_PUSHDATA1, 2, 0xbb]),
+            [5, 1, separator, super::OP_PUSHDATA1, 2]
+        );
+    }
+
+    #[test]
+    fn find_and_delete_borrows_on_no_match_and_enforces_const_scriptcode() {
+        let short_script = [super::OP_1, super::OP_16];
+        let long_data = super::element::Element::new(&[0xaa; 32]).unwrap();
+        let borrowed_short = super::find_and_delete(
+            super::bounded_script::BoundedScript::new(&short_script).unwrap(),
+            &long_data,
+        );
+        assert!(matches!(borrowed_short, super::ScriptCode::Borrowed(_)));
+        assert_eq!(borrowed_short.as_bounded().as_slice(), short_script);
+
+        let byte = super::element::Element::from_array([0xab]);
+        let no_match_script = [super::OP_1, 1, 0xcd, super::OP_PUSHDATA1];
+        let borrowed_no_match = super::find_and_delete(
+            super::bounded_script::BoundedScript::new(&no_match_script).unwrap(),
+            &byte,
+        );
+        assert!(matches!(borrowed_no_match, super::ScriptCode::Borrowed(_)));
+        assert_eq!(borrowed_no_match.as_bounded().as_slice(), no_match_script);
+
+        let match_script = [super::OP_1, 1, 0xab, super::OP_16];
+        let owned_match = super::find_and_delete(
+            super::bounded_script::BoundedScript::new(&match_script).unwrap(),
+            &byte,
+        );
+        assert!(matches!(owned_match, super::ScriptCode::Owned(_)));
+        assert_eq!(
+            owned_match.as_bounded().as_slice(),
+            [super::OP_1, super::OP_16]
+        );
+
+        let mut const_flags = ALL;
+        const_flags.policy.const_scriptcode = true;
+        let ok = super::find_and_delete_signature(
+            super::bounded_script::BoundedScript::new(&no_match_script).unwrap(),
+            &byte,
+            const_flags,
+        );
+        assert!(matches!(ok, Ok(super::ScriptCode::Borrowed(_))));
+        let err = super::find_and_delete_signature(
+            super::bounded_script::BoundedScript::new(&match_script).unwrap(),
+            &byte,
+            const_flags,
+        );
+        assert!(matches!(err, Err(super::ScriptError::SigFindAndDelete)));
+    }
+
+    #[test]
+    fn legacy_multisig_verifies_without_match_and_respects_const_scriptcode_on_match() {
+        let secrets: Vec<_> = (1u8..=3)
+            .map(|k| secp256k1::SecretKey::from_secret_bytes([k; 32]).unwrap())
+            .collect();
+        let mut script_pubkey = vec![super::OP_1 + 1];
+        for secret in &secrets {
+            let pk = secp256k1::PublicKey::from_secret_key(secret).serialize();
+            script_pubkey.extend_from_slice(&push_bytes(&pk));
+        }
+        script_pubkey.push(super::OP_1 + 2);
+        script_pubkey.push(super::OP_CHECKMULTISIG);
+        let dummy_tx = checked(core_spend(
+            crate::transaction::Witness::default(),
+            0,
+            &[],
+            &script_pubkey,
+        ));
+        let spent = [spent_output(0, &script_pubkey)];
+        let precomputed = precompute(&dummy_tx, &spent);
+        let spending = precomputed.spending_input(0).unwrap();
+        let script_code = super::bounded_script::BoundedScript::new(&script_pubkey).unwrap();
+        let digest =
+            super::legacy_signature_hash(spending, script_code, u32::from(super::SIGHASH_ALL));
+        let mut sigs = Vec::new();
+        let mut script_sig = vec![super::OP_0];
+        for secret in &secrets[0..2] {
+            let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), secret);
+            let mut der = sig.serialize_der().to_vec();
+            der.push(super::SIGHASH_ALL);
+            script_sig.extend_from_slice(&push_bytes(&der));
+            sigs.push(der);
+        }
+        let mut const_flags = ALL;
+        const_flags.policy.const_scriptcode = true;
+        assert_eq!(verify(&script_sig, &script_pubkey, const_flags), Ok(()));
+
+        let mut script_with_embedded_sig = push_bytes(&sigs[0]);
+        script_with_embedded_sig.push(super::OP_DROP);
+        script_with_embedded_sig.extend_from_slice(&script_pubkey);
+        assert_eq!(
+            verify(&script_sig, &script_with_embedded_sig, const_flags),
+            Err(super::ScriptError::SigFindAndDelete)
+        );
     }
 }

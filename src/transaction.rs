@@ -150,6 +150,12 @@ impl NonNullOutPoint {
     pub(crate) fn outpoint(self) -> OutPoint {
         self.0
     }
+
+    pub(crate) fn hash_into(self, engine: &mut impl bitcoin_hashes::HashEngine) {
+        assert!(!self.0.is_null());
+        engine.input(self.0.txid.as_byte_array());
+        engine.input(&self.0.vout.to_le_bytes());
+    }
 }
 
 impl Encode for NonNullOutPoint {
@@ -287,6 +293,21 @@ pub(crate) struct UnspendableOutput {
 pub(crate) enum CheckedOutput {
     Spendable(SpendableOutput),
     Unspendable(UnspendableOutput),
+}
+
+impl CheckedOutput {
+    pub(crate) fn hash_into(&self, engine: &mut impl bitcoin_hashes::HashEngine) {
+        match self {
+            CheckedOutput::Spendable(output) => {
+                hash_amount(engine, output.value());
+                hash_script(engine, output.script_pubkey().as_slice());
+            }
+            CheckedOutput::Unspendable(output) => {
+                hash_amount(engine, output.value);
+                hash_script(engine, output.script_pubkey.as_slice());
+            }
+        }
+    }
 }
 
 impl Encode for CheckedOutput {
@@ -931,7 +952,7 @@ mod cached_sha256 {
 
 use cached_sha256::CachedSha256;
 
-fn hash_amount(engine: &mut bitcoin_hashes::sha256::HashEngine, amount: Amount) {
+fn hash_amount(engine: &mut impl bitcoin_hashes::HashEngine, amount: Amount) {
     assert!(amount.0 >= 0);
     assert!(amount.0 <= MONEY_MAX);
     let before = engine.n_bytes_hashed();
@@ -942,7 +963,7 @@ fn hash_amount(engine: &mut bitcoin_hashes::sha256::HashEngine, amount: Amount) 
     );
 }
 
-fn hash_script(engine: &mut bitcoin_hashes::sha256::HashEngine, script: &[u8]) {
+fn hash_script(engine: &mut impl bitcoin_hashes::HashEngine, script: &[u8]) {
     assert!(script.len() <= BLOCK_BASE_SIZE_MAX);
     let before = engine.n_bytes_hashed();
     let length = crate::serialize::encode_compact_size(script.len());
@@ -960,10 +981,7 @@ fn hash_prevouts(transaction: &CheckedRegularTransaction) -> [u8; 32] {
     assert!(inputs_count <= TX_INPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
     for input in transaction.inputs() {
-        let outpoint = input.previous_output().outpoint();
-        assert!(!outpoint.is_null());
-        engine.input(outpoint.txid.as_byte_array());
-        engine.input(&outpoint.vout.to_le_bytes());
+        input.previous_output().hash_into(&mut engine);
     }
     assert_eq!(
         engine.n_bytes_hashed(),
@@ -992,16 +1010,7 @@ fn hash_outputs(outputs: &CheckedOutputs) -> [u8; 32] {
     assert!(outputs_count <= TX_OUTPUTS_COUNT_MAX);
     let mut engine = bitcoin_hashes::sha256::HashEngine::new();
     for output in outputs.iter() {
-        match output {
-            CheckedOutput::Spendable(output) => {
-                hash_amount(&mut engine, output.value());
-                hash_script(&mut engine, output.script_pubkey().as_slice());
-            }
-            CheckedOutput::Unspendable(output) => {
-                hash_amount(&mut engine, output.value);
-                hash_script(&mut engine, output.script_pubkey.as_slice());
-            }
-        }
+        output.hash_into(&mut engine);
     }
     assert!(
         engine.n_bytes_hashed()
