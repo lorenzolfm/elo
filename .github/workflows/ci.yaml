@@ -321,8 +321,6 @@ jobs:
     name: image
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    outputs:
-      digest: ${{ steps.push.outputs.deploy-digest }}
     permissions:
       contents: read
       id-token: write
@@ -380,9 +378,6 @@ jobs:
             --format '{{.Manifest.Digest}}')"
           [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          if test "$head_sha" = "$GITHUB_SHA"; then
-            echo "deploy-digest=$digest" >> "$GITHUB_OUTPUT"
-          fi
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
@@ -390,76 +385,3 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-
-  deploy:
-    name: deploy
-    if: ${{ github.repository == 'lorenzolfm/elo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.image.outputs.digest != '' }}
-    needs: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    concurrency:
-      group: homelab-deploy
-      cancel-in-progress: false
-    permissions: {}
-    steps:
-      - name: Check deploy freshness and validate digest
-        id: freshness
-        env:
-          DIGEST: ${{ needs.image.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if [[ ! ${DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "invalid deploy digest: ${DIGEST:-}" >&2
-            exit 1
-          fi
-          if [[ ! ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
-            echo "invalid GITHUB_SHA: ${GITHUB_SHA:-}" >&2
-            exit 1
-          fi
-          head="$(git -C "$RUNNER_TEMP" ls-remote --exit-code https://github.com/lorenzolfm/elo.git refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          if [[ ! $head_sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo "invalid remote main SHA: $head_sha" >&2
-            exit 1
-          fi
-          if test "$head_sha" != "$GITHUB_SHA"; then
-            echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "deploy=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout homelab
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: lorenzolfm/homelab
-          ref: main
-          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
-          path: homelab
-
-      - name: Refuse to overwrite a held image
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        working-directory: homelab
-        run: |
-          set -euo pipefail
-          pattern='^ +image: ghcr\.io/lorenzolfm/elo:(main|[0-9a-f]{40})@sha256:[0-9a-f]{64}$'
-          for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
-            if test "$(grep --count --extended-regexp "$pattern" "$manifest")" != 1; then
-              echo "$manifest must have one elo image tagged main or <commit>; any other tag holds the deploy" >&2
-              exit 1
-            fi
-          done
-
-      - name: Deploy through a homelab pull request
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        working-directory: homelab
-        env:
-          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
-          SHA: ${{ github.sha }}
-          DIGEST: ${{ needs.image.outputs.digest }}
-        run: >-
-          python3 .github/scripts/image_deploy.py
-          --app elo --source lorenzolfm/elo --sha "$SHA"
-          --pin "apps/elo/signet.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"
-          --pin "apps/elo/testnet4.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"
