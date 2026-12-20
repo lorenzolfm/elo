@@ -1,0 +1,113 @@
+set -euo pipefail
+shopt -s inherit_errexit
+: "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
+
+repository=ghcr.io/lorenzolfm/elo
+manifests=(apps/elo/signet.yaml apps/elo/testnet4.yaml)
+sha="$(git rev-parse HEAD)"
+work="$(mktemp --directory)"
+trap 'rm --recursive --force -- "$work"' EXIT
+export REGISTRY_AUTH_FILE="$work/auth.json"
+
+built_from() {
+  local commit
+  commit="$(skopeo inspect --config "$1" \
+    | jq --raw-output '.config.Labels["org.opencontainers.image.revision"]')"
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "$1 does not say which commit it was built from: $commit" >&2
+    return 1
+  fi
+  echo "$commit"
+}
+
+copy() {
+  skopeo --tmpdir "$work" --command-timeout 5m copy --quiet --insecure-policy "$@"
+}
+
+main_tip() {
+  git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+  git rev-parse FETCH_HEAD
+}
+
+is_ancestor() {
+  git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
+pinned() {
+  local homelab="$1" manifest image revision commit=""
+  for manifest in "${manifests[@]}"; do
+    image="$(grep --extended-regexp \
+      "^[[:space:]]*(-[[:space:]]+)?(image|reference):.*ghcr\.io/lorenzolfm/elo([^-._/a-z0-9]|$)" \
+      "$homelab/$manifest" || true)"
+    if [[ ! $image =~ ^\ +image:\ ghcr\.io/lorenzolfm/elo:(main|[0-9a-f]{40})@(sha256:[0-9a-f]{64})$ ]]; then
+      echo "$manifest must have one elo image tagged main or <commit>; any other tag holds the deploy" >&2
+      return 1
+    fi
+    revision="${BASH_REMATCH[1]}"
+    if [[ $revision == main ]]; then
+      revision="$(built_from "docker://$repository@${BASH_REMATCH[2]}")"
+    fi
+    if [[ -n $commit && $revision != "$commit" ]]; then
+      echo "homelab pins elo to two commits: $commit and $revision" >&2
+      return 1
+    fi
+    commit="$revision"
+  done
+  echo "$commit"
+}
+
+built="$(built_from "docker-archive:$ELO_IMAGE")"
+if [[ $built != "$sha" ]]; then
+  echo "the image was built from $built, not from $sha" >&2
+  exit 1
+fi
+
+skopeo login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+unset GHCR_USERNAME GHCR_TOKEN
+
+copy --digestfile "$work/digest" "docker-archive:$ELO_IMAGE" "docker://$repository:sha-$sha"
+digest="$(< "$work/digest")"
+[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+copy "docker://$repository@$digest" "docker://$repository:$sha"
+tip="$(main_tip)"
+if [[ $tip == "$sha" ]]; then
+  copy "docker://$repository@$digest" "docker://$repository:main"
+fi
+
+export GH_TOKEN="$HOMELAB_REPO_TOKEN" GIT_TERMINAL_PROMPT=0
+unset HOMELAB_REPO_TOKEN
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper
+export GIT_CONFIG_VALUE_0='!gh auth git-credential'
+
+for attempt in 1 2 3; do
+  homelab="$work/homelab-$attempt"
+  git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$homelab"
+  deployed="$(pinned "$homelab")"
+  if [[ $deployed == "$sha" ]]; then
+    echo "homelab runs $sha"
+    exit
+  fi
+  if ! is_ancestor "$deployed" "$sha"; then
+    tip="$(main_tip)"
+    if is_ancestor "$sha" "$deployed" && is_ancestor "$deployed" "$tip"; then
+      echo "homelab already runs $deployed, which is newer than $sha"
+      exit
+    fi
+    echo "homelab pins $deployed, which is not in the history of $sha: not deploying" >&2
+    exit 1
+  fi
+  if (( attempt == 3 )); then
+    break
+  fi
+  (
+    cd "$homelab"
+    pins=()
+    for manifest in "${manifests[@]}"; do
+      pins+=(--pin "$manifest=$repository@$digest")
+    done
+    python3 .github/scripts/image_deploy.py \
+      --app elo --source lorenzolfm/elo --sha "$sha" "${pins[@]}"
+  )
+done
+echo "homelab still pins $deployed after two deploys of $sha" >&2
+exit 1

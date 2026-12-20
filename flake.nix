@@ -288,7 +288,11 @@
           elo-ci-lint = let
             sources = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = pkgs.lib.fileset.unions [./.github/workflows ./.githooks ./ci/smoke-site.sh];
+              fileset = pkgs.lib.fileset.unions [
+                ./.github/workflows
+                ./.githooks
+                (pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./ci)
+              ];
             };
           in
             pkgs.runCommand "elo-ci-lint" {
@@ -302,7 +306,7 @@
               mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
               wait $!
               (( ''${#hook_files[@]} > 0 ))
-              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/smoke-site.sh
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
               touch "$out"
             '';
 
@@ -1228,16 +1232,16 @@
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit elo-image;
           };
-      in {
-        _module.args.pkgs = import nixpkgs {
-          inherit system;
-          overlays = [(import rust-overlay)];
-        };
 
         checks =
           prGates
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
             inherit elo-fuzz elo-fuzz-image elo-mutants-image;
+            elo-image-smoke = pkgs.callPackage ./ci/image.nix {
+              inherit bitcoind;
+              image = elo-image;
+              revision = inputs.self.rev or "dirty";
+            };
             elo-site = pkgs.callPackage ./ci/site.nix {};
           };
 
@@ -1249,6 +1253,19 @@
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit elo-fuzz-image elo-mutants-image;
+          };
+      in {
+        _module.args.pkgs = import nixpkgs {
+          inherit system;
+          overlays = [(import rust-overlay)];
+        };
+
+        inherit checks;
+
+        packages =
+          packages
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks packages;};
           };
 
         apps.default = {

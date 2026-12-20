@@ -5,9 +5,13 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 ## Guardrails & Conventions
 
 - **No comments**: No comments are allowed in tracked source or config files (including `.rs`, `.nix`, `.yaml`, `.yml`, `.sh`, `.toml`, `.html`, `.svg`, `.css`, `.js`, and `Dockerfile`), nor `# shellcheck disable=...` directives or Rust doc attributes. `elo-comments` enforces this via `ast-grep` rules in `.config/ast-grep/comments/rules/`. Every tracked file must match `commentGlobs` or `commentFree` in `flake.nix`, or `elo-comments` fails. `commentGlobs` entries match file names only (ast-grep `languageGlobs` ignore directories), so an entry with a `/` fails evaluation. Standalone bash scripts (including `.githooks/pre-commit`) must not have a `#!` shebang because `no-bash-comments.yml` forbids `#!` outside Nix indented strings.
-- **CI workflow and git hook linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`, and shell scripts under `.githooks/` and `ci/smoke-site.sh` are checked with `shellcheck --norc --shell=bash`.
+- **CI workflow and git hook linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`, and shell scripts under `.githooks/` and `ci/*.sh` are checked with `shellcheck --norc --shell=bash`.
 - **Zero new flake inputs**: Keep `flake.nix` inputs limited to `nixpkgs`, `flake-parts`, `rust-overlay`, and `crane`.
-- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-site`) unchanged in strictness.
+- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
+
+## Deploy
+
+On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
 
 ## Git Hooks
 
@@ -21,7 +25,7 @@ On `git commit`, `.githooks/pre-commit` runs:
 4. `RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings` and `RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings` when `src/`, `fuzz/`, `tests/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/`, or `rust-toolchain.toml` changes
 5. `alejandra --check` on staged `.nix` files
 6. `actionlint` with `shellcheck` (with `SHELLCHECK_OPTS` unset) on staged files under `.github/workflows/`
-7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/` and `ci/smoke-site.sh`
+7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/` and `ci/*.sh`
 8. `nix build --no-link .#elo-garimpo` for staged additions, copies, modifications, or renames to `garimpo.toml` or `fuzz/Cargo.toml` (skipped with a stderr warning if `nix` is not on `PATH`)
 
 Steps 7 and 8 read a temporary checkout of the Git index so partial commits check the staged contents.
@@ -38,12 +42,12 @@ cargo fmt --manifest-path fuzz/Cargo.toml --check
 cargo clippy --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings
-alejandra --check flake.nix ci/site.nix
+alejandra --check flake.nix ci/*.nix
 actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
-shellcheck --norc --shell=bash -- .githooks/* ci/smoke-site.sh
+shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also builds the fuzz targets and image and smoke-tests the site container.
+Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also builds the fuzz targets and image and smoke-tests the elo image and the site container.
 
 ```sh
 nix flake check
@@ -57,6 +61,7 @@ nix build --no-link --print-build-logs .#elo-test
 nix build --no-link --print-build-logs .#elo-fuzz
 nix build --no-link --print-build-logs .#elo-fuzz-image
 nix build --no-link --print-build-logs .#elo-mutants-image
+nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-image-smoke
 nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-site
 nix build --no-link --print-build-logs .#elo-image
 nix build --no-link --print-build-logs .#elo
