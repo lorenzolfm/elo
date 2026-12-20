@@ -56,7 +56,7 @@ if (( ${#staged_workflows[@]} > 0 )); then
   actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}"
 fi
 
-mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ ci/smoke-site.sh)
+mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ 'ci/*.sh')
 wait $!
 mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- garimpo.toml fuzz/Cargo.toml)
 wait $!

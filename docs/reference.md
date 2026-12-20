@@ -476,7 +476,8 @@ nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
-On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the site container smoke test.
+On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the smoke tests of the
+elo image and the site container.
 
 Garimpo runs the flake checks on pull requests. Merging into `main` requires
 `garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
@@ -493,9 +494,10 @@ nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
 ## Image
 
 Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main`,
-`:sha-<commit>` and `:<commit>`. CI runs one push at a time and drops a push that waits when a
-newer one comes, so a burst of merges gets an image for its last commit only. Before the push, CI
-runs the image against a regtest `bitcoind` until it prints the `tip`. The arguments of the image
+`:sha-<commit>` and `:<commit>`. `:main` moves only while the commit is still the tip of `main`.
+Before the push, CI runs the image against a regtest `bitcoind` until it prints the `tip`. The
+`elo-image-smoke` flake check does the same in a VM, and the garimpo `deploy` step waits for it.
+The arguments of the image
 are the arguments of elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
 volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
 file with `--rpc`):
