@@ -549,7 +549,8 @@ impl NetAddr {
         }
     }
 
-    pub const fn is_onion(self) -> bool {
+    #[cfg(test)]
+    const fn is_onion(self) -> bool {
         matches!(self, Self::TorV3(_))
     }
 }
@@ -816,8 +817,9 @@ pub enum RemoteAddrRef<'a> {
     },
 }
 
+#[cfg(test)]
 impl RemoteAddrRef<'_> {
-    pub fn to_owned_addr(self) -> RemoteAddr {
+    pub(crate) fn to_owned_addr(self) -> RemoteAddr {
         match self {
             Self::Socket(addr) => RemoteAddr::Socket(addr),
             Self::Domain { host, port } => RemoteAddr::Domain {
@@ -954,7 +956,8 @@ impl ProxyConfig {
         }
     }
 
-    pub const fn proxy_for(self, addr: NetAddr) -> Option<std::net::SocketAddr> {
+    #[cfg(test)]
+    const fn proxy_for(self, addr: NetAddr) -> Option<std::net::SocketAddr> {
         match addr {
             NetAddr::V4(_) | NetAddr::V6(_) => self.proxy,
             NetAddr::TorV3(_) => self.onion_proxy(),
@@ -972,10 +975,6 @@ impl ProxyConfig {
     }
 
     pub const fn allows_dns_seeds(self) -> bool {
-        self.proxy.is_none() && self.onlynet.allows_clearnet()
-    }
-
-    pub const fn allows_clearnet_lookup(self) -> bool {
         self.proxy.is_none() && self.onlynet.allows_clearnet()
     }
 
@@ -1437,7 +1436,8 @@ enum ReceiveError {
     Transport(crate::transport::Error),
 }
 
-pub async fn lookup_seed(
+#[cfg(test)]
+async fn lookup_seed(
     seed: &'static str,
     port: std::num::NonZeroU16,
     discouraged: Option<&crate::misbehavior::Discouraged>,
@@ -5393,7 +5393,6 @@ mod tests {
 
         let default_cfg = super::ProxyConfig::default();
         assert!(default_cfg.allows_dns_seeds());
-        assert!(default_cfg.allows_clearnet_lookup());
         assert!(default_cfg.allows_net_addr(v4_addr));
         assert!(default_cfg.allows_net_addr(v6_addr));
         assert!(!default_cfg.allows_net_addr(tor_addr));
@@ -5420,7 +5419,6 @@ mod tests {
             onlynet: super::AllowedNetworks::ALL,
         };
         assert!(!proxy_cfg.allows_dns_seeds());
-        assert!(!proxy_cfg.allows_clearnet_lookup());
         assert!(proxy_cfg.allows_net_addr(v4_addr));
         assert!(proxy_cfg.allows_net_addr(v6_addr));
         assert!(proxy_cfg.allows_net_addr(tor_addr));
@@ -5464,7 +5462,6 @@ mod tests {
             },
         };
         assert!(!onion_only_cfg.allows_dns_seeds());
-        assert!(!onion_only_cfg.allows_clearnet_lookup());
         assert!(!onion_only_cfg.allows_net_addr(v4_addr));
         assert!(!onion_only_cfg.allows_net_addr(v6_addr));
         assert!(onion_only_cfg.allows_net_addr(tor_addr));
