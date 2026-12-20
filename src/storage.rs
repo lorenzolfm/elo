@@ -5532,6 +5532,43 @@ fn copy_start_sector(copy_index: u32) -> u64 {
     copy_start_sector_versioned(FormatVersion::V5, copy_index)
 }
 
+fn reindex_superblock_meta(meta: &mut Sector, copy_index: u32) {
+    assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
+    meta.0[12..16].copy_from_slice(&copy_index.to_le_bytes());
+    let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
+    meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+}
+
+fn write_encoded_superblock_copy(
+    format_version: FormatVersion,
+    storage: &mut dyn Storage,
+    copy_index: u32,
+    meta: &Sector,
+    tails: &[Sector],
+) -> Result<(), StorageError> {
+    assert_eq!(tails.len() + 1, format_version.copy_sectors() as usize);
+    let start = copy_start_sector_versioned(format_version, copy_index);
+    storage.write_sectors(FileId::Superblock, start + 1, tails)?;
+    storage.write_sectors(FileId::Superblock, start, std::slice::from_ref(meta))
+}
+
+fn write_superblock_slot_mirrors(
+    format_version: FormatVersion,
+    storage: &mut dyn Storage,
+    first_copy: u32,
+    mut meta: Sector,
+    tails: &[Sector],
+) -> Result<(), StorageError> {
+    for mirror in 0..SUPERBLOCK_MIRRORS_COUNT as u32 {
+        let copy_index = first_copy + mirror;
+        if mirror > 0 {
+            reindex_superblock_meta(&mut meta, copy_index);
+        }
+        write_encoded_superblock_copy(format_version, storage, copy_index, &meta, tails)?;
+    }
+    storage.sync(FileId::Superblock)
+}
+
 fn write_superblock_copy_versioned(
     format_version: FormatVersion,
     storage: &mut dyn Storage,
@@ -5539,18 +5576,18 @@ fn write_superblock_copy_versioned(
     copy_index: u32,
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
-    let start = copy_start_sector_versioned(format_version, copy_index);
     if let Some(legacy_version) = format_version.as_legacy() {
         let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
             LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, copy_index, superblock),
             LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, copy_index, superblock),
         };
-        storage.write_sectors(
-            FileId::Superblock,
-            start + 1,
+        write_encoded_superblock_copy(
+            format_version,
+            storage,
+            copy_index,
+            &meta,
             &[tail, meta_tail, filter_meta_tail],
         )?;
-        storage.write_sectors(FileId::Superblock, start, &[meta])?;
     } else {
         let [
             meta,
@@ -5562,9 +5599,11 @@ fn write_superblock_copy_versioned(
             txpos_data_tail,
             txid_meta_tail,
         ] = encode_superblock(network, copy_index, superblock);
-        storage.write_sectors(
-            FileId::Superblock,
-            start + 1,
+        write_encoded_superblock_copy(
+            format_version,
+            storage,
+            copy_index,
+            &meta,
             &[
                 tail,
                 meta_tail,
@@ -5575,7 +5614,6 @@ fn write_superblock_copy_versioned(
                 txid_meta_tail,
             ],
         )?;
-        storage.write_sectors(FileId::Superblock, start, &[meta])?;
     }
     storage.sync(FileId::Superblock)
 }
@@ -5596,16 +5634,45 @@ fn write_superblock_slot_versioned(
 ) -> Result<(), StorageError> {
     let slot = superblock.sequence().slot();
     let first_copy = (slot * SUPERBLOCK_MIRRORS_COUNT) as u32;
-    for mirror in 0..SUPERBLOCK_MIRRORS_COUNT as u32 {
-        write_superblock_copy_versioned(
+    if let Some(legacy_version) = format_version.as_legacy() {
+        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
+            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, first_copy, superblock),
+            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, first_copy, superblock),
+        };
+        write_superblock_slot_mirrors(
             format_version,
             storage,
-            network,
-            first_copy + mirror,
-            superblock,
-        )?;
+            first_copy,
+            meta,
+            &[tail, meta_tail, filter_meta_tail],
+        )
+    } else {
+        let [
+            meta,
+            tail,
+            meta_tail,
+            filter_meta_tail,
+            txpos_meta_tail,
+            txpos_dir_tail,
+            txpos_data_tail,
+            txid_meta_tail,
+        ] = encode_superblock(network, first_copy, superblock);
+        write_superblock_slot_mirrors(
+            format_version,
+            storage,
+            first_copy,
+            meta,
+            &[
+                tail,
+                meta_tail,
+                filter_meta_tail,
+                txpos_meta_tail,
+                txpos_dir_tail,
+                txpos_data_tail,
+                txid_meta_tail,
+            ],
+        )
     }
-    Ok(())
 }
 
 fn for_each_sector_chunk(
@@ -27223,7 +27290,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+        assert_eq!(sb_syncs, 1);
 
         let (reopened_10, _) = super::HeaderStore::open_with_segment_limit(
             Box::new(super::test_support::SharedSimStorage::new(
@@ -27522,7 +27589,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+        assert_eq!(sb_syncs, 1);
 
         let (reopened_11, _) = super::HeaderStore::open_with_segment_limit(
             Box::new(super::test_support::SharedSimStorage::new(
@@ -27897,6 +27964,197 @@ mod tests {
                 reopened_buffered.read_tx_pos(tx_num).unwrap(),
                 reopened_baseline.read_tx_pos(tx_num).unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn superblock_slot_writes_shared_tails_distinct_mirror_digests_and_syncs_once() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(5);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        let active_copy = (store.sequence.slot() * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
+        let base_sb = match super::read_superblock_copy(&shared, network, active_copy).unwrap() {
+            super::DecodedSuperblock::Valid(superblock) => *superblock,
+            _ => panic!("expected valid superblock"),
+        };
+
+        for format_version in [
+            super::FormatVersion::V3,
+            super::FormatVersion::V4,
+            super::FormatVersion::V5,
+        ] {
+            for seq_value in [2u64, 3u64] {
+                let mut sb = base_sb.clone();
+                sb.state = super::SuperblockState::Clean {
+                    sequence: super::SuperblockSequence::new(seq_value).unwrap(),
+                };
+                let slot = sb.sequence().slot();
+                let first_copy = (slot * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
+                let second_copy = first_copy + 1;
+                let expected_tail_sectors = format_version.copy_sectors() as usize - 1;
+
+                let slot_shared =
+                    super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+                let mut writer = slot_shared.clone();
+                super::write_superblock_slot_versioned(format_version, &mut writer, network, &sb)
+                    .unwrap();
+
+                let ops = slot_shared.disk().ops().to_vec();
+                assert_eq!(ops.len(), 5);
+                let start0 = super::copy_start_sector_versioned(format_version, first_copy);
+                let start1 = super::copy_start_sector_versioned(format_version, second_copy);
+
+                let (tails0, meta0, tails1, meta1) = match ops.as_slice() {
+                    [
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s0_tail,
+                            data: d0_tail,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s0_meta,
+                            data: d0_meta,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s1_tail,
+                            data: d1_tail,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s1_meta,
+                            data: d1_meta,
+                        },
+                        super::test_support::RecordedOp::Sync {
+                            file: super::FileId::Superblock,
+                        },
+                    ] => {
+                        assert_eq!(*s0_tail, start0 + 1);
+                        assert_eq!(d0_tail.len(), expected_tail_sectors);
+                        assert_eq!(*s0_meta, start0);
+                        assert_eq!(d0_meta.len(), 1);
+                        assert_eq!(*s1_tail, start1 + 1);
+                        assert_eq!(d1_tail.len(), expected_tail_sectors);
+                        assert_eq!(*s1_meta, start1);
+                        assert_eq!(d1_meta.len(), 1);
+                        (d0_tail, &d0_meta[0], d1_tail, &d1_meta[0])
+                    }
+                    other => panic!("unexpected op trace for {format_version:?}: {other:?}"),
+                };
+
+                assert_eq!(tails0, tails1);
+                assert_eq!(&meta0.0[12..16], &first_copy.to_le_bytes());
+                assert_eq!(&meta1.0[12..16], &second_copy.to_le_bytes());
+                assert_ne!(
+                    &meta0.0[super::SUPERBLOCK_BODY_SIZE..],
+                    &meta1.0[super::SUPERBLOCK_BODY_SIZE..]
+                );
+
+                for (copy_index, written_meta, written_tails) in
+                    [(first_copy, meta0, tails0), (second_copy, meta1, tails1)]
+                {
+                    match format_version {
+                        super::FormatVersion::V3 => {
+                            let expected =
+                                super::encode_legacy_v3_superblock(network, copy_index, &sb);
+                            assert_eq!(written_meta, &expected[0]);
+                            for (i, tail) in written_tails.iter().enumerate() {
+                                assert_eq!(tail, &expected[i + 1]);
+                            }
+                            let decoded = super::read_legacy_superblock_copy(
+                                &slot_shared,
+                                network,
+                                copy_index,
+                            )
+                            .unwrap();
+                            match decoded {
+                                super::DecodedSuperblock::LegacyV3(superblock) => {
+                                    assert_eq!(*superblock, sb);
+                                }
+                                _ => panic!("expected valid v3 copy"),
+                            }
+                        }
+                        super::FormatVersion::V4 => {
+                            let expected =
+                                super::encode_legacy_v4_superblock(network, copy_index, &sb);
+                            assert_eq!(written_meta, &expected[0]);
+                            for (i, tail) in written_tails.iter().enumerate() {
+                                assert_eq!(tail, &expected[i + 1]);
+                            }
+                            let decoded = super::read_legacy_superblock_copy(
+                                &slot_shared,
+                                network,
+                                copy_index,
+                            )
+                            .unwrap();
+                            match decoded {
+                                super::DecodedSuperblock::LegacyV4(superblock) => {
+                                    assert_eq!(*superblock, sb);
+                                }
+                                _ => panic!("expected valid v4 copy"),
+                            }
+                        }
+                        super::FormatVersion::V5 => {
+                            let expected = super::encode_superblock(network, copy_index, &sb);
+                            assert_eq!(written_meta, &expected[0]);
+                            for (i, tail) in written_tails.iter().enumerate() {
+                                assert_eq!(tail, &expected[i + 1]);
+                            }
+                            let decoded =
+                                super::read_superblock_copy(&slot_shared, network, copy_index)
+                                    .unwrap();
+                            match decoded {
+                                super::DecodedSuperblock::Valid(superblock) => {
+                                    assert_eq!(*superblock, sb);
+                                }
+                                _ => panic!("expected valid v5 copy"),
+                            }
+                        }
+                    }
+                }
+
+                slot_shared.disk().clear_trace();
+                let mut copies: [Option<super::Superblock>; super::SUPERBLOCK_COPIES_COUNT] =
+                    [None, None, None, None];
+                copies[first_copy as usize] = Some(sb.clone());
+                let selected =
+                    super::select_active_superblock(format_version, &mut writer, network, &copies)
+                        .unwrap();
+                assert_eq!(selected, Some(sb));
+                let heal_ops = slot_shared.disk().ops().to_vec();
+                assert_eq!(heal_ops.len(), 3);
+                assert!(matches!(
+                    heal_ops.as_slice(),
+                    [
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s_tail,
+                            ..
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s_meta,
+                            ..
+                        },
+                        super::test_support::RecordedOp::Sync {
+                            file: super::FileId::Superblock,
+                        },
+                    ] if *s_tail == start1 + 1 && *s_meta == start1
+                ));
+            }
         }
     }
 }
