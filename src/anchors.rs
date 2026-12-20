@@ -5,18 +5,19 @@ const _: () = assert!(ANCHORS_MAX <= u8::MAX as usize);
 const FILENAME: &str = "anchors.dat";
 const FILENAME_TMP: &str = "anchors.dat.tmp";
 
-const FILE_MAGIC: [u8; 8] = *b"ELOANCH2";
-const KIND_IPV4: u8 = 4;
-const KIND_IPV6: u8 = 6;
-const KIND_TORV3: u8 = 8;
-const CHECKSUM_LEN: usize = 32;
-const HEADER_LEN: usize = 13;
+const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOANCH2";
+const HEADER_LEN: usize = crate::peer_file::ENVELOPE_HEADER_LEN + 1;
 const FILE_BYTES_MIN: usize = 45;
 const FILE_BYTES_MAX: usize = 115;
 const READ_BYTES_MAX: u64 = 116;
 
-const _: () = assert!(FILE_BYTES_MIN == HEADER_LEN + CHECKSUM_LEN);
-const _: () = assert!(FILE_BYTES_MAX == HEADER_LEN + ANCHORS_MAX * 35 + CHECKSUM_LEN);
+const _: () = assert!(FILE_BYTES_MIN == HEADER_LEN + crate::peer_file::CHECKSUM_LEN);
+const _: () = assert!(
+    FILE_BYTES_MAX
+        == HEADER_LEN
+            + ANCHORS_MAX * (crate::net::NetAddr::ENCODED_TORV3_LEN + size_of::<u16>())
+            + crate::peer_file::CHECKSUM_LEN
+);
 const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,97 +148,52 @@ fn encode(network: crate::chainparams::Network, anchors: &[crate::net::NetSocket
 
     assert!(unique.len() <= ANCHORS_MAX, "{}", unique.len());
 
-    let mut out = Vec::with_capacity(FILE_BYTES_MAX);
-    out.extend_from_slice(&FILE_MAGIC);
-    out.extend_from_slice(&network.magic());
-    out.push(u8::try_from(unique.len()).unwrap_or(u8::MAX));
-    for address in unique {
-        match address.addr() {
-            crate::net::NetAddr::V4(v4) => {
-                out.push(KIND_IPV4);
-                out.extend_from_slice(&v4.octets());
-            }
-            crate::net::NetAddr::V6(v6) => {
-                out.push(KIND_IPV6);
-                out.extend_from_slice(&v6.octets());
-            }
-            crate::net::NetAddr::TorV3(pubkey) => {
-                out.push(KIND_TORV3);
-                out.extend_from_slice(&pubkey);
-            }
+    let out = crate::peer_file::encode(FILE_MAGIC, network, FILE_BYTES_MAX, |out| {
+        out.push(u8::try_from(unique.len()).unwrap_or(u8::MAX));
+        for address in unique {
+            address.addr().encode_tagged(out);
+            out.extend_from_slice(&address.port().to_be_bytes());
         }
-        out.extend_from_slice(&address.port().to_be_bytes());
-    }
-    let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
-    out.extend_from_slice(checksum.as_byte_array());
+    });
     assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
     assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
     out
+}
+
+fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
+    match error {
+        crate::peer_file::DecodeError::TooShort => DecodeError::TooShort,
+        crate::peer_file::DecodeError::TooLarge => DecodeError::TooLarge,
+        crate::peer_file::DecodeError::ChecksumMismatch => DecodeError::ChecksumMismatch,
+        crate::peer_file::DecodeError::BadMagic => DecodeError::BadMagic,
+        crate::peer_file::DecodeError::WrongNetwork => DecodeError::WrongNetwork,
+    }
+}
+
+fn map_addr_error(error: crate::net::TaggedDecodeError) -> DecodeError {
+    match error {
+        crate::net::TaggedDecodeError::TooShort => DecodeError::TooShort,
+        crate::net::TaggedDecodeError::InvalidKind(kind) => DecodeError::InvalidKind(kind),
+    }
 }
 
 fn decode(
     network: crate::chainparams::Network,
     bytes: &[u8],
 ) -> Result<Vec<crate::net::PeerAddress>, DecodeError> {
-    if bytes.len() < FILE_BYTES_MIN {
-        return Err(DecodeError::TooShort);
-    }
-    if bytes.len() > FILE_BYTES_MAX {
-        return Err(DecodeError::TooLarge);
-    }
-    let Some((body, stored_checksum)) = bytes.split_last_chunk::<CHECKSUM_LEN>() else {
+    let payload =
+        crate::peer_file::decode(bytes, FILE_MAGIC, network, FILE_BYTES_MIN, FILE_BYTES_MAX)
+            .map_err(map_envelope_error)?;
+    let Some((&count, mut cursor)) = payload.split_first() else {
         return Err(DecodeError::TooShort);
     };
-    let computed = bitcoin_hashes::sha256d::Hash::hash(body);
-    if computed.as_byte_array() != stored_checksum {
-        return Err(DecodeError::ChecksumMismatch);
-    }
-    let Some((&header, mut cursor)) = body.split_first_chunk::<HEADER_LEN>() else {
-        return Err(DecodeError::TooShort);
-    };
-    let [magic @ .., n0, n1, n2, n3, count] = header;
-    if magic != FILE_MAGIC {
-        return Err(DecodeError::BadMagic);
-    }
-    if [n0, n1, n2, n3] != network.magic() {
-        return Err(DecodeError::WrongNetwork);
-    }
     if usize::from(count) > ANCHORS_MAX {
         return Err(DecodeError::TooMany(count));
     }
 
     let mut anchors: Vec<crate::net::PeerAddress> = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
-        let Some((&kind, rest)) = cursor.split_first() else {
-            return Err(DecodeError::TooShort);
-        };
-        cursor = rest;
-        let addr = match kind {
-            KIND_IPV4 => {
-                let Some((octets, rest)) = cursor.split_first_chunk::<4>() else {
-                    return Err(DecodeError::TooShort);
-                };
-                cursor = rest;
-                crate::net::NetAddr::V4(std::net::Ipv4Addr::from(*octets))
-            }
-            KIND_IPV6 => {
-                let Some((octets, rest)) = cursor.split_first_chunk::<16>() else {
-                    return Err(DecodeError::TooShort);
-                };
-                cursor = rest;
-                crate::net::NetAddr::from(
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(*octets)).to_canonical(),
-                )
-            }
-            KIND_TORV3 => {
-                let Some((pubkey, rest)) = cursor.split_first_chunk::<32>() else {
-                    return Err(DecodeError::TooShort);
-                };
-                cursor = rest;
-                crate::net::NetAddr::TorV3(*pubkey)
-            }
-            other => return Err(DecodeError::InvalidKind(other)),
-        };
+        let addr = crate::net::NetAddr::decode_tagged(&mut cursor).map_err(map_addr_error)?;
         let Some((port, rest)) = cursor.split_first_chunk::<2>() else {
             return Err(DecodeError::TooShort);
         };
@@ -401,7 +357,7 @@ mod tests {
         );
 
         let mut short_v4 = header(net, 1);
-        short_v4.push(super::KIND_IPV4);
+        short_v4.push(crate::net::NetAddr::KIND_IPV4);
         short_v4.extend_from_slice(&[1, 2, 3]);
         assert_eq!(
             super::decode(net, &sign(short_v4)),
@@ -409,15 +365,23 @@ mod tests {
         );
 
         let mut short_v6 = header(net, 1);
-        short_v6.push(super::KIND_IPV6);
+        short_v6.push(crate::net::NetAddr::KIND_IPV6);
         short_v6.extend_from_slice(&[1; 15]);
         assert_eq!(
             super::decode(net, &sign(short_v6)),
             Err(super::DecodeError::TooShort)
         );
 
+        let mut short_tor = header(net, 1);
+        short_tor.push(crate::net::NetAddr::KIND_TORV3);
+        short_tor.extend_from_slice(&[1; crate::net::TORV3_PUBKEY_LEN - 1]);
+        assert_eq!(
+            super::decode(net, &sign(short_tor)),
+            Err(super::DecodeError::TooShort)
+        );
+
         let mut short_port = header(net, 1);
-        short_port.push(super::KIND_IPV4);
+        short_port.push(crate::net::NetAddr::KIND_IPV4);
         short_port.extend_from_slice(&[1, 2, 3, 4, 80]);
         assert_eq!(
             super::decode(net, &sign(short_port)),
@@ -425,7 +389,7 @@ mod tests {
         );
 
         let mut port_zero = header(net, 1);
-        port_zero.push(super::KIND_IPV4);
+        port_zero.push(crate::net::NetAddr::KIND_IPV4);
         port_zero.extend_from_slice(&[1, 2, 3, 4]);
         port_zero.extend_from_slice(&0_u16.to_be_bytes());
         assert_eq!(
@@ -434,7 +398,7 @@ mod tests {
         );
 
         let mut unspecified_v6 = header(net, 1);
-        unspecified_v6.push(super::KIND_IPV6);
+        unspecified_v6.push(crate::net::NetAddr::KIND_IPV6);
         unspecified_v6.extend_from_slice(&[0; 16]);
         unspecified_v6.extend_from_slice(&8333_u16.to_be_bytes());
         assert_eq!(
@@ -444,7 +408,7 @@ mod tests {
 
         let mut duplicate = header(net, 2);
         for _ in 0..2 {
-            duplicate.push(super::KIND_IPV4);
+            duplicate.push(crate::net::NetAddr::KIND_IPV4);
             duplicate.extend_from_slice(&[1, 2, 3, 4]);
             duplicate.extend_from_slice(&8333_u16.to_be_bytes());
         }

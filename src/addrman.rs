@@ -49,29 +49,25 @@ pub const ADDR_TIME_PENALTY_SECS: u64 = 7_200;
 
 const FILENAME: &str = "addrman.dat";
 const FILENAME_TMP: &str = "addrman.dat.tmp";
-const FILE_MAGIC: [u8; 8] = *b"ELOADDR2";
-const KIND_IPV4: u8 = 4;
-const KIND_IPV6: u8 = 6;
-const KIND_TORV3: u8 = 8;
-const ENCODED_IPV4_BYTES: usize = 1 + 4;
-const ENCODED_IPV6_BYTES: usize = 1 + 16;
-const ENCODED_TORV3_BYTES: usize = 1 + crate::net::TORV3_PUBKEY_LEN;
-const CHECKSUM_LEN: usize = 32;
-const HEADER_BYTES_MIN: usize = 8 + 4 + 32 + 1 + 4 + 4;
+const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOADDR2";
+const HEADER_BYTES_MIN: usize = crate::peer_file::ENVELOPE_HEADER_LEN + 32 + 1 + 4 + 4;
 const HEADER_BYTES_MAX: usize = HEADER_BYTES_MIN + 8;
 const ENTRY_COMMON_FIXED_BYTES: usize =
     size_of::<u16>() + size_of::<u64>() + size_of::<u64>() + 1 + size_of::<u32>();
-const ENTRY_COMMON_BYTES_MIN: usize =
-    ENCODED_IPV4_BYTES + ENCODED_IPV4_BYTES + ENTRY_COMMON_FIXED_BYTES;
-const ENTRY_COMMON_BYTES_MAX: usize =
-    ENCODED_TORV3_BYTES + ENCODED_TORV3_BYTES + ENTRY_COMMON_FIXED_BYTES + 3 * size_of::<u64>();
+const ENTRY_COMMON_BYTES_MIN: usize = crate::net::NetAddr::ENCODED_IPV4_LEN
+    + crate::net::NetAddr::ENCODED_IPV4_LEN
+    + ENTRY_COMMON_FIXED_BYTES;
+const ENTRY_COMMON_BYTES_MAX: usize = crate::net::NetAddr::ENCODED_TORV3_LEN
+    + crate::net::NetAddr::ENCODED_TORV3_LEN
+    + ENTRY_COMMON_FIXED_BYTES
+    + 3 * size_of::<u64>();
 const NEW_ENTRY_FIXED_BYTES_MAX: usize = ENTRY_COMMON_BYTES_MAX + 1;
-const FILE_BYTES_MIN: usize = HEADER_BYTES_MIN + CHECKSUM_LEN;
+const FILE_BYTES_MIN: usize = HEADER_BYTES_MIN + crate::peer_file::CHECKSUM_LEN;
 const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
     + TRIED_CAPACITY * ENTRY_COMMON_BYTES_MAX
     + NEW_CAPACITY * NEW_ENTRY_FIXED_BYTES_MAX
     + NEW_CAPACITY * size_of::<u16>()
-    + CHECKSUM_LEN;
+    + crate::peer_file::CHECKSUM_LEN;
 const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
 const FLAG_LAST_TRY: u8 = 0x01;
@@ -109,9 +105,6 @@ const _: () = assert!(TRIED_COLLISIONS_MAX == 10);
 const _: () = assert!(SELECT_ITERS_MAX >= NEW_BUCKET_COUNT);
 const _: () = assert!(HEADER_BYTES_MIN == 53);
 const _: () = assert!(HEADER_BYTES_MAX == 61);
-const _: () = assert!(ENCODED_IPV4_BYTES == 5);
-const _: () = assert!(ENCODED_IPV6_BYTES == 17);
-const _: () = assert!(ENCODED_TORV3_BYTES == 33);
 const _: () = assert!(ENTRY_COMMON_FIXED_BYTES == 23);
 const _: () = assert!(ENTRY_COMMON_BYTES_MIN == 33);
 const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 113);
@@ -242,7 +235,7 @@ fn encode_addr_key(addr: crate::net::NetSocketAddr) -> ([u8; 35], usize) {
             (out, 18)
         }
         crate::net::NetAddr::TorV3(pubkey) => {
-            out[0] = KIND_TORV3;
+            out[0] = crate::net::NetAddr::KIND_TORV3;
             out[1..33].copy_from_slice(&pubkey);
             out[33..35].copy_from_slice(&port_bytes);
             (out, 35)
@@ -517,7 +510,7 @@ impl Snapshot {
         );
 
         let mut total_bucket_refs = 0_usize;
-        let mut exact_len = HEADER_BYTES_MIN + CHECKSUM_LEN;
+        let mut exact_len = HEADER_BYTES_MIN + crate::peer_file::CHECKSUM_LEN;
         if self.last_good.is_some() {
             exact_len += size_of::<u64>();
         }
@@ -540,39 +533,35 @@ impl Snapshot {
         merged_new.sort_unstable_by_key(|merged| merged.entry.addr);
         assert_addrs_unique_and_disjoint(&sorted_tried, &merged_new);
 
-        let mut out = Vec::with_capacity(exact_len);
-        out.extend_from_slice(&FILE_MAGIC);
-        out.extend_from_slice(&self.network.magic());
-        out.extend_from_slice(&self.secret_key);
-        match self.last_good {
-            None => out.push(0),
-            Some(ts) => {
-                out.push(1);
-                out.extend_from_slice(&ts.to_le_bytes());
+        let out = crate::peer_file::encode(FILE_MAGIC, self.network, exact_len, |out| {
+            out.extend_from_slice(&self.secret_key);
+            match self.last_good {
+                None => out.push(0),
+                Some(ts) => {
+                    out.push(1);
+                    out.extend_from_slice(&ts.to_le_bytes());
+                }
             }
-        }
-        let tried_u32 = u32::try_from(sorted_tried.len()).expect("TRIED_CAPACITY fits in u32");
-        let new_u32 = u32::try_from(merged_new.len()).expect("NEW_CAPACITY fits in u32");
-        out.extend_from_slice(&tried_u32.to_le_bytes());
-        out.extend_from_slice(&new_u32.to_le_bytes());
+            let tried_u32 = u32::try_from(sorted_tried.len()).expect("TRIED_CAPACITY fits in u32");
+            let new_u32 = u32::try_from(merged_new.len()).expect("NEW_CAPACITY fits in u32");
+            out.extend_from_slice(&tried_u32.to_le_bytes());
+            out.extend_from_slice(&new_u32.to_le_bytes());
 
-        for entry in sorted_tried {
-            assert!(is_acceptable(entry.addr, self.network));
-            assert!(is_acceptable_services(entry.services));
-            encode_entry_common(&mut out, entry);
-        }
-        for merged in merged_new {
-            assert!(is_acceptable(merged.entry.addr, self.network));
-            assert!(is_acceptable_services(merged.entry.services));
-            encode_entry_common(&mut out, merged.entry);
-            out.push(merged.refs.get());
-            for &bucket in &merged.buckets[..merged.refs.as_usize()] {
-                out.extend_from_slice(&bucket.to_le_bytes());
+            for entry in sorted_tried {
+                assert!(is_acceptable(entry.addr, self.network));
+                assert!(is_acceptable_services(entry.services));
+                encode_entry_common(out, entry);
             }
-        }
-
-        let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
-        out.extend_from_slice(checksum.as_byte_array());
+            for merged in merged_new {
+                assert!(is_acceptable(merged.entry.addr, self.network));
+                assert!(is_acceptable_services(merged.entry.services));
+                encode_entry_common(out, merged.entry);
+                out.push(merged.refs.get());
+                for &bucket in &merged.buckets[..merged.refs.as_usize()] {
+                    out.extend_from_slice(&bucket.to_le_bytes());
+                }
+            }
+        });
         assert_eq!(out.len(), exact_len);
         assert!(out.len() >= FILE_BYTES_MIN, "{}", out.len());
         assert!(out.len() <= FILE_BYTES_MAX, "{}", out.len());
@@ -872,29 +861,9 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         mapper: G,
         bytes: &[u8],
     ) -> Result<Self, DecodeError> {
-        if bytes.len() < FILE_BYTES_MIN {
-            return Err(DecodeError::TooShort);
-        }
-        if bytes.len() > FILE_BYTES_MAX {
-            return Err(DecodeError::TooLarge);
-        }
-        let Some((body, stored_checksum)) = bytes.split_last_chunk::<CHECKSUM_LEN>() else {
-            return Err(DecodeError::TooShort);
-        };
-        let computed = bitcoin_hashes::sha256d::Hash::hash(body);
-        if computed.as_byte_array() != stored_checksum {
-            return Err(DecodeError::ChecksumMismatch);
-        }
-
-        let mut cursor = body;
-        let magic = take_array::<8>(&mut cursor)?;
-        if magic != FILE_MAGIC {
-            return Err(DecodeError::BadMagic);
-        }
-        let net_magic = take_array::<4>(&mut cursor)?;
-        if net_magic != network.magic() {
-            return Err(DecodeError::WrongNetwork);
-        }
+        let mut cursor =
+            crate::peer_file::decode(bytes, FILE_MAGIC, network, FILE_BYTES_MIN, FILE_BYTES_MAX)
+                .map_err(map_envelope_error)?;
         let secret_key = take_array::<32>(&mut cursor)?;
         let last_good = match take_u8(&mut cursor)? {
             0 => None,
@@ -1831,17 +1800,27 @@ fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
     Ok(bytes)
 }
 
-fn encoded_ip_len(addr: crate::net::NetAddr) -> usize {
-    match addr {
-        crate::net::NetAddr::V4(_) => ENCODED_IPV4_BYTES,
-        crate::net::NetAddr::V6(_) => ENCODED_IPV6_BYTES,
-        crate::net::NetAddr::TorV3(_) => ENCODED_TORV3_BYTES,
+fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
+    match error {
+        crate::peer_file::DecodeError::TooShort => DecodeError::TooShort,
+        crate::peer_file::DecodeError::TooLarge => DecodeError::TooLarge,
+        crate::peer_file::DecodeError::ChecksumMismatch => DecodeError::ChecksumMismatch,
+        crate::peer_file::DecodeError::BadMagic => DecodeError::BadMagic,
+        crate::peer_file::DecodeError::WrongNetwork => DecodeError::WrongNetwork,
+    }
+}
+
+fn map_addr_error(error: crate::net::TaggedDecodeError) -> DecodeError {
+    match error {
+        crate::net::TaggedDecodeError::TooShort => DecodeError::TooShort,
+        crate::net::TaggedDecodeError::InvalidKind(kind) => DecodeError::InvalidKind(kind),
     }
 }
 
 fn encoded_entry_common_len(entry: &SnapshotEntry) -> usize {
-    let mut len =
-        encoded_ip_len(entry.addr.addr()) + encoded_ip_len(entry.source) + ENTRY_COMMON_FIXED_BYTES;
+    let mut len = entry.addr.addr().encoded_tagged_len()
+        + entry.source.encoded_tagged_len()
+        + ENTRY_COMMON_FIXED_BYTES;
     if entry.last_try.is_some() {
         len += size_of::<u64>();
     }
@@ -1856,32 +1835,12 @@ fn encoded_entry_common_len(entry: &SnapshotEntry) -> usize {
     len
 }
 
-fn encode_ip(out: &mut Vec<u8>, addr: crate::net::NetAddr) {
-    assert_eq!(addr, addr.to_canonical());
-    let start_len = out.len();
-    match addr {
-        crate::net::NetAddr::V4(v4) => {
-            out.push(KIND_IPV4);
-            out.extend_from_slice(&v4.octets());
-        }
-        crate::net::NetAddr::V6(v6) => {
-            out.push(KIND_IPV6);
-            out.extend_from_slice(&v6.octets());
-        }
-        crate::net::NetAddr::TorV3(pubkey) => {
-            out.push(KIND_TORV3);
-            out.extend_from_slice(&pubkey);
-        }
-    }
-    assert_eq!(out.len() - start_len, encoded_ip_len(addr));
-}
-
 fn encode_entry_common(out: &mut Vec<u8>, entry: &SnapshotEntry) {
     let start_len = out.len();
-    encode_ip(out, entry.addr.addr());
+    entry.addr.addr().encode_tagged(out);
     out.extend_from_slice(&entry.addr.port().to_be_bytes());
     out.extend_from_slice(&entry.services.to_le_bytes());
-    encode_ip(out, entry.source);
+    entry.source.encode_tagged(out);
     out.extend_from_slice(&entry.last_seen.to_le_bytes());
     let mut flags = 0_u8;
     if entry.last_try.is_some() {
@@ -1933,26 +1892,12 @@ fn take_u64_le(cursor: &mut &[u8]) -> Result<u64, DecodeError> {
     Ok(u64::from_le_bytes(take_array::<8>(cursor)?))
 }
 
-fn decode_ip(cursor: &mut &[u8]) -> Result<crate::net::NetAddr, DecodeError> {
-    match take_u8(cursor)? {
-        KIND_IPV4 => Ok(crate::net::NetAddr::V4(std::net::Ipv4Addr::from(
-            take_array::<4>(cursor)?,
-        ))),
-        KIND_IPV6 => Ok(crate::net::NetAddr::from(
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(take_array::<16>(cursor)?))
-                .to_canonical(),
-        )),
-        KIND_TORV3 => Ok(crate::net::NetAddr::TorV3(take_array::<32>(cursor)?)),
-        other => Err(DecodeError::InvalidKind(other)),
-    }
-}
-
 fn decode_entry_common(
     cursor: &mut &[u8],
     network: crate::chainparams::Network,
     table: Table,
 ) -> Result<AddrEntry, DecodeError> {
-    let ip = decode_ip(cursor)?;
+    let ip = crate::net::NetAddr::decode_tagged(cursor).map_err(map_addr_error)?;
     let port = u16::from_be_bytes(take_array::<2>(cursor)?);
     let addr = crate::net::NetSocketAddr::new(ip, port);
     if !is_acceptable(addr, network) {
@@ -1962,7 +1907,7 @@ fn decode_entry_common(
     if !is_acceptable_services(services) {
         return Err(DecodeError::InvalidServices);
     }
-    let source = decode_ip(cursor)?;
+    let source = crate::net::NetAddr::decode_tagged(cursor).map_err(map_addr_error)?;
     let last_seen = take_u64_le(cursor)?;
     let flags = take_u8(cursor)?;
     if (flags & !FLAGS_KNOWN_MASK) != 0 {
@@ -3517,10 +3462,10 @@ mod tests {
 
         let make_entry = |addr: crate::net::NetSocketAddr, flags: u8| {
             let mut buf = Vec::new();
-            super::encode_ip(&mut buf, addr.addr());
+            addr.addr().encode_tagged(&mut buf);
             buf.extend_from_slice(&addr.port().to_be_bytes());
             buf.extend_from_slice(&1_u64.to_le_bytes());
-            super::encode_ip(&mut buf, src.into());
+            crate::net::NetAddr::from(src).encode_tagged(&mut buf);
             buf.extend_from_slice(&now.to_le_bytes());
             buf.push(flags);
             buf.extend_from_slice(&0_u32.to_le_bytes());
@@ -4076,7 +4021,7 @@ mod tests {
             .position(|window| window == needle)
             .expect("encoded services found");
         encoded[pos..pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        let body_len = encoded.len() - super::CHECKSUM_LEN;
+        let body_len = encoded.len() - crate::peer_file::CHECKSUM_LEN;
         let checksum = bitcoin_hashes::sha256d::Hash::hash(&encoded[..body_len]);
         encoded[body_len..].copy_from_slice(checksum.as_byte_array());
         assert_eq!(
@@ -4157,7 +4102,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut old_file = encoded.clone();
         old_file[..8].copy_from_slice(b"ELOADDR1");
-        let body_len = old_file.len() - super::CHECKSUM_LEN;
+        let body_len = old_file.len() - crate::peer_file::CHECKSUM_LEN;
         let checksum = bitcoin_hashes::sha256d::Hash::hash(&old_file[..body_len]);
         old_file[body_len..].copy_from_slice(checksum.as_byte_array());
         std::fs::write(dir.join(super::FILENAME), &old_file).unwrap();
@@ -4225,7 +4170,7 @@ mod tests {
         let snap = am.snapshot_if_dirty().unwrap();
         let expected = snap.encode();
         let (_, checksum) = expected
-            .split_last_chunk::<{ super::CHECKSUM_LEN }>()
+            .split_last_chunk::<{ crate::peer_file::CHECKSUM_LEN }>()
             .unwrap();
         let legacy_checksum = [
             0x37, 0x9f, 0xf1, 0x66, 0x22, 0xe4, 0x12, 0xf2, 0xd9, 0x7c, 0x95, 0x8c, 0x2d, 0x89,
