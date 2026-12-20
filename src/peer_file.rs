@@ -18,15 +18,19 @@ pub(crate) enum DecodeError {
 pub(crate) fn encode(
     magic: [u8; MAGIC_LEN],
     network: crate::chainparams::Network,
-    capacity: usize,
+    len_max: usize,
     write_payload: impl FnOnce(&mut Vec<u8>),
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(capacity.max(ENVELOPE_HEADER_LEN + CHECKSUM_LEN));
+    assert!(len_max >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN);
+    let mut out = Vec::with_capacity(len_max);
     out.extend_from_slice(&magic);
     out.extend_from_slice(&network.magic());
     write_payload(&mut out);
+    assert_eq!(out[..MAGIC_LEN], magic);
+    assert_eq!(out[MAGIC_LEN..ENVELOPE_HEADER_LEN], network.magic());
     let checksum = bitcoin_hashes::sha256d::Hash::hash(&out);
     out.extend_from_slice(checksum.as_byte_array());
+    assert!(out.len() <= len_max, "{}", out.len());
     out
 }
 
@@ -34,15 +38,15 @@ pub(crate) fn decode(
     bytes: &[u8],
     magic: [u8; MAGIC_LEN],
     network: crate::chainparams::Network,
-    min_len: usize,
-    max_len: usize,
+    len_min: usize,
+    len_max: usize,
 ) -> Result<&[u8], DecodeError> {
-    assert!(min_len >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN);
-    assert!(min_len <= max_len);
-    if bytes.len() < min_len {
+    assert!(len_min >= ENVELOPE_HEADER_LEN + CHECKSUM_LEN);
+    assert!(len_min <= len_max);
+    if bytes.len() < len_min {
         return Err(DecodeError::TooShort);
     }
-    if bytes.len() > max_len {
+    if bytes.len() > len_max {
         return Err(DecodeError::TooLarge);
     }
     let Some((body, stored_checksum)) = bytes.split_last_chunk::<CHECKSUM_LEN>() else {
@@ -67,14 +71,14 @@ pub(crate) fn decode(
 #[cfg(test)]
 mod tests {
     const TEST_MAGIC: [u8; super::MAGIC_LEN] = *b"ELOTEST1";
-    const MIN_LEN: usize = super::ENVELOPE_HEADER_LEN + super::CHECKSUM_LEN;
-    const MAX_LEN: usize = MIN_LEN + 16;
+    const LEN_MIN: usize = super::ENVELOPE_HEADER_LEN + super::CHECKSUM_LEN;
+    const LEN_MAX: usize = LEN_MIN + 16;
 
     #[test]
     fn encode_and_decode_round_trip_exact_wire_bytes() {
         let net = crate::chainparams::Network::Mainnet;
         let payload = b"hello";
-        let encoded = super::encode(TEST_MAGIC, net, MIN_LEN + payload.len(), |out| {
+        let encoded = super::encode(TEST_MAGIC, net, LEN_MIN + payload.len(), |out| {
             out.extend_from_slice(payload);
         });
 
@@ -87,14 +91,14 @@ mod tests {
 
         assert_eq!(encoded, expected);
         assert_eq!(
-            super::decode(&encoded, TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&encoded, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Ok(payload.as_slice())
         );
 
-        let empty = super::encode(TEST_MAGIC, net, MIN_LEN, |_| {});
-        assert_eq!(empty.len(), MIN_LEN);
+        let empty = super::encode(TEST_MAGIC, net, LEN_MIN, |_| {});
+        assert_eq!(empty.len(), LEN_MIN);
         assert_eq!(
-            super::decode(&empty, TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&empty, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Ok(&[][..])
         );
     }
@@ -105,32 +109,32 @@ mod tests {
         let other_net = crate::chainparams::Network::Testnet4;
 
         assert_eq!(
-            super::decode(&[0_u8; MIN_LEN - 1], TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&[0_u8; LEN_MIN - 1], TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Err(super::DecodeError::TooShort)
         );
         assert_eq!(
-            super::decode(&[0_u8; MAX_LEN + 1], TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&[0_u8; LEN_MAX + 1], TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Err(super::DecodeError::TooLarge)
         );
 
-        let valid_other_net = super::encode(*b"BADMAGIC", other_net, MIN_LEN, |_| {});
+        let valid_other_net = super::encode(*b"BADMAGIC", other_net, LEN_MIN, |_| {});
 
         let mut bad_checksum = valid_other_net.clone();
         let last = bad_checksum.len() - 1;
         bad_checksum[last] ^= 0xff;
         assert_eq!(
-            super::decode(&bad_checksum, TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&bad_checksum, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Err(super::DecodeError::ChecksumMismatch)
         );
 
         assert_eq!(
-            super::decode(&valid_other_net, TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&valid_other_net, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Err(super::DecodeError::BadMagic)
         );
 
-        let wrong_network = super::encode(TEST_MAGIC, other_net, MIN_LEN, |_| {});
+        let wrong_network = super::encode(TEST_MAGIC, other_net, LEN_MIN, |_| {});
         assert_eq!(
-            super::decode(&wrong_network, TEST_MAGIC, net, MIN_LEN, MAX_LEN),
+            super::decode(&wrong_network, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
             Err(super::DecodeError::WrongNetwork)
         );
     }

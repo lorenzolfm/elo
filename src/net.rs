@@ -528,7 +528,7 @@ impl NetAddr {
     pub(crate) const KIND_IPV6: u8 = 6;
     pub(crate) const KIND_TORV3: u8 = 8;
     pub(crate) const ENCODED_IPV4_LEN: usize = 1 + 4;
-    pub(crate) const ENCODED_IPV6_LEN: usize = 1 + 16;
+    const ENCODED_IPV6_LEN: usize = 1 + 16;
     pub(crate) const ENCODED_TORV3_LEN: usize = 1 + TORV3_PUBKEY_LEN;
 
     pub(crate) const fn encoded_tagged_len(self) -> usize {
@@ -577,9 +577,7 @@ impl NetAddr {
                     return Err(TaggedDecodeError::TooShort);
                 };
                 *cursor = rest;
-                Ok(Self::from_ip(
-                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(*octets)).to_canonical(),
-                ))
+                Ok(Self::from(std::net::Ipv6Addr::from(*octets)))
             }
             Self::KIND_TORV3 => {
                 let Some((pubkey, rest)) = cursor.split_first_chunk::<TORV3_PUBKEY_LEN>() else {
@@ -6571,9 +6569,15 @@ mod tests {
 
         let mut buf = Vec::new();
         v4.encode_tagged(&mut buf);
-        assert_eq!(buf, [super::NetAddr::KIND_IPV4, 198, 51, 100, 7]);
         v6.encode_tagged(&mut buf);
         tor.encode_tagged(&mut buf);
+        let mut expected = vec![4, 198, 51, 100, 7];
+        expected.extend_from_slice(&[
+            6, 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ]);
+        expected.push(8);
+        expected.extend_from_slice(&[0xab; 32]);
+        assert_eq!(buf, expected);
         buf.push(0xee);
 
         let mut cursor = buf.as_slice();
