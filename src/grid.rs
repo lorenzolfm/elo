@@ -521,13 +521,7 @@ impl FreeSet {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn block_count_max(&self) -> u64 {
         self.block_count_max
     }
@@ -542,24 +536,12 @@ impl FreeSet {
         live.unwrap_or(0)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn committed_count(&self) -> u64 {
         self.committed_count
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn pending_release_count(&self) -> u64 {
         self.released_count
     }
@@ -637,13 +619,7 @@ impl FreeSet {
         assert!(self.reserved_count <= self.block_count_max);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set allocator is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn acquire(&mut self) -> Option<BlockAddress> {
         let address = self.peek_available()?;
         self.acquire_specific(address);
@@ -751,13 +727,7 @@ impl FreeSet {
         self.released_count = 0;
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set checkpoint commit is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn commit_working(&mut self) {
         assert_eq!(self.reserved.len(), self.committed.len());
         let next_count = self.allocated_count();
@@ -773,13 +743,7 @@ impl FreeSet {
         assert!(self.committed_count <= self.block_count_max);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set encoding is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn encode_checkpoint(&self) -> Vec<Vec<u8>> {
         encode_free_set_words(&self.committed, self.block_count_max, self.committed_count)
     }
