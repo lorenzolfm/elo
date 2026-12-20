@@ -11,6 +11,8 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 
 ## Deploy
 
+The worker that deploys has its own Nix store and cleans it. The step has 90 minutes (`timeout_secs`), not garimpo's default 30, because it can have to build everything from scratch. Once homelab pins the commit, the script links the image under `/nix/var/nix/gcroots/deploy`, so the next deploy starts from that build.
+
 On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
 
 Do not add `when.paths` to the step. garimpo cancels a pending run when a newer push comes and compares that push only with the previous tip, so a site-only push could hide a code change that was never deployed. `ci/deploy.sh` compares with the commit that homelab pins instead, and leaves the nodes alone when only the site changed.

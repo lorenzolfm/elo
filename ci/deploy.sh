@@ -9,6 +9,13 @@ work="$(mktemp --directory)"
 trap 'rm --recursive --force -- "$work"' EXIT
 export REGISTRY_AUTH_FILE="$work/auth.json"
 
+keep_build() {
+  local roots=/nix/var/nix/gcroots/deploy
+  if [ -d "$roots" ] && [ -w "$roots" ]; then
+    ln -sfnT "$ELO_IMAGE" "$roots/elo"
+  fi
+}
+
 registry() {
   skopeo --tmpdir "$work" --command-timeout 5m "$@"
 }
@@ -95,6 +102,7 @@ for attempt in 1 2 3; do
   timeout 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$homelab"
   deployed="$(pinned "$homelab")"
   if [[ $deployed == "$sha" ]]; then
+    keep_build
     echo "homelab runs $sha"
     exit
   fi

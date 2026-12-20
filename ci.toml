@@ -28,7 +28,6 @@ needs = [
   "packages.x86_64-linux.default",
   "packages.x86_64-linux.deploy",
 ]
-# The deploy worker shares no Nix store, so it can build the image from scratch.
 timeout_secs = 5400
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
