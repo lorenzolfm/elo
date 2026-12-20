@@ -229,8 +229,8 @@
             };
           });
 
-        portableGates = {
-          inherit elo;
+        prGates = {
+          inherit elo elo-image;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
             // {
@@ -1223,12 +1223,6 @@
             };
           };
         };
-
-        prGates =
-          portableGates
-          // {
-            inherit elo-image;
-          };
 
         checks =
           prGates
