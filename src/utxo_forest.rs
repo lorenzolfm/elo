@@ -5723,6 +5723,10 @@ pub(crate) struct ExternalCoinForest {
     config: ForestConfig,
     has_pending_checkpoint: bool,
     prefetch_pool: PrefetchPool,
+    #[cfg(test)]
+    prefetch_calls: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -5736,6 +5740,10 @@ impl Clone for ExternalCoinForest {
             config: self.config,
             has_pending_checkpoint: self.has_pending_checkpoint,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 }
@@ -6382,6 +6390,10 @@ impl ExternalCoinForest {
             config,
             has_pending_checkpoint: false,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -6405,6 +6417,10 @@ impl ExternalCoinForest {
             config,
             has_pending_checkpoint: false,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -6457,12 +6473,31 @@ impl ExternalCoinForest {
         lookup_manifest_on_grid(&self.grid.as_reader(storage), &self.manifest, outpoint)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prefetch_calls(&self) -> u64 {
+        self.prefetch_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_prefetch_in_flight_max(&self) -> usize {
+        self.last_prefetch_in_flight_max
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn prefetch(
         &self,
         storage: &dyn crate::storage::Storage,
         outpoints: &[crate::transaction::NonNullOutPoint],
         in_flight_max: usize,
     ) -> Result<PrefetchedCoins, ForestError> {
+        #[cfg(test)]
+        {
+            self.prefetch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_prefetch_in_flight_max
+                .store(in_flight_max, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.grid.needs_recovery() {
             return Err(ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
