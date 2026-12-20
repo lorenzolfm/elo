@@ -4888,9 +4888,11 @@ mod tests {
 
     #[test]
     fn connect_first_for_task_reports_one_based_attempt_before_fallback() {
-        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
+        let refusing_socket = tokio::net::TcpSocket::new_v4().unwrap();
+        refusing_socket
+            .bind("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let refused_addr = refusing_socket.local_addr().unwrap();
 
         let open_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open_addr = open_listener.local_addr().unwrap();
@@ -4900,7 +4902,7 @@ mod tests {
 
         block_on(async {
             let addresses = super::Addresses {
-                before: vec![super::PeerAddress::new(closed_addr).unwrap()],
+                before: vec![super::PeerAddress::new(refused_addr).unwrap()],
                 last: super::PeerAddress::new(open_addr).unwrap(),
             };
             let dest = super::Destination::Name {
@@ -4930,11 +4932,12 @@ mod tests {
                     assert_eq!(role, crate::peer_manager::PeerRole::Manual);
                     assert_eq!(attempt, 1);
                     assert_eq!(count, 2);
-                    assert_eq!(address, closed_addr);
+                    assert_eq!(address, refused_addr);
                 }
                 other => panic!("expected DialAttempt, got {other:?}"),
             }
         });
+        drop(refusing_socket);
         accept_thread.join().unwrap();
     }
 
