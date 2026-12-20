@@ -5539,81 +5539,62 @@ fn reindex_superblock_meta(meta: &mut Sector, copy_index: u32) {
     meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
 }
 
-fn write_encoded_superblock_copy(
-    format_version: FormatVersion,
-    storage: &mut dyn Storage,
-    copy_index: u32,
-    meta: &Sector,
-    tails: &[Sector],
-) -> Result<(), StorageError> {
-    assert_eq!(tails.len() + 1, format_version.copy_sectors() as usize);
-    let start = copy_start_sector_versioned(format_version, copy_index);
-    storage.write_sectors(FileId::Superblock, start + 1, tails)?;
-    storage.write_sectors(FileId::Superblock, start, std::slice::from_ref(meta))
+enum SuperblockWrite {
+    Slot(FormatVersion),
+    MigrateToV5,
+    Heal {
+        format_version: FormatVersion,
+        copy_index: u32,
+    },
 }
 
-fn write_superblock_slot_mirrors(
-    format_version: FormatVersion,
-    storage: &mut dyn Storage,
-    first_copy: u32,
-    mut meta: Sector,
-    tails: &[Sector],
-) -> Result<(), StorageError> {
-    for mirror in 0..SUPERBLOCK_MIRRORS_COUNT as u32 {
-        let copy_index = first_copy + mirror;
-        if mirror > 0 {
-            reindex_superblock_meta(&mut meta, copy_index);
-        }
-        write_encoded_superblock_copy(format_version, storage, copy_index, &meta, tails)?;
-    }
-    storage.sync(FileId::Superblock)
-}
-
-fn write_superblock_copy_versioned(
-    format_version: FormatVersion,
+fn write_superblock(
+    target: SuperblockWrite,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
-    copy_index: u32,
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
-    if let Some(legacy_version) = format_version.as_legacy() {
-        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
-            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, copy_index, superblock),
-            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, copy_index, superblock),
-        };
-        write_encoded_superblock_copy(
+    const {
+        assert!(SUPERBLOCK_MIRRORS_COUNT == 2);
+        assert!(SUPERBLOCK_SLOTS_COUNT == 2);
+        assert!(SUPERBLOCK_COPY_SECTORS == LEGACY_SUPERBLOCK_COPY_SECTORS * 2);
+    }
+    let slot = superblock.sequence().slot();
+    let slot_start = u32::try_from(slot * SUPERBLOCK_MIRRORS_COUNT).unwrap();
+    let (format_version, first_copy) = match target {
+        SuperblockWrite::Slot(version) => (version, slot_start),
+        SuperblockWrite::MigrateToV5 => (FormatVersion::V5, slot_start),
+        SuperblockWrite::Heal {
             format_version,
-            storage,
             copy_index,
-            &meta,
-            &[tail, meta_tail, filter_meta_tail],
-        )?;
-    } else {
-        let [
-            meta,
-            tail,
-            meta_tail,
-            filter_meta_tail,
-            txpos_meta_tail,
-            txpos_dir_tail,
-            txpos_data_tail,
-            txid_meta_tail,
-        ] = encode_superblock(network, copy_index, superblock);
-        write_encoded_superblock_copy(
-            format_version,
-            storage,
-            copy_index,
-            &meta,
-            &[
-                tail,
-                meta_tail,
-                filter_meta_tail,
-                txpos_meta_tail,
-                txpos_dir_tail,
-                txpos_data_tail,
-                txid_meta_tail,
-            ],
-        )?;
+        } => {
+            assert_eq!(copy_index as usize / SUPERBLOCK_MIRRORS_COUNT, slot);
+            (format_version, copy_index)
+        }
+    };
+    let sectors: &mut [Sector] = match format_version {
+        FormatVersion::V3 => &mut encode_legacy_v3_superblock(network, first_copy, superblock),
+        FormatVersion::V4 => &mut encode_legacy_v4_superblock(network, first_copy, superblock),
+        FormatVersion::V5 => &mut encode_superblock(network, first_copy, superblock),
+    };
+    assert_eq!(sectors.len() as u64, format_version.copy_sectors());
+    let (meta, tails) = sectors.split_first_mut().unwrap();
+    let write_copy = |storage: &mut dyn Storage, copy_index: u32, meta: &Sector| {
+        assert_eq!(meta.0[12..16], copy_index.to_le_bytes());
+        let start = copy_start_sector_versioned(format_version, copy_index);
+        storage.write_sectors(FileId::Superblock, start + 1, tails)?;
+        storage.write_sectors(FileId::Superblock, start, std::slice::from_ref(meta))
+    };
+    write_copy(storage, first_copy, meta)?;
+    if !matches!(target, SuperblockWrite::Heal { .. }) {
+        let second_copy_overwrites_legacy_slot =
+            matches!(target, SuperblockWrite::MigrateToV5) && slot == 0;
+        if second_copy_overwrites_legacy_slot {
+            storage.sync(FileId::Superblock)?;
+        }
+        let second_copy = first_copy + 1;
+        reindex_superblock_meta(meta, second_copy);
+        write_copy(storage, second_copy, meta)?;
     }
     storage.sync(FileId::Superblock)
 }
@@ -5623,56 +5604,12 @@ fn write_superblock_slot(
     network: crate::chainparams::Network,
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
-    write_superblock_slot_versioned(FormatVersion::V5, storage, network, superblock)
-}
-
-fn write_superblock_slot_versioned(
-    format_version: FormatVersion,
-    storage: &mut dyn Storage,
-    network: crate::chainparams::Network,
-    superblock: &Superblock,
-) -> Result<(), StorageError> {
-    let slot = superblock.sequence().slot();
-    let first_copy = (slot * SUPERBLOCK_MIRRORS_COUNT) as u32;
-    if let Some(legacy_version) = format_version.as_legacy() {
-        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
-            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, first_copy, superblock),
-            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, first_copy, superblock),
-        };
-        write_superblock_slot_mirrors(
-            format_version,
-            storage,
-            first_copy,
-            meta,
-            &[tail, meta_tail, filter_meta_tail],
-        )
-    } else {
-        let [
-            meta,
-            tail,
-            meta_tail,
-            filter_meta_tail,
-            txpos_meta_tail,
-            txpos_dir_tail,
-            txpos_data_tail,
-            txid_meta_tail,
-        ] = encode_superblock(network, first_copy, superblock);
-        write_superblock_slot_mirrors(
-            format_version,
-            storage,
-            first_copy,
-            meta,
-            &[
-                tail,
-                meta_tail,
-                filter_meta_tail,
-                txpos_meta_tail,
-                txpos_dir_tail,
-                txpos_data_tail,
-                txid_meta_tail,
-            ],
-        )
-    }
+    write_superblock(
+        SuperblockWrite::Slot(FormatVersion::V5),
+        storage,
+        network,
+        superblock,
+    )
 }
 
 fn for_each_sector_chunk(
@@ -7560,7 +7497,7 @@ fn finish_migration_to_v5(
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(storage.as_mut(), network, &v5)?;
+            write_superblock(SuperblockWrite::MigrateToV5, storage.as_mut(), network, &v5)?;
             (v5, Vec::new(), Vec::new(), Vec::new())
         } else {
             let pending_sequence = active_sequence.next_pending()?;
@@ -7642,7 +7579,12 @@ fn finish_migration_to_v5(
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(storage.as_mut(), network, &migrated)?;
+            write_superblock(
+                SuperblockWrite::MigrateToV5,
+                storage.as_mut(),
+                network,
+                &migrated,
+            )?;
             replay_pending_migration_versioned(
                 MigrationTarget::V5,
                 storage.as_mut(),
@@ -7782,11 +7724,13 @@ fn select_active_superblock(
         let copy_index = first_copy + mirror;
         let needs_heal = copies[copy_index].as_ref() != Some(&superblock);
         if needs_heal {
-            write_superblock_copy_versioned(
-                format_version,
+            write_superblock(
+                SuperblockWrite::Heal {
+                    format_version,
+                    copy_index: u32::try_from(copy_index).unwrap(),
+                },
                 storage,
                 network,
-                copy_index as u32,
                 &superblock,
             )?;
         }
@@ -12732,7 +12676,12 @@ fn replay_pending_reorg_versioned(
     active.state = SuperblockState::Clean {
         sequence: next_sequence,
     };
-    write_superblock_slot_versioned(format_version, storage, network, active)?;
+    write_superblock(
+        SuperblockWrite::Slot(format_version),
+        storage,
+        network,
+        active,
+    )?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
     storage.sync(FileId::Reorg)?;
     Ok(())
@@ -12982,7 +12931,12 @@ fn replay_pending_migration_versioned(
     active.state = SuperblockState::Clean {
         sequence: pending_sequence.next_clean(),
     };
-    write_superblock_slot_versioned(target_version, storage, network, active)?;
+    write_superblock(
+        SuperblockWrite::Slot(target_version),
+        storage,
+        network,
+        active,
+    )?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
     storage.sync(FileId::Reorg)?;
     assert!(matches!(active.state, SuperblockState::Clean { .. }));
@@ -20654,6 +20608,32 @@ mod tests {
         ));
     }
 
+    fn migration_crash_candidates(
+        base: &super::test_support::SimDisk,
+        ops: &[super::test_support::RecordedOp],
+        op_index: usize,
+    ) -> Vec<super::test_support::SimDisk> {
+        use super::test_support::{RecordedOp, SimDisk};
+
+        let mut candidates = vec![SimDisk::apply_recorded_prefix(base, ops, op_index, None)];
+        if let RecordedOp::Write { file, .. } = ops[op_index] {
+            let torn_offsets = [0, 4, 16, 44, super::SUPERBLOCK_BODY_SIZE];
+            if file == super::FileId::Superblock {
+                let staged = SimDisk::apply_recorded_barriers(base, ops, op_index);
+                candidates.extend(staged.crash_variants(&torn_offsets));
+            }
+            for offset in torn_offsets {
+                candidates.push(SimDisk::apply_recorded_prefix(
+                    base,
+                    ops,
+                    op_index,
+                    Some(offset),
+                ));
+            }
+        }
+        candidates
+    }
+
     #[test]
     fn migrate_v3_tail_only_and_multi_sector_survives_every_crash_and_torn_write() {
         let network = crate::chainparams::Network::Regtest;
@@ -20727,28 +20707,8 @@ mod tests {
                     }
                 }
 
-                let torn_offsets = [0usize, 4, 16, 44, 4064];
-                for prefix_len in 0..=ops.len() {
-                    let crashed = super::test_support::SimDisk::apply_recorded_prefix(
-                        &v3_base, &ops, prefix_len, None,
-                    );
-                    let mut candidates = vec![crashed];
-                    if prefix_len > 0
-                        && matches!(
-                            ops[prefix_len - 1],
-                            super::test_support::RecordedOp::Write { .. }
-                        )
-                    {
-                        for &offset in &torn_offsets {
-                            candidates.push(super::test_support::SimDisk::apply_recorded_prefix(
-                                &v3_base,
-                                &ops,
-                                prefix_len,
-                                Some(offset),
-                            ));
-                        }
-                    }
-                    for disk in candidates {
+                for op_index in 0..ops.len() {
+                    for disk in migration_crash_candidates(&v3_base, &ops, op_index) {
                         let recovery_shared = super::test_support::SharedSimStorage::new(disk);
                         let recovered_store = match super::HeaderStore::open_or_migrate(
                             Box::new(recovery_shared.clone()),
@@ -20798,7 +20758,7 @@ mod tests {
                             }
                             super::OpenedStore::LegacyV3 { .. }
                             | super::OpenedStore::LegacyV4 { .. } => {
-                                panic!("must be v5 after recovery at prefix {prefix_len}")
+                                panic!("must be v5 after recovery at operation {op_index}")
                             }
                         }
                     }
@@ -22335,29 +22295,9 @@ mod tests {
                 }
             }
 
-            let torn_offsets = [0usize, 4, 16, 44, 4064];
             let mut saw_recover_v4 = false;
-            for prefix_len in 0..=ops.len() {
-                let crashed = super::test_support::SimDisk::apply_recorded_prefix(
-                    &v4_base, &ops, prefix_len, None,
-                );
-                let mut candidates = vec![crashed];
-                if prefix_len > 0
-                    && matches!(
-                        ops[prefix_len - 1],
-                        super::test_support::RecordedOp::Write { .. }
-                    )
-                {
-                    for &offset in &torn_offsets {
-                        candidates.push(super::test_support::SimDisk::apply_recorded_prefix(
-                            &v4_base,
-                            &ops,
-                            prefix_len,
-                            Some(offset),
-                        ));
-                    }
-                }
-                for disk in candidates {
+            for op_index in 0..ops.len() {
+                for disk in migration_crash_candidates(&v4_base, &ops, op_index) {
                     let recovery_shared = super::test_support::SharedSimStorage::new(disk);
                     let recovered_store = match super::HeaderStore::open_or_migrate(
                         Box::new(recovery_shared.clone()),
@@ -22415,7 +22355,7 @@ mod tests {
                         }
                         super::OpenedStore::LegacyV3 { .. }
                         | super::OpenedStore::LegacyV4 { .. } => {
-                            panic!("must be v5 after recovery at prefix {prefix_len}")
+                            panic!("must be v5 after recovery at operation {op_index}")
                         }
                     }
                 }
@@ -27984,22 +27924,13 @@ mod tests {
                 work_of_chain(network, &headers),
             )
             .unwrap();
-        let active_copy = (store.sequence.slot() * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
-        let base_sb = match super::read_superblock_copy(&shared, network, active_copy).unwrap() {
-            super::DecodedSuperblock::Valid(superblock) => *superblock,
-            _ => panic!("expected valid superblock"),
-        };
-
         for format_version in [
             super::FormatVersion::V3,
             super::FormatVersion::V4,
             super::FormatVersion::V5,
         ] {
             for seq_value in [2u64, 3u64] {
-                let mut sb = base_sb.clone();
-                sb.state = super::SuperblockState::Clean {
-                    sequence: super::SuperblockSequence::new(seq_value).unwrap(),
-                };
+                let sb = store.clean_superblock(super::SuperblockSequence::new(seq_value).unwrap());
                 let slot = sb.sequence().slot();
                 let first_copy = (slot * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
                 let second_copy = first_copy + 1;
@@ -28008,8 +27939,13 @@ mod tests {
                 let slot_shared =
                     super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
                 let mut writer = slot_shared.clone();
-                super::write_superblock_slot_versioned(format_version, &mut writer, network, &sb)
-                    .unwrap();
+                super::write_superblock(
+                    super::SuperblockWrite::Slot(format_version),
+                    &mut writer,
+                    network,
+                    &sb,
+                )
+                .unwrap();
 
                 let ops = slot_shared.disk().ops().to_vec();
                 assert_eq!(ops.len(), 5);
@@ -28066,66 +28002,44 @@ mod tests {
                 for (copy_index, written_meta, written_tails) in
                     [(first_copy, meta0, tails0), (second_copy, meta1, tails1)]
                 {
-                    match format_version {
+                    let expected: &[super::Sector] = match format_version {
                         super::FormatVersion::V3 => {
-                            let expected =
-                                super::encode_legacy_v3_superblock(network, copy_index, &sb);
-                            assert_eq!(written_meta, &expected[0]);
-                            for (i, tail) in written_tails.iter().enumerate() {
-                                assert_eq!(tail, &expected[i + 1]);
-                            }
-                            let decoded = super::read_legacy_superblock_copy(
-                                &slot_shared,
-                                network,
-                                copy_index,
-                            )
-                            .unwrap();
-                            match decoded {
-                                super::DecodedSuperblock::LegacyV3(superblock) => {
-                                    assert_eq!(*superblock, sb);
-                                }
-                                _ => panic!("expected valid v3 copy"),
-                            }
+                            &super::encode_legacy_v3_superblock(network, copy_index, &sb)
                         }
                         super::FormatVersion::V4 => {
-                            let expected =
-                                super::encode_legacy_v4_superblock(network, copy_index, &sb);
-                            assert_eq!(written_meta, &expected[0]);
-                            for (i, tail) in written_tails.iter().enumerate() {
-                                assert_eq!(tail, &expected[i + 1]);
-                            }
-                            let decoded = super::read_legacy_superblock_copy(
-                                &slot_shared,
-                                network,
-                                copy_index,
-                            )
-                            .unwrap();
-                            match decoded {
-                                super::DecodedSuperblock::LegacyV4(superblock) => {
-                                    assert_eq!(*superblock, sb);
-                                }
-                                _ => panic!("expected valid v4 copy"),
-                            }
+                            &super::encode_legacy_v4_superblock(network, copy_index, &sb)
                         }
                         super::FormatVersion::V5 => {
-                            let expected = super::encode_superblock(network, copy_index, &sb);
-                            assert_eq!(written_meta, &expected[0]);
-                            for (i, tail) in written_tails.iter().enumerate() {
-                                assert_eq!(tail, &expected[i + 1]);
-                            }
-                            let decoded =
-                                super::read_superblock_copy(&slot_shared, network, copy_index)
-                                    .unwrap();
-                            match decoded {
-                                super::DecodedSuperblock::Valid(superblock) => {
-                                    assert_eq!(*superblock, sb);
-                                }
-                                _ => panic!("expected valid v5 copy"),
-                            }
+                            &super::encode_superblock(network, copy_index, &sb)
                         }
+                    };
+                    assert_eq!(written_meta, &expected[0]);
+                    assert_eq!(written_tails, &expected[1..]);
+                    let decoded = match format_version {
+                        super::FormatVersion::V3 | super::FormatVersion::V4 => {
+                            super::read_legacy_superblock_copy(&slot_shared, network, copy_index)
+                        }
+                        super::FormatVersion::V5 => {
+                            super::read_superblock_copy(&slot_shared, network, copy_index)
+                        }
+                    }
+                    .unwrap();
+                    match (format_version, decoded) {
+                        (super::FormatVersion::V3, super::DecodedSuperblock::LegacyV3(copy))
+                        | (super::FormatVersion::V4, super::DecodedSuperblock::LegacyV4(copy))
+                        | (super::FormatVersion::V5, super::DecodedSuperblock::Valid(copy)) => {
+                            assert_eq!(*copy, sb)
+                        }
+                        _ => panic!("expected valid {format_version:?} copy"),
                     }
                 }
 
+                let intact = slot_shared.disk().reboot();
+                slot_shared.disk().corrupt_bit(
+                    super::FileId::Superblock,
+                    start1 as usize * super::SECTOR_SIZE,
+                    0,
+                );
                 slot_shared.disk().clear_trace();
                 let mut copies: [Option<super::Superblock>; super::SUPERBLOCK_COPIES_COUNT] =
                     [None, None, None, None];
@@ -28134,6 +28048,13 @@ mod tests {
                     super::select_active_superblock(format_version, &mut writer, network, &copies)
                         .unwrap();
                 assert_eq!(selected, Some(sb));
+                assert_eq!(
+                    slot_shared
+                        .disk()
+                        .reboot()
+                        .durable_bytes(super::FileId::Superblock),
+                    intact.durable_bytes(super::FileId::Superblock)
+                );
                 let heal_ops = slot_shared.disk().ops().to_vec();
                 assert_eq!(heal_ops.len(), 3);
                 assert!(matches!(
