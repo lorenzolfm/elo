@@ -1939,7 +1939,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     tip_height,
                 );
                 self.synced_connected_height = connected_height;
-                self.window_positions.retain(|&h, _| h > connected_height);
+                self.prune_window_positions_through(connected_height);
                 self.record_connected_batch(
                     batch,
                     &fallback_address,
@@ -1984,7 +1984,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     unconnected_tail,
                 );
                 self.synced_connected_height = connected_height;
-                self.window_positions.retain(|&h, _| h > connected_height);
+                self.prune_window_positions_through(connected_height);
                 self.record_connected_batch(
                     prefix,
                     &fallback_address,
@@ -2564,6 +2564,48 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(any_dropped)
     }
 
+    fn prune_window_positions_through(&mut self, connected_height: usize) {
+        while self
+            .window_positions
+            .first_key_value()
+            .is_some_and(|(&height, _)| height <= connected_height)
+        {
+            self.window_positions.pop_first();
+        }
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_window_positions_contiguous(&self, window_start: usize, window_end: usize) {
+        assert!(window_start <= window_end);
+        let (Some((&first_height, _)), Some((&last_height, _))) = (
+            self.window_positions.first_key_value(),
+            self.window_positions.last_key_value(),
+        ) else {
+            return;
+        };
+        assert_eq!(first_height, window_start);
+        assert!(last_height <= window_end);
+        assert_eq!(self.window_positions.len(), last_height - first_height + 1);
+        #[cfg(any(debug_assertions, test))]
+        {
+            for (offset, &height) in self.window_positions.keys().enumerate() {
+                assert_eq!(height, window_start + offset);
+            }
+        }
+    }
+
+    fn first_missing_window_height(&self, window_start: usize, window_end: usize) -> Option<usize> {
+        self.assert_window_positions_contiguous(window_start, window_end);
+        let Some((&last_height, _)) = self.window_positions.last_key_value() else {
+            return Some(window_start);
+        };
+        if last_height < window_end {
+            Some(last_height + 1)
+        } else {
+            None
+        }
+    }
+
     async fn schedule_block_downloads(
         &mut self,
         preferred: Option<crate::peer_manager::PeerId>,
@@ -2588,13 +2630,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             let connected_height = self.synced_connected_height;
             let tip = self.tip();
             let tip_height = tip.height();
-            self.window_positions.retain(|&h, _| h > connected_height);
+            self.prune_window_positions_through(connected_height);
             if connected_height < tip_height && !candidates.is_empty() {
                 let window_start = connected_height + 1;
                 let window_end = tip_height
                     .min(connected_height.saturating_add(crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW));
-                let first_missing = (window_start..=window_end)
-                    .find(|height| !self.window_positions.contains_key(height));
+                let first_missing = self.first_missing_window_height(window_start, window_end);
                 if let Some(start) = first_missing {
                     if self.in_flight_connect.is_none() {
                         let count =
@@ -2611,6 +2652,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                     self.window_positions.len()
                                         <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
                                 );
+                                self.assert_window_positions_contiguous(window_start, window_end);
                                 self.pending_schedule = false;
                             }
                             Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -11515,6 +11557,263 @@ mod tests {
             let _ = peer_task.await.unwrap();
             owner.shutdown().await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    #[test]
+    fn window_positions_stay_contiguous_across_connect_partial_invalid_and_reorg() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let b1 = mine_regtest_block(1, genesis, 911);
+            let b2 = mine_regtest_block(2, b1.header, 912);
+            let bad_spend = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x55; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let b3_valid_template = mine_regtest_block(3, b2.header, 913);
+            let b3_bad = mine_regtest_block_with_txs(
+                b2.header,
+                crate::block::Transactions {
+                    first: b3_valid_template
+                        .transactions
+                        .as_ref()
+                        .unwrap()
+                        .first
+                        .clone(),
+                    rest: vec![bad_spend],
+                },
+            );
+            let b4 = mine_regtest_block(4, b3_bad.header, 914);
+
+            let mut chain = crate::chain::Chain::new(network);
+            let payload = encode_headers_payload(&[b1.header, b2.header, b3_bad.header, b4.header]);
+            let clock = u64::from(b4.header.time) + 10;
+            chain
+                .extend(
+                    crate::protocol::Headers::decode(&mut payload.as_slice()).unwrap(),
+                    clock,
+                )
+                .unwrap();
+
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [91u8; 32],
+                        network,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(91),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+
+            let start = std::time::Instant::now();
+            let work_min = crate::pow::chain_work_min(network);
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let id1 = crate::peer_manager::PeerId::new(1);
+            let addr1: std::net::SocketAddr = "127.0.0.161:18444".parse().unwrap();
+            let s1 = make_synced_on_handle(
+                &node.chain,
+                work_min,
+                crate::headerssync::Salt::new([9, 1], 0),
+                clock,
+                start,
+            )
+            .await;
+            let _rx1 = insert_synthetic_peer(
+                &mut node,
+                id1,
+                addr1,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s1),
+            );
+            assert_eq!(
+                node.tick_peer_once(id1, &mut on_log).await.unwrap(),
+                super::PeerTickOutcome::Active
+            );
+            assert_eq!(node.first_missing_window_height(1, 4), Some(1));
+            assert!(
+                !node
+                    .schedule_block_downloads(None, &mut on_log)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![1, 2, 3, 4]
+            );
+            assert_eq!(node.first_missing_window_height(1, 4), None);
+            assert_eq!(node.first_missing_window_height(1, 6), Some(5));
+            assert!(!node.pending_schedule);
+
+            assert!(
+                !node
+                    .schedule_block_downloads(None, &mut on_log)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![1, 2, 3, 4]
+            );
+
+            let msg_b1 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b1));
+            node.handle_peer_message(id1, msg_b1, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(node.connected_height(), 1);
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![2, 3, 4]
+            );
+            assert_eq!(node.first_missing_window_height(2, 4), None);
+
+            let msg_b3 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b3_bad));
+            node.handle_peer_message(id1, msg_b3, &mut on_log)
+                .await
+                .unwrap();
+            let msg_b4 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b4));
+            node.handle_peer_message(id1, msg_b4, &mut on_log)
+                .await
+                .unwrap();
+            let msg_b2 = test_message(crate::protocol::BLOCK, &encode_block_payload(&b2));
+            node.handle_peer_message(id1, msg_b2, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(node.connected_height(), 2);
+            assert!(!node.connected.contains_key(&id1));
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![3, 4]
+            );
+            assert_eq!(node.first_missing_window_height(3, 4), None);
+
+            let id2 = crate::peer_manager::PeerId::new(2);
+            let addr2: std::net::SocketAddr = "127.0.0.162:18444".parse().unwrap();
+            let s2 = make_synced_on_handle(
+                &node.chain,
+                work_min,
+                crate::headerssync::Salt::new([9, 2], 0),
+                clock,
+                start,
+            )
+            .await;
+            let _rx2 = insert_synthetic_peer(
+                &mut node,
+                id2,
+                addr2,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s2),
+            );
+            node.tick_peer(id2, &mut on_log).await.unwrap();
+
+            let fork_blocks = mine_regtest_chain(b2.header, 3, 3, 991);
+            let fork_headers = [
+                fork_blocks[0].header,
+                fork_blocks[1].header,
+                fork_blocks[2].header,
+            ];
+            let fork_msg = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&fork_headers),
+            );
+            node.handle_peer_message(id2, fork_msg, &mut on_log)
+                .await
+                .unwrap();
+            let empty_hdrs = test_message(crate::protocol::HEADERS, &[0]);
+            node.handle_peer_message(id2, empty_hdrs, &mut on_log)
+                .await
+                .unwrap();
+            let id3 = crate::peer_manager::PeerId::new(3);
+            let addr3: std::net::SocketAddr = "127.0.0.163:18444".parse().unwrap();
+            let s3 = make_synced_on_handle(
+                &node.chain,
+                work_min,
+                crate::headerssync::Salt::new([9, 3], 0),
+                clock,
+                start,
+            )
+            .await;
+            let _rx3 = insert_synthetic_peer(
+                &mut node,
+                id3,
+                addr3,
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(s3),
+            );
+            node.tick_peer(id3, &mut on_log).await.unwrap();
+            let fork_msg_a = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&fork_headers),
+            );
+            node.handle_peer_message(id3, fork_msg_a, &mut on_log)
+                .await
+                .unwrap();
+            let fork_msg_b = test_message(
+                crate::protocol::HEADERS,
+                &encode_headers_payload(&fork_headers),
+            );
+            node.handle_peer_message(id3, fork_msg_b, &mut on_log)
+                .await
+                .unwrap();
+
+            assert_eq!(node.tip().height(), 5);
+            assert_eq!(node.connected_height(), 2);
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![3, 4, 5]
+            );
+            assert_eq!(node.first_missing_window_height(3, 5), None);
+            assert_eq!(
+                node.window_positions.get(&3).unwrap().hash(),
+                fork_blocks[0].header.hash()
+            );
+            assert_eq!(
+                node.window_positions.get(&5).unwrap().hash(),
+                fork_blocks[2].header.hash()
+            );
+
+            node.prune_window_positions_through(4);
+            assert_eq!(
+                node.window_positions.keys().copied().collect::<Vec<_>>(),
+                vec![5]
+            );
+            assert_eq!(node.first_missing_window_height(5, 5), None);
+            node.prune_window_positions_through(5);
+            assert!(node.window_positions.is_empty());
+            assert_eq!(node.first_missing_window_height(6, 8), Some(6));
         });
     }
 }
