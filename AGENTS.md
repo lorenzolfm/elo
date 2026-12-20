@@ -53,7 +53,7 @@ actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
 shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also smoke-tests the elo image and the site container. Garimpo builds the fuzz and mutants images on pushes to main, independently of deploy. Building the fuzz image runs the full elo-fuzz gate.
+Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images on pushes to main, independently of deploy. Building the fuzz image runs the full elo-fuzz gate.
 
 ```sh
 nix flake check

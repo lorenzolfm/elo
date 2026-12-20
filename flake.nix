@@ -25,7 +25,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "aarch64-darwin"
       ];
 
       perSystem = {
@@ -226,12 +225,12 @@
               description = "A Bitcoin node daemon";
               homepage = "https://github.com/lorenzolfm/elo";
               mainProgram = "elo";
-              platforms = pkgs.lib.platforms.unix;
+              platforms = pkgs.lib.platforms.linux;
             };
           });
 
-        portableGates = {
-          inherit elo;
+        prGates = {
+          inherit elo elo-image;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
             // {
@@ -244,7 +243,6 @@
               src = testSrc;
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
-              __darwinAllowLocalNetworking = true;
               preCheck = ''
                 threads="$(nproc)"
                 if (( ''${NIX_BUILD_CORES:-0} > 0 && NIX_BUILD_CORES < threads )); then
@@ -1007,7 +1005,6 @@
               cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
             };
             nativeBuildInputs = [pkgs.cargo-fuzz];
-            __darwinAllowLocalNetworking = true;
             buildPhaseCargoCommand = ''
               cargo fmt --manifest-path fuzz/Cargo.toml --check
               RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
@@ -1227,12 +1224,6 @@
           };
         };
 
-        prGates =
-          portableGates
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-image;
-          };
-
         checks =
           prGates
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
@@ -1250,11 +1241,9 @@
             deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks prPackages;};
           };
 
-        batchPackages =
-          {inherit elo-fuzz;}
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image elo-mutants-image;
-          };
+        batchPackages = {
+          inherit elo-fuzz elo-fuzz-image elo-mutants-image;
+        };
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;

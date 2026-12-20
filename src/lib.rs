@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("elo supports Linux only");
+
 mod addr_relay;
 pub mod addrman;
 pub mod anchors;
