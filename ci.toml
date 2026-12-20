@@ -25,7 +25,7 @@ needs = [
 ]
 timeout_secs = 5400
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
+command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
 name = "elo-fuzz-image"
