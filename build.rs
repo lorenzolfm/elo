@@ -6,7 +6,7 @@ const EMBEDDED_ASMAP_SHA256: [u8; 32] = [
 ];
 
 fn main() -> std::process::ExitCode {
-    println!("cargo:rerun-if-changed={EMBEDDED_ASMAP_PATH}");
+    println!("cargo::rerun-if-changed={EMBEDDED_ASMAP_PATH}");
     let bytes = match std::fs::read(EMBEDDED_ASMAP_PATH) {
         Ok(bytes) => bytes,
         Err(error) => {

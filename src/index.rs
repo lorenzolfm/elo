@@ -3720,13 +3720,10 @@ mod tests {
                 None,
             );
             let (recovered_chain, _) = open_sim_chain(crashed);
-            assert!(matches!(
-                recovered_chain.txpos_height(),
-                Some(49) | Some(105)
-            ));
+            assert!(matches!(recovered_chain.txpos_height(), Some(49 | 105)));
             assert!(matches!(
                 recovered_chain.txid_height(),
-                Some(39) | Some(103) | Some(105)
+                Some(39 | 103 | 105)
             ));
             let mut rec_txpos = recovered_chain
                 .with_store(super::TxposConsumer::open)
@@ -3756,14 +3753,8 @@ mod tests {
                     Some(512),
                 );
                 let (recovered_torn, _) = open_sim_chain(torn);
-                assert!(matches!(
-                    recovered_torn.txpos_height(),
-                    Some(49) | Some(105)
-                ));
-                assert!(matches!(
-                    recovered_torn.txid_height(),
-                    Some(39) | Some(103) | Some(105)
-                ));
+                assert!(matches!(recovered_torn.txpos_height(), Some(49 | 105)));
+                assert!(matches!(recovered_torn.txid_height(), Some(39 | 103 | 105)));
                 let mut torn_txpos = recovered_torn
                     .with_store(super::TxposConsumer::open)
                     .unwrap();
