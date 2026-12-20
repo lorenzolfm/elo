@@ -1,7 +1,5 @@
 use crate::serialize::Decode;
-use std::os::unix::fs::FileExt;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 pub(crate) const SECTOR_SIZE: usize = 4096;
 
@@ -376,13 +374,10 @@ const _: () = assert!(
 const _: () = assert!(UNDO_RAW_SIZE_MAX <= u32::MAX as usize);
 const _: () = assert!(crate::block::BLOCK_TRANSACTIONS_COUNT_MAX <= u32::MAX as usize);
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
 const O_DIRECT: i32 = 0o40000;
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_DIRECT: i32 = 0o200000;
 
 pub(crate) const IO_CHUNK_SECTORS_MAX: usize = 64;
@@ -2310,30 +2305,19 @@ fn open_with_direct_fallback(
 ) -> Result<std::fs::File, StorageError> {
     #[cfg(test)]
     record_open_call();
-    #[cfg(target_os = "linux")]
-    {
-        let mut direct = std::fs::OpenOptions::new();
-        configure(&mut direct);
-        direct.custom_flags(O_DIRECT);
-        match direct.open(path) {
-            Ok(opened) => Ok(opened),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                let mut fallback = std::fs::OpenOptions::new();
-                configure(&mut fallback);
-                fallback.open(path).map_err(|fallback_error| {
-                    StorageError::from_io(file, Operation::Open, &fallback_error)
-                })
-            }
-            Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
+    let mut direct = std::fs::OpenOptions::new();
+    configure(&mut direct);
+    direct.custom_flags(O_DIRECT);
+    match direct.open(path) {
+        Ok(opened) => Ok(opened),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            let mut fallback = std::fs::OpenOptions::new();
+            configure(&mut fallback);
+            fallback.open(path).map_err(|fallback_error| {
+                StorageError::from_io(file, Operation::Open, &fallback_error)
+            })
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut options = std::fs::OpenOptions::new();
-        configure(&mut options);
-        options
-            .open(path)
-            .map_err(|error| StorageError::from_io(file, Operation::Open, &error))
+        Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
     }
 }
 

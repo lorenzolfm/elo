@@ -30,8 +30,6 @@ jobs:
         include:
           - name: aarch64-linux
             runs-on: ubuntu-24.04-arm
-          - name: aarch64-darwin
-            runs-on: macos-15
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -62,7 +60,6 @@ jobs:
         run: nix build --no-link --print-build-logs .#elo-test
 
       - name: elo-image
-        if: ${{ runner.os == 'Linux' }}
         run: nix build --no-link --print-build-logs .#elo-image
 
   fuzz-image:
