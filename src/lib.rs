@@ -34,6 +34,7 @@ mod net_processing;
 pub mod netgroup;
 pub mod node;
 mod p2p_bounds;
+mod peer_file;
 pub mod peer_manager;
 mod policy;
 mod pow;

@@ -506,6 +506,12 @@ pub fn is_onion_host(host: &str) -> bool {
             .eq_ignore_ascii_case(ONION_SUFFIX.as_bytes())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TaggedDecodeError {
+    TooShort,
+    InvalidKind(u8),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NetAddr {
     V4(std::net::Ipv4Addr),
@@ -513,7 +519,77 @@ pub enum NetAddr {
     TorV3([u8; TORV3_PUBKEY_LEN]),
 }
 
+const _: () = assert!(NetAddr::ENCODED_IPV4_LEN == 5);
+const _: () = assert!(NetAddr::ENCODED_IPV6_LEN == 17);
+const _: () = assert!(NetAddr::ENCODED_TORV3_LEN == 33);
+
 impl NetAddr {
+    pub(crate) const KIND_IPV4: u8 = 4;
+    pub(crate) const KIND_IPV6: u8 = 6;
+    pub(crate) const KIND_TORV3: u8 = 8;
+    pub(crate) const ENCODED_IPV4_LEN: usize = 1 + 4;
+    const ENCODED_IPV6_LEN: usize = 1 + 16;
+    pub(crate) const ENCODED_TORV3_LEN: usize = 1 + TORV3_PUBKEY_LEN;
+
+    pub(crate) const fn encoded_tagged_len(self) -> usize {
+        match self {
+            Self::V4(_) => Self::ENCODED_IPV4_LEN,
+            Self::V6(_) => Self::ENCODED_IPV6_LEN,
+            Self::TorV3(_) => Self::ENCODED_TORV3_LEN,
+        }
+    }
+
+    pub(crate) fn encode_tagged(self, out: &mut Vec<u8>) {
+        assert_eq!(self, self.to_canonical());
+        let start_len = out.len();
+        match self {
+            Self::V4(v4) => {
+                out.push(Self::KIND_IPV4);
+                out.extend_from_slice(&v4.octets());
+            }
+            Self::V6(v6) => {
+                out.push(Self::KIND_IPV6);
+                out.extend_from_slice(&v6.octets());
+            }
+            Self::TorV3(pubkey) => {
+                out.push(Self::KIND_TORV3);
+                out.extend_from_slice(&pubkey);
+            }
+        }
+        assert_eq!(out.len() - start_len, self.encoded_tagged_len());
+    }
+
+    pub(crate) fn decode_tagged(cursor: &mut &[u8]) -> Result<Self, TaggedDecodeError> {
+        let Some((&kind, rest)) = cursor.split_first() else {
+            return Err(TaggedDecodeError::TooShort);
+        };
+        *cursor = rest;
+        match kind {
+            Self::KIND_IPV4 => {
+                let Some((octets, rest)) = cursor.split_first_chunk::<4>() else {
+                    return Err(TaggedDecodeError::TooShort);
+                };
+                *cursor = rest;
+                Ok(Self::V4(std::net::Ipv4Addr::from(*octets)))
+            }
+            Self::KIND_IPV6 => {
+                let Some((octets, rest)) = cursor.split_first_chunk::<16>() else {
+                    return Err(TaggedDecodeError::TooShort);
+                };
+                *cursor = rest;
+                Ok(Self::from(std::net::Ipv6Addr::from(*octets)))
+            }
+            Self::KIND_TORV3 => {
+                let Some((pubkey, rest)) = cursor.split_first_chunk::<TORV3_PUBKEY_LEN>() else {
+                    return Err(TaggedDecodeError::TooShort);
+                };
+                *cursor = rest;
+                Ok(Self::TorV3(*pubkey))
+            }
+            other => Err(TaggedDecodeError::InvalidKind(other)),
+        }
+    }
+
     pub fn from_ip(ip: std::net::IpAddr) -> Self {
         match ip.to_canonical() {
             std::net::IpAddr::V4(v4) => Self::V4(v4),
@@ -6477,5 +6553,81 @@ mod tests {
             assert_eq!(budget.global_receive_bytes(), 0);
             peer_task.await.unwrap();
         });
+    }
+
+    #[test]
+    fn net_addr_tagged_codec_round_trips_exact_bytes_and_canonicalizes_ipv6() {
+        let v4 = super::NetAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 7));
+        let v6 = super::NetAddr::V6(std::net::Ipv6Addr::new(
+            0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111,
+        ));
+        let tor = super::NetAddr::TorV3([0xab_u8; super::TORV3_PUBKEY_LEN]);
+
+        assert_eq!(v4.encoded_tagged_len(), super::NetAddr::ENCODED_IPV4_LEN);
+        assert_eq!(v6.encoded_tagged_len(), super::NetAddr::ENCODED_IPV6_LEN);
+        assert_eq!(tor.encoded_tagged_len(), super::NetAddr::ENCODED_TORV3_LEN);
+
+        let mut buf = Vec::new();
+        v4.encode_tagged(&mut buf);
+        v6.encode_tagged(&mut buf);
+        tor.encode_tagged(&mut buf);
+        let mut expected = vec![4, 198, 51, 100, 7];
+        expected.extend_from_slice(&[
+            6, 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11,
+        ]);
+        expected.push(8);
+        expected.extend_from_slice(&[0xab; 32]);
+        assert_eq!(buf, expected);
+        buf.push(0xee);
+
+        let mut cursor = buf.as_slice();
+        assert_eq!(super::NetAddr::decode_tagged(&mut cursor), Ok(v4));
+        assert_eq!(super::NetAddr::decode_tagged(&mut cursor), Ok(v6));
+        assert_eq!(super::NetAddr::decode_tagged(&mut cursor), Ok(tor));
+        assert_eq!(cursor, &[0xee]);
+
+        let mapped = std::net::Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped();
+        let mut mapped_wire = vec![super::NetAddr::KIND_IPV6];
+        mapped_wire.extend_from_slice(&mapped.octets());
+        let mut mapped_cursor = mapped_wire.as_slice();
+        assert_eq!(super::NetAddr::decode_tagged(&mut mapped_cursor), Ok(v4));
+        assert!(mapped_cursor.is_empty());
+    }
+
+    #[test]
+    fn net_addr_tagged_decode_rejects_truncation_and_unknown_kinds() {
+        let mut empty = &[][..];
+        assert_eq!(
+            super::NetAddr::decode_tagged(&mut empty),
+            Err(super::TaggedDecodeError::TooShort)
+        );
+
+        let mut unknown = &[99_u8][..];
+        assert_eq!(
+            super::NetAddr::decode_tagged(&mut unknown),
+            Err(super::TaggedDecodeError::InvalidKind(99))
+        );
+
+        let mut short_v4 = &[super::NetAddr::KIND_IPV4, 1, 2, 3][..];
+        assert_eq!(
+            super::NetAddr::decode_tagged(&mut short_v4),
+            Err(super::TaggedDecodeError::TooShort)
+        );
+
+        let mut short_v6 = vec![super::NetAddr::KIND_IPV6];
+        short_v6.extend_from_slice(&[1_u8; 15]);
+        let mut short_v6_cursor = short_v6.as_slice();
+        assert_eq!(
+            super::NetAddr::decode_tagged(&mut short_v6_cursor),
+            Err(super::TaggedDecodeError::TooShort)
+        );
+
+        let mut short_tor = vec![super::NetAddr::KIND_TORV3];
+        short_tor.extend_from_slice(&[2_u8; super::TORV3_PUBKEY_LEN - 1]);
+        let mut short_tor_cursor = short_tor.as_slice();
+        assert_eq!(
+            super::NetAddr::decode_tagged(&mut short_tor_cursor),
+            Err(super::TaggedDecodeError::TooShort)
+        );
     }
 }
