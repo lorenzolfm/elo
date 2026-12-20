@@ -2055,13 +2055,11 @@ fn is_valid_der(der: &[u8]) -> bool {
     is_der_integer(r) && is_der_integer(s)
 }
 
-fn is_low_s(der: &[u8]) -> bool {
-    let Ok(signature) = secp256k1::ecdsa::Signature::from_der_lax(der) else {
-        return false;
-    };
+fn parse_low_s(der: &[u8]) -> Option<secp256k1::ecdsa::Signature> {
+    let signature = secp256k1::ecdsa::Signature::from_der_lax(der).ok()?;
     let mut normalized = signature;
     normalized.normalize_s();
-    normalized == signature
+    (normalized == signature).then_some(normalized)
 }
 
 fn is_defined_hash_type(hash_type: u8) -> bool {
@@ -2074,21 +2072,23 @@ fn is_defined_hash_type(hash_type: u8) -> bool {
 fn check_signature_encoding(
     signature: Signature<'_>,
     flags: ScriptFlags,
-) -> Result<(), ScriptError> {
+) -> Result<Option<secp256k1::ecdsa::Signature>, ScriptError> {
     let Signature::Encoded { der, hash_type } = signature else {
-        return Ok(());
+        return Ok(None);
     };
     let strict_der = flags.eval.dersig || flags.policy.low_s || flags.policy.strictenc;
     if strict_der && !is_valid_der(der) {
         return Err(ScriptError::SigDer);
     }
-    if flags.policy.low_s && !is_low_s(der) {
-        return Err(ScriptError::SigHighS);
-    }
+    let parsed = if flags.policy.low_s {
+        Some(parse_low_s(der).ok_or(ScriptError::SigHighS)?)
+    } else {
+        None
+    };
     if flags.policy.strictenc && !is_defined_hash_type(hash_type) {
         return Err(ScriptError::SigHashType);
     }
-    Ok(())
+    Ok(parsed)
 }
 
 fn is_compressed_public_key(public_key: &[u8]) -> bool {
@@ -2151,29 +2151,121 @@ fn find_and_delete_signature<'a>(
     Ok(deleted)
 }
 
-fn check_ecdsa_signature(
-    signature: Signature<'_>,
-    public_key: &element::Element,
-    script_code: bounded_script::BoundedScript<'_>,
-    checker: Checker<'_>,
-) -> bool {
-    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key.as_slice()) else {
-        return false;
-    };
-    let Signature::Encoded { der, hash_type } = signature else {
-        return false;
-    };
-    let Ok(mut signature) = secp256k1::ecdsa::Signature::from_der_lax(der) else {
-        return false;
-    };
+fn parse_ecdsa_signature(der: &[u8]) -> Option<secp256k1::ecdsa::Signature> {
+    let mut signature = secp256k1::ecdsa::Signature::from_der_lax(der).ok()?;
     signature.normalize_s();
+    Some(signature)
+}
+
+fn ecdsa_signature_hash(
+    checker: Checker<'_>,
+    script_code: bounded_script::BoundedScript<'_>,
+    hash_type: u8,
+) -> [u8; 32] {
     let hash_type = u32::from(hash_type);
-    let hash = match checker.sig_version {
+    match checker.sig_version {
         SigVersion::Base => legacy_signature_hash(checker.spending, script_code, hash_type),
         SigVersion::WitnessV0 => {
             witness_v0_signature_hash(checker.spending, script_code, hash_type)
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PreparedSignature<'a> {
+    Invalid,
+    Unparsed {
+        der: &'a [u8],
+        hash_type: u8,
+    },
+    Parsed {
+        signature: secp256k1::ecdsa::Signature,
+        hash_type: u8,
+    },
+}
+
+impl<'a> PreparedSignature<'a> {
+    fn new(
+        signature: Signature<'a>,
+        parsed: Option<secp256k1::ecdsa::Signature>,
+    ) -> PreparedSignature<'a> {
+        match signature {
+            Signature::Empty => {
+                assert!(parsed.is_none());
+                PreparedSignature::Invalid
+            }
+            Signature::Encoded { der, hash_type } => match parsed {
+                Some(signature) => PreparedSignature::Parsed {
+                    signature,
+                    hash_type,
+                },
+                None => PreparedSignature::Unparsed { der, hash_type },
+            },
+        }
+    }
+
+    fn resolve(&mut self) -> Option<(secp256k1::ecdsa::Signature, u8)> {
+        match *self {
+            PreparedSignature::Invalid => None,
+            PreparedSignature::Parsed {
+                signature,
+                hash_type,
+            } => Some((signature, hash_type)),
+            PreparedSignature::Unparsed { der, hash_type } => {
+                if let Some(signature) = parse_ecdsa_signature(der) {
+                    *self = PreparedSignature::Parsed {
+                        signature,
+                        hash_type,
+                    };
+                    Some((signature, hash_type))
+                } else {
+                    *self = PreparedSignature::Invalid;
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct SighashCache {
+    entries: [(u8, [u8; 32]); MULTISIG_PUBKEYS_COUNT_MAX],
+    len: usize,
+}
+
+impl SighashCache {
+    fn new() -> SighashCache {
+        SighashCache {
+            entries: [(0, [0; 32]); MULTISIG_PUBKEYS_COUNT_MAX],
+            len: 0,
+        }
+    }
+
+    fn get_or_compute(&mut self, hash_type: u8, compute: impl FnOnce() -> [u8; 32]) -> [u8; 32] {
+        for &(cached_type, digest) in &self.entries[..self.len] {
+            if cached_type == hash_type {
+                return digest;
+            }
+        }
+        assert!(self.len < self.entries.len());
+        let digest = compute();
+        self.entries[self.len] = (hash_type, digest);
+        self.len += 1;
+        digest
+    }
+}
+
+fn check_ecdsa_signature(
+    signature: &mut PreparedSignature<'_>,
+    public_key: &element::Element,
+    sighash: impl FnOnce(u8) -> [u8; 32],
+) -> bool {
+    let Ok(public_key) = secp256k1::PublicKey::from_slice(public_key.as_slice()) else {
+        return false;
     };
+    let Some((signature, hash_type)) = signature.resolve() else {
+        return false;
+    };
+    let hash = sighash(hash_type);
     secp256k1::ecdsa::verify(
         &signature,
         secp256k1::Message::from_digest(hash),
@@ -2314,10 +2406,12 @@ fn check_sig_op(
             let public_key = &stack[start + 1];
             let script_code = find_and_delete_signature(*script_code, signature_element, flags)?;
             let signature = Signature::new(signature_element);
-            check_signature_encoding(signature, flags)?;
+            let parsed_signature = check_signature_encoding(signature, flags)?;
             check_public_key_encoding(public_key, flags, SigVersion::Base)?;
-            let success =
-                check_ecdsa_signature(signature, public_key, script_code.as_bounded(), checker);
+            let mut prepared = PreparedSignature::new(signature, parsed_signature);
+            let success = check_ecdsa_signature(&mut prepared, public_key, |hash_type| {
+                ecdsa_signature_hash(checker, script_code.as_bounded(), hash_type)
+            });
             check_null_fail(success, signature_element, flags)?;
             success
         }
@@ -2330,9 +2424,12 @@ fn check_sig_op(
             let signature_element = &stack[start];
             let public_key = &stack[start + 1];
             let signature = Signature::new(signature_element);
-            check_signature_encoding(signature, flags)?;
+            let parsed_signature = check_signature_encoding(signature, flags)?;
             check_public_key_encoding(public_key, flags, SigVersion::WitnessV0)?;
-            let success = check_ecdsa_signature(signature, public_key, *script_code, checker);
+            let mut prepared = PreparedSignature::new(signature, parsed_signature);
+            let success = check_ecdsa_signature(&mut prepared, public_key, |hash_type| {
+                ecdsa_signature_hash(checker, *script_code, hash_type)
+            });
             check_null_fail(success, signature_element, flags)?;
             success
         }
@@ -2423,17 +2520,30 @@ fn check_multisig(
         }
         SigVersion::WitnessV0 => ScriptCode::Borrowed(script_code),
     };
+    let mut sighashes = SighashCache::new();
+    let mut active_signature: Option<PreparedSignature<'_>> = None;
     let mut signatures_left = signatures_count;
     let mut keys_left = keys_count;
     let mut success = true;
     while success && signatures_left > 0 {
         assert!(signatures_left <= keys_left);
-        let signature = Signature::new(&signatures[signatures_left - 1]);
+        let prepared = match active_signature.as_mut() {
+            Some(prepared) => prepared,
+            None => {
+                let signature = Signature::new(&signatures[signatures_left - 1]);
+                let parsed = check_signature_encoding(signature, checker.flags)?;
+                active_signature.insert(PreparedSignature::new(signature, parsed))
+            }
+        };
         let public_key = &keys[keys_left - 1];
-        check_signature_encoding(signature, checker.flags)?;
         check_public_key_encoding(public_key, checker.flags, checker.sig_version)?;
-        if check_ecdsa_signature(signature, public_key, script_code.as_bounded(), checker) {
+        if check_ecdsa_signature(prepared, public_key, |hash_type| {
+            sighashes.get_or_compute(hash_type, || {
+                ecdsa_signature_hash(checker, script_code.as_bounded(), hash_type)
+            })
+        }) {
             signatures_left -= 1;
+            active_signature = None;
         }
         keys_left -= 1;
         success = signatures_left <= keys_left;
@@ -6156,5 +6266,467 @@ mod tests {
             assert!(EVERY.contains(reduced));
             assert!(reduced.contains(reduced));
         }
+    }
+
+    fn legacy_15_of_20_multisig_fixture(
+        extra_inputs: usize,
+        extra_outputs: usize,
+    ) -> (
+        crate::transaction::CheckedRegularTransaction,
+        Vec<crate::transaction::SpendableOutput>,
+    ) {
+        let secrets: Vec<_> = (1u8..=20)
+            .map(|k| secp256k1::SecretKey::from_secret_bytes([k; 32]).unwrap())
+            .collect();
+        let mut script_pubkey = vec![super::OP_1 + 14];
+        for secret in &secrets {
+            let pk = secp256k1::PublicKey::from_secret_key(secret).serialize();
+            script_pubkey.extend_from_slice(&push_bytes(&pk));
+        }
+        script_pubkey.extend_from_slice(&[1, 20, super::OP_CHECKMULTISIG]);
+        let mut inputs = Vec::with_capacity(1 + extra_inputs);
+        let mut spent_outputs = Vec::with_capacity(1 + extra_inputs);
+        for i in 0..=extra_inputs {
+            let mut txid = [0u8; 32];
+            txid[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            inputs.push(tx_in(
+                crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array(txid),
+                    vout: 0,
+                },
+                &[],
+            ));
+            spent_outputs.push(spent_output(
+                1000,
+                if i == 0 {
+                    &script_pubkey
+                } else {
+                    &[super::OP_1]
+                },
+            ));
+        }
+        let mut outputs = Vec::with_capacity(1 + extra_outputs);
+        for _ in 0..=extra_outputs {
+            outputs.push(crate::transaction::TxOut {
+                value: 1000,
+                script_pubkey: vec![super::OP_1],
+            });
+        }
+        let unsigned = checked(
+            crate::transaction::Transaction::new(1, inputs.clone(), outputs.clone(), 0).unwrap(),
+        );
+        let precomputed = precompute(&unsigned, &spent_outputs);
+        let spending = precomputed.spending_input(0).unwrap();
+        let script_code = super::bounded_script::BoundedScript::new(&script_pubkey).unwrap();
+        let digest =
+            super::legacy_signature_hash(spending, script_code, u32::from(super::SIGHASH_ALL));
+        let mut script_sig = vec![super::OP_0];
+        for secret in &secrets[0..15] {
+            let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), secret);
+            let mut der = sig.serialize_der().to_vec();
+            der.push(super::SIGHASH_ALL);
+            script_sig.extend_from_slice(&push_bytes(&der));
+        }
+        inputs[0].script_sig = script_sig;
+        let signed = checked(crate::transaction::Transaction::new(1, inputs, outputs, 0).unwrap());
+        (signed, spent_outputs)
+    }
+
+    #[test]
+    fn legacy_15_of_20_multisig_verifies_under_standard_and_legacy_flags() {
+        let (tx, spent_outputs) = legacy_15_of_20_multisig_fixture(16, 16);
+        let precomputed = precompute(&tx, &spent_outputs);
+        let spending = precomputed.spending_input(0).unwrap();
+        assert_eq!(
+            super::verify_script(spending, super::ScriptFlags::STANDARD),
+            Ok(())
+        );
+        assert_eq!(super::verify_script(spending, ALL), Ok(()));
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_legacy_15_of_20_multisig() {
+        let (tx, spent_outputs) = legacy_15_of_20_multisig_fixture(100, 100);
+        let precomputed = precompute(&tx, &spent_outputs);
+        let spending = precomputed.spending_input(0).unwrap();
+        let iterations: u32 = 200;
+        for _ in 0..10 {
+            assert_eq!(
+                super::verify_script(spending, super::ScriptFlags::STANDARD),
+                Ok(())
+            );
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..iterations {
+            assert_eq!(
+                super::verify_script(spending, super::ScriptFlags::STANDARD),
+                Ok(())
+            );
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "15-of-20 legacy multisig (101 inputs, 101 outputs): {iterations} iterations in {:?} ({:?}/iter)",
+            elapsed,
+            elapsed / iterations
+        );
+    }
+
+    fn high_s_der(sig: secp256k1::ecdsa::Signature) -> Vec<u8> {
+        const ORDER: [u8; 32] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xfe, 0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b, 0xbf, 0xd2, 0x5e, 0x8c,
+            0xd0, 0x36, 0x41, 0x41,
+        ];
+        let mut compact = sig.serialize_compact();
+        let mut borrow: u16 = 0;
+        for i in (0..32).rev() {
+            let sub = u16::from(compact[32 + i]) + borrow;
+            let ord = u16::from(ORDER[i]);
+            if ord >= sub {
+                compact[32 + i] = (ord - sub) as u8;
+                borrow = 0;
+            } else {
+                compact[32 + i] = (ord + 256 - sub) as u8;
+                borrow = 1;
+            }
+        }
+        assert_eq!(borrow, 0);
+        secp256k1::ecdsa::Signature::from_compact(&compact)
+            .unwrap()
+            .serialize_der()
+            .to_vec()
+    }
+
+    #[test]
+    fn check_signature_encoding_returns_parsed_low_s_signature() {
+        let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
+        let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([9; 32]), &secret);
+        let mut low_s_bytes = sig.serialize_der().to_vec();
+        low_s_bytes.push(super::SIGHASH_ALL);
+        let low_s_elem = super::element::Element::new(&low_s_bytes).unwrap();
+        let low_s_sig = super::Signature::new(&low_s_elem);
+
+        assert_eq!(
+            super::check_signature_encoding(super::Signature::Empty, super::ScriptFlags::STANDARD),
+            Ok(None)
+        );
+        assert_eq!(
+            super::check_signature_encoding(low_s_sig, super::ScriptFlags::STANDARD),
+            Ok(Some(sig))
+        );
+        assert_eq!(super::check_signature_encoding(low_s_sig, ALL), Ok(None));
+
+        let mut high_s_bytes = high_s_der(sig);
+        high_s_bytes.push(super::SIGHASH_ALL);
+        let high_s_elem = super::element::Element::new(&high_s_bytes).unwrap();
+        let high_s_sig = super::Signature::new(&high_s_elem);
+        assert_eq!(
+            super::check_signature_encoding(high_s_sig, super::ScriptFlags::STANDARD),
+            Err(super::ScriptError::SigHighS)
+        );
+        assert_eq!(super::check_signature_encoding(high_s_sig, ALL), Ok(None));
+
+        let bad_der_elem = super::element::Element::new(&[0x30, 0x01, super::SIGHASH_ALL]).unwrap();
+        assert_eq!(
+            super::check_signature_encoding(
+                super::Signature::new(&bad_der_elem),
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigDer)
+        );
+
+        let mut bad_hashtype_bytes = sig.serialize_der().to_vec();
+        bad_hashtype_bytes.push(0x00);
+        let bad_hashtype_elem = super::element::Element::new(&bad_hashtype_bytes).unwrap();
+        assert_eq!(
+            super::check_signature_encoding(
+                super::Signature::new(&bad_hashtype_elem),
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigHashType)
+        );
+    }
+
+    #[test]
+    fn prepared_signature_parses_lazily_and_caches_result() {
+        let secret = secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap();
+        let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([5; 32]), &secret);
+        let mut empty = super::PreparedSignature::new(super::Signature::Empty, None);
+        assert!(matches!(empty, super::PreparedSignature::Invalid));
+        assert_eq!(empty.resolve(), None);
+
+        let high_der = high_s_der(sig);
+        let mut high_bytes = high_der.clone();
+        high_bytes.push(super::SIGHASH_NONE);
+        let high_elem = super::element::Element::new(&high_bytes).unwrap();
+        let mut lazy = super::PreparedSignature::new(super::Signature::new(&high_elem), None);
+        assert!(matches!(lazy, super::PreparedSignature::Unparsed { .. }));
+        assert_eq!(lazy.resolve(), Some((sig, super::SIGHASH_NONE)));
+        assert!(matches!(lazy, super::PreparedSignature::Parsed { .. }));
+        assert_eq!(lazy.resolve(), Some((sig, super::SIGHASH_NONE)));
+
+        let mut pre_parsed =
+            super::PreparedSignature::new(super::Signature::new(&high_elem), Some(sig));
+        assert!(matches!(
+            pre_parsed,
+            super::PreparedSignature::Parsed { .. }
+        ));
+        assert_eq!(pre_parsed.resolve(), Some((sig, super::SIGHASH_NONE)));
+
+        let invalid_elem = super::element::Element::new(&[0x00, super::SIGHASH_ALL]).unwrap();
+        let mut invalid = super::PreparedSignature::new(super::Signature::new(&invalid_elem), None);
+        assert!(matches!(invalid, super::PreparedSignature::Unparsed { .. }));
+        assert_eq!(invalid.resolve(), None);
+        assert!(matches!(invalid, super::PreparedSignature::Invalid));
+        assert_eq!(invalid.resolve(), None);
+    }
+
+    #[test]
+    fn sighash_cache_deduplicates_by_hash_type_up_to_multisig_limit() {
+        let mut cache = super::SighashCache::new();
+        let mut calls: usize = 0;
+        for hash_type in 0..super::MULTISIG_PUBKEYS_COUNT_MAX as u8 {
+            let expected = [hash_type.wrapping_add(1); 32];
+            let first = cache.get_or_compute(hash_type, || {
+                calls += 1;
+                expected
+            });
+            assert_eq!(first, expected);
+            assert_eq!(calls, usize::from(hash_type) + 1);
+            let second = cache.get_or_compute(hash_type, || {
+                calls += 1;
+                [0xff; 32]
+            });
+            assert_eq!(second, expected);
+            assert_eq!(calls, usize::from(hash_type) + 1);
+        }
+        for hash_type in (0..super::MULTISIG_PUBKEYS_COUNT_MAX as u8).rev() {
+            let expected = [hash_type.wrapping_add(1); 32];
+            let cached = cache.get_or_compute(hash_type, || {
+                calls += 1;
+                [0xff; 32]
+            });
+            assert_eq!(cached, expected);
+        }
+        assert_eq!(calls, super::MULTISIG_PUBKEYS_COUNT_MAX);
+    }
+
+    #[test]
+    fn legacy_multisig_mixed_hash_types_invalid_pubkeys_and_unused_trailing_signature() {
+        let secrets: Vec<_> = (11u8..=13)
+            .map(|k| secp256k1::SecretKey::from_secret_bytes([k; 32]).unwrap())
+            .collect();
+        let pks: Vec<[u8; 33]> = secrets
+            .iter()
+            .map(|s| secp256k1::PublicKey::from_secret_key(s).serialize())
+            .collect();
+        let mut script_pubkey = vec![super::OP_1 + 2];
+        script_pubkey.extend_from_slice(&push_bytes(&pks[0]));
+        script_pubkey.extend_from_slice(&push_bytes(&[0x00, 0x01]));
+        script_pubkey.extend_from_slice(&push_bytes(&pks[1]));
+        script_pubkey.extend_from_slice(&push_bytes(&[0x02; 33]));
+        script_pubkey.extend_from_slice(&push_bytes(&pks[2]));
+        script_pubkey.extend_from_slice(&[super::OP_1 + 4, super::OP_CHECKMULTISIG]);
+
+        let unsigned = checked(core_spend(
+            crate::transaction::Witness::default(),
+            0,
+            &[],
+            &script_pubkey,
+        ));
+        let spent = [spent_output(0, &script_pubkey)];
+        let precomputed = precompute(&unsigned, &spent);
+        let spending = precomputed.spending_input(0).unwrap();
+        let script_code = super::bounded_script::BoundedScript::new(&script_pubkey).unwrap();
+
+        let hash_types = [
+            super::SIGHASH_ALL,
+            super::SIGHASH_NONE,
+            super::SIGHASH_SINGLE | super::SIGHASH_ANYONECANPAY,
+        ];
+        let mut script_sig = vec![super::OP_0];
+        for (secret, &hash_type) in secrets.iter().zip(hash_types.iter()) {
+            let digest = super::legacy_signature_hash(spending, script_code, u32::from(hash_type));
+            let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), secret);
+            let mut der = sig.serialize_der().to_vec();
+            der.push(hash_type);
+            script_sig.extend_from_slice(&push_bytes(&der));
+        }
+        assert_eq!(verify(&script_sig, &script_pubkey, ALL), Ok(()));
+
+        let mut two_of_three = vec![super::OP_1 + 1];
+        for pk in &pks {
+            two_of_three.extend_from_slice(&push_bytes(pk));
+        }
+        two_of_three.extend_from_slice(&[super::OP_1 + 2, super::OP_CHECKMULTISIG]);
+        let wrong_secret = secp256k1::SecretKey::from_secret_bytes([99; 32]).unwrap();
+        let wrong_sig =
+            secp256k1::ecdsa::sign(secp256k1::Message::from_digest([1; 32]), &wrong_secret);
+        let mut wrong_der = wrong_sig.serialize_der().to_vec();
+        wrong_der.push(super::SIGHASH_ALL);
+        let mut trailing_bad_script_sig = vec![super::OP_0];
+        trailing_bad_script_sig.extend_from_slice(&push_bytes(&[0x30, 0x01]));
+        trailing_bad_script_sig.extend_from_slice(&push_bytes(&wrong_der));
+        assert_eq!(
+            verify(
+                &trailing_bad_script_sig,
+                &two_of_three,
+                core_flags("DERSIG")
+            ),
+            Err(super::ScriptError::EvalFalse)
+        );
+        assert_eq!(
+            verify(
+                &trailing_bad_script_sig,
+                &two_of_three,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigNullFail)
+        );
+    }
+
+    #[test]
+    fn witness_v0_multisig_mixed_hash_types_and_standard_error_ordering() {
+        let secrets: Vec<_> = (21u8..=24)
+            .map(|k| secp256k1::SecretKey::from_secret_bytes([k; 32]).unwrap())
+            .collect();
+        let pks: Vec<[u8; 33]> = secrets
+            .iter()
+            .map(|s| secp256k1::PublicKey::from_secret_key(s).serialize())
+            .collect();
+        let mut witness_script = vec![super::OP_1 + 1];
+        for pk in &pks {
+            witness_script.extend_from_slice(&push_bytes(pk));
+        }
+        witness_script.extend_from_slice(&[super::OP_1 + 3, super::OP_CHECKMULTISIG]);
+        let script_hash = bitcoin_hashes::sha256::Hash::hash(&witness_script);
+        let mut script_pubkey = vec![super::OP_0, 32];
+        script_pubkey.extend_from_slice(script_hash.as_byte_array());
+
+        let unsigned = checked(core_spend(
+            crate::transaction::Witness::default(),
+            1000,
+            &[],
+            &script_pubkey,
+        ));
+        let spent = [spent_output(1000, &script_pubkey)];
+        let precomputed = precompute(&unsigned, &spent);
+        let spending = precomputed.spending_input(0).unwrap();
+        let script_code = super::bounded_script::BoundedScript::new(&witness_script).unwrap();
+
+        let sign_v0 = |secret: &secp256k1::SecretKey, hash_type: u8| -> Vec<u8> {
+            let digest =
+                super::witness_v0_signature_hash(spending, script_code, u32::from(hash_type));
+            let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(digest), secret);
+            let mut der = sig.serialize_der().to_vec();
+            der.push(hash_type);
+            der
+        };
+        let sig0 = sign_v0(&secrets[0], super::SIGHASH_ALL);
+        let sig1 = sign_v0(
+            &secrets[1],
+            super::SIGHASH_NONE | super::SIGHASH_ANYONECANPAY,
+        );
+        let valid_witness = vec![
+            Vec::new(),
+            sig0.clone(),
+            sig1.clone(),
+            witness_script.clone(),
+        ];
+        assert_eq!(
+            verify_with_witness(
+                &valid_witness,
+                1000,
+                &[],
+                &script_pubkey,
+                super::ScriptFlags::STANDARD
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            verify_with_witness(&valid_witness, 1000, &[], &script_pubkey, ALL),
+            Ok(())
+        );
+
+        let uncompressed_pk =
+            secp256k1::PublicKey::from_secret_key(&secrets[0]).serialize_uncompressed();
+        let mut uncompressed_script = vec![super::OP_1];
+        uncompressed_script.extend_from_slice(&push_bytes(&uncompressed_pk));
+        uncompressed_script.extend_from_slice(&push_bytes(&pks[1]));
+        uncompressed_script.extend_from_slice(&[super::OP_1 + 1, super::OP_CHECKMULTISIG]);
+        let unc_hash = bitcoin_hashes::sha256::Hash::hash(&uncompressed_script);
+        let mut unc_spk = vec![super::OP_0, 32];
+        unc_spk.extend_from_slice(unc_hash.as_byte_array());
+
+        let bad_der = vec![0x30, 0x01, super::SIGHASH_ALL];
+        assert_eq!(
+            verify_with_witness(
+                &[Vec::new(), bad_der, uncompressed_script.clone()],
+                1000,
+                &[],
+                &unc_spk,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigDer)
+        );
+
+        let sample_sig =
+            secp256k1::ecdsa::sign(secp256k1::Message::from_digest([3; 32]), &secrets[0]);
+        let mut high_s = high_s_der(sample_sig);
+        high_s.push(super::SIGHASH_ALL);
+        assert_eq!(
+            verify_with_witness(
+                &[Vec::new(), high_s, uncompressed_script.clone()],
+                1000,
+                &[],
+                &unc_spk,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigHighS)
+        );
+
+        let mut bad_ht = sample_sig.serialize_der().to_vec();
+        bad_ht.push(0x00);
+        assert_eq!(
+            verify_with_witness(
+                &[Vec::new(), bad_ht, uncompressed_script.clone()],
+                1000,
+                &[],
+                &unc_spk,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigHashType)
+        );
+
+        let mut valid_nonmatching = sample_sig.serialize_der().to_vec();
+        valid_nonmatching.push(super::SIGHASH_ALL);
+        assert_eq!(
+            verify_with_witness(
+                &[Vec::new(), valid_nonmatching.clone(), uncompressed_script],
+                1000,
+                &[],
+                &unc_spk,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::WitnessPubkeyType)
+        );
+
+        let fail_witness = vec![
+            Vec::new(),
+            valid_nonmatching.clone(),
+            valid_nonmatching,
+            witness_script,
+        ];
+        assert_eq!(
+            verify_with_witness(
+                &fail_witness,
+                1000,
+                &[],
+                &script_pubkey,
+                super::ScriptFlags::STANDARD
+            ),
+            Err(super::ScriptError::SigNullFail)
+        );
     }
 }
