@@ -58,17 +58,30 @@ fi
 
 mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ ci/smoke-site.sh)
 wait $!
+mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- garimpo.toml fuzz/Cargo.toml)
+wait $!
+
+if (( ${#staged_shell_scripts[@]} + ${#staged_garimpo[@]} == 0 )); then
+  exit 0
+fi
+
+staged_tree="$(mktemp -d)"
+trap 'rm -r -- "$staged_tree"' EXIT
+if (( ${#staged_garimpo[@]} > 0 )); then
+  git checkout-index --prefix="$staged_tree/" --ignore-skip-worktree-bits --all
+else
+  git checkout-index --prefix="$staged_tree/" -- "${staged_shell_scripts[@]}"
+fi
+
 if (( ${#staged_shell_scripts[@]} > 0 )); then
   require_cmd shellcheck
   unset SHELLCHECK_OPTS
-  shellcheck --norc --shell=bash -- "${staged_shell_scripts[@]}"
+  (cd "$staged_tree" && shellcheck --norc --shell=bash -- "${staged_shell_scripts[@]}")
 fi
 
-mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- garimpo.toml fuzz/Cargo.toml)
-wait $!
 if (( ${#staged_garimpo[@]} > 0 )); then
   if command -v nix >/dev/null 2>&1; then
-    nix build --no-link .#elo-garimpo
+    (cd "$staged_tree" && nix build --no-link .#elo-garimpo)
   else
     echo "pre-commit: warning: missing nix; skipping .#elo-garimpo check" >&2
   fi
