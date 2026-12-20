@@ -437,14 +437,41 @@ impl crate::mempool::Mempool {
         chain: &crate::chain::ChainInner,
         transaction: &crate::transaction::CheckedRegularTransaction,
     ) -> Result<Vec<Coin>, crate::storage::StorageError> {
-        transaction
-            .inputs()
-            .map(|input| {
-                self.coin(input.previous_output(), |outpoint| chain.coin(outpoint))
-                    .transpose()
-            })
-            .map_while(std::convert::identity)
-            .collect()
+        let mut resolved = Vec::with_capacity(transaction.inputs_count().get());
+        let mut confirmed_outpoints = Vec::new();
+        for input in transaction.inputs() {
+            let outpoint = input.previous_output();
+            match self.unconfirmed_coin(outpoint) {
+                crate::mempool::UnconfirmedCoin::Found(output) => {
+                    resolved.push(Some(Coin::Unconfirmed(output)));
+                }
+                crate::mempool::UnconfirmedCoin::Missing => return Ok(Vec::new()),
+                crate::mempool::UnconfirmedCoin::NotInMempool => {
+                    resolved.push(None);
+                    confirmed_outpoints.push(outpoint);
+                }
+            }
+        }
+        if confirmed_outpoints.is_empty() {
+            return Ok(resolved.into_iter().flatten().collect());
+        }
+        let confirmed = chain.coins(&confirmed_outpoints)?;
+        assert_eq!(confirmed.len(), confirmed_outpoints.len());
+        let mut confirmed_iter = confirmed.into_iter();
+        let mut coins = Vec::with_capacity(resolved.len());
+        for slot in resolved {
+            match slot {
+                Some(coin) => coins.push(coin),
+                None => match confirmed_iter
+                    .next()
+                    .expect("confirmed coin slot matches outpoint")
+                {
+                    Some(coin) => coins.push(Coin::Confirmed(coin)),
+                    None => break,
+                },
+            }
+        }
+        Ok(coins)
     }
 }
 
@@ -1700,6 +1727,201 @@ mod tests {
             outcomes.extend(support::mempool_accept(&data));
         }
         assert!(outcomes.iter().eq(&OUTCOMES), "{outcomes:?}");
+    }
+
+    #[test]
+    fn cold_multi_input_transaction_batches_utxo_prefetch_and_storage_lock() {
+        let genesis = support::NETWORK.genesis();
+        let mut prev = genesis;
+        let headers: Vec<crate::block::BlockHeader> = (1..=10u32)
+            .map(|height| {
+                prev = crate::block::BlockHeader {
+                    prev: prev.hash(),
+                    time: genesis.time + height * 600,
+                    ..prev
+                };
+                prev
+            })
+            .collect();
+        let script = witness_script_hash(&[OP_TRUE]);
+        let make_outpoint = |tag: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            crate::transaction::OutPoint {
+                txid: bitcoin_hashes::sha256d::Hash::from_byte_array(bytes),
+                vout: 0,
+            }
+        };
+        let make_key = |outpoint| crate::transaction::NonNullOutPoint::new(outpoint).unwrap();
+        let make_forest_coin = |value: i64, out_num: u64| {
+            crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(value).unwrap(),
+                crate::transaction::SpendableScript::new(script.clone()).unwrap(),
+                std::num::NonZeroU32::new(1).unwrap(),
+                false,
+                crate::utxo_forest::OutNum::new(out_num).unwrap(),
+            )
+        };
+
+        let cold_count = 64u32;
+        let mut flushed_coins = Vec::with_capacity(cold_count as usize);
+        for index in 0..cold_count {
+            let outpoint = make_outpoint(index + 1);
+            flushed_coins.push((
+                make_key(outpoint),
+                make_forest_coin(VALUE, u64::from(index)),
+            ));
+        }
+        let nursery_spent_outpoint = make_outpoint(1);
+        let nursery_live_1 = make_outpoint(500);
+        let nursery_live_2 = make_outpoint(501);
+        let nursery_live_3 = make_outpoint(502);
+        let nursery_coins = vec![
+            (
+                make_key(nursery_live_1),
+                make_forest_coin(VALUE, u64::from(cold_count)),
+            ),
+            (
+                make_key(nursery_live_2),
+                make_forest_coin(VALUE, u64::from(cold_count) + 1),
+            ),
+            (
+                make_key(nursery_live_3),
+                make_forest_coin(VALUE, u64::from(cold_count) + 2),
+            ),
+        ];
+
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let nursery_spent_entry = flushed_coins[0].clone();
+        let mut chain = crate::chain::ChainInner::with_forest_coins(
+            support::NETWORK,
+            &headers,
+            storage.clone(),
+            flushed_coins,
+            nursery_coins,
+            vec![nursery_spent_entry],
+        );
+        let mut pool = pool(100_000_000);
+
+        let parent_inputs = vec![crate::transaction::TxIn {
+            previous_output: nursery_live_1,
+            script_sig: Vec::new(),
+            sequence: u32::MAX,
+            witness: witness(&[vec![OP_TRUE]]),
+        }];
+        let parent_outputs = vec![
+            crate::transaction::TxOut {
+                value: VALUE - 2_000,
+                script_pubkey: script.clone(),
+            },
+            crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0x42],
+            },
+        ];
+        let parent =
+            crate::transaction::Transaction::new(2, parent_inputs, parent_outputs, 0).unwrap();
+        let parent_spendable = crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout: 0,
+        };
+        let parent_unspendable = crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout: 1,
+        };
+        let parent_oob = crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout: 9,
+        };
+
+        let locks_before = chain.persistent_lock_count();
+        let prefetches_before = chain.forest_prefetch_calls();
+        let sectors_before = storage.disk().reads.sectors;
+        assert_eq!(pool.accept(&mut chain, parent, 0), Ok(()));
+        assert_eq!(chain.persistent_lock_count(), locks_before);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+        assert_eq!(storage.disk().reads.sectors, sectors_before);
+
+        let unconfirmed_only = spend(&[parent_spendable], &[VALUE - 4_000]);
+        let unconfirmed_child_out = output_of(&unconfirmed_only);
+        assert_eq!(pool.accept(&mut chain, unconfirmed_only, 0), Ok(()));
+        assert_eq!(chain.persistent_lock_count(), locks_before);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+        assert_eq!(storage.disk().reads.sectors, sectors_before);
+
+        let tombstone_tx = spend(&[nursery_spent_outpoint], &[VALUE - 2_000]);
+        assert_eq!(
+            pool.accept(&mut chain, tombstone_tx, 0),
+            Err(super::Rule::MissingInputs.into())
+        );
+        assert_eq!(chain.persistent_lock_count(), locks_before);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+        assert_eq!(storage.disk().reads.sectors, sectors_before);
+
+        for invalid_unconfirmed in [parent_unspendable, parent_oob] {
+            let short_circuit_tx = spend(
+                &[make_outpoint(2), invalid_unconfirmed, make_outpoint(3)],
+                &[VALUE - 2_000],
+            );
+            assert_eq!(
+                pool.accept(&mut chain, short_circuit_tx, 0),
+                Err(super::Rule::MissingInputs.into())
+            );
+            assert_eq!(chain.persistent_lock_count(), locks_before);
+            assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+            assert_eq!(storage.disk().reads.sectors, sectors_before);
+        }
+
+        let mut mixed_inputs = Vec::new();
+        mixed_inputs.push(unconfirmed_child_out);
+        for index in 2..42u32 {
+            mixed_inputs.push(make_outpoint(index));
+        }
+        mixed_inputs.push(nursery_live_2);
+        let total_in = (VALUE - 4_000) + 41 * VALUE;
+        let cold_tx = spend(&mixed_inputs, &[total_in - 20_000]);
+        assert_eq!(pool.accept(&mut chain, cold_tx, 0), Ok(()));
+        assert_eq!(chain.persistent_lock_count(), locks_before + 1);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before + 1);
+        assert_eq!(
+            chain.last_forest_prefetch_in_flight_max(),
+            crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX
+        );
+        assert!(storage.disk().reads.sectors > sectors_before);
+
+        let locks_before = chain.persistent_lock_count();
+        let prefetches_before = chain.forest_prefetch_calls();
+        let missing_cold_tx = spend(
+            &[make_outpoint(42), make_outpoint(999), make_outpoint(43)],
+            &[VALUE - 2_000],
+        );
+        assert_eq!(
+            pool.accept(&mut chain, missing_cold_tx, 0),
+            Err(super::Rule::MissingInputs.into())
+        );
+        assert_eq!(chain.persistent_lock_count(), locks_before + 1);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before + 1);
+
+        let stats_before = *pool.watch_stats().borrow();
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        let io_err_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
+        let result = pool.accept(&mut chain, io_err_tx, 0);
+        storage.disk().clear_fail();
+        assert!(matches!(result, Err(super::Error::Storage(_))));
+        let stats_after = *pool.watch_stats().borrow();
+        assert_eq!(stats_after.accepts, stats_before.accepts);
+        assert_eq!(stats_after.rejects, stats_before.rejects);
+
+        let nursery_only_tx = spend(&[nursery_live_3], &[VALUE - 2_000]);
+        let locks_before = chain.persistent_lock_count();
+        let prefetches_before = chain.forest_prefetch_calls();
+        assert_eq!(pool.accept(&mut chain, nursery_only_tx, 0), Ok(()));
+        assert_eq!(chain.persistent_lock_count(), locks_before);
+        assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
     }
 
     #[cfg(fuzzing)]
