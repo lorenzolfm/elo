@@ -224,6 +224,8 @@ pub(crate) struct StoreLocks {
     store: std::sync::Mutex<crate::storage::HeaderStore>,
     index_writer: std::sync::Mutex<()>,
     size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    lock_count: std::sync::atomic::AtomicU64,
 }
 
 impl StoreLocks {
@@ -232,6 +234,8 @@ impl StoreLocks {
             size_on_disk: store.cached_size_on_disk(),
             store: std::sync::Mutex::new(store),
             index_writer: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            lock_count: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -273,7 +277,13 @@ enum StoreState {
 impl StoreState {
     fn lock_if_persistent(&self) -> Option<std::sync::MutexGuard<'_, crate::storage::HeaderStore>> {
         match self {
-            StoreState::Persistent(store) => Some(lock_header_store(store)),
+            StoreState::Persistent(store) => {
+                #[cfg(test)]
+                store
+                    .lock_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(lock_header_store(store))
+            }
             StoreState::Memory => None,
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
         }
@@ -3975,6 +3985,7 @@ impl ChainInner {
         self.utxo.next_out_num()
     }
 
+    #[cfg(test)]
     pub(crate) fn coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -3982,6 +3993,43 @@ impl ChainInner {
         let guard = self.store.lock_if_persistent();
         let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         self.utxo.coin(storage, outpoint)
+    }
+
+    pub(crate) fn coins(
+        &self,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+    ) -> Result<Option<Vec<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
+        let batch = self.utxo.coin_batch(outpoints);
+        if batch.has_spent() {
+            return Ok(None);
+        }
+        let coins = batch.resolve(|read| {
+            let guard = self.store.lock_if_persistent();
+            let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+            read(storage)
+        })?;
+        assert_eq!(coins.len(), outpoints.len());
+        Ok(coins.collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persistent_lock_count(&self) -> u64 {
+        match &self.store {
+            StoreState::Persistent(store) => {
+                store.lock_count.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            StoreState::Memory | StoreState::CommitInFlight => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forest_prefetch_calls(&self) -> u64 {
+        self.utxo.forest_prefetch_calls()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_forest_prefetch_in_flight_max(&self) -> usize {
+        self.utxo.last_forest_prefetch_in_flight_max()
     }
 
     pub(crate) fn has_nursery_coin(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
@@ -4023,6 +4071,77 @@ impl ChainInner {
         chain.utxo =
             crate::utxo::UtxoSet::with_coins(network, headers.len(), chain.tip.hash(), coins);
         chain.blocks_connected = chain.utxo.coins_count().max(headers.len() as u64);
+        chain
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forest_coins(
+        network: crate::chainparams::Network,
+        headers: &[crate::block::BlockHeader],
+        storage: crate::storage::test_support::SharedSimStorage,
+        flushed_coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        nursery_coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        nursery_spent: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+    ) -> ChainInner {
+        let mut chain = Self::with_coins(network, headers, Vec::new());
+        let (mut header_store, _) =
+            crate::storage::HeaderStore::open(Box::new(storage), network).unwrap();
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            1024,
+            crate::utxo_forest::ForestConfig::for_chain(
+                std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            ),
+        )
+        .unwrap();
+        let flushed_count = u64::try_from(flushed_coins.len()).unwrap();
+        if !flushed_coins.is_empty() {
+            let _ = forest
+                .nursery_mut()
+                .apply_block(crate::utxo_forest::BlockChanges {
+                    created: flushed_coins,
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = forest
+                .prepare_flush_all(header_store.storage_mut(), true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+        let nursery_created_count = u64::try_from(nursery_coins.len()).unwrap();
+        let nursery_spent_count = u64::try_from(nursery_spent.len()).unwrap();
+        if !nursery_coins.is_empty() || !nursery_spent.is_empty() {
+            let _ = forest
+                .nursery_mut()
+                .apply_block(crate::utxo_forest::BlockChanges {
+                    created: nursery_coins,
+                    spent: nursery_spent,
+                    overwritten: Vec::new(),
+                });
+        }
+        let live_count = flushed_count + nursery_created_count - nursery_spent_count;
+        let next_out_num = flushed_count + nursery_created_count;
+        chain.utxo = crate::utxo::UtxoSet::from_forest(
+            network,
+            headers.len(),
+            chain.tip.hash(),
+            live_count,
+            next_out_num,
+            None,
+            forest,
+        );
+        chain.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(header_store)));
+        chain.blocks_connected = live_count.max(headers.len() as u64);
         chain
     }
 

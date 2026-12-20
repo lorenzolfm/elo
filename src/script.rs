@@ -2404,7 +2404,7 @@ fn is_minimal_push(opcode: u8, data: &[u8]) -> bool {
     assert!(opcode <= OP_PUSHDATA4);
     assert!(data.len() <= ELEMENT_SIZE_MAX);
     match (opcode, data) {
-        (_, [1..=16] | [0x81]) => false,
+        (_, [1..=16 | 0x81]) => false,
         (OP_PUSHDATA1, _) => data.len() >= usize::from(OP_PUSHDATA1),
         (OP_PUSHDATA2, _) => data.len() > usize::from(u8::MAX),
         (OP_PUSHDATA4, _) => false,

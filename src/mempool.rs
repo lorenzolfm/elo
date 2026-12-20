@@ -396,6 +396,13 @@ impl Stats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnconfirmedCoin {
+    Found(crate::transaction::SpendableOutput),
+    Missing,
+    NotInMempool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Coin {
     Unconfirmed(crate::transaction::SpendableOutput),
     Confirmed(crate::utxo_forest::ForestCoin),
@@ -456,6 +463,28 @@ impl Mempool {
         self.entries.by_id.get(&id).map(Box::as_ref)
     }
 
+    pub(crate) fn unconfirmed_coin(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> UnconfirmedCoin {
+        let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
+        let Some(entry) = self.get(txid) else {
+            return UnconfirmedCoin::NotInMempool;
+        };
+        let output = usize::try_from(vout)
+            .ok()
+            .and_then(|vout| entry.transaction.checked.outputs().iter().nth(vout));
+        match output {
+            Some(crate::transaction::CheckedOutput::Spendable(output)) => {
+                UnconfirmedCoin::Found(output.clone())
+            }
+            Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => {
+                UnconfirmedCoin::Missing
+            }
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn coin<E>(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -463,19 +492,11 @@ impl Mempool {
             crate::transaction::NonNullOutPoint,
         ) -> Result<Option<crate::utxo_forest::ForestCoin>, E>,
     ) -> Result<Option<Coin>, E> {
-        let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
-        let Some(entry) = self.get(txid) else {
-            return Ok(confirmed(outpoint)?.map(Coin::Confirmed));
-        };
-        let output = usize::try_from(vout)
-            .ok()
-            .and_then(|vout| entry.transaction.checked.outputs().iter().nth(vout));
-        Ok(match output {
-            Some(crate::transaction::CheckedOutput::Spendable(output)) => {
-                Some(Coin::Unconfirmed(output.clone()))
-            }
-            Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => None,
-        })
+        match self.unconfirmed_coin(outpoint) {
+            UnconfirmedCoin::Found(output) => Ok(Some(Coin::Unconfirmed(output))),
+            UnconfirmedCoin::Missing => Ok(None),
+            UnconfirmedCoin::NotInMempool => Ok(confirmed(outpoint)?.map(Coin::Confirmed)),
+        }
     }
 
     pub(crate) fn min_fee_rate(&self, now: u64) -> u64 {

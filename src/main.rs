@@ -1461,25 +1461,32 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .datadir
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
-        blockfilterindex = blockfilterindex.or(section
-            .blockfilterindex
-            .map(|entry| (entry.value, source(entry.line))));
-        txindex = txindex.or(section
-            .txindex
-            .map(|entry| (entry.value, source(entry.line))));
-        nursery_bytes = nursery_bytes.or(section
-            .nursery_bytes
-            .map(|entry| (entry.value, source(entry.line))));
-        mempool_bytes = mempool_bytes.or(section.mempool_bytes.map(|entry| entry.value));
-        metrics = metrics.or(section.metrics.map(|entry| entry.value));
-        rpc_address = rpc_address.or(section.rpc.map(|entry| (entry.value, source(entry.line))));
+        blockfilterindex = blockfilterindex.or_else(|| {
+            section
+                .blockfilterindex
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        txindex = txindex.or_else(|| {
+            section
+                .txindex
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        nursery_bytes = nursery_bytes.or_else(|| {
+            section
+                .nursery_bytes
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        mempool_bytes = mempool_bytes.or_else(|| section.mempool_bytes.map(|entry| entry.value));
+        metrics = metrics.or_else(|| section.metrics.map(|entry| entry.value));
+        rpc_address =
+            rpc_address.or_else(|| section.rpc.map(|entry| (entry.value, source(entry.line))));
         rpc_cookie = rpc_cookie.or_else(|| {
             section
                 .rpc_cookie
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
-        force_v1 = force_v1.or(section.v1.map(|entry| entry.value));
-        script_threads = script_threads.or(section.script_threads.map(|entry| entry.value));
+        force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
+        script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
             section.asmap.map(|entry| match entry.value {
                 AsmapConfig::Embedded => AsmapOption::Embedded,

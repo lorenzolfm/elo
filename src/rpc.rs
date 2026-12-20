@@ -2590,10 +2590,8 @@ fn ip_network_name(ip: std::net::IpAddr) -> &'static str {
 fn ipv4_is_routable(ip: std::net::Ipv4Addr) -> bool {
     !matches!(
         ip.octets(),
-        [0, ..]
-            | [10, ..]
+        [0 | 10 | 127, ..]
             | [100, 64..=127, ..]
-            | [127, ..]
             | [169, 254, ..]
             | [172, 16..=31, ..]
             | [192, 0, 2, _]
