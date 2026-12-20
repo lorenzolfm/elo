@@ -370,15 +370,18 @@ impl crate::mempool::Mempool {
         }
         self.check_unknown(&transaction)?;
 
-        let coins = self.coins(chain, transaction.checked())?;
-        let mut found = coins.iter();
-        let Some(resolved) = transaction.checked().resolve_inputs(|_| found.next()) else {
+        let Some(coins) = self.coins(chain, transaction.checked())? else {
             return Err(if is_confirmed(chain, transaction.checked()) {
                 Rule::Confirmed.into()
             } else {
                 Rule::MissingInputs.into()
             });
         };
+        let mut found = coins.iter();
+        let resolved = transaction
+            .checked()
+            .resolve_inputs(|_| found.next())
+            .expect("one coin per transaction input");
         let lock_points = lock_points(chain, next, &resolved);
         if !next.satisfies(lock_points) {
             return Err(Rule::NonFinalSequence.into());
@@ -436,42 +439,35 @@ impl crate::mempool::Mempool {
         &self,
         chain: &crate::chain::ChainInner,
         transaction: &crate::transaction::CheckedRegularTransaction,
-    ) -> Result<Vec<Coin>, crate::storage::StorageError> {
-        let mut resolved = Vec::with_capacity(transaction.inputs_count().get());
+    ) -> Result<Option<Vec<Coin>>, crate::storage::StorageError> {
+        let mut slots = Vec::with_capacity(transaction.inputs_count().get());
         let mut confirmed_outpoints = Vec::new();
         for input in transaction.inputs() {
             let outpoint = input.previous_output();
             match self.unconfirmed_coin(outpoint) {
-                crate::mempool::UnconfirmedCoin::Found(output) => {
-                    resolved.push(Some(Coin::Unconfirmed(output)));
-                }
-                crate::mempool::UnconfirmedCoin::Missing => return Ok(Vec::new()),
+                crate::mempool::UnconfirmedCoin::Found(output) => slots.push(Some(output)),
+                crate::mempool::UnconfirmedCoin::Missing => return Ok(None),
                 crate::mempool::UnconfirmedCoin::NotInMempool => {
-                    resolved.push(None);
+                    slots.push(None);
                     confirmed_outpoints.push(outpoint);
                 }
             }
         }
-        if confirmed_outpoints.is_empty() {
-            return Ok(resolved.into_iter().flatten().collect());
-        }
-        let confirmed = chain.coins(&confirmed_outpoints)?;
+        assert_eq!(slots.len(), transaction.inputs_count().get());
+        let Some(confirmed) = chain.coins(&confirmed_outpoints)? else {
+            return Ok(None);
+        };
         assert_eq!(confirmed.len(), confirmed_outpoints.len());
-        let mut confirmed_iter = confirmed.into_iter();
-        let mut coins = Vec::with_capacity(resolved.len());
-        for slot in resolved {
-            match slot {
-                Some(coin) => coins.push(coin),
-                None => match confirmed_iter
-                    .next()
-                    .expect("confirmed coin slot matches outpoint")
-                {
-                    Some(coin) => coins.push(Coin::Confirmed(coin)),
-                    None => break,
-                },
-            }
-        }
-        Ok(coins)
+        let mut confirmed = confirmed.into_iter();
+        let coins = slots
+            .into_iter()
+            .map(|slot| match slot {
+                Some(output) => Coin::Unconfirmed(output),
+                None => Coin::Confirmed(confirmed.next().expect("one coin per confirmed outpoint")),
+            })
+            .collect();
+        assert!(confirmed.next().is_none());
+        Ok(Some(coins))
     }
 }
 
@@ -1859,6 +1855,23 @@ mod tests {
         assert_eq!(chain.persistent_lock_count(), locks_before);
         assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
         assert_eq!(storage.disk().reads.sectors, sectors_before);
+
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        for inputs in [
+            [nursery_spent_outpoint, make_outpoint(2)],
+            [make_outpoint(2), nursery_spent_outpoint],
+        ] {
+            let transaction = spend(&inputs, &[VALUE - 2_000]);
+            assert_eq!(
+                pool.accept(&mut chain, transaction, 0),
+                Err(super::Rule::MissingInputs.into())
+            );
+            assert_eq!(chain.persistent_lock_count(), locks_before);
+            assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+        }
+        storage.disk().clear_fail();
 
         for invalid_unconfirmed in [parent_unspendable, parent_oob] {
             let short_circuit_tx = spend(

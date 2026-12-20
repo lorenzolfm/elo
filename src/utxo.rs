@@ -535,6 +535,72 @@ fn collect_prefetch_outpoints(
     keys
 }
 
+enum CoinSource<'a> {
+    Live(&'a crate::utxo_forest::ForestCoin),
+    Spent,
+    Cold(crate::transaction::NonNullOutPoint),
+}
+
+pub(crate) struct CoinBatch<'a> {
+    slots: Vec<CoinSource<'a>>,
+    forest: Option<&'a crate::utxo_forest::ExternalCoinForest>,
+}
+
+impl CoinBatch<'_> {
+    pub(crate) fn has_spent(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, CoinSource::Spent))
+    }
+
+    pub(crate) fn resolve(
+        self,
+        with_storage: impl FnOnce(
+            &dyn Fn(
+                Option<&dyn crate::storage::Storage>,
+            )
+                -> Result<crate::utxo_forest::PrefetchedCoins, crate::storage::StorageError>,
+        ) -> Result<
+            crate::utxo_forest::PrefetchedCoins,
+            crate::storage::StorageError,
+        >,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Option<crate::utxo_forest::ForestCoin>>,
+        crate::storage::StorageError,
+    > {
+        let mut misses = Vec::new();
+        if self.forest.is_some() {
+            for slot in &self.slots {
+                if let CoinSource::Cold(outpoint) = slot {
+                    misses.push(*outpoint);
+                }
+            }
+        }
+        assert!(misses.len() <= self.slots.len());
+        let found = match self.forest {
+            Some(forest) if !misses.is_empty() => Some(with_storage(&|storage| {
+                forest
+                    .prefetch(
+                        storage.ok_or_else(missing_storage)?,
+                        &misses,
+                        crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                    )
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)
+            })?),
+            _ => None,
+        };
+        Ok(self.slots.into_iter().map(move |slot| match slot {
+            CoinSource::Live(coin) => Some(coin.clone()),
+            CoinSource::Spent => None,
+            CoinSource::Cold(outpoint) => found
+                .as_ref()?
+                .get(outpoint)
+                .expect("prefetch covers every nursery miss")
+                .cloned(),
+        }))
+    }
+}
+
 impl UtxoSet {
     #[cfg(test)]
     pub(crate) fn new(network: crate::chainparams::Network) -> UtxoSet {
@@ -928,56 +994,30 @@ impl UtxoSet {
         storage: Option<&dyn crate::storage::Storage>,
         outpoints: &[crate::transaction::NonNullOutPoint],
     ) -> Result<Vec<Option<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
-        self.coins_with_storage(outpoints, |read| read(storage))
+        Ok(self
+            .coin_batch(outpoints)
+            .resolve(|read| read(storage))?
+            .collect())
     }
 
-    pub(crate) fn coins_with_storage(
+    pub(crate) fn coin_batch(
         &self,
         outpoints: &[crate::transaction::NonNullOutPoint],
-        with_storage: impl FnOnce(
-            &dyn Fn(
-                Option<&dyn crate::storage::Storage>,
-            )
-                -> Result<crate::utxo_forest::PrefetchedCoins, crate::storage::StorageError>,
-        ) -> Result<
-            crate::utxo_forest::PrefetchedCoins,
-            crate::storage::StorageError,
-        >,
-    ) -> Result<Vec<Option<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
+    ) -> CoinBatch<'_> {
         let nursery = self.nursery();
-        let mut coins = vec![None; outpoints.len()];
-        let mut misses = Vec::new();
-        for (index, &outpoint) in outpoints.iter().enumerate() {
-            match nursery.get(outpoint) {
-                crate::utxo_forest::NurseryLookup::Coin(coin) => {
-                    coins[index] = Some(coin.clone());
-                }
-                crate::utxo_forest::NurseryLookup::Spent => {}
-                crate::utxo_forest::NurseryLookup::Miss => {
-                    misses.push((index, outpoint));
-                }
-            }
+        let slots = outpoints
+            .iter()
+            .map(|&outpoint| match nursery.get(outpoint) {
+                crate::utxo_forest::NurseryLookup::Coin(coin) => CoinSource::Live(coin),
+                crate::utxo_forest::NurseryLookup::Spent => CoinSource::Spent,
+                crate::utxo_forest::NurseryLookup::Miss => CoinSource::Cold(outpoint),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), outpoints.len());
+        CoinBatch {
+            slots,
+            forest: self.forest(),
         }
-        if misses.is_empty() {
-            return Ok(coins);
-        }
-        let CoinBackend::Forest { forest, .. } = &self.backend else {
-            return Ok(coins);
-        };
-        let miss_outpoints: Vec<_> = misses.iter().map(|&(_, outpoint)| outpoint).collect();
-        let found = with_storage(&|storage| {
-            forest
-                .prefetch(
-                    storage.ok_or_else(missing_storage)?,
-                    &miss_outpoints,
-                    crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
-                )
-                .map_err(crate::utxo_forest::ForestError::to_storage_error)
-        })?;
-        for (index, outpoint) in misses {
-            coins[index] = found.get(outpoint).flatten().cloned();
-        }
-        Ok(coins)
     }
 
     #[cfg(test)]
@@ -8221,11 +8261,13 @@ mod tests {
         );
         let mut storage_callback_called = false;
         let nursery_only_result = nursery_only
-            .coins_with_storage(&[nursery_live_key, absent], |_| {
+            .coin_batch(&[nursery_live_key, absent])
+            .resolve(|_| {
                 storage_callback_called = true;
                 Err(super::missing_storage())
             })
-            .unwrap();
+            .unwrap()
+            .collect::<Vec<_>>();
         assert!(!storage_callback_called);
         assert_eq!(nursery_only_result, vec![Some(nursery_only_coin), None]);
     }

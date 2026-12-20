@@ -3998,12 +3998,18 @@ impl ChainInner {
     pub(crate) fn coins(
         &self,
         outpoints: &[crate::transaction::NonNullOutPoint],
-    ) -> Result<Vec<Option<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
-        self.utxo.coins_with_storage(outpoints, |read| {
+    ) -> Result<Option<Vec<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
+        let batch = self.utxo.coin_batch(outpoints);
+        if batch.has_spent() {
+            return Ok(None);
+        }
+        let coins = batch.resolve(|read| {
             let guard = self.store.lock_if_persistent();
             let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
             read(storage)
-        })
+        })?;
+        assert_eq!(coins.len(), outpoints.len());
+        Ok(coins.collect())
     }
 
     #[cfg(test)]
@@ -4086,20 +4092,7 @@ impl ChainInner {
             crate::utxo_forest::ForestCoin,
         )>,
     ) -> ChainInner {
-        let mut chain =
-            ChainInner::new_with_config(network, crate::script_pool::ScriptPool::single_thread());
-        for header in headers {
-            assert_eq!(header.prev, chain.tip.hash());
-            chain.below_tip.push(chain.tip);
-            chain.below_tip_work.push(chain.work);
-            chain.tip = *header;
-            chain
-                .header_heights
-                .insert(header.hash(), chain.below_tip.len());
-            chain.work = chain.work.saturating_add(chain.stored_work(header));
-            chain.push_connected_tx_count(std::num::NonZeroU32::MIN);
-        }
-        chain.connected_work = chain.work;
+        let mut chain = Self::with_coins(network, headers, Vec::new());
         let (mut header_store, _) =
             crate::storage::HeaderStore::open(Box::new(storage), network).unwrap();
         let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
