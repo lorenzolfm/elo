@@ -207,7 +207,7 @@ impl Encode for Amount {
     }
 }
 
-const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
+pub(crate) const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(std::sync::Arc<[u8]>);

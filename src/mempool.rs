@@ -31,7 +31,7 @@ const ENTRY_BYTES: usize = allocation_bytes(size_of::<Entry>())
 const SPEND_BYTES: usize = TREE_SPREAD * size_of::<(crate::transaction::OutPoint, TxId)>();
 
 const CHECKED_ARC_BYTES: usize = allocation_bytes(
-    size_of::<[std::sync::atomic::AtomicUsize; 2]>()
+    crate::transaction::ARC_HEADER_BYTES
         + size_of::<crate::transaction::CheckedRegularTransaction>(),
 );
 
@@ -90,7 +90,7 @@ pub(crate) enum InvalidTransaction {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnconfirmedTransaction {
-    checked: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+    checked: std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     wtxid: Hash,
     weight: usize,
 }
@@ -113,19 +113,20 @@ impl UnconfirmedTransaction {
             .into_checked_regular(&mut std::collections::HashSet::new())
             .map_err(InvalidTransaction::Transaction)?;
         Ok(UnconfirmedTransaction {
-            checked: std::sync::Arc::from([checked]),
+            checked: std::sync::Arc::new([checked]),
             wtxid,
             weight,
         })
     }
 
     pub(crate) fn checked(&self) -> &crate::transaction::CheckedRegularTransaction {
-        &self.checked[0]
+        let [checked] = &*self.checked;
+        checked
     }
 
-    pub(crate) fn checked_slice(
+    pub(crate) fn checked_arc(
         &self,
-    ) -> std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> {
+    ) -> std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]> {
         std::sync::Arc::clone(&self.checked)
     }
 
@@ -1804,14 +1805,17 @@ mod tests {
             pool.bytes(),
             super::ENTRY_BYTES
                 + 3 * super::SPEND_BYTES
-                + super::allocation_bytes(
-                    size_of::<[std::sync::atomic::AtomicUsize; 2]>()
-                        + size_of::<crate::transaction::CheckedRegularTransaction>(),
-                )
+                + super::CHECKED_ARC_BYTES
                 + heap
                 + graph.main_memory_bytes()
         );
         assert_eq!(super::SPEND_BYTES, 3 * 48);
+        assert_eq!(
+            super::CHECKED_ARC_BYTES,
+            super::allocation_bytes(
+                16 + size_of::<crate::transaction::CheckedRegularTransaction>()
+            )
+        );
         assert_eq!(
             super::ENTRY_BYTES,
             super::allocation_bytes(size_of::<super::Entry>()) + 3 * (16 + 40 + 40 + 16)

@@ -305,18 +305,19 @@ fn is_confirmed(
 
 fn enqueue_script_pass(
     session: &mut crate::script_pool::ScriptSession<'_>,
-    transactions: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     coins: &[Coin],
     flags: crate::script::ScriptFlags,
 ) -> Result<(), Reject> {
-    let mut batch = session.begin_block(std::sync::Arc::clone(transactions), flags);
-    for (index, transaction) in transactions.iter().enumerate() {
-        let mut coins = coins.iter();
-        let resolved = transaction
-            .resolve_inputs(|_| coins.next())
-            .ok_or(Reject::Rule(Rule::MissingInputs))?;
-        batch.enqueue(index, resolved, Coin::output);
-    }
+    let [checked] = &**transaction;
+    assert_eq!(coins.len(), checked.inputs_count().get());
+    let mut coins = coins.iter();
+    let resolved = checked
+        .resolve_inputs(|_| coins.next())
+        .ok_or(Reject::Rule(Rule::MissingInputs))?;
+    let transactions = std::sync::Arc::<[_; 1]>::clone(transaction);
+    let mut batch = session.begin_block(transactions, flags);
+    batch.enqueue(0, resolved, Coin::output);
     batch.submit();
     Ok(())
 }
@@ -325,17 +326,15 @@ fn check_scripts_with_flags(
     pool: &mut crate::script_pool::ScriptPool,
     standard: crate::script::ScriptFlags,
     consensus: crate::script::ScriptFlags,
-    transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     coins: &[Coin],
 ) -> Result<usize, Reject> {
-    assert_eq!(transactions.len(), 1);
-    assert_eq!(coins.len(), transactions[0].inputs_count().get());
     let mut session = pool.begin_session();
-    enqueue_script_pass(&mut session, &transactions, coins, standard)?;
+    enqueue_script_pass(&mut session, transaction, coins, standard)?;
     let passes = if standard.contains(consensus) {
         1
     } else {
-        enqueue_script_pass(&mut session, &transactions, coins, consensus)?;
+        enqueue_script_pass(&mut session, transaction, coins, consensus)?;
         2
     };
     session
@@ -353,7 +352,7 @@ fn check_scripts_with_flags(
 fn check_scripts(
     chain: &mut crate::chain::ChainInner,
     next: NextBlock,
-    transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     coins: &[Coin],
 ) -> Result<(), Reject> {
     let consensus = crate::chainparams::next_script_flags(chain.network(), next.height);
@@ -361,7 +360,7 @@ fn check_scripts(
         chain.script_pool(),
         crate::script::ScriptFlags::STANDARD,
         consensus,
-        transactions,
+        transaction,
         coins,
     )?;
     Ok(())
@@ -434,13 +433,13 @@ impl crate::mempool::Mempool {
         };
         check_fee(fee, entry.virtual_size(), self.min_fee_rate(now))?;
         let txid = entry.transaction.txid();
-        let transactions = entry.transaction.checked_slice();
+        let transaction = entry.transaction.checked_arc();
         let mut changes = self.change_set()?;
         changes.add(entry)?;
         if changes.is_oversized() {
             return Err(Rule::ClusterTooLarge.into());
         }
-        check_scripts(chain, next, transactions, &coins)?;
+        check_scripts(chain, next, &transaction, &coins)?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
@@ -1673,7 +1672,7 @@ mod tests {
                 &mut pool,
                 crate::script::ScriptFlags::STANDARD,
                 consensus,
-                valid_tx.checked_slice(),
+                &valid_tx.checked_arc(),
                 &valid_coins,
             ),
             Ok(1)
@@ -1693,7 +1692,7 @@ mod tests {
                 &mut pool,
                 bare,
                 consensus,
-                valid_tx.checked_slice(),
+                &valid_tx.checked_arc(),
                 &valid_coins,
             ),
             Ok(2)
@@ -1719,7 +1718,7 @@ mod tests {
                 &mut pool,
                 crate::script::ScriptFlags::STANDARD,
                 consensus,
-                failing_tx.checked_slice(),
+                &failing_tx.checked_arc(),
                 &failing_coins,
             ),
             Err(super::Reject::PolicyScript(
@@ -1731,7 +1730,7 @@ mod tests {
                 &mut pool,
                 bare,
                 consensus,
-                failing_tx.checked_slice(),
+                &failing_tx.checked_arc(),
                 &failing_coins,
             ),
             Err(super::Reject::ConsensusScript(
