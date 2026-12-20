@@ -566,8 +566,6 @@ struct LiveForestWriteView<'a> {
     forest: &'a mut LiveForest,
     undo: &'a mut UndoRecorder,
     active_rows: u8,
-    post_rows: u8,
-    post_nodes_len: usize,
     live_leaves_count: u64,
 }
 
@@ -621,6 +619,10 @@ impl crate::utreexo::ForestWriteBackend for LiveForestWriteView<'_> {
         value: Option<crate::utreexo::Hash>,
     ) -> Result<(), LiveForestError> {
         let col = self.forest.num_leaves >> row;
+        assert_eq!(
+            self.forest.get_coord(row, col, self.active_rows),
+            EMPTY_NODE
+        );
         self.set_coord(row, col, value)
     }
 
@@ -637,19 +639,23 @@ impl crate::utreexo::ForestWriteBackend for LiveForestWriteView<'_> {
     }
 
     fn prepare_adds(&mut self, expected_num_leaves: u64) -> Result<(), LiveForestError> {
-        assert_eq!(
-            crate::utreexo::forest_rows(expected_num_leaves),
-            self.post_rows
-        );
+        let post_rows = crate::utreexo::forest_rows(expected_num_leaves);
+        let post_nodes_len = expected_nodes_len(expected_num_leaves)?;
         self.forest
-            .grow_rows(self.forest.num_leaves, self.post_rows, self.post_nodes_len);
-        self.active_rows = self.post_rows;
+            .grow_rows(self.forest.num_leaves, post_rows, post_nodes_len);
+        self.active_rows = post_rows;
         Ok(())
     }
 
-    fn on_leaf_deleted(&mut self, hash: crate::utreexo::Hash) -> Result<(), LiveForestError> {
+    fn on_leaf_deleted(
+        &mut self,
+        hash: crate::utreexo::Hash,
+        row: u8,
+        col: u64,
+    ) -> Result<(), LiveForestError> {
+        let pos = crate::utreexo::row_col_to_pos(row, col, self.active_rows);
         let removed = self.forest.leaf_positions.remove(&hash);
-        assert!(removed.is_some());
+        assert_eq!(removed, Some(pos));
         Ok(())
     }
 
@@ -668,12 +674,13 @@ impl crate::utreexo::ForestWriteBackend for LiveForestWriteView<'_> {
     fn on_leaf_moved(
         &mut self,
         hash: crate::utreexo::Hash,
-        row: u8,
-        col: u64,
+        (from_row, from_col): (u8, u64),
+        (to_row, to_col): (u8, u64),
     ) -> Result<(), LiveForestError> {
-        let pos = crate::utreexo::row_col_to_pos(row, col, self.active_rows);
-        let previous = self.forest.leaf_positions.insert(hash, pos);
-        assert!(previous.is_some());
+        let from_pos = crate::utreexo::row_col_to_pos(from_row, from_col, self.active_rows);
+        let to_pos = crate::utreexo::row_col_to_pos(to_row, to_col, self.active_rows);
+        let previous = self.forest.leaf_positions.insert(hash, to_pos);
+        assert_eq!(previous, Some(from_pos));
         Ok(())
     }
 }
@@ -733,11 +740,7 @@ impl LiveForest {
 
     pub(crate) fn leaf_at(&self, pos: u64) -> Option<crate::utreexo::Hash> {
         let (row, col) = crate::utreexo::pos_to_row_col(pos, self.num_leaves)?;
-        let Ok(is_leaf) = crate::utreexo::is_leaf_coord(&mut LiveForestReadView(self), row, col)
-        else {
-            unreachable!();
-        };
-        if is_leaf {
+        if self.is_leaf_coord(row, col) {
             let rows = crate::utreexo::forest_rows(self.num_leaves);
             let hash = self.get_coord(row, col, rows);
             assert_ne!(hash, EMPTY_NODE);
@@ -897,12 +900,7 @@ impl LiveForest {
                 let post_len = undo.post_num_leaves >> row;
                 assert!(prev_len <= post_len);
                 for col in prev_len..post_len {
-                    let Ok(is_leaf) =
-                        crate::utreexo::is_leaf_coord(&mut LiveForestReadView(self), row, col)
-                    else {
-                        unreachable!();
-                    };
-                    if is_leaf {
+                    if self.is_leaf_coord(row, col) {
                         let pos = crate::utreexo::row_col_to_pos(row, col, post_rows);
                         let hash = self.get_coord(row, col, post_rows);
                         assert_ne!(hash, EMPTY_NODE);
@@ -913,14 +911,7 @@ impl LiveForest {
             }
             for change in &undo.slot_changes {
                 assert!(change.col < (undo.prev_num_leaves >> change.row));
-                let Ok(is_leaf) = crate::utreexo::is_leaf_coord(
-                    &mut LiveForestReadView(self),
-                    change.row,
-                    change.col,
-                ) else {
-                    unreachable!();
-                };
-                if is_leaf {
+                if self.is_leaf_coord(change.row, change.col) {
                     let pos = crate::utreexo::row_col_to_pos(change.row, change.col, post_rows);
                     let hash = self.get_coord(change.row, change.col, post_rows);
                     assert_ne!(hash, EMPTY_NODE);
@@ -983,19 +974,10 @@ impl LiveForest {
             self.num_leaves = undo.prev_num_leaves;
 
             for change in &undo.slot_changes {
-                if change.previous != EMPTY_NODE {
-                    let Ok(is_leaf) = crate::utreexo::is_leaf_coord(
-                        &mut LiveForestReadView(self),
-                        change.row,
-                        change.col,
-                    ) else {
-                        unreachable!();
-                    };
-                    if is_leaf {
-                        let pos = crate::utreexo::row_col_to_pos(change.row, change.col, prev_rows);
-                        let previous_entry = self.leaf_positions.insert(change.previous, pos);
-                        assert_eq!(previous_entry, None);
-                    }
+                if change.previous != EMPTY_NODE && self.is_leaf_coord(change.row, change.col) {
+                    let pos = crate::utreexo::row_col_to_pos(change.row, change.col, prev_rows);
+                    let previous_entry = self.leaf_positions.insert(change.previous, pos);
+                    assert_eq!(previous_entry, None);
                 }
             }
         }
@@ -1153,8 +1135,6 @@ impl LiveForest {
 
         let mut proof_targets = Vec::with_capacity(total_deletes);
         let mut proof_leaf_data = Vec::with_capacity(total_deletes);
-        let mut sorted_deletes: Vec<(u64, crate::utreexo::Hash)> =
-            Vec::with_capacity(total_deletes);
         let mut deleted_hashes = std::collections::HashSet::with_capacity(total_deletes);
 
         for coin_index in spent_in_block_order {
@@ -1183,7 +1163,6 @@ impl LiveForest {
                 coin.amount,
                 coin.script_pubkey,
             ));
-            sorted_deletes.push((pos, leaf_hash));
         }
 
         for coin in &decoded_undo.overwritten {
@@ -1211,12 +1190,12 @@ impl LiveForest {
                 coin.amount,
                 coin.script_pubkey,
             ));
-            sorted_deletes.push((pos, leaf_hash));
         }
 
-        sorted_deletes.sort_unstable_by_key(|&(pos, _)| pos);
-        for pair in sorted_deletes.windows(2) {
-            assert!(pair[0].0 < pair[1].0);
+        let mut sorted_delete_positions = proof_targets.clone();
+        sorted_delete_positions.sort_unstable();
+        for pair in sorted_delete_positions.windows(2) {
+            assert!(pair[0] < pair[1]);
         }
 
         assert!(spent_intra_block.len() <= created_order.len());
@@ -1242,19 +1221,18 @@ impl LiveForest {
         let expected_num_leaves = crate::utreexo::check_add_capacity(self.num_leaves, adds.len())?;
         let post_nodes_len = expected_nodes_len(expected_num_leaves)?;
 
-        let sorted_positions: Vec<u64> = sorted_deletes.iter().map(|&(pos, _)| pos).collect();
-        let proof = self.prove_positions(&sorted_positions)?;
+        let proof = self.prove_positions(&sorted_delete_positions)?;
         let block_proof = crate::utreexo_bridge::BlockProof::new(
             block_hash,
             proof_targets,
             proof.hashes().to_vec(),
             proof_leaf_data,
         )?;
-        assert_eq!(block_proof.targets().len(), sorted_deletes.len());
+        assert_eq!(block_proof.targets().len(), sorted_delete_positions.len());
 
         Ok(PreparedBlockUpdate {
             block_hash,
-            sorted_delete_positions: sorted_positions,
+            sorted_delete_positions,
             adds,
             expected_num_leaves,
             post_nodes_len,
@@ -1268,15 +1246,12 @@ impl LiveForest {
     ) -> crate::utreexo_bridge::BlockProof {
         let mut undo = UndoRecorder::new(self);
         let prev_rows = crate::utreexo::forest_rows(self.num_leaves);
-        let post_rows = crate::utreexo::forest_rows(prepared.expected_num_leaves);
         let live_leaves_count = self.live_leaves_count();
         let tracked_live_leaves_count = {
             let mut view = LiveForestWriteView {
                 forest: self,
                 undo: &mut undo,
                 active_rows: prev_rows,
-                post_rows,
-                post_nodes_len: prepared.post_nodes_len,
                 live_leaves_count,
             };
             let Ok(()) = crate::utreexo::modify_forest(
@@ -1359,6 +1334,14 @@ impl LiveForest {
         let previous = self.nodes[idx];
         undo.record_before_write(row, col, previous);
         self.nodes[idx] = value;
+    }
+
+    fn is_leaf_coord(&self, row: u8, col: u64) -> bool {
+        let Ok(is_leaf) = crate::utreexo::is_leaf_coord(&mut LiveForestReadView(self), row, col)
+        else {
+            unreachable!();
+        };
+        is_leaf
     }
 
     #[cfg_attr(false, mutants::skip)]
