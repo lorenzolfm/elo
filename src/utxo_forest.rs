@@ -30,12 +30,15 @@ const FILTER_BUILD_ATTEMPTS_MAX: u32 = 128;
 
 const FILTER_HEADER_SIZE: usize = 16;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_MAGIC: [u8; 4] = *b"ELOT";
 
+#[cfg(any(test, fuzzing))]
 const TABLE_VERSION: u32 = 1;
 
 const TABLE_HEADER_SIZE: usize = 24;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_CHECKSUM_SIZE: usize = 32;
 
 const TABLE_ENTRIES_MAX: u32 = 16_777_216;
@@ -877,10 +880,6 @@ pub(crate) struct Nursery {
     entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, NurserySlot>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 impl Nursery {
     pub(crate) fn new(bytes_budget: usize) -> Nursery {
         Nursery {
@@ -913,6 +912,7 @@ impl Nursery {
         self.bytes_used > self.bytes_budget
     }
 
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -1410,26 +1410,29 @@ impl Nursery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 pub(crate) enum TableError {
     TooManyEntries(usize),
     NullOutPoint,
     UnsortedOrDuplicateEntries,
+    #[cfg(any(test, fuzzing))]
     Truncated,
+    #[cfg(any(test, fuzzing))]
     ChecksumMismatch,
+    #[cfg(any(test, fuzzing))]
     InvalidMagic([u8; 4]),
+    #[cfg(any(test, fuzzing))]
     UnsupportedVersion(u32),
+    #[cfg(any(test, fuzzing))]
     LengthMismatch,
     Filter(FilterError),
+    #[cfg(any(test, fuzzing))]
     FilterMismatch,
     InvalidEntryTag(u8),
     InvalidAmount(i64),
     ZeroHeight,
     InvalidCoinbaseFlag(u8),
     UnspendableScript,
+    #[cfg(any(test, fuzzing))]
     TrailingEntryBytes,
     Serialize(crate::serialize::Error),
 }
@@ -1444,16 +1447,22 @@ impl std::fmt::Display for TableError {
             TableError::UnsortedOrDuplicateEntries => {
                 write!(f, "table entries are not strictly sorted by outpoint")
             }
+            #[cfg(any(test, fuzzing))]
             TableError::Truncated => write!(f, "table bytes are truncated"),
+            #[cfg(any(test, fuzzing))]
             TableError::ChecksumMismatch => write!(f, "table checksum mismatch"),
+            #[cfg(any(test, fuzzing))]
             TableError::InvalidMagic(magic) => write!(f, "table has invalid magic {magic:02x?}"),
+            #[cfg(any(test, fuzzing))]
             TableError::UnsupportedVersion(version) => {
                 write!(f, "table has unsupported version {version}")
             }
+            #[cfg(any(test, fuzzing))]
             TableError::LengthMismatch => {
                 write!(f, "table section lengths do not match payload length")
             }
             TableError::Filter(error) => write!(f, "table filter error: {error}"),
+            #[cfg(any(test, fuzzing))]
             TableError::FilterMismatch => {
                 write!(f, "table filter does not match table entries")
             }
@@ -1464,6 +1473,7 @@ impl std::fmt::Display for TableError {
                 write!(f, "table coin has invalid coinbase flag {flag:#04x}")
             }
             TableError::UnspendableScript => write!(f, "table coin has unspendable script"),
+            #[cfg(any(test, fuzzing))]
             TableError::TrailingEntryBytes => write!(f, "table entries section has trailing bytes"),
             TableError::Serialize(error) => write!(f, "table decode error: {error}"),
         }
@@ -1472,11 +1482,8 @@ impl std::fmt::Display for TableError {
 
 impl std::error::Error for TableError {}
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 pub(crate) enum TableLookup<'a> {
     Coin(&'a ForestCoin),
     Tombstone,
@@ -1493,10 +1500,6 @@ pub(crate) struct Table {
     filter: BinaryFuse8,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 impl Table {
     pub(crate) fn build(entries: Vec<TableEntry>) -> Result<Table, TableError> {
         Table::build_with_entries_max(entries, TABLE_ENTRIES_MAX)
@@ -1527,6 +1530,7 @@ impl Table {
         Ok(Table { entries, filter })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1544,6 +1548,7 @@ impl Table {
         &self.filter
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> TableLookup<'_> {
         if !self.filter.contains(outpoint_key_hash(outpoint)) {
             return TableLookup::Miss;
@@ -1560,6 +1565,7 @@ impl Table {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut filter_bytes =
             Vec::with_capacity(FILTER_HEADER_SIZE + self.filter.fingerprints_len());
@@ -1604,6 +1610,7 @@ impl Table {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Table, TableError> {
         if bytes.len() < TABLE_HEADER_SIZE + TABLE_CHECKSUM_SIZE {
             return Err(TableError::Truncated);
@@ -2888,10 +2895,12 @@ impl TableMetaStorage {
         self.as_descriptor().root()
     }
 
+    #[cfg(test)]
     fn is_indexed(&self) -> bool {
         self.as_descriptor().is_indexed()
     }
 
+    #[cfg(test)]
     fn data_block_count(&self) -> u32 {
         self.as_descriptor().data_block_count()
     }
@@ -2910,44 +2919,53 @@ pub(crate) struct TableMeta {
     filter: BinaryFuse8,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
 impl TableMeta {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn root(&self) -> crate::grid::BlockPointer {
         self.storage.root()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_indexed(&self) -> bool {
         self.storage.is_indexed()
     }
 
+    #[cfg(test)]
     pub(crate) fn data_block_count(&self) -> u32 {
         self.storage.data_block_count()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn entry_count(&self) -> u32 {
         self.entry_count.get()
     }
 
+    #[cfg(test)]
     pub(crate) fn byte_size(&self) -> u64 {
         self.byte_size
     }
 
+    #[cfg(test)]
     pub(crate) fn min_key(&self) -> crate::transaction::NonNullOutPoint {
         self.min_key
     }
 
+    #[cfg(test)]
     pub(crate) fn max_key(&self) -> crate::transaction::NonNullOutPoint {
         self.max_key
     }
 
+    #[cfg(test)]
     pub(crate) fn filter(&self) -> &BinaryFuse8 {
         &self.filter
     }
 
+    #[cfg(test)]
     pub(crate) fn filter_blocks(&self) -> &[crate::grid::BlockPointer] {
         &self.filter_blocks
     }
@@ -3120,7 +3138,6 @@ pub(crate) struct LevelManifest {
     levels: [std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT],
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
 impl LevelManifest {
     pub(crate) fn empty() -> LevelManifest {
         LevelManifest {
@@ -3129,16 +3146,19 @@ impl LevelManifest {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next_table_id(&self) -> u64 {
         self.next_table_id
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn levels(
         &self,
     ) -> &[std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT] {
         &self.levels
     }
 
+    #[cfg(test)]
     pub(crate) fn level(&self, index: usize) -> &[std::sync::Arc<TableMeta>] {
         &self.levels[index]
     }
@@ -3147,6 +3167,7 @@ impl LevelManifest {
         self.levels.iter().map(|level| level.len()).sum()
     }
 
+    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> u64 {
         self.levels
             .iter()
