@@ -9,7 +9,6 @@ extra_outputs = [
 name = "deploy"
 when.event = ["push"]
 when.branch = ["main"]
-when.paths = ["**", "!site/**", "!.github/workflows/site.yml"]
 arch = "x86_64-linux"
 needs = [
   "elo",

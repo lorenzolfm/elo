@@ -9,9 +9,17 @@ work="$(mktemp --directory)"
 trap 'rm --recursive --force -- "$work"' EXIT
 export REGISTRY_AUTH_FILE="$work/auth.json"
 
+registry() {
+  skopeo --tmpdir "$work" --command-timeout 5m "$@"
+}
+
+copy() {
+  registry copy --quiet --insecure-policy "$@"
+}
+
 built_from() {
   local commit
-  commit="$(skopeo inspect --config "$1" \
+  commit="$(registry inspect --config "$1" \
     | jq --raw-output '.config.Labels["org.opencontainers.image.revision"]')"
   if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
     echo "$1 does not say which commit it was built from: $commit" >&2
@@ -20,17 +28,17 @@ built_from() {
   echo "$commit"
 }
 
-copy() {
-  skopeo --tmpdir "$work" --command-timeout 5m copy --quiet --insecure-policy "$@"
-}
-
 main_tip() {
-  git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+  timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
   git rev-parse FETCH_HEAD
 }
 
 is_ancestor() {
   git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
+only_site_changed() {
+  git diff --quiet "$1" "$2" -- . ':!site' ':!.github/workflows/site.yml'
 }
 
 pinned() {
@@ -62,12 +70,15 @@ if [[ $built != "$sha" ]]; then
   exit 1
 fi
 
-skopeo login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
 unset GHCR_USERNAME GHCR_TOKEN
 
 copy --digestfile "$work/digest" "docker-archive:$ELO_IMAGE" "docker://$repository:sha-$sha"
 digest="$(< "$work/digest")"
-[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "the push of $sha gave no digest: $digest" >&2
+  exit 1
+fi
 copy "docker://$repository@$digest" "docker://$repository:$sha"
 tip="$(main_tip)"
 if [[ $tip == "$sha" ]]; then
@@ -81,7 +92,7 @@ export GIT_CONFIG_VALUE_0='!gh auth git-credential'
 
 for attempt in 1 2 3; do
   homelab="$work/homelab-$attempt"
-  git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$homelab"
+  timeout 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$homelab"
   deployed="$(pinned "$homelab")"
   if [[ $deployed == "$sha" ]]; then
     echo "homelab runs $sha"
@@ -95,6 +106,10 @@ for attempt in 1 2 3; do
     fi
     echo "homelab pins $deployed, which is not in the history of $sha: not deploying" >&2
     exit 1
+  fi
+  if only_site_changed "$deployed" "$sha"; then
+    echo "homelab keeps $deployed: only the site changed up to $sha"
+    exit
   fi
   if (( attempt == 3 )); then
     break

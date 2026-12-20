@@ -494,10 +494,10 @@ nix develop -c cargo audit --deny yanked --file fuzz/Cargo.lock
 ## Image
 
 Each push to `main` also pushes an image of elo to GHCR, as `ghcr.io/lorenzolfm/elo:main`,
-`:sha-<commit>` and `:<commit>`. A push that only changes the site does not. `:main` moves only
-while the commit is still the tip of `main`. Before the push, CI
-runs the image against a regtest `bitcoind` until it prints the `tip`. The `elo-image-smoke` flake
-check does the same in a VM, and the garimpo `deploy` step waits for it. The arguments of the image
+`:sha-<commit>` and `:<commit>`. `:main` moves only while the commit is still the tip of `main`.
+Before the push, CI runs the image against a regtest `bitcoind` until it prints the `tip`. The
+`elo-image-smoke` flake check does the same in a VM, and the garimpo `deploy` step waits for it.
+The arguments of the image
 are the arguments of elo. It runs as user 65534 and needs no port (unless you give `--metrics` or `--rpc`) and no
 volume or writable path (unless you give `--datadir`, or a writable directory for the cookie
 file with `--rpc`):
