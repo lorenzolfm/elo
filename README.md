@@ -1,5 +1,7 @@
 # elo
 
+[![Build status](https://garimpo-hooks.lorenzo.sh/badges/elo.svg)](https://github.com/lorenzolfm/elo/commits/main)
+
 An unapologetically opinionated Bitcoin node daemon written from scratch in Rust.
 
 `elo` trades decades of legacy configuration knobs for a small, fast, auditable validating
