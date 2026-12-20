@@ -30,6 +30,11 @@ const ENTRY_BYTES: usize = allocation_bytes(size_of::<Entry>())
 
 const SPEND_BYTES: usize = TREE_SPREAD * size_of::<(crate::transaction::OutPoint, TxId)>();
 
+const CHECKED_ARC_BYTES: usize = allocation_bytes(
+    size_of::<[std::sync::atomic::AtomicUsize; 2]>()
+        + size_of::<crate::transaction::CheckedRegularTransaction>(),
+);
+
 const _: () = assert!(POST_CHANGE_COST == 375_000);
 const _: () = assert!(EXPIRY_SECS == 1_209_600);
 const _: () = assert!(HALF_LIFE_SECS == 43_200);
@@ -85,7 +90,7 @@ pub(crate) enum InvalidTransaction {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnconfirmedTransaction {
-    checked: crate::transaction::CheckedRegularTransaction,
+    checked: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
     wtxid: Hash,
     weight: usize,
 }
@@ -108,18 +113,24 @@ impl UnconfirmedTransaction {
             .into_checked_regular(&mut std::collections::HashSet::new())
             .map_err(InvalidTransaction::Transaction)?;
         Ok(UnconfirmedTransaction {
-            checked,
+            checked: std::sync::Arc::from([checked]),
             wtxid,
             weight,
         })
     }
 
     pub(crate) fn checked(&self) -> &crate::transaction::CheckedRegularTransaction {
-        &self.checked
+        &self.checked[0]
+    }
+
+    pub(crate) fn checked_slice(
+        &self,
+    ) -> std::sync::Arc<[crate::transaction::CheckedRegularTransaction]> {
+        std::sync::Arc::clone(&self.checked)
     }
 
     pub(crate) fn txid(&self) -> Hash {
-        self.checked.txid()
+        self.checked().txid()
     }
 
     pub(crate) fn wtxid(&self) -> Hash {
@@ -127,13 +138,18 @@ impl UnconfirmedTransaction {
     }
 
     fn inputs(&self) -> impl Iterator<Item = crate::transaction::OutPoint> {
-        self.checked
+        self.checked()
             .inputs()
             .map(|input| input.previous_output().outpoint())
     }
 
     fn heap_bytes(&self) -> usize {
-        self.checked.allocations().map(allocation_bytes).sum()
+        CHECKED_ARC_BYTES
+            + self
+                .checked()
+                .allocations()
+                .map(allocation_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -473,7 +489,7 @@ impl Mempool {
         };
         let output = usize::try_from(vout)
             .ok()
-            .and_then(|vout| entry.transaction.checked.outputs().iter().nth(vout));
+            .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
         match output {
             Some(crate::transaction::CheckedOutput::Spendable(output)) => {
                 UnconfirmedCoin::Found(output.clone())
@@ -758,7 +774,7 @@ pub(crate) mod support {
                 })
                 .collect();
             let inputs: usize = by_id()
-                .map(|(_, entry)| entry.transaction.checked.inputs_count().get())
+                .map(|(_, entry)| entry.transaction.checked().inputs_count().get())
                 .sum();
             let heap_bytes: usize = by_id()
                 .map(|(_, entry)| entry.transaction.heap_bytes())
@@ -1786,7 +1802,14 @@ mod tests {
         assert!(graph.add_transaction([0; 32], feerate).is_ok());
         assert_eq!(
             pool.bytes(),
-            super::ENTRY_BYTES + 3 * super::SPEND_BYTES + heap + graph.main_memory_bytes()
+            super::ENTRY_BYTES
+                + 3 * super::SPEND_BYTES
+                + super::allocation_bytes(
+                    size_of::<[std::sync::atomic::AtomicUsize; 2]>()
+                        + size_of::<crate::transaction::CheckedRegularTransaction>(),
+                )
+                + heap
+                + graph.main_memory_bytes()
         );
         assert_eq!(super::SPEND_BYTES, 3 * 48);
         assert_eq!(
