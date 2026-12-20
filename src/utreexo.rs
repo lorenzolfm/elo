@@ -1004,7 +1004,7 @@ impl UndoRecorder {
     }
 }
 
-trait ForestReadBackend {
+pub(crate) trait ForestReadBackend {
     type Error: From<Error>;
 
     fn num_leaves(&self) -> u64;
@@ -1013,12 +1013,15 @@ trait ForestReadBackend {
     fn invariant_violation(&self) -> Self::Error;
 }
 
-trait ForestWriteBackend: ForestReadBackend {
+pub(crate) trait ForestWriteBackend: ForestReadBackend {
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), Self::Error>;
     fn append_slot(&mut self, row: u8, value: Option<Hash>) -> Result<(), Self::Error>;
     fn live_leaves_count(&self) -> u64;
     fn set_live_leaves_count(&mut self, count: u64);
     fn set_num_leaves(&mut self, count: u64);
+    fn prepare_adds(&mut self, _expected_num_leaves: u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
     fn on_leaf_deleted(&mut self, _hash: Hash) -> Result<(), Self::Error> {
         Ok(())
     }
@@ -1030,7 +1033,7 @@ trait ForestWriteBackend: ForestReadBackend {
     }
 }
 
-fn is_leaf_coord<B: ForestReadBackend>(
+pub(crate) fn is_leaf_coord<B: ForestReadBackend>(
     backend: &mut B,
     row: u8,
     col: u64,
@@ -1069,7 +1072,7 @@ fn validate_leaf_targets<B: ForestReadBackend>(
     Ok(coords)
 }
 
-fn collect_stump_roots<B: ForestReadBackend>(
+pub(crate) fn collect_stump_roots<B: ForestReadBackend>(
     backend: &mut B,
 ) -> Result<Vec<Option<Hash>>, B::Error> {
     let num_leaves = backend.num_leaves();
@@ -1088,7 +1091,7 @@ fn collect_stump_roots<B: ForestReadBackend>(
     Ok(roots)
 }
 
-fn prove_with_limits<B: ForestReadBackend>(
+pub(crate) fn prove_with_limits<B: ForestReadBackend>(
     backend: &mut B,
     targets: &[u64],
     targets_max: usize,
@@ -1159,7 +1162,7 @@ fn prove_with_limits<B: ForestReadBackend>(
     Ok(Proof::new(targets.to_vec(), proof_hashes)?)
 }
 
-fn promote_subtree<B: ForestWriteBackend>(
+pub(crate) fn promote_subtree<B: ForestWriteBackend>(
     backend: &mut B,
     src_row: u8,
     src_col: u64,
@@ -1203,7 +1206,7 @@ fn promote_subtree<B: ForestWriteBackend>(
     Ok(())
 }
 
-fn modify_forest<B: ForestWriteBackend>(
+pub(crate) fn modify_forest<B: ForestWriteBackend>(
     backend: &mut B,
     adds: &[Hash],
     deletes: &[u64],
@@ -1282,6 +1285,10 @@ fn modify_forest<B: ForestWriteBackend>(
         return Err(backend.invariant_violation());
     };
     backend.set_live_leaves_count(remaining_live);
+
+    if !adds.is_empty() {
+        backend.prepare_adds(expected_num_leaves)?;
+    }
 
     for &leaf in adds {
         let num_leaves = backend.num_leaves();
