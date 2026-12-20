@@ -147,7 +147,7 @@
               </div>
               <div class="bets-row">
                 <dt>operations</dt>
-                <dd>reproducible Nix builds, rootless OCI, signed provenance</dd>
+                <dd>reproducible Nix builds, rootless OCI images</dd>
               </div>
             </dl>
           </figure>
@@ -201,7 +201,7 @@
             <div class="principle-body">
               <h3>Simple, reproducible operations</h3>
               <p>
-                <code>flake.lock</code> and <code>rust-toolchain.toml</code> pin every input and compiler for byte-for-byte reproducible Nix builds. Loopback-first cookie-auth JSON-RPC, bounded <code>logfmt</code> stdout, pull-only Prometheus metrics, and rootless read-only OCI images with signed GitHub build provenance ship out of the box.
+                <code>flake.lock</code> and <code>rust-toolchain.toml</code> pin every input and compiler for byte-for-byte reproducible Nix builds. Loopback-first cookie-auth JSON-RPC, bounded <code>logfmt</code> stdout, pull-only Prometheus metrics, and rootless read-only OCI images ship out of the box.
               </p>
             </div>
           </article>
@@ -291,7 +291,7 @@
               <h3>Working in the daemon</h3>
             </div>
             <p>
-              Multi-peer outbound BIP324 v2/v1 sync, full witness and Taproot block validation, crash-safe UTXO Coin Forest storage, BIP158 compact block filters, ASMap bucketing, <code>elo.toml</code> configuration, JSON-RPC, Prometheus metrics, and signed rootless OCI images.
+              Multi-peer outbound BIP324 v2/v1 sync, full witness and Taproot block validation, crash-safe UTXO Coin Forest storage, BIP158 compact block filters, ASMap bucketing, <code>elo.toml</code> configuration, JSON-RPC, Prometheus metrics, and rootless OCI images.
             </p>
           </article>
 
@@ -411,20 +411,14 @@ nix build</code></pre>
               <article class="step-card">
                 <div class="step-head">
                   <span class="step-num">1</span>
-                  <h3 id="docker-step-1-heading">Pull &amp; verify the image</h3>
+                  <h3 id="docker-step-1-heading">Pull the image</h3>
                 </div>
-                <p class="step-desc">Pull the rootless OCI image (UID <code>65534</code>). To verify and run the same build even if the tag moves, replace <code>:main</code> in the commands below with <code>@sha256:&lt;digest&gt;</code> from the pull output.</p>
+                <p class="step-desc">Pull the rootless OCI image (UID <code>65534</code>). To run the same build even if the tag moves, replace <code>:main</code> in the run commands below with <code>@sha256:&lt;digest&gt;</code> from the pull output.</p>
                 <div class="code-stack">
                   <div class="code-group">
                     <p class="code-label" id="docker-step-1-pull-label">Pull image</p>
                     <div class="code-wrap" data-copy-label="Pull the GHCR image">
                       <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-pull-label"><code>docker pull ghcr.io/lorenzolfm/elo:main</code></pre>
-                    </div>
-                  </div>
-                  <div class="code-group">
-                    <p class="code-label" id="docker-step-1-verify-label">Verify attestation (optional)</p>
-                    <div class="code-wrap" data-copy-label="Verify GHCR image attestation">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-verify-label"><code>gh attestation verify oci://ghcr.io/lorenzolfm/elo:main --repo lorenzolfm/elo</code></pre>
                     </div>
                   </div>
                 </div>
@@ -543,7 +537,7 @@ nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
 
           <a class="link-card" href="https://github.com/lorenzolfm/elo/pkgs/container/elo">
             <span class="link-title">Container images (GHCR)</span>
-            <span class="link-desc">Rootless OCI images for <code>elo</code>, <code>elo-fuzz</code>, and <code>elo-mutants</code> with signed provenance.</span>
+            <span class="link-desc">Rootless OCI images for <code>elo</code>, <code>elo-fuzz</code>, and <code>elo-mutants</code>.</span>
             <span class="link-url">ghcr.io/lorenzolfm/elo</span>
           </a>
         </div>
