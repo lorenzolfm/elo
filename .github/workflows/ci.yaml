@@ -44,7 +44,13 @@ jobs:
             connect-timeout = 5
             fallback = true
 
-      - uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
+      - continue-on-error: true
+        timeout-minutes: 2
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
+        with:
+          source-revision: 1f3a8ad673621f30963977809020aee445c40043
+          use-flakehub: disabled
+          use-gha-cache: enabled
 
       - name: elo-clippy
         run: nix build --no-link --print-build-logs .#elo-clippy
