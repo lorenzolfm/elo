@@ -36,6 +36,7 @@ const TABLE_MAGIC: [u8; 4] = *b"ELOT";
 #[cfg(any(test, fuzzing))]
 const TABLE_VERSION: u32 = 1;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_HEADER_SIZE: usize = 24;
 
 #[cfg(any(test, fuzzing))]
@@ -156,6 +157,7 @@ const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX.is_power_of_two());
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN < FILTER_SEGMENT_LENGTH_MAX);
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX < FILTER_ARRAY_LENGTH_MAX);
 const _: () = assert!(TABLE_ENTRIES_MAX <= FILTER_KEYS_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(TABLE_HEADER_SIZE == 4 + 3 * size_of::<u32>() + size_of::<u64>());
 const _: () = assert!(FILTER_HEADER_SIZE == size_of::<u64>() + 2 * size_of::<u32>());
 const _: () = assert!(OUTPOINT_ENCODED_SIZE == 32 + size_of::<u32>());
