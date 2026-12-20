@@ -114,6 +114,7 @@ pub(crate) enum IndexErrorKind {
     CorruptTxid,
     ChangedDuringRead,
     ReadTaskFailed,
+    BatchTaskFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,7 +141,8 @@ impl IndexError {
             | IndexErrorKind::NoStore
             | IndexErrorKind::Storage(_)
             | IndexErrorKind::ChangedDuringRead
-            | IndexErrorKind::ReadTaskFailed => false,
+            | IndexErrorKind::ReadTaskFailed
+            | IndexErrorKind::BatchTaskFailed => false,
         }
     }
 
@@ -196,6 +198,7 @@ impl std::fmt::Display for IndexError {
                 write!(f, "index changed during the read, try again")
             }
             IndexErrorKind::ReadTaskFailed => write!(f, "index read task failed"),
+            IndexErrorKind::BatchTaskFailed => write!(f, "index batch task failed"),
         }
     }
 }
@@ -1164,7 +1167,29 @@ enum ConsumerBatch {
     },
 }
 
-enum PlannedBatch {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConsumerState {
+    pub(crate) name: IndexName,
+    pub(crate) committed_tip: Option<ConsumerTip>,
+}
+
+impl ConsumerState {
+    fn from_consumer(consumer: &dyn IndexConsumer) -> Self {
+        Self {
+            name: consumer.name(),
+            committed_tip: consumer.committed_tip(),
+        }
+    }
+}
+
+pub(crate) struct OpenedIndexes {
+    pub(crate) consumers: Vec<Box<dyn IndexConsumer>>,
+    pub(crate) heights: IndexHeights,
+}
+
+pub(crate) struct PlannedBatch(PlannedBatchKind);
+
+enum PlannedBatchKind {
     Consume {
         participants: Vec<usize>,
         batch: ConsumerBatch,
@@ -1175,9 +1200,9 @@ enum PlannedBatch {
     },
 }
 
-fn prepare_shared_batch_on_inner(
+pub(crate) fn prepare_shared_batch_on_inner(
     chain: &crate::chain::ChainInner,
-    consumers: &[&dyn IndexConsumer],
+    consumers: &[ConsumerState],
     batch_max: usize,
 ) -> Result<Option<PlannedBatch>, IndexError> {
     assert!(!consumers.is_empty());
@@ -1202,7 +1227,7 @@ fn prepare_shared_batch_on_inner(
         |height: usize| (height <= committed_height).then(|| chain.header_hash_at(height));
 
     for (index, consumer) in consumers.iter().enumerate() {
-        if let Some(tip) = consumer.committed_tip()
+        if let Some(tip) = consumer.committed_tip
             && committed_hash(tip.height) != Some(tip.block_hash)
         {
             let mut committed_hashes = Vec::with_capacity(batch_max + 1);
@@ -1211,7 +1236,7 @@ fn prepare_shared_batch_on_inner(
                     committed_hashes.push((height, committed_hash(height)));
                 }
             }
-            return Ok(Some(PlannedBatch::Consume {
+            return Ok(Some(PlannedBatch(PlannedBatchKind::Consume {
                 participants: vec![index],
                 batch: ConsumerBatch::Rewind {
                     store,
@@ -1221,30 +1246,30 @@ fn prepare_shared_batch_on_inner(
                     committed_hashes,
                     batch_max,
                 },
-            }));
+            })));
         }
     }
 
     let lowest_tip = consumers
         .iter()
-        .map(|consumer| consumer.committed_tip())
+        .map(|consumer| consumer.committed_tip)
         .min_by_key(|tip| tip.map(|tip| tip.height))
         .expect("a batch has at least one consumer");
     if lowest_tip.is_some_and(|tip| tip.height == committed_height) {
         let pending = {
             let guard = crate::chain::lock_header_store(&store);
             consumers.iter().any(|consumer| {
-                let name = consumer.name();
+                let name = consumer.name;
                 name != IndexName::Txid && !name.buffer_is_empty(&guard)
             })
         };
-        return Ok(pending.then_some(PlannedBatch::Flush { store, reorg_epoch }));
+        return Ok(pending.then_some(PlannedBatch(PlannedBatchKind::Flush { store, reorg_epoch })));
     }
 
     let mut participants = Vec::with_capacity(consumers.len());
     let mut cap_height = committed_height;
     for (index, consumer) in consumers.iter().enumerate() {
-        let tip = consumer.committed_tip();
+        let tip = consumer.committed_tip;
         if tip == lowest_tip {
             participants.push(index);
         } else {
@@ -1287,7 +1312,7 @@ fn prepare_shared_batch_on_inner(
             rest_hashes,
         }
     };
-    Ok(Some(PlannedBatch::Consume {
+    Ok(Some(PlannedBatch(PlannedBatchKind::Consume {
         participants,
         batch: ConsumerBatch::Advance {
             store,
@@ -1296,7 +1321,7 @@ fn prepare_shared_batch_on_inner(
             committed_height,
             plan,
         },
-    }))
+    })))
 }
 
 fn committed_hash_from_snapshot(
@@ -1687,16 +1712,16 @@ fn prepare_consumer_batch(
     consumer: &dyn IndexConsumer,
     batch_max: usize,
 ) -> Result<Option<ConsumerBatch>, IndexError> {
-    let refs: [&dyn IndexConsumer; 1] = [consumer];
-    match chain.with_inner(|inner| prepare_shared_batch_on_inner(inner, &refs, batch_max))? {
-        Some(PlannedBatch::Consume {
+    let states = [ConsumerState::from_consumer(consumer)];
+    match chain.with_inner(|inner| prepare_shared_batch_on_inner(inner, &states, batch_max))? {
+        Some(PlannedBatch(PlannedBatchKind::Consume {
             participants,
             batch,
-        }) => {
+        })) => {
             assert_eq!(participants, [0]);
             Ok(Some(batch))
         }
-        Some(PlannedBatch::Flush { .. }) | None => Ok(None),
+        Some(PlannedBatch(PlannedBatchKind::Flush { .. })) | None => Ok(None),
     }
 }
 
@@ -1721,13 +1746,17 @@ pub(crate) fn step_consumer(
     execute_consumer_batch(consumer, batch)
 }
 
+#[cfg(test)]
 pub(crate) fn step_consumers_on_inner(
     chain: &mut crate::chain::ChainInner,
     consumers: &mut [Box<dyn IndexConsumer>],
     batch_max: usize,
 ) -> Result<Vec<IndexProgress>, IndexError> {
-    let refs: Vec<&dyn IndexConsumer> = consumers.iter().map(Box::as_ref).collect();
-    let Some(planned) = prepare_shared_batch_on_inner(chain, &refs, batch_max)? else {
+    let states: Vec<ConsumerState> = consumers
+        .iter()
+        .map(|consumer| ConsumerState::from_consumer(consumer.as_ref()))
+        .collect();
+    let Some(planned) = prepare_shared_batch_on_inner(chain, &states, batch_max)? else {
         return Ok(Vec::new());
     };
     let outcome = execute_planned_batch(consumers, planned);
@@ -1739,12 +1768,12 @@ fn execute_planned_batch(
     consumers: &mut [Box<dyn IndexConsumer>],
     planned: PlannedBatch,
 ) -> Result<Vec<IndexProgress>, IndexError> {
-    let (participants, batch) = match planned {
-        PlannedBatch::Consume {
+    let (participants, batch) = match planned.0 {
+        PlannedBatchKind::Consume {
             participants,
             batch,
         } => (participants, batch),
-        PlannedBatch::Flush { store, reorg_epoch } => {
+        PlannedBatchKind::Flush { store, reorg_epoch } => {
             for consumer in consumers {
                 flush_at_tip(&store, reorg_epoch, consumer.name())?;
             }
@@ -1795,13 +1824,32 @@ fn flush_at_tip(
     Ok(())
 }
 
-pub(crate) type IndexBatchReply =
-    tokio::sync::oneshot::Receiver<Result<Vec<IndexProgress>, IndexError>>;
+pub(crate) type IndexPlanReply =
+    tokio::sync::oneshot::Receiver<Result<Option<PlannedBatch>, IndexError>>;
+
+type IndexBatchOutput = (
+    Vec<Box<dyn IndexConsumer>>,
+    Result<Vec<IndexProgress>, IndexError>,
+);
+
+type IndexBatchTask = tokio::task::JoinHandle<IndexBatchOutput>;
+
+enum RunnerState {
+    Idle(Vec<Box<dyn IndexConsumer>>),
+    Planning {
+        consumers: Vec<Box<dyn IndexConsumer>>,
+        reply: IndexPlanReply,
+    },
+    Running(IndexBatchTask),
+    Failed,
+}
 
 pub struct IndexRunner {
     chain: crate::chain::ChainHandle,
     watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
-    in_flight: Option<IndexBatchReply>,
+    state: RunnerState,
+    #[cfg(test)]
+    batch_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -1855,15 +1903,17 @@ impl IndexRunner {
             .try_lock_owned()
             .map_err(|_| IndexError::new(IndexErrorKind::AlreadyRunning))?;
         match chain.open_indexes(config).await {
-            Ok(Ok(heights)) => {
+            Ok(Ok(opened)) => {
                 let watch = chain.watch_receiver();
                 let runner = IndexRunner {
                     chain,
                     watch,
-                    in_flight: None,
+                    state: RunnerState::Idle(opened.consumers),
+                    #[cfg(test)]
+                    batch_pause_gate: None,
                     _guard: guard,
                 };
-                Ok((runner, heights))
+                Ok((runner, opened.heights))
             }
             Ok(Err(error)) => Err(error),
             Err(crate::chain::ChainCallError::Closed) => {
@@ -1885,17 +1935,88 @@ impl IndexRunner {
         .await
     }
 
-    async fn finish_index_batch(
-        in_flight: &mut Option<IndexBatchReply>,
-    ) -> Result<Vec<IndexProgress>, IndexError> {
-        let result = in_flight.as_mut().expect("index batch pending").await;
-        *in_flight = None;
-        result.map_err(|_| IndexError::new(IndexErrorKind::ChainClosed))?
+    #[cfg(test)]
+    pub(crate) fn set_batch_pause_gate(
+        &mut self,
+        gate: Option<crate::block_decode_pool::DecodePauseGate>,
+    ) {
+        self.batch_pause_gate = gate;
+    }
+
+    fn start_planned_batch(
+        &mut self,
+        mut consumers: Vec<Box<dyn IndexConsumer>>,
+        planned: PlannedBatch,
+    ) {
+        #[cfg(test)]
+        let pause_gate = self.batch_pause_gate.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(gate) = pause_gate {
+                let never_stopped = std::sync::atomic::AtomicBool::new(false);
+                gate.wait_if_paused_for_chain(&never_stopped);
+            }
+            let outcome = execute_planned_batch(&mut consumers, planned);
+            (consumers, outcome)
+        });
+        self.state = RunnerState::Running(handle);
+    }
+
+    async fn finish_planning(&mut self) -> Result<bool, IndexError> {
+        let RunnerState::Planning { reply, .. } = &mut self.state else {
+            unreachable!("index batch plan pending");
+        };
+        let planned = reply.await;
+        let RunnerState::Planning { consumers, .. } =
+            std::mem::replace(&mut self.state, RunnerState::Failed)
+        else {
+            unreachable!("index batch plan pending");
+        };
+        match planned {
+            Ok(Ok(Some(planned))) => {
+                self.start_planned_batch(consumers, planned);
+                Ok(true)
+            }
+            Ok(Ok(None)) => {
+                self.state = RunnerState::Idle(consumers);
+                Ok(false)
+            }
+            Ok(Err(error)) => {
+                self.state = RunnerState::Idle(consumers);
+                Err(error)
+            }
+            Err(_) => {
+                self.state = RunnerState::Idle(consumers);
+                Err(IndexError::new(IndexErrorKind::ChainClosed))
+            }
+        }
+    }
+
+    async fn finish_in_flight(&mut self) -> Result<Vec<IndexProgress>, IndexError> {
+        let RunnerState::Running(handle) = &mut self.state else {
+            unreachable!("index batch pending");
+        };
+        let joined = handle.await;
+        match joined {
+            Ok((consumers, outcome)) => {
+                self.state = RunnerState::Idle(consumers);
+                let _ = self.chain.publish_snapshot().await;
+                outcome
+            }
+            Err(_) => {
+                self.state = RunnerState::Failed;
+                let _ = self.chain.publish_snapshot().await;
+                Err(IndexError::new(IndexErrorKind::BatchTaskFailed))
+            }
+        }
     }
 
     pub async fn drain(&mut self) -> Result<(), IndexError> {
-        if self.in_flight.is_some() {
-            Self::finish_index_batch(&mut self.in_flight).await?;
+        if matches!(self.state, RunnerState::Planning { .. }) {
+            self.finish_planning().await?;
+        }
+        if matches!(self.state, RunnerState::Running(_)) {
+            self.finish_in_flight().await?;
         }
         Ok(())
     }
@@ -1940,30 +2061,49 @@ impl IndexRunner {
         mut on_commit: impl FnMut(IndexProgress) -> Result<(), std::io::Error>,
     ) -> Result<std::convert::Infallible, RunError> {
         loop {
-            if self.in_flight.is_none() {
-                self.watch.borrow_and_update();
-                let batch = self
-                    .chain
-                    .start_index_batch(BATCH_BLOCKS_MAX)
-                    .await
-                    .map_err(|_| RunError::Index(IndexError::new(IndexErrorKind::ChainClosed)))?;
-                self.in_flight = Some(batch);
-            }
-            let commits = Self::finish_index_batch(&mut self.in_flight)
-                .await
-                .map_err(RunError::Index)?;
-            assert!(commits.len() <= IndexName::COUNT);
-            if commits.is_empty() {
-                self.watch
-                    .changed()
-                    .await
-                    .map_err(|_| RunError::Index(IndexError::new(IndexErrorKind::ChainClosed)))?;
-            } else {
-                for progress in commits {
-                    on_commit(progress).map_err(RunError::Stdout)?;
+            match &self.state {
+                RunnerState::Failed => {
+                    return Err(RunError::Index(IndexError::new(
+                        IndexErrorKind::BatchTaskFailed,
+                    )));
                 }
-                yield_now().await;
+                RunnerState::Idle(consumers) => {
+                    self.watch.borrow_and_update();
+                    let states: Vec<ConsumerState> = consumers
+                        .iter()
+                        .map(|consumer| ConsumerState::from_consumer(consumer.as_ref()))
+                        .collect();
+                    let reply = self
+                        .chain
+                        .start_plan_index_batch(states, BATCH_BLOCKS_MAX)
+                        .await
+                        .map_err(|_| {
+                            RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                        })?;
+                    let RunnerState::Idle(consumers) =
+                        std::mem::replace(&mut self.state, RunnerState::Failed)
+                    else {
+                        unreachable!("index runner was idle");
+                    };
+                    self.state = RunnerState::Planning { consumers, reply };
+                }
+                RunnerState::Planning { .. } | RunnerState::Running(_) => {}
             }
+            if matches!(self.state, RunnerState::Planning { .. }) {
+                let started = self.finish_planning().await.map_err(RunError::Index)?;
+                if !started {
+                    self.watch.changed().await.map_err(|_| {
+                        RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
+                    })?;
+                    continue;
+                }
+            }
+            let commits = self.finish_in_flight().await.map_err(RunError::Index)?;
+            assert!(commits.len() <= IndexName::COUNT);
+            for progress in commits {
+                on_commit(progress).map_err(RunError::Stdout)?;
+            }
+            yield_now().await;
         }
     }
 }
@@ -4301,13 +4441,7 @@ mod tests {
             crate::script_pool::ScriptPool::single_thread(),
         )
         .unwrap();
-        let (reply, batch) = tokio::sync::oneshot::channel();
-        let mut runner = super::IndexRunner {
-            watch: chain.watch_receiver(),
-            _guard: chain.indexes.clone().try_lock_owned().unwrap(),
-            chain,
-            in_flight: Some(batch),
-        };
+        let (reply, batch) = std::sync::mpsc::channel();
         let error = super::IndexError::from(crate::storage::StorageError::from_io(
             crate::storage::FileId::FilterMeta,
             crate::storage::Operation::Write,
@@ -4317,6 +4451,17 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            let handle = tokio::task::spawn_blocking(move || {
+                let outcome = batch.recv().unwrap();
+                (Vec::new(), outcome)
+            });
+            let mut runner = super::IndexRunner {
+                watch: chain.watch_receiver(),
+                _guard: chain.indexes.clone().try_lock_owned().unwrap(),
+                chain,
+                state: super::RunnerState::Running(handle),
+                batch_pause_gate: None,
+            };
             {
                 let mut run = std::pin::pin!(runner.run(|_| Ok(())));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -4324,6 +4469,83 @@ mod tests {
             }
             reply.send(Err(error)).unwrap();
             assert_eq!(runner.drain().await, Err(error));
+            runner.drain().await.unwrap();
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn handle_runner_drain_reports_panicked_batch_task() {
+        let failed = super::IndexError::new(super::IndexErrorKind::BatchTaskFailed);
+        assert!(!failed.is_corrupt());
+
+        let network = crate::chainparams::Network::Regtest;
+        let (owner, chain) = crate::chain::ChainOwner::spawn_with_config(
+            network,
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let handle = tokio::task::spawn_blocking(|| -> super::IndexBatchOutput {
+                panic!("simulated index worker panic")
+            });
+            let mut runner = super::IndexRunner {
+                watch: chain.watch_receiver(),
+                _guard: chain.indexes.clone().try_lock_owned().unwrap(),
+                chain,
+                state: super::RunnerState::Running(handle),
+                batch_pause_gate: None,
+            };
+            assert_eq!(runner.drain().await, Err(failed));
+            runner.drain().await.unwrap();
+            assert!(matches!(
+                runner.run(|_| Ok(())).await,
+                Err(super::RunError::Index(error)) if error == failed
+            ));
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn index_runner_does_not_self_wakeup_after_publishing_snapshot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let blocks = mine_chain_blocks(network.genesis(), 1, 3, 1);
+            let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+            connect_blocks_on_chain(&mut chain, 1, &blocks);
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let config = super::IndexConfig {
+                blockfilterindex: true,
+                txindex: true,
+            };
+            let mut runner = super::IndexRunner::open_handle(handle.clone(), config)
+                .await
+                .unwrap();
+            runner.run_all_to_height(config, 3).await;
+            assert_eq!(handle.snapshot().indexes.blockfilter, Some(3));
+            assert_eq!(handle.snapshot().indexes.txpos, Some(3));
+            assert_eq!(handle.snapshot().indexes.txid, Some(3));
+
+            let woken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let idle = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                runner.run(|_| {
+                    woken.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                }),
+            )
+            .await;
+            assert!(idle.is_err());
+            assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert!(matches!(runner.state, super::RunnerState::Idle(_)));
             runner.drain().await.unwrap();
             owner.shutdown().await.unwrap();
         });
