@@ -6485,6 +6485,83 @@ impl ExternalCoinForest {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn prefetch_with_block_reader(
+        &self,
+        block_reader: crate::grid::OwnedGridBlockReader,
+        disk_candidates: &[crate::transaction::NonNullOutPoint],
+        in_flight_max: usize,
+        entries: &mut std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            Option<ForestCoin>,
+        >,
+    ) -> Result<(), ForestError> {
+        if disk_candidates.len() == 1 || in_flight_max == 1 {
+            prefetch_manifest_grouped(
+                &self.manifest,
+                disk_candidates,
+                entries,
+                |groups, entries| {
+                    execute_prefetch_groups_sequential(&block_reader, &groups, entries)
+                },
+            )?;
+            return Ok(());
+        }
+        let block_reader = std::sync::Arc::new(block_reader);
+        prefetch_manifest_grouped(
+            &self.manifest,
+            disk_candidates,
+            entries,
+            |groups, entries| {
+                if groups.len() == 1 {
+                    execute_prefetch_groups_sequential(block_reader.as_ref(), &groups, entries)
+                } else {
+                    let worker_count = in_flight_max.min(groups.len());
+                    self.prefetch_pool.execute(
+                        std::sync::Arc::clone(&block_reader),
+                        groups,
+                        worker_count,
+                        entries,
+                    )
+                }
+            },
+        )
+    }
+
+    pub(crate) fn prefetch_with_sector_reader(
+        &self,
+        reader: std::sync::Arc<dyn crate::storage::SectorReader>,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+        in_flight_max: usize,
+    ) -> Result<PrefetchedCoins, ForestError> {
+        #[cfg(test)]
+        {
+            self.prefetch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_prefetch_in_flight_max
+                .store(in_flight_max, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.grid.needs_recovery() {
+            return Err(ForestError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        assert!(in_flight_max >= 1);
+        assert!(in_flight_max <= PREFETCH_IN_FLIGHT_CAP);
+        let (mut entries, disk_candidates) =
+            collect_prefetch_candidates(&self.nursery, &self.manifest, outpoints);
+        if disk_candidates.is_empty() {
+            return Ok(PrefetchedCoins { entries });
+        }
+        let block_reader = self.grid.block_reader_with_sector_reader(reader);
+        self.prefetch_with_block_reader(
+            block_reader,
+            &disk_candidates,
+            in_flight_max,
+            &mut entries,
+        )?;
+        Ok(PrefetchedCoins { entries })
+    }
+
     pub(crate) fn prefetch(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -6521,24 +6598,11 @@ impl ExternalCoinForest {
             return Ok(PrefetchedCoins { entries });
         }
         if let Some(block_reader) = self.grid.block_reader(storage) {
-            let block_reader = std::sync::Arc::new(block_reader);
-            prefetch_manifest_grouped(
-                &self.manifest,
+            self.prefetch_with_block_reader(
+                block_reader,
                 &disk_candidates,
+                in_flight_max,
                 &mut entries,
-                |groups, entries| {
-                    if groups.len() == 1 {
-                        execute_prefetch_groups_sequential(block_reader.as_ref(), &groups, entries)
-                    } else {
-                        let worker_count = in_flight_max.min(groups.len());
-                        self.prefetch_pool.execute(
-                            std::sync::Arc::clone(&block_reader),
-                            groups,
-                            worker_count,
-                            entries,
-                        )
-                    }
-                },
             )?;
             return Ok(PrefetchedCoins { entries });
         }
@@ -15165,5 +15229,136 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(pref_ba, err_b);
+    }
+
+    #[test]
+    fn prefetch_with_sector_reader_matches_storage_prefetch_and_errors() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 256u64;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 4_096,
+            compaction_bytes_max: 8_192,
+            target_table_bytes: 512,
+            l0_tables_max: 2,
+            l1_bytes_max: 1_024,
+            level_size_multiplier: 2,
+        };
+        let mut storage = ConcurrentCountingStorage::new();
+        let mut ext = super::ExternalCoinForest::new_empty(file, capacity, cfg).unwrap();
+        let mut all_keys = Vec::new();
+
+        for batch in 0..6u64 {
+            let mut created = Vec::new();
+            for j in 0..8u64 {
+                let tag = batch * 100 + j + 1;
+                let op = make_outpoint(tag, 0);
+                let coin = make_coin(
+                    ((tag as i64) + 1) * 1_000,
+                    vec![0x51, (tag & 0xff) as u8],
+                    (batch + 1) as u32,
+                    j == 0,
+                    batch * 8 + j,
+                );
+                created.push((op, coin));
+                all_keys.push(op);
+            }
+            let _ = ext.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            if batch < 5 {
+                let prepared = ext.prepare_flush_all(&mut storage, true).unwrap().unwrap();
+                let _ = ext.finish_flush(prepared);
+                while let Some(comp) = ext.prepare_compact_step(&mut storage).unwrap() {
+                    let _ = ext.finish_compact_step(comp);
+                }
+            }
+        }
+
+        let sector_reader = crate::storage::Storage::sector_reader(&storage, file).unwrap();
+        let nursery_only_key = *all_keys.last().unwrap();
+        let disk_single_key = all_keys[0];
+        let missing_key = make_outpoint(99_999, 7);
+        let mut multi_query = all_keys.clone();
+        multi_query.push(missing_key);
+
+        let assert_same_prefetched =
+            |lhs: &super::PrefetchedCoins,
+             rhs: &super::PrefetchedCoins,
+             keys: &[crate::transaction::NonNullOutPoint]| {
+                assert_eq!(lhs.len(), rhs.len());
+                for &key in keys {
+                    assert_eq!(lhs.get(key), rhs.get(key));
+                }
+            };
+
+        let empty_storage = ext.prefetch(&storage, &[], 4).unwrap();
+        let empty_reader = ext
+            .prefetch_with_sector_reader(std::sync::Arc::clone(&sector_reader), &[], 4)
+            .unwrap();
+        assert_same_prefetched(&empty_storage, &empty_reader, &[]);
+
+        storage.reset_stats();
+        let nursery_reader = ext
+            .prefetch_with_sector_reader(
+                std::sync::Arc::clone(&sector_reader),
+                &[nursery_only_key],
+                4,
+            )
+            .unwrap();
+        assert_eq!(nursery_reader.len(), 0);
+        assert_eq!(storage.total_reads(), 0);
+
+        for in_flight_max in [1usize, 4usize] {
+            let single_storage = ext
+                .prefetch(&storage, &[disk_single_key], in_flight_max)
+                .unwrap();
+            let single_reader = ext
+                .prefetch_with_sector_reader(
+                    std::sync::Arc::clone(&sector_reader),
+                    &[disk_single_key],
+                    in_flight_max,
+                )
+                .unwrap();
+            assert_same_prefetched(&single_storage, &single_reader, &[disk_single_key]);
+
+            let multi_storage = ext.prefetch(&storage, &multi_query, in_flight_max).unwrap();
+            let multi_reader = ext
+                .prefetch_with_sector_reader(
+                    std::sync::Arc::clone(&sector_reader),
+                    &multi_query,
+                    in_flight_max,
+                )
+                .unwrap();
+            assert_same_prefetched(&multi_storage, &multi_reader, &multi_query);
+        }
+
+        storage.reset_stats();
+        storage.set_fail_read_at(0);
+        let err_storage = ext.prefetch(&storage, &[disk_single_key], 4).unwrap_err();
+        storage.reset_stats();
+        storage.set_fail_read_at(0);
+        let err_reader = ext
+            .prefetch_with_sector_reader(
+                std::sync::Arc::clone(&sector_reader),
+                &[disk_single_key],
+                4,
+            )
+            .unwrap_err();
+        assert_eq!(err_storage, err_reader);
+
+        storage.reset_stats();
+        ext.mark_needs_recovery();
+        let rec_storage = ext.prefetch(&storage, &[disk_single_key], 4).unwrap_err();
+        let rec_reader = ext
+            .prefetch_with_sector_reader(sector_reader, &[disk_single_key], 4)
+            .unwrap_err();
+        assert_eq!(
+            rec_storage,
+            super::ForestError::Checkpoint(crate::grid::GridCheckpointError::NeedsRecovery)
+        );
+        assert_eq!(rec_storage, rec_reader);
     }
 }

@@ -1179,7 +1179,7 @@ impl UtxoSet {
 
     pub(crate) fn prefetch_block<'block>(
         &self,
-        storage: Option<&dyn crate::storage::Storage>,
+        source: Option<PrefetchSource<'_>>,
         block: &'block crate::block::CheckedBlock,
         bip30_check: Bip30Check,
     ) -> Result<PrefetchedBlock<'block>, ConnectError> {
@@ -1187,8 +1187,20 @@ impl UtxoSet {
         assert_eq!(position.network(), self.network);
         assert_eq!(position.height().get(), self.height() + 1);
         assert_eq!(block.header().prev, self.best_block());
-        let coins = match (&self.backend, storage) {
-            (CoinBackend::Forest { forest, .. }, Some(storage)) => {
+        let coins = match (&self.backend, source) {
+            (CoinBackend::Forest { forest, .. }, Some(PrefetchSource::SectorReader(reader))) => {
+                let keys = collect_prefetch_outpoints(block, forest, bip30_check);
+                Some(
+                    forest
+                        .prefetch_with_sector_reader(
+                            reader,
+                            &keys,
+                            crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                        )
+                        .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
+                )
+            }
+            (CoinBackend::Forest { forest, .. }, Some(PrefetchSource::Storage(storage))) => {
                 let keys = collect_prefetch_outpoints(block, forest, bip30_check);
                 Some(
                     forest
@@ -1216,7 +1228,8 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlockUndo, ConnectError> {
-        let prefetched = self.prefetch_block(storage, block, bip30_check)?;
+        let prefetched =
+            self.prefetch_block(storage.map(PrefetchSource::Storage), block, bip30_check)?;
         let mut session = script_pool.begin_session();
         let prepared = self.prepare_block(&prefetched, ancestor_median_time_past, &mut session)?;
         session.finish().map_err(|failure| {
@@ -1912,6 +1925,11 @@ impl<'a> OverlayBase<'a> {
             crate::utxo_forest::NurseryLookup::Coin(_)
         )
     }
+}
+
+pub(crate) enum PrefetchSource<'a> {
+    Storage(&'a dyn crate::storage::Storage),
+    SectorReader(std::sync::Arc<dyn crate::storage::SectorReader>),
 }
 
 pub(crate) struct PrefetchedBlock<'block> {
