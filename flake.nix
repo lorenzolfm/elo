@@ -1236,7 +1236,6 @@
         checks =
           prGates
           // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            inherit elo-fuzz elo-fuzz-image elo-mutants-image;
             elo-image-smoke = pkgs.callPackage ./ci/image.nix {
               inherit bitcoind;
               image = elo-image;
@@ -1245,12 +1244,14 @@
             elo-site = pkgs.callPackage ./ci/site.nix {};
           };
 
-        packages =
+        prPackages =
           prGates
-          // {
-            default = elo;
-            inherit elo-fuzz;
-          }
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks prPackages;};
+          };
+
+        batchPackages =
+          {inherit elo-fuzz;}
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit elo-fuzz-image elo-mutants-image;
           };
@@ -1262,11 +1263,7 @@
 
         inherit checks;
 
-        packages =
-          packages
-          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks packages;};
-          };
+        packages = prPackages // batchPackages // {default = elo;};
 
         apps.default = {
           type = "app";

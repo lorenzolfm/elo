@@ -1,7 +1,6 @@
 [nix]
 systems = ["x86_64-linux"]
 extra_outputs = [
-  "packages.{system}.default",
   "packages.{system}.deploy",
 ]
 
@@ -16,18 +15,28 @@ needs = [
   "elo-clippy",
   "elo-comments",
   "elo-fmt",
-  "elo-fuzz",
-  "elo-fuzz-image",
   "elo-garimpo",
   "elo-image",
   "elo-image-smoke",
-  "elo-mutants-image",
   "elo-nix-fmt",
   "elo-site",
   "elo-test",
-  "packages.x86_64-linux.default",
   "packages.x86_64-linux.deploy",
 ]
 timeout_secs = 5400
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
+
+[[steps]]
+name = "elo-fuzz-image"
+when.event = ["push"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-fuzz-image"]
+
+[[steps]]
+name = "elo-mutants-image"
+when.event = ["push"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-mutants-image"]

@@ -15,7 +15,7 @@ To restore GitHub Actions deployments, revert the change that removed the GitHub
 
 The worker that deploys has its own Nix store and cleans it. The step has 90 minutes (`timeout_secs`), not garimpo's default 30, because it can have to build everything from scratch. It builds on one core (`--cores 1`), because that worker has 6 GiB of memory and a cold Rust build on two can run out. Once homelab pins the commit, the script links the image under `/nix/var/nix/gcroots/deploy`, so the next deploy starts from that build.
 
-On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
+On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new PR package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
 
 Do not add `when.paths` to the step. garimpo cancels a pending run when a newer push comes and compares that push only with the previous tip, so a site-only push could hide a code change that was never deployed. `ci/deploy.sh` compares with the commit that homelab pins instead, and leaves the nodes alone when only the site changed.
 
@@ -53,7 +53,7 @@ actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
 shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also builds the fuzz targets and image and smoke-tests the elo image and the site container.
+Run the PR flake checks or individual gates locally. Linux adds `elo-image`, and x86_64 Linux also smoke-tests the elo image and the site container. Garimpo builds the fuzz and mutants images on pushes to main, independently of deploy. Building the fuzz image runs the full elo-fuzz gate.
 
 ```sh
 nix flake check

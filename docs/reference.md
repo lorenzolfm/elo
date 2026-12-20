@@ -476,8 +476,10 @@ nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
-On x86_64 Linux, `nix flake check` also builds the fuzz image and runs the smoke tests of the
-elo image and the site container.
+On x86_64 Linux, `nix flake check` also smoke-tests the elo image and the site container.
+On pushes to `main`, Garimpo builds `elo-fuzz-image` (which runs the `elo-fuzz` gate) and
+`elo-mutants-image`. A failure in either build fails the run. The deploy waits only for the
+PR gates. GitHub Actions smoke-tests and publishes both images for the nightly runs.
 
 Garimpo runs the flake checks on pull requests. Merging into `main` requires
 `garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
