@@ -2005,21 +2005,6 @@ fn find_and_delete<'a>(
     ScriptCode::Owned(bounded_script::OwnedBoundedScript::from_bounded_vec(kept))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum Signature<'a> {
-    Empty,
-    Encoded { der: &'a [u8], hash_type: u8 },
-}
-
-impl<'a> Signature<'a> {
-    fn new(element: &'a element::Element) -> Signature<'a> {
-        match element.as_slice().split_last() {
-            None => Signature::Empty,
-            Some((&hash_type, der)) => Signature::Encoded { der, hash_type },
-        }
-    }
-}
-
 fn is_der_integer(bytes: &[u8]) -> bool {
     match *bytes {
         [] => false,
@@ -2067,28 +2052,6 @@ fn is_defined_hash_type(hash_type: u8) -> bool {
         hash_type & !SIGHASH_ANYONECANPAY,
         SIGHASH_ALL | SIGHASH_NONE | SIGHASH_SINGLE
     )
-}
-
-fn check_signature_encoding(
-    signature: Signature<'_>,
-    flags: ScriptFlags,
-) -> Result<Option<secp256k1::ecdsa::Signature>, ScriptError> {
-    let Signature::Encoded { der, hash_type } = signature else {
-        return Ok(None);
-    };
-    let strict_der = flags.eval.dersig || flags.policy.low_s || flags.policy.strictenc;
-    if strict_der && !is_valid_der(der) {
-        return Err(ScriptError::SigDer);
-    }
-    let parsed = if flags.policy.low_s {
-        Some(parse_low_s(der).ok_or(ScriptError::SigHighS)?)
-    } else {
-        None
-    };
-    if flags.policy.strictenc && !is_defined_hash_type(hash_type) {
-        return Err(ScriptError::SigHashType);
-    }
-    Ok(parsed)
 }
 
 fn is_compressed_public_key(public_key: &[u8]) -> bool {
@@ -2171,7 +2134,7 @@ fn ecdsa_signature_hash(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum PreparedSignature<'a> {
     Invalid,
     Unparsed {
@@ -2185,23 +2148,26 @@ enum PreparedSignature<'a> {
 }
 
 impl<'a> PreparedSignature<'a> {
-    fn new(
-        signature: Signature<'a>,
-        parsed: Option<secp256k1::ecdsa::Signature>,
-    ) -> PreparedSignature<'a> {
-        match signature {
-            Signature::Empty => {
-                assert!(parsed.is_none());
-                PreparedSignature::Invalid
-            }
-            Signature::Encoded { der, hash_type } => match parsed {
-                Some(signature) => PreparedSignature::Parsed {
-                    signature,
-                    hash_type,
-                },
-                None => PreparedSignature::Unparsed { der, hash_type },
-            },
+    fn new(element: &'a element::Element, flags: ScriptFlags) -> Result<Self, ScriptError> {
+        let Some((&hash_type, der)) = element.as_slice().split_last() else {
+            return Ok(Self::Invalid);
+        };
+        let strict_der = flags.eval.dersig || flags.policy.low_s || flags.policy.strictenc;
+        if strict_der && !is_valid_der(der) {
+            return Err(ScriptError::SigDer);
         }
+        let prepared = if flags.policy.low_s {
+            Self::Parsed {
+                signature: parse_low_s(der).ok_or(ScriptError::SigHighS)?,
+                hash_type,
+            }
+        } else {
+            Self::Unparsed { der, hash_type }
+        };
+        if flags.policy.strictenc && !is_defined_hash_type(hash_type) {
+            return Err(ScriptError::SigHashType);
+        }
+        Ok(prepared)
     }
 
     fn resolve(&mut self) -> Option<(secp256k1::ecdsa::Signature, u8)> {
@@ -2405,10 +2371,8 @@ fn check_sig_op(
             let signature_element = &stack[start];
             let public_key = &stack[start + 1];
             let script_code = find_and_delete_signature(*script_code, signature_element, flags)?;
-            let signature = Signature::new(signature_element);
-            let parsed_signature = check_signature_encoding(signature, flags)?;
+            let mut prepared = PreparedSignature::new(signature_element, flags)?;
             check_public_key_encoding(public_key, flags, SigVersion::Base)?;
-            let mut prepared = PreparedSignature::new(signature, parsed_signature);
             let success = check_ecdsa_signature(&mut prepared, public_key, |hash_type| {
                 ecdsa_signature_hash(checker, script_code.as_bounded(), hash_type)
             });
@@ -2423,10 +2387,8 @@ fn check_sig_op(
             };
             let signature_element = &stack[start];
             let public_key = &stack[start + 1];
-            let signature = Signature::new(signature_element);
-            let parsed_signature = check_signature_encoding(signature, flags)?;
+            let mut prepared = PreparedSignature::new(signature_element, flags)?;
             check_public_key_encoding(public_key, flags, SigVersion::WitnessV0)?;
-            let mut prepared = PreparedSignature::new(signature, parsed_signature);
             let success = check_ecdsa_signature(&mut prepared, public_key, |hash_type| {
                 ecdsa_signature_hash(checker, *script_code, hash_type)
             });
@@ -2529,11 +2491,10 @@ fn check_multisig(
         assert!(signatures_left <= keys_left);
         let prepared = match active_signature.as_mut() {
             Some(prepared) => prepared,
-            None => {
-                let signature = Signature::new(&signatures[signatures_left - 1]);
-                let parsed = check_signature_encoding(signature, checker.flags)?;
-                active_signature.insert(PreparedSignature::new(signature, parsed))
-            }
+            None => active_signature.insert(PreparedSignature::new(
+                &signatures[signatures_left - 1],
+                checker.flags,
+            )?),
         };
         let public_key = &keys[keys_left - 1];
         check_public_key_encoding(public_key, checker.flags, checker.sig_version)?;
@@ -6399,40 +6360,38 @@ mod tests {
     }
 
     #[test]
-    fn check_signature_encoding_returns_parsed_low_s_signature() {
+    fn prepared_signature_checks_encoding_and_reuses_low_s_signature() {
         let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
         let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([9; 32]), &secret);
         let mut low_s_bytes = sig.serialize_der().to_vec();
         low_s_bytes.push(super::SIGHASH_ALL);
         let low_s_elem = super::element::Element::new(&low_s_bytes).unwrap();
-        let low_s_sig = super::Signature::new(&low_s_elem);
-
+        let mut prepared =
+            super::PreparedSignature::new(&low_s_elem, super::ScriptFlags::STANDARD).unwrap();
         assert_eq!(
-            super::check_signature_encoding(super::Signature::Empty, super::ScriptFlags::STANDARD),
-            Ok(None)
+            prepared,
+            super::PreparedSignature::Parsed {
+                signature: sig,
+                hash_type: super::SIGHASH_ALL
+            }
         );
-        assert_eq!(
-            super::check_signature_encoding(low_s_sig, super::ScriptFlags::STANDARD),
-            Ok(Some(sig))
-        );
-        assert_eq!(super::check_signature_encoding(low_s_sig, ALL), Ok(None));
+        assert_eq!(prepared.resolve(), Some((sig, super::SIGHASH_ALL)));
+        assert!(matches!(
+            super::PreparedSignature::new(&low_s_elem, ALL),
+            Ok(super::PreparedSignature::Unparsed { .. })
+        ));
 
         let mut high_s_bytes = high_s_der(sig);
         high_s_bytes.push(super::SIGHASH_ALL);
         let high_s_elem = super::element::Element::new(&high_s_bytes).unwrap();
-        let high_s_sig = super::Signature::new(&high_s_elem);
         assert_eq!(
-            super::check_signature_encoding(high_s_sig, super::ScriptFlags::STANDARD),
+            super::PreparedSignature::new(&high_s_elem, super::ScriptFlags::STANDARD),
             Err(super::ScriptError::SigHighS)
         );
-        assert_eq!(super::check_signature_encoding(high_s_sig, ALL), Ok(None));
 
         let bad_der_elem = super::element::Element::new(&[0x30, 0x01, super::SIGHASH_ALL]).unwrap();
         assert_eq!(
-            super::check_signature_encoding(
-                super::Signature::new(&bad_der_elem),
-                super::ScriptFlags::STANDARD
-            ),
+            super::PreparedSignature::new(&bad_der_elem, super::ScriptFlags::STANDARD),
             Err(super::ScriptError::SigDer)
         );
 
@@ -6440,10 +6399,7 @@ mod tests {
         bad_hashtype_bytes.push(0x00);
         let bad_hashtype_elem = super::element::Element::new(&bad_hashtype_bytes).unwrap();
         assert_eq!(
-            super::check_signature_encoding(
-                super::Signature::new(&bad_hashtype_elem),
-                super::ScriptFlags::STANDARD
-            ),
+            super::PreparedSignature::new(&bad_hashtype_elem, super::ScriptFlags::STANDARD),
             Err(super::ScriptError::SigHashType)
         );
     }
@@ -6452,30 +6408,23 @@ mod tests {
     fn prepared_signature_parses_lazily_and_caches_result() {
         let secret = secp256k1::SecretKey::from_secret_bytes([8; 32]).unwrap();
         let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest([5; 32]), &secret);
-        let mut empty = super::PreparedSignature::new(super::Signature::Empty, None);
+        let empty_element = super::element::Element::new(&[]).unwrap();
+        let mut empty =
+            super::PreparedSignature::new(&empty_element, super::ScriptFlags::STANDARD).unwrap();
         assert!(matches!(empty, super::PreparedSignature::Invalid));
         assert_eq!(empty.resolve(), None);
 
-        let high_der = high_s_der(sig);
-        let mut high_bytes = high_der.clone();
+        let mut high_bytes = high_s_der(sig);
         high_bytes.push(super::SIGHASH_NONE);
         let high_elem = super::element::Element::new(&high_bytes).unwrap();
-        let mut lazy = super::PreparedSignature::new(super::Signature::new(&high_elem), None);
+        let mut lazy = super::PreparedSignature::new(&high_elem, ALL).unwrap();
         assert!(matches!(lazy, super::PreparedSignature::Unparsed { .. }));
         assert_eq!(lazy.resolve(), Some((sig, super::SIGHASH_NONE)));
         assert!(matches!(lazy, super::PreparedSignature::Parsed { .. }));
         assert_eq!(lazy.resolve(), Some((sig, super::SIGHASH_NONE)));
 
-        let mut pre_parsed =
-            super::PreparedSignature::new(super::Signature::new(&high_elem), Some(sig));
-        assert!(matches!(
-            pre_parsed,
-            super::PreparedSignature::Parsed { .. }
-        ));
-        assert_eq!(pre_parsed.resolve(), Some((sig, super::SIGHASH_NONE)));
-
         let invalid_elem = super::element::Element::new(&[0x00, super::SIGHASH_ALL]).unwrap();
-        let mut invalid = super::PreparedSignature::new(super::Signature::new(&invalid_elem), None);
+        let mut invalid = super::PreparedSignature::new(&invalid_elem, NONE).unwrap();
         assert!(matches!(invalid, super::PreparedSignature::Unparsed { .. }));
         assert_eq!(invalid.resolve(), None);
         assert!(matches!(invalid, super::PreparedSignature::Invalid));
@@ -6600,9 +6549,7 @@ mod tests {
             witness_script.extend_from_slice(&push_bytes(pk));
         }
         witness_script.extend_from_slice(&[super::OP_1 + 3, super::OP_CHECKMULTISIG]);
-        let script_hash = bitcoin_hashes::sha256::Hash::hash(&witness_script);
-        let mut script_pubkey = vec![super::OP_0, 32];
-        script_pubkey.extend_from_slice(script_hash.as_byte_array());
+        let script_pubkey = p2wsh(&witness_script);
 
         let unsigned = checked(core_spend(
             crate::transaction::Witness::default(),
@@ -6655,17 +6602,20 @@ mod tests {
         uncompressed_script.extend_from_slice(&push_bytes(&uncompressed_pk));
         uncompressed_script.extend_from_slice(&push_bytes(&pks[1]));
         uncompressed_script.extend_from_slice(&[super::OP_1 + 1, super::OP_CHECKMULTISIG]);
-        let unc_hash = bitcoin_hashes::sha256::Hash::hash(&uncompressed_script);
-        let mut unc_spk = vec![super::OP_0, 32];
-        unc_spk.extend_from_slice(unc_hash.as_byte_array());
+        let unc_spk = p2wsh(&uncompressed_script);
+
+        let mut invalid_key_first = vec![super::OP_1];
+        invalid_key_first.extend_from_slice(&push_bytes(&uncompressed_pk));
+        invalid_key_first.extend_from_slice(&[super::OP_1, super::OP_CHECKMULTISIG]);
+        let invalid_key_program = p2wsh(&invalid_key_first);
 
         let bad_der = vec![0x30, 0x01, super::SIGHASH_ALL];
         assert_eq!(
             verify_with_witness(
-                &[Vec::new(), bad_der, uncompressed_script.clone()],
+                &[Vec::new(), bad_der, invalid_key_first.clone()],
                 1000,
                 &[],
-                &unc_spk,
+                &invalid_key_program,
                 super::ScriptFlags::STANDARD
             ),
             Err(super::ScriptError::SigDer)
@@ -6674,13 +6624,13 @@ mod tests {
         let sample_sig =
             secp256k1::ecdsa::sign(secp256k1::Message::from_digest([3; 32]), &secrets[0]);
         let mut high_s = high_s_der(sample_sig);
-        high_s.push(super::SIGHASH_ALL);
+        high_s.push(0x00);
         assert_eq!(
             verify_with_witness(
-                &[Vec::new(), high_s, uncompressed_script.clone()],
+                &[Vec::new(), high_s, invalid_key_first.clone()],
                 1000,
                 &[],
-                &unc_spk,
+                &invalid_key_program,
                 super::ScriptFlags::STANDARD
             ),
             Err(super::ScriptError::SigHighS)
@@ -6690,10 +6640,10 @@ mod tests {
         bad_ht.push(0x00);
         assert_eq!(
             verify_with_witness(
-                &[Vec::new(), bad_ht, uncompressed_script.clone()],
+                &[Vec::new(), bad_ht, invalid_key_first],
                 1000,
                 &[],
-                &unc_spk,
+                &invalid_key_program,
                 super::ScriptFlags::STANDARD
             ),
             Err(super::ScriptError::SigHashType)
