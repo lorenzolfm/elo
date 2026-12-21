@@ -114,7 +114,10 @@ Exhaustive schemas, tables, and operational workflows live in
 **[docs/reference.md](docs/reference.md)** and are checked against the binary by automated
 parity tests:
 
-- [CLI flags, TOML config, storage & protocol behavior](docs/reference.md)
+- [Protocol behavior & P2P sync](docs/reference.md#protocol)
+- [CLI flags, storage & peer selection](docs/reference.md#cli)
+- [TOML configuration (`elo.toml`)](docs/reference.md#configuration)
+- [Signals & exit codes](docs/reference.md#signals-and-exit-codes)
 - [Structured logfmt events](docs/reference.md#log)
 - [Prometheus metrics](docs/reference.md#metrics)
 - [JSON-RPC methods & cookie authentication](docs/reference.md#rpc)

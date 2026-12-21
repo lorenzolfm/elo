@@ -536,7 +536,7 @@ For verbose = true:
   {
     \"id\": n,                     (numeric) Peer index
     \"addr\": \"str\",               (string) The IP address and port of the peer
-    \"network\": \"str\",            (string) Network (ipv4, ipv6, or not_publicly_routable)
+    \"network\": \"str\",            (string) Network (ipv4, ipv6, onion, or not_publicly_routable)
     \"services\": \"hex\",           (string) The services offered
     \"servicesnames\": [           (json array) The services offered, in human-readable form
       \"str\",
@@ -5601,6 +5601,13 @@ mod tests {
         assert!(!getblockheader_text.contains("alias="));
         assert!(getblockheader_text.contains("or -1 if not on the active chain"));
         assert!(getblockheader_text.contains("or 0 for an unconnected header"));
+
+        let getpeerinfo_help =
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getpeerinfo"]}"#);
+        let getpeerinfo_text = field(&getpeerinfo_help, "result").as_str().unwrap();
+        assert!(getpeerinfo_text.contains(
+            "\"network\": \"str\",            (string) Network (ipv4, ipv6, onion, or not_publicly_routable)"
+        ));
 
         let help_cmd_help = call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["help"]}"#);
         let help_cmd_text = field(&help_cmd_help, "result").as_str().unwrap();
