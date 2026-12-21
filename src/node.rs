@@ -2025,6 +2025,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             crate::net::NetAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             0,
         ));
+        let mut dropped_culprit = false;
         match outcome {
             crate::chain_owner::NodeConnectBlocksOutcome::Connected {
                 first,
@@ -2058,20 +2059,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     peer_manager_secs,
                     on_log,
                 )?;
-                if has_deferred {
-                    self.refresh_metrics(now_tokio.into_std());
-                    self.drain_deferred_chain_work(on_log).await?;
-                    if let Some(next_batch) = self
-                        .downloader
-                        .resume_connect_batch(self.synced_connected_height)
-                    {
-                        self.start_connect_batch(next_batch).await?;
-                    }
-                } else if let Some(next_batch) = next_batch {
+                if let Some(next_batch) = next_batch {
                     self.start_connect_batch(next_batch).await?;
-                }
-                if self.schedule_block_downloads(None, on_log).await? {
-                    self.recover_after_peer_drop(on_log).await?;
                 }
             }
             crate::chain_owner::NodeConnectBlocksOutcome::OldestInvalid { error, unconnected } => {
@@ -2083,12 +2072,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 );
                 if let Some(session) = self.connected.remove(&culprit) {
                     self.handle_detached_run_error(culprit, session.meta, run_error, on_log)?;
-                    self.recover_after_peer_drop(on_log).await?;
-                } else if self.schedule_block_downloads(None, on_log).await? {
-                    self.recover_after_peer_drop(on_log).await?;
-                }
-                if !self.deferred_chain_work.is_empty() {
-                    self.drain_deferred_chain_work(on_log).await?;
+                    dropped_culprit = true;
                 }
             }
             crate::chain_owner::NodeConnectBlocksOutcome::BufferedInvalid {
@@ -2118,22 +2102,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 let run_error = crate::net::RunError::from(
                     crate::net_processing::PeerError::BlockConnect(error),
                 );
-                let mut any_dropped = false;
                 if self.connected.contains_key(&culprit) {
                     self.record_run_misbehavior(culprit, &run_error);
                     let end = PeerEnd::Run(run_error);
                     self.drop_connected_peer(culprit, &end, on_log)?;
-                    any_dropped = true;
-                }
-                if self.schedule_block_downloads(None, on_log).await? {
-                    any_dropped = true;
-                }
-                if any_dropped {
-                    self.recover_after_peer_drop(on_log).await?;
-                }
-                if !self.deferred_chain_work.is_empty() {
-                    self.refresh_metrics(now_tokio.into_std());
-                    self.drain_deferred_chain_work(on_log).await?;
+                    dropped_culprit = true;
                 }
             }
             crate::chain_owner::NodeConnectBlocksOutcome::Storage {
@@ -2149,6 +2122,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .stop(self.is_exclusive_single_peer())
                     .expect("storage error stops node"));
             }
+        }
+        if !self.deferred_chain_work.is_empty() {
+            self.refresh_metrics(now_tokio.into_std());
+            self.drain_deferred_chain_work(on_log).await?;
+        }
+        if self.downloader.is_connect_paused()
+            && let Some(next_batch) = self
+                .downloader
+                .resume_connect_batch(self.synced_connected_height)
+        {
+            self.start_connect_batch(next_batch).await?;
+        }
+        if dropped_culprit || self.schedule_block_downloads(None, on_log).await? {
+            self.recover_after_peer_drop(on_log).await?;
         }
         self.refresh_metrics(tokio::time::Instant::now().into_std());
         self.assert_sync_invariants();
@@ -2189,7 +2176,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         message: crate::transport::Message,
-        mut permit: Option<crate::net::ReceivePermit>,
+        permit: Option<crate::net::ReceivePermit>,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         if let Some(format) = crate::addr_relay::AddrFormat::from_msg_type(message.msg_type()) {
@@ -2226,7 +2213,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
 
         let msg_type = message.msg_type();
-        let Some(ConnectedSession { mut meta, sync }) = self.connected.remove(&peer_id) else {
+        let Some(ConnectedSession { meta, sync }) = self.connected.remove(&peer_id) else {
             return Ok(());
         };
         let address = meta.address.clone();
@@ -2242,15 +2229,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             NeedsChain(PeerSync, crate::transport::Message),
         }
 
-        let local_step = if msg_type == crate::protocol::PING {
-            drop(permit.take());
-            LocalMessageStep::Done(
-                match crate::net_processing::PingState::receive_ping(&message) {
-                    Ok(nonce) => Ok((sync, PeerMessageOutcome::Pong(nonce))),
-                    Err(error) => Err(crate::net::RunError::from(error)),
-                },
-            )
-        } else if msg_type == crate::protocol::INV
+        use crate::net_processing::LocalReceive;
+        let local_step = if msg_type == crate::protocol::INV
             && self.in_flight_connect.is_some()
             && self.has_deferred_message(peer_id)
         {
@@ -2258,90 +2238,50 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             match crate::protocol::Inv::decode(&mut input) {
                 Ok(inv) if inv.has_block() => LocalMessageStep::NeedsChain(sync, message),
                 Ok(_) => {
-                    drop(permit.take());
                     let outcome = match &sync {
                         PeerSync::Syncing(_) => PeerMessageOutcome::SyncProgress(None),
                         PeerSync::Waiting(_) | PeerSync::Synced(_) => PeerMessageOutcome::None,
                     };
                     LocalMessageStep::Done(Ok((sync, outcome)))
                 }
-                Err(error) => {
-                    drop(permit.take());
-                    LocalMessageStep::Done(Err(crate::net::RunError::from(
-                        crate::net_processing::PeerError::Inv(error),
-                    )))
-                }
+                Err(error) => LocalMessageStep::Done(Err(crate::net::RunError::from(
+                    crate::net_processing::PeerError::Inv(error),
+                ))),
             }
         } else {
             match sync {
                 PeerSync::Waiting(state) => match state.receive_local(&message, now) {
-                    Ok(crate::net_processing::WaitingLocalReceive::Handled(
-                        next,
-                        crate::net_processing::WaitingReceived::NoReply,
-                    )) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Ok((
-                            PeerSync::Waiting(next),
-                            PeerMessageOutcome::None,
-                        )))
-                    }
-                    Ok(crate::net_processing::WaitingLocalReceive::Handled(
-                        next,
-                        crate::net_processing::WaitingReceived::Pong(nonce),
-                    )) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Ok((
-                            PeerSync::Waiting(next),
-                            PeerMessageOutcome::Pong(nonce),
-                        )))
-                    }
-                    Ok(crate::net_processing::WaitingLocalReceive::NeedsChain(state)) => {
+                    Ok(LocalReceive::NoReply(next)) => LocalMessageStep::Done(Ok((
+                        PeerSync::Waiting(next),
+                        PeerMessageOutcome::None,
+                    ))),
+                    Ok(LocalReceive::Pong(next, nonce)) => LocalMessageStep::Done(Ok((
+                        PeerSync::Waiting(next),
+                        PeerMessageOutcome::Pong(nonce),
+                    ))),
+                    Ok(LocalReceive::NeedsChain(state)) => {
                         LocalMessageStep::NeedsChain(PeerSync::Waiting(state), message)
                     }
-                    Err(error) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Err(crate::net::RunError::from(error)))
-                    }
+                    Err(error) => LocalMessageStep::Done(Err(crate::net::RunError::from(error))),
                 },
                 PeerSync::Syncing(state) => match state.receive_local(&message, now) {
-                    Ok(crate::net_processing::SyncingLocalReceive::Handled(
-                        crate::net_processing::SyncingStateReceived::NoReply(next),
-                    )) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Ok((
-                            PeerSync::Syncing(next),
-                            PeerMessageOutcome::SyncProgress(None),
-                        )))
-                    }
-                    Ok(crate::net_processing::SyncingLocalReceive::Handled(
-                        crate::net_processing::SyncingStateReceived::Pong(next, nonce),
-                    )) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Ok((
-                            PeerSync::Syncing(next),
-                            PeerMessageOutcome::Pong(nonce),
-                        )))
-                    }
-                    Ok(crate::net_processing::SyncingLocalReceive::Handled(
-                        crate::net_processing::SyncingStateReceived::Synced(_, _),
-                    )) => {
-                        unreachable!("local syncing receive cannot transition to synced")
-                    }
-                    Ok(crate::net_processing::SyncingLocalReceive::NeedsChain(state)) => {
+                    Ok(LocalReceive::NoReply(next)) => LocalMessageStep::Done(Ok((
+                        PeerSync::Syncing(next),
+                        PeerMessageOutcome::SyncProgress(None),
+                    ))),
+                    Ok(LocalReceive::Pong(next, nonce)) => LocalMessageStep::Done(Ok((
+                        PeerSync::Syncing(next),
+                        PeerMessageOutcome::Pong(nonce),
+                    ))),
+                    Ok(LocalReceive::NeedsChain(state)) => {
                         LocalMessageStep::NeedsChain(PeerSync::Syncing(state), message)
                     }
-                    Err(error) => {
-                        drop(permit.take());
-                        LocalMessageStep::Done(Err(crate::net::RunError::from(error)))
-                    }
+                    Err(error) => LocalMessageStep::Done(Err(crate::net::RunError::from(error))),
                 },
                 PeerSync::Synced(mut state) => {
                     if msg_type == crate::protocol::BLOCK {
                         LocalMessageStep::Done(match state.receive_block_header(&message, now) {
-                            Ok(None) => {
-                                drop(permit.take());
-                                Ok((PeerSync::Synced(state), PeerMessageOutcome::None))
-                            }
+                            Ok(None) => Ok((PeerSync::Synced(state), PeerMessageOutcome::None)),
                             Ok(Some((header, rest))) => {
                                 let rest_offset = message.payload().len() - rest.len();
                                 match self.downloader.match_block_local(
@@ -2349,10 +2289,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                     header,
                                     self.synced_connected_height,
                                 ) {
-                                    None => {
-                                        drop(permit.take());
-                                        Ok((PeerSync::Synced(state), PeerMessageOutcome::None))
-                                    }
+                                    None => Ok((PeerSync::Synced(state), PeerMessageOutcome::None)),
                                     Some(matched) => {
                                         let position = matched.position();
                                         let job_bytes = message.payload().len();
@@ -2388,7 +2325,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                                 );
                                             }
                                         }
-                                        drop(permit.take());
+
                                         Ok((
                                             PeerSync::Synced(state),
                                             PeerMessageOutcome::BlockQueued,
@@ -2396,51 +2333,22 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                     }
                                 }
                             }
-                            Err(error) => {
-                                drop(permit.take());
-                                Err(crate::net::RunError::from(error))
-                            }
+                            Err(error) => Err(crate::net::RunError::from(error)),
                         })
                     } else {
                         match state.receive_local_non_block(&message, now) {
-                            Ok(crate::net_processing::SyncedLocalReceive::Handled(
-                                next,
-                                crate::net_processing::SyncedReceived::NoReply,
-                            )) => {
-                                drop(permit.take());
-                                LocalMessageStep::Done(Ok((
-                                    PeerSync::Synced(next),
-                                    PeerMessageOutcome::None,
-                                )))
-                            }
-                            Ok(crate::net_processing::SyncedLocalReceive::Handled(
-                                next,
-                                crate::net_processing::SyncedReceived::Pong(nonce),
-                            )) => {
-                                drop(permit.take());
-                                LocalMessageStep::Done(Ok((
-                                    PeerSync::Synced(next),
-                                    PeerMessageOutcome::Pong(nonce),
-                                )))
-                            }
-                            Ok(crate::net_processing::SyncedLocalReceive::Handled(
-                                _,
-                                crate::net_processing::SyncedReceived::Tip(_),
-                            )) => {
-                                unreachable!("local synced receive cannot advance tip")
-                            }
-                            #[cfg(any(test, fuzzing))]
-                            Ok(crate::net_processing::SyncedLocalReceive::Handled(
-                                _,
-                                crate::net_processing::SyncedReceived::Blocks(_),
-                            )) => {
-                                unreachable!("non-block message cannot return connected blocks")
-                            }
-                            Ok(crate::net_processing::SyncedLocalReceive::NeedsChain(state)) => {
+                            Ok(LocalReceive::NoReply(next)) => LocalMessageStep::Done(Ok((
+                                PeerSync::Synced(next),
+                                PeerMessageOutcome::None,
+                            ))),
+                            Ok(LocalReceive::Pong(next, nonce)) => LocalMessageStep::Done(Ok((
+                                PeerSync::Synced(next),
+                                PeerMessageOutcome::Pong(nonce),
+                            ))),
+                            Ok(LocalReceive::NeedsChain(state)) => {
                                 LocalMessageStep::NeedsChain(PeerSync::Synced(state), message)
                             }
                             Err(error) => {
-                                drop(permit.take());
                                 LocalMessageStep::Done(Err(crate::net::RunError::from(error)))
                             }
                         }
@@ -2458,68 +2366,41 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         || self.deferred_chain_work.len() >= DEFERRED_CHAIN_WORK_MAX;
                     self.connected
                         .insert(peer_id, ConnectedSession { meta, sync });
-                    if !at_cap {
-                        self.update_rpc_stats(peer_id, now);
-                        self.deferred_chain_work
-                            .push_back(DeferredChainWork::PeerMessage {
-                                peer_id,
-                                message,
-                                permit,
-                            });
-                        self.assert_sync_invariants();
-                        return Ok(());
+                    if at_cap {
+                        self.finish_single_in_flight_connect(on_log).await?;
+                        if !self.connected.contains_key(&peer_id) {
+                            return Ok(());
+                        }
+                        if self.in_flight_connect.is_none() {
+                            return self
+                                .handle_deferred_peer_message(peer_id, message, permit, on_log)
+                                .await;
+                        }
                     }
-                    self.finish_single_in_flight_connect(on_log).await?;
-                    if !self.connected.contains_key(&peer_id) {
-                        return Ok(());
-                    }
-                    if self.in_flight_connect.is_some() {
-                        assert!(self.deferred_chain_work.len() < DEFERRED_CHAIN_WORK_MAX);
-                        self.update_rpc_stats(peer_id, now);
-                        self.deferred_chain_work
-                            .push_back(DeferredChainWork::PeerMessage {
-                                peer_id,
-                                message,
-                                permit,
-                            });
-                        self.assert_sync_invariants();
-                        return Ok(());
-                    }
-                    let Some(ConnectedSession {
-                        meta: fresh_meta,
-                        sync: fresh_sync,
-                    }) = self.connected.remove(&peer_id)
-                    else {
-                        return Ok(());
-                    };
-                    meta = fresh_meta;
-                    let result = self
-                        .execute_chain_peer_message(
-                            fresh_sync,
+                    assert!(self.deferred_chain_work.len() < DEFERRED_CHAIN_WORK_MAX);
+                    self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
+                    self.deferred_chain_work
+                        .push_back(DeferredChainWork::PeerMessage {
+                            peer_id,
                             message,
-                            clock_secs,
-                            now,
-                            &mut reorg_fork_height,
-                        )
-                        .await;
-                    drop(permit.take());
-                    result
+                            permit,
+                        });
+                    self.assert_sync_invariants();
+                    return Ok(());
                 } else {
-                    let result = self
-                        .execute_chain_peer_message(
-                            sync,
-                            message,
-                            clock_secs,
-                            now,
-                            &mut reorg_fork_height,
-                        )
-                        .await;
-                    drop(permit.take());
-                    result
+                    self.execute_chain_peer_message(
+                        sync,
+                        message,
+                        clock_secs,
+                        now,
+                        &mut reorg_fork_height,
+                    )
+                    .await
                 }
             }
         };
 
+        drop(permit);
         self.finish_peer_message_outcome(
             peer_id,
             meta,
@@ -2539,7 +2420,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         peer_id: crate::peer_manager::PeerId,
         message: crate::transport::Message,
-        mut permit: Option<crate::net::ReceivePermit>,
+        permit: Option<crate::net::ReceivePermit>,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         assert!(self.in_flight_connect.is_none());
@@ -2557,7 +2438,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let result = self
             .execute_chain_peer_message(sync, message, clock_secs, now, &mut reorg_fork_height)
             .await;
-        drop(permit.take());
+        drop(permit);
 
         self.finish_peer_message_outcome(
             peer_id,
@@ -11603,22 +11484,73 @@ mod tests {
             })
             .await;
 
-            for block in &valid_blocks[1..3] {
-                let mut payload = Vec::new();
-                block.encode(&mut payload);
+            handle_node
+                .handle_peer_message(
+                    id_evil3,
+                    test_message(
+                        crate::protocol::BLOCK,
+                        &encode_block_payload(&valid_blocks[1]),
+                    ),
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            handle_node
+                .handle_peer_message_with_permit(
+                    id_evil3,
+                    test_message(
+                        crate::protocol::BLOCK,
+                        &encode_block_payload(&valid_blocks[2]),
+                    ),
+                    None,
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            step_handle_node_until(&mut handle_node, deadline, |n| {
+                n.in_flight_connect.is_some()
+            })
+            .await;
+            handle_node
+                .handle_peer_message_with_permit(
+                    id_honest,
+                    test_message(crate::protocol::HEADERS, &[0]),
+                    None,
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            assert_eq!(handle_node.deferred_message_count(id_honest), 1);
+            let syncing_id = crate::peer_manager::PeerId::new(5);
+            let syncing = crate::net_processing::SyncingState::new(
+                &tmp_chain,
+                work_min,
+                crate::headerssync::Salt::new([7, 8], 0),
+                0,
+            );
+            let _rx_syncing = insert_synthetic_peer(
+                &mut handle_node,
+                syncing_id,
+                "127.0.0.108:18444".parse().unwrap(),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Syncing(syncing),
+            );
+            for _ in 0..2 {
                 handle_node
-                    .handle_peer_message(
-                        id_evil3,
-                        test_message(crate::protocol::BLOCK, &payload),
-                        &mut on_log,
-                    )
+                    .tick_peer(syncing_id, &mut on_log)
                     .await
                     .unwrap();
+                assert!(handle_node.connected[&syncing_id].meta.wake.is_none());
+                assert!(handle_node.has_deferred_locator_tick(syncing_id));
+                assert_eq!(handle_node.deferred_chain_work.len(), 2);
             }
             step_handle_node_until(&mut handle_node, deadline, |n| {
                 !n.connected.contains_key(&id_evil3)
             })
             .await;
+            assert!(handle_node.connected[&syncing_id].meta.wake.is_some());
+            assert!(handle_node.deferred_chain_work.is_empty());
             assert_eq!(handle_node.synced_connected_height, 3);
             assert!(handle_node.connected.contains_key(&id_honest));
             assert!(
@@ -12085,6 +12017,7 @@ mod tests {
             let (b_getheaders_after_inv_tx, b_getheaders_after_inv_rx) =
                 tokio::sync::oneshot::channel::<()>();
 
+            let (b_ready_tx, b_ready_rx) = tokio::sync::oneshot::channel::<()>();
             let blocks_a = blocks.clone();
             let peer_a = tokio::spawn(async move {
                 let mut stream = handshake_v1_peer(listener_a, 5001).await;
@@ -12099,6 +12032,7 @@ mod tests {
                 .await
                 .unwrap();
                 let _ = read_until_command(&mut stream, crate::protocol::GETDATA).await;
+                b_ready_rx.await.unwrap();
                 let mut b1 = Vec::new();
                 blocks_a[0].encode(&mut b1);
                 write_v1_frame(&mut stream, network, crate::protocol::BLOCK, &b1)
@@ -12164,6 +12098,7 @@ mod tests {
                 .await
                 .unwrap();
                 let _ = read_until_command(&mut stream, crate::protocol::SENDHEADERS).await;
+                b_ready_tx.send(()).unwrap();
 
                 b_start_paused_rx.await.unwrap();
                 write_v1_frame(
@@ -12383,6 +12318,7 @@ mod tests {
             let (b_send_late_wtxid_tx, b_send_late_wtxid_rx) =
                 tokio::sync::oneshot::channel::<()>();
 
+            let (b_ready_tx, b_ready_rx) = tokio::sync::oneshot::channel::<()>();
             let blocks_a = blocks.clone();
             let peer_a = tokio::spawn(async move {
                 let mut stream = handshake_v1_peer(listener_a, 5011).await;
@@ -12397,6 +12333,7 @@ mod tests {
                 .await
                 .unwrap();
                 let _ = read_until_command(&mut stream, crate::protocol::GETDATA).await;
+                b_ready_rx.await.unwrap();
                 let mut b1 = Vec::new();
                 blocks_a[0].encode(&mut b1);
                 write_v1_frame(&mut stream, network, crate::protocol::BLOCK, &b1)
@@ -12418,6 +12355,7 @@ mod tests {
                 .await
                 .unwrap();
                 let _ = read_until_command(&mut stream, crate::protocol::SENDHEADERS).await;
+                b_ready_tx.send(()).unwrap();
 
                 b_send_deferred_rx.await.unwrap();
                 write_v1_frame(
