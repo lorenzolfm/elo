@@ -541,18 +541,14 @@ impl From<TxidCorruptReason> for TxidError {
     }
 }
 
-impl From<crate::utxo_forest::FilterGridError> for TxidError {
-    fn from(error: crate::utxo_forest::FilterGridError) -> TxidError {
+impl From<crate::utxo_forest::FilterGridReadError> for TxidError {
+    fn from(error: crate::utxo_forest::FilterGridReadError) -> TxidError {
         match error {
-            crate::utxo_forest::FilterGridError::Grid(error) => TxidError::Grid(error),
-            crate::utxo_forest::FilterGridError::GridWrite(error) => TxidError::GridWrite(error),
-            crate::utxo_forest::FilterGridError::EncodedLengthOverflow => {
-                TxidError::ManifestTooLarge
-            }
-            crate::utxo_forest::FilterGridError::ChunkLength => {
+            crate::utxo_forest::FilterGridReadError::Grid(error) => TxidError::Grid(error),
+            crate::utxo_forest::FilterGridReadError::ChunkLength => {
                 TxidError::Corrupt(TxidCorruptReason::FilterChunkLength)
             }
-            crate::utxo_forest::FilterGridError::Decode(error) => {
+            crate::utxo_forest::FilterGridReadError::Decode(error) => {
                 TxidError::Corrupt(TxidCorruptReason::FilterDecode(error))
             }
         }
@@ -2813,16 +2809,10 @@ mod tests {
             Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
         ));
         assert_eq!(
-            TxidError::from(crate::utxo_forest::FilterGridError::EncodedLengthOverflow),
-            TxidError::ManifestTooLarge
-        );
-        assert_eq!(
-            TxidError::from(crate::utxo_forest::FilterGridError::Decode(
-                crate::utxo_forest::FilterError::UnexpectedEnd
-            )),
-            TxidError::Corrupt(TxidCorruptReason::FilterDecode(
-                crate::utxo_forest::FilterError::UnexpectedEnd
-            ))
+            crate::utxo_forest::read_filter_from_grid(&grid, 20, &[f_ptr]).map_err(TxidError::from),
+            Err(TxidError::Corrupt(TxidCorruptReason::FilterDecode(
+                crate::utxo_forest::FilterError::TrailingBytes
+            )))
         );
 
         let big_filter_keys: Vec<u64> = (1..=60_000u64).collect();

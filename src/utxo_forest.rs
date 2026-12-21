@@ -28,7 +28,7 @@ const FILTER_ARRAY_LENGTH_MAX: u32 = 24_000_000;
 
 const FILTER_BUILD_ATTEMPTS_MAX: u32 = 128;
 
-pub(crate) const FILTER_HEADER_SIZE: usize = 16;
+const FILTER_HEADER_SIZE: usize = 16;
 
 #[cfg(any(test, fuzzing))]
 const TABLE_MAGIC: [u8; 4] = *b"ELOT";
@@ -83,8 +83,7 @@ const TABLE_DATA_PAYLOAD_MAX: usize = crate::grid::BLOCK_PAYLOAD_MAX - TABLE_DAT
 
 const TABLE_DATA_ENTRIES_MAX: usize = TABLE_DATA_PAYLOAD_MAX / TABLE_ENTRY_ENCODED_SIZE_MIN;
 
-pub(crate) const FILTER_ENCODED_SIZE_MAX: usize =
-    FILTER_HEADER_SIZE + (FILTER_ARRAY_LENGTH_MAX as usize);
+const FILTER_ENCODED_SIZE_MAX: usize = FILTER_HEADER_SIZE + (FILTER_ARRAY_LENGTH_MAX as usize);
 
 const TABLE_INDEX_HEADER_SIZE: usize = 16 + OUTPOINT_ENCODED_SIZE;
 
@@ -2160,36 +2159,26 @@ impl From<TableError> for ForestError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FilterGridError {
+pub(crate) enum FilterGridReadError {
     Grid(crate::grid::GridError),
-    GridWrite(crate::grid::GridWriteError),
-    EncodedLengthOverflow,
     ChunkLength,
     Decode(FilterError),
 }
 
-impl From<crate::grid::GridError> for FilterGridError {
-    fn from(error: crate::grid::GridError) -> FilterGridError {
-        FilterGridError::Grid(error)
+impl From<crate::grid::GridError> for FilterGridReadError {
+    fn from(error: crate::grid::GridError) -> FilterGridReadError {
+        FilterGridReadError::Grid(error)
     }
 }
 
-impl From<crate::grid::GridWriteError> for FilterGridError {
-    fn from(error: crate::grid::GridWriteError) -> FilterGridError {
-        FilterGridError::GridWrite(error)
-    }
-}
-
-impl From<FilterGridError> for ForestError {
-    fn from(error: FilterGridError) -> ForestError {
+impl From<FilterGridReadError> for ForestError {
+    fn from(error: FilterGridReadError) -> ForestError {
         match error {
-            FilterGridError::Grid(error) => ForestError::Grid(error),
-            FilterGridError::GridWrite(error) => ForestError::GridWrite(error),
-            FilterGridError::EncodedLengthOverflow => ForestError::TableTooLarge,
-            FilterGridError::ChunkLength => {
+            FilterGridReadError::Grid(error) => ForestError::Grid(error),
+            FilterGridReadError::ChunkLength => {
                 ForestError::Corrupt(ForestCorruptReason::FilterChunkLength)
             }
-            FilterGridError::Decode(error) => {
+            FilterGridReadError::Decode(error) => {
                 ForestError::Corrupt(ForestCorruptReason::FilterDecode(error))
             }
         }
@@ -2815,20 +2804,18 @@ pub(crate) fn read_table_from_grid<G: GridReader>(
 pub(crate) fn is_valid_filter_grid_layout(filter_len: u32, block_count: usize) -> bool {
     let filter_len = u32_to_usize(filter_len);
     (FILTER_HEADER_SIZE..=FILTER_ENCODED_SIZE_MAX).contains(&filter_len)
-        && block_count >= 1
         && block_count == filter_len.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX)
 }
 
 pub(crate) fn write_filter_to_grid<G: GridWriter>(
     grid: &mut G,
     filter: &BinaryFuse8,
-) -> Result<(u32, Vec<crate::grid::BlockPointer>), FilterGridError> {
+) -> Result<(u32, Vec<crate::grid::BlockPointer>), crate::grid::GridWriteError> {
     let mut bytes = Vec::with_capacity(FILTER_HEADER_SIZE + filter.fingerprints_len());
     filter.encode(&mut bytes);
     assert!(bytes.len() >= FILTER_HEADER_SIZE);
     assert!(bytes.len() <= FILTER_ENCODED_SIZE_MAX);
-    let filter_len =
-        u32::try_from(bytes.len()).map_err(|_| FilterGridError::EncodedLengthOverflow)?;
+    let filter_len = usize_to_u32(bytes.len());
     let batch: Vec<(crate::grid::UserBlockKind, &[u8])> = bytes
         .chunks(crate::grid::BLOCK_PAYLOAD_MAX)
         .map(|chunk| (crate::grid::UserBlockKind::Filter, chunk))
@@ -2848,34 +2835,25 @@ pub(crate) fn read_filter_from_grid<G: GridReader>(
     grid: &G,
     filter_len: u32,
     pointers: &[crate::grid::BlockPointer],
-) -> Result<BinaryFuse8, FilterGridError> {
+) -> Result<BinaryFuse8, FilterGridReadError> {
     let expected_len = u32_to_usize(filter_len);
     if !is_valid_filter_grid_layout(filter_len, pointers.len()) {
-        return Err(FilterGridError::ChunkLength);
+        return Err(FilterGridReadError::ChunkLength);
     }
     let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
-    for (batch_idx, batch) in pointers
-        .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
-        .enumerate()
-    {
+    for batch in pointers.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
         let payloads = grid.read_blocks(batch, crate::grid::UserBlockKind::Filter)?;
         assert_eq!(payloads.len(), batch.len());
-        for (offset, chunk) in payloads.into_iter().enumerate() {
-            let index = batch_idx * crate::grid::GRID_IO_BATCH_BLOCKS_MAX + offset;
-            let is_last = index + 1 == pointers.len();
-            if !is_last && chunk.len() != crate::grid::BLOCK_PAYLOAD_MAX {
-                return Err(FilterGridError::ChunkLength);
-            }
-            if is_last && chunk.is_empty() {
-                return Err(FilterGridError::ChunkLength);
+        for chunk in payloads {
+            let remaining = expected_len - bytes.len();
+            if chunk.len() != remaining.min(crate::grid::BLOCK_PAYLOAD_MAX) {
+                return Err(FilterGridReadError::ChunkLength);
             }
             bytes.extend_from_slice(&chunk);
         }
     }
-    if bytes.len() != expected_len {
-        return Err(FilterGridError::ChunkLength);
-    }
-    BinaryFuse8::decode(&bytes).map_err(FilterGridError::Decode)
+    assert_eq!(bytes.len(), expected_len);
+    BinaryFuse8::decode(&bytes).map_err(FilterGridReadError::Decode)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10024,6 +10002,24 @@ mod tests {
             ))
         );
 
+        let trailing_filter = grid
+            .write_block(
+                crate::grid::UserBlockKind::Filter,
+                &[0; super::FILTER_HEADER_SIZE + 1],
+            )
+            .unwrap();
+        assert_eq!(
+            super::read_filter_from_grid(
+                &grid,
+                super::usize_to_u32(super::FILTER_HEADER_SIZE + 1),
+                &[trailing_filter]
+            )
+            .map_err(super::ForestError::from),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::FilterDecode(super::FilterError::TrailingBytes)
+            ))
+        );
+
         let short_filter_blk = grid
             .write_block(crate::grid::UserBlockKind::Filter, &[0u8; 8])
             .unwrap();
@@ -12520,19 +12516,6 @@ mod tests {
             over_filter_len,
             (super::FILTER_ENCODED_SIZE_MAX + 1).div_ceil(crate::grid::BLOCK_PAYLOAD_MAX)
         ));
-        assert_eq!(
-            super::ForestError::from(super::FilterGridError::EncodedLengthOverflow),
-            super::ForestError::TableTooLarge
-        );
-        assert_eq!(
-            super::ForestError::from(super::FilterGridError::Decode(
-                super::FilterError::UnexpectedEnd
-            )),
-            super::ForestError::Corrupt(super::ForestCorruptReason::FilterDecode(
-                super::FilterError::UnexpectedEnd
-            ))
-        );
-
         let cfg_dup = super::ForestConfig {
             nursery_bytes_budget: 128,
             flush_bytes_max: 4_096,
