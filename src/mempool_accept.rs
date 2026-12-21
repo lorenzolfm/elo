@@ -303,36 +303,81 @@ fn is_confirmed(
     })
 }
 
-fn check_scripts(
-    chain: &mut crate::chain::ChainInner,
-    next: NextBlock,
-    transaction: crate::transaction::CheckedRegularTransaction,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScriptCheckFlags {
+    standard: crate::script::ScriptFlags,
+    consensus: crate::script::ScriptFlags,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptPasses {
+    StandardOnly,
+    StandardAndConsensus,
+}
+
+fn enqueue_script_pass(
+    session: &mut crate::script_pool::ScriptSession<'_>,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     coins: &[Coin],
-) -> Result<(), Reject> {
-    assert_eq!(coins.len(), transaction.inputs_count().get());
-    let consensus = crate::chainparams::next_script_flags(chain.network(), next.height);
-    let transactions: std::sync::Arc<[_]> = std::sync::Arc::from([transaction]);
-    let mut session = chain.script_pool().begin_session();
-    for flags in [crate::script::ScriptFlags::STANDARD, consensus] {
-        let mut batch = session.begin_block(std::sync::Arc::clone(&transactions), flags);
-        for (index, transaction) in transactions.iter().enumerate() {
-            let mut coins = coins.iter();
-            let resolved = transaction
-                .resolve_inputs(|_| coins.next())
-                .ok_or(Reject::Rule(Rule::MissingInputs))?;
-            batch.enqueue(index, resolved, Coin::output);
-        }
-        batch.submit();
-    }
+    flags: crate::script::ScriptFlags,
+) {
+    let [checked] = &**transaction;
+    assert_eq!(coins.len(), checked.inputs_count().get());
+    let mut coins = coins.iter();
+    let resolved = checked
+        .resolve_inputs(|_| coins.next())
+        .expect("one coin per transaction input");
+    assert!(coins.next().is_none());
+    let transactions = std::sync::Arc::<[_; 1]>::clone(transaction);
+    let mut batch = session.begin_block(transactions, flags);
+    batch.enqueue(0, resolved, Coin::output);
+    batch.submit();
+}
+
+fn check_scripts_with_flags(
+    pool: &mut crate::script_pool::ScriptPool,
+    flags: ScriptCheckFlags,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
+    coins: &[Coin],
+) -> Result<ScriptPasses, Reject> {
+    let mut session = pool.begin_session();
+    enqueue_script_pass(&mut session, transaction, coins, flags.standard);
+    let passes = if flags.standard.contains(flags.consensus) {
+        ScriptPasses::StandardOnly
+    } else {
+        enqueue_script_pass(&mut session, transaction, coins, flags.consensus);
+        ScriptPasses::StandardAndConsensus
+    };
     session
         .finish()
+        .map(|()| passes)
         .map_err(|failure| match failure.block_index {
             0 => Reject::PolicyScript(failure.error),
             index => {
+                assert_eq!(passes, ScriptPasses::StandardAndConsensus);
                 assert_eq!(index, 1);
                 Reject::ConsensusScript(failure.error)
             }
         })
+}
+
+fn check_scripts(
+    chain: &mut crate::chain::ChainInner,
+    next: NextBlock,
+    transaction: &std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
+    coins: &[Coin],
+) -> Result<(), Reject> {
+    let consensus = crate::chainparams::next_script_flags(chain.network(), next.height);
+    check_scripts_with_flags(
+        chain.script_pool(),
+        ScriptCheckFlags {
+            standard: crate::script::ScriptFlags::STANDARD,
+            consensus,
+        },
+        transaction,
+        coins,
+    )?;
+    Ok(())
 }
 
 impl crate::mempool::Mempool {
@@ -402,13 +447,13 @@ impl crate::mempool::Mempool {
         };
         check_fee(fee, entry.virtual_size(), self.min_fee_rate(now))?;
         let txid = entry.transaction.txid();
-        let transaction = entry.transaction.checked().clone();
+        let transaction = entry.transaction.checked_arc();
         let mut changes = self.change_set()?;
         changes.add(entry)?;
         if changes.is_oversized() {
             return Err(Rule::ClusterTooLarge.into());
         }
-        check_scripts(chain, next, transaction, &coins)?;
+        check_scripts(chain, next, &transaction, &coins)?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
@@ -1618,6 +1663,102 @@ mod tests {
             .filter(|&(_, count)| count > 0)
             .collect();
         assert_eq!(counted, [("block-script-verify-flag-failed", 1)]);
+    }
+
+    #[test]
+    fn check_scripts_skips_redundant_consensus_pass_and_runs_it_when_needed() {
+        let mut pool = crate::script_pool::ScriptPool::single_thread();
+        let consensus = crate::chainparams::next_script_flags(
+            support::NETWORK,
+            std::num::NonZeroUsize::new(1).unwrap(),
+        );
+        let valid_tx =
+            crate::mempool::UnconfirmedTransaction::new(spend(&[confirmed(1)], &[VALUE - 1_000]))
+                .unwrap();
+        let valid_coins = [super::Coin::Confirmed(coin(
+            witness_script_hash(&[OP_TRUE]),
+            VALUE,
+            1,
+            false,
+        ))];
+        assert_eq!(
+            super::check_scripts_with_flags(
+                &mut pool,
+                super::ScriptCheckFlags {
+                    standard: crate::script::ScriptFlags::STANDARD,
+                    consensus,
+                },
+                &valid_tx.checked_arc(),
+                &valid_coins,
+            ),
+            Ok(super::ScriptPasses::StandardOnly)
+        );
+
+        let bare = crate::script::ScriptFlags::consensus(
+            crate::script::Redeem::Bare,
+            crate::script::EvalFlags {
+                dersig: false,
+                nulldummy: false,
+                checklocktimeverify: false,
+                checksequenceverify: false,
+            },
+        );
+        assert_eq!(
+            super::check_scripts_with_flags(
+                &mut pool,
+                super::ScriptCheckFlags {
+                    standard: bare,
+                    consensus,
+                },
+                &valid_tx.checked_arc(),
+                &valid_coins,
+            ),
+            Ok(super::ScriptPasses::StandardAndConsensus)
+        );
+
+        let failing_tx = crate::mempool::UnconfirmedTransaction::new(spend_to(
+            &[confirmed(1)],
+            vec![vec![0x00]],
+            vec![crate::transaction::TxOut {
+                value: VALUE - 1_000,
+                script_pubkey: witness_script_hash(&[OP_TRUE]),
+            }],
+        ))
+        .unwrap();
+        let failing_coins = [super::Coin::Confirmed(coin(
+            witness_script_hash(&[0x00]),
+            VALUE,
+            1,
+            false,
+        ))];
+        assert_eq!(
+            super::check_scripts_with_flags(
+                &mut pool,
+                super::ScriptCheckFlags {
+                    standard: crate::script::ScriptFlags::STANDARD,
+                    consensus,
+                },
+                &failing_tx.checked_arc(),
+                &failing_coins,
+            ),
+            Err(super::Reject::PolicyScript(
+                crate::script::ScriptError::EvalFalse,
+            ))
+        );
+        assert_eq!(
+            super::check_scripts_with_flags(
+                &mut pool,
+                super::ScriptCheckFlags {
+                    standard: bare,
+                    consensus,
+                },
+                &failing_tx.checked_arc(),
+                &failing_coins,
+            ),
+            Err(super::Reject::ConsensusScript(
+                crate::script::ScriptError::EvalFalse,
+            ))
+        );
     }
 
     #[test]
