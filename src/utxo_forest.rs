@@ -15617,13 +15617,13 @@ mod tests {
             crate::storage::test_support::SharedSimStorage::new(base_storage.disk().reboot());
         let mut step_forest = base_forest.clone();
         step_storage.disk().clear_trace();
-        let step_start = std::time::Instant::now();
+        let mut step_output_bytes = 0;
         let mut step_count = 0usize;
         while let Some(prep) = step_forest.prepare_compact_step(&mut step_storage).unwrap() {
-            let _ = step_forest.finish_compact_step(prep);
+            step_output_bytes += step_forest.finish_compact_step(prep).output_bytes;
             step_count += 1;
+            assert!(step_count <= 16);
         }
-        let step_elapsed = step_start.elapsed();
         let step_syncs = step_storage
             .disk()
             .ops()
@@ -15644,14 +15644,13 @@ mod tests {
             crate::storage::test_support::SharedSimStorage::new(base_storage.disk().reboot());
         let mut batch_forest = base_forest.clone();
         batch_storage.disk().clear_trace();
-        let batch_start = std::time::Instant::now();
         let prep_batch = batch_forest
             .prepare_compact_batch(&mut batch_storage, 16)
             .unwrap()
             .unwrap();
         let batch_cp = prep_batch.grid_checkpoint().clone();
         let batch_report = batch_forest.finish_compact_step(prep_batch);
-        let batch_elapsed = batch_start.elapsed();
+        assert_eq!(batch_report.output_bytes, step_output_bytes);
         assert!(batch_report.compacted);
         assert_eq!(batch_forest.needs_compaction(), None);
         let batch_syncs = batch_storage
@@ -15669,7 +15668,6 @@ mod tests {
             .count();
         assert_eq!(batch_syncs, 1);
         assert!(batch_syncs < step_syncs);
-        assert!(step_elapsed.as_nanos() > 0 || batch_elapsed.as_nanos() > 0);
 
         let live_ptrs = super::collect_live_block_pointers(
             &batch_forest.grid.as_reader(&batch_storage),
