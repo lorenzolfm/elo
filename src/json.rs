@@ -14,6 +14,101 @@ impl Number {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct HexArray(String);
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplyFrame<'a> {
+    pub(crate) prefix: &'a str,
+    pub(crate) middle: &'a str,
+    pub(crate) id_json: &'a str,
+    pub(crate) suffix: &'a str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Encoded(String);
+
+impl Encoded {
+    pub(crate) fn value_reply(
+        frame: ReplyFrame<'_>,
+        value: &Value,
+        bytes_max: usize,
+    ) -> Result<Self, std::fmt::Error> {
+        let mut out = Writer::new(bytes_max);
+        out.write_str(frame.prefix)?;
+        value.write_to(&mut out)?;
+        out.write_str(frame.middle)?;
+        out.write_str(frame.id_json)?;
+        out.write_str(frame.suffix)?;
+        let text = out.into_string();
+        assert!(!text.is_empty());
+        assert!(text.len() <= bytes_max);
+        Ok(Self(text))
+    }
+
+    pub(crate) fn from_value(value: &Value, bytes_max: usize) -> Result<Self, std::fmt::Error> {
+        let mut out = Writer::new(bytes_max);
+        value.write_to(&mut out)?;
+        let text = out.into_string();
+        assert!(!text.is_empty());
+        assert!(text.len() <= bytes_max);
+        Ok(Self(text))
+    }
+
+    pub(crate) fn hex_reply(
+        frame: ReplyFrame<'_>,
+        bytes: &[u8],
+        bytes_max: usize,
+    ) -> Result<Self, std::fmt::Error> {
+        let hex_len = bytes.len().checked_mul(2).ok_or(std::fmt::Error)?;
+        let total = frame
+            .prefix
+            .len()
+            .checked_add(1)
+            .and_then(|len| len.checked_add(hex_len))
+            .and_then(|len| len.checked_add(1))
+            .and_then(|len| len.checked_add(frame.middle.len()))
+            .and_then(|len| len.checked_add(frame.id_json.len()))
+            .and_then(|len| len.checked_add(frame.suffix.len()))
+            .ok_or(std::fmt::Error)?;
+        if total > bytes_max {
+            return Err(std::fmt::Error);
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(frame.prefix.as_bytes());
+        out.push(b'"');
+        append_hex(&mut out, bytes);
+        out.push(b'"');
+        out.extend_from_slice(frame.middle.as_bytes());
+        out.extend_from_slice(frame.id_json.as_bytes());
+        out.extend_from_slice(frame.suffix.as_bytes());
+        assert_eq!(out.len(), total);
+        assert!(!out.is_empty());
+        assert!(out.len() <= bytes_max);
+        Ok(Self(
+            String::from_utf8(out).expect("hexadecimal reply is UTF-8"),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> &str {
+        assert!(!self.0.is_empty());
+        &self.0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        assert!(!self.0.is_empty());
+        self.0.len()
+    }
+
+    pub(crate) fn into_string(self) -> String {
+        assert!(!self.0.is_empty());
+        self.0
+    }
+
+    pub(crate) fn write_to(&self, out: &mut Writer) -> std::fmt::Result {
+        assert!(!self.0.is_empty());
+        out.write_str(&self.0)
+    }
+}
+
 fn append_hex(out: &mut Vec<u8>, bytes: &[u8]) {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let start = out.len();
@@ -22,6 +117,26 @@ fn append_hex(out: &mut Vec<u8>, bytes: &[u8]) {
     assert!(remainder.is_empty());
     assert_eq!(pairs.len(), bytes.len());
     for (&byte, pair) in bytes.iter().zip(pairs) {
+        pair[0] = DIGITS[usize::from(byte >> 4)];
+        pair[1] = DIGITS[usize::from(byte & 0x0f)];
+    }
+}
+
+fn append_hex_reversed(out: &mut Vec<u8>, bytes: &[u8]) {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let start = out.len();
+    let hex_len = bytes
+        .len()
+        .checked_mul(2)
+        .expect("hex output length overflow");
+    let end = start
+        .checked_add(hex_len)
+        .expect("hex output capacity overflow");
+    out.resize(end, 0);
+    let (pairs, remainder) = out[start..].as_chunks_mut::<2>();
+    assert!(remainder.is_empty());
+    assert_eq!(pairs.len(), bytes.len());
+    for (&byte, pair) in bytes.iter().rev().zip(pairs) {
         pair[0] = DIGITS[usize::from(byte >> 4)];
         pair[1] = DIGITS[usize::from(byte & 0x0f)];
     }
@@ -91,6 +206,13 @@ impl Writer {
         }
     }
 
+    pub(crate) fn exact(bytes: usize) -> Self {
+        Self {
+            text: String::with_capacity(bytes),
+            bytes_max: bytes,
+        }
+    }
+
     pub(crate) fn reserve(&mut self, additional: usize) -> std::fmt::Result {
         let len = self.text.len();
         if additional > self.bytes_max - len {
@@ -106,6 +228,7 @@ impl Writer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
@@ -155,6 +278,38 @@ impl Value {
             out.push(b'"');
         }
         out.push(b']');
+        Value::HexArray(HexArray(
+            String::from_utf8(out).expect("hex array is ASCII"),
+        ))
+    }
+
+    pub(crate) fn reversed_hex_array<const N: usize>(
+        count: usize,
+        items: impl Iterator<Item = [u8; N]>,
+    ) -> Value {
+        let item_bytes = N
+            .checked_mul(2)
+            .and_then(|hex| hex.checked_add(2))
+            .expect("hex array item length overflow");
+        let capacity = count
+            .checked_mul(item_bytes)
+            .and_then(|bytes| bytes.checked_add(count.saturating_sub(1)))
+            .and_then(|bytes| bytes.checked_add(2))
+            .expect("hex array capacity overflow");
+        let mut out = Vec::with_capacity(capacity);
+        out.push(b'[');
+        for (index, bytes) in items.enumerate() {
+            assert!(index < count);
+            if index > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            append_hex_reversed(&mut out, &bytes);
+            out.push(b'"');
+        }
+        out.push(b']');
+        assert_eq!(out.len(), capacity);
+        assert_eq!(out.capacity(), capacity);
         Value::HexArray(HexArray(
             String::from_utf8(out).expect("hex array is ASCII"),
         ))
@@ -951,5 +1106,45 @@ mod tests {
         let reserved = reserved.into_string();
         assert_eq!(reserved.len(), 1026);
         assert!(reserved.capacity() >= 1026 && reserved.capacity() < 2048);
+    }
+
+    #[test]
+    fn encoded_replies_and_reversed_hex_arrays_enforce_exact_capacity_and_limits() {
+        let items: [[u8; 4]; 2] = [[0x01, 0x23, 0x45, 0x67], [0x89, 0xab, 0xcd, 0xef]];
+        let reversed = super::Value::reversed_hex_array(items.len(), items.into_iter());
+        assert_eq!(reversed.to_json(), r#"["67452301","efcdab89"]"#);
+        assert_eq!(
+            super::Value::reversed_hex_array::<4>(0, std::iter::empty()).to_json(),
+            "[]"
+        );
+
+        let frame = super::ReplyFrame {
+            prefix: r#"{"jsonrpc":"2.0","result":"#,
+            middle: r#","id":"#,
+            id_json: "7",
+            suffix: "}\n",
+        };
+        let payload = [0x00_u8, 0x5a, 0xff];
+        let expected_hex = "{\"jsonrpc\":\"2.0\",\"result\":\"005aff\",\"id\":7}\n";
+        let encoded_hex = super::Encoded::hex_reply(frame, &payload, expected_hex.len()).unwrap();
+        assert_eq!(encoded_hex.as_str(), expected_hex);
+        assert_eq!(encoded_hex.len(), expected_hex.len());
+        let hex_string = encoded_hex.into_string();
+        assert_eq!(hex_string.capacity(), expected_hex.len());
+
+        assert!(super::Encoded::hex_reply(frame, &payload, expected_hex.len() - 1).is_err());
+
+        let expected_value =
+            "{\"jsonrpc\":\"2.0\",\"result\":[\"67452301\",\"efcdab89\"],\"id\":7}\n";
+        let encoded_value =
+            super::Encoded::value_reply(frame, &reversed, expected_value.len()).unwrap();
+        assert_eq!(encoded_value.as_str(), expected_value);
+        assert!(super::Encoded::value_reply(frame, &reversed, expected_value.len() - 1).is_err());
+
+        let mut exact_writer = super::Writer::exact(expected_value.len());
+        encoded_value.write_to(&mut exact_writer).unwrap();
+        let written = exact_writer.into_string();
+        assert_eq!(written, expected_value);
+        assert_eq!(written.capacity(), expected_value.len());
     }
 }
