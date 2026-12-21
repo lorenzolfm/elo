@@ -7657,6 +7657,10 @@ mod tests {
         ) -> Option<Box<dyn crate::storage::Storage>> {
             self.inner.index_storage(name)
         }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage()
+        }
     }
 
     struct IndexedGateFixture {

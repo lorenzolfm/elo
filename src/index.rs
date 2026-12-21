@@ -6012,6 +6012,10 @@ mod tests {
             }))
         }
 
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage()
+        }
+
         fn read_sectors(
             &self,
             file: crate::storage::FileId,
@@ -6417,6 +6421,10 @@ mod tests {
                 inner: self.inner.index_storage(name).unwrap(),
                 txid_grid_delay: self.txid_grid_delay,
             }))
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage()
         }
 
         fn read_sectors(

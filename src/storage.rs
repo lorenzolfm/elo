@@ -1141,6 +1141,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         None
     }
 
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+        None
+    }
+
     fn write_sectors(
         &mut self,
         file: FileId,
@@ -1979,6 +1983,149 @@ impl Storage for PosixIndexStorage {
 }
 
 #[derive(Debug)]
+struct PosixUtxoGridStorage {
+    utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+    io_scratch: std::sync::Arc<IoScratch>,
+}
+
+impl PosixUtxoGridStorage {
+    fn with_shared(
+        utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+        io_scratch: std::sync::Arc<IoScratch>,
+    ) -> PosixUtxoGridStorage {
+        PosixUtxoGridStorage {
+            utxo_grid,
+            io_scratch,
+        }
+    }
+}
+
+impl Storage for PosixUtxoGridStorage {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(self.io_scratch.as_ref())
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!out.is_empty());
+        read_sectors_from_handle(
+            &self.utxo_grid.0,
+            FileId::UtxoGrid,
+            start_sector,
+            out,
+            Some(self.io_scratch.as_ref()),
+        )
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        read_aligned_bytes_from_handle(&self.utxo_grid.0, FileId::UtxoGrid, start_sector, out)
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        write_sectors_to_handle(
+            &self.utxo_grid.0,
+            file,
+            range,
+            data,
+            self.io_scratch.as_ref(),
+        )
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        write_aligned_bytes_to_handle(&self.utxo_grid.0, file, range, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        write_padded_bytes_to_handle(
+            &self.utxo_grid.0,
+            file,
+            range,
+            data,
+            self.io_scratch.as_ref(),
+        )
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        self.utxo_grid
+            .0
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let byte_len = sector_byte_offset(sector_count);
+        self.utxo_grid
+            .0
+            .set_len(byte_len)
+            .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let metadata = self
+            .utxo_grid
+            .0
+            .metadata()
+            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+        Ok(metadata.len())
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        _kind: SegmentKind,
+        _max_segment: u32,
+    ) -> Result<(), StorageError> {
+        panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        panic!("block_sector_reader is not used by off-lock utxo grid compaction");
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        panic!("index_sector_reader is not used by off-lock utxo grid compaction");
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PosixStorage {
     dir: std::path::PathBuf,
     _lock: std::fs::File,
@@ -1987,6 +2134,7 @@ pub(crate) struct PosixStorage {
     reorg: std::fs::File,
     block_meta: std::fs::File,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+    utxo_grid_io_scratch: std::sync::Arc<IoScratch>,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     index_files: std::sync::Arc<PosixIndexFiles>,
@@ -2084,6 +2232,7 @@ impl PosixStorage {
             reorg,
             block_meta,
             utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
+            utxo_grid_io_scratch: std::sync::Arc::new(IoScratch::default()),
             active_block: None,
             active_undo: None,
             index_files: std::sync::Arc::new(PosixIndexFiles::new(dir.to_path_buf())),
@@ -2737,6 +2886,13 @@ impl Storage for PosixStorage {
         Some(Box::new(PosixIndexStorage::with_shared(
             std::sync::Arc::clone(&self.index_files),
             std::sync::Arc::clone(&self.index_io_scratch[name.slot()]),
+        )))
+    }
+
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+        Some(Box::new(PosixUtxoGridStorage::with_shared(
+            std::sync::Arc::clone(&self.utxo_grid),
+            std::sync::Arc::clone(&self.utxo_grid_io_scratch),
         )))
     }
 
@@ -13490,6 +13646,66 @@ pub(crate) mod test_support {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SharedSimUtxoGridStorage(SharedSimStorage);
+
+    impl Storage for SharedSimUtxoGridStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            _kind: super::SegmentKind,
+            _max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+        }
+
+        fn block_sector_reader(&self) -> super::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
+    }
+
     impl Storage for SharedSimStorage {
         fn sector_reader(
             &self,
@@ -13507,6 +13723,10 @@ pub(crate) mod test_support {
 
         fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
             Some(Box::new(SharedSimIndexStorage(self.clone())))
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SharedSimUtxoGridStorage(self.clone())))
         }
 
         fn read_sectors(
@@ -20022,6 +20242,10 @@ mod tests {
 
         fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn super::Storage>> {
             self.inner.index_storage(name)
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn super::Storage>> {
+            self.inner.utxo_grid_storage()
         }
 
         fn read_sectors(
@@ -28061,5 +28285,80 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn posix_storage_utxo_grid_storage_shares_handle_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo_utxo_grid_storage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let mut grid_storage = super::Storage::utxo_grid_storage(&storage).unwrap();
+
+        let mut sector0 = super::Sector::ZERO;
+        sector0.as_bytes_mut().fill(0x5A);
+        let mut sector1 = super::Sector::ZERO;
+        sector1.as_bytes_mut().fill(0xA5);
+        grid_storage
+            .write_sectors(super::FileId::UtxoGrid, 0, &[sector0, sector1])
+            .unwrap();
+
+        let mut aligned = super::AlignedSectorBuf::new(2);
+        aligned.as_bytes_mut().fill(0x3C);
+        grid_storage
+            .write_aligned_bytes(super::FileId::UtxoGrid, 2, &aligned)
+            .unwrap();
+        grid_storage
+            .write_padded_bytes(super::FileId::UtxoGrid, 4, &[0x7E; 128])
+            .unwrap();
+        grid_storage.sync(super::FileId::UtxoGrid).unwrap();
+        assert_eq!(
+            grid_storage.file_bytes(super::FileId::UtxoGrid).unwrap(),
+            5 * super::SECTOR_SIZE as u64
+        );
+
+        let mut read_via_grid = vec![super::Sector::ZERO; 5];
+        grid_storage
+            .read_sectors(super::FileId::UtxoGrid, 0, &mut read_via_grid)
+            .unwrap();
+        assert_eq!(read_via_grid[0].as_bytes(), &[0x5A; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[1].as_bytes(), &[0xA5; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[2].as_bytes(), &[0x3C; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[3].as_bytes(), &[0x3C; super::SECTOR_SIZE]);
+        assert_eq!(&read_via_grid[4].as_bytes()[..128], &[0x7E; 128]);
+        assert_eq!(
+            &read_via_grid[4].as_bytes()[128..],
+            &[0x00; super::SECTOR_SIZE - 128]
+        );
+
+        let reader = super::Storage::sector_reader(&storage, super::FileId::UtxoGrid).unwrap();
+        let mut read_via_reader = vec![super::Sector::ZERO; 2];
+        reader.read_sectors(0, &mut read_via_reader).unwrap();
+        assert_eq!(read_via_reader[0].as_bytes(), &[0x5A; super::SECTOR_SIZE]);
+        assert_eq!(read_via_reader[1].as_bytes(), &[0xA5; super::SECTOR_SIZE]);
+
+        let mut aligned_out = super::AlignedSectorBuf::new(2);
+        grid_storage
+            .read_aligned_bytes(super::FileId::UtxoGrid, 2, aligned_out.read_buffer(2))
+            .unwrap();
+        assert_eq!(aligned_out.as_bytes(), &[0x3C; 2 * super::SECTOR_SIZE]);
+
+        grid_storage
+            .truncate_sectors(super::FileId::UtxoGrid, 2)
+            .unwrap();
+        assert_eq!(
+            grid_storage.file_bytes(super::FileId::UtxoGrid).unwrap(),
+            2 * super::SECTOR_SIZE as u64
+        );
+
+        drop(grid_storage);
+        drop(reader);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
