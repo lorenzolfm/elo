@@ -42,7 +42,8 @@ jobs:
             connect-timeout = 5
             fallback = true
 
-      - continue-on-error: true
+      - &magic-nix-cache
+        continue-on-error: true
         timeout-minutes: 2
         uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
         with:
@@ -94,6 +95,8 @@ jobs:
           audience: api.tailscale.com/T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
           tags: tag:ci
           ping: garimpo-cache.tail174781.ts.net
+
+      - *magic-nix-cache
 
       - run: nix build --print-build-logs .#elo-fuzz-image
 
@@ -169,6 +172,7 @@ jobs:
       - *checkout
       - *install-nix
       - *tailscale
+      - *magic-nix-cache
 
       - run: nix build --print-build-logs .#elo-mutants-image
 

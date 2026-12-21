@@ -995,16 +995,58 @@
             '';
         };
 
+        fuzzVendorDir = craneLib.vendorMultipleCargoDeps {
+          cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
+        };
+
+        fuzzDummySrc = craneLib.mkDummySrc {
+          inherit src;
+          extraDummyScript = ''
+            cp ${pkgs.writeText "fuzz-Cargo.lock" (builtins.readFile ./fuzz/Cargo.lock)} "$out/fuzz/Cargo.lock"
+            chmod +w "$out/fuzz/Cargo.toml"
+            printf '\n[package.metadata]\ncargo-fuzz = true\n' >> "$out/fuzz/Cargo.toml"
+            for target in "$out"/fuzz/fuzz_targets/*.rs; do
+              rm --force "$target"
+              printf '#![no_main]\nlibfuzzer_sys::fuzz_target!(|_data: &[u8]| {});\n' > "$target"
+            done
+          '';
+        };
+
+        fuzzDeps = craneLib.buildDepsOnly {
+          strictDeps = true;
+          pname = "elo-fuzz";
+          inherit (craneLib.crateNameFromCargoToml commonArgs) version;
+          dummySrc = fuzzDummySrc;
+          cargoVendorDir = fuzzVendorDir;
+          nativeBuildInputs = [pkgs.cargo-fuzz];
+          doCheck = false;
+          preBuild = "touch --date=@2 Cargo.lock fuzz/Cargo.lock";
+          buildPhaseCargoCommand = ''
+            RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
+            RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
+              --locked -- --deny warnings
+            first_target="$(cargo fuzz list | head --lines=1)"
+            test -n "$first_target"
+            cargo fuzz build --sanitizer none "$first_target"
+            RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib --no-run
+          '';
+          preInstall = "rm --force target/.rustc_info.json fuzz/target/.rustc_info.json";
+          postInstall = ''
+            prepareAndInstallCargoArtifactsDir "$out/fuzz" fuzz/target
+          '';
+        };
+
         elo-fuzz = craneLib.mkCargoDerivation (commonArgs
           // {
             src = fuzzSrc;
             pnameSuffix = "-fuzz";
-            cargoArtifacts = null;
+            cargoArtifacts = fuzzDeps;
             doInstallCargoArtifacts = false;
-            cargoVendorDir = craneLib.vendorMultipleCargoDeps {
-              cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
-            };
+            cargoVendorDir = fuzzVendorDir;
             nativeBuildInputs = [pkgs.cargo-fuzz];
+            postPatch = ''
+              inheritCargoArtifacts "$cargoArtifacts/fuzz" fuzz/target
+            '';
             buildPhaseCargoCommand = ''
               cargo fmt --manifest-path fuzz/Cargo.toml --check
               RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
