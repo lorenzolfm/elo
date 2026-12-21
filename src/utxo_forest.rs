@@ -1,4 +1,4 @@
-use crate::grid::{GridReader, GridWriter};
+use crate::grid::{GridBlockReader, GridReader, GridWriter};
 use crate::serialize::{Decode, Encode};
 
 pub(crate) const DEFAULT_NURSERY_BYTES_BUDGET: std::num::NonZeroUsize =
@@ -3722,34 +3722,6 @@ fn decode_verified_indexed_chunk_payload(
     Ok(entries)
 }
 
-trait BlockReader {
-    fn read_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError>;
-}
-
-impl<G: GridReader> BlockReader for G {
-    fn read_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError> {
-        GridReader::read_block(self, pointer, expected_kind)
-    }
-}
-
-impl BlockReader for crate::grid::OwnedGridBlockReader {
-    fn read_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError> {
-        crate::grid::OwnedGridBlockReader::read_block(self, pointer, expected_kind)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TableDataFirstKeyBound {
     Exact(crate::transaction::NonNullOutPoint),
@@ -3812,7 +3784,7 @@ fn resolve_table_data_block_expectation(
     }
 }
 
-fn lookup_targets_in_table_data_block_on_grid<G: BlockReader>(
+fn lookup_targets_in_table_data_block_on_grid<G: GridBlockReader>(
     grid: &G,
     expectation: TableDataBlockExpectation,
     targets: &[crate::transaction::NonNullOutPoint],
@@ -3863,7 +3835,7 @@ fn lookup_targets_in_table_data_block_on_grid<G: BlockReader>(
 }
 
 #[cfg(any(test, fuzzing))]
-fn lookup_table_on_grid<G: BlockReader>(
+fn lookup_table_on_grid<G: GridBlockReader>(
     grid: &G,
     meta: &TableMeta,
     outpoint: crate::transaction::NonNullOutPoint,
@@ -4745,7 +4717,7 @@ fn might_exist_in_manifest(
 }
 
 #[cfg(test)]
-fn lookup_manifest_on_grid<G: BlockReader>(
+fn lookup_manifest_on_grid<G: GridBlockReader>(
     grid: &G,
     manifest: &LevelManifest,
     outpoint: crate::transaction::NonNullOutPoint,
@@ -4963,7 +4935,7 @@ fn build_level_prefetch_groups(
     (groups, earliest_error)
 }
 
-fn execute_prefetch_group<G: BlockReader>(
+fn execute_prefetch_group<G: GridBlockReader>(
     grid: &G,
     group: &PrefetchBlockGroup,
     local: &mut Vec<(crate::transaction::NonNullOutPoint, Option<ForestCoin>)>,
@@ -4981,7 +4953,7 @@ fn execute_prefetch_group<G: BlockReader>(
     Ok(())
 }
 
-fn execute_prefetch_groups_sequential<G: BlockReader>(
+fn execute_prefetch_groups_sequential<G: GridBlockReader>(
     grid: &G,
     groups: &[PrefetchBlockGroup],
     entries: &mut std::collections::BTreeMap<
