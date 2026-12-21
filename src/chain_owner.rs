@@ -245,14 +245,17 @@ enum ChainCommand {
     OpenIndexes {
         config: crate::index::IndexConfig,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::index::IndexHeights, crate::index::IndexError>,
+            Result<crate::index::OpenedIndexes, crate::index::IndexError>,
         >,
     },
-    StepIndexes {
-        batch_max: usize,
+    PlanIndexBatch {
+        request: crate::index::IndexPlanRequest,
         reply: tokio::sync::oneshot::Sender<
-            Result<Vec<crate::index::IndexProgress>, crate::index::IndexError>,
+            Result<Option<crate::index::PlannedBatch>, crate::index::IndexError>,
         >,
+    },
+    PublishSnapshot {
+        reply: tokio::sync::oneshot::Sender<()>,
     },
     RestartIfBelow {
         work_min: crate::pow::Work,
@@ -906,16 +909,23 @@ impl ChainHandle {
     pub(crate) async fn open_indexes(
         &self,
         config: crate::index::IndexConfig,
-    ) -> Result<Result<crate::index::IndexHeights, crate::index::IndexError>, ChainCallError> {
+    ) -> Result<Result<crate::index::OpenedIndexes, crate::index::IndexError>, ChainCallError> {
         self.call(|reply| ChainCommand::OpenIndexes { config, reply })
             .await
     }
 
-    pub(crate) async fn start_index_batch(
+    pub(crate) async fn start_plan_index_batch(
         &self,
-        batch_max: usize,
-    ) -> Result<crate::index::IndexBatchReply, ChainCallError> {
-        self.start_call(|reply| ChainCommand::StepIndexes { batch_max, reply })
+        request: crate::index::IndexPlanRequest,
+    ) -> Result<crate::index::IndexPlanReply, ChainCallError> {
+        self.start_call(|reply| ChainCommand::PlanIndexBatch { request, reply })
+            .await
+    }
+
+    pub(crate) async fn start_publish_snapshot(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, ChainCallError> {
+        self.start_call(|reply| ChainCommand::PublishSnapshot { reply })
             .await
     }
 
@@ -1226,7 +1236,6 @@ fn owner_loop(
     mut mempool: crate::mempool::Mempool,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
-    let mut index_consumers: Vec<Box<dyn crate::index::IndexConsumer>> = Vec::new();
     #[cfg(test)]
     let mut connect_pause_gate: Option<crate::block_decode_pool::DecodePauseGate> = None;
     #[cfg(test)]
@@ -1252,7 +1261,9 @@ fn owner_loop(
                 let _ = reply.send(result);
             }
             ChainCommand::FilterHeight { reply } => {
-                let _ = reply.send(inner.filter_height());
+                let height = inner.filter_height();
+                inner.publish_snapshot();
+                let _ = reply.send(height);
             }
             ChainCommand::BlockFilterReadPlan { height, reply } => {
                 let _ = reply.send(inner.filter_read_plan_by_height(height));
@@ -1261,10 +1272,14 @@ fn owner_loop(
                 let _ = reply.send(inner.utxo_stats());
             }
             ChainCommand::TxposHeight { reply } => {
-                let _ = reply.send(inner.txpos_height());
+                let height = inner.txpos_height();
+                inner.publish_snapshot();
+                let _ = reply.send(height);
             }
             ChainCommand::TxidHeight { reply } => {
-                let _ = reply.send(inner.txid_height());
+                let height = inner.txid_height();
+                inner.publish_snapshot();
+                let _ = reply.send(height);
             }
             ChainCommand::ReadTransactionByTxid { txid, reply } => {
                 let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
@@ -1293,32 +1308,25 @@ fn owner_loop(
                 let _ = reply.send(inner.tx_index_read_epoch());
             }
             ChainCommand::OpenIndexes { config, reply } => {
-                let result = match inner
+                let result = inner
                     .with_store(|store| crate::index::open_consumers_with_heights(store, config))
-                {
-                    Some((consumers, heights)) => {
-                        index_consumers = consumers;
-                        Ok(heights)
-                    }
-                    None => Err(crate::index::IndexError::new(
-                        crate::index::IndexErrorKind::NoStore,
-                    )),
-                };
+                    .map(|(consumers, heights)| crate::index::OpenedIndexes { consumers, heights })
+                    .ok_or_else(|| {
+                        crate::index::IndexError::new(crate::index::IndexErrorKind::NoStore)
+                    });
                 let _ = reply.send(result);
             }
-            ChainCommand::StepIndexes { batch_max, reply } => {
-                let result = if index_consumers.is_empty() {
-                    Err(crate::index::IndexError::new(
-                        crate::index::IndexErrorKind::NoStore,
-                    ))
-                } else {
-                    crate::index::step_consumers_on_inner(
-                        &mut inner,
-                        &mut index_consumers,
-                        batch_max,
-                    )
-                };
+            ChainCommand::PlanIndexBatch { request, reply } => {
+                let result = crate::index::prepare_shared_batch_on_inner(
+                    &inner,
+                    request.consumers(),
+                    request.batch_max(),
+                );
                 let _ = reply.send(result);
+            }
+            ChainCommand::PublishSnapshot { reply } => {
+                inner.publish_snapshot();
+                let _ = reply.send(());
             }
             ChainCommand::RestartIfBelow { work_min, reply } => {
                 let result = match inner.prepare_restart_if_below(work_min) {
@@ -2485,28 +2493,39 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         handle.tx = tx;
         block_on(async {
-            let first = handle.start_index_batch(1).await.unwrap();
-            let mut send = std::pin::pin!(handle.start_index_batch(2));
+            let state = crate::index::ConsumerState {
+                name: crate::index::IndexName::BlockFilter,
+                committed_tip: None,
+            };
+            let first = handle
+                .start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 1))
+                .await
+                .unwrap();
+            let mut send = std::pin::pin!(
+                handle.start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 2),)
+            );
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(send.as_mut().poll(&mut cx).is_pending());
-            let Some(super::ChainCommand::StepIndexes { reply, batch_max }) = rx.recv().await
+            let Some(super::ChainCommand::PlanIndexBatch { request, reply }) = rx.recv().await
             else {
                 panic!("expected initial queued index batch");
             };
-            assert_eq!(batch_max, 1);
-            reply.send(Ok(Vec::new())).unwrap();
-            assert!(first.await.unwrap().unwrap().is_empty());
+            assert_eq!(request.batch_max(), 1);
+            assert!(reply.send(Ok(None)).is_ok());
+            assert!(first.await.unwrap().unwrap().is_none());
             let batch = send.await.unwrap();
-            let Some(super::ChainCommand::StepIndexes { reply, batch_max }) = rx.recv().await
+            let Some(super::ChainCommand::PlanIndexBatch { request, reply }) = rx.recv().await
             else {
                 panic!("expected a batch once queue capacity is available");
             };
-            assert_eq!(batch_max, 2);
-            reply.send(Ok(Vec::new())).unwrap();
-            assert!(batch.await.unwrap().unwrap().is_empty());
+            assert_eq!(request.batch_max(), 2);
+            assert!(reply.send(Ok(None)).is_ok());
+            assert!(batch.await.unwrap().unwrap().is_none());
             drop(rx);
             assert!(matches!(
-                handle.start_index_batch(1).await,
+                handle
+                    .start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 1))
+                    .await,
                 Err(super::ChainCallError::Closed)
             ));
             owner.shutdown().await.unwrap();
@@ -2882,6 +2901,124 @@ mod tests {
                     .await,
                 Err(crate::chain::ChainCallError::Closed)
             ));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chain_owner_serves_foreground_commands_while_index_batch_executes() {
+        let dir = temp_dir("index-batch-concurrency");
+        let blocks = build_regtest_chain(9, 11, 500);
+        let initial_headers: Vec<_> = blocks[..8].iter().map(|b| b.header).collect();
+        let clock = u64::from(blocks.last().unwrap().header.time) + 10;
+        let block8_hash = blocks[7].header.hash();
+
+        block_on(async {
+            let (owner, handle) = super::ChainOwner::open_with_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                dir.clone(),
+                clock,
+                RESPONSIVENESS_NURSERY_BYTES,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+            .await
+            .unwrap();
+
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&initial_headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            for (index, block) in blocks[..8].iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(index + 1).unwrap();
+                let pos = handle.block_position(height).await.unwrap().unwrap();
+                let checked = check_block_at(block, pos);
+                handle
+                    .connect_blocks(checked, Vec::new())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+
+            let config = crate::index::IndexConfig {
+                blockfilterindex: true,
+                txindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), config)
+                .await
+                .unwrap();
+            let gate = crate::block_decode_pool::DecodePauseGate::new_paused();
+            runner.set_batch_pause_gate(Some(gate.clone()));
+
+            {
+                let mut run = std::pin::pin!(runner.run(|_| Ok(())));
+                let mut foreground_done = false;
+                let foreground_fut = async {
+                    while !gate.wait_until_entered(1, std::time::Duration::from_millis(5)) {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    assert_eq!(handle.block_hash(8).await.unwrap(), Some(block8_hash));
+                    assert!(handle.block_read_plan(block8_hash).await.unwrap().is_ok());
+
+                    handle
+                        .extend_headers(crate::fixtures::headers_batch(&[blocks[8].header]), clock)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let pos9 = handle
+                        .block_position(std::num::NonZeroUsize::new(9).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let checked9 = check_block_at(&blocks[8], pos9);
+                    handle
+                        .connect_blocks(checked9, Vec::new())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(handle.snapshot().tip().height(), 9);
+                    assert_ne!(handle.snapshot().indexes.blockfilter, Some(8));
+                };
+                let mut foreground_fut = std::pin::pin!(foreground_fut);
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    std::future::poll_fn(|cx| {
+                        if !foreground_done && foreground_fut.as_mut().poll(cx).is_ready() {
+                            foreground_done = true;
+                            return std::task::Poll::Ready(());
+                        }
+                        match run.as_mut().poll(cx) {
+                            std::task::Poll::Ready(Err(error)) => {
+                                panic!("index runner failed while paused: {error:?}")
+                            }
+                            std::task::Poll::Ready(Ok(never)) => match never {},
+                            std::task::Poll::Pending => std::task::Poll::Pending,
+                        }
+                    }),
+                )
+                .await
+                .expect("foreground commands must complete while index batch is paused");
+            }
+
+            {
+                let mut drain = std::pin::pin!(runner.drain());
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(drain.as_mut().poll(&mut cx).is_pending());
+                gate.release();
+                drain.await.unwrap();
+            }
+
+            assert_eq!(handle.snapshot().indexes.blockfilter, Some(8));
+            assert_eq!(handle.snapshot().indexes.txpos, Some(8));
+            assert_eq!(handle.snapshot().indexes.txid, Some(8));
+
+            runner.set_batch_pause_gate(None);
+            runner.run_all_to_height(config, 9).await;
+            assert_eq!(handle.snapshot().indexes.blockfilter, Some(9));
+            assert_eq!(handle.snapshot().indexes.txpos, Some(9));
+            assert_eq!(handle.snapshot().indexes.txid, Some(9));
+
+            owner.shutdown().await.unwrap();
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
