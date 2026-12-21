@@ -671,11 +671,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         )
     }
 
-    pub fn peer_manager(&self) -> &crate::peer_manager::PeerManager<G> {
+    #[cfg(test)]
+    fn peer_manager(&self) -> &crate::peer_manager::PeerManager<G> {
         &self.peer_manager
     }
 
-    pub fn connected_count(&self) -> usize {
+    #[cfg(test)]
+    fn connected_count(&self) -> usize {
         self.connected.len()
     }
 
@@ -749,7 +751,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
-    pub async fn drain_and_flush(&mut self) -> Result<(), ShutdownError> {
+    #[cfg(test)]
+    async fn drain_and_flush(&mut self) -> Result<(), ShutdownError> {
         self.abort_all_tasks();
         let flushed = self.drain_connect_and_flush().await;
         self.drain_background().await;
@@ -8042,7 +8045,7 @@ mod tests {
             let mut on_log = |event: &crate::logging::Event<'_>| {
                 match event {
                     crate::logging::Event::Stall { peer, stall }
-                        if stall.kind() == crate::net::StallKind::ChainSync =>
+                        if stall.kind() == crate::net_processing::StallKind::ChainSync =>
                     {
                         chain_sync_stalls.borrow_mut().push(peer.to_owned_addr());
                     }

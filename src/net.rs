@@ -39,7 +39,7 @@ const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
 pub use crate::addr_relay::ReceivedAddr;
 pub use crate::net_processing::HandshakeError as PeerHandshakeError;
-pub use crate::net_processing::{StallKind, StallWarning};
+pub use crate::net_processing::StallWarning;
 pub use crate::transport::Error as TransportError;
 pub use crate::transport::Transport;
 
@@ -952,7 +952,8 @@ impl PeerAddress {
         self.0.port()
     }
 
-    pub const fn socket_addr(self) -> Option<std::net::SocketAddr> {
+    #[cfg(test)]
+    pub(crate) const fn socket_addr(self) -> Option<std::net::SocketAddr> {
         self.0.socket_addr()
     }
 }

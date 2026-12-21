@@ -1023,11 +1023,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.mapper.group_net(addr)
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.new_table.entry_count() + self.tried_table.entry_count()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 

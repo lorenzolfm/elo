@@ -88,7 +88,8 @@ impl NetGroupManager {
         Self { asmap }
     }
 
-    pub fn embedded() -> Result<Self, crate::asmap::AsmapError> {
+    #[cfg(test)]
+    pub(crate) fn embedded() -> Result<Self, crate::asmap::AsmapError> {
         Ok(Self {
             asmap: Some(crate::asmap::Asmap::embedded()?),
         })
@@ -98,11 +99,13 @@ impl NetGroupManager {
         Self { asmap: None }
     }
 
-    pub const fn asmap(&self) -> Option<&crate::asmap::Asmap> {
+    #[cfg(test)]
+    const fn asmap(&self) -> Option<&crate::asmap::Asmap> {
         self.asmap.as_ref()
     }
 
-    pub fn mapped_asn(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn mapped_asn(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
         self.group(ip).asn()
     }
 

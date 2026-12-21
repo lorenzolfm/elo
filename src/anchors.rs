@@ -56,7 +56,8 @@ pub fn save(
     std::fs::File::open(dir)?.sync_all()
 }
 
-pub fn load(
+#[cfg(test)]
+pub(crate) fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
 ) -> std::io::Result<Vec<crate::net::PeerAddress>> {
@@ -78,7 +79,8 @@ enum Removal {
 }
 
 impl PendingRemoval {
-    pub fn commit(self) -> std::io::Result<()> {
+    #[cfg(test)]
+    fn commit(self) -> std::io::Result<()> {
         self.commit_with_outcome().map(|_| ())
     }
 

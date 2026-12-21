@@ -6409,7 +6409,7 @@ mod tests {
                 ping_time: None,
                 in_flight: vec![12],
                 stall: Some(crate::net::StallWarning::new(
-                    crate::net::StallKind::Block,
+                    crate::net_processing::StallKind::Block,
                     std::time::Duration::from_secs(75),
                 )),
             },

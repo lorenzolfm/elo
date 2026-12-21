@@ -257,7 +257,8 @@ impl StoredTransaction {
         crate::chain::hash_display(self.block_hash)
     }
 
-    pub fn txid_display(&self) -> impl std::fmt::Display {
+    #[cfg(test)]
+    fn txid_display(&self) -> impl std::fmt::Display {
         crate::chain::hash_display(self.txid)
     }
 }
@@ -1935,7 +1936,8 @@ pub(crate) fn open_consumers_with_heights(
 }
 
 impl IndexRunner {
-    pub async fn open_handle(
+    #[cfg(test)]
+    pub(crate) async fn open_handle(
         chain: crate::chain::ChainHandle,
         config: IndexConfig,
     ) -> Result<IndexRunner, IndexError> {
@@ -1976,7 +1978,8 @@ impl IndexRunner {
         }
     }
 
-    pub async fn with_block_filter_handle(
+    #[cfg(test)]
+    pub(crate) async fn with_block_filter_handle(
         chain: crate::chain::ChainHandle,
     ) -> Result<IndexRunner, IndexError> {
         IndexRunner::open_handle(
