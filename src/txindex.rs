@@ -60,10 +60,6 @@ const TXID_MANIFEST_CHUNK_HEADER_SIZE: usize = 16;
 const TXID_MANIFEST_CHUNK_DATA_MAX: usize =
     crate::grid::BLOCK_PAYLOAD_MAX - TXID_MANIFEST_CHUNK_HEADER_SIZE;
 
-const TXID_FILTER_HEADER_SIZE: usize = 16;
-
-const TXID_FILTER_ENCODED_SIZE_MAX: usize = TXID_FILTER_HEADER_SIZE + 24_000_000;
-
 pub(crate) const TXID_TABLE_KEYS_TARGET_DEFAULT: usize = 524_288;
 
 const TXID_TABLE_KEYS_MAX: usize = 1_048_576;
@@ -96,7 +92,6 @@ const _: () = {
     assert!(TXID_MANIFEST_INDEX_CHUNKS_MAX == 1636);
     assert!(TXID_MANIFEST_CHUNK_DATA_MAX == crate::grid::BLOCK_PAYLOAD_MAX - 16);
     assert!(TXID_MANIFEST_CHUNK_DATA_MAX == 65_456);
-    assert!(TXID_FILTER_ENCODED_SIZE_MAX == 24_000_016);
     assert!(TX_OFFSET_MIN == 81);
     assert!(TXID_LSM_LAST_LEVEL == 6);
 };
@@ -546,6 +541,20 @@ impl From<TxidCorruptReason> for TxidError {
     }
 }
 
+impl From<crate::utxo_forest::FilterGridReadError> for TxidError {
+    fn from(error: crate::utxo_forest::FilterGridReadError) -> TxidError {
+        match error {
+            crate::utxo_forest::FilterGridReadError::Grid(error) => TxidError::Grid(error),
+            crate::utxo_forest::FilterGridReadError::ChunkLength => {
+                TxidError::Corrupt(TxidCorruptReason::FilterChunkLength)
+            }
+            crate::utxo_forest::FilterGridReadError::Decode(error) => {
+                TxidError::Corrupt(TxidCorruptReason::FilterDecode(error))
+            }
+        }
+    }
+}
+
 fn encode_block_pointer(pointer: crate::grid::BlockPointer, out: &mut Vec<u8>) {
     pointer.address.get().encode(out);
     out.extend_from_slice(&pointer.checksum);
@@ -747,63 +756,6 @@ fn decode_index_block(bytes: &[u8]) -> Result<TxidIndexBlock, TxidCorruptReason>
     })
 }
 
-fn write_filter_to_grid<G: GridWriter>(
-    grid: &mut G,
-    filter: &crate::utxo_forest::BinaryFuse8,
-) -> Result<(u32, Vec<crate::grid::BlockPointer>), TxidError> {
-    let mut bytes = Vec::with_capacity(TXID_FILTER_HEADER_SIZE + filter.fingerprints_len());
-    filter.encode(&mut bytes);
-    assert!(bytes.len() >= TXID_FILTER_HEADER_SIZE);
-    assert!(bytes.len() <= TXID_FILTER_ENCODED_SIZE_MAX);
-    let filter_len = u32::try_from(bytes.len()).map_err(|_| TxidError::ManifestTooLarge)?;
-    let batch: Vec<(crate::grid::UserBlockKind, &[u8])> = bytes
-        .chunks(crate::grid::BLOCK_PAYLOAD_MAX)
-        .map(|chunk| (crate::grid::UserBlockKind::Filter, chunk))
-        .collect();
-    let pointers = grid.write_blocks(&batch)?;
-    assert_eq!(pointers.len(), batch.len());
-    Ok((filter_len, pointers))
-}
-
-fn read_filter_from_grid<G: GridReader>(
-    grid: &G,
-    filter_len: u32,
-    pointers: &[crate::grid::BlockPointer],
-) -> Result<crate::utxo_forest::BinaryFuse8, TxidError> {
-    let expected_len = u32_to_usize(filter_len);
-    if !(TXID_FILTER_HEADER_SIZE..=TXID_FILTER_ENCODED_SIZE_MAX).contains(&expected_len) {
-        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
-    }
-    let expected_chunks = expected_len.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
-    if pointers.len() != expected_chunks {
-        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
-    }
-    let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
-    for (batch_idx, batch) in pointers
-        .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
-        .enumerate()
-    {
-        let payloads = grid.read_blocks(batch, crate::grid::UserBlockKind::Filter)?;
-        assert_eq!(payloads.len(), batch.len());
-        for (offset, chunk) in payloads.into_iter().enumerate() {
-            let index = batch_idx * crate::grid::GRID_IO_BATCH_BLOCKS_MAX + offset;
-            let is_last = index + 1 == pointers.len();
-            if !is_last && chunk.len() != crate::grid::BLOCK_PAYLOAD_MAX {
-                return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
-            }
-            if is_last && chunk.is_empty() {
-                return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-    }
-    if bytes.len() != expected_len {
-        return Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength));
-    }
-    crate::utxo_forest::BinaryFuse8::decode(&bytes)
-        .map_err(|error| TxidError::Corrupt(TxidCorruptReason::FilterDecode(error)))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RawTxidTableStorage {
     SingleBlock {
@@ -964,12 +916,9 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorr
         && min_key.tx_num().get() <= max_tx_num
         && max_key.tx_num().get() >= min_tx_num
         && max_key.tx_num().get() <= max_tx_num;
-    let filter_len_usize = u32_to_usize(filter_len);
     let filter_block_count = u32_to_usize(filter_block_count_u32);
-    let valid_filter = (TXID_FILTER_HEADER_SIZE..=TXID_FILTER_ENCODED_SIZE_MAX)
-        .contains(&filter_len_usize)
-        && filter_block_count >= 1
-        && filter_block_count == filter_len_usize.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
+    let valid_filter =
+        crate::utxo_forest::is_valid_filter_grid_layout(filter_len, filter_block_count);
     if !valid_entries || !valid_keys || !valid_tx_nums || !valid_filter {
         return Err(TxidCorruptReason::ManifestTableMeta);
     }
@@ -1225,7 +1174,11 @@ fn load_manifest_from_grid<G: GridReader>(
             }
             prev_max = Some(raw.max_key);
             let storage = read_table_storage_from_grid(grid, &raw)?;
-            let filter = read_filter_from_grid(grid, raw.filter_len, &raw.filter_blocks)?;
+            let filter = crate::utxo_forest::read_filter_from_grid(
+                grid,
+                raw.filter_len,
+                &raw.filter_blocks,
+            )?;
             level_vec.push(std::sync::Arc::new(TxidTableMeta {
                 id: raw.id,
                 storage,
@@ -1280,7 +1233,7 @@ fn write_table_to_grid<G: GridWriter>(
     }
     let filter = crate::utxo_forest::BinaryFuse8::build(&prefix_hashes)?;
     drop(prefix_hashes);
-    let (filter_len, filter_blocks) = write_filter_to_grid(grid, &filter)?;
+    let (filter_len, filter_blocks) = crate::utxo_forest::write_filter_to_grid(grid, &filter)?;
     let min_key = *keys.first().expect("keys non-empty");
     let max_key = *keys.last().expect("keys non-empty");
     let entry_count = std::num::NonZeroU32::new(usize_to_u32(keys.len()))
@@ -2848,21 +2801,28 @@ mod tests {
         let mut grid = FakeGrid::new();
         let f_ptr = grid.put(crate::grid::UserBlockKind::Filter, vec![0u8; 20]);
         assert!(matches!(
-            read_filter_from_grid(&grid, 21, &[f_ptr]),
+            crate::utxo_forest::read_filter_from_grid(&grid, 21, &[f_ptr]).map_err(TxidError::from),
             Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
         ));
         assert!(matches!(
-            read_filter_from_grid(&grid, 15, &[f_ptr]),
+            crate::utxo_forest::read_filter_from_grid(&grid, 15, &[f_ptr]).map_err(TxidError::from),
             Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
         ));
+        assert_eq!(
+            crate::utxo_forest::read_filter_from_grid(&grid, 20, &[f_ptr]).map_err(TxidError::from),
+            Err(TxidError::Corrupt(TxidCorruptReason::FilterDecode(
+                crate::utxo_forest::FilterError::TrailingBytes
+            )))
+        );
 
         let big_filter_keys: Vec<u64> = (1..=60_000u64).collect();
         let big_filter = crate::utxo_forest::BinaryFuse8::build(&big_filter_keys).unwrap();
         let (big_filter_len, big_filter_blocks) =
-            write_filter_to_grid(&mut grid, &big_filter).unwrap();
+            crate::utxo_forest::write_filter_to_grid(&mut grid, &big_filter).unwrap();
         assert!(big_filter_blocks.len() >= 2);
         let decoded_big_filter =
-            read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks).unwrap();
+            crate::utxo_forest::read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks)
+                .unwrap();
         assert!(decoded_big_filter.contains(1));
         assert!(decoded_big_filter.contains(60_000));
         let orig_f0 = grid
@@ -2873,13 +2833,15 @@ mod tests {
             .clone();
         grid.replace_payload(big_filter_blocks[0], orig_f0[..orig_f0.len() - 1].to_vec());
         assert!(matches!(
-            read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks),
+            crate::utxo_forest::read_filter_from_grid(&grid, big_filter_len, &big_filter_blocks)
+                .map_err(TxidError::from),
             Err(TxidError::Corrupt(TxidCorruptReason::FilterChunkLength))
         ));
         grid.replace_payload(big_filter_blocks[0], orig_f0);
 
         let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
-        let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
+        let (filter_len, filter_blocks) =
+            crate::utxo_forest::write_filter_to_grid(&mut grid, &filter).unwrap();
         let single_meta = std::sync::Arc::new(TxidTableMeta {
             id: 0,
             storage: TxidTableStorage::SingleBlock { root: ptr1 },
@@ -3317,7 +3279,8 @@ mod tests {
             u64::from_le_bytes(40u64.to_be_bytes()),
         ];
         let tbl_filter = crate::utxo_forest::BinaryFuse8::build(&f_keys).unwrap();
-        let (tf_len, tf_blocks) = write_filter_to_grid(&mut grid, &tbl_filter).unwrap();
+        let (tf_len, tf_blocks) =
+            crate::utxo_forest::write_filter_to_grid(&mut grid, &tbl_filter).unwrap();
         let tbl_meta = TxidTableMeta {
             id: 7,
             storage: TxidTableStorage::Indexed {
@@ -3704,7 +3667,8 @@ mod tests {
         );
 
         let filter = crate::utxo_forest::BinaryFuse8::build(&[1u64, 2u64]).unwrap();
-        let (filter_len, filter_blocks) = write_filter_to_grid(&mut grid, &filter).unwrap();
+        let (filter_len, filter_blocks) =
+            crate::utxo_forest::write_filter_to_grid(&mut grid, &filter).unwrap();
         let meta = TxidTableMeta {
             id: 0,
             storage: TxidTableStorage::Indexed {
@@ -4084,8 +4048,12 @@ mod tests {
         let runs: Vec<_> = storage.block_writes().iter().map(|&(_, len)| len).collect();
         assert_eq!(runs, [2, 4, 4, 4, 1, 1]);
         let reader = grid.as_reader(&storage);
-        let filter =
-            read_filter_from_grid(&reader, table.filter_len, &table.filter_blocks).unwrap();
+        let filter = crate::utxo_forest::read_filter_from_grid(
+            &reader,
+            table.filter_len,
+            &table.filter_blocks,
+        )
+        .unwrap();
         assert_eq!(filter, table.filter);
         let (actual, blocks) = read_table_keys_and_blocks(&reader, &table).unwrap();
         assert_eq!(actual, keys);
@@ -4406,11 +4374,13 @@ mod tests {
 
         let filter_keys: Vec<u64> = (1..=300_000u64).collect();
         let big_filter = crate::utxo_forest::BinaryFuse8::build(&filter_keys).unwrap();
-        let (filter_len, filter_blocks) = write_filter_to_grid(&mut fake, &big_filter).unwrap();
+        let (filter_len, filter_blocks) =
+            crate::utxo_forest::write_filter_to_grid(&mut fake, &big_filter).unwrap();
         assert!(filter_blocks.len() > crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
 
         fake.clear_reads();
-        let decoded = read_filter_from_grid(&fake, filter_len, &filter_blocks).unwrap();
+        let decoded =
+            crate::utxo_forest::read_filter_from_grid(&fake, filter_len, &filter_blocks).unwrap();
         assert!(decoded.contains(1));
         assert!(decoded.contains(300_000));
         let filter_batches = fake.take_read_batches();
