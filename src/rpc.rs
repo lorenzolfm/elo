@@ -32,6 +32,12 @@ const BATCH_JOIN_OFFLOAD_BYTES: usize = 4 * 1024;
 
 const BATCH_RESPONSE_END: &str = "]\n";
 
+const EMPTY_BATCH_RESPONSE: &str = "[]\n";
+
+const _: () = assert!(BATCH_JOIN_OFFLOAD_BYTES <= BATCH_RESPONSE_BYTES_MAX);
+const _: () = assert!(EMPTY_BATCH_RESPONSE.len() <= BATCH_RESPONSE_BYTES_MAX);
+const _: () = assert!(BATCH_RESPONSE_END.len() < BATCH_RESPONSE_BYTES_MAX);
+
 const PEERS_COUNT_MAX: usize = 128;
 
 const VERSION_PART_DIGITS_MAX: usize = 9;
@@ -1099,66 +1105,53 @@ impl Server {
             }
         };
 
-        let (envelope, reply_info) = match request.reply {
-            ReplyMode::V2Notification => (None, None),
-            ReplyMode::V2 { id } => {
-                let id_json = id.to_json();
-                (
-                    Some(ReplyEnvelope::singleton(JsonRpcVersion::V2, id_json)),
-                    Some((JsonRpcVersion::V2, id)),
-                )
-            }
-            ReplyMode::V1 { id } => {
-                let id_json = id.to_json();
-                (
-                    Some(ReplyEnvelope::singleton(JsonRpcVersion::V1, id_json)),
-                    Some((JsonRpcVersion::V1, id)),
-                )
-            }
-        };
-        let result = self
-            .dispatch(
-                &request.method,
-                request.params,
-                &self.stop,
-                envelope,
-                usize::MAX,
-            )
-            .await;
-        match reply_info {
-            None => crate::http::Response::NoContent,
-            Some((JsonRpcVersion::V2, id)) => {
-                let body = match result {
-                    Ok(RpcResult::Encoded(encoded)) => encoded.into_string(),
-                    Ok(RpcResult::Value(value)) => {
-                        json_line(&reply_ok(JsonRpcVersion::V2, value, id))
+        let (version, id) = match request.reply {
+            ReplyMode::V2Notification => {
+                match self
+                    .dispatch(
+                        &request.method,
+                        request.params,
+                        &self.stop,
+                        ReplyTarget::Omit,
+                    )
+                    .await
+                {
+                    Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
+                        return crate::http::Response::NoContent;
                     }
-                    Err(DispatchError::Rpc(error)) => {
-                        json_line(&reply_error(JsonRpcVersion::V2, error, id))
+                    Ok(DispatchReply::Encoded(_)) => {
+                        unreachable!("notification never encodes a reply");
                     }
                     Err(DispatchError::ResponseTooLarge) => {
-                        unreachable!("singleton response has no byte limit")
+                        unreachable!("notification has no byte limit");
                     }
-                };
-                crate::http::Response::Ok {
-                    content_type: CONTENT_TYPE_JSON,
-                    body,
                 }
             }
-            Some((JsonRpcVersion::V1, id)) => match result {
-                Ok(RpcResult::Encoded(encoded)) => crate::http::Response::Ok {
-                    content_type: CONTENT_TYPE_JSON,
-                    body: encoded.into_string(),
-                },
-                Ok(RpcResult::Value(value)) => crate::http::Response::Ok {
-                    content_type: CONTENT_TYPE_JSON,
-                    body: json_line(&reply_ok(JsonRpcVersion::V1, value, id)),
-                },
-                Err(DispatchError::Rpc(error)) => legacy_error_response(error, id),
-                Err(DispatchError::ResponseTooLarge) => {
-                    unreachable!("singleton response has no byte limit")
-                }
+            ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+            ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+        };
+        let id_json =
+            crate::json::Encoded::from_value(&id, usize::MAX).expect("unlimited singleton id");
+        let envelope = ReplyEnvelope::singleton(version, id_json);
+        let target = ReplyTarget::Encode {
+            envelope: envelope.clone(),
+            bytes_max: usize::MAX,
+        };
+        match self
+            .dispatch(&request.method, request.params, &self.stop, target)
+            .await
+        {
+            Ok(DispatchReply::Encoded(encoded)) => crate::http::Response::Ok {
+                content_type: CONTENT_TYPE_JSON,
+                body: encoded.into_string(),
             },
+            Ok(DispatchReply::Omitted) => {
+                unreachable!("singleton reply cannot be omitted");
+            }
+            Err(DispatchError::Rpc(error)) => envelope.singleton_error_response(error),
+            Err(DispatchError::ResponseTooLarge) => {
+                unreachable!("singleton response has no byte limit");
+            }
         }
     }
 
@@ -1186,7 +1179,10 @@ impl Server {
             );
         };
         let body = match batch {
-            BatchOutput::Empty => String::from("[]\n"),
+            BatchOutput::Empty => {
+                assert!(!stop.get());
+                String::from(EMPTY_BATCH_RESPONSE)
+            }
             BatchOutput::NoContent => {
                 if stop.get() {
                     self.stop.set(true);
@@ -1194,13 +1190,13 @@ impl Server {
                 return crate::http::Response::NoContent;
             }
             BatchOutput::Parts { parts, total_bytes } => {
-                let joined = if total_bytes <= BATCH_JOIN_OFFLOAD_BYTES {
+                if total_bytes <= BATCH_JOIN_OFFLOAD_BYTES {
                     join_batch_parts(parts, total_bytes)
                 } else {
                     match tokio::task::spawn_blocking(move || join_batch_parts(parts, total_bytes))
                         .await
                     {
-                        Ok(joined) => joined,
+                        Ok(body) => body,
                         Err(_) => {
                             return legacy_error_response(
                                 RpcError::new(RPC_INTERNAL_ERROR, "Batch assembly failed"),
@@ -1208,18 +1204,10 @@ impl Server {
                             );
                         }
                     }
-                };
-                match joined {
-                    Ok(body) => body,
-                    Err(_) => {
-                        return legacy_error_response(
-                            RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
-                            crate::json::Value::Null,
-                        );
-                    }
                 }
             }
         };
+        assert!(body.len() <= response_bytes_max);
         if stop.get() {
             self.stop.set(true);
         }
@@ -1235,66 +1223,51 @@ impl Server {
         stop: &std::cell::Cell<bool>,
         item_bytes_max: Option<usize>,
     ) -> BatchReply {
-        let (reply_meta, envelope, dispatch_bytes_max) = match request.reply {
-            ReplyMode::V2Notification => (None, None, usize::MAX),
-            ReplyMode::V2 { id } => {
-                let Some(item_bytes_max) = item_bytes_max else {
-                    return BatchReply::TooLarge;
-                };
-                let id_json = id.to_json();
-                let envelope = ReplyEnvelope::batch(JsonRpcVersion::V2, id_json.clone());
-                (
-                    Some((JsonRpcVersion::V2, id, id_json)),
-                    Some(envelope),
-                    item_bytes_max,
-                )
-            }
-            ReplyMode::V1 { id } => {
-                let Some(item_bytes_max) = item_bytes_max else {
-                    return BatchReply::TooLarge;
-                };
-                let id_json = id.to_json();
-                let envelope = ReplyEnvelope::batch(JsonRpcVersion::V1, id_json.clone());
-                (
-                    Some((JsonRpcVersion::V1, id, id_json)),
-                    Some(envelope),
-                    item_bytes_max,
-                )
-            }
-        };
-        let result = self
-            .dispatch(
-                &request.method,
-                request.params,
-                stop,
-                envelope,
-                dispatch_bytes_max,
-            )
-            .await;
-        let Some((version, id, id_json)) = reply_meta else {
-            return BatchReply::Omitted;
-        };
-        let encoded = match result {
-            Ok(RpcResult::Encoded(encoded)) => encoded,
-            Ok(RpcResult::Value(value)) => {
-                let envelope = ReplyEnvelope::batch(version, id_json);
-                match envelope.encode_value(&value, dispatch_bytes_max) {
-                    Ok(encoded) => encoded,
-                    Err(_) => return BatchReply::TooLarge,
+        let (version, id) = match request.reply {
+            ReplyMode::V2Notification => {
+                match self
+                    .dispatch(&request.method, request.params, stop, ReplyTarget::Omit)
+                    .await
+                {
+                    Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
+                        return BatchReply::Omitted;
+                    }
+                    Ok(DispatchReply::Encoded(_)) => {
+                        unreachable!("notification never encodes a reply");
+                    }
+                    Err(DispatchError::ResponseTooLarge) => {
+                        unreachable!("notification has no byte limit");
+                    }
                 }
             }
-            Err(DispatchError::Rpc(error)) => {
-                match crate::json::Encoded::from_value(
-                    &reply_error(version, error, id),
-                    dispatch_bytes_max,
-                ) {
-                    Ok(encoded) => encoded,
-                    Err(_) => return BatchReply::TooLarge,
-                }
-            }
-            Err(DispatchError::ResponseTooLarge) => return BatchReply::TooLarge,
+            ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+            ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
         };
-        BatchReply::Encoded(encoded)
+        let Some(item_bytes_max) = item_bytes_max else {
+            return BatchReply::TooLarge;
+        };
+        let Ok(id_json) = crate::json::Encoded::from_value(&id, item_bytes_max) else {
+            return BatchReply::TooLarge;
+        };
+        let envelope = ReplyEnvelope::batch(version, id_json);
+        let target = ReplyTarget::Encode {
+            envelope: envelope.clone(),
+            bytes_max: item_bytes_max,
+        };
+        match self
+            .dispatch(&request.method, request.params, stop, target)
+            .await
+        {
+            Ok(DispatchReply::Encoded(encoded)) => BatchReply::Encoded(encoded),
+            Ok(DispatchReply::Omitted) => {
+                unreachable!("batch reply cannot be omitted");
+            }
+            Err(DispatchError::Rpc(error)) => match envelope.encode_error(error, item_bytes_max) {
+                Ok(encoded) => BatchReply::Encoded(encoded),
+                Err(ResponseTooLarge) => BatchReply::TooLarge,
+            },
+            Err(DispatchError::ResponseTooLarge) => BatchReply::TooLarge,
+        }
     }
 
     async fn collect_batch(
@@ -1302,12 +1275,11 @@ impl Server {
         items: Vec<crate::json::Value>,
         response_bytes_max: usize,
         stop: &std::cell::Cell<bool>,
-    ) -> Result<BatchOutput, std::fmt::Error> {
-        const EMPTY_BATCH: &str = "[]\n";
+    ) -> Result<BatchOutput, ResponseTooLarge> {
         assert!(items.len() <= BATCH_REQUESTS_MAX);
         if items.is_empty() {
-            if EMPTY_BATCH.len() > response_bytes_max {
-                return Err(std::fmt::Error);
+            if EMPTY_BATCH_RESPONSE.len() > response_bytes_max {
+                return Err(ResponseTooLarge);
             }
             return Ok(BatchOutput::Empty);
         }
@@ -1329,8 +1301,9 @@ impl Server {
                 if matches!(slot, BatchSlot::Vacant) {
                     assert_eq!(index, items_count - pending.len());
                     let item = pending.next().expect("index is within the batch");
-                    let item_bytes_max =
-                        response_bytes_max.checked_sub(used_bytes + 1 + BATCH_RESPONSE_END.len());
+                    let item_bytes_max = used_bytes
+                        .checked_add(1 + BATCH_RESPONSE_END.len())
+                        .and_then(|overhead| response_bytes_max.checked_sub(overhead));
                     *slot = match parse_batch_item(item) {
                         Ok(request) => BatchSlot::Running(Box::pin(self.execute_batch_request(
                             request,
@@ -1358,15 +1331,23 @@ impl Server {
                 match std::mem::replace(slot, BatchSlot::Vacant) {
                     BatchSlot::Ready(BatchReply::Omitted) => {}
                     BatchSlot::Ready(BatchReply::Encoded(encoded)) => {
-                        let next_used = used_bytes + 1 + encoded.len();
-                        if next_used + BATCH_RESPONSE_END.len() > response_bytes_max {
-                            return std::task::Poll::Ready(Err(std::fmt::Error));
+                        let Some(next_used) = used_bytes
+                            .checked_add(1)
+                            .and_then(|bytes| bytes.checked_add(encoded.len()))
+                        else {
+                            return std::task::Poll::Ready(Err(ResponseTooLarge));
+                        };
+                        let Some(total) = next_used.checked_add(BATCH_RESPONSE_END.len()) else {
+                            return std::task::Poll::Ready(Err(ResponseTooLarge));
+                        };
+                        if total > response_bytes_max {
+                            return std::task::Poll::Ready(Err(ResponseTooLarge));
                         }
                         used_bytes = next_used;
                         parts.push(encoded);
                     }
                     BatchSlot::Ready(BatchReply::TooLarge) => {
-                        return std::task::Poll::Ready(Err(std::fmt::Error));
+                        return std::task::Poll::Ready(Err(ResponseTooLarge));
                     }
                     BatchSlot::Vacant | BatchSlot::Running(_) => {
                         unreachable!("the head completed before serialization");
@@ -1391,10 +1372,11 @@ impl Server {
         if parts.is_empty() {
             return Ok(BatchOutput::NoContent);
         }
-        Ok(BatchOutput::Parts {
-            parts,
-            total_bytes: used_bytes + BATCH_RESPONSE_END.len(),
-        })
+        let total_bytes = used_bytes
+            .checked_add(BATCH_RESPONSE_END.len())
+            .expect("accepted batch parts fit within response_bytes_max");
+        assert!(total_bytes <= response_bytes_max);
+        Ok(BatchOutput::Parts { parts, total_bytes })
     }
 
     async fn dispatch(
@@ -1402,94 +1384,86 @@ impl Server {
         method: &str,
         params: Params,
         stop: &std::cell::Cell<bool>,
-        envelope: Option<ReplyEnvelope>,
-        bytes_max: usize,
-    ) -> Result<RpcResult, DispatchError> {
+        target: ReplyTarget,
+    ) -> Result<DispatchReply, DispatchError> {
         let Some(method) = RpcMethod::parse(method) else {
             return Err(RpcError::new(RPC_METHOD_NOT_FOUND, "Method not found").into());
         };
-        match method {
+        let value = match method {
             RpcMethod::GetBlockCount => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(crate::json::Value::unsigned(
-                    usize_to_u64(self.chain.snapshot().block_count()),
-                )))
+                crate::json::Value::unsigned(usize_to_u64(self.chain.snapshot().block_count()))
             }
             RpcMethod::GetBestBlockHash => {
                 require_no_params(params)?;
                 let hash =
                     crate::chain::hash_display(self.chain.snapshot().best_block_hash()).to_string();
-                Ok(RpcResult::Value(crate::json::Value::String(hash)))
+                crate::json::Value::String(hash)
             }
-            RpcMethod::GetBlock => self.get_block(params, envelope, bytes_max).await,
-            RpcMethod::GetBlockFilter => self.get_block_filter(params, envelope, bytes_max).await,
-            RpcMethod::GetBlockHash => self
-                .get_block_hash(params)
-                .await
-                .map(RpcResult::Value)
-                .map_err(Into::into),
-            RpcMethod::GetBlockHeader => self
-                .get_block_header(params)
-                .await
-                .map(RpcResult::Value)
-                .map_err(Into::into),
+            RpcMethod::GetBlock => return self.get_block(params, target).await,
+            RpcMethod::GetBlockFilter => return self.get_block_filter(params, target).await,
+            RpcMethod::GetBlockHash => self.get_block_hash(params).await?,
+            RpcMethod::GetBlockHeader => self.get_block_header(params).await?,
             RpcMethod::GetBlockchainInfo => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_blockchain_info()))
+                self.get_blockchain_info()
             }
             RpcMethod::GetChainTips => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_chain_tips()))
+                self.get_chain_tips()
             }
             RpcMethod::GetDifficulty => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_difficulty()))
+                self.get_difficulty()
             }
-            RpcMethod::GetIndexInfo => self
-                .get_index_info(params)
-                .map(RpcResult::Value)
-                .map_err(Into::into),
+            RpcMethod::GetIndexInfo => self.get_index_info(params)?,
             RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_network_info()))
+                self.get_network_info()
             }
             RpcMethod::GetConnectionCount => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_connection_count()))
+                self.get_connection_count()
             }
             RpcMethod::GetPeerInfo => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.get_peer_info()))
+                self.get_peer_info()
             }
             RpcMethod::GetRawTransaction => {
-                self.get_raw_transaction(params, envelope, bytes_max).await
+                return self.get_raw_transaction(params, target).await;
             }
             RpcMethod::Uptime => {
                 require_no_params(params)?;
-                Ok(RpcResult::Value(self.uptime()))
+                self.uptime()
             }
-            RpcMethod::Help => self.help(params).map(RpcResult::Value).map_err(Into::into),
+            RpcMethod::Help => self.help(params)?,
             RpcMethod::Stop => {
                 require_no_params(params)?;
                 stop.set(true);
-                Ok(RpcResult::Value(crate::json::Value::String(String::from(
-                    STOP_RESULT,
-                ))))
+                crate::json::Value::String(String::from(STOP_RESULT))
             }
+        };
+        match target {
+            ReplyTarget::Omit => Ok(DispatchReply::Omitted),
+            ReplyTarget::Encode {
+                envelope,
+                bytes_max,
+            } => Ok(DispatchReply::Encoded(
+                envelope.encode_value(&value, bytes_max)?,
+            )),
         }
     }
 
     async fn get_block(
         &self,
         params: Params,
-        envelope: Option<ReplyEnvelope>,
-        bytes_max: usize,
-    ) -> Result<RpcResult, DispatchError> {
+        target: ReplyTarget,
+    ) -> Result<DispatchReply, DispatchError> {
         let [hash_value, verbosity_value] = take_params(params, &GET_BLOCK_ARGS)?;
         let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Json)?;
         self.with_block(hash, move |plan| {
-            execute_get_block(plan, verbosity, envelope.as_ref(), bytes_max)
+            execute_get_block(plan, verbosity, &target)
         })
         .await
     }
@@ -1497,10 +1471,10 @@ impl Server {
     async fn with_block(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
-        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<crate::json::Encoded, DispatchError>
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
         + Send
         + 'static,
-    ) -> Result<RpcResult, DispatchError> {
+    ) -> Result<DispatchReply, DispatchError> {
         let permit = self
             .block_reads
             .clone()
@@ -1513,7 +1487,7 @@ impl Server {
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
-        let encoded = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _permit = permit;
             execute(plan)
         })
@@ -1522,8 +1496,7 @@ impl Server {
             DispatchError::Rpc(read_stored_block_error(
                 crate::chain::ReadStoredBlockError::ReadFailed,
             ))
-        })??;
-        Ok(RpcResult::Encoded(encoded))
+        })?
     }
 
     async fn get_block_hash(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -1703,9 +1676,8 @@ impl Server {
     async fn get_block_filter(
         &self,
         params: Params,
-        envelope: Option<ReplyEnvelope>,
-        bytes_max: usize,
-    ) -> Result<RpcResult, DispatchError> {
+        target: ReplyTarget,
+    ) -> Result<DispatchReply, DispatchError> {
         let [hash_value, filtertype_value] = take_params(params, &GET_BLOCK_FILTER_ARGS)?;
         let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
         let filtertype = optional_str_param(filtertype_value.as_ref())?.unwrap_or("basic");
@@ -1718,15 +1690,13 @@ impl Server {
             );
         }
         let read_slot = self.index_read_slot().await;
-        let encoded = self
-            .chain
+        self.chain
             .read_filter_by_hash(hash, read_slot, move |stored| {
-                encode_block_filter(stored, envelope.as_ref(), bytes_max)
+                encode_block_filter(stored, &target)
             })
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-            .map_err(index_error)??;
-        Ok(RpcResult::Encoded(encoded))
+            .map_err(index_error)?
     }
 
     async fn index_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
@@ -1742,9 +1712,8 @@ impl Server {
     async fn get_raw_transaction(
         &self,
         params: Params,
-        envelope: Option<ReplyEnvelope>,
-        bytes_max: usize,
-    ) -> Result<RpcResult, DispatchError> {
+        target: ReplyTarget,
+    ) -> Result<DispatchReply, DispatchError> {
         let [txid_value, verbosity_value, blockhash_value] =
             take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
         let txid = require_hash_param(txid_value.as_ref(), "txid")?;
@@ -1764,7 +1733,7 @@ impl Server {
         if let Some(blockhash) = blockhash {
             return self
                 .with_block(blockhash, move |plan| {
-                    execute_get_raw_transaction(plan, txid, verbosity, envelope.as_ref(), bytes_max)
+                    execute_get_raw_transaction(plan, txid, verbosity, &target)
                 })
                 .await;
         }
@@ -1777,15 +1746,13 @@ impl Server {
             .into());
         }
         let read_slot = self.index_read_slot().await;
-        let encoded = self
-            .chain
+        self.chain
             .read_indexed_transaction(txid, read_slot, move |indexed| {
-                encode_indexed_transaction(&indexed, verbosity, envelope.as_ref(), bytes_max)
+                encode_indexed_transaction(&indexed, verbosity, &target)
             })
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-            .map_err(index_error)??;
-        Ok(RpcResult::Encoded(encoded))
+            .map_err(index_error)?
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -2174,11 +2141,14 @@ fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::js
 
 fn encode_block_filter(
     stored: crate::index::StoredFilter,
-    envelope: Option<&ReplyEnvelope>,
-    bytes_max: usize,
-) -> Result<crate::json::Encoded, DispatchError> {
-    let Some(envelope) = envelope else {
-        return Ok(crate::json::Encoded::empty());
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
     };
     let value = crate::json::Value::Object(vec![
         (
@@ -2190,21 +2160,26 @@ fn encode_block_filter(
             crate::json::Value::String(stored.filter_header_display().to_string()),
         ),
     ]);
-    envelope.encode_value(&value, bytes_max)
+    Ok(DispatchReply::Encoded(
+        envelope.encode_value(&value, *bytes_max)?,
+    ))
 }
 
 fn encode_indexed_transaction(
     indexed: &crate::chain::IndexedTransaction,
     verbosity: Verbosity,
-    envelope: Option<&ReplyEnvelope>,
-    bytes_max: usize,
-) -> Result<crate::json::Encoded, DispatchError> {
-    let Some(envelope) = envelope else {
-        return Ok(crate::json::Encoded::empty());
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
     };
     let bytes = indexed.stored.bytes();
-    match verbosity {
-        Verbosity::Hex => envelope.encode_hex(bytes, bytes_max),
+    let encoded = match verbosity {
+        Verbosity::Hex => envelope.encode_hex(bytes, *bytes_max)?,
         Verbosity::Json => {
             let value = transaction_json(
                 &indexed.transaction,
@@ -2216,9 +2191,10 @@ fn encode_indexed_transaction(
                     confirmations: indexed.confirmations,
                 },
             );
-            envelope.encode_value(&value, bytes_max)
+            envelope.encode_value(&value, *bytes_max)?
         }
-    }
+    };
+    Ok(DispatchReply::Encoded(encoded))
 }
 
 fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
@@ -2497,9 +2473,8 @@ fn execute_get_raw_transaction_bytes(
     info: &crate::chain::HeaderInfo,
     txid: bitcoin_hashes::sha256d::Hash,
     verbosity: Verbosity,
-    envelope: Option<&ReplyEnvelope>,
-    bytes_max: usize,
-) -> Result<crate::json::Encoded, DispatchError> {
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
     let raw_tx = match crate::block::Block::find_raw_transaction(raw_block, txid) {
         Ok(Some(raw_tx)) => raw_tx,
         Ok(None) => {
@@ -2518,11 +2493,15 @@ fn execute_get_raw_transaction_bytes(
             return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
         }
     };
-    let Some(envelope) = envelope else {
-        return Ok(crate::json::Encoded::empty());
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
     };
-    match verbosity {
-        Verbosity::Hex => envelope.encode_hex(raw_tx, bytes_max),
+    let encoded = match verbosity {
+        Verbosity::Hex => envelope.encode_hex(raw_tx, *bytes_max)?,
         Verbosity::Json => {
             let mut tx_input = raw_tx;
             let tx = <crate::transaction::Transaction as crate::serialize::Decode>::decode(
@@ -2545,42 +2524,40 @@ fn execute_get_raw_transaction_bytes(
                     confirmations,
                 },
             );
-            envelope.encode_value(&value, bytes_max)
+            envelope.encode_value(&value, *bytes_max)?
         }
-    }
+    };
+    Ok(DispatchReply::Encoded(encoded))
 }
 
 fn execute_get_raw_transaction(
     plan: crate::chain::BlockReadPlan,
     txid: bitcoin_hashes::sha256d::Hash,
     verbosity: Verbosity,
-    envelope: Option<&ReplyEnvelope>,
-    bytes_max: usize,
-) -> Result<crate::json::Encoded, DispatchError> {
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
     let raw_block = plan.read_raw().map_err(read_stored_block_error)?;
-    execute_get_raw_transaction_bytes(
-        &raw_block,
-        &plan.info(),
-        txid,
-        verbosity,
-        envelope,
-        bytes_max,
-    )
+    execute_get_raw_transaction_bytes(&raw_block, &plan.info(), txid, verbosity, target)
 }
 
 fn execute_get_block(
     plan: crate::chain::BlockReadPlan,
     verbosity: Verbosity,
-    envelope: Option<&ReplyEnvelope>,
-    bytes_max: usize,
-) -> Result<crate::json::Encoded, DispatchError> {
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
     let raw = plan.read_raw().map_err(read_stored_block_error)?;
     match verbosity {
         Verbosity::Hex => {
-            let Some(envelope) = envelope else {
-                return Ok(crate::json::Encoded::empty());
+            let ReplyTarget::Encode {
+                envelope,
+                bytes_max,
+            } = target
+            else {
+                return Ok(DispatchReply::Omitted);
             };
-            return envelope.encode_hex(&raw, bytes_max);
+            return Ok(DispatchReply::Encoded(
+                envelope.encode_hex(&raw, *bytes_max)?,
+            ));
         }
         Verbosity::Json => {}
     }
@@ -2605,8 +2582,12 @@ fn execute_get_block(
             RpcError::new(RPC_INTERNAL_ERROR, "Block data transaction count mismatch").into(),
         );
     }
-    let Some(envelope) = envelope else {
-        return Ok(crate::json::Encoded::empty());
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
     };
 
     let stripped_size = block.size_without_witness();
@@ -2662,7 +2643,9 @@ fn execute_get_block(
     ));
     fields.push((String::from("tx"), txids));
     let value = crate::json::Value::Object(fields);
-    envelope.encode_value(&value, bytes_max)
+    Ok(DispatchReply::Encoded(
+        envelope.encode_value(&value, *bytes_max)?,
+    ))
 }
 
 fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
@@ -3102,57 +3085,113 @@ enum BatchOutput {
     },
 }
 
-fn join_batch_parts(
-    parts: Vec<crate::json::Encoded>,
-    total_bytes: usize,
-) -> Result<String, std::fmt::Error> {
-    let mut out = crate::json::Writer::with_capacity(total_bytes, total_bytes);
+fn join_batch_parts(parts: Vec<crate::json::Encoded>, total_bytes: usize) -> String {
+    assert!(!parts.is_empty());
+    assert!(parts.len() <= BATCH_REQUESTS_MAX);
+    assert!(total_bytes > BATCH_RESPONSE_END.len());
+    let mut out = crate::json::Writer::exact(total_bytes);
     for (index, part) in parts.into_iter().enumerate() {
-        out.write_char(if index == 0 { '[' } else { ',' })?;
-        part.write_to(&mut out)?;
+        out.write_char(if index == 0 { '[' } else { ',' })
+            .expect("batch separator fits exact total_bytes");
+        part.write_to(&mut out)
+            .expect("batch part fits exact total_bytes");
     }
-    out.write_str("]\n")?;
+    out.write_str(BATCH_RESPONSE_END)
+        .expect("batch end fits exact total_bytes");
     let body = out.into_string();
     assert_eq!(body.len(), total_bytes);
-    Ok(body)
+    assert_eq!(body.capacity(), total_bytes);
+    body
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplyFraming {
+    Singleton,
+    Batch,
+    #[cfg(test)]
+    RawResult,
 }
 
 #[derive(Clone)]
 struct ReplyEnvelope {
-    prefix: &'static str,
-    middle: &'static str,
-    id_json: String,
-    suffix: &'static str,
+    version: JsonRpcVersion,
+    framing: ReplyFraming,
+    id_json: std::sync::Arc<str>,
 }
 
 impl ReplyEnvelope {
-    fn singleton(version: JsonRpcVersion, id_json: String) -> Self {
-        let (prefix, middle) = reply_ok_parts(version);
+    fn singleton(version: JsonRpcVersion, id_json: crate::json::Encoded) -> Self {
+        let id_json = std::sync::Arc::<str>::from(id_json.into_string());
+        assert!(!id_json.is_empty());
         Self {
-            prefix,
-            middle,
+            version,
+            framing: ReplyFraming::Singleton,
             id_json,
-            suffix: "}\n",
         }
     }
 
-    fn batch(version: JsonRpcVersion, id_json: String) -> Self {
-        let (prefix, middle) = reply_ok_parts(version);
+    fn batch(version: JsonRpcVersion, id_json: crate::json::Encoded) -> Self {
+        let id_json = std::sync::Arc::<str>::from(id_json.into_string());
+        assert!(!id_json.is_empty());
         Self {
-            prefix,
-            middle,
+            version,
+            framing: ReplyFraming::Batch,
             id_json,
-            suffix: "}",
         }
     }
 
     #[cfg(test)]
     fn raw_result() -> Self {
         Self {
-            prefix: "",
-            middle: "",
-            id_json: String::new(),
-            suffix: "",
+            version: JsonRpcVersion::V2,
+            framing: ReplyFraming::RawResult,
+            id_json: std::sync::Arc::from(""),
+        }
+    }
+
+    fn ok_frame(&self) -> crate::json::ReplyFrame<'_> {
+        let (prefix, middle) = reply_ok_parts(self.version);
+        match self.framing {
+            ReplyFraming::Singleton => crate::json::ReplyFrame {
+                prefix,
+                middle,
+                id_json: &self.id_json,
+                suffix: "}\n",
+            },
+            ReplyFraming::Batch => crate::json::ReplyFrame {
+                prefix,
+                middle,
+                id_json: &self.id_json,
+                suffix: "}",
+            },
+            #[cfg(test)]
+            ReplyFraming::RawResult => crate::json::ReplyFrame {
+                prefix: "",
+                middle: "",
+                id_json: "",
+                suffix: "",
+            },
+        }
+    }
+
+    fn error_frame(&self) -> crate::json::ReplyFrame<'_> {
+        let prefix = match self.version {
+            JsonRpcVersion::V2 => r#"{"jsonrpc":"2.0","error":"#,
+            JsonRpcVersion::V1 => r#"{"result":null,"error":"#,
+        };
+        let suffix = match self.framing {
+            ReplyFraming::Singleton => "}\n",
+            ReplyFraming::Batch => "}",
+            #[cfg(test)]
+            ReplyFraming::RawResult => {
+                unreachable!("raw result framing does not encode errors")
+            }
+        };
+        crate::json::ReplyFrame {
+            prefix,
+            middle: r#","id":"#,
+            id_json: &self.id_json,
+            suffix,
         }
     }
 
@@ -3160,39 +3199,67 @@ impl ReplyEnvelope {
         &self,
         bytes: &[u8],
         bytes_max: usize,
-    ) -> Result<crate::json::Encoded, DispatchError> {
-        crate::json::Encoded::hex_reply(
-            self.prefix,
-            bytes,
-            self.middle,
-            &self.id_json,
-            self.suffix,
-            bytes_max,
-        )
-        .map_err(|_| DispatchError::ResponseTooLarge)
+    ) -> Result<crate::json::Encoded, ResponseTooLarge> {
+        crate::json::Encoded::hex_reply(self.ok_frame(), bytes, bytes_max)
+            .map_err(|_| ResponseTooLarge)
     }
 
     fn encode_value(
         &self,
         value: &crate::json::Value,
         bytes_max: usize,
-    ) -> Result<crate::json::Encoded, DispatchError> {
-        crate::json::Encoded::value_reply(
-            self.prefix,
-            value,
-            self.middle,
-            &self.id_json,
-            self.suffix,
-            bytes_max,
-        )
-        .map_err(|_| DispatchError::ResponseTooLarge)
+    ) -> Result<crate::json::Encoded, ResponseTooLarge> {
+        crate::json::Encoded::value_reply(self.ok_frame(), value, bytes_max)
+            .map_err(|_| ResponseTooLarge)
+    }
+
+    fn encode_error(
+        &self,
+        error: RpcError,
+        bytes_max: usize,
+    ) -> Result<crate::json::Encoded, ResponseTooLarge> {
+        let error_obj = error_object(error);
+        crate::json::Encoded::value_reply(self.error_frame(), &error_obj, bytes_max)
+            .map_err(|_| ResponseTooLarge)
+    }
+
+    fn singleton_error_response(&self, error: RpcError) -> crate::http::Response {
+        assert_eq!(self.framing, ReplyFraming::Singleton);
+        let code = error.code;
+        let body = self
+            .encode_error(error, usize::MAX)
+            .expect("unlimited singleton error reply")
+            .into_string();
+        match self.version {
+            JsonRpcVersion::V2 => crate::http::Response::Ok {
+                content_type: CONTENT_TYPE_JSON,
+                body,
+            },
+            JsonRpcVersion::V1 => crate::http::Response::JsonError {
+                status: legacy_error_status(code),
+                body,
+            },
+        }
     }
 }
 
-enum RpcResult {
-    Value(crate::json::Value),
+#[derive(Clone)]
+enum ReplyTarget {
+    Omit,
+    Encode {
+        envelope: ReplyEnvelope,
+        bytes_max: usize,
+    },
+}
+
+#[derive(Debug)]
+enum DispatchReply {
+    Omitted,
     Encoded(crate::json::Encoded),
 }
+
+#[derive(Debug)]
+struct ResponseTooLarge;
 
 #[derive(Debug)]
 enum DispatchError {
@@ -3206,6 +3273,12 @@ impl From<RpcError> for DispatchError {
     }
 }
 
+impl From<ResponseTooLarge> for DispatchError {
+    fn from(ResponseTooLarge: ResponseTooLarge) -> Self {
+        Self::ResponseTooLarge
+    }
+}
+
 fn reply_ok_parts(version: JsonRpcVersion) -> (&'static str, &'static str) {
     match version {
         JsonRpcVersion::V2 => (r#"{"jsonrpc":"2.0","result":"#, r#","id":"#),
@@ -3213,32 +3286,8 @@ fn reply_ok_parts(version: JsonRpcVersion) -> (&'static str, &'static str) {
     }
 }
 
-fn reply_ok(
-    version: JsonRpcVersion,
-    result: crate::json::Value,
-    id: crate::json::Value,
-) -> crate::json::Value {
-    let mut fields = Vec::with_capacity(4);
-    if version == JsonRpcVersion::V2 {
-        fields.push((
-            String::from("jsonrpc"),
-            crate::json::Value::String(String::from("2.0")),
-        ));
-    }
-    fields.push((String::from("result"), result));
-    if version == JsonRpcVersion::V1 {
-        fields.push((String::from("error"), crate::json::Value::Null));
-    }
-    fields.push((String::from("id"), id));
-    crate::json::Value::Object(fields)
-}
-
-fn reply_error(
-    version: JsonRpcVersion,
-    error: RpcError,
-    id: crate::json::Value,
-) -> crate::json::Value {
-    let error_obj = crate::json::Value::Object(vec![
+fn error_object(error: RpcError) -> crate::json::Value {
+    crate::json::Value::Object(vec![
         (
             String::from("code"),
             crate::json::Value::integer(error.code),
@@ -3247,7 +3296,15 @@ fn reply_error(
             String::from("message"),
             crate::json::Value::String(error.message),
         ),
-    ]);
+    ])
+}
+
+fn reply_error(
+    version: JsonRpcVersion,
+    error: RpcError,
+    id: crate::json::Value,
+) -> crate::json::Value {
+    let error_obj = error_object(error);
     let mut fields = Vec::with_capacity(4);
     if version == JsonRpcVersion::V2 {
         fields.push((
@@ -3269,12 +3326,16 @@ fn json_line(value: &crate::json::Value) -> String {
     text
 }
 
-fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http::Response {
-    let status = match error.code {
+fn legacy_error_status(code: i64) -> crate::http::ErrorStatus {
+    match code {
         RPC_INVALID_REQUEST => crate::http::ErrorStatus::BadRequest,
         RPC_METHOD_NOT_FOUND => crate::http::ErrorStatus::NotFound,
         _ => crate::http::ErrorStatus::InternalServerError,
-    };
+    }
+}
+
+fn legacy_error_response(error: RpcError, id: crate::json::Value) -> crate::http::Response {
+    let status = legacy_error_status(error.code);
     crate::http::Response::JsonError {
         status,
         body: json_line(&reply_error(JsonRpcVersion::V1, error, id)),
@@ -8609,7 +8670,10 @@ mod tests {
             prev_hash: Some(header.prev),
         };
 
-        let raw_envelope = super::ReplyEnvelope::raw_result();
+        let raw_target = super::ReplyTarget::Encode {
+            envelope: super::ReplyEnvelope::raw_result(),
+            bytes_max: usize::MAX,
+        };
         for tx in &txs {
             let txid = tx.txid();
             let mut expected_raw = Vec::new();
@@ -8618,30 +8682,36 @@ mod tests {
                 &mut expected_raw,
             );
 
-            let hex_encoded = super::execute_get_raw_transaction_bytes(
-                &raw_block,
-                &info,
-                txid,
-                super::Verbosity::Hex,
-                Some(&raw_envelope),
-                usize::MAX,
-            )
-            .unwrap();
+            let super::DispatchReply::Encoded(hex_encoded) =
+                super::execute_get_raw_transaction_bytes(
+                    &raw_block,
+                    &info,
+                    txid,
+                    super::Verbosity::Hex,
+                    &raw_target,
+                )
+                .unwrap()
+            else {
+                panic!("expected Encoded");
+            };
             let hex_val = crate::json::parse(hex_encoded.as_str().as_bytes()).unwrap();
             assert_eq!(
                 hex_val.as_str(),
                 Some(super::hex_lower(&expected_raw).as_str())
             );
 
-            let json_encoded = super::execute_get_raw_transaction_bytes(
-                &raw_block,
-                &info,
-                txid,
-                super::Verbosity::Json,
-                Some(&raw_envelope),
-                usize::MAX,
-            )
-            .unwrap();
+            let super::DispatchReply::Encoded(json_encoded) =
+                super::execute_get_raw_transaction_bytes(
+                    &raw_block,
+                    &info,
+                    txid,
+                    super::Verbosity::Json,
+                    &raw_target,
+                )
+                .unwrap()
+            else {
+                panic!("expected Encoded");
+            };
             let expected_json = super::transaction_json(
                 &crate::transaction::HashedTransaction::new(tx.clone()),
                 &expected_raw,
@@ -8671,8 +8741,7 @@ mod tests {
             &info,
             missing,
             super::Verbosity::Hex,
-            Some(&raw_envelope),
-            usize::MAX,
+            &raw_target,
         )
         .unwrap_err() else {
             panic!("expected RpcError");
@@ -8691,8 +8760,7 @@ mod tests {
             &info,
             missing,
             super::Verbosity::Hex,
-            Some(&raw_envelope),
-            usize::MAX,
+            &raw_target,
         )
         .unwrap_err() else {
             panic!("expected RpcError");
@@ -8707,8 +8775,7 @@ mod tests {
             &info,
             txs[0].txid(),
             super::Verbosity::Hex,
-            Some(&raw_envelope),
-            usize::MAX,
+            &raw_target,
         )
         .unwrap_err() else {
             panic!("expected RpcError");
@@ -8735,8 +8802,7 @@ mod tests {
                 &info,
                 missing,
                 super::Verbosity::Hex,
-                Some(&raw_envelope),
-                usize::MAX,
+                &raw_target,
             )
             .unwrap_err()
         else {
@@ -8763,8 +8829,7 @@ mod tests {
             &info,
             missing,
             super::Verbosity::Hex,
-            Some(&raw_envelope),
-            usize::MAX,
+            &raw_target,
         )
         .unwrap_err() else {
             panic!("expected RpcError");
@@ -9210,6 +9275,60 @@ mod tests {
                     ..
                 }
             ));
+
+            let oversized_id = "x".repeat(128);
+            let oversized_id_batch =
+                format!(r#"[{{"id":"{oversized_id}","method":"getblockcount"}}]"#);
+            assert!(matches!(
+                server
+                    .handle_batch_with_limit(parse_array(&oversized_id_batch), 64)
+                    .await,
+                crate::http::Response::JsonError {
+                    status: crate::http::ErrorStatus::BadRequest,
+                    ..
+                }
+            ));
+
+            let v1_err_req = r#"{"id":"err1","method":"unknownmethod"}"#;
+            assert_eq!(
+                server.handle_singleton(parse_object(v1_err_req)).await,
+                crate::http::Response::JsonError {
+                    status: crate::http::ErrorStatus::NotFound,
+                    body: String::from(
+                        "{\"result\":null,\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":\"err1\"}\n"
+                    ),
+                }
+            );
+            let v2_err_req = r#"{"jsonrpc":"2.0","id":9,"method":"unknownmethod"}"#;
+            assert_eq!(
+                server.handle_singleton(parse_object(v2_err_req)).await,
+                crate::http::Response::Ok {
+                    content_type: super::CONTENT_TYPE_JSON,
+                    body: String::from(
+                        "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"},\"id\":9}\n"
+                    ),
+                }
+            );
+
+            let max_limit_req = format!("[{v1_err_req},{v2_err_req}]");
+            let crate::http::Response::Ok {
+                body: max_limit_body,
+                ..
+            } = server
+                .handle_batch_with_limit(parse_array(&max_limit_req), usize::MAX)
+                .await
+            else {
+                panic!("expected Ok batch with usize::MAX limit");
+            };
+            assert_eq!(
+                max_limit_body,
+                concat!(
+                    "[",
+                    r#"{"result":null,"error":{"code":-32601,"message":"Method not found"},"id":"err1"},"#,
+                    r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":9}"#,
+                    "]\n"
+                )
+            );
         });
     }
 
@@ -9408,7 +9527,7 @@ mod tests {
             let super::BatchOutput::Parts { parts, total_bytes } = batch else {
                 panic!("expected batch parts");
             };
-            let body = super::join_batch_parts(parts, total_bytes).unwrap();
+            let body = super::join_batch_parts(parts, total_bytes);
             let parsed = crate::json::parse(body.as_bytes()).unwrap();
             let crate::json::Value::Array(ref replies) = parsed else {
                 panic!("expected batch replies");
