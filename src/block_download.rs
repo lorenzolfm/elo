@@ -182,6 +182,7 @@ struct WindowStall {
 pub(crate) struct BlockDownloader {
     window: Option<DownloadWindow>,
     stalling_timeout: std::time::Duration,
+    connect_paused: bool,
 }
 
 impl Default for BlockDownloader {
@@ -201,11 +202,17 @@ impl BlockDownloader {
         BlockDownloader {
             window: None,
             stalling_timeout: BLOCK_STALLING_TIMEOUT_DEFAULT,
+            connect_paused: false,
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.window = None;
+        self.connect_paused = false;
+    }
+
+    pub(crate) fn is_connect_paused(&self) -> bool {
+        self.connect_paused
     }
 
     #[cfg_attr(false, mutants::skip)]
@@ -222,10 +229,15 @@ impl BlockDownloader {
         assert_eq!(window.base_height.get(), connected_height + 1);
         assert!(!window.slots.is_empty());
         assert!(window.slots.len() <= crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
-        assert!(!matches!(
-            window.slots.front(),
-            Some(WindowSlot::Buffered { .. })
-        ));
+        if self.connect_paused {
+            assert_eq!(window.connecting_len, 0);
+            assert_eq!(window.connecting_bytes, 0);
+        } else {
+            assert!(!matches!(
+                window.slots.front(),
+                Some(WindowSlot::Buffered { .. })
+            ));
+        }
         assert!(!matches!(window.slots.back(), Some(WindowSlot::Unassigned)));
 
         #[cfg(any(debug_assertions, test))]
@@ -692,6 +704,38 @@ impl BlockDownloader {
         self.trim_window();
         let next_batch = self.take_buffered_connect_batch(new_connected_height);
         (batch, next_batch)
+    }
+
+    pub(crate) fn finish_connect_success_paused(
+        &mut self,
+        first_connected: crate::utxo::ConnectedBlock,
+        rest_connected: Vec<crate::utxo::ConnectedBlock>,
+        new_connected_height: usize,
+        tip_height: usize,
+    ) -> ConnectedBatch {
+        let batch = self.drain_connected(
+            first_connected,
+            rest_connected,
+            new_connected_height,
+            tip_height,
+        );
+        assert!(
+            self.window
+                .as_ref()
+                .is_some_and(|window| window.connecting_len == 0)
+        );
+        self.trim_window();
+        self.connect_paused = true;
+        self.assert_invariants(new_connected_height);
+        batch
+    }
+
+    pub(crate) fn resume_connect_batch(
+        &mut self,
+        connected_height: usize,
+    ) -> Option<PendingConnectBatch> {
+        self.connect_paused = false;
+        self.take_buffered_connect_batch(connected_height)
     }
 
     pub(crate) fn finish_connect_oldest_invalid(
