@@ -4410,7 +4410,7 @@ impl ChainInner {
 
                 let prefetched = if let Some(reader) = self.store.utxo_grid_reader() {
                     self.utxo.prefetch_block(
-                        Some(crate::utxo::PrefetchSource::SectorReader(reader)),
+                        Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
                         block,
                         bip30_check,
                     )
@@ -4419,7 +4419,7 @@ impl ChainInner {
                     let storage = guard
                         .as_deref()
                         .map(crate::storage::HeaderStore::storage)
-                        .map(crate::utxo::PrefetchSource::Storage);
+                        .map(crate::utxo_forest::PrefetchSource::Storage);
                     self.utxo.prefetch_block(storage, block, bip30_check)
                 };
                 let prefetched = match prefetched {
@@ -13057,78 +13057,30 @@ mod tests {
         );
     }
 
-    #[derive(Debug)]
+    type ReleaseUtxoRead = std::sync::mpsc::SyncSender<()>;
+    const UTXO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[derive(Debug, Default)]
     struct BlockingUtxoGate {
-        armed: std::sync::atomic::AtomicBool,
-        intercepted_reads: std::sync::atomic::AtomicUsize,
-        timed_out: std::sync::atomic::AtomicBool,
-        state: std::sync::Mutex<(bool, bool)>,
-        cv: std::sync::Condvar,
+        pending: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ReleaseUtxoRead>>>,
+        reader_requests: std::sync::atomic::AtomicUsize,
     }
 
     impl BlockingUtxoGate {
-        fn new() -> Self {
-            Self {
-                armed: std::sync::atomic::AtomicBool::new(false),
-                intercepted_reads: std::sync::atomic::AtomicUsize::new(0),
-                timed_out: std::sync::atomic::AtomicBool::new(false),
-                state: std::sync::Mutex::new((false, false)),
-                cv: std::sync::Condvar::new(),
-            }
-        }
-
-        fn arm(&self) {
-            let mut state = self.state.lock().unwrap();
-            *state = (false, false);
-            self.intercepted_reads
-                .store(0, std::sync::atomic::Ordering::SeqCst);
-            self.timed_out
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-
-        fn disarm(&self) {
-            self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
-            let mut state = self.state.lock().unwrap();
-            state.1 = true;
-            self.cv.notify_all();
+        fn arm(&self) -> std::sync::mpsc::Receiver<ReleaseUtxoRead> {
+            let (entered, wait) = std::sync::mpsc::sync_channel(1);
+            assert!(self.pending.lock().unwrap().replace(entered).is_none());
+            wait
         }
 
         fn on_read(&self) {
-            if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
+            let entered = self.pending.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let (release, wait) = std::sync::mpsc::sync_channel(1);
+                entered.send(release).unwrap();
+                wait.recv_timeout(UTXO_READ_TIMEOUT)
+                    .expect("UTXO read was never released");
             }
-            self.intercepted_reads
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            let mut state = self.state.lock().unwrap();
-            if state.1 {
-                return;
-            }
-            state.0 = true;
-            self.cv.notify_all();
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout_while(state, std::time::Duration::from_secs(5), |s| !s.1)
-                .unwrap();
-            if timeout.timed_out() && !guard.1 {
-                self.timed_out
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-
-        fn wait_until_entered(&self) -> bool {
-            let state = self.state.lock().unwrap();
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout_while(state, std::time::Duration::from_secs(5), |s| !s.0)
-                .unwrap();
-            !timeout.timed_out() && guard.0
-        }
-
-        fn release(&self) {
-            let mut state = self.state.lock().unwrap();
-            state.1 = true;
-            self.cv.notify_all();
         }
     }
 
@@ -13180,6 +13132,9 @@ mod tests {
             }
             match file {
                 crate::storage::FileId::UtxoGrid => {
+                    self.gate
+                        .reader_requests
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Some(std::sync::Arc::new(BlockingUtxoSectorReader {
                         inner: self.inner.clone(),
                         gate: std::sync::Arc::clone(&self.gate),
@@ -13382,7 +13337,7 @@ mod tests {
         blocks.push(multi_spend_block);
         let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
 
-        let gate = std::sync::Arc::new(BlockingUtxoGate::new());
+        let gate = std::sync::Arc::new(BlockingUtxoGate::default());
         let blocking_storage = BlockingUtxoSectorStorage {
             inner: crate::storage::test_support::SharedSimStorage::new(
                 crate::storage::test_support::SimDisk::new(),
@@ -13401,7 +13356,11 @@ mod tests {
         let shared_store = chain.shared_store().unwrap();
         {
             let _held = super::lock_header_store(&shared_store);
-            assert!(shared_store.utxo_grid_reader().is_some());
+            let store = std::sync::Arc::clone(&shared_store);
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let lookup = std::thread::spawn(move || send.send(store.utxo_grid_reader()).unwrap());
+            assert!(receive.recv_timeout(UTXO_READ_TIMEOUT).unwrap().is_some());
+            lookup.join().unwrap();
         }
 
         extend_all(&mut chain, &headers);
@@ -13413,45 +13372,23 @@ mod tests {
 
         for (height, block) in [(102usize, &blocks[101]), (103usize, &blocks[102])] {
             let checked = decode_checked(&chain, height, block);
-            gate.arm();
-            let bg_gate = std::sync::Arc::clone(&gate);
-            let bg_store = std::sync::Arc::clone(&shared_store);
-            let handle = std::thread::spawn(move || {
-                let entered = bg_gate.wait_until_entered();
-                if !entered {
-                    bg_gate.release();
-                    return (false, false, 0usize);
-                }
-                let acquired_immediately = match bg_store.store.try_lock() {
-                    Ok(guard) => {
-                        let stored_height = guard.blocks_height();
-                        drop(guard);
-                        (true, stored_height)
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => (false, 0),
-                    Err(std::sync::TryLockError::Poisoned(error)) => {
-                        panic!("header store poisoned: {error}");
-                    }
-                };
-                bg_gate.release();
-                (true, acquired_immediately.0, acquired_immediately.1)
+            let entered = gate.arm();
+            let store = std::sync::Arc::clone(&shared_store);
+            let observer = std::thread::spawn(move || {
+                let release = entered
+                    .recv_timeout(UTXO_READ_TIMEOUT)
+                    .expect("expected a UTXO grid read");
+                let height = store.store.try_lock().map(|guard| guard.blocks_height());
+                release.send(()).unwrap();
+                height.expect("HeaderStore locked during UTXO prefetch")
             });
-
             chain.connect_blocks(&checked, &[]).unwrap();
-            gate.disarm();
-            let (entered, acquired_immediately, stored_height) = handle.join().unwrap();
-            assert!(entered, "expected UTXO grid sector read at height {height}");
-            assert!(
-                acquired_immediately,
-                "HeaderStore mutex was held during UTXO prefetch at height {height}"
+            assert_eq!(observer.join().unwrap(), 101);
+            assert_eq!(
+                gate.reader_requests
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
             );
-            assert_eq!(stored_height, 101);
-            assert!(
-                gate.intercepted_reads
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                    >= 1
-            );
-            assert!(!gate.timed_out.load(std::sync::atomic::Ordering::SeqCst));
         }
         let reader_snapshot = chain.inner.borrow().snapshot();
 
@@ -13459,7 +13396,7 @@ mod tests {
             inner: crate::storage::test_support::SharedSimStorage::new(
                 crate::storage::test_support::SimDisk::new(),
             ),
-            gate: std::sync::Arc::new(BlockingUtxoGate::new()),
+            gate: std::sync::Arc::new(BlockingUtxoGate::default()),
             provide_sector_reader: false,
         };
         let mut fallback_chain = super::Chain::open_with_storage_work_min(
@@ -13503,7 +13440,7 @@ mod tests {
 
         let posix_dir =
             std::env::temp_dir().join(format!("elo-utxo-prefetch-off-lock-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&posix_dir);
+        std::fs::create_dir(&posix_dir).unwrap();
         let posix_storage = crate::storage::PosixStorage::open(&posix_dir).unwrap();
         let mut posix_chain = super::Chain::open_with_storage_work_min(
             network,
@@ -13544,6 +13481,6 @@ mod tests {
             posix_snapshot.utxo().coins_count()
         );
         drop(posix_chain);
-        let _ = std::fs::remove_dir_all(&posix_dir);
+        std::fs::remove_dir_all(&posix_dir).unwrap();
     }
 }

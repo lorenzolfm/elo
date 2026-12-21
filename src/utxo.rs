@@ -1,4 +1,5 @@
 use crate::serialize::{Decode, Encode};
+use crate::utxo_forest::PrefetchSource;
 
 pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
 
@@ -1188,23 +1189,15 @@ impl UtxoSet {
         assert_eq!(position.height().get(), self.height() + 1);
         assert_eq!(block.header().prev, self.best_block());
         let coins = match (&self.backend, source) {
-            (CoinBackend::Forest { forest, .. }, Some(PrefetchSource::SectorReader(reader))) => {
+            (CoinBackend::Forest { forest, .. }, Some(source)) => {
                 let keys = collect_prefetch_outpoints(block, forest, bip30_check);
                 Some(
                     forest
-                        .prefetch_with_sector_reader(
-                            reader,
+                        .prefetch_from_source(
+                            source,
                             &keys,
                             crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
                         )
-                        .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
-                )
-            }
-            (CoinBackend::Forest { forest, .. }, Some(PrefetchSource::Storage(storage))) => {
-                let keys = collect_prefetch_outpoints(block, forest, bip30_check);
-                Some(
-                    forest
-                        .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
                         .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
                 )
             }
@@ -1925,11 +1918,6 @@ impl<'a> OverlayBase<'a> {
             crate::utxo_forest::NurseryLookup::Coin(_)
         )
     }
-}
-
-pub(crate) enum PrefetchSource<'a> {
-    Storage(&'a dyn crate::storage::Storage),
-    SectorReader(std::sync::Arc<dyn crate::storage::SectorReader>),
 }
 
 pub(crate) struct PrefetchedBlock<'block> {
