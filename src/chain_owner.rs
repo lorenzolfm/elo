@@ -249,8 +249,7 @@ enum ChainCommand {
         >,
     },
     PlanIndexBatch {
-        consumers: Vec<crate::index::ConsumerState>,
-        batch_max: usize,
+        request: crate::index::IndexPlanRequest,
         reply: tokio::sync::oneshot::Sender<
             Result<Option<crate::index::PlannedBatch>, crate::index::IndexError>,
         >,
@@ -917,19 +916,16 @@ impl ChainHandle {
 
     pub(crate) async fn start_plan_index_batch(
         &self,
-        consumers: Vec<crate::index::ConsumerState>,
-        batch_max: usize,
+        request: crate::index::IndexPlanRequest,
     ) -> Result<crate::index::IndexPlanReply, ChainCallError> {
-        self.start_call(|reply| ChainCommand::PlanIndexBatch {
-            consumers,
-            batch_max,
-            reply,
-        })
-        .await
+        self.start_call(|reply| ChainCommand::PlanIndexBatch { request, reply })
+            .await
     }
 
-    pub(crate) async fn publish_snapshot(&self) -> Result<(), ChainCallError> {
-        self.call(|reply| ChainCommand::PublishSnapshot { reply })
+    pub(crate) async fn start_publish_snapshot(
+        &self,
+    ) -> Result<tokio::sync::oneshot::Receiver<()>, ChainCallError> {
+        self.start_call(|reply| ChainCommand::PublishSnapshot { reply })
             .await
     }
 
@@ -1320,13 +1316,12 @@ fn owner_loop(
                     });
                 let _ = reply.send(result);
             }
-            ChainCommand::PlanIndexBatch {
-                consumers,
-                batch_max,
-                reply,
-            } => {
-                let result =
-                    crate::index::prepare_shared_batch_on_inner(&inner, &consumers, batch_max);
+            ChainCommand::PlanIndexBatch { request, reply } => {
+                let result = crate::index::prepare_shared_batch_on_inner(
+                    &inner,
+                    request.consumers(),
+                    request.batch_max(),
+                );
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
@@ -2498,32 +2493,39 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         handle.tx = tx;
         block_on(async {
-            let first = handle.start_plan_index_batch(Vec::new(), 1).await.unwrap();
-            let mut send = std::pin::pin!(handle.start_plan_index_batch(Vec::new(), 2));
+            let state = crate::index::ConsumerState {
+                name: crate::index::IndexName::BlockFilter,
+                committed_tip: None,
+            };
+            let first = handle
+                .start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 1))
+                .await
+                .unwrap();
+            let mut send = std::pin::pin!(
+                handle.start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 2),)
+            );
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(send.as_mut().poll(&mut cx).is_pending());
-            let Some(super::ChainCommand::PlanIndexBatch {
-                reply, batch_max, ..
-            }) = rx.recv().await
+            let Some(super::ChainCommand::PlanIndexBatch { request, reply }) = rx.recv().await
             else {
                 panic!("expected initial queued index batch");
             };
-            assert_eq!(batch_max, 1);
+            assert_eq!(request.batch_max(), 1);
             assert!(reply.send(Ok(None)).is_ok());
             assert!(first.await.unwrap().unwrap().is_none());
             let batch = send.await.unwrap();
-            let Some(super::ChainCommand::PlanIndexBatch {
-                reply, batch_max, ..
-            }) = rx.recv().await
+            let Some(super::ChainCommand::PlanIndexBatch { request, reply }) = rx.recv().await
             else {
                 panic!("expected a batch once queue capacity is available");
             };
-            assert_eq!(batch_max, 2);
+            assert_eq!(request.batch_max(), 2);
             assert!(reply.send(Ok(None)).is_ok());
             assert!(batch.await.unwrap().unwrap().is_none());
             drop(rx);
             assert!(matches!(
-                handle.start_plan_index_batch(Vec::new(), 1).await,
+                handle
+                    .start_plan_index_batch(crate::index::IndexPlanRequest::new(vec![state], 1))
+                    .await,
                 Err(super::ChainCallError::Closed)
             ));
             owner.shutdown().await.unwrap();
