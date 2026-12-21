@@ -71,8 +71,10 @@ Options:
       Mutually exclusive with --asmap and --no-asmap.
   --proxy <ip:port>
       Connect through a SOCKS5 proxy for all outbound connections.
+      Also accepts localhost:<port> (127.0.0.1:<port> without DNS).
   --onion <ip:port>
       Connect to Tor v3 (.onion) peers through a SOCKS5 proxy.
+      Also accepts localhost:<port> (127.0.0.1:<port> without DNS).
   --onlynet <ipv4|ipv6|onion>
       Only connect to peers on the specified network. Repeatable.
       Using only 'onion' requires --proxy or --onion, and a fresh node needs
@@ -92,6 +94,7 @@ Options:
       Print version information and exit.
 
 For --metrics and --rpc, localhost:<port> binds 127.0.0.1:<port>.
+For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
 Options may appear before or after the network argument. Use -- to end option parsing.
@@ -99,12 +102,14 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, v1, script-threads, asmap, no-asmap, peer, connect).
-Use a single-line or multi-line string array for peer or connect, up to 8
-targets per section. An empty peer array clears inherited targets. A connect
-array must have at least one target. CLI flags override the active network
-section, then global settings, then built-in defaults. Each peer or connect
-setting replaces the entire list and selects the corresponding mode.
+metrics, rpc, rpc-cookie, v1, script-threads, asmap, no-asmap, proxy, onion,
+onlynet, peer, connect). Set no-asmap = false to restore the embedded ASMap
+(the TOML equivalent of --embedded-asmap). Use a single-line or multi-line
+string array for onlynet (non-empty, distinct ipv4, ipv6, or onion values) and
+for peer or connect (up to 8 targets per section). An empty peer array clears
+inherited targets. A connect array must have at least one target. CLI flags
+override the active network section, then global settings, then built-in
+defaults. Each onlynet, peer, or connect setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -857,7 +862,7 @@ impl std::fmt::Display for ParseError {
             ),
             ParseError::InvalidProxyAddress { flag, value } => write!(
                 f,
-                "invalid proxy address '{value}' for '{flag}' (expected <ip>:<port>)"
+                "invalid proxy address '{value}' for '{flag}' (expected <ip>:<port> or localhost:<port>)"
             ),
             ParseError::InvalidOnlyNet(value) => write!(
                 f,
@@ -1080,16 +1085,13 @@ fn parse_proxy_address(
     flag: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::net::SocketAddr, ParseError> {
-    let parsed: Option<std::net::SocketAddr> = value
+    value
         .to_str()
-        .and_then(|text| text.parse().ok())
-        .filter(|addr: &std::net::SocketAddr| {
-            addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
-        });
-    parsed.ok_or_else(|| ParseError::InvalidProxyAddress {
-        flag,
-        value: value.to_string_lossy().into_owned(),
-    })
+        .and_then(elo::config::proxy_address)
+        .ok_or_else(|| ParseError::InvalidProxyAddress {
+            flag,
+            value: value.to_string_lossy().into_owned(),
+        })
 }
 
 fn parse_onlynet(
@@ -1598,6 +1600,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 AsmapConfig::File(path) => AsmapOption::File(path.into()),
             })
         });
+        proxy = proxy.or_else(|| section.proxy.map(|entry| entry.value));
+        onion = onion.or_else(|| section.onion.map(|entry| entry.value));
+        onlynet = onlynet.or_else(|| section.onlynet.map(|entry| entry.value));
         config_peers = section.peers.map(|entry| (config, entry));
     }
 
@@ -3410,6 +3415,37 @@ mod tests {
         assert!(!only_ipv4.proxy.onlynet.ipv6);
         assert!(!only_ipv4.proxy.onlynet.onion);
 
+        let localhost_proxy = parse_options(&[
+            "--proxy",
+            "localhost:9050",
+            "--onion",
+            "LOCALHOST:9150",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            localhost_proxy.proxy.proxy,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            localhost_proxy.proxy.onion,
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150)))
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "localhost:0", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("localhost:0"),
+            })
+        );
+        assert_eq!(
+            parse_options(&["--proxy", "9050", "mainnet"]),
+            Err(super::ParseError::InvalidProxyAddress {
+                flag: "--proxy",
+                value: String::from("9050"),
+            })
+        );
+
         let ipv4_and_onion_no_proxy =
             parse_options(&["--onlynet", "ipv4", "--onlynet", "onion", "mainnet"]).unwrap();
         assert!(ipv4_and_onion_no_proxy.proxy.onlynet.ipv4);
@@ -3610,6 +3646,88 @@ mod tests {
             &[],
             0
         ));
+    }
+
+    #[test]
+    fn conf_proxy_onion_and_onlynet_merge_with_cli_overrides() {
+        let dir = temp_dir("proxy-conf-merge");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+proxy = \"localhost:9050\"
+onion = \"127.0.0.1:9150\"
+onlynet = [\"ipv4\", \"ipv6\"]
+
+[main]
+proxy = \"LOCALHOST:9051\"
+onlynet = [\"onion\"]
+
+[regtest]
+connect = [\"127.0.0.1:18444\"]
+",
+        )
+        .unwrap();
+
+        let conf_str = conf_path.to_str().unwrap();
+
+        let main_opts = parse_options(&["--conf", conf_str, "mainnet"]).unwrap();
+        assert_eq!(
+            main_opts.proxy,
+            elo::net::ProxyConfig {
+                proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9051))),
+                onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150))),
+                onlynet: elo::net::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: false,
+                    onion: true,
+                },
+            }
+        );
+
+        let regtest_opts = parse_options(&["--conf", conf_str, "regtest"]).unwrap();
+        assert_eq!(
+            regtest_opts.proxy,
+            elo::net::ProxyConfig {
+                proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
+                onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150))),
+                onlynet: elo::net::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: true,
+                    onion: false,
+                },
+            }
+        );
+
+        let cli_override = parse_options(&[
+            "--conf",
+            conf_str,
+            "--proxy",
+            "localhost:9250",
+            "--onion",
+            "[::1]:9350",
+            "--onlynet",
+            "ipv4",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli_override.proxy,
+            elo::net::ProxyConfig {
+                proxy: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9250))),
+                onion: Some(std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::LOCALHOST,
+                    9350
+                ))),
+                onlynet: elo::net::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: false,
+                    onion: false,
+                },
+            }
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

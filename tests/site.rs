@@ -684,6 +684,14 @@ fn site_config_keys_match_help() {
         assert!(keys.remove(key), "unknown or repeated config key {key}");
     }
     assert!(keys.is_empty(), "missing config keys {keys:?}");
+    assert!(
+        html.contains("<code>no-asmap = false</code>"),
+        "site/index.html does not document no-asmap = false"
+    );
+    assert!(
+        html.contains("<code>localhost:&lt;port&gt;</code>"),
+        "site/index.html does not document localhost:<port> proxy syntax"
+    );
 }
 
 #[test]
