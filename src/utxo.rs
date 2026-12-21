@@ -1,4 +1,5 @@
 use crate::serialize::{Decode, Encode};
+use crate::utxo_forest::PrefetchSource;
 
 pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
 
@@ -1179,7 +1180,7 @@ impl UtxoSet {
 
     pub(crate) fn prefetch_block<'block>(
         &self,
-        storage: Option<&dyn crate::storage::Storage>,
+        source: Option<PrefetchSource<'_>>,
         block: &'block crate::block::CheckedBlock,
         bip30_check: Bip30Check,
     ) -> Result<PrefetchedBlock<'block>, ConnectError> {
@@ -1187,12 +1188,16 @@ impl UtxoSet {
         assert_eq!(position.network(), self.network);
         assert_eq!(position.height().get(), self.height() + 1);
         assert_eq!(block.header().prev, self.best_block());
-        let coins = match (&self.backend, storage) {
-            (CoinBackend::Forest { forest, .. }, Some(storage)) => {
+        let coins = match (&self.backend, source) {
+            (CoinBackend::Forest { forest, .. }, Some(source)) => {
                 let keys = collect_prefetch_outpoints(block, forest, bip30_check);
                 Some(
                     forest
-                        .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                        .prefetch_from_source(
+                            source,
+                            &keys,
+                            crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                        )
                         .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
                 )
             }
@@ -1216,7 +1221,8 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlockUndo, ConnectError> {
-        let prefetched = self.prefetch_block(storage, block, bip30_check)?;
+        let prefetched =
+            self.prefetch_block(storage.map(PrefetchSource::Storage), block, bip30_check)?;
         let mut session = script_pool.begin_session();
         let prepared = self.prepare_block(&prefetched, ancestor_median_time_past, &mut session)?;
         session.finish().map_err(|failure| {
