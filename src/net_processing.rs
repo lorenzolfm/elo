@@ -2340,9 +2340,11 @@ impl SyncedState {
         nonce: u64,
     ) -> Result<SyncedLocalTick, PeerError> {
         let synced = matches!(self.sync, PostSyncState::Synced);
-        if matches!(self.sync, PostSyncState::Due(_))
-            || self.chain_sync.needs_locator(now, tip, synced)
-        {
+        if matches!(self.sync, PostSyncState::Due(_)) {
+            return Ok(SyncedLocalTick::NeedsChain(self));
+        }
+        let chain_tick = self.chain_sync.tick(now, tip, synced);
+        if matches!(chain_tick, Ok((_, true, _))) {
             return Ok(SyncedLocalTick::NeedsChain(self));
         }
         let SyncedState {
@@ -2352,7 +2354,7 @@ impl SyncedState {
             work_min,
             salt,
             branch_tip,
-            chain_sync,
+            chain_sync: _,
         } = self;
         let mut stalls = StallWarnings::default();
         let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
@@ -2360,7 +2362,7 @@ impl SyncedState {
         if let Some(stall) = ping_stall {
             stalls.push(stall);
         }
-        let (chain_sync, ask, chain_sync_stall) = chain_sync.tick(now, tip, synced)?;
+        let (chain_sync, ask, chain_sync_stall) = chain_tick?;
         assert!(!ask);
         if let Some(stall) = chain_sync_stall {
             stalls.push(stall);
@@ -3187,23 +3189,6 @@ impl ChainSync {
                 Some(now.duration_since(since))
             }
             ChainSyncTimer::Off | ChainSyncTimer::Behind(_) => None,
-        }
-    }
-
-    fn needs_locator(&self, now: std::time::Instant, tip: crate::chain::Tip, synced: bool) -> bool {
-        if !synced {
-            return false;
-        }
-        let behind = tip.height() > 0 && self.best.is_none_or(|best| best.work < tip.work());
-        if !behind {
-            return false;
-        }
-        match self.timer {
-            ChainSyncTimer::Behind(since) | ChainSyncTimer::BehindWarned(since) => {
-                assert!(since <= now);
-                now >= since + CHAIN_SYNC_TIMEOUT
-            }
-            ChainSyncTimer::Off | ChainSyncTimer::Asked { .. } => false,
         }
     }
 

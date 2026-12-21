@@ -16,7 +16,11 @@ const _: () = assert!(RECONNECT_WAIT_MIN.as_secs() <= RECONNECT_WAIT_MAX.as_secs
 const _: () = assert!(MANAGER_TICK_ACTIVE.as_secs() > 0);
 const _: () = assert!(MANAGER_TICK_ACTIVE.as_secs() <= MANAGER_TICK_IDLE.as_secs());
 const _: () = assert!(DEFERRED_PEER_MESSAGES_MAX >= 1);
-const _: () = assert!(DEFERRED_CHAIN_WORK_MAX >= DEFERRED_PEER_MESSAGES_MAX);
+const _: () = {
+    let peers = crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX;
+    let messages = peers * crate::net::PEER_INBOX_MESSAGES_MAX;
+    assert!(DEFERRED_CHAIN_WORK_MAX - messages == peers);
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconnectBackoff {
@@ -11545,10 +11549,30 @@ mod tests {
                 assert!(handle_node.has_deferred_locator_tick(syncing_id));
                 assert_eq!(handle_node.deferred_chain_work.len(), 2);
             }
+            let mut block_inv = vec![1];
+            block_inv.extend_from_slice(&2u32.to_le_bytes());
+            block_inv.extend_from_slice(invalid_b5.header.hash().as_ref());
+            for (message, queued) in [
+                (test_message(crate::protocol::INV, &block_inv), 0),
+                (test_message(crate::protocol::HEADERS, &[0]), 1),
+                (test_message(crate::protocol::INV, &[0]), 1),
+                (test_message(crate::protocol::INV, &block_inv), 2),
+            ] {
+                handle_node
+                    .handle_peer_message_with_permit(syncing_id, message, None, &mut on_log)
+                    .await
+                    .unwrap();
+                assert_eq!(handle_node.deferred_message_count(syncing_id), queued);
+                assert_eq!(handle_node.deferred_chain_work.len(), 2 + queued);
+            }
             step_handle_node_until(&mut handle_node, deadline, |n| {
                 !n.connected.contains_key(&id_evil3)
             })
             .await;
+            assert!(matches!(
+                &handle_node.connected[&syncing_id].sync,
+                super::PeerSync::Synced(state) if !state.is_synced()
+            ));
             assert!(handle_node.connected[&syncing_id].meta.wake.is_some());
             assert!(handle_node.deferred_chain_work.is_empty());
             assert_eq!(handle_node.synced_connected_height, 3);
