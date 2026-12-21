@@ -25,7 +25,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "aarch64-darwin"
       ];
 
       perSystem = {
@@ -226,12 +225,12 @@
               description = "A Bitcoin node daemon";
               homepage = "https://github.com/lorenzolfm/elo";
               mainProgram = "elo";
-              platforms = pkgs.lib.platforms.unix;
+              platforms = pkgs.lib.platforms.linux;
             };
           });
 
-        portableGates = {
-          inherit elo;
+        prGates = {
+          inherit elo elo-image;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
             // {
@@ -244,7 +243,6 @@
               src = testSrc;
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
-              __darwinAllowLocalNetworking = true;
               preCheck = ''
                 threads="$(nproc)"
                 if (( ''${NIX_BUILD_CORES:-0} > 0 && NIX_BUILD_CORES < threads )); then
@@ -288,7 +286,11 @@
           elo-ci-lint = let
             sources = pkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = pkgs.lib.fileset.unions [./.github/workflows ./.githooks ./ci/smoke-site.sh];
+              fileset = pkgs.lib.fileset.unions [
+                ./.github/workflows
+                ./.githooks
+                (pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./ci)
+              ];
             };
           in
             pkgs.runCommand "elo-ci-lint" {
@@ -302,7 +304,7 @@
               mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
               wait $!
               (( ''${#hook_files[@]} > 0 ))
-              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/smoke-site.sh
+              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
               touch "$out"
             '';
 
@@ -1003,7 +1005,6 @@
               cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
             };
             nativeBuildInputs = [pkgs.cargo-fuzz];
-            __darwinAllowLocalNetworking = true;
             buildPhaseCargoCommand = ''
               cargo fmt --manifest-path fuzz/Cargo.toml --check
               RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
@@ -1223,33 +1224,35 @@
           };
         };
 
-        prGates =
-          portableGates
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-image;
+        checks =
+          prGates
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            elo-image-smoke = pkgs.callPackage ./ci/image.nix {
+              inherit bitcoind;
+              image = elo-image;
+              revision = inputs.self.rev or "dirty";
+            };
+            elo-site = pkgs.callPackage ./ci/site.nix {};
           };
+
+        prPackages =
+          prGates
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+            deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks prPackages;};
+          };
+
+        batchPackages = {
+          inherit elo-fuzz elo-fuzz-image elo-mutants-image;
+        };
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;
           overlays = [(import rust-overlay)];
         };
 
-        checks =
-          prGates
-          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            inherit elo-fuzz elo-fuzz-image elo-mutants-image;
-            elo-site = pkgs.callPackage ./ci/site.nix {};
-          };
+        inherit checks;
 
-        packages =
-          prGates
-          // {
-            default = elo;
-            inherit elo-fuzz;
-          }
-          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-            inherit elo-fuzz-image elo-mutants-image;
-          };
+        packages = prPackages // batchPackages // {default = elo;};
 
         apps.default = {
           type = "app";

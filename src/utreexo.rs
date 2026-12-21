@@ -1004,7 +1004,7 @@ impl UndoRecorder {
     }
 }
 
-trait ForestReadBackend {
+pub(crate) trait ForestReadBackend {
     type Error: From<Error>;
 
     fn num_leaves(&self) -> u64;
@@ -1013,24 +1013,32 @@ trait ForestReadBackend {
     fn invariant_violation(&self) -> Self::Error;
 }
 
-trait ForestWriteBackend: ForestReadBackend {
+pub(crate) trait ForestWriteBackend: ForestReadBackend {
     fn set_coord(&mut self, row: u8, col: u64, value: Option<Hash>) -> Result<(), Self::Error>;
     fn append_slot(&mut self, row: u8, value: Option<Hash>) -> Result<(), Self::Error>;
     fn live_leaves_count(&self) -> u64;
     fn set_live_leaves_count(&mut self, count: u64);
     fn set_num_leaves(&mut self, count: u64);
-    fn on_leaf_deleted(&mut self, _hash: Hash) -> Result<(), Self::Error> {
+    fn prepare_adds(&mut self, _expected_num_leaves: u64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_leaf_deleted(&mut self, _hash: Hash, _row: u8, _col: u64) -> Result<(), Self::Error> {
         Ok(())
     }
     fn on_leaf_added(&mut self, _hash: Hash, _row: u8, _col: u64) -> Result<(), Self::Error> {
         Ok(())
     }
-    fn on_leaf_moved(&mut self, _hash: Hash, _row: u8, _col: u64) -> Result<(), Self::Error> {
+    fn on_leaf_moved(
+        &mut self,
+        _hash: Hash,
+        _from: (u8, u64),
+        _to: (u8, u64),
+    ) -> Result<(), Self::Error> {
         Ok(())
     }
 }
 
-fn is_leaf_coord<B: ForestReadBackend>(
+pub(crate) fn is_leaf_coord<B: ForestReadBackend>(
     backend: &mut B,
     row: u8,
     col: u64,
@@ -1069,7 +1077,7 @@ fn validate_leaf_targets<B: ForestReadBackend>(
     Ok(coords)
 }
 
-fn collect_stump_roots<B: ForestReadBackend>(
+pub(crate) fn collect_stump_roots<B: ForestReadBackend>(
     backend: &mut B,
 ) -> Result<Vec<Option<Hash>>, B::Error> {
     let num_leaves = backend.num_leaves();
@@ -1088,7 +1096,7 @@ fn collect_stump_roots<B: ForestReadBackend>(
     Ok(roots)
 }
 
-fn prove_with_limits<B: ForestReadBackend>(
+pub(crate) fn prove_with_limits<B: ForestReadBackend>(
     backend: &mut B,
     targets: &[u64],
     targets_max: usize,
@@ -1192,7 +1200,7 @@ fn promote_subtree<B: ForestWriteBackend>(
             backend.set_coord(current_row, from_col, None)?;
             backend.set_coord(current_row + 1, to_col, Some(hash))?;
             if is_leaf {
-                backend.on_leaf_moved(hash, current_row + 1, to_col)?;
+                backend.on_leaf_moved(hash, (current_row, from_col), (current_row + 1, to_col))?;
             }
         }
         if next_moves.is_empty() {
@@ -1203,7 +1211,7 @@ fn promote_subtree<B: ForestWriteBackend>(
     Ok(())
 }
 
-fn modify_forest<B: ForestWriteBackend>(
+pub(crate) fn modify_forest<B: ForestWriteBackend>(
     backend: &mut B,
     adds: &[Hash],
     deletes: &[u64],
@@ -1217,7 +1225,7 @@ fn modify_forest<B: ForestWriteBackend>(
         let Some(hash) = backend.get_coord(row, col)? else {
             return Err(backend.invariant_violation());
         };
-        backend.on_leaf_deleted(hash)?;
+        backend.on_leaf_deleted(hash, row, col)?;
         dels_by_row[usize::from(row)].push(col);
     }
     let mut modified_by_row: Vec<std::collections::BTreeSet<u64>> =
@@ -1282,6 +1290,10 @@ fn modify_forest<B: ForestWriteBackend>(
         return Err(backend.invariant_violation());
     };
     backend.set_live_leaves_count(remaining_live);
+
+    if !adds.is_empty() {
+        backend.prepare_adds(expected_num_leaves)?;
+    }
 
     for &leaf in adds {
         let num_leaves = backend.num_leaves();
@@ -3843,7 +3855,7 @@ impl<S: crate::storage::Storage> ForestWriteBackend for StagedApply<'_, S> {
         self.num_leaves = count;
     }
 
-    fn on_leaf_deleted(&mut self, hash: Hash) -> Result<(), GridForestError> {
+    fn on_leaf_deleted(&mut self, hash: Hash, _row: u8, _col: u64) -> Result<(), GridForestError> {
         self.leaves.insert(hash, None);
         Ok(())
     }
@@ -3857,7 +3869,12 @@ impl<S: crate::storage::Storage> ForestWriteBackend for StagedApply<'_, S> {
         Ok(())
     }
 
-    fn on_leaf_moved(&mut self, hash: Hash, row: u8, col: u64) -> Result<(), GridForestError> {
+    fn on_leaf_moved(
+        &mut self,
+        hash: Hash,
+        _from: (u8, u64),
+        (row, col): (u8, u64),
+    ) -> Result<(), GridForestError> {
         self.leaves
             .insert(hash, Some(coord_to_stable_pos(row, col)));
         Ok(())

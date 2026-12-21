@@ -30,6 +30,16 @@ const ENTRY_BYTES: usize = allocation_bytes(size_of::<Entry>())
 
 const SPEND_BYTES: usize = TREE_SPREAD * size_of::<(crate::transaction::OutPoint, TxId)>();
 
+const CHECKED_ARC_BYTES: usize = allocation_bytes(
+    crate::transaction::ARC_HEADER_BYTES
+        + size_of::<[crate::transaction::CheckedRegularTransaction; 1]>(),
+);
+
+const _: () = assert!(
+    crate::transaction::ARC_HEADER_BYTES
+        .is_multiple_of(align_of::<[crate::transaction::CheckedRegularTransaction; 1]>())
+);
+
 const _: () = assert!(POST_CHANGE_COST == 375_000);
 const _: () = assert!(EXPIRY_SECS == 1_209_600);
 const _: () = assert!(HALF_LIFE_SECS == 43_200);
@@ -85,7 +95,7 @@ pub(crate) enum InvalidTransaction {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct UnconfirmedTransaction {
-    checked: crate::transaction::CheckedRegularTransaction,
+    checked: std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]>,
     wtxid: Hash,
     weight: usize,
 }
@@ -108,18 +118,25 @@ impl UnconfirmedTransaction {
             .into_checked_regular(&mut std::collections::HashSet::new())
             .map_err(InvalidTransaction::Transaction)?;
         Ok(UnconfirmedTransaction {
-            checked,
+            checked: std::sync::Arc::new([checked]),
             wtxid,
             weight,
         })
     }
 
     pub(crate) fn checked(&self) -> &crate::transaction::CheckedRegularTransaction {
-        &self.checked
+        let [checked] = &*self.checked;
+        checked
+    }
+
+    pub(crate) fn checked_arc(
+        &self,
+    ) -> std::sync::Arc<[crate::transaction::CheckedRegularTransaction; 1]> {
+        std::sync::Arc::clone(&self.checked)
     }
 
     pub(crate) fn txid(&self) -> Hash {
-        self.checked.txid()
+        self.checked().txid()
     }
 
     pub(crate) fn wtxid(&self) -> Hash {
@@ -127,13 +144,18 @@ impl UnconfirmedTransaction {
     }
 
     fn inputs(&self) -> impl Iterator<Item = crate::transaction::OutPoint> {
-        self.checked
+        self.checked()
             .inputs()
             .map(|input| input.previous_output().outpoint())
     }
 
     fn heap_bytes(&self) -> usize {
-        self.checked.allocations().map(allocation_bytes).sum()
+        CHECKED_ARC_BYTES
+            + self
+                .checked()
+                .allocations()
+                .map(allocation_bytes)
+                .sum::<usize>()
     }
 }
 
@@ -396,6 +418,13 @@ impl Stats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnconfirmedCoin {
+    Found(crate::transaction::SpendableOutput),
+    Missing,
+    NotInMempool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Coin {
     Unconfirmed(crate::transaction::SpendableOutput),
     Confirmed(crate::utxo_forest::ForestCoin),
@@ -456,6 +485,28 @@ impl Mempool {
         self.entries.by_id.get(&id).map(Box::as_ref)
     }
 
+    pub(crate) fn unconfirmed_coin(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> UnconfirmedCoin {
+        let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
+        let Some(entry) = self.get(txid) else {
+            return UnconfirmedCoin::NotInMempool;
+        };
+        let output = usize::try_from(vout)
+            .ok()
+            .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
+        match output {
+            Some(crate::transaction::CheckedOutput::Spendable(output)) => {
+                UnconfirmedCoin::Found(output.clone())
+            }
+            Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => {
+                UnconfirmedCoin::Missing
+            }
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn coin<E>(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -463,19 +514,11 @@ impl Mempool {
             crate::transaction::NonNullOutPoint,
         ) -> Result<Option<crate::utxo_forest::ForestCoin>, E>,
     ) -> Result<Option<Coin>, E> {
-        let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
-        let Some(entry) = self.get(txid) else {
-            return Ok(confirmed(outpoint)?.map(Coin::Confirmed));
-        };
-        let output = usize::try_from(vout)
-            .ok()
-            .and_then(|vout| entry.transaction.checked.outputs().iter().nth(vout));
-        Ok(match output {
-            Some(crate::transaction::CheckedOutput::Spendable(output)) => {
-                Some(Coin::Unconfirmed(output.clone()))
-            }
-            Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => None,
-        })
+        match self.unconfirmed_coin(outpoint) {
+            UnconfirmedCoin::Found(output) => Ok(Some(Coin::Unconfirmed(output))),
+            UnconfirmedCoin::Missing => Ok(None),
+            UnconfirmedCoin::NotInMempool => Ok(confirmed(outpoint)?.map(Coin::Confirmed)),
+        }
     }
 
     pub(crate) fn min_fee_rate(&self, now: u64) -> u64 {
@@ -737,7 +780,7 @@ pub(crate) mod support {
                 })
                 .collect();
             let inputs: usize = by_id()
-                .map(|(_, entry)| entry.transaction.checked.inputs_count().get())
+                .map(|(_, entry)| entry.transaction.checked().inputs_count().get())
                 .sum();
             let heap_bytes: usize = by_id()
                 .map(|(_, entry)| entry.transaction.heap_bytes())
@@ -1765,9 +1808,19 @@ mod tests {
         assert!(graph.add_transaction([0; 32], feerate).is_ok());
         assert_eq!(
             pool.bytes(),
-            super::ENTRY_BYTES + 3 * super::SPEND_BYTES + heap + graph.main_memory_bytes()
+            super::ENTRY_BYTES
+                + 3 * super::SPEND_BYTES
+                + super::CHECKED_ARC_BYTES
+                + heap
+                + graph.main_memory_bytes()
         );
         assert_eq!(super::SPEND_BYTES, 3 * 48);
+        assert_eq!(
+            super::CHECKED_ARC_BYTES,
+            super::allocation_bytes(
+                16 + size_of::<crate::transaction::CheckedRegularTransaction>()
+            )
+        );
         assert_eq!(
             super::ENTRY_BYTES,
             super::allocation_bytes(size_of::<super::Entry>()) + 3 * (16 + 40 + 40 + 16)

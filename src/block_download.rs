@@ -240,79 +240,82 @@ impl BlockDownloader {
         }
         assert!(!matches!(window.slots.back(), Some(WindowSlot::Unassigned)));
 
-        let mut seen_buffered_count = 0_usize;
-        let mut seen_buffered_bytes = 0_usize;
-        let mut seen_in_flight = 0_usize;
-        let mut seen_connecting_count = 0_usize;
-        let mut seen_connecting_bytes = 0_usize;
-        for (offset, slot) in window.slots.iter().enumerate() {
-            let expected_height = window.base_height.get() + offset;
-            match slot {
-                WindowSlot::Unassigned => {
-                    assert!(offset >= window.connecting_len);
-                }
-                WindowSlot::InFlight { position, peer } => {
-                    assert!(offset >= window.connecting_len);
-                    assert_eq!(position.height().get(), expected_height);
-                    seen_in_flight += 1;
-                    let entry = window
-                        .peers
-                        .get(peer)
-                        .expect("in-flight slot peer must be tracked");
-                    assert!(entry.positions.contains(position));
-                }
-                WindowSlot::Validating { position, .. } => {
-                    assert!(offset >= window.connecting_len);
-                    assert_eq!(position.height().get(), expected_height);
-                }
-                WindowSlot::Buffered { block, bytes, .. } => {
-                    assert!(offset >= window.connecting_len);
-                    assert_eq!(block.position().height().get(), expected_height);
-                    assert_eq!(*bytes, block.buffered_bytes());
-                    seen_buffered_count += 1;
-                    seen_buffered_bytes += *bytes;
-                }
-                WindowSlot::Connecting {
-                    position, bytes, ..
-                } => {
-                    assert!(offset < window.connecting_len);
-                    assert_eq!(position.height().get(), expected_height);
-                    seen_connecting_count += 1;
-                    seen_connecting_bytes += *bytes;
-                }
-            }
-        }
-        assert_eq!(seen_buffered_count, window.buffered_count);
-        assert_eq!(seen_buffered_bytes, window.buffered_bytes);
-        assert_eq!(seen_connecting_count, window.connecting_len);
-        assert_eq!(seen_connecting_bytes, window.connecting_bytes);
-
-        let mut peer_in_flight_sum = 0_usize;
-        for (&peer_id, entry) in &window.peers {
-            assert!(!entry.positions.is_empty());
-            assert!(entry.positions.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
-            let mut prev_height = 0_usize;
-            for position in &entry.positions {
-                let height = position.height().get();
-                assert!(height > prev_height);
-                prev_height = height;
-                let offset = height
-                    .checked_sub(window.base_height.get())
-                    .expect("peer in-flight height at or above base");
-                match window.slots.get(offset) {
-                    Some(WindowSlot::InFlight {
-                        position: slot_pos,
-                        peer: slot_peer,
-                    }) => {
-                        assert_eq!(slot_pos, position);
-                        assert_eq!(*slot_peer, peer_id);
+        #[cfg(any(debug_assertions, test))]
+        {
+            let mut seen_buffered_count = 0_usize;
+            let mut seen_buffered_bytes = 0_usize;
+            let mut seen_in_flight = 0_usize;
+            let mut seen_connecting_count = 0_usize;
+            let mut seen_connecting_bytes = 0_usize;
+            for (offset, slot) in window.slots.iter().enumerate() {
+                let expected_height = window.base_height.get() + offset;
+                match slot {
+                    WindowSlot::Unassigned => {
+                        assert!(offset >= window.connecting_len);
                     }
-                    _ => panic!("peer in-flight position missing from window"),
+                    WindowSlot::InFlight { position, peer } => {
+                        assert!(offset >= window.connecting_len);
+                        assert_eq!(position.height().get(), expected_height);
+                        seen_in_flight += 1;
+                        let entry = window
+                            .peers
+                            .get(peer)
+                            .expect("in-flight slot peer must be tracked");
+                        assert!(entry.positions.contains(position));
+                    }
+                    WindowSlot::Validating { position, .. } => {
+                        assert!(offset >= window.connecting_len);
+                        assert_eq!(position.height().get(), expected_height);
+                    }
+                    WindowSlot::Buffered { block, bytes, .. } => {
+                        assert!(offset >= window.connecting_len);
+                        assert_eq!(block.position().height().get(), expected_height);
+                        assert_eq!(*bytes, block.buffered_bytes());
+                        seen_buffered_count += 1;
+                        seen_buffered_bytes += *bytes;
+                    }
+                    WindowSlot::Connecting {
+                        position, bytes, ..
+                    } => {
+                        assert!(offset < window.connecting_len);
+                        assert_eq!(position.height().get(), expected_height);
+                        seen_connecting_count += 1;
+                        seen_connecting_bytes += *bytes;
+                    }
                 }
             }
-            peer_in_flight_sum += entry.positions.len();
+            assert_eq!(seen_buffered_count, window.buffered_count);
+            assert_eq!(seen_buffered_bytes, window.buffered_bytes);
+            assert_eq!(seen_connecting_count, window.connecting_len);
+            assert_eq!(seen_connecting_bytes, window.connecting_bytes);
+
+            let mut peer_in_flight_sum = 0_usize;
+            for (&peer_id, entry) in &window.peers {
+                assert!(!entry.positions.is_empty());
+                assert!(entry.positions.len() <= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
+                let mut prev_height = 0_usize;
+                for position in &entry.positions {
+                    let height = position.height().get();
+                    assert!(height > prev_height);
+                    prev_height = height;
+                    let offset = height
+                        .checked_sub(window.base_height.get())
+                        .expect("peer in-flight height at or above base");
+                    match window.slots.get(offset) {
+                        Some(WindowSlot::InFlight {
+                            position: slot_pos,
+                            peer: slot_peer,
+                        }) => {
+                            assert_eq!(slot_pos, position);
+                            assert_eq!(*slot_peer, peer_id);
+                        }
+                        _ => panic!("peer in-flight position missing from window"),
+                    }
+                }
+                peer_in_flight_sum += entry.positions.len();
+            }
+            assert_eq!(peer_in_flight_sum, seen_in_flight);
         }
-        assert_eq!(peer_in_flight_sum, seen_in_flight);
 
         if let Some(stall) = window.active_stall {
             assert_eq!(stall.blocking_height, window.base_height);

@@ -24,95 +24,31 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      id-token: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: aarch64-linux
             runs-on: ubuntu-24.04-arm
-          - name: aarch64-darwin
-            runs-on: macos-15
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
-      - &install-nix
-        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
         with:
           extra_nix_config: |
             connect-timeout = 5
             fallback = true
-            ${{ env.TRUSTED_RUN == 'true' && 'extra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main' || '' }}
-            ${{ env.TRUSTED_RUN == 'true' && 'extra-trusted-public-keys = main:78EdGPirmAhcZ+VVo9zXvOKCTvergKhs3fBBcIQhZgY=' || '' }}
 
-      - name: save macOS DNS
-        if: ${{ runner.os == 'macOS' && env.TRUSTED_RUN == 'true' }}
-        run: |
-          set -euo pipefail
-          test -d "$RUNNER_TEMP"
-          if networksetup -listallnetworkservices | grep -Fxq Ethernet; then
-            networksetup -getdnsservers Ethernet > "$RUNNER_TEMP/macos-dns-servers"
-            networksetup -getsearchdomains Ethernet > "$RUNNER_TEMP/macos-search-domains"
-          fi
-
-      - &tailscale
-        id: tailscale
-        if: ${{ env.TRUSTED_RUN == 'true' }}
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+      - continue-on-error: true
+        timeout-minutes: 2
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7
         with:
-          oauth-client-id: T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
-          audience: api.tailscale.com/T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
-          tags: tag:ci
-          ping: garimpo-cache.tail174781.ts.net
-
-      - name: scope macOS Tailscale DNS
-        if: ${{ runner.os == 'macOS' && env.TRUSTED_RUN == 'true' && (steps.tailscale.outcome == 'success' || steps.tailscale.outcome == 'failure') }}
-        env:
-          TAILSCALE_OUTCOME: ${{ steps.tailscale.outcome }}
-        run: |
-          set -euo pipefail
-          test -d "$RUNNER_TEMP"
-          test "$TAILSCALE_OUTCOME" = success || test "$TAILSCALE_OUTCOME" = failure
-          if [[ -f $RUNNER_TEMP/macos-dns-servers ]]; then
-            dns_servers=()
-            while IFS= read -r line || [[ -n $line ]]; do
-              if [[ -n $line ]]; then
-                dns_servers+=("$line")
-              fi
-            done < "$RUNNER_TEMP/macos-dns-servers"
-            if [[ -z ${dns_servers[0]:-} || ${dns_servers[0]:-} == "There aren't any DNS Servers set on Ethernet." ]]; then
-              sudo networksetup -setdnsservers Ethernet Empty
-            else
-              sudo networksetup -setdnsservers Ethernet "${dns_servers[@]}"
-            fi
-          fi
-          if [[ -f $RUNNER_TEMP/macos-search-domains ]]; then
-            search_domains=()
-            while IFS= read -r line || [[ -n $line ]]; do
-              if [[ -n $line ]]; then
-                search_domains+=("$line")
-              fi
-            done < "$RUNNER_TEMP/macos-search-domains"
-            if [[ -z ${search_domains[0]:-} || ${search_domains[0]:-} == "There aren't any Search Domains set on Ethernet." ]]; then
-              sudo networksetup -setsearchdomains Ethernet Empty
-            else
-              sudo networksetup -setsearchdomains Ethernet "${search_domains[@]}"
-            fi
-          fi
-          if [[ $TAILSCALE_OUTCOME == success ]]; then
-            sudo mkdir -p /etc/resolver
-            printf 'nameserver 100.100.100.100\n' | sudo tee /etc/resolver/tail174781.ts.net >/dev/null
-            test -s /etc/resolver/tail174781.ts.net
-          else
-            sudo rm -f /etc/resolver/tail174781.ts.net
-          fi
-          sudo dscacheutil -flushcache
-          sudo killall -HUP mDNSResponder
+          source-revision: 1f3a8ad673621f30963977809020aee445c40043
+          use-flakehub: disabled
+          use-gha-cache: enabled
 
       - name: elo-clippy
         run: nix build --no-link --print-build-logs .#elo-clippy
@@ -124,7 +60,6 @@ jobs:
         run: nix build --no-link --print-build-logs .#elo-test
 
       - name: elo-image
-        if: ${{ runner.os == 'Linux' }}
         run: nix build --no-link --print-build-logs .#elo-image
 
   fuzz-image:
@@ -138,8 +73,27 @@ jobs:
       attestations: write
     steps:
       - *checkout
-      - *install-nix
-      - *tailscale
+
+      - &install-nix
+        uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702
+        with:
+          extra_nix_config: |
+            connect-timeout = 5
+            fallback = true
+            ${{ env.TRUSTED_RUN == 'true' && 'extra-substituters = https://garimpo-cache.tail174781.ts.net/cache/main' || '' }}
+            ${{ env.TRUSTED_RUN == 'true' && 'extra-trusted-public-keys = main:78EdGPirmAhcZ+VVo9zXvOKCTvergKhs3fBBcIQhZgY=' || '' }}
+
+      - &tailscale
+        id: tailscale
+        if: ${{ env.TRUSTED_RUN == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c
+        with:
+          oauth-client-id: T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
+          audience: api.tailscale.com/T7sitKkkpw11CNTRL-kUbvjC29cy11CNTRL
+          tags: tag:ci
+          ping: garimpo-cache.tail174781.ts.net
 
       - run: nix build --print-build-logs .#elo-fuzz-image
 
@@ -270,150 +224,3 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-
-  image:
-    name: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    outputs:
-      digest: ${{ steps.push.outputs.deploy-digest }}
-    permissions:
-      contents: read
-      id-token: write
-      packages: write
-      attestations: write
-    steps:
-      - *checkout
-      - *install-nix
-      - *tailscale
-
-      - run: nix build --print-build-logs .#elo-image
-
-      - run: |
-          docker load --input result
-          revision='{{index .Config.Labels "org.opencontainers.image.revision"}}'
-          test "$(docker inspect elo:local --format "$revision")" = "$GITHUB_SHA"
-          datadir="$(mktemp --directory)"
-          nix shell --inputs-from . nixpkgs#bitcoind --command bitcoind -regtest \
-            -datadir="$datadir" -daemonwait
-          docker run --detach --name elo --read-only --cap-drop ALL \
-            --security-opt no-new-privileges --network host elo:local --connect 127.0.0.1 regtest
-          genesis=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206
-          tip="level=info event=tip peer=127.0.0.1:18444 height=0"
-          tip="$tip hash=$genesis work=$(printf '%064x' 2)"
-          has_tip() { docker logs elo | grep --fixed-strings --line-regexp --quiet "$tip"; }
-          for _ in $(seq 60); do
-            has_tip && break
-            test "$(docker inspect elo --format '{{.State.Running}}')" = true || break
-            sleep 1
-          done
-          docker logs elo
-          has_tip
-          docker stop --timeout 10 elo
-          test "$(docker inspect elo --format '{{.State.ExitCode}}')" = 0
-
-      - id: push
-        env:
-          GHCR_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
-          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          head="$(git ls-remote --exit-code origin refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
-          tags=("sha-$GITHUB_SHA" "$GITHUB_SHA")
-          if test "$head_sha" = "$GITHUB_SHA"; then
-            tags+=("main")
-          fi
-          for tag in "${tags[@]}"; do
-            docker tag elo:local "ghcr.io/lorenzolfm/elo:$tag"
-            docker push "ghcr.io/lorenzolfm/elo:$tag"
-          done
-          digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo:sha-$GITHUB_SHA" \
-            --format '{{.Manifest.Digest}}')"
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          if test "$head_sha" = "$GITHUB_SHA"; then
-            echo "deploy-digest=$digest" >> "$GITHUB_OUTPUT"
-          fi
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
-          subject-name: ghcr.io/lorenzolfm/elo
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-  deploy:
-    name: deploy
-    if: ${{ github.repository == 'lorenzolfm/elo' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.image.outputs.digest != '' }}
-    needs: image
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    concurrency:
-      group: homelab-deploy
-      cancel-in-progress: false
-    permissions: {}
-    steps:
-      - name: Check deploy freshness and validate digest
-        id: freshness
-        env:
-          DIGEST: ${{ needs.image.outputs.digest }}
-        run: |
-          set -euo pipefail
-          if [[ ! ${DIGEST:-} =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "invalid deploy digest: ${DIGEST:-}" >&2
-            exit 1
-          fi
-          if [[ ! ${GITHUB_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
-            echo "invalid GITHUB_SHA: ${GITHUB_SHA:-}" >&2
-            exit 1
-          fi
-          head="$(git -C "$RUNNER_TEMP" ls-remote --exit-code https://github.com/lorenzolfm/elo.git refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          if [[ ! $head_sha =~ ^[0-9a-f]{40}$ ]]; then
-            echo "invalid remote main SHA: $head_sha" >&2
-            exit 1
-          fi
-          if test "$head_sha" != "$GITHUB_SHA"; then
-            echo "main moved on to $head_sha, skipping deploy of $GITHUB_SHA"
-            echo "deploy=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "deploy=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout homelab
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: lorenzolfm/homelab
-          ref: main
-          token: ${{ secrets.HOMELAB_REPO_TOKEN }}
-          path: homelab
-
-      - name: Refuse to overwrite a held image
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        working-directory: homelab
-        run: |
-          set -euo pipefail
-          pattern='^ +image: ghcr\.io/lorenzolfm/elo:(main|[0-9a-f]{40})@sha256:[0-9a-f]{64}$'
-          for manifest in apps/elo/signet.yaml apps/elo/testnet4.yaml; do
-            if test "$(grep --count --extended-regexp "$pattern" "$manifest")" != 1; then
-              echo "$manifest must have one elo image tagged main or <commit>; any other tag holds the deploy" >&2
-              exit 1
-            fi
-          done
-
-      - name: Deploy through a homelab pull request
-        if: ${{ steps.freshness.outputs.deploy == 'true' }}
-        working-directory: homelab
-        env:
-          GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
-          SHA: ${{ github.sha }}
-          DIGEST: ${{ needs.image.outputs.digest }}
-        run: >-
-          python3 .github/scripts/image_deploy.py
-          --app elo --source lorenzolfm/elo --sha "$SHA"
-          --pin "apps/elo/signet.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"
-          --pin "apps/elo/testnet4.yaml=ghcr.io/lorenzolfm/elo@${DIGEST}"

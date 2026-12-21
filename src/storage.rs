@@ -1,7 +1,5 @@
 use crate::serialize::Decode;
-use std::os::unix::fs::FileExt;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 
 pub(crate) const SECTOR_SIZE: usize = 4096;
 
@@ -376,13 +374,10 @@ const _: () = assert!(
 const _: () = assert!(UNDO_RAW_SIZE_MAX <= u32::MAX as usize);
 const _: () = assert!(crate::block::BLOCK_TRANSACTIONS_COUNT_MAX <= u32::MAX as usize);
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-))]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
 const O_DIRECT: i32 = 0o40000;
 
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
 const O_DIRECT: i32 = 0o200000;
 
 pub(crate) const IO_CHUNK_SECTORS_MAX: usize = 64;
@@ -1143,6 +1138,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
     }
 
     fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
+        None
+    }
+
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
         None
     }
 
@@ -1984,6 +1983,149 @@ impl Storage for PosixIndexStorage {
 }
 
 #[derive(Debug)]
+struct PosixUtxoGridStorage {
+    utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+    io_scratch: std::sync::Arc<IoScratch>,
+}
+
+impl PosixUtxoGridStorage {
+    fn with_shared(
+        utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+        io_scratch: std::sync::Arc<IoScratch>,
+    ) -> PosixUtxoGridStorage {
+        PosixUtxoGridStorage {
+            utxo_grid,
+            io_scratch,
+        }
+    }
+}
+
+impl Storage for PosixUtxoGridStorage {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(self.io_scratch.as_ref())
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!out.is_empty());
+        read_sectors_from_handle(
+            &self.utxo_grid.0,
+            FileId::UtxoGrid,
+            start_sector,
+            out,
+            Some(self.io_scratch.as_ref()),
+        )
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        read_aligned_bytes_from_handle(&self.utxo_grid.0, FileId::UtxoGrid, start_sector, out)
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        write_sectors_to_handle(
+            &self.utxo_grid.0,
+            file,
+            range,
+            data,
+            self.io_scratch.as_ref(),
+        )
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        write_aligned_bytes_to_handle(&self.utxo_grid.0, file, range, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        write_padded_bytes_to_handle(
+            &self.utxo_grid.0,
+            file,
+            range,
+            data,
+            self.io_scratch.as_ref(),
+        )
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        self.utxo_grid
+            .0
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let byte_len = sector_byte_offset(sector_count);
+        self.utxo_grid
+            .0
+            .set_len(byte_len)
+            .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let metadata = self
+            .utxo_grid
+            .0
+            .metadata()
+            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+        Ok(metadata.len())
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        _kind: SegmentKind,
+        _max_segment: u32,
+    ) -> Result<(), StorageError> {
+        panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        panic!("block_sector_reader is not used by off-lock utxo grid compaction");
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        panic!("index_sector_reader is not used by off-lock utxo grid compaction");
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PosixStorage {
     dir: std::path::PathBuf,
     _lock: std::fs::File,
@@ -1992,6 +2134,7 @@ pub(crate) struct PosixStorage {
     reorg: std::fs::File,
     block_meta: std::fs::File,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+    utxo_grid_io_scratch: std::sync::Arc<IoScratch>,
     active_block: Option<ActiveSegment>,
     active_undo: Option<ActiveSegment>,
     index_files: std::sync::Arc<PosixIndexFiles>,
@@ -2089,6 +2232,7 @@ impl PosixStorage {
             reorg,
             block_meta,
             utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
+            utxo_grid_io_scratch: std::sync::Arc::new(IoScratch::default()),
             active_block: None,
             active_undo: None,
             index_files: std::sync::Arc::new(PosixIndexFiles::new(dir.to_path_buf())),
@@ -2310,30 +2454,19 @@ fn open_with_direct_fallback(
 ) -> Result<std::fs::File, StorageError> {
     #[cfg(test)]
     record_open_call();
-    #[cfg(target_os = "linux")]
-    {
-        let mut direct = std::fs::OpenOptions::new();
-        configure(&mut direct);
-        direct.custom_flags(O_DIRECT);
-        match direct.open(path) {
-            Ok(opened) => Ok(opened),
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                let mut fallback = std::fs::OpenOptions::new();
-                configure(&mut fallback);
-                fallback.open(path).map_err(|fallback_error| {
-                    StorageError::from_io(file, Operation::Open, &fallback_error)
-                })
-            }
-            Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
+    let mut direct = std::fs::OpenOptions::new();
+    configure(&mut direct);
+    direct.custom_flags(O_DIRECT);
+    match direct.open(path) {
+        Ok(opened) => Ok(opened),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            let mut fallback = std::fs::OpenOptions::new();
+            configure(&mut fallback);
+            fallback.open(path).map_err(|fallback_error| {
+                StorageError::from_io(file, Operation::Open, &fallback_error)
+            })
         }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut options = std::fs::OpenOptions::new();
-        configure(&mut options);
-        options
-            .open(path)
-            .map_err(|error| StorageError::from_io(file, Operation::Open, &error))
+        Err(error) => Err(StorageError::from_io(file, Operation::Open, &error)),
     }
 }
 
@@ -2753,6 +2886,13 @@ impl Storage for PosixStorage {
         Some(Box::new(PosixIndexStorage::with_shared(
             std::sync::Arc::clone(&self.index_files),
             std::sync::Arc::clone(&self.index_io_scratch[name.slot()]),
+        )))
+    }
+
+    fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+        Some(Box::new(PosixUtxoGridStorage::with_shared(
+            std::sync::Arc::clone(&self.utxo_grid),
+            std::sync::Arc::clone(&self.utxo_grid_io_scratch),
         )))
     }
 
@@ -5532,50 +5672,69 @@ fn copy_start_sector(copy_index: u32) -> u64 {
     copy_start_sector_versioned(FormatVersion::V5, copy_index)
 }
 
-fn write_superblock_copy_versioned(
-    format_version: FormatVersion,
+fn reindex_superblock_meta(meta: &mut Sector, copy_index: u32) {
+    assert!((copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
+    meta.0[12..16].copy_from_slice(&copy_index.to_le_bytes());
+    let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
+    meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
+}
+
+enum SuperblockWrite {
+    Slot(FormatVersion),
+    MigrateToV5,
+    Heal {
+        format_version: FormatVersion,
+        copy_index: u32,
+    },
+}
+
+fn write_superblock(
+    target: SuperblockWrite,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
-    copy_index: u32,
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
-    let start = copy_start_sector_versioned(format_version, copy_index);
-    if let Some(legacy_version) = format_version.as_legacy() {
-        let [meta, tail, meta_tail, filter_meta_tail] = match legacy_version {
-            LegacyFormatVersion::V3 => encode_legacy_v3_superblock(network, copy_index, superblock),
-            LegacyFormatVersion::V4 => encode_legacy_v4_superblock(network, copy_index, superblock),
-        };
-        storage.write_sectors(
-            FileId::Superblock,
-            start + 1,
-            &[tail, meta_tail, filter_meta_tail],
-        )?;
-        storage.write_sectors(FileId::Superblock, start, &[meta])?;
-    } else {
-        let [
-            meta,
-            tail,
-            meta_tail,
-            filter_meta_tail,
-            txpos_meta_tail,
-            txpos_dir_tail,
-            txpos_data_tail,
-            txid_meta_tail,
-        ] = encode_superblock(network, copy_index, superblock);
-        storage.write_sectors(
-            FileId::Superblock,
-            start + 1,
-            &[
-                tail,
-                meta_tail,
-                filter_meta_tail,
-                txpos_meta_tail,
-                txpos_dir_tail,
-                txpos_data_tail,
-                txid_meta_tail,
-            ],
-        )?;
-        storage.write_sectors(FileId::Superblock, start, &[meta])?;
+    const {
+        assert!(SUPERBLOCK_MIRRORS_COUNT == 2);
+        assert!(SUPERBLOCK_SLOTS_COUNT == 2);
+        assert!(SUPERBLOCK_COPY_SECTORS == LEGACY_SUPERBLOCK_COPY_SECTORS * 2);
+    }
+    let slot = superblock.sequence().slot();
+    let slot_start = u32::try_from(slot * SUPERBLOCK_MIRRORS_COUNT).unwrap();
+    let (format_version, first_copy) = match target {
+        SuperblockWrite::Slot(version) => (version, slot_start),
+        SuperblockWrite::MigrateToV5 => (FormatVersion::V5, slot_start),
+        SuperblockWrite::Heal {
+            format_version,
+            copy_index,
+        } => {
+            assert_eq!(copy_index as usize / SUPERBLOCK_MIRRORS_COUNT, slot);
+            (format_version, copy_index)
+        }
+    };
+    let sectors: &mut [Sector] = match format_version {
+        FormatVersion::V3 => &mut encode_legacy_v3_superblock(network, first_copy, superblock),
+        FormatVersion::V4 => &mut encode_legacy_v4_superblock(network, first_copy, superblock),
+        FormatVersion::V5 => &mut encode_superblock(network, first_copy, superblock),
+    };
+    assert_eq!(sectors.len() as u64, format_version.copy_sectors());
+    let (meta, tails) = sectors.split_first_mut().unwrap();
+    let write_copy = |storage: &mut dyn Storage, copy_index: u32, meta: &Sector| {
+        assert_eq!(meta.0[12..16], copy_index.to_le_bytes());
+        let start = copy_start_sector_versioned(format_version, copy_index);
+        storage.write_sectors(FileId::Superblock, start + 1, tails)?;
+        storage.write_sectors(FileId::Superblock, start, std::slice::from_ref(meta))
+    };
+    write_copy(storage, first_copy, meta)?;
+    if !matches!(target, SuperblockWrite::Heal { .. }) {
+        let second_copy_overwrites_legacy_slot =
+            matches!(target, SuperblockWrite::MigrateToV5) && slot == 0;
+        if second_copy_overwrites_legacy_slot {
+            storage.sync(FileId::Superblock)?;
+        }
+        let second_copy = first_copy + 1;
+        reindex_superblock_meta(meta, second_copy);
+        write_copy(storage, second_copy, meta)?;
     }
     storage.sync(FileId::Superblock)
 }
@@ -5585,27 +5744,12 @@ fn write_superblock_slot(
     network: crate::chainparams::Network,
     superblock: &Superblock,
 ) -> Result<(), StorageError> {
-    write_superblock_slot_versioned(FormatVersion::V5, storage, network, superblock)
-}
-
-fn write_superblock_slot_versioned(
-    format_version: FormatVersion,
-    storage: &mut dyn Storage,
-    network: crate::chainparams::Network,
-    superblock: &Superblock,
-) -> Result<(), StorageError> {
-    let slot = superblock.sequence().slot();
-    let first_copy = (slot * SUPERBLOCK_MIRRORS_COUNT) as u32;
-    for mirror in 0..SUPERBLOCK_MIRRORS_COUNT as u32 {
-        write_superblock_copy_versioned(
-            format_version,
-            storage,
-            network,
-            first_copy + mirror,
-            superblock,
-        )?;
-    }
-    Ok(())
+    write_superblock(
+        SuperblockWrite::Slot(FormatVersion::V5),
+        storage,
+        network,
+        superblock,
+    )
 }
 
 fn for_each_sector_chunk(
@@ -6163,25 +6307,135 @@ mod filter_buffer {
     }
 }
 
-mod txpos_buffer {
-    use super::{TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT, TxIndexHeightMeta};
+#[derive(Clone, Copy)]
+enum TxIndexMetaFile {
+    Txpos,
+    Txid,
+}
+
+impl TxIndexMetaFile {
+    const fn file_id(self) -> FileId {
+        match self {
+            TxIndexMetaFile::Txpos => FileId::TxposMeta,
+            TxIndexMetaFile::Txid => FileId::TxidMeta,
+        }
+    }
+
+    const fn layout(self) -> ChainedSectorLayout {
+        match self {
+            TxIndexMetaFile::Txpos => TXPOS_META_SECTOR_LAYOUT,
+            TxIndexMetaFile::Txid => TXID_META_SECTOR_LAYOUT,
+        }
+    }
+
+    fn map_read_error(self, error: ReadBlockError) -> StorageError {
+        match error {
+            ReadBlockError::Io(io_error) => io_error,
+            ReadBlockError::Corrupt => StorageError::from_io(
+                self.file_id(),
+                Operation::Read,
+                &std::io::Error::from(std::io::ErrorKind::InvalidData),
+            ),
+        }
+    }
+}
+
+struct TxIndexMetaView<'a> {
+    persisted_count: usize,
+    sector_digests: &'a [[u8; DIGEST_SIZE]],
+    tail: &'a [TxIndexHeightMeta],
+    buffered: &'a [TxIndexHeightMeta],
+}
+
+struct TxIndexMetaAppend<'a> {
+    network: crate::chainparams::Network,
+    height_count: u64,
+    last_digest: [u8; DIGEST_SIZE],
+    tail: &'a [TxIndexHeightMeta],
+    buffered: &'a [TxIndexHeightMeta],
+}
+
+impl TxIndexMetaAppend<'_> {
+    fn flush(
+        self,
+        storage: &mut dyn Storage,
+        file: TxIndexMetaFile,
+    ) -> Result<FlushedTxIndexMeta, StorageError> {
+        let metas_per_sector = TX_INDEX_HEIGHT_METAS_PER_SECTOR as u64;
+        assert!(!self.buffered.is_empty());
+        assert_eq!(self.tail.len() as u64, self.height_count % metas_per_sector);
+        let old_meta_full_sectors = self.height_count / metas_per_sector;
+        let combined_meta = [self.tail, self.buffered].concat();
+        let (full_chunks, new_meta_tail) =
+            combined_meta.as_chunks::<TX_INDEX_HEIGHT_METAS_PER_SECTOR>();
+        let mut meta_last_digest = self.last_digest;
+        let mut new_meta_sectors = Vec::with_capacity(full_chunks.len());
+        let mut new_meta_digests = Vec::with_capacity(full_chunks.len());
+        for (sector_index, chunk) in (old_meta_full_sectors..).zip(full_chunks) {
+            let (sector, digest) = encode_tx_index_height_meta_sector(
+                file.layout(),
+                self.network,
+                sector_index,
+                meta_last_digest,
+                chunk,
+            );
+            new_meta_sectors.push(sector);
+            new_meta_digests.push(digest);
+            meta_last_digest = digest;
+        }
+        if !new_meta_sectors.is_empty() {
+            storage.write_sectors(file.file_id(), old_meta_full_sectors, &new_meta_sectors)?;
+            storage.sync(file.file_id())?;
+        }
+        let added_heights =
+            u64::try_from(self.buffered.len()).expect("buffered tx index height count fits in u64");
+        let new_height_count = self
+            .height_count
+            .checked_add(added_heights)
+            .expect("tx index height count fits in u64");
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        let meta_full_sectors = old_meta_full_sectors + new_meta_digests.len() as u64;
+        assert_eq!(meta_full_sectors, new_height_count / metas_per_sector);
+        Ok(FlushedTxIndexMeta {
+            height_count: std::num::NonZeroU64::new(new_height_count)
+                .expect("flushed tx index height count is nonzero"),
+            meta_full_sectors,
+            meta_last_digest,
+            new_meta_digests,
+            new_meta_tail: new_meta_tail.to_vec(),
+        })
+    }
+}
+
+struct FlushedTxIndexMeta {
+    height_count: std::num::NonZeroU64,
+    meta_full_sectors: u64,
+    meta_last_digest: [u8; DIGEST_SIZE],
+    new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
+    new_meta_tail: Vec<TxIndexHeightMeta>,
+}
+
+struct RewoundTxIndexMeta {
+    last_meta: TxIndexHeightMeta,
+    meta_full_sectors: u64,
+    meta_last_digest: [u8; DIGEST_SIZE],
+    new_meta_tail: Vec<TxIndexHeightMeta>,
+}
+
+mod tx_index_buffer {
+    use super::TxIndexHeightMeta;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct TxposWriteBufferBudget(std::num::NonZeroUsize);
+    pub(super) struct TxIndexWriteBufferBudget(std::num::NonZeroUsize);
 
-    impl TxposWriteBufferBudget {
-        pub(super) const DEFAULT: TxposWriteBufferBudget = TxposWriteBufferBudget(
-            std::num::NonZeroUsize::new(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT)
-                .expect("default txpos write buffer budget is nonzero"),
-        );
-
-        #[cfg(test)]
-        pub(super) fn new(entries: usize) -> TxposWriteBufferBudget {
-            assert!(entries >= 1);
-            assert!(entries <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
-            let budget = std::num::NonZeroUsize::new(entries)
-                .expect("validated txpos write buffer budget is nonzero");
-            TxposWriteBufferBudget(budget)
+    impl TxIndexWriteBufferBudget {
+        pub(super) const fn new(limit: usize) -> TxIndexWriteBufferBudget {
+            assert!(limit >= 1);
+            assert!(limit <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
+            TxIndexWriteBufferBudget(
+                std::num::NonZeroUsize::new(limit)
+                    .expect("validated tx index write buffer budget is nonzero"),
+            )
         }
 
         pub(super) fn get(self) -> usize {
@@ -6191,11 +6445,61 @@ mod txpos_buffer {
         }
     }
 
+    #[cfg_attr(false, mutants::skip)]
+    pub(super) fn assert_tx_index_buffer_invariants(
+        metas: &[TxIndexHeightMeta],
+        payload_len: usize,
+        budget: TxIndexWriteBufferBudget,
+        persisted_tx_count: u64,
+    ) {
+        assert_eq!(metas.is_empty(), payload_len == 0);
+        assert!(metas.len() <= payload_len);
+        let _ = budget.get();
+        if let Some(last) = metas.last() {
+            assert!(last.end_tx_num > persisted_tx_count);
+            assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
+            assert_eq!(
+                last.end_tx_num - persisted_tx_count,
+                u64::try_from(payload_len).expect("buffered tx index entry count fits in u64")
+            );
+        }
+    }
+
+    pub(super) struct KeptPayload {
+        pub(super) end_tx_num: u64,
+        pub(super) len: usize,
+    }
+
+    pub(super) fn truncate_tx_index_buffer_metas(
+        metas: &mut Vec<TxIndexHeightMeta>,
+        keep_metas: usize,
+        persisted_tx_count: u64,
+    ) -> KeptPayload {
+        assert!(keep_metas >= 1);
+        assert!(keep_metas < metas.len());
+        metas.truncate(keep_metas);
+        let end_tx_num = metas[keep_metas - 1].end_tx_num;
+        assert!(end_tx_num > persisted_tx_count);
+        let len = usize::try_from(end_tx_num - persisted_tx_count)
+            .expect("kept buffered tx index entry count fits in usize");
+        KeptPayload { end_tx_num, len }
+    }
+}
+
+mod txpos_buffer {
+    use super::{
+        TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT, TxIndexHeightMeta,
+        tx_index_buffer::{
+            TxIndexWriteBufferBudget, assert_tx_index_buffer_invariants,
+            truncate_tx_index_buffer_metas,
+        },
+    };
+
     #[derive(Clone, Debug)]
     pub(super) struct TxposWriteBuffer {
         metas: Vec<TxIndexHeightMeta>,
         positions: Vec<crate::txindex::TxPos>,
-        entries_budget: TxposWriteBufferBudget,
+        entries_budget: TxIndexWriteBufferBudget,
     }
 
     impl Default for TxposWriteBuffer {
@@ -6203,7 +6507,9 @@ mod txpos_buffer {
             TxposWriteBuffer {
                 metas: Vec::new(),
                 positions: Vec::new(),
-                entries_budget: TxposWriteBufferBudget::DEFAULT,
+                entries_budget: const {
+                    TxIndexWriteBufferBudget::new(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT)
+                },
             }
         }
     }
@@ -6211,18 +6517,12 @@ mod txpos_buffer {
     impl TxposWriteBuffer {
         #[cfg_attr(false, mutants::skip)]
         pub(super) fn assert_invariants(&self, persisted_tx_count: u64) {
-            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
-            assert!(self.metas.len() <= self.positions.len());
-            let _ = self.entries_budget.get();
-            if let Some(last) = self.metas.last() {
-                assert!(last.end_tx_num > persisted_tx_count);
-                assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
-                assert_eq!(
-                    last.end_tx_num - persisted_tx_count,
-                    u64::try_from(self.positions.len())
-                        .expect("buffered txpos entry count fits in u64")
-                );
-            }
+            assert_tx_index_buffer_invariants(
+                &self.metas,
+                self.positions.len(),
+                self.entries_budget,
+                persisted_tx_count,
+            );
         }
 
         pub(super) fn is_empty(&self) -> bool {
@@ -6243,7 +6543,7 @@ mod txpos_buffer {
         }
 
         #[cfg(test)]
-        pub(super) fn set_entries_budget(&mut self, budget: TxposWriteBufferBudget) {
+        pub(super) fn set_entries_budget(&mut self, budget: TxIndexWriteBufferBudget) {
             self.entries_budget = budget;
         }
 
@@ -6300,15 +6600,11 @@ mod txpos_buffer {
                 self.clear();
                 return;
             }
-            let old_positions_len = self.positions.len();
-            self.metas.truncate(keep_metas);
-            let keep_end_tx_num = self.metas[keep_metas - 1].end_tx_num;
-            assert!(keep_end_tx_num > persisted_tx_count);
-            let keep_positions = usize::try_from(keep_end_tx_num - persisted_tx_count)
-                .expect("kept buffered txpos entry count fits in usize");
-            assert!(keep_positions < old_positions_len);
-            self.positions.truncate(keep_positions);
-            assert_eq!(self.positions.len(), keep_positions);
+            let kept =
+                truncate_tx_index_buffer_metas(&mut self.metas, keep_metas, persisted_tx_count);
+            assert!(kept.len < self.positions.len());
+            self.positions.truncate(kept.len);
+            assert_eq!(self.positions.len(), kept.len);
             self.assert_invariants(persisted_tx_count);
         }
 
@@ -6321,38 +6617,19 @@ mod txpos_buffer {
 }
 
 mod txid_buffer {
-    use super::{ReadBlockError, TXID_WRITE_BUFFER_KEYS_DEFAULT, TxIndexHeightMeta};
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(super) struct TxidWriteBufferBudget(std::num::NonZeroUsize);
-
-    impl TxidWriteBufferBudget {
-        pub(super) const DEFAULT: TxidWriteBufferBudget = TxidWriteBufferBudget(
-            std::num::NonZeroUsize::new(TXID_WRITE_BUFFER_KEYS_DEFAULT)
-                .expect("default txid write buffer budget is nonzero"),
-        );
-
-        #[cfg(test)]
-        pub(super) fn new(keys: usize) -> TxidWriteBufferBudget {
-            assert!(keys >= 1);
-            assert!(keys <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
-            let budget = std::num::NonZeroUsize::new(keys)
-                .expect("validated txid write buffer budget is nonzero");
-            TxidWriteBufferBudget(budget)
-        }
-
-        pub(super) fn get(self) -> usize {
-            let value = self.0.get();
-            assert!(value <= crate::txindex::TXID_TABLE_KEYS_TARGET_DEFAULT);
-            value
-        }
-    }
+    use super::{
+        ReadBlockError, TXID_WRITE_BUFFER_KEYS_DEFAULT, TxIndexHeightMeta,
+        tx_index_buffer::{
+            TxIndexWriteBufferBudget, assert_tx_index_buffer_invariants,
+            truncate_tx_index_buffer_metas,
+        },
+    };
 
     #[derive(Clone, Debug)]
     pub(super) struct TxidWriteBuffer {
         metas: Vec<TxIndexHeightMeta>,
         keys: std::collections::BTreeSet<crate::txindex::TxidKey>,
-        keys_budget: TxidWriteBufferBudget,
+        keys_budget: TxIndexWriteBufferBudget,
     }
 
     impl Default for TxidWriteBuffer {
@@ -6360,7 +6637,7 @@ mod txid_buffer {
             TxidWriteBuffer {
                 metas: Vec::new(),
                 keys: std::collections::BTreeSet::new(),
-                keys_budget: TxidWriteBufferBudget::DEFAULT,
+                keys_budget: const { TxIndexWriteBufferBudget::new(TXID_WRITE_BUFFER_KEYS_DEFAULT) },
             }
         }
     }
@@ -6368,17 +6645,12 @@ mod txid_buffer {
     impl TxidWriteBuffer {
         #[cfg_attr(false, mutants::skip)]
         pub(super) fn assert_invariants(&self, persisted_tx_count: u64) {
-            assert_eq!(self.metas.is_empty(), self.keys.is_empty());
-            assert!(self.metas.len() <= self.keys.len());
-            let _ = self.keys_budget.get();
-            if let Some(last) = self.metas.last() {
-                assert!(last.end_tx_num > persisted_tx_count);
-                assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
-                assert_eq!(
-                    last.end_tx_num - persisted_tx_count,
-                    u64::try_from(self.keys.len()).expect("buffered txid key count fits in u64")
-                );
-            }
+            assert_tx_index_buffer_invariants(
+                &self.metas,
+                self.keys.len(),
+                self.keys_budget,
+                persisted_tx_count,
+            );
         }
 
         pub(super) fn is_empty(&self) -> bool {
@@ -6399,18 +6671,13 @@ mod txid_buffer {
         }
 
         #[cfg(test)]
-        pub(super) fn set_keys_budget(&mut self, budget: TxidWriteBufferBudget) {
+        pub(super) fn set_keys_budget(&mut self, budget: TxIndexWriteBufferBudget) {
             self.keys_budget = budget;
         }
 
         pub(super) fn last_meta(&self) -> Option<TxIndexHeightMeta> {
             assert_eq!(self.metas.is_empty(), self.keys.is_empty());
             self.metas.last().copied()
-        }
-
-        pub(super) fn meta(&self, index: usize) -> TxIndexHeightMeta {
-            assert!(index < self.metas.len());
-            self.metas[index]
         }
 
         pub(super) fn metas(&self) -> &[TxIndexHeightMeta] {
@@ -6474,15 +6741,11 @@ mod txid_buffer {
                 self.clear();
                 return;
             }
-            let old_keys_len = self.keys.len();
-            self.metas.truncate(keep_metas);
-            let keep_end_tx_num = self.metas[keep_metas - 1].end_tx_num;
-            assert!(keep_end_tx_num > persisted_tx_count);
-            let keep_keys = usize::try_from(keep_end_tx_num - persisted_tx_count)
-                .expect("kept buffered txid key count fits in usize");
-            assert!(keep_keys < old_keys_len);
-            self.keys.retain(|key| key.tx_num().get() < keep_end_tx_num);
-            assert_eq!(self.keys.len(), keep_keys);
+            let kept =
+                truncate_tx_index_buffer_metas(&mut self.metas, keep_metas, persisted_tx_count);
+            assert!(kept.len < self.keys.len());
+            self.keys.retain(|key| key.tx_num().get() < kept.end_tx_num);
+            assert_eq!(self.keys.len(), kept.len);
             self.assert_invariants(persisted_tx_count);
         }
 
@@ -7374,7 +7637,7 @@ fn finish_migration_to_v5(
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(storage.as_mut(), network, &v5)?;
+            write_superblock(SuperblockWrite::MigrateToV5, storage.as_mut(), network, &v5)?;
             (v5, Vec::new(), Vec::new(), Vec::new())
         } else {
             let pending_sequence = active_sequence.next_pending()?;
@@ -7456,7 +7719,12 @@ fn finish_migration_to_v5(
                 txid: TxidCursor::Empty,
                 txid_meta_tail: Vec::new(),
             };
-            write_superblock_slot(storage.as_mut(), network, &migrated)?;
+            write_superblock(
+                SuperblockWrite::MigrateToV5,
+                storage.as_mut(),
+                network,
+                &migrated,
+            )?;
             replay_pending_migration_versioned(
                 MigrationTarget::V5,
                 storage.as_mut(),
@@ -7596,11 +7864,13 @@ fn select_active_superblock(
         let copy_index = first_copy + mirror;
         let needs_heal = copies[copy_index].as_ref() != Some(&superblock);
         if needs_heal {
-            write_superblock_copy_versioned(
-                format_version,
+            write_superblock(
+                SuperblockWrite::Heal {
+                    format_version,
+                    copy_index: u32::try_from(copy_index).unwrap(),
+                },
                 storage,
                 network,
-                copy_index as u32,
                 &superblock,
             )?;
         }
@@ -10529,7 +10799,7 @@ impl HeaderStore {
     #[cfg(test)]
     pub(crate) fn set_txpos_buffer_entries_budget(&mut self, budget: usize) {
         self.txpos_buffer
-            .set_entries_budget(txpos_buffer::TxposWriteBufferBudget::new(budget));
+            .set_entries_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
     }
 
     pub(crate) fn txpos_buffer_is_empty(&self) -> bool {
@@ -10633,36 +10903,102 @@ impl HeaderStore {
 
     pub(crate) fn txpos_meta(&self, height: usize) -> Result<TxIndexHeightMeta, ReadBlockError> {
         assert!(height < self.txpos_count());
-        let persisted_count = self.persisted_txpos_count();
-        if height >= persisted_count {
-            return Ok(self.txpos_buffer.meta(height - persisted_count));
+        self.read_tx_index_meta(TxIndexMetaFile::Txpos, height)
+    }
+
+    fn tx_index_meta_view(&self, file: TxIndexMetaFile) -> TxIndexMetaView<'_> {
+        let (meta_full_sectors, view) = match file {
+            TxIndexMetaFile::Txpos => (
+                self.txpos.meta_full_sectors(),
+                TxIndexMetaView {
+                    persisted_count: self.persisted_txpos_count(),
+                    sector_digests: &self.txpos_meta_sector_digests,
+                    tail: &self.txpos_meta_tail,
+                    buffered: self.txpos_buffer.metas(),
+                },
+            ),
+            TxIndexMetaFile::Txid => (
+                self.txid.meta_full_sectors(),
+                TxIndexMetaView {
+                    persisted_count: self.persisted_txid_count(),
+                    sector_digests: &self.txid_meta_sector_digests,
+                    tail: &self.txid_meta_tail,
+                    buffered: self.txid_buffer.metas(),
+                },
+            ),
+        };
+        assert_eq!(view.sector_digests.len() as u64, meta_full_sectors);
+        view
+    }
+
+    fn read_tx_index_meta(
+        &self,
+        file: TxIndexMetaFile,
+        height: usize,
+    ) -> Result<TxIndexHeightMeta, ReadBlockError> {
+        let view = self.tx_index_meta_view(file);
+        if height >= view.persisted_count {
+            return Ok(view.buffered[height - view.persisted_count]);
         }
-        let full_count = self.txpos_meta_sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
+        let full_count = view.sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         if height >= full_count {
-            return Ok(self.txpos_meta_tail[height - full_count]);
+            return Ok(view.tail[height - full_count]);
         }
         let sector_index = height / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
         let slot = height % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let metas = self.read_tx_index_meta_sector(
-            FileId::TxposMeta,
-            TXPOS_META_SECTOR_LAYOUT,
-            &self.txpos_meta_sector_digests,
-            sector_index,
-        )?;
+        let metas = self.read_tx_index_meta_sector(file, view.sector_digests, sector_index)?;
         Ok(metas[slot])
+    }
+
+    fn rewind_tx_index_meta(
+        &self,
+        file: TxIndexMetaFile,
+        target_count: usize,
+    ) -> Result<RewoundTxIndexMeta, StorageError> {
+        let view = self.tx_index_meta_view(file);
+        assert!(target_count >= 1);
+        assert!(target_count < view.persisted_count);
+        let new_meta_full_sectors = target_count / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
+        let new_meta_tail_count = target_count % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
+        let new_meta_tail = if new_meta_tail_count == 0 {
+            Vec::new()
+        } else if new_meta_full_sectors == view.sector_digests.len() {
+            view.tail[..new_meta_tail_count].to_vec()
+        } else {
+            let metas = self
+                .read_tx_index_meta_sector(file, view.sector_digests, new_meta_full_sectors)
+                .map_err(|error| file.map_read_error(error))?;
+            metas[..new_meta_tail_count].to_vec()
+        };
+        let last_meta = match new_meta_tail.last() {
+            Some(&meta) => meta,
+            None => self
+                .read_tx_index_meta(file, target_count - 1)
+                .map_err(|error| file.map_read_error(error))?,
+        };
+        let meta_last_digest = if new_meta_full_sectors == 0 {
+            [0; DIGEST_SIZE]
+        } else {
+            view.sector_digests[new_meta_full_sectors - 1]
+        };
+        Ok(RewoundTxIndexMeta {
+            last_meta,
+            meta_full_sectors: new_meta_full_sectors as u64,
+            meta_last_digest,
+            new_meta_tail,
+        })
     }
 
     fn read_tx_index_meta_sector(
         &self,
-        file: FileId,
-        layout: ChainedSectorLayout,
+        file: TxIndexMetaFile,
         digests: &[[u8; DIGEST_SIZE]],
         sector_index: usize,
     ) -> Result<Vec<TxIndexHeightMeta>, ReadBlockError> {
         MetaSectorRead::new(digests, sector_index).read_tx_index_metas(
-            layout,
+            file.layout(),
             self.network,
-            |index, out| self.read_sector_into(file, index, out),
+            |index, out| self.read_sector_into(file.file_id(), index, out),
         )
     }
 
@@ -10888,66 +11224,30 @@ impl HeaderStore {
         }
         let new_dir_tail = combined_dir[new_dir_full_count * TXPOS_DIR_PER_SECTOR..].to_vec();
 
-        let mut combined_meta =
-            Vec::with_capacity(snapshot.txpos_meta_tail.len() + snapshot.buffered_metas.len());
-        combined_meta.extend_from_slice(&snapshot.txpos_meta_tail);
-        combined_meta.extend_from_slice(&snapshot.buffered_metas);
-        let old_meta_full_sectors = snapshot.expected_txpos.meta_full_sectors();
-        let new_meta_full_count = combined_meta.len() / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let new_meta_full_sectors = old_meta_full_sectors + new_meta_full_count as u64;
-        let mut meta_prev_digest = snapshot.expected_txpos.meta_last_digest();
-        let mut new_meta_sectors = Vec::with_capacity(new_meta_full_count);
-        let mut new_meta_digests = Vec::with_capacity(new_meta_full_count);
-        for chunk_index in 0..new_meta_full_count {
-            let start = chunk_index * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-            let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_tx_index_height_meta_sector(
-                TXPOS_META_SECTOR_LAYOUT,
-                snapshot.network,
-                sector_index,
-                meta_prev_digest,
-                &combined_meta[start..start + TX_INDEX_HEIGHT_METAS_PER_SECTOR],
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            meta_prev_digest = digest;
+        let flushed_meta = TxIndexMetaAppend {
+            network: snapshot.network,
+            height_count: snapshot.expected_txpos.height_count(),
+            last_digest: snapshot.expected_txpos.meta_last_digest(),
+            tail: &snapshot.txpos_meta_tail,
+            buffered: &snapshot.buffered_metas,
         }
-        if !new_meta_sectors.is_empty() {
-            snapshot.index_storage.write_sectors(
-                FileId::TxposMeta,
-                old_meta_full_sectors,
-                &new_meta_sectors,
-            )?;
-            snapshot.index_storage.sync(FileId::TxposMeta)?;
-        }
-        let new_meta_tail =
-            combined_meta[new_meta_full_count * TX_INDEX_HEIGHT_METAS_PER_SECTOR..].to_vec();
-
-        let added_heights = u64::try_from(snapshot.buffered_metas.len())
-            .expect("buffered txpos height count fits in u64");
-        let new_height_count = snapshot
-            .expected_txpos
-            .height_count()
-            .checked_add(added_heights)
-            .expect("txpos height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
+        .flush(snapshot.index_storage.as_mut(), TxIndexMetaFile::Txpos)?;
 
         let new_data_tail = TxposDataTail {
             packed_chunks: tail_packed_chunks,
             partial_txs,
         };
         let new_txpos = TxposCursor::Populated(NonEmptyTxposCursor {
-            height_count: std::num::NonZeroU64::new(new_height_count)
-                .expect("flushed txpos height count is nonzero"),
+            height_count: flushed_meta.height_count,
             tx_count: std::num::NonZeroU64::new(tx_count)
                 .expect("flushed txpos tx count is nonzero"),
             flushed_chunk_count,
             data_full_sectors: data_sector_index,
             dir_full_sectors: new_dir_full_sectors,
-            meta_full_sectors: new_meta_full_sectors,
+            meta_full_sectors: flushed_meta.meta_full_sectors,
             data_last_digest: data_prev_digest,
             dir_last_digest: dir_prev_digest,
-            meta_last_digest: meta_prev_digest,
+            meta_last_digest: flushed_meta.meta_last_digest,
             tip_block_hash,
         });
 
@@ -10957,10 +11257,10 @@ impl HeaderStore {
             new_txpos,
             new_data_digests,
             new_dir_digests,
-            new_meta_digests,
+            new_meta_digests: flushed_meta.new_meta_digests,
             new_data_tail,
             new_dir_tail,
-            new_meta_tail,
+            new_meta_tail: flushed_meta.new_meta_tail,
         })
     }
 
@@ -11194,58 +11494,13 @@ impl HeaderStore {
                 TxposDataTail::empty(),
             ));
         };
-        let last_meta = match self.txpos_meta(target_count - 1) {
-            Ok(meta) => meta,
-            Err(ReadBlockError::Io(error)) => return Err(error),
-            Err(ReadBlockError::Corrupt) => {
-                let io = std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt txpos_meta");
-                return Err(StorageError::from_io(
-                    FileId::TxposMeta,
-                    Operation::Read,
-                    &io,
-                ));
-            }
-        };
-        let target_tx_num = last_meta.end_tx_num;
+        let rewound = self.rewind_tx_index_meta(TxIndexMetaFile::Txpos, target_count)?;
+        let target_tx_num = rewound.last_meta.end_tx_num;
         let target_tx_count_nz =
             std::num::NonZeroU64::new(target_tx_num).expect("txpos end_tx_num is nonzero");
         let chunk_txs = crate::txindex::TXPOS_CHUNK_TXS as u64;
         let target_full_chunks = target_tx_num / chunk_txs;
         let target_partial_count = (target_tx_num % chunk_txs) as usize;
-
-        let new_meta_full_sectors_usize = target_count / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let new_meta_full_sectors = new_meta_full_sectors_usize as u64;
-        let new_meta_tail_count = target_count % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let new_meta_tail = if new_meta_tail_count == 0 {
-            Vec::new()
-        } else if new_meta_full_sectors == self.txpos.meta_full_sectors() {
-            self.txpos_meta_tail[..new_meta_tail_count].to_vec()
-        } else {
-            let metas = match self.read_tx_index_meta_sector(
-                FileId::TxposMeta,
-                TXPOS_META_SECTOR_LAYOUT,
-                &self.txpos_meta_sector_digests,
-                new_meta_full_sectors_usize,
-            ) {
-                Ok(metas) => metas,
-                Err(ReadBlockError::Io(error)) => return Err(error),
-                Err(ReadBlockError::Corrupt) => {
-                    let io =
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt txpos_meta");
-                    return Err(StorageError::from_io(
-                        FileId::TxposMeta,
-                        Operation::Read,
-                        &io,
-                    ));
-                }
-            };
-            metas[..new_meta_tail_count].to_vec()
-        };
-        let meta_last_digest = if new_meta_full_sectors_usize == 0 {
-            [0; DIGEST_SIZE]
-        } else {
-            self.txpos_meta_sector_digests[new_meta_full_sectors_usize - 1]
-        };
 
         let (
             new_flushed_chunks,
@@ -11445,19 +11700,19 @@ impl HeaderStore {
             flushed_chunk_count: new_flushed_chunks,
             data_full_sectors: new_data_full_sectors,
             dir_full_sectors: new_dir_full_sectors,
-            meta_full_sectors: new_meta_full_sectors,
+            meta_full_sectors: rewound.meta_full_sectors,
             data_last_digest: new_data_last_digest,
             dir_last_digest: new_dir_last_digest,
-            meta_last_digest,
-            tip_block_hash: last_meta.block_hash,
+            meta_last_digest: rewound.meta_last_digest,
+            tip_block_hash: rewound.last_meta.block_hash,
         });
-        Ok((cursor, new_meta_tail, new_dir_tail, new_data_tail))
+        Ok((cursor, rewound.new_meta_tail, new_dir_tail, new_data_tail))
     }
 
     #[cfg(test)]
     pub(crate) fn set_txid_buffer_keys_budget(&mut self, budget: usize) {
         self.txid_buffer
-            .set_keys_budget(txid_buffer::TxidWriteBufferBudget::new(budget));
+            .set_keys_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
     }
 
     pub(crate) fn txid_buffer_is_empty(&self) -> bool {
@@ -11519,23 +11774,7 @@ impl HeaderStore {
 
     pub(crate) fn txid_meta(&self, height: usize) -> Result<TxIndexHeightMeta, ReadBlockError> {
         assert!(height < self.txid_count());
-        let persisted_count = self.persisted_txid_count();
-        if height >= persisted_count {
-            return Ok(self.txid_buffer.meta(height - persisted_count));
-        }
-        let full_count = self.txid_meta_sector_digests.len() * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        if height >= full_count {
-            return Ok(self.txid_meta_tail[height - full_count]);
-        }
-        let sector_index = height / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let slot = height % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let metas = self.read_tx_index_meta_sector(
-            FileId::TxidMeta,
-            TXID_META_SECTOR_LAYOUT,
-            &self.txid_meta_sector_digests,
-            sector_index,
-        )?;
-        Ok(metas[slot])
+        self.read_tx_index_meta(TxIndexMetaFile::Txid, height)
     }
 
     pub(crate) fn tx_index_lookup_plan(
@@ -11683,62 +11922,25 @@ impl HeaderStore {
             .prepare_append(snapshot.index_storage.as_mut(), snapshot.all_keys)
             .map_err(txid_error_to_storage)?;
 
-        let mut combined_meta =
-            Vec::with_capacity(snapshot.txid_meta_tail.len() + snapshot.buffered_metas.len());
-        combined_meta.extend_from_slice(&snapshot.txid_meta_tail);
-        combined_meta.extend_from_slice(&snapshot.buffered_metas);
-        let old_meta_full_sectors = snapshot.expected_txid.meta_full_sectors();
-        let new_meta_full_count = combined_meta.len() / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-        let new_meta_full_sectors = old_meta_full_sectors + new_meta_full_count as u64;
-        let mut meta_prev_digest = snapshot.expected_txid.meta_last_digest();
-        let mut new_meta_sectors = Vec::with_capacity(new_meta_full_count);
-        let mut new_meta_digests = Vec::with_capacity(new_meta_full_count);
-        for chunk_index in 0..new_meta_full_count {
-            let start = chunk_index * TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-            let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_tx_index_height_meta_sector(
-                TXID_META_SECTOR_LAYOUT,
-                snapshot.network,
-                sector_index,
-                meta_prev_digest,
-                &combined_meta[start..start + TX_INDEX_HEIGHT_METAS_PER_SECTOR],
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            meta_prev_digest = digest;
+        let flushed_meta = TxIndexMetaAppend {
+            network: snapshot.network,
+            height_count: snapshot.expected_txid.height_count(),
+            last_digest: snapshot.expected_txid.meta_last_digest(),
+            tail: &snapshot.txid_meta_tail,
+            buffered: &snapshot.buffered_metas,
         }
-        if !new_meta_sectors.is_empty() {
-            snapshot.index_storage.write_sectors(
-                FileId::TxidMeta,
-                old_meta_full_sectors,
-                &new_meta_sectors,
-            )?;
-            snapshot.index_storage.sync(FileId::TxidMeta)?;
-        }
-
-        let new_meta_tail =
-            combined_meta[new_meta_full_count * TX_INDEX_HEIGHT_METAS_PER_SECTOR..].to_vec();
-        let added_heights = u64::try_from(snapshot.buffered_metas.len())
-            .expect("buffered txid height count fits in u64");
-        let new_height_count = snapshot
-            .expected_txid
-            .height_count()
-            .checked_add(added_heights)
-            .expect("txid height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
+        .flush(snapshot.index_storage.as_mut(), TxIndexMetaFile::Txid)?;
         let tip = snapshot
             .buffered_metas
             .last()
             .expect("non-empty txid flush");
-        let height_count_nz = std::num::NonZeroU64::new(new_height_count)
-            .expect("flushed txid height count is nonzero");
         let tx_count_nz =
             std::num::NonZeroU64::new(tip.end_tx_num).expect("flushed txid tx count is nonzero");
         let new_txid = TxidCursor::Populated(NonEmptyTxidCursor {
-            height_count: height_count_nz,
+            height_count: flushed_meta.height_count,
             tx_count: tx_count_nz,
-            meta_full_sectors: new_meta_full_sectors,
-            meta_last_digest: meta_prev_digest,
+            meta_full_sectors: flushed_meta.meta_full_sectors,
+            meta_last_digest: flushed_meta.meta_last_digest,
             tip_block_hash: tip.block_hash,
             grid: prepared.grid_checkpoint().clone(),
         });
@@ -11747,8 +11949,8 @@ impl HeaderStore {
             expected_txid: snapshot.expected_txid,
             expected_buffer_metas_len: snapshot.expected_buffer_metas_len,
             new_txid,
-            new_meta_digests,
-            new_meta_tail,
+            new_meta_digests: flushed_meta.new_meta_digests,
+            new_meta_tail: flushed_meta.new_meta_tail,
             lsm: snapshot.lsm,
             prepared,
         })
@@ -11904,57 +12106,10 @@ impl HeaderStore {
         } else {
             let target_count_nz =
                 std::num::NonZeroU64::new(target_count as u64).expect("target_count is nonzero");
-            let last_meta = match self.txid_meta(target_count - 1) {
-                Ok(meta) => meta,
-                Err(ReadBlockError::Io(error)) => return Err(error),
-                Err(ReadBlockError::Corrupt) => {
-                    let io =
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, "corrupt txid_meta");
-                    return Err(StorageError::from_io(
-                        FileId::TxidMeta,
-                        Operation::Read,
-                        &io,
-                    ));
-                }
-            };
-            let target_tx_num = last_meta.end_tx_num;
+            let rewound = self.rewind_tx_index_meta(TxIndexMetaFile::Txid, target_count)?;
+            let target_tx_num = rewound.last_meta.end_tx_num;
             let target_tx_count_nz =
                 std::num::NonZeroU64::new(target_tx_num).expect("txid end_tx_num is nonzero");
-            let new_meta_full_sectors_usize = target_count / TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-            let new_meta_full_sectors = new_meta_full_sectors_usize as u64;
-            let new_meta_tail_count = target_count % TX_INDEX_HEIGHT_METAS_PER_SECTOR;
-            let new_meta_tail = if new_meta_tail_count == 0 {
-                Vec::new()
-            } else if new_meta_full_sectors == old_meta_full_sectors {
-                self.txid_meta_tail[..new_meta_tail_count].to_vec()
-            } else {
-                let metas = match self.read_tx_index_meta_sector(
-                    FileId::TxidMeta,
-                    TXID_META_SECTOR_LAYOUT,
-                    &self.txid_meta_sector_digests,
-                    new_meta_full_sectors_usize,
-                ) {
-                    Ok(metas) => metas,
-                    Err(ReadBlockError::Io(error)) => return Err(error),
-                    Err(ReadBlockError::Corrupt) => {
-                        let io = std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "corrupt txid_meta",
-                        );
-                        return Err(StorageError::from_io(
-                            FileId::TxidMeta,
-                            Operation::Read,
-                            &io,
-                        ));
-                    }
-                };
-                metas[..new_meta_tail_count].to_vec()
-            };
-            let meta_last_digest = if new_meta_full_sectors_usize == 0 {
-                [0; DIGEST_SIZE]
-            } else {
-                self.txid_meta_sector_digests[new_meta_full_sectors_usize - 1]
-            };
             let mut lsm = self
                 .txid_lsm
                 .take()
@@ -11982,12 +12137,12 @@ impl HeaderStore {
             let cursor = TxidCursor::Populated(NonEmptyTxidCursor {
                 height_count: target_count_nz,
                 tx_count: target_tx_count_nz,
-                meta_full_sectors: new_meta_full_sectors,
-                meta_last_digest,
-                tip_block_hash: last_meta.block_hash,
+                meta_full_sectors: rewound.meta_full_sectors,
+                meta_last_digest: rewound.meta_last_digest,
+                tip_block_hash: rewound.last_meta.block_hash,
                 grid: prepared.grid_checkpoint().clone(),
             });
-            (cursor, new_meta_tail, Some((lsm, prepared)))
+            (cursor, rewound.new_meta_tail, Some((lsm, prepared)))
         };
 
         let superblock = Superblock {
@@ -12661,7 +12816,12 @@ fn replay_pending_reorg_versioned(
     active.state = SuperblockState::Clean {
         sequence: next_sequence,
     };
-    write_superblock_slot_versioned(format_version, storage, network, active)?;
+    write_superblock(
+        SuperblockWrite::Slot(format_version),
+        storage,
+        network,
+        active,
+    )?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
     storage.sync(FileId::Reorg)?;
     Ok(())
@@ -12911,7 +13071,12 @@ fn replay_pending_migration_versioned(
     active.state = SuperblockState::Clean {
         sequence: pending_sequence.next_clean(),
     };
-    write_superblock_slot_versioned(target_version, storage, network, active)?;
+    write_superblock(
+        SuperblockWrite::Slot(target_version),
+        storage,
+        network,
+        active,
+    )?;
     storage.truncate_sectors(FileId::Reorg, 0)?;
     storage.sync(FileId::Reorg)?;
     assert!(matches!(active.state, SuperblockState::Clean { .. }));
@@ -13481,6 +13646,66 @@ pub(crate) mod test_support {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SharedSimUtxoGridStorage(SharedSimStorage);
+
+    impl Storage for SharedSimUtxoGridStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            assert_eq!(file, super::FileId::UtxoGrid);
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            _kind: super::SegmentKind,
+            _max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+        }
+
+        fn block_sector_reader(&self) -> super::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
+    }
+
     impl Storage for SharedSimStorage {
         fn sector_reader(
             &self,
@@ -13498,6 +13723,10 @@ pub(crate) mod test_support {
 
         fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
             Some(Box::new(SharedSimIndexStorage(self.clone())))
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SharedSimUtxoGridStorage(self.clone())))
         }
 
         fn read_sectors(
@@ -20015,6 +20244,10 @@ mod tests {
             self.inner.index_storage(name)
         }
 
+        fn utxo_grid_storage(&self) -> Option<Box<dyn super::Storage>> {
+            self.inner.utxo_grid_storage()
+        }
+
         fn read_sectors(
             &self,
             file: super::FileId,
@@ -20583,6 +20816,32 @@ mod tests {
         ));
     }
 
+    fn migration_crash_candidates(
+        base: &super::test_support::SimDisk,
+        ops: &[super::test_support::RecordedOp],
+        op_index: usize,
+    ) -> Vec<super::test_support::SimDisk> {
+        use super::test_support::{RecordedOp, SimDisk};
+
+        let mut candidates = vec![SimDisk::apply_recorded_prefix(base, ops, op_index, None)];
+        if let RecordedOp::Write { file, .. } = ops[op_index] {
+            let torn_offsets = [0, 4, 16, 44, super::SUPERBLOCK_BODY_SIZE];
+            if file == super::FileId::Superblock {
+                let staged = SimDisk::apply_recorded_barriers(base, ops, op_index);
+                candidates.extend(staged.crash_variants(&torn_offsets));
+            }
+            for offset in torn_offsets {
+                candidates.push(SimDisk::apply_recorded_prefix(
+                    base,
+                    ops,
+                    op_index,
+                    Some(offset),
+                ));
+            }
+        }
+        candidates
+    }
+
     #[test]
     fn migrate_v3_tail_only_and_multi_sector_survives_every_crash_and_torn_write() {
         let network = crate::chainparams::Network::Regtest;
@@ -20656,28 +20915,8 @@ mod tests {
                     }
                 }
 
-                let torn_offsets = [0usize, 4, 16, 44, 4064];
-                for prefix_len in 0..=ops.len() {
-                    let crashed = super::test_support::SimDisk::apply_recorded_prefix(
-                        &v3_base, &ops, prefix_len, None,
-                    );
-                    let mut candidates = vec![crashed];
-                    if prefix_len > 0
-                        && matches!(
-                            ops[prefix_len - 1],
-                            super::test_support::RecordedOp::Write { .. }
-                        )
-                    {
-                        for &offset in &torn_offsets {
-                            candidates.push(super::test_support::SimDisk::apply_recorded_prefix(
-                                &v3_base,
-                                &ops,
-                                prefix_len,
-                                Some(offset),
-                            ));
-                        }
-                    }
-                    for disk in candidates {
+                for op_index in 0..ops.len() {
+                    for disk in migration_crash_candidates(&v3_base, &ops, op_index) {
                         let recovery_shared = super::test_support::SharedSimStorage::new(disk);
                         let recovered_store = match super::HeaderStore::open_or_migrate(
                             Box::new(recovery_shared.clone()),
@@ -20727,7 +20966,7 @@ mod tests {
                             }
                             super::OpenedStore::LegacyV3 { .. }
                             | super::OpenedStore::LegacyV4 { .. } => {
-                                panic!("must be v5 after recovery at prefix {prefix_len}")
+                                panic!("must be v5 after recovery at operation {op_index}")
                             }
                         }
                     }
@@ -22264,29 +22503,9 @@ mod tests {
                 }
             }
 
-            let torn_offsets = [0usize, 4, 16, 44, 4064];
             let mut saw_recover_v4 = false;
-            for prefix_len in 0..=ops.len() {
-                let crashed = super::test_support::SimDisk::apply_recorded_prefix(
-                    &v4_base, &ops, prefix_len, None,
-                );
-                let mut candidates = vec![crashed];
-                if prefix_len > 0
-                    && matches!(
-                        ops[prefix_len - 1],
-                        super::test_support::RecordedOp::Write { .. }
-                    )
-                {
-                    for &offset in &torn_offsets {
-                        candidates.push(super::test_support::SimDisk::apply_recorded_prefix(
-                            &v4_base,
-                            &ops,
-                            prefix_len,
-                            Some(offset),
-                        ));
-                    }
-                }
-                for disk in candidates {
+            for op_index in 0..ops.len() {
+                for disk in migration_crash_candidates(&v4_base, &ops, op_index) {
                     let recovery_shared = super::test_support::SharedSimStorage::new(disk);
                     let recovered_store = match super::HeaderStore::open_or_migrate(
                         Box::new(recovery_shared.clone()),
@@ -22344,7 +22563,7 @@ mod tests {
                         }
                         super::OpenedStore::LegacyV3 { .. }
                         | super::OpenedStore::LegacyV4 { .. } => {
-                            panic!("must be v5 after recovery at prefix {prefix_len}")
+                            panic!("must be v5 after recovery at operation {op_index}")
                         }
                     }
                 }
@@ -23130,6 +23349,20 @@ mod tests {
             live_store.txpos_meta(0),
             Err(super::ReadBlockError::Corrupt)
         ));
+        let persisted_count = live_store.txpos_count();
+        for target_count in [50, 100] {
+            assert_eq!(
+                live_store.truncate_txpos_to(target_count),
+                Err(super::StorageError {
+                    file: super::FileId::TxposMeta,
+                    operation: super::Operation::Read,
+                    kind: std::io::ErrorKind::InvalidData,
+                    os_code: None,
+                })
+            );
+            assert!(!live_store.needs_recovery());
+            assert_eq!(live_store.txpos_count(), persisted_count);
+        }
         live_corrupt
             .disk()
             .corrupt_bit(super::FileId::TxposDir, 10, 0);
@@ -23342,7 +23575,7 @@ mod tests {
         assert!(saw_txid_grid_open_io);
 
         let live_txid = super::test_support::SharedSimStorage::new(shared.disk().reboot());
-        let (live_txid_store, _) =
+        let (mut live_txid_store, _) =
             super::HeaderStore::open_with_segment_limit(Box::new(live_txid.clone()), network, 64)
                 .unwrap();
         let prefix0: [u8; 8] = txids[0][..8].try_into().unwrap();
@@ -23387,6 +23620,20 @@ mod tests {
             live_txid_store.txid_meta(0),
             Err(super::ReadBlockError::Corrupt)
         ));
+        let persisted_count = live_txid_store.txid_count();
+        for target_count in [50, 100] {
+            assert_eq!(
+                live_txid_store.truncate_txid_to(target_count),
+                Err(super::StorageError {
+                    file: super::FileId::TxidMeta,
+                    operation: super::Operation::Read,
+                    kind: std::io::ErrorKind::InvalidData,
+                    os_code: None,
+                })
+            );
+            assert!(!live_txid_store.needs_recovery());
+            assert_eq!(live_txid_store.txid_count(), persisted_count);
+        }
 
         let mut trunc_txid_meta_disk = shared.disk().reboot();
         trunc_txid_meta_disk
@@ -27191,7 +27438,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+        assert_eq!(sb_syncs, 1);
 
         let (reopened_10, _) = super::HeaderStore::open_with_segment_limit(
             Box::new(super::test_support::SharedSimStorage::new(
@@ -27490,7 +27737,7 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(sb_syncs, super::SUPERBLOCK_MIRRORS_COUNT);
+        assert_eq!(sb_syncs, 1);
 
         let (reopened_11, _) = super::HeaderStore::open_with_segment_limit(
             Box::new(super::test_support::SharedSimStorage::new(
@@ -27866,5 +28113,252 @@ mod tests {
                 reopened_baseline.read_tx_pos(tx_num).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn superblock_slot_writes_shared_tails_distinct_mirror_digests_and_syncs_once() {
+        let network = crate::chainparams::Network::Regtest;
+        let headers = regtest_chain_headers(5);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                headers.last().unwrap().hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
+        for format_version in [
+            super::FormatVersion::V3,
+            super::FormatVersion::V4,
+            super::FormatVersion::V5,
+        ] {
+            for seq_value in [2u64, 3u64] {
+                let sb = store.clean_superblock(super::SuperblockSequence::new(seq_value).unwrap());
+                let slot = sb.sequence().slot();
+                let first_copy = (slot * super::SUPERBLOCK_MIRRORS_COUNT) as u32;
+                let second_copy = first_copy + 1;
+                let expected_tail_sectors = format_version.copy_sectors() as usize - 1;
+
+                let slot_shared =
+                    super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+                let mut writer = slot_shared.clone();
+                super::write_superblock(
+                    super::SuperblockWrite::Slot(format_version),
+                    &mut writer,
+                    network,
+                    &sb,
+                )
+                .unwrap();
+
+                let ops = slot_shared.disk().ops().to_vec();
+                assert_eq!(ops.len(), 5);
+                let start0 = super::copy_start_sector_versioned(format_version, first_copy);
+                let start1 = super::copy_start_sector_versioned(format_version, second_copy);
+
+                let (tails0, meta0, tails1, meta1) = match ops.as_slice() {
+                    [
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s0_tail,
+                            data: d0_tail,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s0_meta,
+                            data: d0_meta,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s1_tail,
+                            data: d1_tail,
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s1_meta,
+                            data: d1_meta,
+                        },
+                        super::test_support::RecordedOp::Sync {
+                            file: super::FileId::Superblock,
+                        },
+                    ] => {
+                        assert_eq!(*s0_tail, start0 + 1);
+                        assert_eq!(d0_tail.len(), expected_tail_sectors);
+                        assert_eq!(*s0_meta, start0);
+                        assert_eq!(d0_meta.len(), 1);
+                        assert_eq!(*s1_tail, start1 + 1);
+                        assert_eq!(d1_tail.len(), expected_tail_sectors);
+                        assert_eq!(*s1_meta, start1);
+                        assert_eq!(d1_meta.len(), 1);
+                        (d0_tail, &d0_meta[0], d1_tail, &d1_meta[0])
+                    }
+                    other => panic!("unexpected op trace for {format_version:?}: {other:?}"),
+                };
+
+                assert_eq!(tails0, tails1);
+                assert_eq!(&meta0.0[12..16], &first_copy.to_le_bytes());
+                assert_eq!(&meta1.0[12..16], &second_copy.to_le_bytes());
+                assert_ne!(
+                    &meta0.0[super::SUPERBLOCK_BODY_SIZE..],
+                    &meta1.0[super::SUPERBLOCK_BODY_SIZE..]
+                );
+
+                for (copy_index, written_meta, written_tails) in
+                    [(first_copy, meta0, tails0), (second_copy, meta1, tails1)]
+                {
+                    let expected: &[super::Sector] = match format_version {
+                        super::FormatVersion::V3 => {
+                            &super::encode_legacy_v3_superblock(network, copy_index, &sb)
+                        }
+                        super::FormatVersion::V4 => {
+                            &super::encode_legacy_v4_superblock(network, copy_index, &sb)
+                        }
+                        super::FormatVersion::V5 => {
+                            &super::encode_superblock(network, copy_index, &sb)
+                        }
+                    };
+                    assert_eq!(written_meta, &expected[0]);
+                    assert_eq!(written_tails, &expected[1..]);
+                    let decoded = match format_version {
+                        super::FormatVersion::V3 | super::FormatVersion::V4 => {
+                            super::read_legacy_superblock_copy(&slot_shared, network, copy_index)
+                        }
+                        super::FormatVersion::V5 => {
+                            super::read_superblock_copy(&slot_shared, network, copy_index)
+                        }
+                    }
+                    .unwrap();
+                    match (format_version, decoded) {
+                        (super::FormatVersion::V3, super::DecodedSuperblock::LegacyV3(copy))
+                        | (super::FormatVersion::V4, super::DecodedSuperblock::LegacyV4(copy))
+                        | (super::FormatVersion::V5, super::DecodedSuperblock::Valid(copy)) => {
+                            assert_eq!(*copy, sb)
+                        }
+                        _ => panic!("expected valid {format_version:?} copy"),
+                    }
+                }
+
+                let intact = slot_shared.disk().reboot();
+                slot_shared.disk().corrupt_bit(
+                    super::FileId::Superblock,
+                    start1 as usize * super::SECTOR_SIZE,
+                    0,
+                );
+                slot_shared.disk().clear_trace();
+                let mut copies: [Option<super::Superblock>; super::SUPERBLOCK_COPIES_COUNT] =
+                    [None, None, None, None];
+                copies[first_copy as usize] = Some(sb.clone());
+                let selected =
+                    super::select_active_superblock(format_version, &mut writer, network, &copies)
+                        .unwrap();
+                assert_eq!(selected, Some(sb));
+                assert_eq!(
+                    slot_shared
+                        .disk()
+                        .reboot()
+                        .durable_bytes(super::FileId::Superblock),
+                    intact.durable_bytes(super::FileId::Superblock)
+                );
+                let heal_ops = slot_shared.disk().ops().to_vec();
+                assert_eq!(heal_ops.len(), 3);
+                assert!(matches!(
+                    heal_ops.as_slice(),
+                    [
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s_tail,
+                            ..
+                        },
+                        super::test_support::RecordedOp::Write {
+                            file: super::FileId::Superblock,
+                            start_sector: s_meta,
+                            ..
+                        },
+                        super::test_support::RecordedOp::Sync {
+                            file: super::FileId::Superblock,
+                        },
+                    ] if *s_tail == start1 + 1 && *s_meta == start1
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn posix_storage_utxo_grid_storage_shares_handle_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo_utxo_grid_storage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let mut grid_storage = super::Storage::utxo_grid_storage(&storage).unwrap();
+
+        let mut sector0 = super::Sector::ZERO;
+        sector0.as_bytes_mut().fill(0x5A);
+        let mut sector1 = super::Sector::ZERO;
+        sector1.as_bytes_mut().fill(0xA5);
+        grid_storage
+            .write_sectors(super::FileId::UtxoGrid, 0, &[sector0, sector1])
+            .unwrap();
+
+        let mut aligned = super::AlignedSectorBuf::new(2);
+        aligned.as_bytes_mut().fill(0x3C);
+        grid_storage
+            .write_aligned_bytes(super::FileId::UtxoGrid, 2, &aligned)
+            .unwrap();
+        grid_storage
+            .write_padded_bytes(super::FileId::UtxoGrid, 4, &[0x7E; 128])
+            .unwrap();
+        grid_storage.sync(super::FileId::UtxoGrid).unwrap();
+        assert_eq!(
+            grid_storage.file_bytes(super::FileId::UtxoGrid).unwrap(),
+            5 * super::SECTOR_SIZE as u64
+        );
+
+        let mut read_via_grid = vec![super::Sector::ZERO; 5];
+        grid_storage
+            .read_sectors(super::FileId::UtxoGrid, 0, &mut read_via_grid)
+            .unwrap();
+        assert_eq!(read_via_grid[0].as_bytes(), &[0x5A; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[1].as_bytes(), &[0xA5; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[2].as_bytes(), &[0x3C; super::SECTOR_SIZE]);
+        assert_eq!(read_via_grid[3].as_bytes(), &[0x3C; super::SECTOR_SIZE]);
+        assert_eq!(&read_via_grid[4].as_bytes()[..128], &[0x7E; 128]);
+        assert_eq!(
+            &read_via_grid[4].as_bytes()[128..],
+            &[0x00; super::SECTOR_SIZE - 128]
+        );
+
+        let reader = super::Storage::sector_reader(&storage, super::FileId::UtxoGrid).unwrap();
+        let mut read_via_reader = vec![super::Sector::ZERO; 2];
+        reader.read_sectors(0, &mut read_via_reader).unwrap();
+        assert_eq!(read_via_reader[0].as_bytes(), &[0x5A; super::SECTOR_SIZE]);
+        assert_eq!(read_via_reader[1].as_bytes(), &[0xA5; super::SECTOR_SIZE]);
+
+        let mut aligned_out = super::AlignedSectorBuf::new(2);
+        grid_storage
+            .read_aligned_bytes(super::FileId::UtxoGrid, 2, aligned_out.read_buffer(2))
+            .unwrap();
+        assert_eq!(aligned_out.as_bytes(), &[0x3C; 2 * super::SECTOR_SIZE]);
+
+        grid_storage
+            .truncate_sectors(super::FileId::UtxoGrid, 2)
+            .unwrap();
+        assert_eq!(
+            grid_storage.file_bytes(super::FileId::UtxoGrid).unwrap(),
+            2 * super::SECTOR_SIZE as u64
+        );
+
+        drop(grid_storage);
+        drop(reader);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

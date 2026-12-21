@@ -521,13 +521,7 @@ impl FreeSet {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn block_count_max(&self) -> u64 {
         self.block_count_max
     }
@@ -542,24 +536,12 @@ impl FreeSet {
         live.unwrap_or(0)
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn committed_count(&self) -> u64 {
         self.committed_count
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set accessor is not yet wired to main"
-        )
-    )]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn pending_release_count(&self) -> u64 {
         self.released_count
     }
@@ -637,13 +619,7 @@ impl FreeSet {
         assert!(self.reserved_count <= self.block_count_max);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set allocator is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn acquire(&mut self) -> Option<BlockAddress> {
         let address = self.peek_available()?;
         self.acquire_specific(address);
@@ -751,13 +727,7 @@ impl FreeSet {
         self.released_count = 0;
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set checkpoint commit is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn commit_working(&mut self) {
         assert_eq!(self.reserved.len(), self.committed.len());
         let next_count = self.allocated_count();
@@ -773,13 +743,7 @@ impl FreeSet {
         assert!(self.committed_count <= self.block_count_max);
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "Storage slice 3 free set encoding is not yet wired to main"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn encode_checkpoint(&self) -> Vec<Vec<u8>> {
         encode_free_set_words(&self.committed, self.block_count_max, self.committed_count)
     }
@@ -1921,21 +1885,25 @@ impl ExternalGrid {
         &self.inner.free_set_pointers
     }
 
-    fn check_write_capacity(&self, count: usize) -> Result<(), GridWriteError> {
-        if self.needs_recovery {
-            return Err(GridWriteError::NeedsRecovery);
-        }
+    pub(crate) fn writable_block_count(&self) -> u64 {
+        assert!(!self.needs_recovery);
         let chunks = u64::try_from(self.inner.free_set.chunk_count()).expect("chunk count fits");
         let headroom = if self.inner.free_set_pointers.is_empty() {
             chunks.checked_mul(2).expect("chunk headroom fits")
         } else {
             chunks
         };
-        let available = self
-            .inner
+        self.inner
             .free_set
             .available_count()
-            .saturating_sub(headroom);
+            .saturating_sub(headroom)
+    }
+
+    fn check_write_capacity(&self, count: usize) -> Result<(), GridWriteError> {
+        if self.needs_recovery {
+            return Err(GridWriteError::NeedsRecovery);
+        }
+        let available = self.writable_block_count();
         if u64::try_from(count).expect("block count fits in u64") > available {
             return Err(GridWriteError::NoSpace);
         }
@@ -2889,6 +2857,72 @@ pub(crate) mod sim {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SimUtxoGridStorage(SimStorage);
+
+    impl Storage for SimUtxoGridStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert_eq!(file, crate::storage::FileId::UtxoGrid);
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert_eq!(file, crate::storage::FileId::UtxoGrid);
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert_eq!(file, crate::storage::FileId::UtxoGrid);
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert_eq!(file, crate::storage::FileId::UtxoGrid);
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            assert_eq!(file, crate::storage::FileId::UtxoGrid);
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            _kind: crate::storage::SegmentKind,
+            _max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
+    }
+
     impl Storage for SimStorage {
         fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
             Some(Box::new(self.clone()))
@@ -2896,6 +2930,10 @@ pub(crate) mod sim {
 
         fn index_storage(&self, _name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
             Some(Box::new(SimIndexStorage(self.clone())))
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SimUtxoGridStorage(self.clone())))
         }
 
         fn read_sectors(

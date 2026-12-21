@@ -6,7 +6,11 @@ const EMBEDDED_ASMAP_SHA256: [u8; 32] = [
 ];
 
 fn main() -> std::process::ExitCode {
-    println!("cargo:rerun-if-changed={EMBEDDED_ASMAP_PATH}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        println!("cargo::error=elo supports Linux only");
+        return std::process::ExitCode::SUCCESS;
+    }
+    println!("cargo::rerun-if-changed={EMBEDDED_ASMAP_PATH}");
     let bytes = match std::fs::read(EMBEDDED_ASMAP_PATH) {
         Ok(bytes) => bytes,
         Err(error) => {

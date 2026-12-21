@@ -30,12 +30,16 @@ const FILTER_BUILD_ATTEMPTS_MAX: u32 = 128;
 
 const FILTER_HEADER_SIZE: usize = 16;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_MAGIC: [u8; 4] = *b"ELOT";
 
+#[cfg(any(test, fuzzing))]
 const TABLE_VERSION: u32 = 1;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_HEADER_SIZE: usize = 24;
 
+#[cfg(any(test, fuzzing))]
 const TABLE_CHECKSUM_SIZE: usize = 32;
 
 const TABLE_ENTRIES_MAX: u32 = 16_777_216;
@@ -153,6 +157,7 @@ const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX.is_power_of_two());
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MIN < FILTER_SEGMENT_LENGTH_MAX);
 const _: () = assert!(FILTER_SEGMENT_LENGTH_MAX < FILTER_ARRAY_LENGTH_MAX);
 const _: () = assert!(TABLE_ENTRIES_MAX <= FILTER_KEYS_MAX);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(TABLE_HEADER_SIZE == 4 + 3 * size_of::<u32>() + size_of::<u64>());
 const _: () = assert!(FILTER_HEADER_SIZE == size_of::<u64>() + 2 * size_of::<u32>());
 const _: () = assert!(OUTPOINT_ENCODED_SIZE == 32 + size_of::<u32>());
@@ -877,10 +882,6 @@ pub(crate) struct Nursery {
     entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, NurserySlot>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 impl Nursery {
     pub(crate) fn new(bytes_budget: usize) -> Nursery {
         Nursery {
@@ -913,6 +914,7 @@ impl Nursery {
         self.bytes_used > self.bytes_budget
     }
 
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -1410,26 +1412,29 @@ impl Nursery {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(any(test, fuzzing)),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 pub(crate) enum TableError {
     TooManyEntries(usize),
     NullOutPoint,
     UnsortedOrDuplicateEntries,
+    #[cfg(any(test, fuzzing))]
     Truncated,
+    #[cfg(any(test, fuzzing))]
     ChecksumMismatch,
+    #[cfg(any(test, fuzzing))]
     InvalidMagic([u8; 4]),
+    #[cfg(any(test, fuzzing))]
     UnsupportedVersion(u32),
+    #[cfg(any(test, fuzzing))]
     LengthMismatch,
     Filter(FilterError),
+    #[cfg(any(test, fuzzing))]
     FilterMismatch,
     InvalidEntryTag(u8),
     InvalidAmount(i64),
     ZeroHeight,
     InvalidCoinbaseFlag(u8),
     UnspendableScript,
+    #[cfg(any(test, fuzzing))]
     TrailingEntryBytes,
     Serialize(crate::serialize::Error),
 }
@@ -1444,16 +1449,22 @@ impl std::fmt::Display for TableError {
             TableError::UnsortedOrDuplicateEntries => {
                 write!(f, "table entries are not strictly sorted by outpoint")
             }
+            #[cfg(any(test, fuzzing))]
             TableError::Truncated => write!(f, "table bytes are truncated"),
+            #[cfg(any(test, fuzzing))]
             TableError::ChecksumMismatch => write!(f, "table checksum mismatch"),
+            #[cfg(any(test, fuzzing))]
             TableError::InvalidMagic(magic) => write!(f, "table has invalid magic {magic:02x?}"),
+            #[cfg(any(test, fuzzing))]
             TableError::UnsupportedVersion(version) => {
                 write!(f, "table has unsupported version {version}")
             }
+            #[cfg(any(test, fuzzing))]
             TableError::LengthMismatch => {
                 write!(f, "table section lengths do not match payload length")
             }
             TableError::Filter(error) => write!(f, "table filter error: {error}"),
+            #[cfg(any(test, fuzzing))]
             TableError::FilterMismatch => {
                 write!(f, "table filter does not match table entries")
             }
@@ -1464,6 +1475,7 @@ impl std::fmt::Display for TableError {
                 write!(f, "table coin has invalid coinbase flag {flag:#04x}")
             }
             TableError::UnspendableScript => write!(f, "table coin has unspendable script"),
+            #[cfg(any(test, fuzzing))]
             TableError::TrailingEntryBytes => write!(f, "table entries section has trailing bytes"),
             TableError::Serialize(error) => write!(f, "table decode error: {error}"),
         }
@@ -1472,11 +1484,8 @@ impl std::fmt::Display for TableError {
 
 impl std::error::Error for TableError {}
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 pub(crate) enum TableLookup<'a> {
     Coin(&'a ForestCoin),
     Tombstone,
@@ -1493,10 +1502,6 @@ pub(crate) struct Table {
     filter: BinaryFuse8,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired to chainstate in a follow-up #121 slice")
-)]
 impl Table {
     pub(crate) fn build(entries: Vec<TableEntry>) -> Result<Table, TableError> {
         Table::build_with_entries_max(entries, TABLE_ENTRIES_MAX)
@@ -1527,6 +1532,7 @@ impl Table {
         Ok(Table { entries, filter })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -1544,6 +1550,7 @@ impl Table {
         &self.filter
     }
 
+    #[cfg(test)]
     pub(crate) fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> TableLookup<'_> {
         if !self.filter.contains(outpoint_key_hash(outpoint)) {
             return TableLookup::Miss;
@@ -1560,6 +1567,7 @@ impl Table {
         }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut filter_bytes =
             Vec::with_capacity(FILTER_HEADER_SIZE + self.filter.fingerprints_len());
@@ -1604,6 +1612,7 @@ impl Table {
         out
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(bytes: &[u8]) -> Result<Table, TableError> {
         if bytes.len() < TABLE_HEADER_SIZE + TABLE_CHECKSUM_SIZE {
             return Err(TableError::Truncated);
@@ -2146,6 +2155,33 @@ impl From<crate::grid::GridCheckpointError> for ForestError {
 impl From<TableError> for ForestError {
     fn from(error: TableError) -> ForestError {
         ForestError::Table(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilterGridReadError {
+    Grid(crate::grid::GridError),
+    ChunkLength,
+    Decode(FilterError),
+}
+
+impl From<crate::grid::GridError> for FilterGridReadError {
+    fn from(error: crate::grid::GridError) -> FilterGridReadError {
+        FilterGridReadError::Grid(error)
+    }
+}
+
+impl From<FilterGridReadError> for ForestError {
+    fn from(error: FilterGridReadError) -> ForestError {
+        match error {
+            FilterGridReadError::Grid(error) => ForestError::Grid(error),
+            FilterGridReadError::ChunkLength => {
+                ForestError::Corrupt(ForestCorruptReason::FilterChunkLength)
+            }
+            FilterGridReadError::Decode(error) => {
+                ForestError::Corrupt(ForestCorruptReason::FilterDecode(error))
+            }
+        }
     }
 }
 
@@ -2765,19 +2801,28 @@ pub(crate) fn read_table_from_grid<G: GridReader>(
     }
 }
 
-fn write_filter_to_grid<G: GridWriter>(
+pub(crate) fn is_valid_filter_grid_layout(filter_len: u32, block_count: usize) -> bool {
+    let filter_len = u32_to_usize(filter_len);
+    (FILTER_HEADER_SIZE..=FILTER_ENCODED_SIZE_MAX).contains(&filter_len)
+        && block_count == filter_len.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX)
+}
+
+pub(crate) fn write_filter_to_grid<G: GridWriter>(
     grid: &mut G,
     filter: &BinaryFuse8,
-) -> Result<(u32, Vec<crate::grid::BlockPointer>), ForestError> {
+) -> Result<(u32, Vec<crate::grid::BlockPointer>), crate::grid::GridWriteError> {
     let mut bytes = Vec::with_capacity(FILTER_HEADER_SIZE + filter.fingerprints_len());
     filter.encode(&mut bytes);
-    let filter_len = u32::try_from(bytes.len()).map_err(|_| ForestError::TableTooLarge)?;
-    let chunks: Vec<(crate::grid::UserBlockKind, &[u8])> = bytes
+    assert!(bytes.len() >= FILTER_HEADER_SIZE);
+    assert!(bytes.len() <= FILTER_ENCODED_SIZE_MAX);
+    let filter_len = usize_to_u32(bytes.len());
+    let batch: Vec<(crate::grid::UserBlockKind, &[u8])> = bytes
         .chunks(crate::grid::BLOCK_PAYLOAD_MAX)
         .map(|chunk| (crate::grid::UserBlockKind::Filter, chunk))
         .collect();
-    let pointers = grid.write_blocks(&chunks)?;
+    let pointers = grid.write_blocks(&batch)?;
     assert!(!pointers.is_empty());
+    assert_eq!(pointers.len(), batch.len());
     Ok((filter_len, pointers))
 }
 
@@ -2786,43 +2831,29 @@ fn decoded_record_capacity(count: usize, available_bytes: usize, min_record_byte
     count.min(available_bytes / min_record_bytes)
 }
 
-fn read_filter_from_grid<G: GridReader>(
+pub(crate) fn read_filter_from_grid<G: GridReader>(
     grid: &G,
     filter_len: u32,
     pointers: &[crate::grid::BlockPointer],
-) -> Result<BinaryFuse8, ForestError> {
+) -> Result<BinaryFuse8, FilterGridReadError> {
     let expected_len = u32_to_usize(filter_len);
-    if !(FILTER_HEADER_SIZE..=FILTER_ENCODED_SIZE_MAX).contains(&expected_len) {
-        return Err(ForestError::Corrupt(ForestCorruptReason::FilterChunkLength));
-    }
-    let expected_chunks = expected_len.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
-    if pointers.len() != expected_chunks {
-        return Err(ForestError::Corrupt(ForestCorruptReason::FilterChunkLength));
+    if !is_valid_filter_grid_layout(filter_len, pointers.len()) {
+        return Err(FilterGridReadError::ChunkLength);
     }
     let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
-    for (batch_idx, batch) in pointers
-        .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
-        .enumerate()
-    {
+    for batch in pointers.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
         let payloads = grid.read_blocks(batch, crate::grid::UserBlockKind::Filter)?;
         assert_eq!(payloads.len(), batch.len());
-        for (offset, chunk) in payloads.into_iter().enumerate() {
-            let index = batch_idx * crate::grid::GRID_IO_BATCH_BLOCKS_MAX + offset;
-            let is_last = index + 1 == pointers.len();
-            if !is_last && chunk.len() != crate::grid::BLOCK_PAYLOAD_MAX {
-                return Err(ForestError::Corrupt(ForestCorruptReason::FilterChunkLength));
-            }
-            if is_last && chunk.is_empty() {
-                return Err(ForestError::Corrupt(ForestCorruptReason::FilterChunkLength));
+        for chunk in payloads {
+            let remaining = expected_len - bytes.len();
+            if chunk.len() != remaining.min(crate::grid::BLOCK_PAYLOAD_MAX) {
+                return Err(FilterGridReadError::ChunkLength);
             }
             bytes.extend_from_slice(&chunk);
         }
     }
-    if bytes.len() != expected_len {
-        return Err(ForestError::Corrupt(ForestCorruptReason::FilterChunkLength));
-    }
-    BinaryFuse8::decode(&bytes)
-        .map_err(|error| ForestError::Corrupt(ForestCorruptReason::FilterDecode(error)))
+    assert_eq!(bytes.len(), expected_len);
+    BinaryFuse8::decode(&bytes).map_err(FilterGridReadError::Decode)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2888,10 +2919,12 @@ impl TableMetaStorage {
         self.as_descriptor().root()
     }
 
+    #[cfg(test)]
     fn is_indexed(&self) -> bool {
         self.as_descriptor().is_indexed()
     }
 
+    #[cfg(test)]
     fn data_block_count(&self) -> u32 {
         self.as_descriptor().data_block_count()
     }
@@ -2910,44 +2943,53 @@ pub(crate) struct TableMeta {
     filter: BinaryFuse8,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
 impl TableMeta {
+    #[cfg(test)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn root(&self) -> crate::grid::BlockPointer {
         self.storage.root()
     }
 
+    #[cfg(test)]
     pub(crate) fn is_indexed(&self) -> bool {
         self.storage.is_indexed()
     }
 
+    #[cfg(test)]
     pub(crate) fn data_block_count(&self) -> u32 {
         self.storage.data_block_count()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn entry_count(&self) -> u32 {
         self.entry_count.get()
     }
 
+    #[cfg(test)]
     pub(crate) fn byte_size(&self) -> u64 {
         self.byte_size
     }
 
+    #[cfg(test)]
     pub(crate) fn min_key(&self) -> crate::transaction::NonNullOutPoint {
         self.min_key
     }
 
+    #[cfg(test)]
     pub(crate) fn max_key(&self) -> crate::transaction::NonNullOutPoint {
         self.max_key
     }
 
+    #[cfg(test)]
     pub(crate) fn filter(&self) -> &BinaryFuse8 {
         &self.filter
     }
 
+    #[cfg(test)]
     pub(crate) fn filter_blocks(&self) -> &[crate::grid::BlockPointer] {
         &self.filter_blocks
     }
@@ -3079,11 +3121,8 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTableMeta, ForestCorrup
     } else {
         min_key < max_key
     };
-    let filter_len_usize = u32_to_usize(filter_len);
     let filter_block_count = u32_to_usize(filter_block_count_u32);
-    let valid_filter = (FILTER_HEADER_SIZE..=FILTER_ENCODED_SIZE_MAX).contains(&filter_len_usize)
-        && filter_block_count >= 1
-        && filter_block_count == filter_len_usize.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX);
+    let valid_filter = is_valid_filter_grid_layout(filter_len, filter_block_count);
     if !valid_entries || !valid_keys || !valid_filter {
         return Err(ForestCorruptReason::ManifestTableMeta);
     }
@@ -3120,7 +3159,6 @@ pub(crate) struct LevelManifest {
     levels: [std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT],
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired to chainstate in #133"))]
 impl LevelManifest {
     pub(crate) fn empty() -> LevelManifest {
         LevelManifest {
@@ -3129,16 +3167,19 @@ impl LevelManifest {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn next_table_id(&self) -> u64 {
         self.next_table_id
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn levels(
         &self,
     ) -> &[std::sync::Arc<Vec<std::sync::Arc<TableMeta>>>; FOREST_LEVELS_COUNT] {
         &self.levels
     }
 
+    #[cfg(test)]
     pub(crate) fn level(&self, index: usize) -> &[std::sync::Arc<TableMeta>] {
         &self.levels[index]
     }
@@ -3147,6 +3188,7 @@ impl LevelManifest {
         self.levels.iter().map(|level| level.len()).sum()
     }
 
+    #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> u64 {
         self.levels
             .iter()
@@ -4740,6 +4782,11 @@ fn lookup_manifest_on_grid<G: BlockReader>(
     Ok(None)
 }
 
+pub(crate) enum PrefetchSource<'a> {
+    Storage(&'a dyn crate::storage::Storage),
+    SectorReader(std::sync::Arc<dyn crate::storage::SectorReader>),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefetchedCoins {
     entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, Option<ForestCoin>>,
@@ -5700,6 +5747,10 @@ pub(crate) struct ExternalCoinForest {
     config: ForestConfig,
     has_pending_checkpoint: bool,
     prefetch_pool: PrefetchPool,
+    #[cfg(test)]
+    prefetch_calls: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -5713,8 +5764,84 @@ impl Clone for ExternalCoinForest {
             config: self.config,
             has_pending_checkpoint: self.has_pending_checkpoint,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         }
     }
+}
+
+fn manifest_encoded_byte_len(manifest: &LevelManifest) -> usize {
+    let mut total = 20 + FOREST_LEVELS_COUNT * 4;
+    for level in &manifest.levels {
+        for meta in level.iter() {
+            total = total.saturating_add(
+                MANIFEST_TABLE_META_MIN_SIZE
+                    + meta.filter_blocks.len() * BLOCK_POINTER_ENCODED_SIZE,
+            );
+        }
+    }
+    total
+}
+
+fn estimate_manifest_blocks_for_bytes(payload_len: usize) -> u64 {
+    if payload_len <= crate::grid::BLOCK_PAYLOAD_MAX {
+        return 1;
+    }
+    usize_to_u64(payload_len.div_ceil(MANIFEST_CHUNK_DATA_MAX) + 1)
+}
+
+fn estimate_step_and_manifest_blocks(
+    working_manifest: &LevelManifest,
+    merge_inputs_bytes: u64,
+    remaining_source_bytes: u64,
+    total_merge_entries: usize,
+    remaining_source_entries: usize,
+    target_table_bytes: usize,
+) -> u64 {
+    let total_merge_entries_u64 = usize_to_u64(total_merge_entries);
+    let remaining_source_entries_u64 = usize_to_u64(remaining_source_entries);
+    let target_bytes_u64 = usize_to_u64(target_table_bytes.max(1));
+    let max_dest_tables = if total_merge_entries_u64 == 0 {
+        0
+    } else {
+        merge_inputs_bytes
+            .saturating_mul(2)
+            .checked_div(target_bytes_u64)
+            .unwrap_or(0)
+            .saturating_add(2)
+            .min(total_merge_entries_u64)
+    };
+    let max_output_tables = max_dest_tables.saturating_add(u64::from(remaining_source_entries > 0));
+    let total_output_bytes = merge_inputs_bytes.saturating_add(remaining_source_bytes);
+    let total_output_entries = total_merge_entries_u64.saturating_add(remaining_source_entries_u64);
+    let payload_max = usize_to_u64(TABLE_DATA_PAYLOAD_MAX);
+    let max_data_blocks = total_output_bytes
+        .div_ceil(payload_max)
+        .saturating_mul(2)
+        .saturating_add(max_output_tables)
+        .min(total_output_entries);
+    let max_index_blocks = max_output_tables;
+    let block_payload_max = usize_to_u64(crate::grid::BLOCK_PAYLOAD_MAX);
+    let max_filter_bytes = max_output_tables
+        .saturating_mul(28)
+        .saturating_add(total_output_entries.saturating_mul(7));
+    let max_filter_blocks = max_output_tables.saturating_add(max_filter_bytes / block_payload_max);
+
+    let current_manifest_bytes = usize_to_u64(manifest_encoded_byte_len(working_manifest));
+    let extra_manifest_bytes = max_output_tables
+        .saturating_mul(usize_to_u64(MANIFEST_TABLE_META_MIN_SIZE))
+        .saturating_add(max_filter_blocks.saturating_mul(usize_to_u64(BLOCK_POINTER_ENCODED_SIZE)));
+    let max_manifest_bytes =
+        usize::try_from(current_manifest_bytes.saturating_add(extra_manifest_bytes))
+            .unwrap_or(usize::MAX);
+    let max_manifest_blocks = estimate_manifest_blocks_for_bytes(max_manifest_bytes);
+
+    max_data_blocks
+        .saturating_add(max_index_blocks)
+        .saturating_add(max_filter_blocks)
+        .saturating_add(max_manifest_blocks)
 }
 
 enum PreparedInputStorage {
@@ -6359,6 +6486,10 @@ impl ExternalCoinForest {
             config,
             has_pending_checkpoint: false,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -6382,6 +6513,10 @@ impl ExternalCoinForest {
             config,
             has_pending_checkpoint: false,
             prefetch_pool: PrefetchPool::new(),
+            #[cfg(test)]
+            prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -6434,12 +6569,83 @@ impl ExternalCoinForest {
         lookup_manifest_on_grid(&self.grid.as_reader(storage), &self.manifest, outpoint)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prefetch_calls(&self) -> u64 {
+        self.prefetch_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_prefetch_in_flight_max(&self) -> usize {
+        self.last_prefetch_in_flight_max
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn prefetch_with_block_reader(
+        &self,
+        block_reader: crate::grid::OwnedGridBlockReader,
+        disk_candidates: &[crate::transaction::NonNullOutPoint],
+        in_flight_max: usize,
+        entries: &mut std::collections::BTreeMap<
+            crate::transaction::NonNullOutPoint,
+            Option<ForestCoin>,
+        >,
+    ) -> Result<(), ForestError> {
+        assert!(!disk_candidates.is_empty());
+        assert!((1..=PREFETCH_IN_FLIGHT_CAP).contains(&in_flight_max));
+        if disk_candidates.len() == 1 || in_flight_max == 1 {
+            return prefetch_manifest_grouped(
+                &self.manifest,
+                disk_candidates,
+                entries,
+                |groups, entries| {
+                    execute_prefetch_groups_sequential(&block_reader, &groups, entries)
+                },
+            );
+        }
+        let block_reader = std::sync::Arc::new(block_reader);
+        prefetch_manifest_grouped(
+            &self.manifest,
+            disk_candidates,
+            entries,
+            |groups, entries| {
+                if groups.len() == 1 {
+                    execute_prefetch_groups_sequential(block_reader.as_ref(), &groups, entries)
+                } else {
+                    let worker_count = in_flight_max.min(groups.len());
+                    self.prefetch_pool.execute(
+                        std::sync::Arc::clone(&block_reader),
+                        groups,
+                        worker_count,
+                        entries,
+                    )
+                }
+            },
+        )
+    }
+
     pub(crate) fn prefetch(
         &self,
         storage: &dyn crate::storage::Storage,
         outpoints: &[crate::transaction::NonNullOutPoint],
         in_flight_max: usize,
     ) -> Result<PrefetchedCoins, ForestError> {
+        self.prefetch_from_source(PrefetchSource::Storage(storage), outpoints, in_flight_max)
+    }
+
+    pub(crate) fn prefetch_from_source(
+        &self,
+        source: PrefetchSource<'_>,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+        in_flight_max: usize,
+    ) -> Result<PrefetchedCoins, ForestError> {
+        #[cfg(test)]
+        {
+            self.prefetch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.last_prefetch_in_flight_max
+                .store(in_flight_max, std::sync::atomic::Ordering::Relaxed);
+        }
         if self.grid.needs_recovery() {
             return Err(ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
@@ -6452,42 +6658,30 @@ impl ExternalCoinForest {
         if disk_candidates.is_empty() {
             return Ok(PrefetchedCoins { entries });
         }
-        if disk_candidates.len() == 1 || in_flight_max == 1 {
-            let reader = self.grid.as_reader(storage);
-            prefetch_manifest_grouped(
-                &self.manifest,
-                &disk_candidates,
-                &mut entries,
-                |groups, entries| execute_prefetch_groups_sequential(&reader, &groups, entries),
-            )?;
-            return Ok(PrefetchedCoins { entries });
-        }
-        if let Some(block_reader) = self.grid.block_reader(storage) {
-            let block_reader = std::sync::Arc::new(block_reader);
-            prefetch_manifest_grouped(
-                &self.manifest,
-                &disk_candidates,
-                &mut entries,
-                |groups, entries| {
-                    if groups.len() == 1 {
-                        execute_prefetch_groups_sequential(block_reader.as_ref(), &groups, entries)
-                    } else {
-                        let worker_count = in_flight_max.min(groups.len());
-                        self.prefetch_pool.execute(
-                            std::sync::Arc::clone(&block_reader),
-                            groups,
-                            worker_count,
-                            entries,
-                        )
-                    }
-                },
-            )?;
-            return Ok(PrefetchedCoins { entries });
-        }
-        let reader = self.grid.as_reader(storage);
-        prefetch_candidates_from_reader(
-            &reader,
-            &self.manifest,
+        let block_reader = match source {
+            PrefetchSource::SectorReader(reader) => {
+                self.grid.block_reader_with_sector_reader(reader)
+            }
+            PrefetchSource::Storage(storage) => {
+                if disk_candidates.len() > 1
+                    && in_flight_max > 1
+                    && let Some(reader) = self.grid.block_reader(storage)
+                {
+                    reader
+                } else {
+                    prefetch_candidates_from_reader(
+                        &self.grid.as_reader(storage),
+                        &self.manifest,
+                        &disk_candidates,
+                        in_flight_max,
+                        &mut entries,
+                    )?;
+                    return Ok(PrefetchedCoins { entries });
+                }
+            }
+        };
+        self.prefetch_with_block_reader(
+            block_reader,
             &disk_candidates,
             in_flight_max,
             &mut entries,
@@ -6663,296 +6857,394 @@ impl ExternalCoinForest {
         manifest_needs_compaction(&self.manifest, &self.config)
     }
 
-    fn plan_compaction(
-        &self,
-        source_level: usize,
-    ) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
-        plan_manifest_compaction(&self.manifest, &self.config, source_level)
+    #[cfg(test)]
+    pub(crate) fn set_config_for_test(&mut self, config: ForestConfig) {
+        assert!(config.is_valid());
+        self.config = config;
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn prepare_compact_step(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
     ) -> Result<Option<PreparedForestCompaction>, ForestError> {
+        self.prepare_compact_batch(storage, 1)
+    }
+
+    pub(crate) fn prepare_compact_batch(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        max_steps: usize,
+    ) -> Result<Option<PreparedForestCompaction>, ForestError> {
+        assert!(max_steps >= 1);
         if self.grid.needs_recovery() {
             return Err(ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
             ));
         }
         assert!(!self.has_pending_checkpoint);
-        let Some(source_level) = self.needs_compaction() else {
+        if self.needs_compaction().is_none() {
             return Ok(None);
-        };
-        let dest_level = source_level + 1;
-        let Some((source_range, dest_range)) = self.plan_compaction(source_level) else {
-            return Ok(None);
-        };
-
-        let source_slice = &self.manifest.levels[source_level][source_range.clone()];
-        let dest_slice = &self.manifest.levels[dest_level][dest_range.clone()];
-        let total_unsplit_bytes =
-            sum_table_bytes(source_slice).saturating_add(sum_table_bytes(dest_slice));
-        let needs_split = should_split_compaction(
-            source_slice.len(),
-            dest_slice.len(),
-            total_unsplit_bytes,
-            self.config.compaction_bytes_max,
-            COMPACTION_TABLES_MAX,
-        );
-
-        let mut prepared_sources: Vec<PreparedInputTable> = Vec::with_capacity(source_slice.len());
-        {
-            let reader = self.grid.as_reader(storage);
-            for meta in source_slice {
-                prepared_sources.push(prepare_input_table(&reader, meta)?);
-            }
         }
 
-        let (effective_dest_range, source_entry_limit, merge_inputs_bytes) = if needs_split {
-            assert_eq!(prepared_sources.len(), 1);
-            let reader = self.grid.as_reader(storage);
-            let (chosen_dest_count, entry_cursor, merge_bytes) = plan_source_split_streaming(
-                &reader,
-                &prepared_sources[0],
-                dest_slice,
-                self.config.compaction_bytes_max,
-                COMPACTION_DEST_TABLES_MAX,
-            )?;
-            (
-                dest_range.start..(dest_range.start + chosen_dest_count),
-                Some(entry_cursor),
-                merge_bytes,
-            )
-        } else {
-            (dest_range.clone(), None, total_unsplit_bytes)
-        };
-
-        let consumed_dest_slice = &self.manifest.levels[dest_level][effective_dest_range.clone()];
-        let mut prepared_dests: Vec<PreparedInputTable> =
-            Vec::with_capacity(consumed_dest_slice.len());
-        {
-            let reader = self.grid.as_reader(storage);
-            for meta in consumed_dest_slice {
-                prepared_dests.push(prepare_input_table(&reader, meta)?);
-            }
-        }
-
-        let mut release_addresses: Vec<crate::grid::BlockAddress> = Vec::new();
-        for prepared in prepared_sources.iter().chain(prepared_dests.iter()) {
-            release_addresses.extend_from_slice(&prepared.release_blocks);
-        }
-        for old_ptr in &self.manifest_blocks {
-            release_addresses.push(old_ptr.address);
-        }
-        let mut release_unique = std::collections::BTreeSet::new();
-        for &address in &release_addresses {
-            if !self.grid.free_set().is_committed(address) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestUnallocatedBlock,
-                ));
-            }
-            if self
-                .grid
-                .free_set_pointers()
-                .iter()
-                .any(|pointer| pointer.address == address)
-                || !release_unique.insert(address)
-            {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestDuplicateBlock,
-                ));
-            }
-        }
-
-        let (merge_min, merge_max) = if needs_split {
-            let first_dest = consumed_dest_slice
-                .first()
-                .expect("split compaction consumes at least one destination table");
-            let last_dest = consumed_dest_slice
-                .last()
-                .expect("split compaction consumes at least one destination table");
-            (
-                Some(prepared_sources[0].min_key.min(first_dest.min_key)),
-                Some(last_dest.max_key),
-            )
-        } else {
-            let mut min_bound: Option<crate::transaction::NonNullOutPoint> = None;
-            let mut max_bound: Option<crate::transaction::NonNullOutPoint> = None;
-            for prepared in prepared_sources.iter().chain(prepared_dests.iter()) {
-                min_bound = Some(match min_bound {
-                    Some(current) => current.min(prepared.min_key),
-                    None => prepared.min_key,
-                });
-                max_bound = Some(match max_bound {
-                    Some(current) => current.max(prepared.max_key),
-                    None => prepared.max_key,
-                });
-            }
-            (min_bound, max_bound)
-        };
-        let is_bottom_level = match (merge_min, merge_max) {
-            (Some(min_key), Some(max_key)) => !self
-                .manifest
-                .has_overlap_below(dest_level, min_key, max_key),
-            _ => true,
-        };
-        let mode = if is_bottom_level {
-            CompactionMode::BottomLevel
-        } else {
-            CompactionMode::Intermediate
-        };
-
-        let input_tables_count = prepared_sources.len() + prepared_dests.len();
-        assert!(input_tables_count <= COMPACTION_TABLES_MAX);
-        let mut total_merge_entries: usize = 0;
-        for (index, prepared) in prepared_sources.iter().enumerate() {
-            let count = if index == 0 {
-                source_entry_limit.unwrap_or(prepared.entry_count)
-            } else {
-                prepared.entry_count
-            };
-            total_merge_entries = total_merge_entries
-                .checked_add(count)
-                .expect("compaction total entries overflow");
-        }
-        for prepared in &prepared_dests {
-            total_merge_entries = total_merge_entries
-                .checked_add(prepared.entry_count)
-                .expect("compaction total entries overflow");
-        }
-
-        struct CompactionWriteOutcome {
-            next_manifest: LevelManifest,
+        struct BatchOutcome {
+            working_manifest: LevelManifest,
             new_manifest_root: Option<crate::grid::BlockPointer>,
             new_manifest_blocks: Vec<crate::grid::BlockPointer>,
-            output_bytes: u64,
-            output_tables_count: usize,
+            release_addresses: Vec<crate::grid::BlockAddress>,
+            report: CompactionReport,
         }
 
         let target_table_bytes = self.config.target_table_bytes.min(FOREST_TABLE_BYTES_MAX);
-        let write_outcome = (|| -> Result<CompactionWriteOutcome, ForestError> {
-            let mut readers: Vec<StreamingTableReader<'_>> = Vec::with_capacity(input_tables_count);
-            for (index, prepared) in prepared_sources.iter().enumerate() {
-                let limit = if index == 0 { source_entry_limit } else { None };
-                readers.push(StreamingTableReader::new(prepared, limit));
-            }
-            for prepared in &prepared_dests {
-                readers.push(StreamingTableReader::new(prepared, None));
+        let batch_result = (|| -> Result<Option<BatchOutcome>, ForestError> {
+            let mut working_manifest = (*self.manifest).clone();
+            let mut release_addresses: Vec<crate::grid::BlockAddress> =
+                Vec::with_capacity(self.manifest_blocks.len());
+            let mut release_unique = std::collections::BTreeSet::new();
+            for old_ptr in &self.manifest_blocks {
+                let address = old_ptr.address;
+                if !self.grid.free_set().is_allocated(address) {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::ManifestUnallocatedBlock,
+                    ));
+                }
+                if self
+                    .grid
+                    .free_set_pointers()
+                    .iter()
+                    .any(|pointer| pointer.address == address)
+                    || !release_unique.insert(address)
+                {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::ManifestDuplicateBlock,
+                    ));
+                }
+                release_addresses.push(address);
             }
 
-            let mut grid_io = self.grid.as_writer(storage);
-            let mut dest_writer =
-                StreamingTableWriter::new(target_table_bytes, self.manifest.next_table_id);
-            stream_kway_merge(
-                &mut grid_io,
-                &mut readers,
-                total_merge_entries,
-                mode,
-                &mut dest_writer,
-            )?;
-            let (new_dest_metas, mut next_id, output_bytes) = dest_writer.finish(&mut grid_io)?;
-            let output_tables_count = new_dest_metas.len();
+            let mut steps_completed: usize = 0;
+            let mut first_source_level: usize = 0;
+            let mut last_dest_level: usize = 0;
+            let mut total_input_tables: usize = 0;
+            let mut total_output_tables: usize = 0;
+            let mut total_input_bytes: u64 = 0;
+            let mut total_output_bytes: u64 = 0;
 
-            for reader in readers.iter_mut().skip(1) {
-                reader.verify_exhausted(&grid_io)?;
-            }
+            for _ in 0..max_steps {
+                let Some(source_level) = manifest_needs_compaction(&working_manifest, &self.config)
+                else {
+                    break;
+                };
+                let dest_level = source_level + 1;
+                let Some((source_range, dest_range)) =
+                    plan_manifest_compaction(&working_manifest, &self.config, source_level)
+                else {
+                    break;
+                };
 
-            let remaining_meta = if let Some(entry_cursor) = source_entry_limit {
-                let source_reader = &mut readers[0];
-                source_reader.set_entry_limit(None);
-                let remaining_count = prepared_sources[0]
-                    .entry_count
-                    .checked_sub(entry_cursor)
-                    .expect("split cursor within source entry count");
-                if remaining_count > 0 {
-                    let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
-                    for _ in 0..remaining_count {
-                        let entry =
-                            source_reader
-                                .take_entry(&grid_io)?
-                                .ok_or(ForestError::Corrupt(
-                                    ForestCorruptReason::TableDataCountMismatch,
-                                ))?;
-                        rem_writer.push_entry(&mut grid_io, entry)?;
+                let source_slice = &working_manifest.levels[source_level][source_range.clone()];
+                let dest_slice = &working_manifest.levels[dest_level][dest_range.clone()];
+                let total_unsplit_bytes =
+                    sum_table_bytes(source_slice).saturating_add(sum_table_bytes(dest_slice));
+                let needs_split = should_split_compaction(
+                    source_slice.len(),
+                    dest_slice.len(),
+                    total_unsplit_bytes,
+                    self.config.compaction_bytes_max,
+                    COMPACTION_TABLES_MAX,
+                );
+
+                let mut prepared_sources: Vec<PreparedInputTable> =
+                    Vec::with_capacity(source_slice.len());
+                {
+                    let reader = self.grid.as_reader(storage);
+                    for meta in source_slice {
+                        prepared_sources.push(prepare_input_table(&reader, meta)?);
                     }
-                    source_reader.verify_exhausted(&grid_io)?;
-                    let (mut rem_metas, updated_next_id, _) = rem_writer.finish(&mut grid_io)?;
-                    assert_eq!(rem_metas.len(), 1);
-                    next_id = updated_next_id;
-                    rem_metas.pop()
-                } else {
-                    source_reader.verify_exhausted(&grid_io)?;
-                    None
                 }
-            } else {
-                if let Some(first_reader) = readers.first_mut() {
-                    first_reader.verify_exhausted(&grid_io)?;
-                }
-                None
-            };
 
-            let mut next_manifest = (*self.manifest).clone();
-            next_manifest.next_table_id = next_id;
-            match remaining_meta {
-                Some(meta) => {
-                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
-                        .splice(source_range.clone(), std::iter::once(meta));
+                let (effective_dest_range, source_entry_limit, merge_inputs_bytes) = if needs_split
+                {
+                    assert_eq!(prepared_sources.len(), 1);
+                    let reader = self.grid.as_reader(storage);
+                    let (chosen_dest_count, entry_cursor, merge_bytes) =
+                        plan_source_split_streaming(
+                            &reader,
+                            &prepared_sources[0],
+                            dest_slice,
+                            self.config.compaction_bytes_max,
+                            COMPACTION_DEST_TABLES_MAX,
+                        )?;
+                    (
+                        dest_range.start..(dest_range.start + chosen_dest_count),
+                        Some(entry_cursor),
+                        merge_bytes,
+                    )
+                } else {
+                    (dest_range.clone(), None, total_unsplit_bytes)
+                };
+
+                let consumed_dest_slice =
+                    &working_manifest.levels[dest_level][effective_dest_range.clone()];
+                let mut prepared_dests: Vec<PreparedInputTable> =
+                    Vec::with_capacity(consumed_dest_slice.len());
+                {
+                    let reader = self.grid.as_reader(storage);
+                    for meta in consumed_dest_slice {
+                        prepared_dests.push(prepare_input_table(&reader, meta)?);
+                    }
                 }
-                None => {
-                    std::sync::Arc::make_mut(&mut next_manifest.levels[source_level])
-                        .drain(source_range.clone());
+
+                let input_tables_count = prepared_sources.len() + prepared_dests.len();
+                assert!(input_tables_count <= COMPACTION_TABLES_MAX);
+                let mut total_merge_entries: usize = 0;
+                for (index, prepared) in prepared_sources.iter().enumerate() {
+                    let count = if index == 0 {
+                        source_entry_limit.unwrap_or(prepared.entry_count)
+                    } else {
+                        prepared.entry_count
+                    };
+                    total_merge_entries = total_merge_entries
+                        .checked_add(count)
+                        .expect("compaction total entries overflow");
                 }
-            }
-            if !effective_dest_range.is_empty() || !new_dest_metas.is_empty() {
-                std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
-                    .splice(effective_dest_range.clone(), new_dest_metas);
-            }
-            for pair in next_manifest.levels[dest_level].windows(2) {
-                assert!(pair[0].max_key < pair[1].min_key);
-            }
-            if source_level >= 1 {
-                for pair in next_manifest.levels[source_level].windows(2) {
+                for prepared in &prepared_dests {
+                    total_merge_entries = total_merge_entries
+                        .checked_add(prepared.entry_count)
+                        .expect("compaction total entries overflow");
+                }
+
+                let remaining_source_entries = match source_entry_limit {
+                    Some(entry_cursor) => prepared_sources[0]
+                        .entry_count
+                        .checked_sub(entry_cursor)
+                        .expect("split cursor within source entry count"),
+                    None => 0,
+                };
+                let remaining_source_bytes = if remaining_source_entries > 0 {
+                    source_slice[0].byte_size
+                } else {
+                    0
+                };
+
+                if steps_completed >= 1 {
+                    let required_blocks = estimate_step_and_manifest_blocks(
+                        &working_manifest,
+                        merge_inputs_bytes,
+                        remaining_source_bytes,
+                        total_merge_entries,
+                        remaining_source_entries,
+                        target_table_bytes,
+                    );
+                    if self.grid.writable_block_count() < required_blocks {
+                        break;
+                    }
+                }
+
+                for prepared in prepared_sources.iter().chain(prepared_dests.iter()) {
+                    for &address in &prepared.release_blocks {
+                        if !self.grid.free_set().is_allocated(address) {
+                            return Err(ForestError::Corrupt(
+                                ForestCorruptReason::ManifestUnallocatedBlock,
+                            ));
+                        }
+                        if self
+                            .grid
+                            .free_set_pointers()
+                            .iter()
+                            .any(|pointer| pointer.address == address)
+                            || !release_unique.insert(address)
+                        {
+                            return Err(ForestError::Corrupt(
+                                ForestCorruptReason::ManifestDuplicateBlock,
+                            ));
+                        }
+                        release_addresses.push(address);
+                    }
+                }
+
+                let (merge_min, merge_max) = if needs_split {
+                    let first_dest = consumed_dest_slice
+                        .first()
+                        .expect("split compaction consumes at least one destination table");
+                    let last_dest = consumed_dest_slice
+                        .last()
+                        .expect("split compaction consumes at least one destination table");
+                    (
+                        Some(prepared_sources[0].min_key.min(first_dest.min_key)),
+                        Some(last_dest.max_key),
+                    )
+                } else {
+                    let mut min_bound: Option<crate::transaction::NonNullOutPoint> = None;
+                    let mut max_bound: Option<crate::transaction::NonNullOutPoint> = None;
+                    for prepared in prepared_sources.iter().chain(prepared_dests.iter()) {
+                        min_bound = Some(match min_bound {
+                            Some(current) => current.min(prepared.min_key),
+                            None => prepared.min_key,
+                        });
+                        max_bound = Some(match max_bound {
+                            Some(current) => current.max(prepared.max_key),
+                            None => prepared.max_key,
+                        });
+                    }
+                    (min_bound, max_bound)
+                };
+                let is_bottom_level = match (merge_min, merge_max) {
+                    (Some(min_key), Some(max_key)) => {
+                        !working_manifest.has_overlap_below(dest_level, min_key, max_key)
+                    }
+                    _ => true,
+                };
+                let mode = if is_bottom_level {
+                    CompactionMode::BottomLevel
+                } else {
+                    CompactionMode::Intermediate
+                };
+
+                let mut readers: Vec<StreamingTableReader<'_>> =
+                    Vec::with_capacity(input_tables_count);
+                for (index, prepared) in prepared_sources.iter().enumerate() {
+                    let limit = if index == 0 { source_entry_limit } else { None };
+                    readers.push(StreamingTableReader::new(prepared, limit));
+                }
+                for prepared in &prepared_dests {
+                    readers.push(StreamingTableReader::new(prepared, None));
+                }
+
+                let mut grid_io = self.grid.as_writer(storage);
+                let mut dest_writer =
+                    StreamingTableWriter::new(target_table_bytes, working_manifest.next_table_id);
+                stream_kway_merge(
+                    &mut grid_io,
+                    &mut readers,
+                    total_merge_entries,
+                    mode,
+                    &mut dest_writer,
+                )?;
+                let (new_dest_metas, mut next_id, output_bytes) =
+                    dest_writer.finish(&mut grid_io)?;
+                let output_tables_count = new_dest_metas.len();
+
+                for reader in readers.iter_mut().skip(1) {
+                    reader.verify_exhausted(&grid_io)?;
+                }
+
+                let remaining_meta = if source_entry_limit.is_some() {
+                    let source_reader = &mut readers[0];
+                    source_reader.set_entry_limit(None);
+                    if remaining_source_entries > 0 {
+                        let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
+                        for _ in 0..remaining_source_entries {
+                            let entry =
+                                source_reader
+                                    .take_entry(&grid_io)?
+                                    .ok_or(ForestError::Corrupt(
+                                        ForestCorruptReason::TableDataCountMismatch,
+                                    ))?;
+                            rem_writer.push_entry(&mut grid_io, entry)?;
+                        }
+                        source_reader.verify_exhausted(&grid_io)?;
+                        let (mut rem_metas, updated_next_id, _) =
+                            rem_writer.finish(&mut grid_io)?;
+                        assert_eq!(rem_metas.len(), 1);
+                        next_id = updated_next_id;
+                        rem_metas.pop()
+                    } else {
+                        source_reader.verify_exhausted(&grid_io)?;
+                        None
+                    }
+                } else {
+                    if let Some(first_reader) = readers.first_mut() {
+                        first_reader.verify_exhausted(&grid_io)?;
+                    }
+                    None
+                };
+
+                working_manifest.next_table_id = next_id;
+                match remaining_meta {
+                    Some(meta) => {
+                        std::sync::Arc::make_mut(&mut working_manifest.levels[source_level])
+                            .splice(source_range.clone(), std::iter::once(meta));
+                    }
+                    None => {
+                        std::sync::Arc::make_mut(&mut working_manifest.levels[source_level])
+                            .drain(source_range.clone());
+                    }
+                }
+                if !effective_dest_range.is_empty() || !new_dest_metas.is_empty() {
+                    std::sync::Arc::make_mut(&mut working_manifest.levels[dest_level])
+                        .splice(effective_dest_range.clone(), new_dest_metas);
+                }
+                for pair in working_manifest.levels[dest_level].windows(2) {
                     assert!(pair[0].max_key < pair[1].min_key);
                 }
+                if source_level >= 1 {
+                    for pair in working_manifest.levels[source_level].windows(2) {
+                        assert!(pair[0].max_key < pair[1].min_key);
+                    }
+                }
+
+                if steps_completed == 0 {
+                    first_source_level = source_level;
+                }
+                last_dest_level = dest_level;
+                steps_completed += 1;
+                total_input_tables = total_input_tables.saturating_add(input_tables_count);
+                total_output_tables = total_output_tables.saturating_add(output_tables_count);
+                total_input_bytes = total_input_bytes.saturating_add(merge_inputs_bytes);
+                total_output_bytes = total_output_bytes.saturating_add(output_bytes);
             }
 
-            if next_manifest.table_count() == 0 {
-                Ok(CompactionWriteOutcome {
-                    next_manifest,
-                    new_manifest_root: None,
-                    new_manifest_blocks: Vec::new(),
-                    output_bytes,
-                    output_tables_count,
-                })
-            } else {
-                let manifest_payload = next_manifest.encode_payload()?;
-                let (new_manifest_root, new_manifest_blocks) =
-                    write_manifest_payload_to_grid(&mut grid_io, &manifest_payload)?;
-                Ok(CompactionWriteOutcome {
-                    next_manifest,
-                    new_manifest_root: Some(new_manifest_root),
-                    new_manifest_blocks,
-                    output_bytes,
-                    output_tables_count,
-                })
+            if steps_completed == 0 {
+                return Ok(None);
             }
+
+            let (new_manifest_root, new_manifest_blocks) = if working_manifest.table_count() == 0 {
+                (None, Vec::new())
+            } else {
+                let manifest_payload = working_manifest.encode_payload()?;
+                let mut grid_io = self.grid.as_writer(storage);
+                let (root, blocks) =
+                    write_manifest_payload_to_grid(&mut grid_io, &manifest_payload)?;
+                (Some(root), blocks)
+            };
+
+            let released_blocks = release_addresses.len();
+            Ok(Some(BatchOutcome {
+                working_manifest,
+                new_manifest_root,
+                new_manifest_blocks,
+                release_addresses,
+                report: CompactionReport {
+                    compacted: true,
+                    source_level: first_source_level,
+                    dest_level: last_dest_level,
+                    input_tables: total_input_tables,
+                    output_tables: total_output_tables,
+                    input_bytes: total_input_bytes,
+                    output_bytes: total_output_bytes,
+                    released_blocks,
+                },
+            }))
         })();
 
-        let CompactionWriteOutcome {
-            next_manifest,
+        let Some(BatchOutcome {
+            working_manifest,
             new_manifest_root,
             new_manifest_blocks,
-            output_bytes,
-            output_tables_count,
-        } = match write_outcome {
+            release_addresses,
+            report,
+        }) = (match batch_result {
             Ok(result) => result,
             Err(error) => {
                 self.grid.rollback();
                 return Err(error);
             }
+        })
+        else {
+            return Ok(None);
         };
 
-        let released_blocks = release_addresses.len();
         for address in release_addresses {
             self.grid.release_block(address);
         }
@@ -6968,18 +7260,9 @@ impl ExternalCoinForest {
         self.has_pending_checkpoint = true;
         Ok(Some(PreparedForestCompaction {
             prepared_grid,
-            next_manifest,
+            next_manifest: working_manifest,
             new_manifest_blocks,
-            report: CompactionReport {
-                compacted: true,
-                source_level,
-                dest_level,
-                input_tables: input_tables_count,
-                output_tables: output_tables_count,
-                input_bytes: merge_inputs_bytes,
-                output_bytes,
-                released_blocks,
-            },
+            report,
         }))
     }
 
@@ -9854,27 +10137,47 @@ mod tests {
         assert_eq!(decoded_filter, big_filter);
 
         assert_eq!(
-            super::read_filter_from_grid(&grid, 0, &filter_ptrs),
+            super::read_filter_from_grid(&grid, 0, &filter_ptrs).map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
         );
         assert_eq!(
-            super::read_filter_from_grid(&grid, filter_len, &[]),
+            super::read_filter_from_grid(&grid, filter_len, &[]).map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
         );
         assert_eq!(
-            super::read_filter_from_grid(&grid, filter_len, &filter_ptrs[..1]),
+            super::read_filter_from_grid(&grid, filter_len, &filter_ptrs[..1])
+                .map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
         );
         assert_eq!(
-            super::read_filter_from_grid(&grid, filter_len + 1, &filter_ptrs),
+            super::read_filter_from_grid(&grid, filter_len + 1, &filter_ptrs)
+                .map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
+            ))
+        );
+
+        let trailing_filter = grid
+            .write_block(
+                crate::grid::UserBlockKind::Filter,
+                &[0; super::FILTER_HEADER_SIZE + 1],
+            )
+            .unwrap();
+        assert_eq!(
+            super::read_filter_from_grid(
+                &grid,
+                super::usize_to_u32(super::FILTER_HEADER_SIZE + 1),
+                &[trailing_filter]
+            )
+            .map_err(super::ForestError::from),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::FilterDecode(super::FilterError::TrailingBytes)
             ))
         );
 
@@ -9889,7 +10192,8 @@ mod tests {
                 &grid,
                 u32::try_from(crate::grid::BLOCK_PAYLOAD_MAX + 8).unwrap(),
                 &[short_filter_blk, short_filter_blk]
-            ),
+            )
+            .map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
@@ -9899,7 +10203,8 @@ mod tests {
                 &grid,
                 u32::try_from(crate::grid::BLOCK_PAYLOAD_MAX + 1).unwrap(),
                 &[filter_ptrs[0], empty_filter_blk]
-            ),
+            )
+            .map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
@@ -11348,7 +11653,7 @@ mod tests {
             Ok(empty_filter.clone())
         );
         assert_eq!(
-            super::read_filter_from_grid(&grid, 8, &empty_fptrs),
+            super::read_filter_from_grid(&grid, 8, &empty_fptrs).map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
@@ -12345,12 +12650,33 @@ mod tests {
             Err(super::ForestCorruptReason::ManifestTableMeta)
         );
         assert_eq!(
-            super::read_filter_from_grid(&grid, over_filter_len, indexed_meta.filter_blocks()),
+            super::read_filter_from_grid(&grid, over_filter_len, indexed_meta.filter_blocks())
+                .map_err(super::ForestError::from),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::FilterChunkLength
             ))
         );
-
+        assert!(!super::is_valid_filter_grid_layout(0, 0));
+        assert!(!super::is_valid_filter_grid_layout(
+            u32::try_from(super::FILTER_HEADER_SIZE - 1).unwrap(),
+            1
+        ));
+        assert!(!super::is_valid_filter_grid_layout(
+            u32::try_from(super::FILTER_HEADER_SIZE).unwrap(),
+            0
+        ));
+        assert!(super::is_valid_filter_grid_layout(
+            u32::try_from(super::FILTER_HEADER_SIZE).unwrap(),
+            1
+        ));
+        assert!(super::is_valid_filter_grid_layout(
+            u32::try_from(super::FILTER_ENCODED_SIZE_MAX).unwrap(),
+            super::FILTER_ENCODED_SIZE_MAX.div_ceil(crate::grid::BLOCK_PAYLOAD_MAX)
+        ));
+        assert!(!super::is_valid_filter_grid_layout(
+            over_filter_len,
+            (super::FILTER_ENCODED_SIZE_MAX + 1).div_ceil(crate::grid::BLOCK_PAYLOAD_MAX)
+        ));
         let cfg_dup = super::ForestConfig {
             nursery_bytes_budget: 128,
             flush_bytes_max: 4_096,
@@ -12422,6 +12748,7 @@ mod tests {
     #[derive(Debug)]
     struct ConcurrentCountingStorageInner {
         files: std::sync::RwLock<std::collections::BTreeMap<crate::storage::FileId, Vec<u8>>>,
+        reader_requests: std::sync::atomic::AtomicUsize,
         active_reads: std::sync::atomic::AtomicUsize,
         peak_reads: std::sync::atomic::AtomicUsize,
         total_reads: std::sync::atomic::AtomicUsize,
@@ -12440,6 +12767,7 @@ mod tests {
             ConcurrentCountingStorage {
                 inner: std::sync::Arc::new(ConcurrentCountingStorageInner {
                     files: std::sync::RwLock::new(std::collections::BTreeMap::new()),
+                    reader_requests: std::sync::atomic::AtomicUsize::new(0),
                     active_reads: std::sync::atomic::AtomicUsize::new(0),
                     peak_reads: std::sync::atomic::AtomicUsize::new(0),
                     total_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -12450,7 +12778,16 @@ mod tests {
             }
         }
 
+        fn reader_requests(&self) -> usize {
+            self.inner
+                .reader_requests
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn reset_stats(&self) {
+            self.inner
+                .reader_requests
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             self.inner
                 .active_reads
                 .store(0, std::sync::atomic::Ordering::SeqCst);
@@ -12518,6 +12855,9 @@ mod tests {
             &self,
             file: crate::storage::FileId,
         ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner
+                .reader_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Some(std::sync::Arc::new(ConcurrentCountingFileReader {
                 storage: self.clone(),
                 file,
@@ -15107,5 +15447,328 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(pref_ba, err_b);
+    }
+
+    #[test]
+    fn prefetch_with_sector_reader_matches_storage_prefetch_and_errors() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 256u64;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 4_096,
+            compaction_bytes_max: 8_192,
+            target_table_bytes: 512,
+            l0_tables_max: 2,
+            l1_bytes_max: 1_024,
+            level_size_multiplier: 2,
+        };
+        let mut storage = ConcurrentCountingStorage::new();
+        let mut ext = super::ExternalCoinForest::new_empty(file, capacity, cfg).unwrap();
+        let mut all_keys = Vec::new();
+
+        for batch in 0..6u64 {
+            let mut created = Vec::new();
+            for j in 0..8u64 {
+                let tag = batch * 100 + j + 1;
+                let op = make_outpoint(tag, 0);
+                let coin = make_coin(
+                    ((tag as i64) + 1) * 1_000,
+                    vec![0x51, (tag & 0xff) as u8],
+                    (batch + 1) as u32,
+                    j == 0,
+                    batch * 8 + j,
+                );
+                created.push((op, coin));
+                all_keys.push(op);
+            }
+            let _ = ext.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            if batch < 5 {
+                let prepared = ext.prepare_flush_all(&mut storage, true).unwrap().unwrap();
+                let _ = ext.finish_flush(prepared);
+                for _ in 0..capacity {
+                    let Some(comp) = ext.prepare_compact_step(&mut storage).unwrap() else {
+                        break;
+                    };
+
+                    let _ = ext.finish_compact_step(comp);
+                }
+                assert!(ext.prepare_compact_step(&mut storage).unwrap().is_none());
+            }
+        }
+
+        let sector_reader = crate::storage::Storage::sector_reader(&storage, file).unwrap();
+        let cached_reader =
+            || super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader));
+        let nursery_only_key = *all_keys.last().unwrap();
+        let disk_single_key = all_keys[0];
+        let missing_key = make_outpoint(99_999, 7);
+        let mut multi_query = all_keys.clone();
+        multi_query.push(missing_key);
+
+        let empty_storage = ext.prefetch(&storage, &[], 4).unwrap();
+        let empty_reader = ext.prefetch_from_source(cached_reader(), &[], 4).unwrap();
+        assert_eq!(empty_reader, empty_storage);
+        assert_eq!(empty_reader.len(), 0);
+
+        storage.reset_stats();
+        let nursery_reader = ext
+            .prefetch_from_source(cached_reader(), &[nursery_only_key], 4)
+            .unwrap();
+        assert_eq!(nursery_reader.len(), 0);
+        assert_eq!(storage.total_reads(), 0);
+
+        for in_flight_max in [1usize, 4usize] {
+            storage.reset_stats();
+            let single_storage = ext
+                .prefetch(&storage, &[disk_single_key], in_flight_max)
+                .unwrap();
+            let single_reader = ext
+                .prefetch_from_source(cached_reader(), &[disk_single_key], in_flight_max)
+                .unwrap();
+            assert_eq!(single_reader, single_storage);
+            assert_eq!(storage.reader_requests(), 0);
+            assert!(matches!(single_reader.get(disk_single_key), Some(Some(_))));
+
+            let multi_storage = ext.prefetch(&storage, &multi_query, in_flight_max).unwrap();
+            let multi_reader = ext
+                .prefetch_from_source(cached_reader(), &multi_query, in_flight_max)
+                .unwrap();
+            assert_eq!(multi_reader, multi_storage);
+            assert_eq!(storage.reader_requests(), usize::from(in_flight_max > 1));
+            assert_eq!(multi_reader.get(missing_key), Some(None));
+            assert_eq!(multi_reader.get(nursery_only_key), None);
+            assert_eq!(multi_reader.len(), 5 * 8 + 1);
+        }
+
+        storage.reset_stats();
+        storage.set_fail_read_at(0);
+        let err_storage = ext.prefetch(&storage, &[disk_single_key], 4).unwrap_err();
+        storage.reset_stats();
+        storage.set_fail_read_at(0);
+        let err_reader = ext
+            .prefetch_from_source(cached_reader(), &[disk_single_key], 4)
+            .unwrap_err();
+        assert_eq!(err_storage, err_reader);
+
+        storage.reset_stats();
+        ext.mark_needs_recovery();
+        let rec_storage = ext.prefetch(&storage, &[disk_single_key], 4).unwrap_err();
+        let rec_reader = ext
+            .prefetch_from_source(cached_reader(), &[disk_single_key], 4)
+            .unwrap_err();
+        assert_eq!(
+            rec_storage,
+            super::ForestError::Checkpoint(crate::grid::GridCheckpointError::NeedsRecovery)
+        );
+        assert_eq!(rec_storage, rec_reader);
+    }
+
+    #[test]
+    fn external_forest_batched_compaction_releases_intermediate_blocks_respects_headroom_and_rolls_back()
+     {
+        let file = crate::storage::FileId::UtxoGrid;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 128,
+            flush_bytes_max: super::FOREST_FLUSH_BYTES_MAX,
+            compaction_bytes_max: super::FOREST_COMPACTION_BYTES_MAX,
+            target_table_bytes: 1024,
+            l0_tables_max: 2,
+            l1_bytes_max: 512,
+            level_size_multiplier: 2,
+        };
+
+        let mut base_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut base_forest = super::ExternalCoinForest::new_empty(file, 512, cfg).unwrap();
+        let mut expected_coins = std::collections::BTreeMap::new();
+        for batch in 0..8u32 {
+            let mut created = Vec::new();
+            for item in 0..6u32 {
+                let key = make_outpoint(u64::from(batch * 10 + item + 1), item);
+                let coin = make_coin(
+                    i64::from(batch * 100 + item + 1),
+                    vec![0x51; 40],
+                    batch + 1,
+                    false,
+                    u64::from(batch * 10 + item),
+                );
+                expected_coins.insert(key, coin.clone());
+                created.push((key, coin));
+            }
+            let _ = base_forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let flush = base_forest
+                .prepare_flush_all(&mut base_storage, true)
+                .unwrap()
+                .unwrap();
+            base_forest.finish_flush(flush);
+        }
+        assert_eq!(base_forest.needs_compaction(), Some(0));
+
+        let mut step_storage =
+            crate::storage::test_support::SharedSimStorage::new(base_storage.disk().reboot());
+        let mut step_forest = base_forest.clone();
+        step_storage.disk().clear_trace();
+        let mut step_output_bytes = 0;
+        let mut step_count = 0usize;
+        while let Some(prep) = step_forest.prepare_compact_step(&mut step_storage).unwrap() {
+            step_output_bytes += step_forest.finish_compact_step(prep).output_bytes;
+            step_count += 1;
+            assert!(step_count <= 16);
+        }
+        let step_syncs = step_storage
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Sync {
+                        file: crate::storage::FileId::UtxoGrid
+                    }
+                )
+            })
+            .count();
+        assert!(step_count >= 3);
+        assert_eq!(step_syncs, step_count);
+
+        let mut batch_storage =
+            crate::storage::test_support::SharedSimStorage::new(base_storage.disk().reboot());
+        let mut batch_forest = base_forest.clone();
+        batch_storage.disk().clear_trace();
+        let prep_batch = batch_forest
+            .prepare_compact_batch(&mut batch_storage, 16)
+            .unwrap()
+            .unwrap();
+        let batch_cp = prep_batch.grid_checkpoint().clone();
+        let batch_report = batch_forest.finish_compact_step(prep_batch);
+        assert_eq!(batch_report.output_bytes, step_output_bytes);
+        assert!(batch_report.compacted);
+        assert_eq!(batch_forest.needs_compaction(), None);
+        let batch_syncs = batch_storage
+            .disk()
+            .ops()
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Sync {
+                        file: crate::storage::FileId::UtxoGrid
+                    }
+                )
+            })
+            .count();
+        assert_eq!(batch_syncs, 1);
+        assert!(batch_syncs < step_syncs);
+
+        let live_ptrs = super::collect_live_block_pointers(
+            &batch_forest.grid.as_reader(&batch_storage),
+            &batch_forest.manifest,
+            &batch_forest.manifest_blocks,
+        )
+        .unwrap();
+        let expected_allocated =
+            u64::try_from(live_ptrs.len() + batch_forest.grid.free_set().chunk_count()).unwrap();
+        assert_eq!(
+            batch_forest.grid.free_set().allocated_count(),
+            expected_allocated
+        );
+        assert_eq!(batch_cp.allocated_count, expected_allocated);
+
+        let reopened_storage =
+            crate::storage::test_support::SharedSimStorage::new(batch_storage.disk().reboot());
+        let reopened =
+            super::ExternalCoinForest::open(&reopened_storage, file, &batch_cp, cfg).unwrap();
+        for (&key, coin) in &expected_coins {
+            assert_eq!(
+                reopened.get(&reopened_storage, key).unwrap(),
+                Some(coin.clone())
+            );
+        }
+
+        let mut err_storage =
+            crate::storage::test_support::SharedSimStorage::new(base_storage.disk().reboot());
+        let mut err_forest = base_forest.clone();
+        let avail_before_err = err_forest.grid.free_set().available_count();
+        err_storage.disk().clear_trace();
+        let write_ops_to_fail = 4usize;
+        err_storage
+            .disk()
+            .set_fail_at(write_ops_to_fail, std::io::ErrorKind::Other);
+        assert!(
+            err_forest
+                .prepare_compact_batch(&mut err_storage, 16)
+                .is_err()
+        );
+        err_storage.disk().clear_fail();
+        assert_eq!(
+            err_forest.grid.free_set().available_count(),
+            avail_before_err
+        );
+        let prep_after_err = err_forest
+            .prepare_compact_batch(&mut err_storage, 16)
+            .unwrap()
+            .unwrap();
+        let _ = err_forest.finish_compact_step(prep_after_err);
+        for (&key, coin) in &expected_coins {
+            assert_eq!(
+                err_forest.get(&err_storage, key).unwrap(),
+                Some(coin.clone())
+            );
+        }
+
+        let mut tight_storage = crate::grid::sim::SimStorage::new();
+        let mut tight_forest = super::ExternalCoinForest::new_empty(file, 28, cfg).unwrap();
+        let mut tight_expected = std::collections::BTreeMap::new();
+        for batch in 0..5u32 {
+            let mut created = Vec::new();
+            for item in 0..5u32 {
+                let key = make_outpoint(u64::from(batch * 10 + item + 1), item);
+                let coin = make_coin(
+                    i64::from(batch * 100 + item + 1),
+                    vec![0x51; 40],
+                    batch + 1,
+                    false,
+                    u64::from(batch * 10 + item),
+                );
+                tight_expected.insert(key, coin.clone());
+                created.push((key, coin));
+            }
+            let _ = tight_forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let flush = tight_forest
+                .prepare_flush_all(&mut tight_storage, true)
+                .unwrap()
+                .unwrap();
+            tight_forest.finish_flush(flush);
+        }
+        assert!(tight_forest.needs_compaction().is_some());
+        let mut batches_run = 0usize;
+        while let Some(prep) = tight_forest
+            .prepare_compact_batch(&mut tight_storage, 16)
+            .unwrap()
+        {
+            let _ = tight_forest.finish_compact_step(prep);
+            batches_run += 1;
+            assert!(batches_run <= 8);
+        }
+        assert!(batches_run >= 2);
+        for (&key, coin) in &tight_expected {
+            assert_eq!(
+                tight_forest.get(&tight_storage, key).unwrap(),
+                Some(coin.clone())
+            );
+        }
     }
 }

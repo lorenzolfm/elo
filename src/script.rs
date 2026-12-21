@@ -641,12 +641,43 @@ pub(crate) enum Redeem {
     P2shWitnessAndTaproot,
 }
 
+impl Redeem {
+    const fn rank(self) -> u8 {
+        match self {
+            Redeem::Bare => 0,
+            #[cfg(test)]
+            Redeem::P2sh => 1,
+            Redeem::P2shAndWitness => 2,
+            Redeem::P2shWitnessAndTaproot => 3,
+        }
+    }
+
+    const fn contains(self, other: Redeem) -> bool {
+        self.rank() >= other.rank()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EvalFlags {
     pub(crate) dersig: bool,
     pub(crate) nulldummy: bool,
     pub(crate) checklocktimeverify: bool,
     pub(crate) checksequenceverify: bool,
+}
+
+impl EvalFlags {
+    const fn contains(self, other: EvalFlags) -> bool {
+        let EvalFlags {
+            dersig,
+            nulldummy,
+            checklocktimeverify,
+            checksequenceverify,
+        } = other;
+        (self.dersig || !dersig)
+            && (self.nulldummy || !nulldummy)
+            && (self.checklocktimeverify || !checklocktimeverify)
+            && (self.checksequenceverify || !checksequenceverify)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,6 +743,45 @@ impl PolicyFlags {
             NumEncoding::Any
         }
     }
+
+    const fn contains(self, other: PolicyFlags) -> bool {
+        let PolicyFlags {
+            strictenc,
+            low_s,
+            #[cfg(test)]
+            sigpushonly,
+            minimaldata,
+            discourage_upgradable_nops,
+            cleanstack,
+            minimalif,
+            nullfail,
+            witness_pubkeytype,
+            const_scriptcode,
+            discourage_upgradable_witness_program,
+            discourage_upgradable_taproot_version,
+            discourage_op_success,
+            discourage_upgradable_pubkeytype,
+        } = other;
+        #[cfg(test)]
+        if sigpushonly && !self.sigpushonly {
+            return false;
+        }
+        (self.strictenc || !strictenc)
+            && (self.low_s || !low_s)
+            && (self.minimaldata || !minimaldata)
+            && (self.discourage_upgradable_nops || !discourage_upgradable_nops)
+            && (self.cleanstack || !cleanstack)
+            && (self.minimalif || !minimalif)
+            && (self.nullfail || !nullfail)
+            && (self.witness_pubkeytype || !witness_pubkeytype)
+            && (self.const_scriptcode || !const_scriptcode)
+            && (self.discourage_upgradable_witness_program
+                || !discourage_upgradable_witness_program)
+            && (self.discourage_upgradable_taproot_version
+                || !discourage_upgradable_taproot_version)
+            && (self.discourage_op_success || !discourage_op_success)
+            && (self.discourage_upgradable_pubkeytype || !discourage_upgradable_pubkeytype)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -740,7 +810,27 @@ impl ScriptFlags {
         },
         policy: PolicyFlags::STANDARD,
     };
+
+    pub(crate) const fn contains(self, other: ScriptFlags) -> bool {
+        let ScriptFlags {
+            redeem,
+            eval,
+            policy,
+        } = other;
+        self.redeem.contains(redeem) && self.eval.contains(eval) && self.policy.contains(policy)
+    }
 }
+
+const _: () = assert!(ScriptFlags::STANDARD.contains(ScriptFlags::STANDARD));
+const _: () = assert!(ScriptFlags::STANDARD.contains(ScriptFlags::consensus(
+    Redeem::P2shWitnessAndTaproot,
+    EvalFlags {
+        dersig: true,
+        nulldummy: true,
+        checklocktimeverify: true,
+        checksequenceverify: true,
+    },
+)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumEncoding {
@@ -2404,7 +2494,7 @@ fn is_minimal_push(opcode: u8, data: &[u8]) -> bool {
     assert!(opcode <= OP_PUSHDATA4);
     assert!(data.len() <= ELEMENT_SIZE_MAX);
     match (opcode, data) {
-        (_, [1..=16] | [0x81]) => false,
+        (_, [1..=16 | 0x81]) => false,
         (OP_PUSHDATA1, _) => data.len() >= usize::from(OP_PUSHDATA1),
         (OP_PUSHDATA2, _) => data.len() > usize::from(u8::MAX),
         (OP_PUSHDATA4, _) => false,
@@ -3863,6 +3953,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn core_spends_that_pass_the_standard_flags_pass_all_flags_that_they_contain() {
+        let all = all_consensus_flags();
+        let passes_standard = |verify: &dyn Fn(super::ScriptFlags) -> bool, label: &str| {
+            if !verify(super::ScriptFlags::STANDARD) {
+                return false;
+            }
+            for flags in all {
+                assert!(super::ScriptFlags::STANDARD.contains(flags));
+                assert!(verify(flags), "{flags:?} {label}");
+            }
+            true
+        };
+
+        let invalid = crate::fixtures::script::INVALID
+            .iter()
+            .flat_map(|(_, scripts)| scripts.iter());
+        let scripts_count = crate::fixtures::script::VALID
+            .iter()
+            .chain(invalid)
+            .filter(|(_, script_sig, script_pubkey)| {
+                passes_standard(
+                    &|flags| verify_hex(script_sig, script_pubkey, flags).is_ok(),
+                    script_pubkey,
+                )
+            })
+            .count();
+
+        let invalid = crate::fixtures::script::WITNESS_INVALID
+            .iter()
+            .flat_map(|(_, vectors)| vectors.iter());
+        let witness_scripts_count = crate::fixtures::script::WITNESS_VALID
+            .iter()
+            .chain(invalid)
+            .filter(|(_, witness, amount, script_sig, script_pubkey)| {
+                passes_standard(
+                    &|flags| {
+                        verify_witness_hex(witness, *amount, script_sig, script_pubkey, flags)
+                            .is_ok()
+                    },
+                    script_pubkey,
+                )
+            })
+            .count();
+
+        let transactions_count = crate::fixtures::tx_valid::TX_VALID
+            .iter()
+            .chain(crate::fixtures::tx_invalid::TX_INVALID.iter())
+            .filter(|(prevouts, raw, _)| {
+                passes_standard(
+                    &|flags| {
+                        verify_inputs(prevouts, raw, flags)
+                            .iter()
+                            .all(Result::is_ok)
+                    },
+                    raw,
+                )
+            })
+            .count();
+
+        assert_eq!(
+            (scripts_count, witness_scripts_count, transactions_count),
+            (391, 23, 66)
+        );
+    }
+
     fn p2wsh(witness_script: &[u8]) -> Vec<u8> {
         let mut script_pubkey = vec![super::OP_0, 32];
         script_pubkey
@@ -5007,23 +5163,6 @@ mod tests {
     const CONSENSUS_FLAGS_COUNT: usize = 64;
     const _: () = assert!(CONSENSUS_FLAGS_COUNT == 4 * 16);
 
-    fn redeem_rank(redeem: super::Redeem) -> u8 {
-        match redeem {
-            super::Redeem::Bare => 0,
-            super::Redeem::P2sh => 1,
-            super::Redeem::P2shAndWitness => 2,
-            super::Redeem::P2shWitnessAndTaproot => 3,
-        }
-    }
-
-    fn flags_is_subset(subset: super::ScriptFlags, superset: super::ScriptFlags) -> bool {
-        redeem_rank(subset.redeem) <= redeem_rank(superset.redeem)
-            && (!subset.eval.dersig || superset.eval.dersig)
-            && (!subset.eval.nulldummy || superset.eval.nulldummy)
-            && (!subset.eval.checklocktimeverify || superset.eval.checklocktimeverify)
-            && (!subset.eval.checksequenceverify || superset.eval.checksequenceverify)
-    }
-
     fn all_consensus_flags() -> [super::ScriptFlags; CONSENSUS_FLAGS_COUNT] {
         let redeems = [
             super::Redeem::Bare,
@@ -5195,7 +5334,7 @@ mod tests {
         let spending = precomputed.spending_input(header.input_index).unwrap();
         let mut checked_count = 0;
         for &flags in all_flags {
-            if header.is_final || flags_is_subset(flags, header.flags) {
+            if header.is_final || header.flags.contains(flags) {
                 let result = super::verify_script(spending, flags);
                 assert_eq!(
                     result,
@@ -5246,7 +5385,7 @@ mod tests {
         let spending = precomputed.spending_input(header.input_index).unwrap();
         let mut checked_count = 0;
         for &flags in all_flags {
-            if flags_is_subset(header.flags, flags) {
+            if flags.contains(header.flags) {
                 let result = super::verify_script(spending, flags);
                 assert!(
                     result.is_err(),
@@ -5628,43 +5767,30 @@ mod tests {
         let all = all_consensus_flags();
         assert_eq!(all.len(), CONSENSUS_FLAGS_COUNT);
         for (index, &a) in all.iter().enumerate() {
-            assert!(flags_is_subset(a, a));
+            assert!(a.contains(a));
             for &b in &all[index + 1..] {
                 assert_ne!(a, b);
-                assert!(!(flags_is_subset(a, b) && flags_is_subset(b, a)));
+                assert!(!(b.contains(a) && a.contains(b)));
             }
             for &b in &all {
-                if flags_is_subset(a, b) {
+                if b.contains(a) {
                     for &c in &all {
-                        if flags_is_subset(b, c) {
-                            assert!(flags_is_subset(a, c));
+                        if c.contains(b) {
+                            assert!(c.contains(a));
                         }
                     }
                 }
             }
         }
-        assert_eq!(all.iter().filter(|&&f| flags_is_subset(f, ALL)).count(), 64);
-        assert_eq!(all.iter().filter(|&&f| flags_is_subset(ALL, f)).count(), 1);
+        assert_eq!(all.iter().filter(|&&f| ALL.contains(f)).count(), 64);
+        assert_eq!(all.iter().filter(|&&f| f.contains(ALL)).count(), 1);
         let pre_taproot =
             asset_flags("P2SH,DERSIG,CHECKLOCKTIMEVERIFY,CHECKSEQUENCEVERIFY,WITNESS,NULLDUMMY");
-        assert_eq!(
-            all.iter()
-                .filter(|&&f| flags_is_subset(f, pre_taproot))
-                .count(),
-            48
-        );
-        assert_eq!(
-            all.iter()
-                .filter(|&&f| flags_is_subset(pre_taproot, f))
-                .count(),
-            2
-        );
+        assert_eq!(all.iter().filter(|&&f| pre_taproot.contains(f)).count(), 48);
+        assert_eq!(all.iter().filter(|&&f| f.contains(pre_taproot)).count(), 2);
         assert_eq!(asset_flags("NONE"), NONE);
-        assert_eq!(all.iter().filter(|&&f| flags_is_subset(f, NONE)).count(), 1);
-        assert_eq!(
-            all.iter().filter(|&&f| flags_is_subset(NONE, f)).count(),
-            64
-        );
+        assert_eq!(all.iter().filter(|&&f| NONE.contains(f)).count(), 1);
+        assert_eq!(all.iter().filter(|&&f| f.contains(NONE)).count(), 64);
 
         let sample = [
             &br#"[
@@ -5964,5 +6090,71 @@ mod tests {
             verify(&script_sig, &script_with_embedded_sig, const_flags),
             Err(super::ScriptError::SigFindAndDelete)
         );
+    }
+
+    #[test]
+    fn standard_flags_contain_next_script_flags_across_networks_and_heights() {
+        let networks = [
+            crate::chainparams::Network::Mainnet,
+            crate::chainparams::Network::Testnet4,
+            crate::chainparams::Network::Signet,
+            crate::chainparams::Network::Regtest,
+        ];
+        for network in networks {
+            let mut heights = vec![1];
+            for activation in [
+                network.bip66_height().get(),
+                network.segwit_height(),
+                network.bip65_height().get(),
+                network.csv_height().get(),
+            ] {
+                if activation > 1 {
+                    heights.push(activation - 1);
+                }
+                if activation > 0 {
+                    heights.push(activation);
+                }
+                heights.push(activation.saturating_add(1));
+            }
+            for height in heights {
+                let height = std::num::NonZeroUsize::new(height).unwrap();
+                let consensus = crate::chainparams::next_script_flags(network, height);
+                assert!(super::ScriptFlags::STANDARD.contains(consensus));
+                assert!(consensus.contains(consensus));
+            }
+        }
+    }
+
+    #[test]
+    fn flags_without_one_policy_flag_do_not_contain_it() {
+        assert!(EVERY.contains(EVERY));
+        assert!(EVERY.contains(super::ScriptFlags::STANDARD));
+        assert!(!super::ScriptFlags::STANDARD.contains(EVERY));
+        assert!(EVERY.contains(ALL));
+        assert!(!ALL.contains(EVERY));
+
+        let policy_clears: [fn(&mut super::PolicyFlags); 14] = [
+            |flags| flags.strictenc = false,
+            |flags| flags.low_s = false,
+            |flags| flags.sigpushonly = false,
+            |flags| flags.minimaldata = false,
+            |flags| flags.discourage_upgradable_nops = false,
+            |flags| flags.cleanstack = false,
+            |flags| flags.minimalif = false,
+            |flags| flags.nullfail = false,
+            |flags| flags.witness_pubkeytype = false,
+            |flags| flags.const_scriptcode = false,
+            |flags| flags.discourage_upgradable_witness_program = false,
+            |flags| flags.discourage_upgradable_taproot_version = false,
+            |flags| flags.discourage_op_success = false,
+            |flags| flags.discourage_upgradable_pubkeytype = false,
+        ];
+        for clear in policy_clears {
+            let mut reduced = EVERY;
+            clear(&mut reduced.policy);
+            assert!(!reduced.contains(EVERY));
+            assert!(EVERY.contains(reduced));
+            assert!(reduced.contains(reduced));
+        }
     }
 }

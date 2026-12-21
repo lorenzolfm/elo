@@ -224,15 +224,31 @@ pub(crate) struct StoreLocks {
     store: std::sync::Mutex<crate::storage::HeaderStore>,
     index_writer: std::sync::Mutex<()>,
     size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    utxo_grid_reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
+    #[cfg(test)]
+    lock_count: std::sync::atomic::AtomicU64,
 }
 
 impl StoreLocks {
     fn new(store: crate::storage::HeaderStore) -> Self {
+        let size_on_disk = store.cached_size_on_disk();
+        let utxo_grid_reader = store
+            .storage()
+            .sector_reader(crate::storage::FileId::UtxoGrid);
         Self {
-            size_on_disk: store.cached_size_on_disk(),
+            size_on_disk,
+            utxo_grid_reader,
             store: std::sync::Mutex::new(store),
             index_writer: std::sync::Mutex::new(()),
+            #[cfg(test)]
+            lock_count: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn utxo_grid_reader(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+        self.utxo_grid_reader.clone()
     }
 
     pub(crate) fn lock_index_writer(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -271,9 +287,23 @@ enum StoreState {
 }
 
 impl StoreState {
+    fn utxo_grid_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+        match self {
+            StoreState::Persistent(store) => store.utxo_grid_reader(),
+            StoreState::Memory => None,
+            StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
+        }
+    }
+
     fn lock_if_persistent(&self) -> Option<std::sync::MutexGuard<'_, crate::storage::HeaderStore>> {
         match self {
-            StoreState::Persistent(store) => Some(lock_header_store(store)),
+            StoreState::Persistent(store) => {
+                #[cfg(test)]
+                store
+                    .lock_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(lock_header_store(store))
+            }
             StoreState::Memory => None,
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
         }
@@ -1799,23 +1829,19 @@ fn flush_and_compact_migration_forest(
     if let Some((flushes, flush_bytes)) = flush_result {
         utxo.record_flush(flushes, flush_bytes);
     }
-    for _ in 0..COMPACTION_STEPS_PER_CHECKPOINT_MAX {
-        let output_bytes = {
-            let forest = utxo
-                .forest_mut()
-                .expect("migration utxo set is backed by external coin forest");
-            if forest.needs_compaction().is_none() {
-                break;
-            }
-            let Some(prepared) = forest
-                .prepare_compact_step(storage)
-                .map_err(&forest_open_error)?
-            else {
-                break;
-            };
-            *last_grid_checkpoint = Some(prepared.grid_checkpoint().clone());
-            forest.finish_compact_step(prepared).output_bytes
-        };
+    let output_bytes = {
+        let forest = utxo
+            .forest_mut()
+            .expect("migration utxo set is backed by external coin forest");
+        let prepared = forest
+            .prepare_compact_batch(storage, COMPACTION_STEPS_PER_CHECKPOINT_MAX)
+            .map_err(forest_open_error)?;
+        prepared.map(|batch| {
+            *last_grid_checkpoint = Some(batch.grid_checkpoint().clone());
+            forest.finish_compact_step(batch).output_bytes
+        })
+    };
+    if let Some(output_bytes) = output_bytes {
         utxo.record_compaction(output_bytes);
     }
     assert!(utxo.nursery().is_empty());
@@ -3975,6 +4001,7 @@ impl ChainInner {
         self.utxo.next_out_num()
     }
 
+    #[cfg(test)]
     pub(crate) fn coin(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -3982,6 +4009,43 @@ impl ChainInner {
         let guard = self.store.lock_if_persistent();
         let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
         self.utxo.coin(storage, outpoint)
+    }
+
+    pub(crate) fn coins(
+        &self,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+    ) -> Result<Option<Vec<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
+        let batch = self.utxo.coin_batch(outpoints);
+        if batch.has_spent() {
+            return Ok(None);
+        }
+        let coins = batch.resolve(|read| {
+            let guard = self.store.lock_if_persistent();
+            let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+            read(storage)
+        })?;
+        assert_eq!(coins.len(), outpoints.len());
+        Ok(coins.collect())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persistent_lock_count(&self) -> u64 {
+        match &self.store {
+            StoreState::Persistent(store) => {
+                store.lock_count.load(std::sync::atomic::Ordering::Relaxed)
+            }
+            StoreState::Memory | StoreState::CommitInFlight => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forest_prefetch_calls(&self) -> u64 {
+        self.utxo.forest_prefetch_calls()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_forest_prefetch_in_flight_max(&self) -> usize {
+        self.utxo.last_forest_prefetch_in_flight_max()
     }
 
     pub(crate) fn has_nursery_coin(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
@@ -4023,6 +4087,77 @@ impl ChainInner {
         chain.utxo =
             crate::utxo::UtxoSet::with_coins(network, headers.len(), chain.tip.hash(), coins);
         chain.blocks_connected = chain.utxo.coins_count().max(headers.len() as u64);
+        chain
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_forest_coins(
+        network: crate::chainparams::Network,
+        headers: &[crate::block::BlockHeader],
+        storage: crate::storage::test_support::SharedSimStorage,
+        flushed_coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        nursery_coins: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+        nursery_spent: Vec<(
+            crate::transaction::NonNullOutPoint,
+            crate::utxo_forest::ForestCoin,
+        )>,
+    ) -> ChainInner {
+        let mut chain = Self::with_coins(network, headers, Vec::new());
+        let (mut header_store, _) =
+            crate::storage::HeaderStore::open(Box::new(storage), network).unwrap();
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            1024,
+            crate::utxo_forest::ForestConfig::for_chain(
+                std::num::NonZeroUsize::new(1 << 20).unwrap(),
+            ),
+        )
+        .unwrap();
+        let flushed_count = u64::try_from(flushed_coins.len()).unwrap();
+        if !flushed_coins.is_empty() {
+            let _ = forest
+                .nursery_mut()
+                .apply_block(crate::utxo_forest::BlockChanges {
+                    created: flushed_coins,
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prep = forest
+                .prepare_flush_all(header_store.storage_mut(), true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+        let nursery_created_count = u64::try_from(nursery_coins.len()).unwrap();
+        let nursery_spent_count = u64::try_from(nursery_spent.len()).unwrap();
+        if !nursery_coins.is_empty() || !nursery_spent.is_empty() {
+            let _ = forest
+                .nursery_mut()
+                .apply_block(crate::utxo_forest::BlockChanges {
+                    created: nursery_coins,
+                    spent: nursery_spent,
+                    overwritten: Vec::new(),
+                });
+        }
+        let live_count = flushed_count + nursery_created_count - nursery_spent_count;
+        let next_out_num = flushed_count + nursery_created_count;
+        chain.utxo = crate::utxo::UtxoSet::from_forest(
+            network,
+            headers.len(),
+            chain.tip.hash(),
+            live_count,
+            next_out_num,
+            None,
+            forest,
+        );
+        chain.store = StoreState::Persistent(std::sync::Arc::new(StoreLocks::new(header_store)));
+        chain.blocks_connected = live_count.max(headers.len() as u64);
         chain
     }
 
@@ -4109,59 +4244,49 @@ impl ChainInner {
     }
 
     fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
-        {
-            let StoreState::Persistent(store) = &self.store else {
-                return Ok(());
-            };
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(());
+        };
+        let height = self.utxo.height();
+        let coins_count = self.utxo.coins_count();
+        assert!(self.utxo.nursery().is_empty());
+        let forest = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest");
+        let needs_compaction = forest.needs_compaction().is_some();
+        let utxo_storage = {
             let store = lock_header_store(store);
             assert_eq!(store.staged_blocks_height(), store.blocks_height());
-            assert_eq!(self.utxo.height(), store.blocks_height());
-            assert_eq!(self.utxo.coins_count(), store.utxo_checkpoint().coins_count);
-            assert!(self.utxo.nursery().is_empty());
-            assert!(self.utxo.forest().is_some());
-        }
-        for _ in 0..COMPACTION_STEPS_PER_CHECKPOINT_MAX {
-            let prepared = {
-                let StoreState::Persistent(store) = &self.store else {
-                    break;
-                };
-                let mut store = lock_header_store(store);
-                let Some(forest) = self.utxo.forest_mut() else {
-                    break;
-                };
-                if forest.needs_compaction().is_none() {
-                    break;
-                }
-                forest
-                    .prepare_compact_step(store.storage_mut())
-                    .map_err(crate::utxo_forest::ForestError::to_storage_error)?
-            };
-            let Some(prepared) = prepared else {
-                break;
-            };
-            let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-                coins_count: self.utxo.coins_count(),
-                grid: Some(prepared.grid_checkpoint().clone()),
-            };
-            let commit_result = {
-                let StoreState::Persistent(store) = &self.store else {
-                    break;
-                };
-                let mut store = lock_header_store(store);
-                store.commit_utxo_only(utxo_checkpoint)
-            };
-            if let Err(error) = commit_result {
-                if let Some(forest) = self.utxo.forest_mut() {
-                    forest.mark_needs_recovery();
-                }
-                return Err(error);
+            assert_eq!(height, store.blocks_height());
+            assert_eq!(coins_count, store.utxo_checkpoint().coins_count);
+            if !needs_compaction {
+                return Ok(());
             }
-            if let Some(forest) = self.utxo.forest_mut() {
-                let report = forest.finish_compact_step(prepared);
-                self.utxo.record_compaction(report.output_bytes);
-            }
-            self.publish_snapshot();
+            store.storage().utxo_grid_storage()
+        };
+        let prepared = if let Some(mut storage) = utxo_storage {
+            forest.prepare_compact_batch(storage.as_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
+        } else {
+            let mut store = lock_header_store(store);
+            forest.prepare_compact_batch(store.storage_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
         }
+        .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        let Some(prepared) = prepared else {
+            return Ok(());
+        };
+        let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+            coins_count,
+            grid: Some(prepared.grid_checkpoint().clone()),
+        };
+        let result = lock_header_store(store).commit_utxo_only(utxo_checkpoint);
+        if let Err(error) = result {
+            forest.mark_needs_recovery();
+            return Err(error);
+        }
+        let report = forest.finish_compact_step(prepared);
+        self.utxo.record_compaction(report.output_bytes);
+        self.publish_snapshot();
         Ok(())
     }
 
@@ -4269,9 +4394,18 @@ impl ChainInner {
                 let bip30_check =
                     bip30_check_from_headers(network, &self.below_tip, &self.tip, height);
 
-                let prefetched = {
+                let prefetched = if let Some(reader) = self.store.utxo_grid_reader() {
+                    self.utxo.prefetch_block(
+                        Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
+                        block,
+                        bip30_check,
+                    )
+                } else {
                     let guard = self.store.lock_if_persistent();
-                    let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+                    let storage = guard
+                        .as_deref()
+                        .map(crate::storage::HeaderStore::storage)
+                        .map(crate::utxo_forest::PrefetchSource::Storage);
                     self.utxo.prefetch_block(storage, block, bip30_check)
                 };
                 let prefetched = match prefetched {
@@ -12907,5 +13041,954 @@ mod tests {
                 .bip30_check(std::num::NonZeroUsize::new(1).unwrap()),
             crate::utxo::Bip30Check::Enforce
         );
+    }
+
+    #[test]
+    fn maybe_compact_batches_fsyncs_off_header_store_lock_and_recovers_on_error() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Phase {
+            Waiting,
+            Arrived,
+            Released,
+        }
+
+        #[derive(Debug)]
+        struct PauseGate {
+            state: std::sync::Mutex<Phase>,
+            cond: std::sync::Condvar,
+        }
+
+        impl PauseGate {
+            fn new() -> PauseGate {
+                PauseGate {
+                    state: std::sync::Mutex::new(Phase::Waiting),
+                    cond: std::sync::Condvar::new(),
+                }
+            }
+
+            fn wait_for(&self, phase: Phase) {
+                let (state, _) = self
+                    .cond
+                    .wait_timeout_while(
+                        self.state.lock().unwrap(),
+                        std::time::Duration::from_secs(30),
+                        |state| *state != phase,
+                    )
+                    .unwrap();
+                assert_eq!(*state, phase, "compaction gate timed out");
+            }
+
+            fn transition(&self, from: Phase, to: Phase) {
+                let mut state = self.state.lock().unwrap();
+                assert_eq!(*state, from);
+                *state = to;
+                self.cond.notify_all();
+            }
+
+            fn arrive_and_wait(&self) {
+                self.transition(Phase::Waiting, Phase::Arrived);
+                self.wait_for(Phase::Released);
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct GatedUtxoGridStorage {
+            inner: Box<crate::storage::test_support::SharedSimStorage>,
+            write_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<PauseGate>>>>,
+            sync_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<PauseGate>>>>,
+        }
+
+        impl crate::storage::Storage for GatedUtxoGridStorage {
+            fn read_sectors(
+                &self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                out: &mut [crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                assert_eq!(file, crate::storage::FileId::UtxoGrid);
+                self.inner.read_sectors(file, start_sector, out)
+            }
+
+            fn write_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &[crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                assert_eq!(file, crate::storage::FileId::UtxoGrid);
+                let gate = self.write_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.arrive_and_wait();
+                }
+                self.inner.write_sectors(file, start_sector, data)
+            }
+
+            fn sync(
+                &mut self,
+                file: crate::storage::FileId,
+            ) -> Result<(), crate::storage::StorageError> {
+                assert_eq!(file, crate::storage::FileId::UtxoGrid);
+                let gate = self.sync_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.arrive_and_wait();
+                }
+                self.inner.sync(file)
+            }
+
+            fn truncate_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                sector_count: u64,
+            ) -> Result<(), crate::storage::StorageError> {
+                assert_eq!(file, crate::storage::FileId::UtxoGrid);
+                self.inner.truncate_sectors(file, sector_count)
+            }
+
+            fn file_bytes(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Result<u64, crate::storage::StorageError> {
+                assert_eq!(file, crate::storage::FileId::UtxoGrid);
+                self.inner.file_bytes(file)
+            }
+
+            fn remove_segments_above(
+                &mut self,
+                _kind: crate::storage::SegmentKind,
+                _max_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                panic!("remove_segments_above is not used by off-lock utxo grid compaction");
+            }
+
+            fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+                self.inner.block_sector_reader()
+            }
+
+            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+                self.inner.index_sector_reader()
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        struct GatedCompactionStorage {
+            inner: crate::storage::test_support::SharedSimStorage,
+            write_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<PauseGate>>>>,
+            sync_gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<PauseGate>>>>,
+            fail_superblock_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl GatedCompactionStorage {
+            fn new(
+                inner: crate::storage::test_support::SharedSimStorage,
+            ) -> GatedCompactionStorage {
+                GatedCompactionStorage {
+                    inner,
+                    write_gate: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    sync_gate: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                    fail_superblock_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                        false,
+                    )),
+                }
+            }
+        }
+
+        impl crate::storage::Storage for GatedCompactionStorage {
+            fn sector_reader(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+                self.inner.sector_reader(file)
+            }
+
+            fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+                self.inner.segment_reader()
+            }
+
+            fn index_storage(
+                &self,
+                name: crate::index::IndexName,
+            ) -> Option<Box<dyn crate::storage::Storage>> {
+                self.inner.index_storage(name)
+            }
+
+            fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+                Some(Box::new(GatedUtxoGridStorage {
+                    inner: Box::new(self.inner.clone()),
+                    write_gate: std::sync::Arc::clone(&self.write_gate),
+                    sync_gate: std::sync::Arc::clone(&self.sync_gate),
+                }))
+            }
+
+            fn read_sectors(
+                &self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                out: &mut [crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.read_sectors(file, start_sector, out)
+            }
+
+            fn write_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                start_sector: u64,
+                data: &[crate::storage::Sector],
+            ) -> Result<(), crate::storage::StorageError> {
+                if file == crate::storage::FileId::Superblock
+                    && self
+                        .fail_superblock_write
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(crate::storage::StorageError::from_io(
+                        file,
+                        crate::storage::Operation::Write,
+                        &std::io::Error::other("injected superblock write error"),
+                    ));
+                }
+                self.inner.write_sectors(file, start_sector, data)
+            }
+
+            fn sync(
+                &mut self,
+                file: crate::storage::FileId,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.sync(file)
+            }
+
+            fn truncate_sectors(
+                &mut self,
+                file: crate::storage::FileId,
+                sector_count: u64,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.truncate_sectors(file, sector_count)
+            }
+
+            fn file_bytes(
+                &self,
+                file: crate::storage::FileId,
+            ) -> Result<u64, crate::storage::StorageError> {
+                self.inner.file_bytes(file)
+            }
+
+            fn remove_segments_above(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                max_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_above(kind, max_segment)
+            }
+
+            fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+                self.inner.block_sector_reader()
+            }
+
+            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+                self.inner.index_sector_reader()
+            }
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let make_block = |height: usize, prev: crate::block::BlockHeader, tag: u32| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let mut outputs = Vec::new();
+            for index in 0..4u32 {
+                outputs.push(crate::transaction::TxOut {
+                    value: 1_000 + i64::from(index),
+                    script_pubkey: vec![0x51; 40],
+                });
+            }
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                outputs,
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+
+        let mut blocks = Vec::new();
+        let mut prev = network.genesis();
+        for height in 1..=8usize {
+            let block = make_block(height, prev, height as u32);
+            prev = block.header;
+            blocks.push(block);
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let gated = GatedCompactionStorage::new(shared.clone());
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(gated.clone()),
+            crate::fixtures::CLOCK,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                u64::from(headers.last().unwrap().time),
+            )
+            .unwrap();
+        for (index, block) in blocks.iter().enumerate() {
+            let height = index + 1;
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
+            let _ = chain
+                .inner
+                .borrow_mut()
+                .connect_blocks(&checked, &[])
+                .unwrap();
+            chain.inner.borrow_mut().checkpoint_utxo().unwrap();
+        }
+        let mut inner = std::rc::Rc::into_inner(chain.inner).unwrap().into_inner();
+        assert_eq!(inner.utxo.height(), 8);
+        assert_eq!(inner.utxo.coins_count(), 32);
+
+        let cascade_cfg = crate::utxo_forest::ForestConfig {
+            nursery_bytes_budget: 1024 * 1024,
+            flush_bytes_max: 32 * 1024 * 1024,
+            compaction_bytes_max: 128 * 1024 * 1024,
+            target_table_bytes: 1024,
+            l0_tables_max: 2,
+            l1_bytes_max: 512,
+            level_size_multiplier: 2,
+        };
+        inner
+            .utxo
+            .forest_mut()
+            .unwrap()
+            .set_config_for_test(cascade_cfg);
+        assert_eq!(inner.utxo.forest().unwrap().needs_compaction(), Some(0));
+
+        let pre_compact_disk = shared.disk().reboot();
+
+        let write_gate = std::sync::Arc::new(PauseGate::new());
+        let sync_gate = std::sync::Arc::new(PauseGate::new());
+        *gated.write_gate.lock().unwrap() = Some(std::sync::Arc::clone(&write_gate));
+        *gated.sync_gate.lock().unwrap() = Some(std::sync::Arc::clone(&sync_gate));
+        let store_arc = match &inner.store {
+            super::StoreState::Persistent(store) => std::sync::Arc::clone(store),
+            super::StoreState::Memory | super::StoreState::CommitInFlight => {
+                panic!("expected persistent store")
+            }
+        };
+
+        shared.disk().clear_trace();
+        let compact_handle = std::thread::spawn(move || {
+            let result = inner.maybe_compact();
+            (inner, result)
+        });
+
+        write_gate.wait_for(Phase::Arrived);
+        assert!(
+            store_arc.store.try_lock().is_ok(),
+            "HeaderStore mutex must not be held during UtxoGrid compaction writes"
+        );
+        write_gate.transition(Phase::Arrived, Phase::Released);
+
+        sync_gate.wait_for(Phase::Arrived);
+        assert!(
+            store_arc.store.try_lock().is_ok(),
+            "HeaderStore mutex must not be held during UtxoGrid compaction sync"
+        );
+        sync_gate.transition(Phase::Arrived, Phase::Released);
+
+        let (inner, compact_result) = compact_handle.join().unwrap();
+        compact_result.unwrap();
+        assert_eq!(inner.utxo.forest().unwrap().needs_compaction(), None);
+
+        let ops = shared.disk().ops().to_vec();
+        let utxo_grid_syncs = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Sync {
+                        file: crate::storage::FileId::UtxoGrid
+                    }
+                )
+            })
+            .count();
+        let superblock_syncs = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Sync {
+                        file: crate::storage::FileId::Superblock
+                    }
+                )
+            })
+            .count();
+        let total_syncs = ops
+            .iter()
+            .filter(|op| matches!(op, crate::storage::test_support::RecordedOp::Sync { .. }))
+            .count();
+        assert_eq!(utxo_grid_syncs, 1);
+        assert_eq!(superblock_syncs, 1);
+        assert_eq!(total_syncs, 2);
+        drop(inner);
+
+        let reopened_ok = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(reopened_ok.tip().height(), 8);
+        assert_eq!(reopened_ok.inner.borrow().utxo.coins_count(), 32);
+
+        let crash_shared = crate::storage::test_support::SharedSimStorage::new(pre_compact_disk);
+        let mut crash_inner = super::ChainInner::open_with_storage_work_min_and_nursery(
+            network,
+            Box::new(crash_shared.clone()),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        crash_inner
+            .utxo
+            .forest_mut()
+            .unwrap()
+            .set_config_for_test(cascade_cfg);
+        let utxo_sync_op_index = ops
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    crate::storage::test_support::RecordedOp::Sync {
+                        file: crate::storage::FileId::UtxoGrid
+                    }
+                )
+            })
+            .unwrap();
+        crash_shared.disk().clear_trace();
+        crash_shared
+            .disk()
+            .set_fail_at(utxo_sync_op_index, std::io::ErrorKind::Other);
+        assert!(crash_inner.maybe_compact().is_err());
+        crash_shared.disk().clear_fail();
+        drop(crash_inner);
+
+        let recovered = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                crash_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(recovered.tip().height(), 8);
+        assert_eq!(recovered.inner.borrow().utxo.coins_count(), 32);
+
+        let sb_crash_shared =
+            crate::storage::test_support::SharedSimStorage::new(crash_shared.disk().reboot());
+        let sb_crash_gated = GatedCompactionStorage::new(sb_crash_shared.clone());
+        let mut sb_crash_inner = super::ChainInner::open_with_storage_work_min_and_nursery(
+            network,
+            Box::new(sb_crash_gated.clone()),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+            crate::script_pool::ScriptPool::single_thread(),
+            &mut |_| Ok::<(), ()>(()),
+        )
+        .unwrap();
+        sb_crash_inner
+            .utxo
+            .forest_mut()
+            .unwrap()
+            .set_config_for_test(cascade_cfg);
+        sb_crash_gated
+            .fail_superblock_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(sb_crash_inner.maybe_compact().is_err());
+        sb_crash_gated
+            .fail_superblock_write
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(sb_crash_inner.maybe_compact().is_err());
+        drop(sb_crash_inner);
+
+        let sb_recovered = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                sb_crash_shared.disk().reboot(),
+            )),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert_eq!(sb_recovered.tip().height(), 8);
+        assert_eq!(sb_recovered.inner.borrow().utxo.coins_count(), 32);
+    }
+
+    type ReleaseUtxoRead = std::sync::mpsc::SyncSender<()>;
+    const UTXO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    #[derive(Debug, Default)]
+    struct BlockingUtxoGate {
+        pending: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ReleaseUtxoRead>>>,
+        reader_requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BlockingUtxoGate {
+        fn arm(&self) -> std::sync::mpsc::Receiver<ReleaseUtxoRead> {
+            let (entered, wait) = std::sync::mpsc::sync_channel(1);
+            assert!(self.pending.lock().unwrap().replace(entered).is_none());
+            wait
+        }
+
+        fn on_read(&self) {
+            let entered = self.pending.lock().unwrap().take();
+            if let Some(entered) = entered {
+                let (release, wait) = std::sync::mpsc::sync_channel(1);
+                entered.send(release).unwrap();
+                wait.recv_timeout(UTXO_READ_TIMEOUT)
+                    .expect("UTXO read was never released");
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct BlockingUtxoSectorReader {
+        inner: crate::storage::test_support::SharedSimStorage,
+        gate: std::sync::Arc<BlockingUtxoGate>,
+    }
+
+    impl crate::storage::SectorReader for BlockingUtxoSectorReader {
+        fn read_sectors(
+            &self,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.gate.on_read();
+            crate::storage::Storage::read_sectors(
+                &self.inner,
+                crate::storage::FileId::UtxoGrid,
+                start_sector,
+                out,
+            )
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct BlockingUtxoSectorStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        gate: std::sync::Arc<BlockingUtxoGate>,
+        provide_sector_reader: bool,
+    }
+
+    impl crate::storage::Storage for BlockingUtxoSectorStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::read_sectors(&self.inner, file, start_sector, out)
+        }
+
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            if !self.provide_sector_reader {
+                return None;
+            }
+            match file {
+                crate::storage::FileId::UtxoGrid => {
+                    self.gate
+                        .reader_requests
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Some(std::sync::Arc::new(BlockingUtxoSectorReader {
+                        inner: self.inner.clone(),
+                        gate: std::sync::Arc::clone(&self.gate),
+                    }))
+                }
+                _ => None,
+            }
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::write_sectors(&mut self.inner, file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::sync(&mut self.inner, file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::truncate_sectors(&mut self.inner, file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            crate::storage::Storage::file_bytes(&self.inner, file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            crate::storage::Storage::block_sector_reader(&self.inner)
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            crate::storage::Storage::index_sector_reader(&self.inner)
+        }
+    }
+
+    #[test]
+    fn connect_blocks_prefetches_utxo_grid_off_lock_and_falls_back_without_sector_reader() {
+        let network = crate::chainparams::Network::Regtest;
+        let genesis = network.genesis();
+        let make_coinbase_block = |height: usize,
+                                   prev: crate::block::BlockHeader,
+                                   outputs: usize|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+            let per_output = 5_000_000_000i64 / (outputs as i64);
+            let tx_outs = (0..outputs)
+                .map(|_| crate::transaction::TxOut {
+                    value: per_output,
+                    script_pubkey: vec![0x51],
+                })
+                .collect();
+            let coinbase = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                tx_outs,
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            }
+        };
+        let make_spend_block = |height: usize,
+                                prev: crate::block::BlockHeader,
+                                spend_txid: bitcoin_hashes::sha256d::Hash,
+                                vouts: &[u32]|
+         -> crate::block::Block {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let spend = crate::transaction::Transaction::new(
+                2,
+                vouts
+                    .iter()
+                    .map(|&vout| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: spend_txid,
+                            vout,
+                        },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                vec![crate::transaction::TxOut {
+                    value: (vouts.len() as i64) * 1_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let txids = vec![
+                coinbase.txid().to_byte_array(),
+                spend.txid().to_byte_array(),
+            ];
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: vec![spend],
+                }),
+            }
+        };
+        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(block, &mut raw);
+            let position = chain
+                .block_position(std::num::NonZeroUsize::new(height).unwrap())
+                .unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+        };
+
+        let mut blocks = Vec::with_capacity(103);
+        let mut prev = genesis;
+        let block1 = make_coinbase_block(1, prev, 4);
+        let block1_coinbase_txid = block1.transactions.as_ref().unwrap().first.txid();
+        prev = block1.header;
+        blocks.push(block1);
+        for height in 2..=101 {
+            let block = make_coinbase_block(height, prev, 1);
+            prev = block.header;
+            blocks.push(block);
+        }
+        let single_spend_block = make_spend_block(102, prev, block1_coinbase_txid, &[0]);
+        prev = single_spend_block.header;
+        blocks.push(single_spend_block);
+        let multi_spend_block = make_spend_block(103, prev, block1_coinbase_txid, &[1, 2, 3]);
+        blocks.push(multi_spend_block);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+
+        let gate = std::sync::Arc::new(BlockingUtxoGate::default());
+        let blocking_storage = BlockingUtxoSectorStorage {
+            inner: crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ),
+            gate: std::sync::Arc::clone(&gate),
+            provide_sector_reader: true,
+        };
+        let mut chain = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(blocking_storage),
+            u64::from(headers.last().unwrap().time),
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let shared_store = chain.shared_store().unwrap();
+        {
+            let _held = super::lock_header_store(&shared_store);
+            let store = std::sync::Arc::clone(&shared_store);
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let lookup = std::thread::spawn(move || send.send(store.utxo_grid_reader()).unwrap());
+            assert!(receive.recv_timeout(UTXO_READ_TIMEOUT).unwrap().is_some());
+            lookup.join().unwrap();
+        }
+
+        extend_all(&mut chain, &headers);
+        for (index, block) in blocks[..101].iter().enumerate() {
+            let checked = decode_checked(&chain, index + 1, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.flush().unwrap();
+
+        for (height, block) in [(102usize, &blocks[101]), (103usize, &blocks[102])] {
+            let checked = decode_checked(&chain, height, block);
+            let entered = gate.arm();
+            let store = std::sync::Arc::clone(&shared_store);
+            let observer = std::thread::spawn(move || {
+                let release = entered
+                    .recv_timeout(UTXO_READ_TIMEOUT)
+                    .expect("expected a UTXO grid read");
+                let height = store.store.try_lock().map(|guard| guard.blocks_height());
+                release.send(()).unwrap();
+                height.expect("HeaderStore locked during UTXO prefetch")
+            });
+            chain.connect_blocks(&checked, &[]).unwrap();
+            assert_eq!(observer.join().unwrap(), 101);
+            assert_eq!(
+                gate.reader_requests
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                1
+            );
+        }
+        let reader_snapshot = chain.inner.borrow().snapshot();
+
+        let fallback_storage = BlockingUtxoSectorStorage {
+            inner: crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ),
+            gate: std::sync::Arc::new(BlockingUtxoGate::default()),
+            provide_sector_reader: false,
+        };
+        let mut fallback_chain = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(fallback_storage),
+            u64::from(headers.last().unwrap().time),
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert!(
+            fallback_chain
+                .shared_store()
+                .unwrap()
+                .utxo_grid_reader()
+                .is_none()
+        );
+        extend_all(&mut fallback_chain, &headers);
+        for (index, block) in blocks[..101].iter().enumerate() {
+            let checked = decode_checked(&fallback_chain, index + 1, block);
+            fallback_chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        fallback_chain.flush().unwrap();
+        for (height, block) in [(102usize, &blocks[101]), (103usize, &blocks[102])] {
+            let checked = decode_checked(&fallback_chain, height, block);
+            fallback_chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        let fallback_snapshot = fallback_chain.inner.borrow().snapshot();
+        assert_eq!(
+            reader_snapshot.best_block_hash(),
+            fallback_snapshot.best_block_hash()
+        );
+        assert_eq!(
+            reader_snapshot.blocks_connected(),
+            fallback_snapshot.blocks_connected()
+        );
+        assert_eq!(
+            reader_snapshot.utxo().coins_count(),
+            fallback_snapshot.utxo().coins_count()
+        );
+
+        let posix_dir =
+            std::env::temp_dir().join(format!("elo-utxo-prefetch-off-lock-{}", std::process::id()));
+        std::fs::create_dir(&posix_dir).unwrap();
+        let posix_storage = crate::storage::PosixStorage::open(&posix_dir).unwrap();
+        let mut posix_chain = super::Chain::open_with_storage_work_min(
+            network,
+            Box::new(posix_storage),
+            u64::from(headers.last().unwrap().time),
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        assert!(
+            posix_chain
+                .shared_store()
+                .unwrap()
+                .utxo_grid_reader()
+                .is_some()
+        );
+        extend_all(&mut posix_chain, &headers);
+        for (index, block) in blocks[..101].iter().enumerate() {
+            let checked = decode_checked(&posix_chain, index + 1, block);
+            posix_chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        posix_chain.flush().unwrap();
+        for (height, block) in [(102usize, &blocks[101]), (103usize, &blocks[102])] {
+            let checked = decode_checked(&posix_chain, height, block);
+            posix_chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        let posix_snapshot = posix_chain.inner.borrow().snapshot();
+        assert_eq!(
+            reader_snapshot.best_block_hash(),
+            posix_snapshot.best_block_hash()
+        );
+        assert_eq!(
+            reader_snapshot.blocks_connected(),
+            posix_snapshot.blocks_connected()
+        );
+        assert_eq!(
+            reader_snapshot.utxo().coins_count(),
+            posix_snapshot.utxo().coins_count()
+        );
+        drop(posix_chain);
+        std::fs::remove_dir_all(&posix_dir).unwrap();
     }
 }

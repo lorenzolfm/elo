@@ -207,7 +207,7 @@ impl Encode for Amount {
     }
 }
 
-const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
+pub(crate) const ARC_HEADER_BYTES: usize = 2 * size_of::<std::sync::atomic::AtomicUsize>();
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpendableScript(std::sync::Arc<[u8]>);
@@ -804,7 +804,10 @@ impl<'a, C> ResolvedInputs<'a, C> {
         spent_output: impl Fn(C) -> SpendableOutput,
     ) -> SharedTransactionData {
         assert!(tx_index < transactions.len());
-        assert!(std::ptr::eq(&transactions[tx_index], self.transaction));
+        assert!(std::ptr::eq(
+            &raw const transactions[tx_index],
+            self.transaction
+        ));
         assert_eq!(transactions[tx_index].txid(), self.transaction.txid());
         let inputs_count = self.transaction.inputs_count().get();
         assert_eq!(self.coins.len(), inputs_count);

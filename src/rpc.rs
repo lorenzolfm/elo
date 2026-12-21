@@ -28,6 +28,8 @@ const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < crate::http::EXCHANGES_MAX);
 
 const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+const BATCH_RESPONSE_END: &str = "]\n";
+
 const PEERS_COUNT_MAX: usize = 128;
 
 const VERSION_PART_DIGITS_MAX: usize = 9;
@@ -876,6 +878,29 @@ fn block_read_slots() -> std::sync::Arc<tokio::sync::Semaphore> {
     std::sync::Arc::new(tokio::sync::Semaphore::new(BLOCK_READ_CONCURRENCY_MAX))
 }
 
+enum BatchReply {
+    Omitted,
+    Value(crate::json::Value),
+}
+
+enum BatchSlot<F> {
+    Vacant,
+    Running(std::pin::Pin<Box<F>>),
+    Ready(BatchReply),
+}
+
+fn parse_batch_item(mut item: crate::json::Value) -> Result<RpcRequest, crate::json::Value> {
+    match &mut item {
+        crate::json::Value::Object(entries) => parse_rpc_request(std::mem::take(entries))
+            .map_err(|(version, id, error)| reply_error(version, error, id)),
+        _ => Err(reply_error(
+            JsonRpcVersion::V1,
+            RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
+            crate::json::Value::Null,
+        )),
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     cookie: CookieFile,
@@ -1132,50 +1157,93 @@ impl Server {
         }
     }
 
+    async fn execute_batch_request(
+        &self,
+        request: RpcRequest,
+        stop: &std::cell::Cell<bool>,
+    ) -> BatchReply {
+        let result = self.dispatch(&request.method, request.params, stop).await;
+        let (version, id) = match request.reply {
+            ReplyMode::V2Notification => return BatchReply::Omitted,
+            ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+            ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+        };
+        let value = match result {
+            Ok(value) => reply_ok(version, value, id),
+            Err(error) => reply_error(version, error, id),
+        };
+        BatchReply::Value(value)
+    }
+
     async fn write_batch(
         &self,
         items: Vec<crate::json::Value>,
         body: &mut crate::json::Writer,
         stop: &std::cell::Cell<bool>,
     ) -> std::fmt::Result {
-        const END: &str = "]\n";
         assert!(items.len() <= BATCH_REQUESTS_MAX);
         assert!(body.as_str().is_empty());
         if items.is_empty() {
             return body.write_str("[]\n");
         }
-        for mut item in items {
-            let reply = match &mut item {
-                crate::json::Value::Object(entries) => {
-                    match parse_rpc_request(std::mem::take(entries)) {
-                        Ok(request) => {
-                            let result = self.dispatch(&request.method, request.params, stop).await;
-                            let (version, id) = match request.reply {
-                                ReplyMode::V2Notification => continue,
-                                ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
-                                ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
-                            };
-                            match result {
-                                Ok(value) => reply_ok(version, value, id),
-                                Err(error) => reply_error(version, error, id),
-                            }
-                        }
-                        Err((version, id, error)) => reply_error(version, error, id),
-                    }
-                }
-                _ => reply_error(
-                    JsonRpcVersion::V1,
-                    RpcError::new(RPC_INVALID_REQUEST, "Invalid Request object"),
-                    crate::json::Value::Null,
-                ),
-            };
-            body.write_char(if body.as_str().is_empty() { '[' } else { ',' })?;
-            reply.write_to(body)?;
-            body.reserve(END.len())?;
-        }
+        let items_count = items.len();
+        let mut pending = items.into_iter();
+        let mut slots: [BatchSlot<_>; BLOCK_READ_CONCURRENCY_MAX] =
+            std::array::from_fn(|_| BatchSlot::Vacant);
+        let mut next_write = 0;
 
+        std::future::poll_fn(|context| {
+            let poll_start = next_write;
+            for index in poll_start..items_count {
+                if index - next_write == BLOCK_READ_CONCURRENCY_MAX {
+                    break;
+                }
+                let slot = &mut slots[index % BLOCK_READ_CONCURRENCY_MAX];
+                if matches!(slot, BatchSlot::Vacant) {
+                    assert_eq!(index, items_count - pending.len());
+                    let item = pending.next().expect("index is within the batch");
+                    *slot = match parse_batch_item(item) {
+                        Ok(request) => {
+                            BatchSlot::Running(Box::pin(self.execute_batch_request(request, stop)))
+                        }
+                        Err(error) => BatchSlot::Ready(BatchReply::Value(error)),
+                    };
+                }
+                if let BatchSlot::Running(future) = slot {
+                    let std::task::Poll::Ready(reply) = future.as_mut().poll(context) else {
+                        continue;
+                    };
+                    *slot = BatchSlot::Ready(reply);
+                }
+                if index != next_write {
+                    continue;
+                }
+                let BatchSlot::Ready(reply) = slot else {
+                    unreachable!("the head completed before serialization");
+                };
+                if let BatchReply::Value(value) = reply {
+                    body.write_char(if body.as_str().is_empty() { '[' } else { ',' })?;
+                    value.write_to(body)?;
+                    body.reserve(BATCH_RESPONSE_END.len())?;
+                }
+                *slot = BatchSlot::Vacant;
+                next_write += 1;
+            }
+
+            if next_write < items_count {
+                assert!(matches!(
+                    slots[next_write % BLOCK_READ_CONCURRENCY_MAX],
+                    BatchSlot::Running(_)
+                ));
+                return std::task::Poll::Pending;
+            }
+            assert_eq!(pending.len(), 0);
+            assert!(slots.iter().all(|slot| matches!(slot, BatchSlot::Vacant)));
+            std::task::Poll::Ready(Ok(()))
+        })
+        .await?;
         if !body.as_str().is_empty() {
-            body.write_str(END)?;
+            body.write_str(BATCH_RESPONSE_END)?;
         }
         Ok(())
     }
@@ -2590,10 +2658,8 @@ fn ip_network_name(ip: std::net::IpAddr) -> &'static str {
 fn ipv4_is_routable(ip: std::net::Ipv4Addr) -> bool {
     !matches!(
         ip.octets(),
-        [0, ..]
-            | [10, ..]
+        [0 | 10 | 127, ..]
             | [100, 64..=127, ..]
-            | [127, ..]
             | [169, 254, ..]
             | [172, 16..=31, ..]
             | [192, 0, 2, _]
@@ -6409,7 +6475,7 @@ mod tests {
                 let mut response = String::new();
                 stream.read_to_string(&mut response).await.unwrap();
                 assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
-                assert_eq!(server.block_reads.available_permits(), super::BLOCK_READ_CONCURRENCY_MAX - 1);
+                assert_eq!(server.block_reads.available_permits(), 0);
                 gated.release();
 
                 let mut batch_reply = String::new();
@@ -7591,6 +7657,10 @@ mod tests {
         ) -> Option<Box<dyn crate::storage::Storage>> {
             self.inner.index_storage(name)
         }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage()
+        }
     }
 
     struct IndexedGateFixture {
@@ -8535,5 +8605,287 @@ mod tests {
                 "{help_text}"
             );
         }
+    }
+
+    #[test]
+    fn batch_runs_blocking_reads_concurrently_and_preserves_order() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes: _,
+            owner,
+            handle: _,
+            rt,
+            server,
+            auth,
+            expected_filter_hex,
+            expected_tx_hex,
+        } = open_indexed_gate("batch-concurrency");
+        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let coinbase_1 = &block_1.transactions.as_ref().unwrap().first;
+        let cb_txid = crate::chain::hash_display(coinbase_1.txid()).to_string();
+
+        let batch_body = format!(
+            concat!(
+                "[",
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getblockfilter","params":["{hash}"]}},"#,
+                r#"{{"jsonrpc":"2.0","id":2,"method":"getrawtransaction","params":["{txid}",false]}},"#,
+                r#"{{"jsonrpc":"2.0","id":3,"method":"getblockfilter","params":["{hash}"]}},"#,
+                r#"{{"jsonrpc":"2.0","id":4,"method":"getrawtransaction","params":["{txid}",false]}},"#,
+                r#"{{"jsonrpc":"2.0","method":"getblockcount"}},"#,
+                r#"42,"#,
+                r#"{{"jsonrpc":"2.0"}},"#,
+                r#"{{"id":"v1","method":"getblockcount","params":[]}},"#,
+                r#"{{"jsonrpc":"2.0","id":5,"method":"getblockfilter","params":["{hash}"]}},"#,
+                r#"{{"jsonrpc":"2.0","id":6,"method":"getrawtransaction","params":["{txid}",false]}},"#,
+                r#"{{"jsonrpc":"2.0","id":"stop","method":"stop"}}"#,
+                "]"
+            ),
+            hash = block1_hash,
+            txid = cb_txid,
+        );
+
+        gated.arm(false);
+
+        rt.block_on(async {
+            let mut request = Box::pin(server.answer(crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: batch_body.as_bytes(),
+            }));
+
+            let gate_waiter = gated.clone();
+            let mut all_in_flight = tokio::task::spawn_blocking(move || {
+                gate_waiter.wait_in_flight(super::BLOCK_READ_CONCURRENCY_MAX);
+            });
+            std::future::poll_fn(|context| {
+                assert!(request.as_mut().poll(context).is_pending());
+                std::pin::Pin::new(&mut all_in_flight).poll(context)
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(server.block_reads.available_permits(), 0);
+            assert!(!server.stop.get());
+
+            gated.release();
+
+            let response = tokio::time::timeout(READ_GATE_TIMEOUT, request)
+                .await
+                .unwrap();
+            let parsed = ok_json(response);
+            let crate::json::Value::Array(ref items) = parsed else {
+                panic!("expected batch array");
+            };
+            assert_eq!(items.len(), 10);
+
+            assert_eq!(field(&items[0], "id").as_i64(), Some(1));
+            assert_eq!(
+                field(field(&items[0], "result"), "filter").as_str(),
+                Some(expected_filter_hex.as_str())
+            );
+            assert_eq!(field(&items[1], "id").as_i64(), Some(2));
+            assert_eq!(
+                field(&items[1], "result").as_str(),
+                Some(expected_tx_hex.as_str())
+            );
+            assert_eq!(field(&items[2], "id").as_i64(), Some(3));
+            assert_eq!(
+                field(field(&items[2], "result"), "filter").as_str(),
+                Some(expected_filter_hex.as_str())
+            );
+            assert_eq!(field(&items[3], "id").as_i64(), Some(4));
+            assert_eq!(
+                field(&items[3], "result").as_str(),
+                Some(expected_tx_hex.as_str())
+            );
+
+            assert!(field(&items[4], "id").is_null());
+            assert_eq!(
+                field(field(&items[4], "error"), "code").as_i64(),
+                Some(super::RPC_INVALID_REQUEST)
+            );
+            assert_eq!(
+                field(field(&items[4], "error"), "message").as_str(),
+                Some("Invalid Request object")
+            );
+
+            assert!(field(&items[5], "id").is_null());
+            assert_eq!(
+                field(field(&items[5], "error"), "code").as_i64(),
+                Some(super::RPC_INVALID_REQUEST)
+            );
+
+            assert_eq!(field(&items[6], "id").as_str(), Some("v1"));
+            assert_eq!(field(&items[6], "result").as_i64(), Some(1));
+            assert!(field(&items[6], "error").is_null());
+
+            assert_eq!(field(&items[7], "id").as_i64(), Some(5));
+            assert_eq!(
+                field(field(&items[7], "result"), "filter").as_str(),
+                Some(expected_filter_hex.as_str())
+            );
+            assert_eq!(field(&items[8], "id").as_i64(), Some(6));
+            assert_eq!(
+                field(&items[8], "result").as_str(),
+                Some(expected_tx_hex.as_str())
+            );
+
+            assert_eq!(field(&items[9], "id").as_str(), Some("stop"));
+            assert_eq!(
+                field(&items[9], "result").as_str(),
+                Some(super::STOP_RESULT)
+            );
+
+            assert!(server.stop.get());
+            assert_eq!(
+                server.block_reads.available_permits(),
+                super::BLOCK_READ_CONCURRENCY_MAX
+            );
+
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn batch_refills_only_the_flushed_prefix_while_a_read_is_blocked() {
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            owner,
+            rt,
+            server,
+            ..
+        } = open_indexed_gate("batch-refill");
+        let hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let filter =
+            format!(r#"{{"jsonrpc":"2.0","id":2,"method":"getblockfilter","params":["{hash}"]}}"#);
+        let mut requests = vec![
+            r#"{"jsonrpc":"2.0","id":1,"method":"getblockhash","params":[1]}"#.to_owned(),
+            filter.clone(),
+        ];
+        requests.resize(
+            super::BLOCK_READ_CONCURRENCY_MAX,
+            r#"{"jsonrpc":"2.0","method":"getblockcount"}"#.to_owned(),
+        );
+        requests.push(filter);
+        requests.push(r#"{"jsonrpc":"2.0","method":"stop"}"#.to_owned());
+        let mut batch = crate::json::parse(format!("[{}]", requests.join(",")).as_bytes()).unwrap();
+        let crate::json::Value::Array(ref mut items) = batch else {
+            panic!("expected batch array");
+        };
+
+        rt.block_on(async {
+            let stop = std::cell::Cell::new(false);
+            let mut body = crate::json::Writer::new(super::BATCH_RESPONSE_BYTES_MAX);
+            gated.arm(false);
+            let mut request = Box::pin(server.write_batch(std::mem::take(items), &mut body, &stop));
+            let waiter = gated.clone();
+            let mut reads = tokio::task::spawn_blocking(move || waiter.wait_in_flight(2));
+            std::future::poll_fn(|context| {
+                assert!(request.as_mut().poll(context).is_pending());
+                std::pin::Pin::new(&mut reads).poll(context)
+            })
+            .await
+            .unwrap();
+            assert!(!stop.get());
+            gated.release();
+            tokio::time::timeout(READ_GATE_TIMEOUT, request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stop.get());
+            let parsed = crate::json::parse(body.as_str().as_bytes()).unwrap();
+            let crate::json::Value::Array(ref replies) = parsed else {
+                panic!("expected batch replies");
+            };
+            assert_eq!(replies.len(), 3);
+            assert_eq!(field(&replies[0], "result").as_str(), Some(hash.as_str()));
+            assert_eq!(replies[1], replies[2]);
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn batch_overflow_during_concurrent_reads_drops_remaining_work_and_rolls_back_stop() {
+        let IndexedGateFixture {
+            block_1,
+            owner,
+            rt,
+            mut server,
+            ..
+        } = open_indexed_gate("batch-overflow-concurrent");
+        std::rc::Rc::get_mut(&mut server).unwrap().peers =
+            Box::new(|| panic!("batch launched another request after overflow"));
+        let block1_hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+
+        let parse_items = |json: &str| {
+            let mut value = crate::json::parse(json.as_bytes()).unwrap();
+            match &mut value {
+                crate::json::Value::Array(items) => std::mem::take(items),
+                _ => panic!("expected array"),
+            }
+        };
+
+        let two_items = format!(
+            r#"[{{"jsonrpc":"2.0","id":0,"method":"stop"}},{{"jsonrpc":"2.0","id":1,"method":"getblockfilter","params":["{block1_hash}"]}}]"#
+        );
+
+        let mut oversized_entries =
+            vec![String::from(r#"{"jsonrpc":"2.0","id":0,"method":"stop"}"#)];
+        for id in 1..=super::BLOCK_READ_CONCURRENCY_MAX {
+            oversized_entries.push(format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"getblockfilter","params":["{block1_hash}"]}}"#
+            ));
+        }
+        oversized_entries.push(r#"{"jsonrpc":"2.0","method":"getconnectioncount"}"#.to_owned());
+        let oversized_json = format!("[{}]", oversized_entries.join(","));
+
+        rt.block_on(async {
+            let baseline = server
+                .handle_batch_with_limit(parse_items(&two_items), 64 * 1024)
+                .await;
+            let crate::http::Response::Ok {
+                body: baseline_body,
+                ..
+            } = baseline
+            else {
+                panic!("expected ok response");
+            };
+            assert!(server.stop.get());
+            server.stop.set(false);
+
+            let overflow = server
+                .handle_batch_with_limit(parse_items(&oversized_json), baseline_body.len() - 1)
+                .await;
+            match overflow {
+                crate::http::Response::JsonError { status, body } => {
+                    assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                    let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                    assert_eq!(
+                        field(field(&parsed, "error"), "code").as_i64(),
+                        Some(super::RPC_INVALID_REQUEST)
+                    );
+                    assert_eq!(
+                        field(field(&parsed, "error"), "message").as_str(),
+                        Some("Batch response too large")
+                    );
+                }
+                other => panic!("expected JsonError, got {other:?}"),
+            }
+            assert!(!server.stop.get());
+
+            let all_slots = server
+                .block_reads
+                .acquire_many(u32::try_from(super::BLOCK_READ_CONCURRENCY_MAX).unwrap());
+            let all_slots = tokio::time::timeout(READ_GATE_TIMEOUT, all_slots)
+                .await
+                .unwrap()
+                .unwrap();
+            drop(all_slots);
+
+            owner.shutdown().await.unwrap();
+        });
     }
 }

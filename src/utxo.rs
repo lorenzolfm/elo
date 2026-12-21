@@ -1,4 +1,5 @@
 use crate::serialize::{Decode, Encode};
+use crate::utxo_forest::PrefetchSource;
 
 pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
 
@@ -535,6 +536,72 @@ fn collect_prefetch_outpoints(
     keys
 }
 
+enum CoinSource<'a> {
+    Live(&'a crate::utxo_forest::ForestCoin),
+    Spent,
+    Cold(crate::transaction::NonNullOutPoint),
+}
+
+pub(crate) struct CoinBatch<'a> {
+    slots: Vec<CoinSource<'a>>,
+    forest: Option<&'a crate::utxo_forest::ExternalCoinForest>,
+}
+
+impl CoinBatch<'_> {
+    pub(crate) fn has_spent(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, CoinSource::Spent))
+    }
+
+    pub(crate) fn resolve(
+        self,
+        with_storage: impl FnOnce(
+            &dyn Fn(
+                Option<&dyn crate::storage::Storage>,
+            )
+                -> Result<crate::utxo_forest::PrefetchedCoins, crate::storage::StorageError>,
+        ) -> Result<
+            crate::utxo_forest::PrefetchedCoins,
+            crate::storage::StorageError,
+        >,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Option<crate::utxo_forest::ForestCoin>>,
+        crate::storage::StorageError,
+    > {
+        let mut misses = Vec::new();
+        if self.forest.is_some() {
+            for slot in &self.slots {
+                if let CoinSource::Cold(outpoint) = slot {
+                    misses.push(*outpoint);
+                }
+            }
+        }
+        assert!(misses.len() <= self.slots.len());
+        let found = match self.forest {
+            Some(forest) if !misses.is_empty() => Some(with_storage(&|storage| {
+                forest
+                    .prefetch(
+                        storage.ok_or_else(missing_storage)?,
+                        &misses,
+                        crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                    )
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)
+            })?),
+            _ => None,
+        };
+        Ok(self.slots.into_iter().map(move |slot| match slot {
+            CoinSource::Live(coin) => Some(coin.clone()),
+            CoinSource::Spent => None,
+            CoinSource::Cold(outpoint) => found
+                .as_ref()?
+                .get(outpoint)
+                .expect("prefetch covers every nursery miss")
+                .cloned(),
+        }))
+    }
+}
+
 impl UtxoSet {
     #[cfg(test)]
     pub(crate) fn new(network: crate::chainparams::Network) -> UtxoSet {
@@ -904,6 +971,7 @@ impl UtxoSet {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn coin(
         &self,
         storage: Option<&dyn crate::storage::Storage>,
@@ -919,6 +987,54 @@ impl UtxoSet {
             .prefetch(storage.ok_or_else(missing_storage)?, &[outpoint], 1)
             .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
         Ok(found.get(outpoint).flatten().cloned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn coins(
+        &self,
+        storage: Option<&dyn crate::storage::Storage>,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+    ) -> Result<Vec<Option<crate::utxo_forest::ForestCoin>>, crate::storage::StorageError> {
+        Ok(self
+            .coin_batch(outpoints)
+            .resolve(|read| read(storage))?
+            .collect())
+    }
+
+    pub(crate) fn coin_batch(
+        &self,
+        outpoints: &[crate::transaction::NonNullOutPoint],
+    ) -> CoinBatch<'_> {
+        let nursery = self.nursery();
+        let slots = outpoints
+            .iter()
+            .map(|&outpoint| match nursery.get(outpoint) {
+                crate::utxo_forest::NurseryLookup::Coin(coin) => CoinSource::Live(coin),
+                crate::utxo_forest::NurseryLookup::Spent => CoinSource::Spent,
+                crate::utxo_forest::NurseryLookup::Miss => CoinSource::Cold(outpoint),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), outpoints.len());
+        CoinBatch {
+            slots,
+            forest: self.forest(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forest_prefetch_calls(&self) -> u64 {
+        match &self.backend {
+            CoinBackend::Forest { forest, .. } => forest.prefetch_calls(),
+            CoinBackend::NurseryOnly { .. } => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_forest_prefetch_in_flight_max(&self) -> usize {
+        match &self.backend {
+            CoinBackend::Forest { forest, .. } => forest.last_prefetch_in_flight_max(),
+            CoinBackend::NurseryOnly { .. } => 0,
+        }
     }
 
     pub(crate) fn nursery_coin(
@@ -1064,7 +1180,7 @@ impl UtxoSet {
 
     pub(crate) fn prefetch_block<'block>(
         &self,
-        storage: Option<&dyn crate::storage::Storage>,
+        source: Option<PrefetchSource<'_>>,
         block: &'block crate::block::CheckedBlock,
         bip30_check: Bip30Check,
     ) -> Result<PrefetchedBlock<'block>, ConnectError> {
@@ -1072,12 +1188,16 @@ impl UtxoSet {
         assert_eq!(position.network(), self.network);
         assert_eq!(position.height().get(), self.height() + 1);
         assert_eq!(block.header().prev, self.best_block());
-        let coins = match (&self.backend, storage) {
-            (CoinBackend::Forest { forest, .. }, Some(storage)) => {
+        let coins = match (&self.backend, source) {
+            (CoinBackend::Forest { forest, .. }, Some(source)) => {
                 let keys = collect_prefetch_outpoints(block, forest, bip30_check);
                 Some(
                     forest
-                        .prefetch(storage, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                        .prefetch_from_source(
+                            source,
+                            &keys,
+                            crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                        )
                         .map_err(|error| ConnectError::Storage(error.to_storage_error()))?,
                 )
             }
@@ -1101,7 +1221,8 @@ impl UtxoSet {
         ancestor_median_time_past: impl Fn(usize) -> u32,
         script_pool: &mut crate::script_pool::ScriptPool,
     ) -> Result<ConnectedBlockUndo, ConnectError> {
-        let prefetched = self.prefetch_block(storage, block, bip30_check)?;
+        let prefetched =
+            self.prefetch_block(storage.map(PrefetchSource::Storage), block, bip30_check)?;
         let mut session = script_pool.begin_session();
         let prepared = self.prepare_block(&prefetched, ancestor_median_time_past, &mut session)?;
         session.finish().map_err(|failure| {
@@ -8025,5 +8146,251 @@ mod tests {
             super::BitsetReorg::ResetToGenesis,
         );
         assert!(forest_utxo.spent_bitset().is_none());
+    }
+
+    #[test]
+    fn coins_resolves_nursery_and_forest_in_one_batch() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_outpoint = |tag: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            crate::transaction::NonNullOutPoint::from_txid_vout(
+                bitcoin_hashes::sha256d::Hash::from_byte_array(bytes),
+                0,
+            )
+        };
+        let make_coin = |value: i64, out_num: u64| {
+            crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(value).unwrap(),
+                crate::transaction::SpendableScript::new(vec![0x51]).unwrap(),
+                std::num::NonZeroU32::new(1).unwrap(),
+                false,
+                crate::utxo_forest::OutNum::new(out_num).unwrap(),
+            )
+        };
+
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let cfg = crate::utxo_forest::ForestConfig::for_chain(
+            std::num::NonZeroUsize::new(1 << 20).unwrap(),
+        );
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            256,
+            cfg,
+        )
+        .unwrap();
+
+        let mut cold_entries = Vec::new();
+        for index in 0..32u32 {
+            cold_entries.push((
+                make_outpoint(index + 1),
+                make_coin(10_000 + i64::from(index), u64::from(index)),
+            ));
+        }
+        let _ = forest
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: cold_entries.clone(),
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let prep = forest
+            .prepare_flush_all(&mut storage, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep);
+
+        let nursery_live_key = make_outpoint(100);
+        let nursery_live_coin = make_coin(55_000, 32);
+        let nursery_spent_key = cold_entries[0].0;
+        let _ = forest
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: vec![(nursery_live_key, nursery_live_coin.clone())],
+                spent: vec![cold_entries[0].clone()],
+                overwritten: Vec::new(),
+            });
+
+        let forest_utxo =
+            super::UtxoSet::from_forest(regtest, 1, genesis.hash(), 32, 33, None, forest);
+
+        let memory_only = forest_utxo
+            .coins(None, &[nursery_live_key, nursery_spent_key])
+            .unwrap();
+        assert_eq!(memory_only, vec![Some(nursery_live_coin.clone()), None]);
+        assert_eq!(forest_utxo.forest_prefetch_calls(), 0);
+
+        let cold_a = cold_entries[1].0;
+        let cold_b = cold_entries[17].0;
+        let cold_c = cold_entries[31].0;
+        let absent = make_outpoint(999);
+        let batch_keys = [
+            nursery_live_key,
+            cold_a,
+            nursery_spent_key,
+            cold_b,
+            absent,
+            cold_a,
+            cold_c,
+        ];
+        let batch = forest_utxo.coins(Some(&storage), &batch_keys).unwrap();
+        assert_eq!(
+            batch,
+            vec![
+                Some(nursery_live_coin.clone()),
+                Some(cold_entries[1].1.clone()),
+                None,
+                Some(cold_entries[17].1.clone()),
+                None,
+                Some(cold_entries[1].1.clone()),
+                Some(cold_entries[31].1.clone()),
+            ]
+        );
+        assert_eq!(forest_utxo.forest_prefetch_calls(), 1);
+        assert_eq!(
+            forest_utxo.last_forest_prefetch_in_flight_max(),
+            crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX
+        );
+
+        assert_eq!(
+            forest_utxo.coins(None, &[cold_a]),
+            Err(super::missing_storage())
+        );
+
+        let nursery_only_coin = make_coin(55_000, 0);
+        let nursery_only = super::UtxoSet::with_coins(
+            regtest,
+            1,
+            genesis.hash(),
+            vec![(nursery_live_key, nursery_only_coin.clone())],
+        );
+        let mut storage_callback_called = false;
+        let nursery_only_result = nursery_only
+            .coin_batch(&[nursery_live_key, absent])
+            .resolve(|_| {
+                storage_callback_called = true;
+                Err(super::missing_storage())
+            })
+            .unwrap()
+            .collect::<Vec<_>>();
+        assert!(!storage_callback_called);
+        assert_eq!(nursery_only_result, vec![Some(nursery_only_coin), None]);
+    }
+
+    #[test]
+    fn coins_batch_benchmark_reduces_latency_and_reads() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_outpoint = |tag: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            crate::transaction::NonNullOutPoint::from_txid_vout(
+                bitcoin_hashes::sha256d::Hash::from_byte_array(bytes),
+                0,
+            )
+        };
+        let make_coin = |value: i64, out_num: u64| {
+            crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(value).unwrap(),
+                crate::transaction::SpendableScript::new(vec![0x51; 34]).unwrap(),
+                std::num::NonZeroU32::new(1).unwrap(),
+                false,
+                crate::utxo_forest::OutNum::new(out_num).unwrap(),
+            )
+        };
+
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut writer = shared.clone();
+        let cfg = crate::utxo_forest::ForestConfig::for_chain(
+            std::num::NonZeroUsize::new(16 * 1024 * 1024).unwrap(),
+        );
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            1024,
+            cfg,
+        )
+        .unwrap();
+
+        let total_coins = 2_000u32;
+        let mut entries = Vec::with_capacity(total_coins as usize);
+        for index in 0..total_coins {
+            entries.push((
+                make_outpoint(index + 1),
+                make_coin(10_000 + i64::from(index), u64::from(index)),
+            ));
+        }
+        let _ = forest
+            .nursery_mut()
+            .apply_block(crate::utxo_forest::BlockChanges {
+                created: entries.clone(),
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+        let prep = forest
+            .prepare_flush_all(&mut writer, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep);
+
+        let utxo = super::UtxoSet::from_forest(
+            regtest,
+            1,
+            genesis.hash(),
+            u64::from(total_coins),
+            u64::from(total_coins),
+            None,
+            forest,
+        );
+
+        let lookup_keys: Vec<_> = (0..200usize).map(|i| entries[i * 10].0).collect();
+        let warmup = utxo.coins(Some(&shared), &lookup_keys).unwrap();
+        assert_eq!(warmup.len(), lookup_keys.len());
+
+        let iterations = 10usize;
+
+        let prefetches_before_single = utxo.forest_prefetch_calls();
+        let sectors_before_single = shared.disk().reads.sectors;
+        let single_start = std::time::Instant::now();
+        let mut single_results = Vec::new();
+        for _ in 0..iterations {
+            single_results = lookup_keys
+                .iter()
+                .map(|&key| utxo.coin(Some(&shared), key).unwrap())
+                .collect();
+        }
+        let single_elapsed = single_start.elapsed();
+        let single_sectors = shared.disk().reads.sectors - sectors_before_single;
+        let single_prefetches = utxo.forest_prefetch_calls() - prefetches_before_single;
+
+        let prefetches_before_batch = utxo.forest_prefetch_calls();
+        let sectors_before_batch = shared.disk().reads.sectors;
+        let batch_start = std::time::Instant::now();
+        let mut batch_results = Vec::new();
+        for _ in 0..iterations {
+            batch_results = utxo.coins(Some(&shared), &lookup_keys).unwrap();
+        }
+        let batch_elapsed = batch_start.elapsed();
+        let batch_sectors = shared.disk().reads.sectors - sectors_before_batch;
+        let batch_prefetches = utxo.forest_prefetch_calls() - prefetches_before_batch;
+
+        eprintln!(
+            "coins_batch_benchmark: keys={} iterations={iterations} single_ms={:.3} batch_ms={:.3} single_sectors={single_sectors} batch_sectors={batch_sectors} single_prefetches={single_prefetches} batch_prefetches={batch_prefetches}",
+            lookup_keys.len(),
+            single_elapsed.as_secs_f64() * 1000.0,
+            batch_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        assert_eq!(batch_results, single_results);
+        assert!(batch_results.iter().all(Option::is_some));
+        assert_eq!(
+            single_prefetches,
+            u64::try_from(iterations * lookup_keys.len()).unwrap()
+        );
+        assert_eq!(batch_prefetches, u64::try_from(iterations).unwrap());
+        assert!(batch_sectors > 0);
+        assert!(batch_sectors < single_sectors / 10);
     }
 }
