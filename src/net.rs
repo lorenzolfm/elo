@@ -100,10 +100,9 @@ struct DialProgressThrottle {
 
 impl DialProgressThrottle {
     fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
-        let emit = match self.last {
-            None => true,
-            Some(last_time) => now.saturating_duration_since(last_time) >= DIAL_PROGRESS_INTERVAL,
-        };
+        let emit = self.last.is_none_or(|last_time| {
+            now.saturating_duration_since(last_time) >= DIAL_PROGRESS_INTERVAL
+        });
         if emit {
             self.last = Some(now);
         }
@@ -122,13 +121,10 @@ impl SyncProgressThrottle {
         progress: SyncProgress,
         now: tokio::time::Instant,
     ) -> bool {
-        let emit = match self.last {
-            None => true,
-            Some((last_phase, last_time)) => {
-                progress.phase != last_phase
-                    || now.saturating_duration_since(last_time) >= SYNC_PROGRESS_INTERVAL
-            }
-        };
+        let emit = self.last.is_none_or(|(last_phase, last_time)| {
+            progress.phase != last_phase
+                || now.saturating_duration_since(last_time) >= SYNC_PROGRESS_INTERVAL
+        });
         if emit {
             self.last = Some((progress.phase, now));
         }
@@ -151,12 +147,9 @@ impl BlockProgressThrottle {
         assert!(block_height >= 1);
         assert!(block_height <= tip_height);
         let emit = block_height == tip_height
-            || match self.last {
-                None => true,
-                Some(last_time) => {
-                    now.saturating_duration_since(last_time) >= BLOCK_PROGRESS_INTERVAL
-                }
-            };
+            || self.last.is_none_or(|last_time| {
+                now.saturating_duration_since(last_time) >= BLOCK_PROGRESS_INTERVAL
+            });
         if emit {
             self.last = Some(now);
         }

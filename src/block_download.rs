@@ -1419,11 +1419,9 @@ fn candidate_eligible_for_height(
     has_tip_or_unknown: bool,
 ) -> bool {
     assert!(height >= 1);
-    match candidate.best {
-        Some(best) if best.work() >= tip_work => true,
-        None => true,
-        Some(best) => height <= best.height() || !has_tip_or_unknown,
-    }
+    candidate.best.is_none_or(|best| {
+        best.work() >= tip_work || height <= best.height() || !has_tip_or_unknown
+    })
 }
 
 pub(crate) fn decay_stalling_timeout(

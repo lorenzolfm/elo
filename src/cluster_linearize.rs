@@ -1600,14 +1600,14 @@ mod support {
     ) {
         if done == depgraph.positions() {
             let chunking = super::chunk_linearization(depgraph, prefix);
-            let replace = match best {
-                None => true,
-                Some((_, best_chunking)) => match super::compare_chunks(&chunking, best_chunking) {
-                    Some(std::cmp::Ordering::Greater) => true,
-                    Some(std::cmp::Ordering::Equal) => chunking.len() > best_chunking.len(),
-                    _ => false,
-                },
-            };
+            let replace =
+                best.as_ref().is_none_or(|(_, best_chunking)| {
+                    match super::compare_chunks(&chunking, best_chunking) {
+                        Some(std::cmp::Ordering::Greater) => true,
+                        Some(std::cmp::Ordering::Equal) => chunking.len() > best_chunking.len(),
+                        _ => false,
+                    }
+                });
             if replace {
                 *best = Some((prefix.clone(), chunking));
             }

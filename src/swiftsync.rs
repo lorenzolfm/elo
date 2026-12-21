@@ -949,10 +949,9 @@ impl SpentBitset {
         let page_index = out_num / SPENT_BITSET_PAGE_BITS_U64;
         let local_bit =
             usize::try_from(out_num % SPENT_BITSET_PAGE_BITS_U64).expect("remainder fits in usize");
-        match self.pages.get(&page_index) {
-            Some(page) => page.is_spent(local_bit),
-            None => true,
-        }
+        self.pages
+            .get(&page_index)
+            .is_none_or(|page| page.is_spent(local_bit))
     }
 
     fn mark_unspent_in_page(
