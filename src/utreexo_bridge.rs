@@ -77,9 +77,9 @@ impl BlockProof {
         }
         let mut sorted_targets = targets.clone();
         sorted_targets.sort_unstable();
-        for pair in sorted_targets.windows(2) {
-            if pair[0] == pair[1] {
-                return Err(BridgeError::DuplicateTargetPosition(pair[0]));
+        for &[a, b] in sorted_targets.array_windows() {
+            if a == b {
+                return Err(BridgeError::DuplicateTargetPosition(a));
             }
         }
         Ok(Self {
@@ -837,7 +837,7 @@ mod tests {
             pair_index += 2;
         }
         assert_eq!(hashes, desired_hashes);
-        assert!(targets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(targets.is_sorted_by(|a, b| a < b));
         assert!(
             targets
                 .iter()

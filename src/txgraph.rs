@@ -1488,9 +1488,7 @@ mod support {
             assert_eq!(chunk.feerate.fee, fee);
             assert_eq!(i64::from(chunk.feerate.size), size);
         }
-        for pair in chunks.windows(2) {
-            assert!(!pair[1].feerate.higher(pair[0].feerate));
-        }
+        assert!(chunks.is_sorted_by(|a, b| !b.feerate.higher(a.feerate)));
         let worst = graph.worst_main_chunk().unwrap();
         assert_eq!(
             worst.map(|mut worst| {
@@ -1507,11 +1505,8 @@ mod support {
         }
         let chunks = mined(graph);
         let order: Vec<TxId> = chunks.iter().flat_map(|chunk| chunk.txs.clone()).collect();
-        for pair in order.windows(2) {
-            assert_eq!(
-                graph.compare_main_order(pair[0], pair[1]),
-                Ok(std::cmp::Ordering::Less)
-            );
+        for &[a, b] in order.array_windows() {
+            assert_eq!(graph.compare_main_order(a, b), Ok(std::cmp::Ordering::Less));
         }
         for chunk in &chunks {
             for &id in &chunk.txs {
@@ -1580,9 +1575,7 @@ mod support {
         }
         let diagrams = graph.diagrams().unwrap();
         for side in [&diagrams.main, &diagrams.staging] {
-            for pair in side.windows(2) {
-                assert!(!pair[1].higher(pair[0]));
-            }
+            assert!(side.is_sorted_by(|a, b| !b.higher(*a)));
         }
         let shared = leftover(&diagram(graph, Level::Main, main), &diagrams.main);
         assert_eq!(
@@ -2110,8 +2103,8 @@ mod tests {
 
     fn chain(graph: &mut TxGraph, feerates: &[(i64, i32)]) -> Vec<TxId> {
         let ids = add(graph, feerates);
-        for pair in ids.windows(2) {
-            graph.add_dependency(pair[0], pair[1]);
+        for &[a, b] in ids.array_windows() {
+            graph.add_dependency(a, b);
         }
         ids
     }
@@ -2597,9 +2590,9 @@ mod tests {
         assert_eq!(graph.do_work(u64::MAX), Ok(true));
         let chunks: Vec<super::Chunk> = graph.main.chunks.iter().copied().collect();
         assert_eq!(chunks.len(), 4);
-        for pair in chunks.windows(2) {
-            assert!(pair[0] < pair[1]);
-            assert_ne!(pair[0], pair[1]);
+        for &[a, b] in chunks.array_windows() {
+            assert!(a < b);
+            assert_ne!(a, b);
         }
         let later = super::Chunk {
             cluster: chunks[0].cluster.next(),

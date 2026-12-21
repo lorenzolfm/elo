@@ -1345,9 +1345,7 @@ impl Nursery {
         assert!(extracted_bytes > 0);
         assert!(extracted_bytes <= self.bytes_used);
         entries.sort_unstable_by_key(TableEntry::outpoint);
-        for pair in entries.windows(2) {
-            assert!(pair[0].outpoint() < pair[1].outpoint());
-        }
+        assert!(entries.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
         Some(PlannedFlush {
             exact_bytes: extracted_bytes,
             entries,
@@ -1401,9 +1399,7 @@ impl Nursery {
             .checked_add(1)
             .expect("nursery flush count overflow");
         batch.sort_unstable_by_key(TableEntry::outpoint);
-        for pair in batch.windows(2) {
-            assert!(pair[0].outpoint() < pair[1].outpoint());
-        }
+        assert!(batch.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
         assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
         #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
@@ -2329,7 +2325,7 @@ fn scan_table_data_block_targets(
     targets: &[crate::transaction::NonNullOutPoint],
 ) -> Result<ScannedTableDataBlockTargets, ForestCorruptReason> {
     assert!(!targets.is_empty());
-    assert!(targets.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(targets.is_sorted_by(|a, b| a < b));
     let (entry_count, mut rest) = parse_table_data_header(bytes)?;
     let Some(non_zero_count) = std::num::NonZeroUsize::new(entry_count) else {
         if !rest.is_empty() {
@@ -3958,9 +3954,9 @@ fn split_entries_by_target_bytes(
     }
     let split_len: usize = output.iter().map(Table::len).sum();
     assert_eq!(split_len, original_len);
-    for pair in output.windows(2) {
-        let prev_last = pair[0].entries().last().expect("split table is non-empty");
-        let next_first = pair[1].entries().first().expect("split table is non-empty");
+    for [prev, next] in output.array_windows() {
+        let prev_last = prev.entries().last().expect("split table is non-empty");
+        let next_first = next.entries().first().expect("split table is non-empty");
         assert!(prev_last.outpoint() < next_first.outpoint());
     }
     Ok(output)
@@ -4583,13 +4579,13 @@ impl<S: crate::storage::Storage> CoinForest<S> {
                 std::sync::Arc::make_mut(&mut next_manifest.levels[dest_level])
                     .splice(effective_dest_range.clone(), new_dest_metas);
             }
-            for pair in next_manifest.levels[dest_level].windows(2) {
-                assert!(pair[0].max_key < pair[1].min_key);
-            }
+            assert!(
+                next_manifest.levels[dest_level].is_sorted_by(|a, b| a.max_key < b.min_key)
+            );
             if source_level >= 1 {
-                for pair in next_manifest.levels[source_level].windows(2) {
-                    assert!(pair[0].max_key < pair[1].min_key);
-                }
+                assert!(
+                    next_manifest.levels[source_level].is_sorted_by(|a, b| a.max_key < b.min_key)
+                );
             }
 
             let manifest_payload = next_manifest.encode_payload()?;
@@ -7130,13 +7126,14 @@ impl ExternalCoinForest {
                     std::sync::Arc::make_mut(&mut working_manifest.levels[dest_level])
                         .splice(effective_dest_range.clone(), new_dest_metas);
                 }
-                for pair in working_manifest.levels[dest_level].windows(2) {
-                    assert!(pair[0].max_key < pair[1].min_key);
-                }
+                assert!(
+                    working_manifest.levels[dest_level].is_sorted_by(|a, b| a.max_key < b.min_key)
+                );
                 if source_level >= 1 {
-                    for pair in working_manifest.levels[source_level].windows(2) {
-                        assert!(pair[0].max_key < pair[1].min_key);
-                    }
+                    assert!(
+                        working_manifest.levels[source_level]
+                            .is_sorted_by(|a, b| a.max_key < b.min_key)
+                    );
                 }
 
                 if steps_completed == 0 {
@@ -7385,9 +7382,7 @@ pub(crate) mod fuzz {
         if let Ok(table) = super::Table::decode(bytes) {
             assert!(table.len() <= super::u32_to_usize(super::TABLE_ENTRIES_MAX));
             assert_eq!(table.is_empty(), table.entries().is_empty());
-            for pair in table.entries().windows(2) {
-                assert!(pair[0].outpoint < pair[1].outpoint);
-            }
+            assert!(table.entries().is_sorted_by(|a, b| a.outpoint < b.outpoint));
             assert_eq!(table.encode(), bytes);
         }
     }
@@ -7414,9 +7409,7 @@ pub(crate) mod fuzz {
 
         if let Ok(entries) = super::decode_table_data_block(data) {
             assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
-            for pair in entries.windows(2) {
-                assert!(pair[0].outpoint < pair[1].outpoint);
-            }
+            assert!(entries.is_sorted_by(|a, b| a.outpoint < b.outpoint));
             if data.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
                 assert_eq!(super::encode_table_data_block(&entries), Ok(data.to_vec()));
             } else {
@@ -7441,9 +7434,7 @@ pub(crate) mod fuzz {
                     assert!(!meta.filter_blocks.is_empty());
                 }
                 if level_index >= 1 {
-                    for pair in level.windows(2) {
-                        assert!(pair[0].max_key < pair[1].min_key);
-                    }
+                    assert!(level.is_sorted_by(|a, b| a.max_key < b.min_key));
                 }
             }
             assert_eq!(
@@ -8331,9 +8322,7 @@ mod tests {
         let flushed_rest = nursery.take_flush_batch_with_entries_max(usize::MAX, 2);
         assert_eq!(flushed_rest.len(), 2);
         assert_eq!(nursery.len(), 1);
-        for pair in flushed_rest.windows(2) {
-            assert!(pair[0].outpoint() < pair[1].outpoint());
-        }
+        assert!(flushed_rest.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
 
         let flushed_final = nursery.take_flush_batch(usize::MAX);
         assert_eq!(flushed_final.len(), 1);

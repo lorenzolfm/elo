@@ -977,9 +977,7 @@ impl TxidManifest {
         usize_to_u32(TXID_LSM_LEVELS).encode(&mut out);
         for (level_index, level) in self.levels.iter().enumerate() {
             if level_index >= 1 {
-                for pair in level.windows(2) {
-                    assert!(pair[0].max_key < pair[1].min_key);
-                }
+                assert!(level.is_sorted_by(|a, b| a.max_key < b.min_key));
             }
             usize_to_u32(level.len()).encode(&mut out);
             for table in level.iter() {
@@ -1623,9 +1621,7 @@ fn compact_manifest_once(
     std::sync::Arc::make_mut(&mut manifest.levels[source_level]).drain(source_range);
     std::sync::Arc::make_mut(&mut manifest.levels[dest_level])
         .splice(dest_start..dest_end, new_dest_tables);
-    for pair in manifest.levels[dest_level].windows(2) {
-        assert!(pair[0].max_key < pair[1].min_key);
-    }
+    assert!(manifest.levels[dest_level].is_sorted_by(|a, b| a.max_key < b.min_key));
     Ok(true)
 }
 
@@ -1946,10 +1942,7 @@ impl TxidLsm {
                         }
                     }
                     assert!(
-                        level_index == 0
-                            || next_level
-                                .windows(2)
-                                .all(|pair| pair[0].max_key < pair[1].min_key)
+                        level_index == 0 || next_level.is_sorted_by(|a, b| a.max_key < b.min_key)
                     );
                     next_manifest.levels[level_index] = std::sync::Arc::new(next_level);
                 }

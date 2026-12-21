@@ -855,7 +855,7 @@ impl Stump {
 
                 let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
                 dels.sort_unstable();
-                assert!(dels.windows(2).all(|pair| pair[0] < pair[1]));
+                assert!(dels.is_sorted_by(|a, b| a < b));
                 let mut iter = dels.into_iter().peekable();
                 while let Some(pos) = iter.next() {
                     if (pos & 1) == 0 && iter.peek().is_some_and(|&next_pos| next_pos == pos + 1) {
@@ -1241,7 +1241,7 @@ pub(crate) fn modify_forest<B: ForestWriteBackend>(
 
         let mut dels = std::mem::take(&mut dels_by_row[row_usize]);
         dels.sort_unstable();
-        if dels.windows(2).any(|pair| pair[0] == pair[1]) {
+        if dels.array_windows().any(|[a, b]| a == b) {
             return Err(backend.invariant_violation());
         }
         let mut iter = dels.into_iter().peekable();
@@ -4522,9 +4522,7 @@ pub(crate) mod fuzz {
                         .len()
                         .saturating_mul(usize::from(super::FOREST_ROWS_MAX))
             );
-            for pair in proof.targets().windows(2) {
-                assert!(pair[0] < pair[1]);
-            }
+            assert!(proof.targets().is_sorted_by(|a, b| a < b));
             for &pos in proof.targets() {
                 assert!(pos < super::LEAVES_MAX.saturating_mul(2));
             }
@@ -4592,9 +4590,10 @@ pub(crate) mod fuzz {
                 assert!(change.row <= super::FOREST_ROWS_MAX);
                 assert!(change.col < (undo.prev_num_leaves >> change.row));
             }
-            for pair in undo.slot_changes.windows(2) {
-                assert!((pair[0].row, pair[0].col) < (pair[1].row, pair[1].col));
-            }
+            assert!(
+                undo.slot_changes
+                    .is_sorted_by(|a, b| (a.row, a.col) < (b.row, b.col))
+            );
             assert_eq!(super::encode_forest_undo(&undo), Ok(data.to_vec()));
         }
 
@@ -4627,9 +4626,7 @@ pub(crate) mod fuzz {
                     assert!(super::stable_pos_to_coord(pos).is_some());
                 }
             }
-            for pair in entries.windows(2) {
-                assert!(pair[0].0 < pair[1].0);
-            }
+            assert!(entries.is_sorted_by(|a, b| a.0 < b.0));
             assert_eq!(super::encode_lsm_data_block(&entries), Ok(data.to_vec()));
         }
 
@@ -4646,9 +4643,7 @@ pub(crate) mod fuzz {
             ) {
                 assert!(!children.is_empty());
                 assert!(children.len() <= super::LSM_INDEX_FANOUT_MAX);
-                for pair in children.windows(2) {
-                    assert!(pair[0].0 < pair[1].0);
-                }
+                assert!(children.is_sorted_by(|a, b| a.0 < b.0));
                 assert_eq!(
                     super::encode_lsm_index_block(expected_lsm_height, &children),
                     Ok(data.to_vec())

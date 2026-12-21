@@ -1194,9 +1194,7 @@ impl LiveForest {
 
         let mut sorted_delete_positions = proof_targets.clone();
         sorted_delete_positions.sort_unstable();
-        for pair in sorted_delete_positions.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
+        assert!(sorted_delete_positions.is_sorted_by(|a, b| a < b));
 
         assert!(spent_intra_block.len() <= created_order.len());
         let expected_adds_len = created_order.len() - spent_intra_block.len();
