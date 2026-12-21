@@ -383,3 +383,89 @@ fn regtest_starts_from_conf_connect_and_multiline_peer_without_cli_flags() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn proxy_routing_validation_and_startup_events() {
+    let tor_host = elo::net::NetAddr::TorV3([7u8; elo::net::TORV3_PUBKEY_LEN]).to_string();
+
+    for (args, expected_fragments) in [
+        (
+            vec!["--onlynet", "onion", "mainnet"],
+            vec!["--onlynet", "--proxy", "--onion"],
+        ),
+        (
+            vec![
+                "--connect",
+                "127.0.0.1:18444",
+                "--onlynet",
+                "onion",
+                "regtest",
+            ],
+            vec!["--connect", "--onlynet"],
+        ),
+        (
+            vec!["--connect", tor_host.as_str(), "regtest"],
+            vec!["--connect", "--proxy", "--onion"],
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for fragment in expected_fragments {
+            assert!(
+                stderr.contains(fragment),
+                "expected '{fragment}' in stderr for {args:?}: {stderr}"
+            );
+        }
+    }
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args([
+            "--onlynet",
+            "onion",
+            "--onion",
+            "127.0.0.1:9050",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "mainnet",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    for _ in 0..4 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(
+            read > 0,
+            "elo exited before emitting expected startup lines"
+        );
+        lines.push(line.trim_end().to_owned());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
+    assert!(!lines[0].contains("onlynet="), "{lines:?}");
+    assert!(!lines[0].contains("onion="), "{lines:?}");
+    assert_eq!(
+        lines[1],
+        "level=info event=proxy onlynet=onion onion=127.0.0.1:9050"
+    );
+    assert!(lines[2].starts_with("level=info event=ready "), "{lines:?}");
+    assert!(
+        lines[3].starts_with("level=warn event=bootstrap reason="),
+        "{lines:?}"
+    );
+    assert!(lines[3].contains("--peer"), "{lines:?}");
+    assert!(lines[3].contains("--connect"), "{lines:?}");
+    assert!(lines[3].contains("addrman.dat"), "{lines:?}");
+}

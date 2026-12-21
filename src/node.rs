@@ -83,7 +83,12 @@ impl PeerEnd {
                 | crate::net::HandshakeError::NetProcessing(
                     crate::net::PeerHandshakeError::Obsolete(_)
                     | crate::net::PeerHandshakeError::MissingServices(_),
-                ),
+                )
+                | crate::net::HandshakeError::Connect {
+                    error:
+                        crate::net::ConnectError::NoProxy | crate::net::ConnectError::NetworkDisabled,
+                    ..
+                },
             ) => !exclusive_single_peer,
             PeerEnd::Handshake(
                 crate::net::HandshakeError::Lookup(
@@ -95,9 +100,7 @@ impl PeerEnd {
                     error:
                         crate::net::ConnectError::Io(_)
                         | crate::net::ConnectError::Timeout
-                        | crate::net::ConnectError::Socks5(_)
-                        | crate::net::ConnectError::NoProxy
-                        | crate::net::ConnectError::NetworkDisabled,
+                        | crate::net::ConnectError::Socks5(_),
                     ..
                 }
                 | crate::net::HandshakeError::HandshakeTimeout
@@ -4106,6 +4109,22 @@ mod tests {
         ));
         assert!(!obsolete.retries(true));
         assert!(obsolete.retries(false));
+
+        let no_proxy = super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+            addresses_count: 1,
+            error: crate::net::ConnectError::NoProxy,
+        });
+        assert!(!no_proxy.retries(true));
+        assert!(no_proxy.retries(false));
+
+        let network_disabled = super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+            addresses_count: 1,
+            error: crate::net::ConnectError::NetworkDisabled,
+        });
+        assert!(!network_disabled.retries(true));
+        assert!(network_disabled.retries(false));
 
         let salt_err = super::PeerEnd::Handshake(crate::net::HandshakeError::Salt(
             std::io::Error::other("entropy"),

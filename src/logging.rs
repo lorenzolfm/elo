@@ -8,6 +8,8 @@ const CUT_MARK: &str = "...";
 
 const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
 
+const ONION_BOOTSTRAP_REASON: &str = "DNS and clearnet fixed seeds are unavailable under --onlynet onion; pass --peer, --connect, or a populated addrman.dat";
+
 const FIELDS_COUNT_MAX: usize = 12;
 
 const KEY_LENGTH_MAX: usize = 16;
@@ -72,6 +74,8 @@ pub enum Event<'a> {
         source: AsmapSource<'a>,
         asmap: &'a crate::asmap::Asmap,
     },
+    Proxy(crate::net::ProxyConfig),
+    Bootstrap,
     Dial {
         destination: &'a crate::net::Destination,
         role: Option<crate::peer_manager::PeerRole>,
@@ -163,6 +167,8 @@ impl Event<'_> {
             Event::Start { .. } => "start",
             Event::Ready { .. } => "ready",
             Event::Asmap { .. } => "asmap",
+            Event::Proxy(_) => "proxy",
+            Event::Bootstrap => "bootstrap",
             Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
             Event::V2Fallback { .. } => "v2_fallback",
@@ -188,6 +194,7 @@ impl Event<'_> {
             Event::Start { .. }
             | Event::Ready { .. }
             | Event::Asmap { .. }
+            | Event::Proxy(_)
             | Event::Dial { .. }
             | Event::Version { .. }
             | Event::Sync { .. }
@@ -197,7 +204,8 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
-            Event::V2Fallback { .. }
+            Event::Bootstrap
+            | Event::V2Fallback { .. }
             | Event::Stall { .. }
             | Event::StaleTip { .. }
             | Event::RpcExposed { .. }
@@ -258,6 +266,18 @@ impl Event<'_> {
                 }
                 line.field("bytes", asmap.byte_len());
                 line.field("version", crate::chain::hash_display(asmap.version()));
+            }
+            Event::Proxy(config) => {
+                line.field("onlynet", config.onlynet);
+                if let Some(proxy) = config.proxy {
+                    line.field("proxy", proxy);
+                }
+                if let Some(onion) = config.onion {
+                    line.field("onion", onion);
+                }
+            }
+            Event::Bootstrap => {
+                line.field("reason", ONION_BOOTSTRAP_REASON);
             }
             Event::Dial {
                 destination,
@@ -1325,5 +1345,57 @@ mod tests {
                 crate::fixtures::BLOCK_1_HASH
             )
         );
+    }
+
+    #[test]
+    fn proxy_and_no_bootstrap_peers_events_format_within_limits() {
+        let proxy_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9050));
+        let onion_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9051));
+        let only_ipv4 = line(super::Event::Proxy(crate::net::ProxyConfig {
+            proxy: None,
+            onion: None,
+            onlynet: crate::net::AllowedNetworks {
+                ipv4: true,
+                ipv6: false,
+                onion: false,
+            },
+        }));
+        assert_eq!(only_ipv4, "level=info event=proxy onlynet=ipv4\n");
+
+        let onion_only = line(super::Event::Proxy(crate::net::ProxyConfig {
+            proxy: None,
+            onion: Some(onion_addr),
+            onlynet: crate::net::AllowedNetworks {
+                ipv4: false,
+                ipv6: false,
+                onion: true,
+            },
+        }));
+        assert_eq!(
+            onion_only,
+            "level=info event=proxy onlynet=onion onion=127.0.0.1:9051\n"
+        );
+
+        let all_fields = line(super::Event::Proxy(crate::net::ProxyConfig {
+            proxy: Some(proxy_addr),
+            onion: Some(onion_addr),
+            onlynet: crate::net::AllowedNetworks::ALL,
+        }));
+        assert_eq!(
+            all_fields,
+            "level=info event=proxy onlynet=all proxy=127.0.0.1:9050 onion=127.0.0.1:9051\n"
+        );
+        assert!(all_fields.len() <= super::LINE_LENGTH_MAX);
+        assert!(all_fields.split_whitespace().count() <= super::FIELDS_COUNT_MAX);
+
+        let warning = line(super::Event::Bootstrap);
+        assert_eq!(
+            warning,
+            format!(
+                "level=warn event=bootstrap reason=\"{}\"\n",
+                super::ONION_BOOTSTRAP_REASON
+            )
+        );
+        assert!(warning.len() <= super::LINE_LENGTH_MAX);
     }
 }
