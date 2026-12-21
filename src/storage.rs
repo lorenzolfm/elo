@@ -3839,21 +3839,23 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; DIGEST_SIZE] {
     bitcoin_hashes::sha256::Hash::hash(bytes).to_byte_array()
 }
 
-trait SectorRow: Sized {
-    const LAYOUT: ChainedSectorLayout;
-    const ROW_SIZE: usize = Self::LAYOUT.row_size;
-    const PER_SECTOR: usize = Self::LAYOUT.entry_count as usize;
-    const FILE: FileId;
-    const CORRUPT_SECTOR: CorruptReason;
+trait RowCodec: Sized {
+    const ROW_SIZE: usize;
+    const PER_SECTOR: usize;
 
     fn encode_row(&self, out: &mut [u8]);
     fn decode_row(bytes: &[u8]) -> Option<Self>;
 }
 
-impl SectorRow for crate::block::BlockHeader {
-    const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
-    const FILE: FileId = FileId::Headers;
-    const CORRUPT_SECTOR: CorruptReason = CorruptReason::HeaderSector;
+trait SectorRow: RowCodec {
+    const LAYOUT: ChainedSectorLayout;
+    const FILE: FileId;
+    const CORRUPT_SECTOR: CorruptReason;
+}
+
+impl RowCodec for crate::block::BlockHeader {
+    const ROW_SIZE: usize = HEADER_SECTOR_LAYOUT.row_size;
+    const PER_SECTOR: usize = HEADER_SECTOR_LAYOUT.entry_count as usize;
 
     fn encode_row(&self, out: &mut [u8]) {
         assert_eq!(out.len(), Self::ROW_SIZE);
@@ -3869,35 +3871,60 @@ impl SectorRow for crate::block::BlockHeader {
     }
 }
 
+impl SectorRow for crate::block::BlockHeader {
+    const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
+    const FILE: FileId = FileId::Headers;
+    const CORRUPT_SECTOR: CorruptReason = CorruptReason::HeaderSector;
+}
+
+macro_rules! impl_row_codec {
+    ($ty:ty, $row_size:expr, $per_sector:expr) => {
+        impl RowCodec for $ty {
+            const ROW_SIZE: usize = $row_size;
+            const PER_SECTOR: usize = $per_sector;
+
+            fn encode_row(&self, out: &mut [u8]) {
+                self.encode_into(out);
+            }
+
+            fn decode_row(bytes: &[u8]) -> Option<Self> {
+                <$ty>::decode(bytes)
+            }
+        }
+    };
+}
+
+impl_row_codec!(BlockMeta, BLOCK_META_ROW_SIZE, BLOCK_METAS_PER_SECTOR);
+
 impl SectorRow for BlockMeta {
     const LAYOUT: ChainedSectorLayout = BLOCK_META_SECTOR_LAYOUT;
     const FILE: FileId = FileId::BlockMeta;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::BlockMetaSector;
-
-    fn encode_row(&self, out: &mut [u8]) {
-        self.encode_into(out);
-    }
-
-    fn decode_row(bytes: &[u8]) -> Option<Self> {
-        BlockMeta::decode(bytes)
-    }
 }
+
+impl_row_codec!(FilterMeta, FILTER_META_ROW_SIZE, FILTER_METAS_PER_SECTOR);
 
 impl SectorRow for FilterMeta {
     const LAYOUT: ChainedSectorLayout = FILTER_META_SECTOR_LAYOUT;
     const FILE: FileId = FileId::FilterMeta;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::FilterMetaSector;
-
-    fn encode_row(&self, out: &mut [u8]) {
-        self.encode_into(out);
-    }
-
-    fn decode_row(bytes: &[u8]) -> Option<Self> {
-        FilterMeta::decode(bytes)
-    }
 }
 
-fn encode_tail_sector<T: SectorRow>(tail: &[T]) -> Sector {
+impl_row_codec!(
+    TxIndexHeightMeta,
+    TX_INDEX_HEIGHT_META_ROW_SIZE,
+    TX_INDEX_HEIGHT_METAS_PER_SECTOR
+);
+
+impl_row_codec!(TxposDirEntry, TXPOS_DIR_ROW_SIZE, TXPOS_DIR_PER_SECTOR);
+
+impl SectorRow for TxposDirEntry {
+    const LAYOUT: ChainedSectorLayout = TXPOS_DIR_SECTOR_LAYOUT;
+    const FILE: FileId = FileId::TxposDir;
+    const CORRUPT_SECTOR: CorruptReason = CorruptReason::TxposDirSector;
+}
+
+fn encode_tail_sector<T: RowCodec>(tail: &[T]) -> Sector {
     assert!(tail.len() < T::PER_SECTOR);
     let mut sector = Sector::ZERO;
     let used_bytes = tail.len() * T::ROW_SIZE;
@@ -3909,7 +3936,7 @@ fn encode_tail_sector<T: SectorRow>(tail: &[T]) -> Sector {
     sector
 }
 
-fn decode_tail_sector<T: SectorRow>(sector: &Sector, tail_count: usize) -> Option<Vec<T>> {
+fn decode_tail_sector<T: RowCodec>(sector: &Sector, tail_count: usize) -> Option<Vec<T>> {
     assert!(tail_count < T::PER_SECTOR);
     let used_bytes = tail_count * T::ROW_SIZE;
     if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
@@ -3923,62 +3950,6 @@ fn decode_tail_sector<T: SectorRow>(sector: &Sector, tail_count: usize) -> Optio
     }
     assert_eq!(rows.len(), tail_count);
     Some(rows)
-}
-
-fn encode_tx_index_height_meta_tail_sector(tail: &[TxIndexHeightMeta]) -> Sector {
-    assert!(tail.len() < TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-    let mut sector = Sector::ZERO;
-    for (index, meta) in tail.iter().enumerate() {
-        let start = index * TX_INDEX_HEIGHT_META_ROW_SIZE;
-        meta.encode_into(&mut sector.0[start..start + TX_INDEX_HEIGHT_META_ROW_SIZE]);
-    }
-    sector
-}
-
-fn decode_tx_index_height_meta_tail_sector(
-    sector: &Sector,
-    tail_count: usize,
-) -> Option<Vec<TxIndexHeightMeta>> {
-    assert!(tail_count < TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-    let used_bytes = tail_count * TX_INDEX_HEIGHT_META_ROW_SIZE;
-    if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
-        return None;
-    }
-    let mut metas = Vec::with_capacity(tail_count);
-    for index in 0..tail_count {
-        let start = index * TX_INDEX_HEIGHT_META_ROW_SIZE;
-        let meta =
-            TxIndexHeightMeta::decode(&sector.0[start..start + TX_INDEX_HEIGHT_META_ROW_SIZE])?;
-        metas.push(meta);
-    }
-    assert_eq!(metas.len(), tail_count);
-    Some(metas)
-}
-
-fn encode_txpos_dir_tail_sector(tail: &[TxposDirEntry]) -> Sector {
-    assert!(tail.len() < TXPOS_DIR_PER_SECTOR);
-    let mut sector = Sector::ZERO;
-    for (index, entry) in tail.iter().enumerate() {
-        let start = index * TXPOS_DIR_ROW_SIZE;
-        entry.encode_into(&mut sector.0[start..start + TXPOS_DIR_ROW_SIZE]);
-    }
-    sector
-}
-
-fn decode_txpos_dir_tail_sector(sector: &Sector, tail_count: usize) -> Option<Vec<TxposDirEntry>> {
-    assert!(tail_count < TXPOS_DIR_PER_SECTOR);
-    let used_bytes = tail_count * TXPOS_DIR_ROW_SIZE;
-    if !sector.0[used_bytes..].iter().all(|&byte| byte == 0) {
-        return None;
-    }
-    let mut entries = Vec::with_capacity(tail_count);
-    for index in 0..tail_count {
-        let start = index * TXPOS_DIR_ROW_SIZE;
-        let entry = TxposDirEntry::decode(&sector.0[start..start + TXPOS_DIR_ROW_SIZE])?;
-        entries.push(entry);
-    }
-    assert_eq!(entries.len(), tail_count);
-    Some(entries)
 }
 
 fn encode_txpos_data_tail_sector(tail: &TxposDataTail) -> Sector {
@@ -4382,14 +4353,13 @@ fn encode_superblock(
 ) -> [Sector; 8] {
     let (mut meta, tail_sector, meta_tail_sector, filter_meta_tail_sector) =
         encode_superblock_common(FormatVersion::V5, network, copy_index, superblock);
-    let txpos_meta_tail_sector =
-        encode_tx_index_height_meta_tail_sector(&superblock.txpos_meta_tail);
+    let txpos_meta_tail_sector = encode_tail_sector(&superblock.txpos_meta_tail);
     let txpos_meta_tail_digest = sha256_bytes(txpos_meta_tail_sector.as_bytes());
-    let txpos_dir_tail_sector = encode_txpos_dir_tail_sector(&superblock.txpos_dir_tail);
+    let txpos_dir_tail_sector = encode_tail_sector(&superblock.txpos_dir_tail);
     let txpos_dir_tail_digest = sha256_bytes(txpos_dir_tail_sector.as_bytes());
     let txpos_data_tail_sector = encode_txpos_data_tail_sector(&superblock.txpos_data_tail);
     let txpos_data_tail_digest = sha256_bytes(txpos_data_tail_sector.as_bytes());
-    let txid_meta_tail_sector = encode_tx_index_height_meta_tail_sector(&superblock.txid_meta_tail);
+    let txid_meta_tail_sector = encode_tail_sector(&superblock.txid_meta_tail);
     let txid_meta_tail_digest = sha256_bytes(txid_meta_tail_sector.as_bytes());
 
     assert!(superblock.txpos.height_count() <= HEADER_COUNT_MAX);
@@ -5108,14 +5078,14 @@ fn decode_superblock_inner(
     {
         return DecodedSuperblock::Corrupt;
     }
-    let Some(txpos_meta_tail) = decode_tx_index_height_meta_tail_sector(
+    let Some(txpos_meta_tail) = decode_tail_sector::<TxIndexHeightMeta>(
         txpos_meta_tail_sector,
         txpos_meta_tail_count as usize,
     ) else {
         return DecodedSuperblock::Corrupt;
     };
     let Some(txpos_dir_tail) =
-        decode_txpos_dir_tail_sector(txpos_dir_tail_sector, txpos_dir_tail_count as usize)
+        decode_tail_sector::<TxposDirEntry>(txpos_dir_tail_sector, txpos_dir_tail_count as usize)
     else {
         return DecodedSuperblock::Corrupt;
     };
@@ -5209,7 +5179,7 @@ fn decode_superblock_inner(
     if sha256_bytes(txid_meta_tail_sector.as_bytes()) != txid_meta_tail_digest {
         return DecodedSuperblock::Corrupt;
     }
-    let Some(txid_meta_tail) = decode_tx_index_height_meta_tail_sector(
+    let Some(txid_meta_tail) = decode_tail_sector::<TxIndexHeightMeta>(
         txid_meta_tail_sector,
         txid_meta_tail_count as usize,
     ) else {
@@ -5311,23 +5281,6 @@ fn encode_chained_sector_versioned(
     (sector, digest)
 }
 
-fn decode_chained_sector<B: SectorBytes>(
-    layout: ChainedSectorLayout,
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &B,
-) -> Option<(&[u8], [u8; DIGEST_SIZE])> {
-    decode_chained_sector_versioned(
-        FormatVersion::V5,
-        layout,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-    )
-}
-
 fn decode_chained_sector_versioned<B: SectorBytes>(
     expected_version: FormatVersion,
     layout: ChainedSectorLayout,
@@ -5379,15 +5332,18 @@ fn decode_chained_sector_versioned<B: SectorBytes>(
     ))
 }
 
-fn encode_chained_rows<T: SectorRow>(
+fn encode_chained_rows_with_layout<T: RowCodec>(
+    layout: ChainedSectorLayout,
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
     rows: &[T],
 ) -> (Sector, [u8; DIGEST_SIZE]) {
+    assert_eq!(layout.row_size, T::ROW_SIZE);
+    assert_eq!(layout.entry_count as usize, T::PER_SECTOR);
     assert_eq!(rows.len(), T::PER_SECTOR);
     encode_chained_sector(
-        T::LAYOUT,
+        layout,
         network,
         sector_index,
         prev_sector_digest,
@@ -5400,6 +5356,15 @@ fn encode_chained_rows<T: SectorRow>(
             assert!(slots.into_remainder().is_empty());
         },
     )
+}
+
+fn encode_chained_rows<T: SectorRow>(
+    network: crate::chainparams::Network,
+    sector_index: u64,
+    prev_sector_digest: [u8; DIGEST_SIZE],
+    rows: &[T],
+) -> (Sector, [u8; DIGEST_SIZE]) {
+    encode_chained_rows_with_layout(T::LAYOUT, network, sector_index, prev_sector_digest, rows)
 }
 
 #[cfg(any(test, fuzzing))]
@@ -5420,17 +5385,20 @@ fn decode_chained_rows<T: SectorRow>(
     )
 }
 
-fn decode_chained_rows_versioned<T: SectorRow, B: SectorBytes>(
+fn decode_chained_rows_versioned_with_layout<T: RowCodec, B: SectorBytes>(
     expected_version: FormatVersion,
+    layout: ChainedSectorLayout,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &B,
     out_rows: &mut Vec<T>,
 ) -> Option<[u8; DIGEST_SIZE]> {
+    assert_eq!(layout.row_size, T::ROW_SIZE);
+    assert_eq!(layout.entry_count as usize, T::PER_SECTOR);
     let (payload, stored_digest) = decode_chained_sector_versioned(
         expected_version,
-        T::LAYOUT,
+        layout,
         network,
         expected_sector_index,
         expected_prev_digest,
@@ -5445,100 +5413,23 @@ fn decode_chained_rows_versioned<T: SectorRow, B: SectorBytes>(
     Some(stored_digest)
 }
 
-fn encode_tx_index_height_meta_sector(
-    layout: ChainedSectorLayout,
-    network: crate::chainparams::Network,
-    sector_index: u64,
-    prev_sector_digest: [u8; DIGEST_SIZE],
-    metas: &[TxIndexHeightMeta],
-) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(metas.len(), TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-    encode_chained_sector(
-        layout,
-        network,
-        sector_index,
-        prev_sector_digest,
-        |payload| {
-            let (slots, remainder) = payload.as_chunks_mut::<TX_INDEX_HEIGHT_META_ROW_SIZE>();
-            assert!(remainder.is_empty());
-            assert_eq!(slots.len(), metas.len());
-            for (meta, slot) in metas.iter().zip(slots) {
-                meta.encode_into(slot);
-            }
-        },
-    )
-}
-
-fn decode_tx_index_height_meta_sector<B: SectorBytes>(
-    layout: ChainedSectorLayout,
+fn decode_chained_rows_versioned<T: SectorRow, B: SectorBytes>(
+    expected_version: FormatVersion,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &B,
-    out_metas: &mut Vec<TxIndexHeightMeta>,
+    out_rows: &mut Vec<T>,
 ) -> Option<[u8; DIGEST_SIZE]> {
-    let (payload, stored_digest) = decode_chained_sector(
-        layout,
+    decode_chained_rows_versioned_with_layout(
+        expected_version,
+        T::LAYOUT,
         network,
         expected_sector_index,
         expected_prev_digest,
         sector,
-    )?;
-    let (rows, remainder) = payload.as_chunks::<TX_INDEX_HEIGHT_META_ROW_SIZE>();
-    assert!(remainder.is_empty());
-    assert_eq!(rows.len(), TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-    for row in rows {
-        let meta = TxIndexHeightMeta::decode(row)?;
-        out_metas.push(meta);
-    }
-    Some(stored_digest)
-}
-
-fn encode_txpos_dir_sector(
-    network: crate::chainparams::Network,
-    sector_index: u64,
-    prev_sector_digest: [u8; DIGEST_SIZE],
-    entries: &[TxposDirEntry],
-) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(entries.len(), TXPOS_DIR_PER_SECTOR);
-    encode_chained_sector(
-        TXPOS_DIR_SECTOR_LAYOUT,
-        network,
-        sector_index,
-        prev_sector_digest,
-        |payload| {
-            let (slots, remainder) = payload.as_chunks_mut::<TXPOS_DIR_ROW_SIZE>();
-            assert!(remainder.is_empty());
-            assert_eq!(slots.len(), entries.len());
-            for (entry, slot) in entries.iter().zip(slots) {
-                entry.encode_into(slot);
-            }
-        },
+        out_rows,
     )
-}
-
-fn decode_txpos_dir_sector<B: SectorBytes>(
-    network: crate::chainparams::Network,
-    expected_sector_index: u64,
-    expected_prev_digest: [u8; DIGEST_SIZE],
-    sector: &B,
-    out_entries: &mut Vec<TxposDirEntry>,
-) -> Option<[u8; DIGEST_SIZE]> {
-    let (payload, stored_digest) = decode_chained_sector(
-        TXPOS_DIR_SECTOR_LAYOUT,
-        network,
-        expected_sector_index,
-        expected_prev_digest,
-        sector,
-    )?;
-    let (rows, remainder) = payload.as_chunks::<TXPOS_DIR_ROW_SIZE>();
-    assert!(remainder.is_empty());
-    assert_eq!(rows.len(), TXPOS_DIR_PER_SECTOR);
-    for row in rows {
-        let entry = TxposDirEntry::decode(row)?;
-        out_entries.push(entry);
-    }
-    Some(stored_digest)
 }
 
 fn encode_txpos_data_sector(
@@ -6420,7 +6311,7 @@ impl TxIndexMetaAppend<'_> {
             self.tail,
             self.buffered,
             |sector_index, prev_digest, chunk| {
-                encode_tx_index_height_meta_sector(
+                encode_chained_rows_with_layout(
                     file.layout(),
                     self.network,
                     sector_index,
@@ -6974,16 +6865,18 @@ impl MetaSectorRead {
         }
     }
 
-    fn read<T: MetaSectorRow>(
+    fn read_with_layout<T: RowCodec>(
         self,
         format_version: FormatVersion,
+        layout: ChainedSectorLayout,
         network: crate::chainparams::Network,
         read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<Vec<T>, ReadBlockError> {
         let sector = read_index_sector(self.index, read)?;
         let mut rows = Vec::with_capacity(T::PER_SECTOR);
-        let Some(digest) = decode_chained_rows_versioned(
+        let Some(digest) = decode_chained_rows_versioned_with_layout(
             format_version,
+            layout,
             network,
             self.index,
             self.prev_digest,
@@ -6998,28 +6891,13 @@ impl MetaSectorRead {
         Ok(rows)
     }
 
-    fn read_tx_index_metas(
+    fn read<T: MetaSectorRow>(
         self,
-        layout: ChainedSectorLayout,
+        format_version: FormatVersion,
         network: crate::chainparams::Network,
         read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
-    ) -> Result<Vec<TxIndexHeightMeta>, ReadBlockError> {
-        let sector = read_index_sector(self.index, read)?;
-        let mut metas = Vec::with_capacity(TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-        let Some(digest) = decode_tx_index_height_meta_sector(
-            layout,
-            network,
-            self.index,
-            self.prev_digest,
-            &sector,
-            &mut metas,
-        ) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != self.expected_digest {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok(metas)
+    ) -> Result<Vec<T>, ReadBlockError> {
+        self.read_with_layout(format_version, T::LAYOUT, network, read)
     }
 }
 
@@ -7053,24 +6931,12 @@ impl TxposTables<'_> {
         sector_index: usize,
         read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<Vec<TxposDirEntry>, ReadBlockError> {
-        let expected = MetaSectorRead::new(self.dir_sector_digests, sector_index);
-        let sector = read_index_sector(expected.index, |index, out| {
-            read(FileId::TxposDir, index, out)
-        })?;
-        let mut entries = Vec::with_capacity(TXPOS_DIR_PER_SECTOR);
-        let Some(digest) = decode_txpos_dir_sector(
+        MetaSectorRead::new(self.dir_sector_digests, sector_index).read_with_layout(
+            FormatVersion::V5,
+            TXPOS_DIR_SECTOR_LAYOUT,
             self.network,
-            expected.index,
-            expected.prev_digest,
-            &sector,
-            &mut entries,
-        ) else {
-            return Err(ReadBlockError::Corrupt);
-        };
-        if digest != expected.expected_digest {
-            return Err(ReadBlockError::Corrupt);
-        }
-        Ok(entries)
+            |index, out| read(FileId::TxposDir, index, out),
+        )
     }
 
     fn dir_entry(
@@ -7355,7 +7221,8 @@ impl StoredTxposMetaReadPlan {
                 sector,
                 slot,
             } => {
-                let metas = sector.read_tx_index_metas(
+                let metas = sector.read_with_layout::<TxIndexHeightMeta>(
+                    FormatVersion::V5,
                     TXPOS_META_SECTOR_LAYOUT,
                     network,
                     |index, out| self.reader.read_sector(FileId::TxposMeta, index, out),
@@ -8289,7 +8156,8 @@ impl HeaderStore {
             active_txpos_dir_sectors,
             |sector_index, sector| {
                 scratch_dir_entries.clear();
-                let Some(digest) = decode_txpos_dir_sector(
+                let Some(digest) = decode_chained_rows_versioned::<TxposDirEntry, _>(
+                    FormatVersion::V5,
                     network,
                     sector_index,
                     txpos_dir_prev_digest,
@@ -10971,7 +10839,8 @@ impl HeaderStore {
         digests: &[[u8; DIGEST_SIZE]],
         sector_index: usize,
     ) -> Result<Vec<TxIndexHeightMeta>, ReadBlockError> {
-        MetaSectorRead::new(digests, sector_index).read_tx_index_metas(
+        MetaSectorRead::new(digests, sector_index).read_with_layout(
+            FormatVersion::V5,
             file.layout(),
             self.network,
             |index, out| self.read_sector_into(file.file_id(), index, out),
@@ -11175,7 +11044,7 @@ impl HeaderStore {
             &snapshot.txpos_dir_tail,
             &appended_dir_entries,
             |sector_index, prev_digest, entries| {
-                encode_txpos_dir_sector(snapshot.network, sector_index, prev_digest, entries)
+                encode_chained_rows(snapshot.network, sector_index, prev_digest, entries)
             },
         )?;
 
@@ -12246,7 +12115,8 @@ fn verify_and_truncate_tx_index_meta_file(
     let mut cursor_check = TxIndexHeightMetaCursorCheck::new(genesis_hash_bytes);
     for_each_sector_chunk(storage, file, meta_full_sectors, |sector_index, sector| {
         scratch.clear();
-        let Some(digest) = decode_tx_index_height_meta_sector(
+        let Some(digest) = decode_chained_rows_versioned_with_layout(
+            FormatVersion::V5,
             layout,
             network,
             sector_index,
@@ -14128,13 +13998,10 @@ pub(crate) mod fuzz {
         ];
         for tx_meta_tail_count in tx_meta_counts {
             if let Some(metas) =
-                super::decode_tx_index_height_meta_tail_sector(&sector, tx_meta_tail_count)
+                super::decode_tail_sector::<super::TxIndexHeightMeta>(&sector, tx_meta_tail_count)
             {
                 assert_eq!(metas.len(), tx_meta_tail_count);
-                assert_eq!(
-                    super::encode_tx_index_height_meta_tail_sector(&metas),
-                    sector
-                );
+                assert_eq!(super::encode_tail_sector(&metas), sector);
             }
         }
         let txpos_dir_counts = [
@@ -14142,9 +14009,11 @@ pub(crate) mod fuzz {
             (data.len() / super::TXPOS_DIR_ROW_SIZE).min(super::TXPOS_DIR_PER_SECTOR - 1),
         ];
         for dir_tail_count in txpos_dir_counts {
-            if let Some(entries) = super::decode_txpos_dir_tail_sector(&sector, dir_tail_count) {
+            if let Some(entries) =
+                super::decode_tail_sector::<super::TxposDirEntry>(&sector, dir_tail_count)
+            {
                 assert_eq!(entries.len(), dir_tail_count);
-                assert_eq!(super::encode_txpos_dir_tail_sector(&entries), sector);
+                assert_eq!(super::encode_tail_sector(&entries), sector);
             }
         }
         if let Some(data_tail) = super::decode_txpos_data_tail_sector(&sector) {
@@ -14205,8 +14074,11 @@ pub(crate) mod fuzz {
             super::TXPOS_META_SECTOR_LAYOUT,
             super::TXID_META_SECTOR_LAYOUT,
         ] {
-            let mut tx_metas = Vec::with_capacity(super::TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-            if let Some(digest) = super::decode_tx_index_height_meta_sector(
+            let mut tx_metas = Vec::<super::TxIndexHeightMeta>::with_capacity(
+                super::TX_INDEX_HEIGHT_METAS_PER_SECTOR,
+            );
+            if let Some(digest) = super::decode_chained_rows_versioned_with_layout(
+                super::FormatVersion::V5,
                 layout,
                 network,
                 sector_index,
@@ -14215,7 +14087,7 @@ pub(crate) mod fuzz {
                 &mut tx_metas,
             ) {
                 assert_eq!(tx_metas.len(), super::TX_INDEX_HEIGHT_METAS_PER_SECTOR);
-                let (reencoded, reencoded_digest) = super::encode_tx_index_height_meta_sector(
+                let (reencoded, reencoded_digest) = super::encode_chained_rows_with_layout(
                     layout,
                     network,
                     sector_index,
@@ -14227,17 +14099,14 @@ pub(crate) mod fuzz {
             }
         }
 
-        let mut dir_entries = Vec::with_capacity(super::TXPOS_DIR_PER_SECTOR);
-        if let Some(digest) = super::decode_txpos_dir_sector(
-            network,
-            sector_index,
-            prev_digest,
-            sector,
-            &mut dir_entries,
-        ) {
+        let mut dir_entries =
+            Vec::<super::TxposDirEntry>::with_capacity(super::TXPOS_DIR_PER_SECTOR);
+        if let Some(digest) =
+            super::decode_chained_rows(network, sector_index, prev_digest, sector, &mut dir_entries)
+        {
             assert_eq!(dir_entries.len(), super::TXPOS_DIR_PER_SECTOR);
             let (reencoded, reencoded_digest) =
-                super::encode_txpos_dir_sector(network, sector_index, prev_digest, &dir_entries);
+                super::encode_chained_rows(network, sector_index, prev_digest, &dir_entries);
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
         }
@@ -24806,40 +24675,39 @@ mod tests {
         let chunk_1 = vec![sample_pos(0)];
         let encoded_chunk_1 = crate::txindex::encode_txpos_chunk(&chunk_1);
 
-        let mut meta_tail_sec =
-            super::encode_tx_index_height_meta_tail_sector(&[super::TxIndexHeightMeta {
-                block_hash: [0x11; 32],
-                end_tx_num: crate::txindex::TX_NUM_COUNT_MAX,
-            }]);
-        assert!(super::decode_tx_index_height_meta_tail_sector(&meta_tail_sec, 1).is_some());
+        let mut meta_tail_sec = super::encode_tail_sector(&[super::TxIndexHeightMeta {
+            block_hash: [0x11; 32],
+            end_tx_num: crate::txindex::TX_NUM_COUNT_MAX,
+        }]);
+        assert!(super::decode_tail_sector::<super::TxIndexHeightMeta>(&meta_tail_sec, 1).is_some());
         let mut bad_meta_pad = meta_tail_sec;
         bad_meta_pad.0[super::TX_INDEX_HEIGHT_META_ROW_SIZE] = 1;
-        assert!(super::decode_tx_index_height_meta_tail_sector(&bad_meta_pad, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxIndexHeightMeta>(&bad_meta_pad, 1).is_none());
         meta_tail_sec.0[32..40].copy_from_slice(&0u64.to_le_bytes());
-        assert!(super::decode_tx_index_height_meta_tail_sector(&meta_tail_sec, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxIndexHeightMeta>(&meta_tail_sec, 1).is_none());
         meta_tail_sec.0[32..40]
             .copy_from_slice(&(crate::txindex::TX_NUM_COUNT_MAX + 1).to_le_bytes());
-        assert!(super::decode_tx_index_height_meta_tail_sector(&meta_tail_sec, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxIndexHeightMeta>(&meta_tail_sec, 1).is_none());
 
-        let mut dir_tail_sec = super::encode_txpos_dir_tail_sector(&[super::TxposDirEntry {
+        let mut dir_tail_sec = super::encode_tail_sector(&[super::TxposDirEntry {
             data_sector: 0,
             offset: (super::TXPOS_DATA_PAYLOAD_MAX - crate::txindex::TXPOS_CHUNK_BYTES_MAX) as u16,
             len: crate::txindex::TXPOS_CHUNK_BYTES_MAX as u16,
         }]);
-        assert!(super::decode_txpos_dir_tail_sector(&dir_tail_sec, 1).is_some());
+        assert!(super::decode_tail_sector::<super::TxposDirEntry>(&dir_tail_sec, 1).is_some());
         let mut bad_dir_len = dir_tail_sec;
         bad_dir_len.0[4..6].copy_from_slice(&0u16.to_le_bytes());
         bad_dir_len.0[6..8]
             .copy_from_slice(&((crate::txindex::TXPOS_CHUNK_BYTES_MAX as u16) + 2).to_le_bytes());
-        assert!(super::decode_txpos_dir_tail_sector(&bad_dir_len, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxposDirEntry>(&bad_dir_len, 1).is_none());
         let mut bad_dir_pad = dir_tail_sec;
         bad_dir_pad.0[super::TXPOS_DIR_ROW_SIZE] = 1;
-        assert!(super::decode_txpos_dir_tail_sector(&bad_dir_pad, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxposDirEntry>(&bad_dir_pad, 1).is_none());
         dir_tail_sec.0[6..8].copy_from_slice(&0u16.to_le_bytes());
-        assert!(super::decode_txpos_dir_tail_sector(&dir_tail_sec, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxposDirEntry>(&dir_tail_sec, 1).is_none());
         dir_tail_sec.0[4..6].copy_from_slice(&(super::TXPOS_DATA_PAYLOAD_MAX as u16).to_le_bytes());
         dir_tail_sec.0[6..8].copy_from_slice(&1u16.to_le_bytes());
-        assert!(super::decode_txpos_dir_tail_sector(&dir_tail_sec, 1).is_none());
+        assert!(super::decode_tail_sector::<super::TxposDirEntry>(&dir_tail_sec, 1).is_none());
 
         let mut chunk_184 = Vec::with_capacity(64);
         let mut off_184 = 82u32;
