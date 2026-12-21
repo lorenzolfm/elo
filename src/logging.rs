@@ -73,7 +73,7 @@ pub enum Event<'a> {
         asmap: &'a crate::asmap::Asmap,
     },
     Dial {
-        destination: &'a crate::net::Destination,
+        destination: &'a dyn std::fmt::Display,
         role: Option<crate::peer_manager::PeerRole>,
         asn: Option<std::num::NonZeroU32>,
         failure: Option<crate::net::DialAttempt<'a>>,
@@ -134,7 +134,7 @@ pub enum Event<'a> {
     },
     PeerCache(PeerCacheWarning<'a>),
     End {
-        destination: &'a crate::net::Destination,
+        destination: &'a dyn std::fmt::Display,
         reason: &'a dyn std::fmt::Display,
         wait: std::time::Duration,
     },

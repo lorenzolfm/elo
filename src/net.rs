@@ -37,7 +37,6 @@ pub(crate) const DESTINATION_LENGTH_MAX: usize = NAME_LENGTH_MAX + ".".len() + "
 
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
-pub use crate::addr_relay::ReceivedAddr;
 pub use crate::net_processing::HandshakeError as PeerHandshakeError;
 pub use crate::net_processing::{StallKind, StallWarning};
 pub use crate::transport::Error as TransportError;
@@ -202,29 +201,27 @@ impl PeerTraffic {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Source {
-    Destination(Destination),
+pub(crate) enum Source {
     Seeds(Seeds),
 }
 
 impl Source {
-    pub fn destination(&self) -> std::borrow::Cow<'_, Destination> {
+    pub(crate) fn destination(&self) -> std::borrow::Cow<'_, Destination> {
         match self {
-            Source::Destination(destination) => std::borrow::Cow::Borrowed(destination),
             Source::Seeds(seeds) => std::borrow::Cow::Owned(seeds.choose()),
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct Seeds {
+pub(crate) struct Seeds {
     first: &'static str,
     rest: &'static [&'static str],
     port: std::num::NonZeroU16,
 }
 
 impl Seeds {
-    pub fn new(network: crate::chainparams::Network) -> Option<Seeds> {
+    pub(crate) fn new(network: crate::chainparams::Network) -> Option<Seeds> {
         let (&first, rest) = network.seeds().split_first()?;
         Some(Seeds {
             first,
@@ -249,7 +246,7 @@ impl Seeds {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Seed(&'static str);
+pub(crate) struct Seed(&'static str);
 
 impl Seed {
     fn services_name(&self) -> String {
@@ -265,9 +262,8 @@ impl std::fmt::Display for Seed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Destination {
+pub(crate) enum Destination {
     Address(PeerAddress),
-    Anchor(PeerAddress),
     Name {
         name: Name,
         port: std::num::NonZeroU16,
@@ -279,7 +275,7 @@ pub enum Destination {
 }
 
 impl Destination {
-    pub fn seed(seed: &'static str, port: std::num::NonZeroU16) -> Destination {
+    pub(crate) fn seed(seed: &'static str, port: std::num::NonZeroU16) -> Destination {
         assert!(!seed.is_empty());
         Destination::Seed {
             seed: Seed(seed),
@@ -291,9 +287,7 @@ impl Destination {
 impl std::fmt::Display for Destination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Destination::Address(address) | Destination::Anchor(address) => {
-                write!(f, "{}", address.0)
-            }
+            Destination::Address(address) => write!(f, "{}", address.0),
             Destination::Name { name, port } => write!(f, "{name}:{port}"),
             Destination::Seed { seed, port } => write!(f, "{seed}:{port}"),
         }
@@ -1384,7 +1378,7 @@ impl std::fmt::Display for ConnectError {
 }
 
 #[derive(Debug)]
-pub enum HandshakeError {
+pub(crate) enum HandshakeError {
     Lookup(LookupError),
     Connect {
         address: RemoteAddr,
@@ -1398,8 +1392,6 @@ pub enum HandshakeError {
     NetProcessing(crate::net_processing::HandshakeError),
     Salt(std::io::Error),
     Entropy(std::io::Error),
-    Storage(crate::storage::StorageError),
-    ChainClosed,
 }
 
 impl std::fmt::Display for HandshakeError {
@@ -1432,8 +1424,6 @@ impl std::fmt::Display for HandshakeError {
             HandshakeError::NetProcessing(error) => write!(f, "peer: {error}"),
             HandshakeError::Salt(error) => write!(f, "salt: {RANDOM_SOURCE}: {error}"),
             HandshakeError::Entropy(error) => write!(f, "entropy: {RANDOM_SOURCE}: {error}"),
-            HandshakeError::Storage(error) => write!(f, "storage: {error}"),
-            HandshakeError::ChainClosed => write!(f, "chain owner thread is not running"),
         }
     }
 }
@@ -1451,14 +1441,12 @@ impl From<ReceiveError> for HandshakeError {
 }
 
 #[derive(Debug)]
-pub enum RunError {
+pub(crate) enum RunError {
     SendTimeout,
     Io(std::io::Error),
     Closed,
-    Evicted,
     Transport(crate::transport::Error),
     NetProcessing(crate::net_processing::PeerError),
-    Addr(crate::addr_relay::AddrError),
     Storage(crate::storage::StorageError),
     ChainClosed,
 }
@@ -1471,10 +1459,8 @@ impl std::fmt::Display for RunError {
             }
             RunError::Io(error) => write!(f, "socket: {error}"),
             RunError::Closed => write!(f, "the peer closed the connection"),
-            RunError::Evicted => write!(f, "evicted extra outbound peer"),
             RunError::Transport(error) => write!(f, "frame: {error}"),
             RunError::NetProcessing(error) => write!(f, "peer: {error}"),
-            RunError::Addr(error) => write!(f, "peer: {error}"),
             RunError::Storage(error) => write!(f, "storage: {error}"),
             RunError::ChainClosed => write!(f, "chain owner thread is not running"),
         }
@@ -1595,11 +1581,9 @@ async fn resolve_dial_plan(
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<DialPlan, HandshakeError> {
     match destination {
-        Destination::Address(address) | Destination::Anchor(address) => {
-            dial_order::<1>(std::iter::once(*address), discouraged)
-                .map(DialPlan::Addresses)
-                .map_err(HandshakeError::Lookup)
-        }
+        Destination::Address(address) => dial_order::<1>(std::iter::once(*address), discouraged)
+            .map(DialPlan::Addresses)
+            .map_err(HandshakeError::Lookup),
         Destination::Name { name, port } => {
             if let Some(pubkey) = decode_tor_v3_host(&name.0) {
                 let peer = PeerAddress::from_tor_v3(pubkey, port.get())
@@ -3819,28 +3803,24 @@ mod tests {
         let addresses = super::name_order([kept, dropped], Some(&discouraged)).unwrap();
         assert_eq!(dialed(addresses), peer_addresses(&[kept]));
         let peer = super::PeerAddress::new(dropped).unwrap();
-        for destination in [
-            super::Destination::Address(peer),
-            super::Destination::Anchor(peer),
-        ] {
-            assert!(matches!(
-                block_on(super::resolve_dial_plan(
-                    &destination,
-                    super::ProxyConfig::default(),
-                    Some(&discouraged)
-                )),
-                Err(super::HandshakeError::Lookup(super::LookupError::Empty))
-            ));
-            let super::DialPlan::Addresses(resolved) = block_on(super::resolve_dial_plan(
+        let destination = super::Destination::Address(peer);
+        assert!(matches!(
+            block_on(super::resolve_dial_plan(
                 &destination,
                 super::ProxyConfig::default(),
-                None,
-            ))
-            .unwrap() else {
-                panic!("expected address dial plan");
-            };
-            assert_eq!(resolved.last, peer);
-        }
+                Some(&discouraged)
+            )),
+            Err(super::HandshakeError::Lookup(super::LookupError::Empty))
+        ));
+        let super::DialPlan::Addresses(resolved) = block_on(super::resolve_dial_plan(
+            &destination,
+            super::ProxyConfig::default(),
+            None,
+        ))
+        .unwrap() else {
+            panic!("expected address dial plan");
+        };
+        assert_eq!(resolved.last, peer);
         let result = super::seed_order([dropped], super::AllowedNetworks::ALL, Some(&discouraged));
         assert!(
             matches!(result, Err(super::LookupError::Empty)),

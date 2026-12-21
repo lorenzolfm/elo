@@ -34,7 +34,7 @@ impl ReconnectBackoff {
         }
     }
 
-    pub fn wait_after(&mut self, end: &PeerEnd) -> std::time::Duration {
+    pub(crate) fn wait_after(&mut self, end: &PeerEnd) -> std::time::Duration {
         match end {
             PeerEnd::Handshake(_) => {}
             PeerEnd::Run(_) | PeerEnd::Disconnect(_) => self.next = RECONNECT_WAIT_MIN,
@@ -58,20 +58,17 @@ impl Default for ReconnectBackoff {
 }
 
 #[derive(Debug)]
-pub enum PeerEnd {
+pub(crate) enum PeerEnd {
     Handshake(crate::net::HandshakeError),
     Run(crate::net::RunError),
     Disconnect(crate::peer_manager::DisconnectReason),
 }
 
 impl PeerEnd {
-    pub fn retries(&self, exclusive_single_peer: bool) -> bool {
+    pub(crate) fn retries(&self, exclusive_single_peer: bool) -> bool {
         match self {
             PeerEnd::Handshake(
-                crate::net::HandshakeError::Salt(_)
-                | crate::net::HandshakeError::Entropy(_)
-                | crate::net::HandshakeError::Storage(_)
-                | crate::net::HandshakeError::ChainClosed,
+                crate::net::HandshakeError::Salt(_) | crate::net::HandshakeError::Entropy(_),
             )
             | PeerEnd::Run(crate::net::RunError::Storage(_) | crate::net::RunError::ChainClosed) => {
                 false
@@ -123,10 +120,8 @@ impl PeerEnd {
                 crate::net::RunError::SendTimeout
                 | crate::net::RunError::Io(_)
                 | crate::net::RunError::Closed
-                | crate::net::RunError::Evicted
                 | crate::net::RunError::Transport(_)
-                | crate::net::RunError::NetProcessing(_)
-                | crate::net::RunError::Addr(_),
+                | crate::net::RunError::NetProcessing(_),
             )
             | PeerEnd::Disconnect(_) => true,
         }
@@ -137,8 +132,7 @@ impl PeerEnd {
             return None;
         }
         Some(match self {
-            PeerEnd::Handshake(crate::net::HandshakeError::Storage(_))
-            | PeerEnd::Run(crate::net::RunError::Storage(_)) => RunStop::Storage(self.to_string()),
+            PeerEnd::Run(crate::net::RunError::Storage(_)) => RunStop::Storage(self.to_string()),
             _ => RunStop::Fatal(self.to_string()),
         })
     }
@@ -156,7 +150,6 @@ impl PeerEnd {
                 crate::net::RunError::SendTimeout | crate::net::RunError::Io(_) => {
                     crate::metrics::DisconnectCause::Io
                 }
-                crate::net::RunError::Evicted => crate::metrics::DisconnectCause::StaleTipEviction,
                 crate::net::RunError::Storage(_) | crate::net::RunError::ChainClosed => {
                     crate::metrics::DisconnectCause::Storage
                 }
@@ -164,9 +157,7 @@ impl PeerEnd {
                     crate::net_processing::PeerError::BlockTimeout
                     | crate::net_processing::PeerError::BlockStallTimeout(_),
                 ) => crate::metrics::DisconnectCause::BlockStall,
-                crate::net::RunError::Transport(_)
-                | crate::net::RunError::NetProcessing(_)
-                | crate::net::RunError::Addr(_) => {
+                crate::net::RunError::Transport(_) | crate::net::RunError::NetProcessing(_) => {
                     if crate::misbehavior::Violation::of_run(error).is_some() {
                         crate::metrics::DisconnectCause::Misbehavior
                     } else {
@@ -227,7 +218,7 @@ pub enum PeerTarget {
 }
 
 impl PeerTarget {
-    pub fn destination(&self) -> crate::net::Destination {
+    pub(crate) fn destination(&self) -> crate::net::Destination {
         match self {
             PeerTarget::Address(address) => crate::net::Destination::Address(*address),
             PeerTarget::Name { name, port } => crate::net::Destination::Name {
@@ -1296,8 +1287,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         let asn = match &destination {
-            crate::net::Destination::Address(peer_addr)
-            | crate::net::Destination::Anchor(peer_addr) => {
+            crate::net::Destination::Address(peer_addr) => {
                 self.peer_manager.group(peer_addr.net_addr()).asn()
             }
             crate::net::Destination::Name { .. } | crate::net::Destination::Seed { .. } => None,
@@ -1458,9 +1448,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return Ok(());
                 };
                 let now_secs = self.now_secs(tokio::time::Instant::now());
-                if let crate::net::Destination::Address(peer_addr)
-                | crate::net::Destination::Anchor(peer_addr) = &destination
-                {
+                if let crate::net::Destination::Address(peer_addr) = &destination {
                     if let Some(violation) = crate::misbehavior::Violation::of_handshake(&error) {
                         self.peer_manager.record_dial_misbehavior(
                             peer_addr.net_socket_addr(),
@@ -6572,19 +6560,105 @@ mod tests {
     }
 
     #[test]
-    fn peer_end_stops_on_storage_errors_even_with_multiple_peers() {
-        let storage_error = crate::storage::StorageError::from_io(
-            crate::storage::FileId::Superblock,
-            crate::storage::Operation::Write,
-            &std::io::Error::other("io"),
-        );
-        let storage_handshake =
-            super::PeerEnd::Handshake(crate::net::HandshakeError::Storage(storage_error));
-        assert!(matches!(
-            storage_handshake.stop(false),
-            Some(super::RunStop::Storage(_))
-        ));
+    fn a_fault_of_this_host_ends_elo_and_a_failed_connect_or_lookup_retries() {
+        for (end, retries_exclusive_single, retries_multi_or_auto) in [
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Salt(std::io::Error::other(
+                    "salt",
+                ))),
+                false,
+                false,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Entropy(
+                    std::io::Error::other("entropy"),
+                )),
+                false,
+                false,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)).into(),
+                    addresses_count: 1,
+                    error: crate::net::ConnectError::Timeout,
+                }),
+                true,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Lookup(
+                    crate::net::LookupError::Timeout {
+                        host: String::from("localhost"),
+                    },
+                )),
+                true,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Transport(
+                    crate::net::TransportError::WrongMagic {
+                        expected: crate::chainparams::Network::Regtest,
+                        found: [0, 0, 0, 0],
+                    },
+                )),
+                false,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::NetProcessing(
+                    crate::net::PeerHandshakeError::Obsolete(70015),
+                )),
+                false,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::NetProcessing(
+                    crate::net::PeerHandshakeError::SelfConnection,
+                )),
+                true,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Transport(
+                    crate::net::TransportError::BadChecksum,
+                )),
+                true,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::NetProcessing(
+                    crate::net::PeerHandshakeError::TooManyMessages,
+                )),
+                true,
+                true,
+            ),
+        ] {
+            assert_eq!(end.retries(true), retries_exclusive_single, "{end} single");
+            assert_eq!(end.retries(false), retries_multi_or_auto, "{end} auto");
+        }
+    }
 
+    #[test]
+    fn reconnect_backoff_doubles_to_cap_and_resets_after_handshake() {
+        let handshake = super::PeerEnd::Handshake(crate::net::HandshakeError::Closed);
+        let run = super::PeerEnd::Run(crate::net::RunError::Closed);
+        let mut backoff = super::ReconnectBackoff::new();
+        for expected_secs in [5, 10, 20, 40, 60, 60] {
+            assert_eq!(
+                backoff.wait_after(&handshake),
+                std::time::Duration::from_secs(expected_secs)
+            );
+        }
+        for (end, expected_secs) in [(&run, 5), (&handshake, 10), (&handshake, 20), (&run, 5)] {
+            assert_eq!(
+                backoff.wait_after(end),
+                std::time::Duration::from_secs(expected_secs)
+            );
+        }
+    }
+
+    #[test]
+    fn peer_end_stops_on_storage_errors_even_with_multiple_peers() {
         let storage_error = crate::storage::StorageError::from_io(
             crate::storage::FileId::Superblock,
             crate::storage::Operation::Write,
@@ -7630,14 +7704,6 @@ mod tests {
                 &rpc_peers,
                 &rpc_peers_stale,
                 None,
-            );
-            assert!(
-                super::PeerEnd::Run(crate::net::RunError::Evicted).retries(true),
-                "evicted peer should retry"
-            );
-            assert_eq!(
-                crate::net::RunError::Evicted.to_string(),
-                "evicted extra outbound peer"
             );
 
             let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);

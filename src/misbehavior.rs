@@ -75,9 +75,7 @@ impl Violation {
             | crate::net::HandshakeError::Io(_)
             | crate::net::HandshakeError::Closed
             | crate::net::HandshakeError::Salt(_)
-            | crate::net::HandshakeError::Entropy(_)
-            | crate::net::HandshakeError::Storage(_)
-            | crate::net::HandshakeError::ChainClosed => None,
+            | crate::net::HandshakeError::Entropy(_) => None,
         }
     }
 
@@ -85,11 +83,9 @@ impl Violation {
         match error {
             crate::net::RunError::Transport(error) => Violation::of_transport(*error),
             crate::net::RunError::NetProcessing(error) => Violation::of_peer(*error),
-            crate::net::RunError::Addr(error) => Violation::of_addr(*error),
             crate::net::RunError::SendTimeout
             | crate::net::RunError::Io(_)
             | crate::net::RunError::Closed
-            | crate::net::RunError::Evicted
             | crate::net::RunError::Storage(_)
             | crate::net::RunError::ChainClosed => None,
         }
@@ -353,10 +349,6 @@ mod tests {
             super::Violation::of_run(&crate::net::RunError::SendTimeout),
             None
         );
-        assert_eq!(
-            super::Violation::of_run(&crate::net::RunError::Evicted),
-            None
-        );
         for error in [
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::TimeTooNew),
             crate::net_processing::PeerError::Extend(crate::chain::ExtendError::NotOnTip),
@@ -420,9 +412,7 @@ mod tests {
     #[test]
     fn each_violation_comes_from_its_error() {
         assert_eq!(
-            super::Violation::of_run(&crate::net::RunError::Addr(
-                crate::addr_relay::AddrError::TooMany(1001)
-            )),
+            super::Violation::of_addr(crate::addr_relay::AddrError::TooMany(1001)),
             Some(super::Violation::OversizedAddrMessage)
         );
         assert_eq!(
