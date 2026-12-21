@@ -2979,6 +2979,72 @@ pub(crate) mod sim {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SimBlockStorage(SimStorage);
+
+    impl Storage for SimBlockStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            _kind: crate::storage::SegmentKind,
+            _max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            panic!("remove_segments_above is not used by off-lock block staging or checkpoint");
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
+    }
+
     impl Storage for SimStorage {
         fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
             Some(Box::new(self.clone()))
@@ -2990,6 +3056,10 @@ pub(crate) mod sim {
 
         fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
             Some(Box::new(SimUtxoGridStorage(self.clone())))
+        }
+
+        fn block_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SimBlockStorage(self.clone())))
         }
 
         fn read_sectors(

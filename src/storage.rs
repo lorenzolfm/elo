@@ -693,6 +693,13 @@ impl FileId {
                 | FileId::TxidMeta
         )
     }
+
+    pub(crate) const fn is_block_storage_file(self) -> bool {
+        matches!(
+            self,
+            FileId::BlockSegment(_) | FileId::UndoSegment(_) | FileId::BlockMeta | FileId::UtxoGrid
+        )
+    }
 }
 
 impl std::fmt::Display for FileId {
@@ -1124,6 +1131,10 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         None
     }
 
+    fn block_storage(&self) -> Option<Box<dyn Storage>> {
+        None
+    }
+
     fn write_sectors(
         &mut self,
         file: FileId,
@@ -1285,82 +1296,6 @@ enum SegmentSyncState {
 }
 
 #[derive(Debug)]
-struct ActiveSegment {
-    segment: u32,
-    handle: std::fs::File,
-    sync_state: SegmentSyncState,
-}
-
-fn flush_dirty_segment(
-    active: Option<&mut ActiveSegment>,
-    kind: SegmentKind,
-) -> Result<bool, StorageError> {
-    let Some(active) = active else {
-        return Ok(false);
-    };
-    if active.sync_state == SegmentSyncState::Clean {
-        return Ok(false);
-    }
-    let file = kind.file_id(active.segment);
-    active
-        .handle
-        .sync_all()
-        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
-    active.sync_state = SegmentSyncState::Clean;
-    Ok(true)
-}
-
-fn ensure_active_segment_open_for_write<'a>(
-    active_slot: &'a mut Option<ActiveSegment>,
-    dir: &std::path::Path,
-    kind: SegmentKind,
-    segment: u32,
-) -> Result<&'a std::fs::File, StorageError> {
-    assert_ne!(kind, SegmentKind::Filter);
-    let handle = match active_slot.take_if(|active| active.segment == segment) {
-        Some(active) => active.handle,
-        None => {
-            let _flushed = flush_dirty_segment(active_slot.as_mut(), kind)?;
-            let dir_path = dir.join(kind.dir_name());
-            let path = dir_path.join(kind.file_name(segment));
-            open_segment_file(&path, &dir_path, kind.file_id(segment))?
-        }
-    };
-    let active = active_slot.insert(ActiveSegment {
-        segment,
-        handle,
-        sync_state: SegmentSyncState::Dirty,
-    });
-    Ok(&active.handle)
-}
-
-fn sync_active_segment(
-    active_slot: &mut Option<ActiveSegment>,
-    dir: &std::path::Path,
-    kind: SegmentKind,
-    segment: u32,
-) -> Result<(), StorageError> {
-    assert_ne!(kind, SegmentKind::Filter);
-    let file = kind.file_id(segment);
-    if let Some(active) = active_slot
-        && active.segment == segment
-    {
-        active
-            .handle
-            .sync_all()
-            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
-        active.sync_state = SegmentSyncState::Clean;
-        return Ok(());
-    }
-    let dir_path = dir.join(kind.dir_name());
-    let path = dir_path.join(kind.file_name(segment));
-    let handle = open_segment_file(&path, &dir_path, file)?;
-    handle
-        .sync_all()
-        .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
-}
-
-#[derive(Debug)]
 struct CachedReadSegment {
     segment: u32,
     handle: std::sync::Arc<std::fs::File>,
@@ -1371,6 +1306,465 @@ struct SharedActiveSegment {
     segment: u32,
     handle: std::sync::Arc<std::fs::File>,
     sync_state: SegmentSyncState,
+}
+
+#[derive(Debug)]
+struct PosixBlockFiles {
+    dir: std::path::PathBuf,
+    block_meta: std::sync::Arc<std::fs::File>,
+    utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+    active_segments: std::sync::Mutex<[Option<SharedActiveSegment>; 2]>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
+}
+
+impl PosixBlockFiles {
+    fn new(
+        dir: std::path::PathBuf,
+        block_meta: std::sync::Arc<std::fs::File>,
+        utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
+        cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
+    ) -> PosixBlockFiles {
+        PosixBlockFiles {
+            dir,
+            block_meta,
+            utxo_grid,
+            active_segments: std::sync::Mutex::new([None, None]),
+            cached_read_segments,
+        }
+    }
+
+    fn block_meta(&self) -> &std::fs::File {
+        self.block_meta.as_ref()
+    }
+
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, [Option<SharedActiveSegment>; 2]> {
+        self.active_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn invalidate_cached_read_segment(&self, kind: SegmentKind, segment: u32) {
+        assert_ne!(kind, SegmentKind::Filter);
+        let mut cache = self
+            .cached_read_segments
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(&cache[kind.index()], Some(cached) if cached.segment == segment) {
+            cache[kind.index()] = None;
+        }
+    }
+
+    fn segment_path(&self, kind: SegmentKind, segment: u32) -> std::path::PathBuf {
+        assert_ne!(kind, SegmentKind::Filter);
+        self.dir.join(kind.dir_name()).join(kind.file_name(segment))
+    }
+
+    fn cached_active_segment(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+    ) -> Option<std::sync::Arc<std::fs::File>> {
+        assert_ne!(kind, SegmentKind::Filter);
+        self.lock_active()[kind.index()]
+            .as_ref()
+            .filter(|active| active.segment == segment)
+            .map(|active| std::sync::Arc::clone(&active.handle))
+    }
+
+    #[cfg(test)]
+    fn active_segment_state(&self, kind: SegmentKind) -> Option<(u32, SegmentSyncState)> {
+        assert_ne!(kind, SegmentKind::Filter);
+        self.lock_active()[kind.index()]
+            .as_ref()
+            .map(|active| (active.segment, active.sync_state))
+    }
+
+    #[cfg(test)]
+    fn flush_dirty_segment(&self, kind: SegmentKind) -> Result<bool, StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
+        let dirty = {
+            let active_slots = self.lock_active();
+            match &active_slots[kind.index()] {
+                Some(active) if active.sync_state == SegmentSyncState::Dirty => {
+                    Some((active.segment, std::sync::Arc::clone(&active.handle)))
+                }
+                _ => None,
+            }
+        };
+        let Some((segment, handle)) = dirty else {
+            return Ok(false);
+        };
+        let file = kind.file_id(segment);
+        handle
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
+        let mut active_slots = self.lock_active();
+        if let Some(active) = &mut active_slots[kind.index()]
+            && active.segment == segment
+        {
+            active.sync_state = SegmentSyncState::Clean;
+        }
+        Ok(true)
+    }
+
+    fn ensure_segment_open_for_write(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+    ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
+        self.invalidate_cached_read_segment(kind, segment);
+        let previous_dirty = {
+            let mut active_slots = self.lock_active();
+            if let Some(active) = &mut active_slots[kind.index()] {
+                if active.segment == segment {
+                    active.sync_state = SegmentSyncState::Dirty;
+                    return Ok(std::sync::Arc::clone(&active.handle));
+                }
+                if active.sync_state == SegmentSyncState::Dirty {
+                    Some((active.segment, std::sync::Arc::clone(&active.handle)))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((prev_segment, prev_handle)) = previous_dirty {
+            prev_handle.sync_all().map_err(|error| {
+                StorageError::from_io(kind.file_id(prev_segment), Operation::Sync, &error)
+            })?;
+        }
+        let dir_path = self.dir.join(kind.dir_name());
+        let path = dir_path.join(kind.file_name(segment));
+        let opened =
+            std::sync::Arc::new(open_segment_file(&path, &dir_path, kind.file_id(segment))?);
+        let mut active_slots = self.lock_active();
+        active_slots[kind.index()] = Some(SharedActiveSegment {
+            segment,
+            handle: std::sync::Arc::clone(&opened),
+            sync_state: SegmentSyncState::Dirty,
+        });
+        Ok(opened)
+    }
+
+    fn sync_segment(&self, kind: SegmentKind, segment: u32) -> Result<(), StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
+        let file = kind.file_id(segment);
+        if let Some(handle) = self.cached_active_segment(kind, segment) {
+            handle
+                .sync_all()
+                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))?;
+            let mut active_slots = self.lock_active();
+            if let Some(active) = &mut active_slots[kind.index()]
+                && active.segment == segment
+            {
+                active.sync_state = SegmentSyncState::Clean;
+            }
+            return Ok(());
+        }
+        let dir_path = self.dir.join(kind.dir_name());
+        let path = dir_path.join(kind.file_name(segment));
+        let handle = open_segment_file(&path, &dir_path, file)?;
+        handle
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn invalidate_segments_above(&self, kind: SegmentKind, max_segment: u32) {
+        assert_ne!(kind, SegmentKind::Filter);
+        let mut active_slots = self.lock_active();
+        if matches!(&active_slots[kind.index()], Some(active) if active.segment > max_segment) {
+            active_slots[kind.index()] = None;
+        }
+    }
+
+    fn with_read_handle<R>(
+        &self,
+        file: FileId,
+        read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        assert!(file.is_block_storage_file());
+        match file {
+            FileId::BlockSegment(segment) => {
+                if let Some(handle) = self.cached_active_segment(SegmentKind::Block, segment) {
+                    return read(handle.as_ref());
+                }
+                let handle =
+                    open_existing_data_file(&self.segment_path(SegmentKind::Block, segment), file)?;
+                read(&handle)
+            }
+            FileId::UndoSegment(segment) => {
+                if let Some(handle) = self.cached_active_segment(SegmentKind::Undo, segment) {
+                    return read(handle.as_ref());
+                }
+                let handle =
+                    open_existing_data_file(&self.segment_path(SegmentKind::Undo, segment), file)?;
+                read(&handle)
+            }
+            FileId::BlockMeta => read(self.block_meta.as_ref()),
+            FileId::UtxoGrid => read(&self.utxo_grid.0),
+            other => panic!("not a block storage file: {other:?}"),
+        }
+    }
+
+    fn with_write_handle<R>(
+        &self,
+        file: FileId,
+        write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        assert!(file.is_block_storage_file());
+        match file {
+            FileId::BlockSegment(segment) => {
+                let handle = self.ensure_segment_open_for_write(SegmentKind::Block, segment)?;
+                write(handle.as_ref())
+            }
+            FileId::UndoSegment(segment) => {
+                let handle = self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?;
+                write(handle.as_ref())
+            }
+            FileId::BlockMeta => write(self.block_meta.as_ref()),
+            FileId::UtxoGrid => write(&self.utxo_grid.0),
+            other => panic!("not a block storage file: {other:?}"),
+        }
+    }
+
+    fn read_sectors(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        assert!(!out.is_empty());
+        self.with_read_handle(file, |handle| {
+            read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
+        })
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        self.with_read_handle(file, |handle| {
+            read_aligned_bytes_from_handle(handle, file, start_sector, out)
+        })
+    }
+
+    fn write_sectors(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_sectors_to_handle(handle, file, range, data, scratch)
+        })
+    }
+
+    fn write_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_aligned_bytes_to_handle(handle, file, range, data)
+        })
+    }
+
+    fn write_padded_bytes(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_padded_bytes_to_handle(handle, file, range, data, scratch)
+        })
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn sync(&self, file: FileId) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        match file {
+            FileId::BlockSegment(segment) => self.sync_segment(SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => self.sync_segment(SegmentKind::Undo, segment),
+            FileId::BlockMeta => self
+                .block_meta
+                .sync_all()
+                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
+            FileId::UtxoGrid => self
+                .utxo_grid
+                .0
+                .sync_all()
+                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
+            other => panic!("not a block storage file: {other:?}"),
+        }
+    }
+
+    fn truncate_sectors(&self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        assert!(file.is_block_storage_file());
+        let byte_len = sector_byte_offset(sector_count);
+        self.with_write_handle(file, |handle| {
+            handle
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+        })
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        assert!(file.is_block_storage_file());
+        match file {
+            FileId::BlockSegment(segment) => self.segment_file_bytes(SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => self.segment_file_bytes(SegmentKind::Undo, segment),
+            FileId::BlockMeta => {
+                let metadata = self
+                    .block_meta
+                    .metadata()
+                    .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+                Ok(metadata.len())
+            }
+            FileId::UtxoGrid => {
+                let metadata =
+                    self.utxo_grid.0.metadata().map_err(|error| {
+                        StorageError::from_io(file, Operation::Metadata, &error)
+                    })?;
+                Ok(metadata.len())
+            }
+            other => panic!("not a block storage file: {other:?}"),
+        }
+    }
+
+    fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
+        let file = kind.file_id(segment);
+        if let Some(handle) = self.cached_active_segment(kind, segment) {
+            let metadata = handle
+                .metadata()
+                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+            return Ok(metadata.len());
+        }
+        let path = self.segment_path(kind, segment);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PosixBlockStorage {
+    files: std::sync::Arc<PosixBlockFiles>,
+    io_scratch: std::sync::Arc<IoScratch>,
+}
+
+impl PosixBlockStorage {
+    fn with_shared(
+        files: std::sync::Arc<PosixBlockFiles>,
+        io_scratch: std::sync::Arc<IoScratch>,
+    ) -> PosixBlockStorage {
+        PosixBlockStorage { files, io_scratch }
+    }
+}
+
+impl Storage for PosixBlockStorage {
+    fn io_scratch(&self) -> Option<&IoScratch> {
+        Some(self.io_scratch.as_ref())
+    }
+
+    fn read_sectors(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        self.files
+            .read_sectors(self.io_scratch.as_ref(), file, start_sector, out)
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        self.files.read_aligned_bytes(file, start_sector, out)
+    }
+
+    fn write_sectors(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        self.files
+            .write_sectors(self.io_scratch.as_ref(), file, start_sector, data)
+    }
+
+    fn write_aligned_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        self.files.write_aligned_bytes(file, start_sector, data)
+    }
+
+    fn write_padded_bytes(
+        &mut self,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        self.files
+            .write_padded_bytes(self.io_scratch.as_ref(), file, start_sector, data)
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
+        self.files.sync(file)
+    }
+
+    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        self.files.truncate_sectors(file, sector_count)
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        self.files.file_bytes(file)
+    }
+
+    fn remove_segments_above(
+        &mut self,
+        _kind: SegmentKind,
+        _max_segment: u32,
+    ) -> Result<(), StorageError> {
+        panic!("remove_segments_above is not used by off-lock block staging or checkpoint");
+    }
+
+    fn block_sector_reader(&self) -> BlockSectorReader {
+        panic!("block_sector_reader is not used by off-lock block staging or checkpoint");
+    }
+
+    fn index_sector_reader(&self) -> IndexSectorReader {
+        panic!("index_sector_reader is not used by off-lock block staging or checkpoint");
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2111,16 +2505,15 @@ pub(crate) struct PosixStorage {
     superblock: std::fs::File,
     headers: std::fs::File,
     reorg: std::fs::File,
-    block_meta: std::fs::File,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
     utxo_grid_io_scratch: std::sync::Arc<IoScratch>,
-    active_block: Option<ActiveSegment>,
-    active_undo: Option<ActiveSegment>,
+    block_files: std::sync::Arc<PosixBlockFiles>,
+    block_io_scratch: std::sync::Arc<IoScratch>,
     index_files: std::sync::Arc<PosixIndexFiles>,
     index_io_scratch: [std::sync::Arc<IoScratch>; crate::index::IndexName::COUNT],
     block_sector_reader: BlockSectorReader,
     index_sector_reader: IndexSectorReader,
-    cached_read_segments: std::sync::Mutex<[Option<CachedReadSegment>; 3]>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
     io_scratch: IoScratch,
 }
 
@@ -2203,44 +2596,36 @@ impl PosixStorage {
             txid_grid: std::sync::Arc::new(PosixTxidGridReader::new(dir.to_path_buf())),
         });
 
+        let utxo_grid = std::sync::Arc::new(PosixUtxoGridReader(utxo_grid));
+        let cached_read_segments = std::sync::Arc::new(std::sync::Mutex::new([None, None, None]));
+        let block_files = std::sync::Arc::new(PosixBlockFiles::new(
+            dir.to_path_buf(),
+            std::sync::Arc::new(block_meta),
+            std::sync::Arc::clone(&utxo_grid),
+            std::sync::Arc::clone(&cached_read_segments),
+        ));
+
         Ok(PosixStorage {
             dir: dir.to_path_buf(),
             _lock: lock,
             superblock,
             headers,
             reorg,
-            block_meta,
-            utxo_grid: std::sync::Arc::new(PosixUtxoGridReader(utxo_grid)),
+            utxo_grid,
             utxo_grid_io_scratch: std::sync::Arc::new(IoScratch::default()),
-            active_block: None,
-            active_undo: None,
+            block_files,
+            block_io_scratch: std::sync::Arc::new(IoScratch::default()),
             index_files: std::sync::Arc::new(PosixIndexFiles::new(dir.to_path_buf())),
             index_io_scratch: std::array::from_fn(|_| std::sync::Arc::new(IoScratch::default())),
             block_sector_reader,
             index_sector_reader,
-            cached_read_segments: std::sync::Mutex::new([None, None, None]),
+            cached_read_segments,
             io_scratch: IoScratch::default(),
         })
     }
 
     fn segment_path(&self, kind: SegmentKind, segment: u32) -> std::path::PathBuf {
         self.dir.join(kind.dir_name()).join(kind.file_name(segment))
-    }
-
-    fn active_segment(&self, kind: SegmentKind) -> Option<&ActiveSegment> {
-        match kind {
-            SegmentKind::Block => self.active_block.as_ref(),
-            SegmentKind::Undo => self.active_undo.as_ref(),
-            SegmentKind::Filter => panic!("filter segments use PosixIndexFiles"),
-        }
-    }
-
-    fn active_segment_mut(&mut self, kind: SegmentKind) -> &mut Option<ActiveSegment> {
-        match kind {
-            SegmentKind::Block => &mut self.active_block,
-            SegmentKind::Undo => &mut self.active_undo,
-            SegmentKind::Filter => panic!("filter segments use PosixIndexFiles"),
-        }
     }
 
     #[cfg(test)]
@@ -2281,7 +2666,7 @@ impl PosixStorage {
             FileId::Superblock => &self.superblock,
             FileId::Headers => &self.headers,
             FileId::Reorg => &self.reorg,
-            FileId::BlockMeta => &self.block_meta,
+            FileId::BlockMeta => self.block_files.block_meta(),
             FileId::UtxoGrid => &self.utxo_grid.0,
             FileId::Directory
             | FileId::Lock
@@ -2310,10 +2695,8 @@ impl PosixStorage {
             if let Some(handle) = self.index_files.cached_filter_segment(segment) {
                 return read(handle.as_ref());
             }
-        } else if let Some(active) = self.active_segment(kind)
-            && active.segment == segment
-        {
-            return read(&active.handle);
+        } else if let Some(handle) = self.block_files.cached_active_segment(kind, segment) {
+            return read(handle.as_ref());
         }
         let cached = {
             let cache = self.lock_cached_read_segments();
@@ -2369,39 +2752,8 @@ impl PosixStorage {
 
     fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
         assert!(!file.is_index_file());
-        let (active_slot, kind, segment) = match file {
-            FileId::BlockSegment(segment) => {
-                self.invalidate_cached_read_segment(SegmentKind::Block, segment);
-                (&mut self.active_block, SegmentKind::Block, segment)
-            }
-            FileId::UndoSegment(segment) => {
-                self.invalidate_cached_read_segment(SegmentKind::Undo, segment);
-                (&mut self.active_undo, SegmentKind::Undo, segment)
-            }
-            other => return Ok((self.fixed_file(other), &self.io_scratch)),
-        };
-        let handle = ensure_active_segment_open_for_write(active_slot, &self.dir, kind, segment)?;
-        Ok((handle, &self.io_scratch))
-    }
-
-    fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
-        assert_ne!(kind, SegmentKind::Filter);
-        let file = kind.file_id(segment);
-        if let Some(active) = self.active_segment(kind)
-            && active.segment == segment
-        {
-            let metadata = active
-                .handle
-                .metadata()
-                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
-            return Ok(metadata.len());
-        }
-        let path = self.segment_path(kind, segment);
-        match std::fs::metadata(&path) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-        }
+        assert!(!file.is_block_storage_file());
+        Ok((self.fixed_file(file), &self.io_scratch))
     }
 }
 
@@ -2875,6 +3227,13 @@ impl Storage for PosixStorage {
         )))
     }
 
+    fn block_storage(&self) -> Option<Box<dyn Storage>> {
+        Some(Box::new(PosixBlockStorage::with_shared(
+            std::sync::Arc::clone(&self.block_files),
+            std::sync::Arc::clone(&self.block_io_scratch),
+        )))
+    }
+
     fn write_sectors(
         &mut self,
         file: FileId,
@@ -2885,6 +3244,11 @@ impl Storage for PosixStorage {
             self.invalidate_cached_filter_segment(file);
             return self
                 .index_files
+                .write_sectors(&self.io_scratch, file, start_sector, data);
+        }
+        if file.is_block_storage_file() {
+            return self
+                .block_files
                 .write_sectors(&self.io_scratch, file, start_sector, data);
         }
         assert!(!data.is_empty());
@@ -2905,6 +3269,11 @@ impl Storage for PosixStorage {
                 .index_files
                 .write_aligned_bytes(file, start_sector, data);
         }
+        if file.is_block_storage_file() {
+            return self
+                .block_files
+                .write_aligned_bytes(file, start_sector, data);
+        }
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         let (handle, _) = self.write_handle(file)?;
         write_aligned_bytes_to_handle(handle, file, range, data)
@@ -2922,6 +3291,11 @@ impl Storage for PosixStorage {
                 .index_files
                 .write_padded_bytes(&self.io_scratch, file, start_sector, data);
         }
+        if file.is_block_storage_file() {
+            return self
+                .block_files
+                .write_padded_bytes(&self.io_scratch, file, start_sector, data);
+        }
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
@@ -2933,15 +3307,7 @@ impl Storage for PosixStorage {
     fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
         match file {
             file if file.is_index_file() => self.index_files.sync(file),
-            FileId::BlockSegment(segment) => sync_active_segment(
-                &mut self.active_block,
-                &self.dir,
-                SegmentKind::Block,
-                segment,
-            ),
-            FileId::UndoSegment(segment) => {
-                sync_active_segment(&mut self.active_undo, &self.dir, SegmentKind::Undo, segment)
-            }
+            file if file.is_block_storage_file() => self.block_files.sync(file),
             other => self
                 .fixed_file(other)
                 .sync_all()
@@ -2954,6 +3320,9 @@ impl Storage for PosixStorage {
             self.invalidate_cached_filter_segment(file);
             return self.index_files.truncate_sectors(file, sector_count);
         }
+        if file.is_block_storage_file() {
+            return self.block_files.truncate_sectors(file, sector_count);
+        }
         let byte_len = sector_byte_offset(sector_count);
         let (handle, _) = self.write_handle(file)?;
         handle
@@ -2964,8 +3333,7 @@ impl Storage for PosixStorage {
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
         match file {
             file if file.is_index_file() => self.index_files.file_bytes(file),
-            FileId::BlockSegment(segment) => self.segment_file_bytes(SegmentKind::Block, segment),
-            FileId::UndoSegment(segment) => self.segment_file_bytes(SegmentKind::Undo, segment),
+            file if file.is_block_storage_file() => self.block_files.file_bytes(file),
             other => {
                 let metadata = self
                     .fixed_file(other)
@@ -2985,11 +3353,9 @@ impl Storage for PosixStorage {
         if kind == SegmentKind::Filter {
             self.index_files
                 .invalidate_filter_segments_above(max_segment);
-        } else if matches!(
-            self.active_segment(kind),
-            Some(active) if active.segment > max_segment
-        ) {
-            *self.active_segment_mut(kind) = None;
+        } else {
+            self.block_files
+                .invalidate_segments_above(kind, max_segment);
         }
         let segment_dir = self.dir.join(kind.dir_name());
         let entries = match std::fs::read_dir(&segment_dir) {
@@ -5704,11 +6070,73 @@ pub(crate) struct LoadedHeaders {
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedBlocksCommit {
-    base_sequence: SuperblockSequence,
+    expected_blocks: BlockCursor,
     staged_height: u64,
+    reorg_epoch: u64,
     new_blocks: BlockCursor,
     new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
     new_meta_tail: Vec<BlockMeta>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct StageBlocksSnapshot {
+    expected_blocks: BlockCursor,
+    expected_staged_height: u64,
+    expected_reorg_epoch: u64,
+    blk_active_segment: u32,
+    blk_active_sectors: u32,
+    undo_active_segment: u32,
+    undo_active_sectors: u32,
+    next_tx_num: u64,
+    next_out_num: u64,
+    segment_sectors_max: u32,
+    storage: Box<dyn Storage>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct PreparedStagedBlocks {
+    expected_blocks: BlockCursor,
+    expected_staged_height: u64,
+    expected_reorg_epoch: u64,
+    blk_active_segment: u32,
+    blk_active_sectors: u32,
+    undo_active_segment: u32,
+    undo_active_sectors: u32,
+    next_tx_num: u64,
+    next_out_num: u64,
+    appended_metas: Vec<BlockMeta>,
+    touched_blk_segments: Vec<u32>,
+    touched_undo_segments: Vec<u32>,
+    sealed_blk_bytes: Vec<u64>,
+    sealed_undo_bytes: Vec<u64>,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct StagedBlocksPrepareSnapshot {
+    network: crate::chainparams::Network,
+    expected_blocks: BlockCursor,
+    reorg_epoch: u64,
+    staged_height: u64,
+    header_count: u64,
+    staged_blk_active_segment: u32,
+    staged_blk_active_sectors: u32,
+    staged_undo_active_segment: u32,
+    staged_undo_active_sectors: u32,
+    staged_next_tx_num: u64,
+    staged_next_out_num: u64,
+    touched_blk_segments: Vec<u32>,
+    touched_undo_segments: Vec<u32>,
+    block_meta_tail: Vec<BlockMeta>,
+    staged_metas: Vec<BlockMeta>,
+}
+
+#[must_use]
+pub(crate) struct StagedBlocksPreparePlan {
+    pub(crate) snapshot: StagedBlocksPrepareSnapshot,
+    pub(crate) storage: Box<dyn Storage>,
 }
 
 #[derive(Clone, Debug)]
@@ -9031,7 +9459,10 @@ impl HeaderStore {
         Ok(())
     }
 
-    pub(crate) fn stage_blocks(&mut self, records: &[BlockRecord<'_>]) -> Result<(), StorageError> {
+    fn validate_stage_blocks_preconditions(
+        &self,
+        records: &[BlockRecord<'_>],
+    ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
         assert!(!records.is_empty());
         const { assert!(usize::BITS <= u64::BITS) };
@@ -9054,144 +9485,114 @@ impl HeaderStore {
                 })
                 .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
         );
+        Ok(())
+    }
 
-        let mut blk_segment = self.staged.blk_active_segment;
-        let mut blk_sectors_used = self.staged.blk_active_sectors;
-        let mut undo_segment = self.staged.undo_active_segment;
-        let mut undo_sectors_used = self.staged.undo_active_sectors;
-        let mut next_tx_num = self.staged.next_tx_num;
-        let mut next_out_num = self.staged.next_out_num;
+    pub(crate) fn begin_stage_blocks(
+        &self,
+        records: &[BlockRecord<'_>],
+    ) -> Result<Option<StageBlocksSnapshot>, StorageError> {
+        self.validate_stage_blocks_preconditions(records)?;
+        let Some(storage) = self.storage.block_storage() else {
+            return Ok(None);
+        };
+        const { assert!(usize::BITS <= u64::BITS) };
+        Ok(Some(StageBlocksSnapshot {
+            expected_blocks: self.blocks,
+            expected_staged_height: self.staged_blocks_height() as u64,
+            expected_reorg_epoch: self.reorg_epoch,
+            blk_active_segment: self.staged.blk_active_segment,
+            blk_active_sectors: self.staged.blk_active_sectors,
+            undo_active_segment: self.staged.undo_active_segment,
+            undo_active_sectors: self.staged.undo_active_sectors,
+            next_tx_num: self.staged.next_tx_num,
+            next_out_num: self.staged.next_out_num,
+            segment_sectors_max: self.segment_sectors_max,
+            storage,
+        }))
+    }
 
-        let mut touched_blk_segments = Vec::new();
-        let mut touched_undo_segments = Vec::new();
-        let mut sealed_blk_bytes = Vec::new();
-        let mut sealed_undo_bytes = Vec::new();
-        let mut appended_metas = Vec::with_capacity(records.len());
+    pub(crate) fn prepare_stage_blocks(
+        mut snapshot: StageBlocksSnapshot,
+        records: &[BlockRecord<'_>],
+    ) -> Result<PreparedStagedBlocks, StorageError> {
+        prepare_stage_blocks_on_storage(
+            snapshot.storage.as_mut(),
+            snapshot.expected_blocks,
+            snapshot.expected_staged_height,
+            snapshot.expected_reorg_epoch,
+            snapshot.blk_active_segment,
+            snapshot.blk_active_sectors,
+            snapshot.undo_active_segment,
+            snapshot.undo_active_sectors,
+            snapshot.next_tx_num,
+            snapshot.next_out_num,
+            snapshot.segment_sectors_max,
+            records,
+        )
+    }
 
-        for record in records {
-            let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
-                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
-                return Err(StorageError::from_io(
-                    FileId::BlockSegment(blk_segment),
-                    Operation::Write,
-                    &io,
-                ));
-            };
-            let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
-                let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
-                return Err(StorageError::from_io(
-                    FileId::UndoSegment(undo_segment),
-                    Operation::Write,
-                    &io,
-                ));
-            };
-            assert!(blk_len >= BLOCK_RAW_SIZE_MIN);
-            assert!(blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
-            assert!(undo_len >= UNDO_RAW_SIZE_MIN);
-            assert!(undo_len as usize <= UNDO_RAW_SIZE_MAX);
-            assert!(record.tx_count >= 1);
-            assert!(record.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
-            assert!(record.out_count >= 1);
-            assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-
-            let blk_sector_count = sectors_for_bytes(blk_len);
-            let sealed_blk_len;
-            (blk_segment, blk_sectors_used, sealed_blk_len) = next_segment_slot_with_sealed_bytes(
-                self.storage.as_ref(),
-                SegmentKind::Block,
-                blk_segment,
-                blk_sectors_used,
-                blk_sector_count,
-                self.segment_sectors_max,
-            )?;
-            if let Some(sealed_len) = sealed_blk_len {
-                sealed_blk_bytes.push(sealed_len);
-            }
-            let blk_start = blk_sectors_used;
-            self.storage.write_padded_bytes(
-                FileId::BlockSegment(blk_segment),
-                u64::from(blk_start),
-                record.raw_block,
-            )?;
-            if touched_blk_segments.last() != Some(&blk_segment) {
-                touched_blk_segments.push(blk_segment);
-            }
-            blk_sectors_used = blk_sectors_used
-                .checked_add(blk_sector_count)
-                .expect("block segment sectors fit in u32");
-
-            let undo_sector_count = sectors_for_bytes(undo_len);
-            let sealed_undo_len;
-            (undo_segment, undo_sectors_used, sealed_undo_len) =
-                next_segment_slot_with_sealed_bytes(
-                    self.storage.as_ref(),
-                    SegmentKind::Undo,
-                    undo_segment,
-                    undo_sectors_used,
-                    undo_sector_count,
-                    self.segment_sectors_max,
-                )?;
-            if let Some(sealed_len) = sealed_undo_len {
-                sealed_undo_bytes.push(sealed_len);
-            }
-            let undo_start = undo_sectors_used;
-            self.storage.write_padded_bytes(
-                FileId::UndoSegment(undo_segment),
-                u64::from(undo_start),
-                record.raw_undo,
-            )?;
-            if touched_undo_segments.last() != Some(&undo_segment) {
-                touched_undo_segments.push(undo_segment);
-            }
-            undo_sectors_used = undo_sectors_used
-                .checked_add(undo_sector_count)
-                .expect("undo segment sectors fit in u32");
-
-            appended_metas.push(BlockMeta {
-                blk_segment,
-                blk_sector: blk_start,
-                blk_len,
-                undo_segment,
-                undo_sector: undo_start,
-                undo_len,
-                first_tx_num: next_tx_num,
-                tx_count: record.tx_count,
-                out_count: record.out_count,
-                first_out_num: next_out_num,
-                blk_digest: sha256_bytes(record.raw_block),
-                undo_digest: sha256_bytes(record.raw_undo),
-            });
-            next_tx_num = next_tx_num
-                .checked_add(u64::from(record.tx_count))
-                .expect("transaction count fits in u64");
-            next_out_num = next_out_num
-                .checked_add(u64::from(record.out_count))
-                .expect("output count fits in u64");
-            assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        }
-
-        self.staged.blk_active_segment = blk_segment;
-        self.staged.blk_active_sectors = blk_sectors_used;
-        self.staged.undo_active_segment = undo_segment;
-        self.staged.undo_active_sectors = undo_sectors_used;
-        self.staged.next_tx_num = next_tx_num;
-        self.staged.next_out_num = next_out_num;
-        self.staged.metas.extend_from_slice(&appended_metas);
-        self.staged.blk_sealed_bytes.extend(&sealed_blk_bytes);
-        self.staged.undo_sealed_bytes.extend(&sealed_undo_bytes);
+    pub(crate) fn commit_staged_blocks(
+        &mut self,
+        prepared: PreparedStagedBlocks,
+    ) -> Result<(), StorageError> {
+        self.ensure_healthy()?;
+        const { assert!(usize::BITS <= u64::BITS) };
+        assert_eq!(self.blocks, prepared.expected_blocks);
+        assert_eq!(
+            self.staged_blocks_height() as u64,
+            prepared.expected_staged_height
+        );
+        assert_eq!(self.reorg_epoch, prepared.expected_reorg_epoch);
+        self.staged.blk_active_segment = prepared.blk_active_segment;
+        self.staged.blk_active_sectors = prepared.blk_active_sectors;
+        self.staged.undo_active_segment = prepared.undo_active_segment;
+        self.staged.undo_active_sectors = prepared.undo_active_sectors;
+        self.staged.next_tx_num = prepared.next_tx_num;
+        self.staged.next_out_num = prepared.next_out_num;
+        self.staged
+            .metas
+            .extend_from_slice(&prepared.appended_metas);
+        self.staged
+            .blk_sealed_bytes
+            .extend(&prepared.sealed_blk_bytes);
+        self.staged
+            .undo_sealed_bytes
+            .extend(&prepared.sealed_undo_bytes);
         self.staged.assert_invariants();
-        for segment in touched_blk_segments {
+        for segment in prepared.touched_blk_segments {
             if self.staged.touched_blk_segments.last() != Some(&segment) {
                 self.staged.touched_blk_segments.push(segment);
             }
         }
-        for segment in touched_undo_segments {
+        for segment in prepared.touched_undo_segments {
             if self.staged.touched_undo_segments.last() != Some(&segment) {
                 self.staged.touched_undo_segments.push(segment);
             }
         }
         self.refresh_cached_size_on_disk();
         Ok(())
+    }
+
+    pub(crate) fn stage_blocks(&mut self, records: &[BlockRecord<'_>]) -> Result<(), StorageError> {
+        self.validate_stage_blocks_preconditions(records)?;
+        const { assert!(usize::BITS <= u64::BITS) };
+        let expected_staged_height = self.staged_blocks_height() as u64;
+        let prepared = prepare_stage_blocks_on_storage(
+            self.storage.as_mut(),
+            self.blocks,
+            expected_staged_height,
+            self.reorg_epoch,
+            self.staged.blk_active_segment,
+            self.staged.blk_active_sectors,
+            self.staged.undo_active_segment,
+            self.staged.undo_active_sectors,
+            self.staged.next_tx_num,
+            self.staged.next_out_num,
+            self.segment_sectors_max,
+            records,
+        )?;
+        self.commit_staged_blocks(prepared)
     }
 
     pub(crate) fn is_commit_in_flight(&self) -> bool {
@@ -9205,6 +9606,11 @@ impl HeaderStore {
 
     pub(crate) fn reorg_epoch(&self) -> u64 {
         self.reorg_epoch
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sequence_value(&self) -> u64 {
+        self.sequence.get()
     }
 
     pub(crate) fn filter_read_epoch(&self) -> FilterReadEpoch {
@@ -9262,51 +9668,92 @@ impl HeaderStore {
         self.refresh_cached_size_on_disk();
     }
 
-    pub(crate) fn prepare_staged_blocks_for_commit(
-        &mut self,
-    ) -> Result<PreparedBlocksCommit, StorageError> {
-        self.ensure_healthy()?;
-        let staged_blk_segments = self.staged.touched_blk_segments.clone();
-        let staged_undo_segments = self.staged.touched_undo_segments.clone();
-        for segment in staged_blk_segments {
-            self.storage.sync(FileId::BlockSegment(segment))?;
+    fn staged_blocks_prepare_snapshot(&self) -> StagedBlocksPrepareSnapshot {
+        const { assert!(usize::BITS <= u64::BITS) };
+        StagedBlocksPrepareSnapshot {
+            network: self.network,
+            expected_blocks: self.blocks,
+            reorg_epoch: self.reorg_epoch,
+            staged_height: self.staged_blocks_height() as u64,
+            header_count: self.header_count,
+            staged_blk_active_segment: self.staged.blk_active_segment,
+            staged_blk_active_sectors: self.staged.blk_active_sectors,
+            staged_undo_active_segment: self.staged.undo_active_segment,
+            staged_undo_active_sectors: self.staged.undo_active_sectors,
+            staged_next_tx_num: self.staged.next_tx_num,
+            staged_next_out_num: self.staged.next_out_num,
+            touched_blk_segments: self.staged.touched_blk_segments.clone(),
+            touched_undo_segments: self.staged.touched_undo_segments.clone(),
+            block_meta_tail: self.block_meta_tail.clone(),
+            staged_metas: self.staged.metas.clone(),
         }
-        for segment in staged_undo_segments {
-            self.storage.sync(FileId::UndoSegment(segment))?;
+    }
+
+    pub(crate) fn begin_prepare_staged_blocks_for_commit(
+        &self,
+    ) -> Result<Option<Box<StagedBlocksPreparePlan>>, StorageError> {
+        self.ensure_healthy()?;
+        let Some(storage) = self.storage.block_storage() else {
+            return Ok(None);
+        };
+        Ok(Some(Box::new(StagedBlocksPreparePlan {
+            snapshot: self.staged_blocks_prepare_snapshot(),
+            storage,
+        })))
+    }
+
+    pub(crate) fn prepare_staged_blocks_with_storage(
+        snapshot: StagedBlocksPrepareSnapshot,
+        storage: &mut dyn Storage,
+    ) -> Result<PreparedBlocksCommit, StorageError> {
+        for segment in snapshot.touched_blk_segments {
+            storage.sync(FileId::BlockSegment(segment))?;
+        }
+        for segment in snapshot.touched_undo_segments {
+            storage.sync(FileId::UndoSegment(segment))?;
         }
 
         let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
-            self.storage.as_mut(),
+            storage,
             FileId::BlockMeta,
-            self.blocks.meta_full_sectors,
-            self.blocks.meta_last_digest,
-            &self.block_meta_tail,
-            &self.staged.metas,
+            snapshot.expected_blocks.meta_full_sectors,
+            snapshot.expected_blocks.meta_last_digest,
+            &snapshot.block_meta_tail,
+            &snapshot.staged_metas,
             |sector_index, prev_digest, rows| {
-                encode_chained_rows(self.network, sector_index, prev_digest, rows)
+                encode_chained_rows(snapshot.network, sector_index, prev_digest, rows)
             },
         )?;
 
-        let new_blocks_height = self.staged_blocks_height() as u64;
-        assert!(new_blocks_height < self.header_count);
+        let new_blocks_height = snapshot.staged_height;
+        assert!(new_blocks_height < snapshot.header_count);
         let new_blocks = BlockCursor {
             height: new_blocks_height,
-            blk_active_segment: self.staged.blk_active_segment,
-            blk_active_sectors: self.staged.blk_active_sectors,
-            undo_active_segment: self.staged.undo_active_segment,
-            undo_active_sectors: self.staged.undo_active_sectors,
+            blk_active_segment: snapshot.staged_blk_active_segment,
+            blk_active_sectors: snapshot.staged_blk_active_sectors,
+            undo_active_segment: snapshot.staged_undo_active_segment,
+            undo_active_sectors: snapshot.staged_undo_active_sectors,
             meta_full_sectors: flushed_meta.new_full_sectors,
             meta_last_digest: flushed_meta.last_digest,
-            next_tx_num: self.staged.next_tx_num,
-            next_out_num: self.staged.next_out_num,
+            next_tx_num: snapshot.staged_next_tx_num,
+            next_out_num: snapshot.staged_next_out_num,
         };
         Ok(PreparedBlocksCommit {
-            base_sequence: self.sequence,
+            expected_blocks: snapshot.expected_blocks,
             staged_height: new_blocks_height,
+            reorg_epoch: snapshot.reorg_epoch,
             new_blocks,
             new_meta_digests: flushed_meta.new_digests,
             new_meta_tail: flushed_meta.new_tail,
         })
+    }
+
+    pub(crate) fn prepare_staged_blocks_for_commit(
+        &mut self,
+    ) -> Result<PreparedBlocksCommit, StorageError> {
+        self.ensure_healthy()?;
+        let snapshot = self.staged_blocks_prepare_snapshot();
+        Self::prepare_staged_blocks_with_storage(snapshot, self.storage.as_mut())
     }
 
     pub(crate) fn commit_prepared_blocks_and_utxo(
@@ -9316,15 +9763,17 @@ impl HeaderStore {
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
         let PreparedBlocksCommit {
-            base_sequence,
+            expected_blocks,
             staged_height,
+            reorg_epoch,
             new_blocks,
             new_meta_digests,
             new_meta_tail,
         } = prepared;
         const { assert!(usize::BITS <= u64::BITS) };
-        assert_eq!(base_sequence, self.sequence);
+        assert_eq!(expected_blocks, self.blocks);
         assert_eq!(staged_height, self.staged_blocks_height() as u64);
+        assert_eq!(reorg_epoch, self.reorg_epoch);
         assert_eq!(
             (self.block_meta_sector_digests.len() as u64) + (new_meta_digests.len() as u64),
             new_blocks.meta_full_sectors
@@ -12453,6 +12902,146 @@ fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_stage_blocks_on_storage(
+    storage: &mut dyn Storage,
+    expected_blocks: BlockCursor,
+    expected_staged_height: u64,
+    expected_reorg_epoch: u64,
+    mut blk_segment: u32,
+    mut blk_sectors_used: u32,
+    mut undo_segment: u32,
+    mut undo_sectors_used: u32,
+    mut next_tx_num: u64,
+    mut next_out_num: u64,
+    segment_sectors_max: u32,
+    records: &[BlockRecord<'_>],
+) -> Result<PreparedStagedBlocks, StorageError> {
+    let mut touched_blk_segments = Vec::new();
+    let mut touched_undo_segments = Vec::new();
+    let mut sealed_blk_bytes = Vec::new();
+    let mut sealed_undo_bytes = Vec::new();
+    let mut appended_metas = Vec::with_capacity(records.len());
+
+    for record in records {
+        let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
+            let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            return Err(StorageError::from_io(
+                FileId::BlockSegment(blk_segment),
+                Operation::Write,
+                &io,
+            ));
+        };
+        let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
+            let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+            return Err(StorageError::from_io(
+                FileId::UndoSegment(undo_segment),
+                Operation::Write,
+                &io,
+            ));
+        };
+        assert!(blk_len >= BLOCK_RAW_SIZE_MIN);
+        assert!(blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
+        assert!(undo_len >= UNDO_RAW_SIZE_MIN);
+        assert!(undo_len as usize <= UNDO_RAW_SIZE_MAX);
+        assert!(record.tx_count >= 1);
+        assert!(record.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+        assert!(record.out_count >= 1);
+        assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+
+        let blk_sector_count = sectors_for_bytes(blk_len);
+        let sealed_blk_len;
+        (blk_segment, blk_sectors_used, sealed_blk_len) = next_segment_slot_with_sealed_bytes(
+            storage,
+            SegmentKind::Block,
+            blk_segment,
+            blk_sectors_used,
+            blk_sector_count,
+            segment_sectors_max,
+        )?;
+        if let Some(sealed_len) = sealed_blk_len {
+            sealed_blk_bytes.push(sealed_len);
+        }
+        let blk_start = blk_sectors_used;
+        storage.write_padded_bytes(
+            FileId::BlockSegment(blk_segment),
+            u64::from(blk_start),
+            record.raw_block,
+        )?;
+        if touched_blk_segments.last() != Some(&blk_segment) {
+            touched_blk_segments.push(blk_segment);
+        }
+        blk_sectors_used = blk_sectors_used
+            .checked_add(blk_sector_count)
+            .unwrap_or_else(|| panic!("block segment sectors fit in u32"));
+
+        let undo_sector_count = sectors_for_bytes(undo_len);
+        let sealed_undo_len;
+        (undo_segment, undo_sectors_used, sealed_undo_len) = next_segment_slot_with_sealed_bytes(
+            storage,
+            SegmentKind::Undo,
+            undo_segment,
+            undo_sectors_used,
+            undo_sector_count,
+            segment_sectors_max,
+        )?;
+        if let Some(sealed_len) = sealed_undo_len {
+            sealed_undo_bytes.push(sealed_len);
+        }
+        let undo_start = undo_sectors_used;
+        storage.write_padded_bytes(
+            FileId::UndoSegment(undo_segment),
+            u64::from(undo_start),
+            record.raw_undo,
+        )?;
+        if touched_undo_segments.last() != Some(&undo_segment) {
+            touched_undo_segments.push(undo_segment);
+        }
+        undo_sectors_used = undo_sectors_used
+            .checked_add(undo_sector_count)
+            .unwrap_or_else(|| panic!("undo segment sectors fit in u32"));
+
+        appended_metas.push(BlockMeta {
+            blk_segment,
+            blk_sector: blk_start,
+            blk_len,
+            undo_segment,
+            undo_sector: undo_start,
+            undo_len,
+            first_tx_num: next_tx_num,
+            tx_count: record.tx_count,
+            out_count: record.out_count,
+            first_out_num: next_out_num,
+            blk_digest: sha256_bytes(record.raw_block),
+            undo_digest: sha256_bytes(record.raw_undo),
+        });
+        next_tx_num = next_tx_num
+            .checked_add(u64::from(record.tx_count))
+            .unwrap_or_else(|| panic!("transaction count fits in u64"));
+        next_out_num = next_out_num
+            .checked_add(u64::from(record.out_count))
+            .unwrap_or_else(|| panic!("output count fits in u64"));
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+    }
+
+    Ok(PreparedStagedBlocks {
+        expected_blocks,
+        expected_staged_height,
+        expected_reorg_epoch,
+        blk_active_segment: blk_segment,
+        blk_active_sectors: blk_sectors_used,
+        undo_active_segment: undo_segment,
+        undo_active_sectors: undo_sectors_used,
+        next_tx_num,
+        next_out_num,
+        appended_metas,
+        touched_blk_segments,
+        touched_undo_segments,
+        sealed_blk_bytes,
+        sealed_undo_bytes,
+    })
+}
+
 fn next_segment_slot_with_sealed_bytes(
     storage: &dyn Storage,
     kind: SegmentKind,
@@ -13473,6 +14062,66 @@ pub(crate) mod test_support {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct SharedSimBlockStorage(SharedSimStorage);
+
+    impl Storage for SharedSimBlockStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            data: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            assert!(file.is_block_storage_file());
+            self.0.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            _kind: super::SegmentKind,
+            _max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            panic!("remove_segments_above is not used by off-lock block staging or checkpoint");
+        }
+
+        fn block_sector_reader(&self) -> super::BlockSectorReader {
+            self.0.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.0.index_sector_reader()
+        }
+    }
+
     impl Storage for SharedSimStorage {
         fn sector_reader(
             &self,
@@ -13494,6 +14143,10 @@ pub(crate) mod test_support {
 
         fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
             Some(Box::new(SharedSimUtxoGridStorage(self.clone())))
+        }
+
+        fn block_storage(&self) -> Option<Box<dyn Storage>> {
+            Some(Box::new(SharedSimBlockStorage(self.clone())))
         }
 
         fn read_sectors(
@@ -17942,42 +18595,37 @@ mod tests {
             let sector = super::Sector::ZERO;
 
             assert!(
-                !super::flush_dirty_segment(
-                    storage.active_block.as_mut(),
-                    super::SegmentKind::Block
-                )
-                .unwrap()
+                !storage
+                    .block_files
+                    .flush_dirty_segment(super::SegmentKind::Block)
+                    .unwrap()
             );
             storage
                 .write_sectors(super::FileId::BlockSegment(0), 0, &[sector])
                 .unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((0, super::SegmentSyncState::Dirty))
             );
             assert!(
-                super::flush_dirty_segment(
-                    storage.active_block.as_mut(),
-                    super::SegmentKind::Block
-                )
-                .unwrap()
+                storage
+                    .block_files
+                    .flush_dirty_segment(super::SegmentKind::Block)
+                    .unwrap()
             );
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((0, super::SegmentSyncState::Clean))
             );
             assert!(
-                !super::flush_dirty_segment(
-                    storage.active_block.as_mut(),
-                    super::SegmentKind::Block
-                )
-                .unwrap()
+                !storage
+                    .block_files
+                    .flush_dirty_segment(super::SegmentKind::Block)
+                    .unwrap()
             );
 
             storage
@@ -17985,9 +18633,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((0, super::SegmentSyncState::Dirty))
             );
             storage
@@ -17995,25 +18642,22 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((1, super::SegmentSyncState::Dirty))
             );
             storage.sync(super::FileId::BlockSegment(0)).unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((1, super::SegmentSyncState::Dirty))
             );
             storage.sync(super::FileId::BlockSegment(1)).unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((1, super::SegmentSyncState::Clean))
             );
             storage
@@ -18021,9 +18665,8 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 storage
-                    .active_block
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block),
                 Some((1, super::SegmentSyncState::Dirty))
             );
 
@@ -18036,28 +18679,36 @@ mod tests {
             storage.sync(super::FileId::UndoSegment(0)).unwrap();
             assert_eq!(
                 storage
-                    .active_undo
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Undo),
                 Some((1, super::SegmentSyncState::Dirty))
             );
             storage.sync(super::FileId::UndoSegment(1)).unwrap();
             assert_eq!(
                 storage
-                    .active_undo
-                    .as_ref()
-                    .map(|a| (a.segment, a.sync_state)),
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Undo),
                 Some((1, super::SegmentSyncState::Clean))
             );
 
             storage
                 .remove_segments_above(super::SegmentKind::Block, 0)
                 .unwrap();
-            assert!(storage.active_block.is_none());
+            assert!(
+                storage
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Block)
+                    .is_none()
+            );
             storage
                 .remove_segments_above(super::SegmentKind::Undo, 0)
                 .unwrap();
-            assert!(storage.active_undo.is_none());
+            assert!(
+                storage
+                    .block_files
+                    .active_segment_state(super::SegmentKind::Undo)
+                    .is_none()
+            );
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -28123,6 +28774,138 @@ mod tests {
 
         drop(grid_storage);
         drop(reader);
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_storage_block_storage_shares_handles_and_invalidates_read_cache() {
+        use super::Storage as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-storage-posix-block-storage-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut storage = super::PosixStorage::open(&dir).unwrap();
+        let mut block_storage = storage.block_storage().unwrap();
+        assert!(block_storage.io_scratch().is_some());
+
+        let blk_payload = vec![0x33u8; super::SECTOR_SIZE + 96];
+        block_storage
+            .write_padded_bytes(super::FileId::BlockSegment(0), 0, &blk_payload)
+            .unwrap();
+        assert_eq!(
+            storage
+                .block_files
+                .active_segment_state(super::SegmentKind::Block),
+            Some((0, super::SegmentSyncState::Dirty))
+        );
+        assert_eq!(
+            block_storage
+                .file_bytes(super::FileId::BlockSegment(0))
+                .unwrap(),
+            2 * super::SECTOR_SIZE as u64
+        );
+        block_storage.sync(super::FileId::BlockSegment(0)).unwrap();
+        assert_eq!(
+            storage
+                .block_files
+                .active_segment_state(super::SegmentKind::Block),
+            Some((0, super::SegmentSyncState::Clean))
+        );
+
+        let seg1_sector = super::Sector([0x44u8; super::SECTOR_SIZE]);
+        block_storage
+            .write_sectors(super::FileId::BlockSegment(1), 0, &[seg1_sector])
+            .unwrap();
+        assert_eq!(
+            storage
+                .block_files
+                .active_segment_state(super::SegmentKind::Block),
+            Some((1, super::SegmentSyncState::Dirty))
+        );
+
+        let mut read_seg0 = [super::Sector::ZERO; 1];
+        storage
+            .read_sectors(super::FileId::BlockSegment(0), 0, &mut read_seg0)
+            .unwrap();
+        assert_eq!(read_seg0[0].as_bytes(), &[0x33u8; super::SECTOR_SIZE]);
+        assert!(
+            storage.lock_cached_read_segments()[super::SegmentKind::Block.index()]
+                .as_ref()
+                .is_some_and(|cached| cached.segment == 0)
+        );
+
+        let updated_seg0 = super::Sector([0x55u8; super::SECTOR_SIZE]);
+        block_storage
+            .write_sectors(super::FileId::BlockSegment(0), 0, &[updated_seg0])
+            .unwrap();
+        assert!(storage.lock_cached_read_segments()[super::SegmentKind::Block.index()].is_none());
+        storage
+            .read_sectors(super::FileId::BlockSegment(0), 0, &mut read_seg0)
+            .unwrap();
+        assert_eq!(read_seg0[0].as_bytes(), &[0x55u8; super::SECTOR_SIZE]);
+
+        let undo_sector = super::Sector([0x66u8; super::SECTOR_SIZE]);
+        block_storage
+            .write_sectors(super::FileId::UndoSegment(0), 0, &[undo_sector])
+            .unwrap();
+        block_storage.sync(super::FileId::UndoSegment(0)).unwrap();
+        let mut undo_out = [super::Sector::ZERO; 1];
+        block_storage
+            .read_sectors(super::FileId::UndoSegment(0), 0, &mut undo_out)
+            .unwrap();
+        assert_eq!(undo_out[0].as_bytes(), &[0x66u8; super::SECTOR_SIZE]);
+
+        let meta_sector = super::Sector([0x77u8; super::SECTOR_SIZE]);
+        block_storage
+            .write_sectors(super::FileId::BlockMeta, 0, &[meta_sector])
+            .unwrap();
+        block_storage.sync(super::FileId::BlockMeta).unwrap();
+        let mut meta_out = [super::Sector::ZERO; 1];
+        storage
+            .read_sectors(super::FileId::BlockMeta, 0, &mut meta_out)
+            .unwrap();
+        assert_eq!(meta_out[0].as_bytes(), &[0x77u8; super::SECTOR_SIZE]);
+        assert_eq!(
+            block_storage.file_bytes(super::FileId::BlockMeta).unwrap(),
+            super::SECTOR_SIZE as u64
+        );
+
+        let mut aligned = super::AlignedSectorBuf::new(2);
+        aligned.as_bytes_mut().fill(0x88);
+        block_storage
+            .write_aligned_bytes(super::FileId::UtxoGrid, 0, &aligned)
+            .unwrap();
+        block_storage.sync(super::FileId::UtxoGrid).unwrap();
+        let mut aligned_out = super::AlignedSectorBuf::new(2);
+        block_storage
+            .read_aligned_bytes(super::FileId::UtxoGrid, 0, aligned_out.read_buffer(2))
+            .unwrap();
+        assert_eq!(aligned_out.as_bytes(), &[0x88u8; 2 * super::SECTOR_SIZE]);
+        block_storage
+            .truncate_sectors(super::FileId::UtxoGrid, 1)
+            .unwrap();
+        assert_eq!(
+            block_storage.file_bytes(super::FileId::UtxoGrid).unwrap(),
+            super::SECTOR_SIZE as u64
+        );
+
+        block_storage
+            .write_sectors(super::FileId::BlockSegment(2), 0, &[seg1_sector])
+            .unwrap();
+        storage
+            .remove_segments_above(super::SegmentKind::Block, 0)
+            .unwrap();
+        assert!(
+            storage
+                .block_files
+                .active_segment_state(super::SegmentKind::Block)
+                .is_none()
+        );
+
+        drop(block_storage);
         drop(storage);
         let _ = std::fs::remove_dir_all(&dir);
     }
