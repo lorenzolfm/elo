@@ -632,13 +632,29 @@ pub(crate) fn next_op<'a>(script: &mut &'a [u8]) -> Option<(u8, &'a [u8])> {
     Some((opcode, data))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Redeem {
     Bare,
     #[cfg(test)]
     P2sh,
     P2shAndWitness,
     P2shWitnessAndTaproot,
+}
+
+impl Redeem {
+    const fn rank(self) -> u8 {
+        match self {
+            Redeem::Bare => 0,
+            #[cfg(test)]
+            Redeem::P2sh => 1,
+            Redeem::P2shAndWitness => 2,
+            Redeem::P2shWitnessAndTaproot => 3,
+        }
+    }
+
+    const fn contains(self, other: Redeem) -> bool {
+        self.rank() >= other.rank()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -795,12 +811,26 @@ impl ScriptFlags {
         policy: PolicyFlags::STANDARD,
     };
 
-    pub(crate) fn contains(self, other: ScriptFlags) -> bool {
-        self.redeem >= other.redeem
-            && self.eval.contains(other.eval)
-            && self.policy.contains(other.policy)
+    pub(crate) const fn contains(self, other: ScriptFlags) -> bool {
+        let ScriptFlags {
+            redeem,
+            eval,
+            policy,
+        } = other;
+        self.redeem.contains(redeem) && self.eval.contains(eval) && self.policy.contains(policy)
     }
 }
+
+const _: () = assert!(ScriptFlags::STANDARD.contains(ScriptFlags::STANDARD));
+const _: () = assert!(ScriptFlags::STANDARD.contains(ScriptFlags::consensus(
+    Redeem::P2shWitnessAndTaproot,
+    EvalFlags {
+        dersig: true,
+        nulldummy: true,
+        checklocktimeverify: true,
+        checksequenceverify: true,
+    },
+)));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NumEncoding {

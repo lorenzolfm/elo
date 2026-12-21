@@ -32,7 +32,12 @@ const SPEND_BYTES: usize = TREE_SPREAD * size_of::<(crate::transaction::OutPoint
 
 const CHECKED_ARC_BYTES: usize = allocation_bytes(
     crate::transaction::ARC_HEADER_BYTES
-        + size_of::<crate::transaction::CheckedRegularTransaction>(),
+        + size_of::<[crate::transaction::CheckedRegularTransaction; 1]>(),
+);
+
+const _: () = assert!(
+    crate::transaction::ARC_HEADER_BYTES
+        .is_multiple_of(align_of::<[crate::transaction::CheckedRegularTransaction; 1]>())
 );
 
 const _: () = assert!(POST_CHANGE_COST == 375_000);
