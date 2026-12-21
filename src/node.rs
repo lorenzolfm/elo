@@ -2626,6 +2626,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    fn apply_peer_reorgs(&mut self, reorgs: Vec<(usize, usize)>) -> Option<usize> {
+        assert!(self.in_flight_connect.is_none());
+        let mut lowest_fork = None;
+        for (fork_height, connected_height) in reorgs {
+            self.downloader.reorg(fork_height, connected_height);
+            self.synced_connected_height = connected_height;
+            self.window_positions
+                .retain(|&height, _| height <= fork_height);
+            lowest_fork =
+                Some(lowest_fork.map_or(fork_height, |previous: usize| previous.min(fork_height)));
+        }
+        lowest_fork
+    }
+
     async fn execute_chain_peer_message(
         &mut self,
         sync: PeerSync,
@@ -2660,14 +2674,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .await
                 {
                     Ok((reorgs, result)) => {
-                        for (fork_height, connected_height) in reorgs {
-                            self.downloader.reorg(fork_height, connected_height);
-                            self.synced_connected_height = connected_height;
-                            self.window_positions.retain(|&h, _| h <= fork_height);
-                            *reorg_fork_height = Some(
-                                reorg_fork_height.map_or(fork_height, |prev| prev.min(fork_height)),
-                            );
-                        }
+                        *reorg_fork_height = self.apply_peer_reorgs(reorgs);
                         result.map_err(crate::net::RunError::from)
                     }
                     Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -2701,14 +2708,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .await
                 {
                     Ok((reorgs, result)) => {
-                        for (fork_height, connected_height) in reorgs {
-                            self.downloader.reorg(fork_height, connected_height);
-                            self.synced_connected_height = connected_height;
-                            self.window_positions.retain(|&h, _| h <= fork_height);
-                            *reorg_fork_height = Some(
-                                reorg_fork_height.map_or(fork_height, |prev| prev.min(fork_height)),
-                            );
-                        }
+                        *reorg_fork_height = self.apply_peer_reorgs(reorgs);
                         result.map_err(crate::net::RunError::from)
                     }
                     Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -11565,13 +11565,24 @@ mod tests {
                 assert_eq!(handle_node.deferred_message_count(syncing_id), queued);
                 assert_eq!(handle_node.deferred_chain_work.len(), 2 + queued);
             }
-            step_handle_node_until(&mut handle_node, deadline, |n| {
-                !n.connected.contains_key(&id_evil3)
-            })
-            .await;
+            assert_eq!(
+                handle_node.deferred_message_count(syncing_id),
+                super::DEFERRED_PEER_MESSAGES_MAX
+            );
+            handle_node
+                .handle_peer_message_with_permit(
+                    syncing_id,
+                    test_message(crate::protocol::HEADERS, &[0]),
+                    None,
+                    &mut on_log,
+                )
+                .await
+                .unwrap();
+            assert!(handle_node.in_flight_connect.is_none());
+            assert!(!handle_node.connected.contains_key(&id_evil3));
             assert!(matches!(
                 &handle_node.connected[&syncing_id].sync,
-                super::PeerSync::Synced(state) if !state.is_synced()
+                super::PeerSync::Synced(state) if state.is_synced()
             ));
             assert!(handle_node.connected[&syncing_id].meta.wake.is_some());
             assert!(handle_node.deferred_chain_work.is_empty());
