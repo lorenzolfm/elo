@@ -124,10 +124,12 @@ impl Transactions {
         std::iter::once(&self.first).chain(&self.rest)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn block_base_size(&self) -> usize {
         transactions_base_size(self.len(), self.iter())
     }
 
+    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         transactions_witness_bytes(self.iter())
     }
@@ -445,6 +447,21 @@ pub(crate) enum RawBlockTransactionError {
     Empty,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BlockSummaryTransactions {
+    pub(crate) coinbase: crate::transaction::Transaction,
+    pub(crate) txids: Vec<bitcoin_hashes::sha256d::Hash>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct BlockSummary {
+    pub(crate) header: BlockHeader,
+    pub(crate) stripped_size: usize,
+    pub(crate) size: usize,
+    pub(crate) weight: usize,
+    pub(crate) transactions: Option<BlockSummaryTransactions>,
+}
+
 fn weight_from_base(base: usize, witness: usize) -> usize {
     assert!(base > BLOCK_HEADER_SIZE);
     assert!(matches!(witness, 0 | 4..));
@@ -478,6 +495,7 @@ impl Block {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode_exact(raw: &[u8]) -> Option<Block> {
         let mut input = raw;
         let block = Block::decode(&mut input).ok()?;
@@ -486,6 +504,60 @@ impl Block {
         }
         assert_eq!(block.size_with_witness(), raw.len());
         Some(block)
+    }
+
+    pub(crate) fn scan_summary(raw: &[u8]) -> Option<BlockSummary> {
+        let mut input = raw;
+        let header = BlockHeader::decode(&mut input).ok()?;
+        let count = crate::serialize::read_compact_size(&mut input).ok()?;
+        let (transactions_base_size, witness_bytes, transactions) = match count.checked_sub(1) {
+            None => {
+                if !input.is_empty() {
+                    return None;
+                }
+                (0, 0, None)
+            }
+            Some(rest_count) => {
+                let first_span = crate::transaction::scan_raw(&mut input).ok()?;
+                let mut transactions_base_size = first_span.size_without_witness();
+                let mut witness_bytes = first_span.witness_bytes();
+                let mut txids = Vec::with_capacity(count.min(BLOCK_TRANSACTIONS_COUNT_MAX));
+                txids.push(first_span.txid());
+                for _ in 0..rest_count {
+                    let span = crate::transaction::scan_raw(&mut input).ok()?;
+                    transactions_base_size += span.size_without_witness();
+                    witness_bytes += span.witness_bytes();
+                    txids.push(span.txid());
+                }
+                if !input.is_empty() {
+                    return None;
+                }
+                let mut coinbase_bytes = first_span.raw();
+                let coinbase =
+                    <crate::transaction::Transaction as Decode>::decode(&mut coinbase_bytes)
+                        .ok()?;
+                assert!(coinbase_bytes.is_empty());
+                assert_eq!(txids.len(), count);
+                (
+                    transactions_base_size,
+                    witness_bytes,
+                    Some(BlockSummaryTransactions { coinbase, txids }),
+                )
+            }
+        };
+        let stripped_size = BLOCK_HEADER_SIZE
+            + crate::serialize::compact_size_length(count)
+            + transactions_base_size;
+        let size = stripped_size + witness_bytes;
+        assert_eq!(size, raw.len());
+        let weight = weight_from_base(stripped_size, witness_bytes);
+        Some(BlockSummary {
+            header,
+            stripped_size,
+            size,
+            weight,
+            transactions,
+        })
     }
 
     pub(crate) fn find_raw_transaction(
@@ -526,18 +598,21 @@ impl Block {
         self.transactions.iter().flat_map(Transactions::iter)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn size_without_witness(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(BLOCK_HEADER_SIZE + 1, Transactions::block_base_size)
     }
 
+    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(0, Transactions::witness_bytes)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn size_with_witness(&self) -> usize {
         let base = self.size_without_witness();
         let witness = self.witness_bytes();
@@ -546,6 +621,7 @@ impl Block {
         size
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn weight(&self) -> usize {
         weight_from_base(self.size_without_witness(), self.witness_bytes())
     }
@@ -951,6 +1027,36 @@ pub(crate) mod fuzz {
             assert_eq!(scan_input, input);
             assert_eq!(span.raw(), &start[..start.len() - input.len()]);
             assert_eq!(span.txid(), transaction.txid());
+            assert_eq!(
+                span.size_without_witness(),
+                transaction.size_without_witness()
+            );
+            assert_eq!(span.witness_bytes(), transaction.witness_bytes());
+        }
+    }
+
+    fn assert_scan_summary_matches_decode_exact(data: &[u8]) {
+        let summary = super::Block::scan_summary(data);
+        let Some(block) = super::Block::decode_exact(data) else {
+            assert_eq!(summary, None);
+            return;
+        };
+        let summary = summary.expect("decode_exact succeeded");
+        assert_eq!(summary.header, block.header);
+        assert_eq!(summary.stripped_size, block.size_without_witness());
+        assert_eq!(summary.size, block.size_with_witness());
+        assert_eq!(summary.weight, block.weight());
+        match (summary.transactions, block.transactions) {
+            (Some(summary_txs), Some(block_txs)) => {
+                assert_eq!(summary_txs.coinbase, block_txs.first);
+                let expected_txids: Vec<_> = block_txs
+                    .iter()
+                    .map(crate::transaction::Transaction::txid)
+                    .collect();
+                assert_eq!(summary_txs.txids, expected_txids);
+            }
+            (None, None) => {}
+            _ => panic!("summary transaction presence disagreed with decode_exact"),
         }
     }
 
@@ -982,6 +1088,7 @@ pub(crate) mod fuzz {
 
     pub fn block(data: &[u8]) {
         assert_raw_scan_matches_decode(data);
+        assert_scan_summary_matches_decode_exact(data);
         assert_find_matches_decode_exact(data);
 
         let mut input = data;
@@ -2179,5 +2286,68 @@ mod tests {
             super::Block::find_raw_transaction(&malformed_second, first_txid),
             Err(super::RawBlockTransactionError::Decode)
         );
+    }
+
+    #[test]
+    fn scan_summary_matches_decode_exact_and_validates_wire_format() {
+        let raw = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = super::Block::decode_exact(&raw).unwrap();
+        let summary = super::Block::scan_summary(&raw).unwrap();
+        assert_eq!(summary.header, block.header);
+        assert_eq!(summary.stripped_size, block.size_without_witness());
+        assert_eq!(summary.size, block.size_with_witness());
+        assert_eq!(summary.weight, block.weight());
+        let block_txs = block.transactions.as_ref().unwrap();
+        let summary_txs = summary.transactions.as_ref().unwrap();
+        assert_eq!(summary_txs.coinbase, block_txs.first);
+        let expected_txids: Vec<_> = block_txs
+            .iter()
+            .map(crate::transaction::Transaction::txid)
+            .collect();
+        assert_eq!(summary_txs.txids, expected_txids);
+
+        let mut empty_block = Vec::new();
+        block.header.encode(&mut empty_block);
+        crate::serialize::write_compact_size(&mut empty_block, 0);
+        let empty_decoded = super::Block::decode_exact(&empty_block).unwrap();
+        let empty_summary = super::Block::scan_summary(&empty_block).unwrap();
+        assert_eq!(empty_summary.header, empty_decoded.header);
+        assert_eq!(
+            empty_summary.stripped_size,
+            empty_decoded.size_without_witness()
+        );
+        assert_eq!(empty_summary.size, empty_decoded.size_with_witness());
+        assert_eq!(empty_summary.weight, empty_decoded.weight());
+        assert_eq!(empty_summary.transactions, None);
+
+        let mut empty_with_trailing = empty_block;
+        empty_with_trailing.push(0x00);
+        assert_eq!(super::Block::scan_summary(&empty_with_trailing), None);
+
+        let mut with_trailing = raw.clone();
+        with_trailing.push(0x00);
+        assert_eq!(super::Block::scan_summary(&with_trailing), None);
+        assert_eq!(super::Block::scan_summary(&raw[..raw.len() - 1]), None);
+        assert_eq!(
+            super::Block::scan_summary(&raw[..super::BLOCK_HEADER_SIZE - 1]),
+            None
+        );
+        assert_eq!(
+            super::Block::scan_summary(&raw[..super::BLOCK_HEADER_SIZE]),
+            None
+        );
+
+        let mut malformed_second = Vec::new();
+        block.header.encode(&mut malformed_second);
+        crate::serialize::write_compact_size(&mut malformed_second, 2);
+        block_txs.first.encode(&mut malformed_second);
+        malformed_second.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
+            0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x01, 0xaa, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert_eq!(super::Block::scan_summary(&malformed_second), None);
     }
 }

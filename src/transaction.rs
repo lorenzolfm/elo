@@ -1948,6 +1948,24 @@ impl<'a> RawTransactionSpan<'a> {
         self.raw
     }
 
+    pub(crate) fn size_without_witness(self) -> usize {
+        assert!(self.raw.len() >= Transaction::SIZE_MIN);
+        let size = match self.transfers {
+            None => self.raw.len(),
+            Some(transfers) => size_of::<u32>() + transfers.len() + size_of::<u32>(),
+        };
+        assert!(size >= Transaction::SIZE_MIN);
+        assert!(size <= self.raw.len());
+        size
+    }
+
+    pub(crate) fn witness_bytes(self) -> usize {
+        let base = self.size_without_witness();
+        let witness = self.raw.len() - base;
+        assert!(matches!(witness, 0 | 4..));
+        witness
+    }
+
     pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
         assert!(self.raw.len() >= Transaction::SIZE_MIN);
         match self.transfers {
@@ -1961,7 +1979,7 @@ impl<'a> RawTransactionSpan<'a> {
                 engine.input(lock_time);
                 assert_eq!(
                     engine.n_bytes_hashed(),
-                    u64::try_from(size_of::<u32>() + transfers.len() + size_of::<u32>())
+                    u64::try_from(self.size_without_witness())
                         .expect("transaction size fits in u64")
                 );
                 bitcoin_hashes::sha256d::Hash::from_engine(engine)
@@ -3510,19 +3528,50 @@ mod tests {
         )
         .unwrap();
 
+        let single_input_legacy = transaction(
+            vec![tx_in(outpoint(5, 2), vec![0x01, 0x51], 0xffff_fffe)],
+            vec![tx_out(15_000, vec![0x51])],
+            12,
+        );
+        let mut single_witness_input = &[0x01_u8, 0x02, 0xca, 0xfe][..];
+        let mut single_witnessed = tx_in(outpoint(6, 0), Vec::new(), 0xffff_fffd);
+        single_witnessed.witness = Decode::decode(&mut single_witness_input).unwrap();
+        assert!(single_witness_input.is_empty());
+        let single_input_segwit = super::Transaction::new(
+            2,
+            vec![single_witnessed],
+            vec![tx_out(25_000, vec![0x00, 0x14, 0x33, 0x44])],
+            345,
+        )
+        .unwrap();
+
         let mut stream = Vec::new();
         let mut expected = Vec::new();
-        for tx in [coinbase, empty, multi_input_legacy, multi_input_segwit] {
+        for tx in [
+            coinbase,
+            empty,
+            single_input_legacy,
+            multi_input_legacy,
+            single_input_segwit,
+            multi_input_segwit,
+        ] {
             let start = stream.len();
             tx.encode(&mut stream);
-            expected.push((start..stream.len(), tx.txid()));
+            expected.push((
+                start..stream.len(),
+                tx.txid(),
+                tx.size_without_witness(),
+                tx.witness_bytes(),
+            ));
         }
 
         let mut cursor = stream.as_slice();
-        for (range, expected_txid) in expected {
+        for (range, expected_txid, expected_base, expected_witness) in expected {
             let span = super::scan_raw(&mut cursor).unwrap();
             assert_eq!(span.raw(), &stream[range]);
             assert_eq!(span.txid(), expected_txid);
+            assert_eq!(span.size_without_witness(), expected_base);
+            assert_eq!(span.witness_bytes(), expected_witness);
         }
         assert!(cursor.is_empty());
     }
