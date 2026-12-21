@@ -54,9 +54,9 @@ const TABLE_ENTRY_ENCODED_SIZE_MIN: usize = OUTPOINT_ENCODED_SIZE + 1;
 
 const COIN_FIXED_ENCODED_SIZE: usize = 18;
 
-const NURSERY_TOMBSTONE_BYTES: usize = 64;
+pub(crate) const NURSERY_TOMBSTONE_BYTES: usize = 64;
 
-const NURSERY_COIN_FIXED_BYTES: usize = 96;
+pub(crate) const NURSERY_COIN_FIXED_BYTES: usize = 96;
 
 const COMPACTION_TABLES_MAX: usize = 64;
 
@@ -4830,129 +4830,213 @@ fn plan_manifest_compaction(
     }
 }
 
+enum PrefetchGroupOutcome {
+    Resolved(Vec<(usize, Option<ForestCoin>)>),
+    Error {
+        candidate_indices: Vec<usize>,
+        error: ForestError,
+    },
+}
+
+struct PrefetchGroupResult {
+    step_rank: usize,
+    outcome: PrefetchGroupOutcome,
+}
+
+struct PrefetchMetadataError {
+    step_rank: usize,
+    candidate_index: usize,
+    error: ForestError,
+}
+
 #[derive(Default)]
 struct PrefetchWorkerOutput {
-    resolved: Vec<(crate::transaction::NonNullOutPoint, Option<ForestCoin>)>,
-    error: Option<(usize, ForestError)>,
+    results: Vec<PrefetchGroupResult>,
 }
 
 #[derive(Clone, Copy)]
-struct UnresolvedPrefetchCandidate {
+struct PrefetchCandidate {
     candidate_index: usize,
     outpoint: crate::transaction::NonNullOutPoint,
     key_hash: u64,
 }
 
 struct PrefetchBlockGroup {
+    step_rank: usize,
     expectation: TableDataBlockExpectation,
     targets: Vec<crate::transaction::NonNullOutPoint>,
-    min_candidate_index: usize,
+    candidate_indices: Vec<usize>,
 }
 
 fn push_prefetch_group_target(
-    group_indices: &mut std::collections::HashMap<crate::grid::BlockPointer, usize>,
+    group_indices: &mut std::collections::HashMap<(usize, crate::grid::BlockPointer), usize>,
     groups: &mut Vec<PrefetchBlockGroup>,
+    step_rank: usize,
     expectation: TableDataBlockExpectation,
-    candidate: UnresolvedPrefetchCandidate,
+    candidate: PrefetchCandidate,
 ) {
-    if let Some(&group_index) = group_indices.get(&expectation.pointer) {
+    if let Some(&group_index) = group_indices.get(&(step_rank, expectation.pointer)) {
         groups[group_index].targets.push(candidate.outpoint);
+        groups[group_index]
+            .candidate_indices
+            .push(candidate.candidate_index);
     } else {
         let group_index = groups.len();
-        group_indices.insert(expectation.pointer, group_index);
+        group_indices.insert((step_rank, expectation.pointer), group_index);
         groups.push(PrefetchBlockGroup {
+            step_rank,
             expectation,
             targets: vec![candidate.outpoint],
-            min_candidate_index: candidate.candidate_index,
+            candidate_indices: vec![candidate.candidate_index],
         });
     }
 }
 
-fn build_prefetch_groups<'a, F>(
-    unresolved: &[UnresolvedPrefetchCandidate],
-    select_table: F,
-) -> (Vec<PrefetchBlockGroup>, Option<(usize, ForestError)>)
-where
-    F: Fn(crate::transaction::NonNullOutPoint) -> Option<&'a TableMeta>,
-{
+fn sort_prefetch_group_targets(group: &mut PrefetchBlockGroup) {
+    assert_eq!(group.targets.len(), group.candidate_indices.len());
+    assert!(!group.targets.is_empty());
+    if group.targets.len() <= 1 {
+        return;
+    }
+    let mut pairs: Vec<(crate::transaction::NonNullOutPoint, usize)> = group
+        .targets
+        .iter()
+        .copied()
+        .zip(group.candidate_indices.iter().copied())
+        .collect();
+    pairs.sort_unstable_by_key(|&(outpoint, _)| outpoint);
+    group.targets.clear();
+    group.candidate_indices.clear();
+    for (outpoint, candidate_index) in pairs {
+        group.targets.push(outpoint);
+        group.candidate_indices.push(candidate_index);
+    }
+}
+
+fn build_manifest_prefetch_groups(
+    manifest: &LevelManifest,
+    candidates: &[PrefetchCandidate],
+) -> (Vec<PrefetchBlockGroup>, Vec<PrefetchMetadataError>) {
     let mut group_indices = std::collections::HashMap::new();
     let mut groups = Vec::new();
-    let mut earliest_error: Option<(usize, ForestError)> = None;
-    for &candidate in unresolved {
-        let Some(table) = select_table(candidate.outpoint) else {
-            continue;
-        };
-        assert!(table.min_key <= candidate.outpoint);
-        assert!(candidate.outpoint <= table.max_key);
-        if !table.filter.contains(candidate.key_hash) {
-            continue;
-        }
-        match resolve_table_data_block_expectation(table, candidate.outpoint) {
-            Ok(Some(expectation)) => {
-                push_prefetch_group_target(&mut group_indices, &mut groups, expectation, candidate);
+    let mut metadata_errors = Vec::new();
+    let l0_len = manifest.levels[0].len();
+
+    for (step_rank, table) in manifest.levels[0].iter().enumerate() {
+        for &candidate in candidates {
+            if !(table.min_key..=table.max_key).contains(&candidate.outpoint) {
+                continue;
             }
-            Ok(None) => {}
-            Err(error) => {
-                earliest_error = Some((candidate.candidate_index, error));
-                break;
+            if !table.filter.contains(candidate.key_hash) {
+                continue;
+            }
+            match resolve_table_data_block_expectation(table, candidate.outpoint) {
+                Ok(Some(expectation)) => {
+                    push_prefetch_group_target(
+                        &mut group_indices,
+                        &mut groups,
+                        step_rank,
+                        expectation,
+                        candidate,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    metadata_errors.push(PrefetchMetadataError {
+                        step_rank,
+                        candidate_index: candidate.candidate_index,
+                        error,
+                    });
+                }
             }
         }
     }
+
+    for (level_offset, level) in manifest.levels[1..].iter().enumerate() {
+        let step_rank = l0_len + level_offset;
+        for &candidate in candidates {
+            let idx = level.partition_point(|table| table.max_key < candidate.outpoint);
+            let Some(table) = level.get(idx) else {
+                continue;
+            };
+            if candidate.outpoint < table.min_key || !table.filter.contains(candidate.key_hash) {
+                continue;
+            }
+            match resolve_table_data_block_expectation(table, candidate.outpoint) {
+                Ok(Some(expectation)) => {
+                    push_prefetch_group_target(
+                        &mut group_indices,
+                        &mut groups,
+                        step_rank,
+                        expectation,
+                        candidate,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    metadata_errors.push(PrefetchMetadataError {
+                        step_rank,
+                        candidate_index: candidate.candidate_index,
+                        error,
+                    });
+                }
+            }
+        }
+    }
+
     for group in &mut groups {
-        group.targets.sort_unstable();
+        sort_prefetch_group_targets(group);
     }
-    (groups, earliest_error)
+
+    (groups, metadata_errors)
 }
 
 fn execute_prefetch_group<G: GridBlockReader>(
     grid: &G,
     group: &PrefetchBlockGroup,
-    local: &mut Vec<(crate::transaction::NonNullOutPoint, Option<ForestCoin>)>,
-) -> Result<(), ForestError> {
-    let lookups =
-        lookup_targets_in_table_data_block_on_grid(grid, group.expectation, &group.targets)?;
-    assert_eq!(lookups.len(), group.targets.len());
-    for (&outpoint, lookup) in group.targets.iter().zip(lookups) {
-        match lookup {
-            OwnedTableLookup::Coin(coin) => local.push((outpoint, Some(coin))),
-            OwnedTableLookup::Tombstone => local.push((outpoint, None)),
-            OwnedTableLookup::Miss => {}
+) -> PrefetchGroupResult {
+    assert_eq!(group.targets.len(), group.candidate_indices.len());
+    match lookup_targets_in_table_data_block_on_grid(grid, group.expectation, &group.targets) {
+        Ok(lookups) => {
+            assert_eq!(lookups.len(), group.targets.len());
+            let mut resolved = Vec::new();
+            for (&candidate_index, lookup) in group.candidate_indices.iter().zip(lookups) {
+                match lookup {
+                    OwnedTableLookup::Coin(coin) => resolved.push((candidate_index, Some(coin))),
+                    OwnedTableLookup::Tombstone => resolved.push((candidate_index, None)),
+                    OwnedTableLookup::Miss => {}
+                }
+            }
+            PrefetchGroupResult {
+                step_rank: group.step_rank,
+                outcome: PrefetchGroupOutcome::Resolved(resolved),
+            }
         }
+        Err(error) => PrefetchGroupResult {
+            step_rank: group.step_rank,
+            outcome: PrefetchGroupOutcome::Error {
+                candidate_indices: group.candidate_indices.clone(),
+                error,
+            },
+        },
     }
-    Ok(())
 }
 
 fn execute_prefetch_groups_sequential<G: GridBlockReader>(
     grid: &G,
     groups: &[PrefetchBlockGroup],
-    entries: &mut std::collections::BTreeMap<
-        crate::transaction::NonNullOutPoint,
-        Option<ForestCoin>,
-    >,
-) -> Result<(), (usize, ForestError)> {
-    let mut local = Vec::new();
-    let mut first_error = None;
+) -> Vec<PrefetchGroupResult> {
+    let mut results = Vec::with_capacity(groups.len());
     for group in groups {
-        if let Err(error) = execute_prefetch_group(grid, group, &mut local) {
-            first_error = Some((group.min_candidate_index, error));
-            break;
-        }
+        results.push(execute_prefetch_group(grid, group));
     }
-    for (outpoint, coin) in local {
-        let previous = entries.insert(outpoint, coin);
-        assert!(previous.is_none());
-    }
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-    Ok(())
+    results
 }
 
 struct ActivePrefetchJob {
     grid: std::sync::Arc<crate::grid::OwnedGridBlockReader>,
     groups: Vec<PrefetchBlockGroup>,
     next_index: std::sync::atomic::AtomicUsize,
-    failed: std::sync::atomic::AtomicBool,
 }
 
 struct RunningPrefetchJob {
@@ -5027,25 +5111,17 @@ impl Drop for PrefetchPanicGuard<'_> {
 }
 
 fn run_prefetch_job_worker(job: &ActivePrefetchJob) -> PrefetchWorkerOutput {
-    let mut resolved = Vec::new();
-    let mut error = None;
+    let mut results = Vec::new();
     for _ in 0..job.groups.len() {
-        if job.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
         let index = job
             .next_index
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(group) = job.groups.get(index) else {
             break;
         };
-        if let Err(err) = execute_prefetch_group(job.grid.as_ref(), group, &mut resolved) {
-            job.failed.store(true, std::sync::atomic::Ordering::Relaxed);
-            error = Some((group.min_candidate_index, err));
-            break;
-        }
+        results.push(execute_prefetch_group(job.grid.as_ref(), group));
     }
-    PrefetchWorkerOutput { resolved, error }
+    PrefetchWorkerOutput { results }
 }
 
 fn prefetch_worker_loop(shared: std::sync::Arc<SharedPrefetchPool>, mut last_generation: u64) {
@@ -5099,6 +5175,8 @@ fn prefetch_worker_loop(shared: std::sync::Arc<SharedPrefetchPool>, mut last_gen
 struct PrefetchPool {
     shared: std::sync::Arc<SharedPrefetchPool>,
     workers: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    execute_rounds: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PrefetchPool {
@@ -5122,7 +5200,15 @@ impl PrefetchPool {
                 caller_cv: std::sync::Condvar::new(),
             }),
             workers: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            execute_rounds: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    fn execute_rounds(&self) -> usize {
+        self.execute_rounds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn execute(
@@ -5130,14 +5216,13 @@ impl PrefetchPool {
         grid: std::sync::Arc<crate::grid::OwnedGridBlockReader>,
         groups: Vec<PrefetchBlockGroup>,
         worker_count: usize,
-        entries: &mut std::collections::BTreeMap<
-            crate::transaction::NonNullOutPoint,
-            Option<ForestCoin>,
-        >,
-    ) -> Result<(), (usize, ForestError)> {
+    ) -> Vec<PrefetchGroupResult> {
         assert!(worker_count >= 2);
         assert!(worker_count <= PREFETCH_IN_FLIGHT_CAP);
         assert!(worker_count <= groups.len());
+        #[cfg(test)]
+        self.execute_rounds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut workers = lock_prefetch_workers(&self.workers);
         let mut spawn_range = workers.len()..worker_count;
         if let Some(first_index) = spawn_range.next() {
@@ -5155,14 +5240,14 @@ impl PrefetchPool {
         }
         let active_workers = worker_count.min(workers.len());
         if active_workers == 0 {
-            return execute_prefetch_groups_sequential(grid.as_ref(), &groups, entries);
+            return execute_prefetch_groups_sequential(grid.as_ref(), &groups);
         }
 
+        let group_count = groups.len();
         let job = std::sync::Arc::new(ActivePrefetchJob {
             grid,
             groups,
             next_index: std::sync::atomic::AtomicUsize::new(0),
-            failed: std::sync::atomic::AtomicBool::new(false),
         });
         let outputs = {
             let mut state = lock_prefetch_state(&self.shared.state);
@@ -5194,7 +5279,7 @@ impl PrefetchPool {
         let Ok(outputs) = outputs else {
             panic!("prefetch worker thread panicked");
         };
-        merge_prefetch_outputs(outputs, entries)
+        flatten_prefetch_worker_outputs(outputs, group_count)
     }
 }
 
@@ -5243,40 +5328,23 @@ fn collect_prefetch_candidates(
     (entries, disk_candidates)
 }
 
-fn merge_prefetch_outputs(
+fn flatten_prefetch_worker_outputs(
     worker_outputs: Vec<PrefetchWorkerOutput>,
-    entries: &mut std::collections::BTreeMap<
-        crate::transaction::NonNullOutPoint,
-        Option<ForestCoin>,
-    >,
-) -> Result<(), (usize, ForestError)> {
-    let mut earliest_error: Option<(usize, ForestError)> = None;
+    expected_groups: usize,
+) -> Vec<PrefetchGroupResult> {
+    let mut combined = Vec::with_capacity(expected_groups);
     for output in worker_outputs {
-        if let Some((index, error)) = output.error
-            && earliest_error.is_none_or(|(best, _)| index < best)
-        {
-            earliest_error = Some((index, error));
-        }
-        for (outpoint, coin) in output.resolved {
-            let previous = entries.insert(outpoint, coin);
-            assert!(previous.is_none());
-        }
+        combined.extend(output.results);
     }
-    if let Some(error) = earliest_error {
-        return Err(error);
-    }
-    Ok(())
+    assert_eq!(combined.len(), expected_groups);
+    combined
 }
 
 fn prefetch_groups_from_reader<G: GridReader + Sync>(
     grid: &G,
     groups: &[PrefetchBlockGroup],
     in_flight_max: usize,
-    entries: &mut std::collections::BTreeMap<
-        crate::transaction::NonNullOutPoint,
-        Option<ForestCoin>,
-    >,
-) -> Result<(), (usize, ForestError)> {
+) -> Vec<PrefetchGroupResult> {
     assert!(in_flight_max >= 2);
     assert!(in_flight_max <= PREFETCH_IN_FLIGHT_CAP);
     assert!(groups.len() >= 2);
@@ -5284,31 +5352,21 @@ fn prefetch_groups_from_reader<G: GridReader + Sync>(
     assert!(worker_count >= 2);
     assert!(worker_count <= in_flight_max);
     let next_index = std::sync::atomic::AtomicUsize::new(0);
-    let failed = std::sync::atomic::AtomicBool::new(false);
     let mut worker_outputs: Vec<PrefetchWorkerOutput> = (0..worker_count)
         .map(|_| PrefetchWorkerOutput::default())
         .collect();
 
     let next_ref = &next_index;
-    let failed_ref = &failed;
     let run_worker = |output: &mut PrefetchWorkerOutput| {
-        let mut resolved = Vec::new();
-        let mut error = None;
+        let mut results = Vec::new();
         for _ in 0..groups.len() {
-            if failed_ref.load(std::sync::atomic::Ordering::Relaxed) {
-                break;
-            }
             let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(group) = groups.get(index) else {
                 break;
             };
-            if let Err(err) = execute_prefetch_group(grid, group, &mut resolved) {
-                failed_ref.store(true, std::sync::atomic::Ordering::Relaxed);
-                error = Some((group.min_candidate_index, err));
-                break;
-            }
+            results.push(execute_prefetch_group(grid, group));
         }
-        *output = PrefetchWorkerOutput { resolved, error };
+        *output = PrefetchWorkerOutput { results };
     };
     let mut fallback_output = PrefetchWorkerOutput::default();
     std::thread::scope(|scope| {
@@ -5328,49 +5386,90 @@ fn prefetch_groups_from_reader<G: GridReader + Sync>(
     });
     worker_outputs.push(fallback_output);
 
-    merge_prefetch_outputs(worker_outputs, entries)
+    flatten_prefetch_worker_outputs(worker_outputs, groups.len())
 }
 
-fn record_earliest_prefetch_error(
-    earliest_error: &mut Option<(usize, ForestError)>,
-    candidate_error: (usize, ForestError),
-) {
-    if earliest_error.is_none_or(|(best, _)| candidate_error.0 < best) {
-        *earliest_error = Some(candidate_error);
-    }
+enum CandidatePrefetchOutcome {
+    Unresolved,
+    Resolved(Option<ForestCoin>),
+    Error(usize),
 }
 
-fn run_prefetch_step<F>(
-    groups: Vec<PrefetchBlockGroup>,
-    build_error: Option<(usize, ForestError)>,
+fn merge_manifest_prefetch_results(
+    disk_candidates: &[crate::transaction::NonNullOutPoint],
+    mut group_results: Vec<PrefetchGroupResult>,
+    metadata_errors: Vec<PrefetchMetadataError>,
     entries: &mut std::collections::BTreeMap<
         crate::transaction::NonNullOutPoint,
         Option<ForestCoin>,
     >,
-    unresolved: &mut Vec<UnresolvedPrefetchCandidate>,
-    earliest_error: &mut Option<(usize, ForestError)>,
-    execute_groups: &mut F,
-) where
-    F: FnMut(
-        Vec<PrefetchBlockGroup>,
-        &mut std::collections::BTreeMap<crate::transaction::NonNullOutPoint, Option<ForestCoin>>,
-    ) -> Result<(), (usize, ForestError)>,
-{
-    if let Some(err) = build_error {
-        record_earliest_prefetch_error(earliest_error, err);
-    }
-    if !groups.is_empty()
-        && let Err(err) = execute_groups(groups, entries)
-    {
-        record_earliest_prefetch_error(earliest_error, err);
-    }
-    if let Some((error_index, _)) = *earliest_error {
-        unresolved.retain(|candidate| {
-            candidate.candidate_index < error_index && !entries.contains_key(&candidate.outpoint)
+) -> Result<(), ForestError> {
+    for meta_err in metadata_errors {
+        group_results.push(PrefetchGroupResult {
+            step_rank: meta_err.step_rank,
+            outcome: PrefetchGroupOutcome::Error {
+                candidate_indices: vec![meta_err.candidate_index],
+                error: meta_err.error,
+            },
         });
-    } else {
-        unresolved.retain(|candidate| !entries.contains_key(&candidate.outpoint));
     }
+    group_results.sort_unstable_by_key(|result| result.step_rank);
+
+    let mut outcomes: Vec<CandidatePrefetchOutcome> = (0..disk_candidates.len())
+        .map(|_| CandidatePrefetchOutcome::Unresolved)
+        .collect();
+    let mut errors: Vec<ForestError> = Vec::new();
+
+    for result in group_results {
+        match result.outcome {
+            PrefetchGroupOutcome::Resolved(resolved) => {
+                for (candidate_index, coin) in resolved {
+                    if matches!(
+                        outcomes[candidate_index],
+                        CandidatePrefetchOutcome::Unresolved
+                    ) {
+                        outcomes[candidate_index] = CandidatePrefetchOutcome::Resolved(coin);
+                    }
+                }
+            }
+            PrefetchGroupOutcome::Error {
+                candidate_indices,
+                error,
+            } => {
+                let mut stored_error_index = None;
+                for candidate_index in candidate_indices {
+                    if matches!(
+                        outcomes[candidate_index],
+                        CandidatePrefetchOutcome::Unresolved
+                    ) {
+                        let error_index = *stored_error_index.get_or_insert_with(|| {
+                            let idx = errors.len();
+                            errors.push(error);
+                            idx
+                        });
+                        outcomes[candidate_index] = CandidatePrefetchOutcome::Error(error_index);
+                    }
+                }
+            }
+        }
+    }
+
+    for outcome in &outcomes {
+        if let CandidatePrefetchOutcome::Error(error_index) = *outcome {
+            return Err(errors.swap_remove(error_index));
+        }
+    }
+
+    for (candidate_index, outcome) in outcomes.into_iter().enumerate() {
+        let coin = match outcome {
+            CandidatePrefetchOutcome::Resolved(coin) => coin,
+            CandidatePrefetchOutcome::Unresolved => None,
+            CandidatePrefetchOutcome::Error(_) => unreachable!("errors returned above"),
+        };
+        let previous = entries.insert(disk_candidates[candidate_index], coin);
+        assert!(previous.is_none());
+    }
+    Ok(())
 }
 
 fn prefetch_manifest_grouped<F>(
@@ -5383,71 +5482,24 @@ fn prefetch_manifest_grouped<F>(
     mut execute_groups: F,
 ) -> Result<(), ForestError>
 where
-    F: FnMut(
-        Vec<PrefetchBlockGroup>,
-        &mut std::collections::BTreeMap<crate::transaction::NonNullOutPoint, Option<ForestCoin>>,
-    ) -> Result<(), (usize, ForestError)>,
+    F: FnMut(Vec<PrefetchBlockGroup>) -> Vec<PrefetchGroupResult>,
 {
-    let mut unresolved: Vec<UnresolvedPrefetchCandidate> = disk_candidates
+    let candidates: Vec<PrefetchCandidate> = disk_candidates
         .iter()
         .enumerate()
-        .map(|(candidate_index, &outpoint)| UnresolvedPrefetchCandidate {
+        .map(|(candidate_index, &outpoint)| PrefetchCandidate {
             candidate_index,
             outpoint,
             key_hash: outpoint_key_hash(outpoint),
         })
         .collect();
-    let mut earliest_error: Option<(usize, ForestError)> = None;
-
-    for table in manifest.levels[0].iter() {
-        if unresolved.is_empty() {
-            break;
-        }
-        let (groups, build_error) = build_prefetch_groups(&unresolved, |outpoint| {
-            (table.min_key..=table.max_key)
-                .contains(&outpoint)
-                .then_some(table.as_ref())
-        });
-        run_prefetch_step(
-            groups,
-            build_error,
-            entries,
-            &mut unresolved,
-            &mut earliest_error,
-            &mut execute_groups,
-        );
-    }
-
-    for level in &manifest.levels[1..] {
-        if unresolved.is_empty() {
-            break;
-        }
-        let (groups, build_error) = build_prefetch_groups(&unresolved, |outpoint| {
-            let idx = level.partition_point(|table| table.max_key < outpoint);
-            level
-                .get(idx)
-                .filter(|table| outpoint >= table.min_key)
-                .map(std::sync::Arc::as_ref)
-        });
-        run_prefetch_step(
-            groups,
-            build_error,
-            entries,
-            &mut unresolved,
-            &mut earliest_error,
-            &mut execute_groups,
-        );
-    }
-
-    if let Some((_, error)) = earliest_error {
-        return Err(error);
-    }
-
-    for candidate in unresolved {
-        let previous = entries.insert(candidate.outpoint, None);
-        assert!(previous.is_none());
-    }
-    Ok(())
+    let (groups, metadata_errors) = build_manifest_prefetch_groups(manifest, &candidates);
+    let group_results = if groups.is_empty() {
+        Vec::new()
+    } else {
+        execute_groups(groups)
+    };
+    merge_manifest_prefetch_results(disk_candidates, group_results, metadata_errors, entries)
 }
 
 fn prefetch_candidates_from_reader<G: GridReader + Sync>(
@@ -5462,11 +5514,11 @@ fn prefetch_candidates_from_reader<G: GridReader + Sync>(
 ) -> Result<(), ForestError> {
     assert!(in_flight_max >= 1);
     assert!(in_flight_max <= PREFETCH_IN_FLIGHT_CAP);
-    prefetch_manifest_grouped(manifest, disk_candidates, entries, |groups, entries| {
+    prefetch_manifest_grouped(manifest, disk_candidates, entries, |groups| {
         if groups.len() == 1 || in_flight_max == 1 {
-            execute_prefetch_groups_sequential(grid, &groups, entries)
+            execute_prefetch_groups_sequential(grid, &groups)
         } else {
-            prefetch_groups_from_reader(grid, &groups, in_flight_max, entries)
+            prefetch_groups_from_reader(grid, &groups, in_flight_max)
         }
     })
 }
@@ -6532,6 +6584,11 @@ impl ExternalCoinForest {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn prefetch_pool_rounds(&self) -> usize {
+        self.prefetch_pool.execute_rounds()
+    }
+
     fn prefetch_with_block_reader(
         &self,
         block_reader: crate::grid::OwnedGridBlockReader,
@@ -6544,35 +6601,24 @@ impl ExternalCoinForest {
     ) -> Result<(), ForestError> {
         assert!(!disk_candidates.is_empty());
         assert!((1..=PREFETCH_IN_FLIGHT_CAP).contains(&in_flight_max));
-        if disk_candidates.len() == 1 || in_flight_max == 1 {
-            return prefetch_manifest_grouped(
-                &self.manifest,
-                disk_candidates,
-                entries,
-                |groups, entries| {
-                    execute_prefetch_groups_sequential(&block_reader, &groups, entries)
-                },
-            );
+        if in_flight_max == 1 {
+            return prefetch_manifest_grouped(&self.manifest, disk_candidates, entries, |groups| {
+                execute_prefetch_groups_sequential(&block_reader, &groups)
+            });
         }
         let block_reader = std::sync::Arc::new(block_reader);
-        prefetch_manifest_grouped(
-            &self.manifest,
-            disk_candidates,
-            entries,
-            |groups, entries| {
-                if groups.len() == 1 {
-                    execute_prefetch_groups_sequential(block_reader.as_ref(), &groups, entries)
-                } else {
-                    let worker_count = in_flight_max.min(groups.len());
-                    self.prefetch_pool.execute(
-                        std::sync::Arc::clone(&block_reader),
-                        groups,
-                        worker_count,
-                        entries,
-                    )
-                }
-            },
-        )
+        prefetch_manifest_grouped(&self.manifest, disk_candidates, entries, |groups| {
+            if groups.len() == 1 {
+                execute_prefetch_groups_sequential(block_reader.as_ref(), &groups)
+            } else {
+                let worker_count = in_flight_max.min(groups.len());
+                self.prefetch_pool.execute(
+                    std::sync::Arc::clone(&block_reader),
+                    groups,
+                    worker_count,
+                )
+            }
+        })
     }
 
     pub(crate) fn prefetch(
@@ -13933,9 +13979,10 @@ mod tests {
         ));
         drop(guard_state);
 
-        let failed_job = super::ActivePrefetchJob {
+        let exhausted_job = super::ActivePrefetchJob {
             grid: std::sync::Arc::new(forest.grid.block_reader(&storage).unwrap()),
             groups: vec![super::PrefetchBlockGroup {
+                step_rank: 0,
                 expectation: super::TableDataBlockExpectation {
                     pointer: forest.manifest.levels[0][0].root(),
                     expected_entry_count: None,
@@ -13943,19 +13990,17 @@ mod tests {
                     expected_last_key: keys[0],
                 },
                 targets: vec![keys[0]],
-                min_candidate_index: 0,
+                candidate_indices: vec![0],
             }],
-            next_index: std::sync::atomic::AtomicUsize::new(0),
-            failed: std::sync::atomic::AtomicBool::new(true),
+            next_index: std::sync::atomic::AtomicUsize::new(1),
         };
-        let failed_output = super::run_prefetch_job_worker(&failed_job);
-        assert!(failed_output.error.is_none());
-        assert!(failed_output.resolved.is_empty());
+        let exhausted_output = super::run_prefetch_job_worker(&exhausted_job);
+        assert!(exhausted_output.results.is_empty());
         assert_eq!(
-            failed_job
+            exhausted_job
                 .next_index
                 .load(std::sync::atomic::Ordering::Relaxed),
-            0
+            2
         );
     }
 
@@ -15714,5 +15759,368 @@ mod tests {
                 Some(coin.clone())
             );
         }
+    }
+
+    fn build_multi_level_test_forest() -> (
+        ConcurrentCountingStorage,
+        super::ExternalCoinForest,
+        Vec<crate::transaction::NonNullOutPoint>,
+    ) {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 2048u64;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 8_192,
+            compaction_bytes_max: 16_384,
+            target_table_bytes: 512,
+            l0_tables_max: 2,
+            l1_bytes_max: 1_024,
+            level_size_multiplier: 2,
+        };
+        let mut storage = ConcurrentCountingStorage::new();
+        let mut forest = super::ExternalCoinForest::new_empty(file, capacity, cfg).unwrap();
+        let mut next_out_num = 1u64;
+        let mut batch_id = 0u64;
+
+        while forest.manifest.levels[3].is_empty()
+            || forest.manifest.levels[2].is_empty()
+            || forest.manifest.levels[1].is_empty()
+        {
+            batch_id += 1;
+            assert!(batch_id <= 64);
+            let mut created = Vec::new();
+            for j in 0..10u64 {
+                let op = make_outpoint(batch_id * 100 + j + 1, 0);
+                let coin = make_coin(
+                    1_000 + i64::try_from(next_out_num).unwrap(),
+                    vec![0x51; 40],
+                    u32::try_from(batch_id).unwrap(),
+                    false,
+                    next_out_num,
+                );
+                next_out_num += 1;
+                created.push((op, coin));
+            }
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+            if forest.manifest.levels[3].is_empty()
+                || forest.manifest.levels[2].is_empty()
+                || forest.manifest.levels[1].is_empty()
+            {
+                while let Some(comp) = forest.prepare_compact_step(&mut storage).unwrap() {
+                    let _ = forest.finish_compact_step(comp);
+                }
+            }
+        }
+
+        for extra_l0 in 0..3u64 {
+            batch_id += 1;
+            let mut created = Vec::new();
+            for j in 0..4u64 {
+                let op = make_outpoint(50_000 + extra_l0 * 100 + j + 1, 0);
+                let coin = make_coin(
+                    5_000 + i64::try_from(next_out_num).unwrap(),
+                    vec![0x51; 40],
+                    u32::try_from(batch_id).unwrap(),
+                    false,
+                    next_out_num,
+                );
+                next_out_num += 1;
+                created.push((op, coin));
+            }
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+
+        assert!(forest.manifest.levels[0].len() >= 2);
+        assert!(!forest.manifest.levels[1].is_empty());
+        assert!(!forest.manifest.levels[2].is_empty());
+        assert!(!forest.manifest.levels[3].is_empty());
+
+        let mut per_step_keys = Vec::new();
+        for table in forest.manifest.levels[0].iter() {
+            per_step_keys.push(table.min_key);
+        }
+        for level in &forest.manifest.levels[1..=3] {
+            per_step_keys.push(level[0].min_key);
+        }
+        (storage, forest, per_step_keys)
+    }
+
+    #[test]
+    fn prefetch_cross_level_executes_in_single_concurrent_wave() {
+        let (storage, forest, query) = build_multi_level_test_forest();
+        assert!(query.len() >= 5);
+
+        let sector_reader =
+            crate::storage::Storage::sector_reader(&storage, crate::storage::FileId::UtxoGrid)
+                .unwrap();
+        let rounds_before = forest.prefetch_pool_rounds();
+        storage.reset_stats();
+        storage.set_delay_us(20_000);
+        let prefetched = forest
+            .prefetch_from_source(
+                super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
+                &query,
+                8,
+            )
+            .unwrap();
+        let rounds_used = forest.prefetch_pool_rounds() - rounds_before;
+        assert_eq!(rounds_used, 1);
+        assert!(
+            storage.peak_reads() > 1,
+            "expected cross-level concurrent wave, peak_reads={}",
+            storage.peak_reads()
+        );
+
+        let reader = forest.grid.as_reader(&storage);
+        storage.set_delay_us(0);
+        for &op in &query {
+            let expected = super::lookup_manifest_on_grid(&reader, &forest.manifest, op).unwrap();
+            assert_eq!(prefetched.get(op), Some(expected.as_ref()));
+        }
+
+        storage.reset_stats();
+        storage.set_delay_us(20_000);
+        let via_reader =
+            super::prefetch_from_reader(&reader, forest.nursery(), &forest.manifest, &query, 8)
+                .unwrap();
+        assert!(
+            storage.peak_reads() > 1,
+            "expected cross-level concurrent wave on fallback reader, peak_reads={}",
+            storage.peak_reads()
+        );
+        assert_eq!(via_reader, prefetched);
+    }
+
+    #[test]
+    fn prefetch_l0_resolution_ignores_corrupt_l1_table() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 512u64;
+        let cfg = super::ForestConfig {
+            nursery_bytes_budget: 256,
+            flush_bytes_max: 8_192,
+            compaction_bytes_max: 16_384,
+            target_table_bytes: 512,
+            l0_tables_max: 2,
+            l1_bytes_max: 1_024,
+            level_size_multiplier: 2,
+        };
+        let mut storage = ConcurrentCountingStorage::new();
+        let mut forest = super::ExternalCoinForest::new_empty(file, capacity, cfg).unwrap();
+
+        let op_shadow_coin = make_outpoint(20, 0);
+        let op_shadow_tomb = make_outpoint(30, 0);
+        let coin_l1 = make_coin(1_000, vec![0x51; 20], 1, false, 1);
+        let coin_tomb_base = make_coin(2_000, vec![0x51; 20], 1, false, 2);
+        let coin_l0_override = make_coin(3_000, vec![0x51; 20], 2, false, 3);
+
+        for batch in 0..3u64 {
+            let mut created = Vec::new();
+            if batch == 0 {
+                created.push((op_shadow_coin, coin_l1.clone()));
+                created.push((op_shadow_tomb, coin_tomb_base.clone()));
+            }
+            for j in 0..4u64 {
+                let op = make_outpoint(100 + batch * 10 + j, 0);
+                created.push((
+                    op,
+                    make_coin(500, vec![0x51; 20], 1, false, 100 + batch * 10 + j),
+                ));
+            }
+            let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+                created,
+                spent: Vec::new(),
+                overwritten: Vec::new(),
+            });
+            let prep = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prep);
+        }
+        while let Some(comp) = forest.prepare_compact_step(&mut storage).unwrap() {
+            let _ = forest.finish_compact_step(comp);
+        }
+        assert!(!forest.manifest.levels[1].is_empty());
+
+        let _ = forest.nursery_mut().apply_block(super::BlockChanges {
+            created: vec![(op_shadow_coin, coin_l0_override.clone())],
+            spent: vec![(op_shadow_tomb, coin_tomb_base.clone())],
+            overwritten: Vec::new(),
+        });
+        let prep = forest
+            .prepare_flush_all(&mut storage, true)
+            .unwrap()
+            .unwrap();
+        forest.finish_flush(prep);
+        assert_eq!(forest.manifest.levels[0].len(), 1);
+
+        let corrupt_l1: Vec<std::sync::Arc<super::TableMeta>> = forest.manifest.levels[1]
+            .iter()
+            .map(|table| {
+                std::sync::Arc::new(super::TableMeta {
+                    id: table.id,
+                    storage: table.storage.clone(),
+                    entry_count: std::num::NonZeroU32::new(table.entry_count.get() + 1).unwrap(),
+                    byte_size: table.byte_size,
+                    min_key: table.min_key,
+                    max_key: table.max_key,
+                    filter_len: table.filter_len,
+                    filter_blocks: table.filter_blocks.clone(),
+                    filter: table.filter.clone(),
+                })
+            })
+            .collect();
+        let corrupt_manifest = super::LevelManifest {
+            next_table_id: forest.manifest.next_table_id,
+            levels: std::array::from_fn(|lvl| {
+                if lvl == 0 {
+                    std::sync::Arc::clone(&forest.manifest.levels[0])
+                } else if lvl == 1 {
+                    std::sync::Arc::new(corrupt_l1.clone())
+                } else {
+                    std::sync::Arc::new(Vec::new())
+                }
+            }),
+        };
+
+        let reader = forest.grid.as_reader(&storage);
+        let l1_only_key = make_outpoint(100, 0);
+        assert!(super::lookup_manifest_on_grid(&reader, &corrupt_manifest, l1_only_key).is_err());
+
+        let empty_nursery = super::Nursery::new(1024);
+        let query = [op_shadow_coin, op_shadow_tomb];
+        for in_flight_max in [1usize, 4usize] {
+            let prefetched = super::prefetch_from_reader(
+                &reader,
+                &empty_nursery,
+                &corrupt_manifest,
+                &query,
+                in_flight_max,
+            )
+            .unwrap();
+            assert_eq!(
+                prefetched.get(op_shadow_coin),
+                Some(Some(&coin_l0_override))
+            );
+            assert_eq!(prefetched.get(op_shadow_tomb), Some(None));
+        }
+
+        let mut corrupt_forest = forest.clone();
+        corrupt_forest.manifest = std::sync::Arc::new(corrupt_manifest);
+        let sector_reader = crate::storage::Storage::sector_reader(&storage, file).unwrap();
+        for in_flight_max in [1usize, 4usize] {
+            let prefetched = corrupt_forest
+                .prefetch_from_source(
+                    super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
+                    &query,
+                    in_flight_max,
+                )
+                .unwrap();
+            assert_eq!(
+                prefetched.get(op_shadow_coin),
+                Some(Some(&coin_l0_override))
+            );
+            assert_eq!(prefetched.get(op_shadow_tomb), Some(None));
+        }
+    }
+
+    #[test]
+    fn prefetch_benchmark_multi_level_cross_block() {
+        let (storage, forest, per_step_keys) = build_multi_level_test_forest();
+        let mut all_keys = Vec::new();
+        for table in forest.manifest.levels[0].iter() {
+            all_keys.push(table.min_key);
+            all_keys.push(table.max_key);
+        }
+        for level in &forest.manifest.levels[1..=3] {
+            for table in level.iter().take(2) {
+                all_keys.push(table.min_key);
+                all_keys.push(table.max_key);
+            }
+        }
+        all_keys.sort_unstable();
+        all_keys.dedup();
+        assert!(all_keys.len() >= 12);
+        let block_chunks: Vec<&[crate::transaction::NonNullOutPoint]> =
+            all_keys.chunks(3).collect();
+        assert!(block_chunks.len() >= 4);
+
+        let sector_reader =
+            crate::storage::Storage::sector_reader(&storage, crate::storage::FileId::UtxoGrid)
+                .unwrap();
+        let warmup = forest
+            .prefetch_from_source(
+                super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
+                &per_step_keys,
+                super::PREFETCH_IN_FLIGHT_MAX,
+            )
+            .unwrap();
+        assert_eq!(warmup.len(), per_step_keys.len());
+
+        storage.set_delay_us(3_000);
+
+        storage.reset_stats();
+        let baseline_start = std::time::Instant::now();
+        for chunk in &block_chunks {
+            let pref = forest
+                .prefetch_from_source(
+                    super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
+                    chunk,
+                    1,
+                )
+                .unwrap();
+            assert_eq!(pref.len(), chunk.len());
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        let baseline_reads = storage.total_reads();
+        let baseline_barriers = block_chunks.len();
+
+        let rounds_before = forest.prefetch_pool_rounds();
+        storage.reset_stats();
+        let batch_start = std::time::Instant::now();
+        let batch_pref = forest
+            .prefetch_from_source(
+                super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
+                &all_keys,
+                super::PREFETCH_IN_FLIGHT_MAX,
+            )
+            .unwrap();
+        let batch_elapsed = batch_start.elapsed();
+        let batch_reads = storage.total_reads();
+        let batch_peak = storage.peak_reads();
+        let batch_barriers = forest.prefetch_pool_rounds() - rounds_before;
+
+        eprintln!(
+            "prefetch_benchmark_multi_level_cross_block: keys={} blocks={} baseline_barriers={baseline_barriers} batch_barriers={batch_barriers} baseline_reads={baseline_reads} batch_reads={batch_reads} batch_peak={batch_peak} baseline_ms={:.3} batch_ms={:.3}",
+            all_keys.len(),
+            block_chunks.len(),
+            baseline_elapsed.as_secs_f64() * 1000.0,
+            batch_elapsed.as_secs_f64() * 1000.0,
+        );
+
+        assert_eq!(batch_pref.len(), all_keys.len());
+        assert_eq!(batch_barriers, 1);
+        assert!(batch_barriers < baseline_barriers);
+        assert!(batch_peak >= 2);
+        assert!(batch_reads <= baseline_reads);
+        assert!(batch_elapsed < baseline_elapsed);
     }
 }

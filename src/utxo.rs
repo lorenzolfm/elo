@@ -472,29 +472,42 @@ pub(crate) fn decode_block_disconnect(
     })
 }
 
-fn collect_prefetch_outpoints(
+pub(crate) const PREFETCH_BATCH_BLOCKS_MAX: usize = 64;
+
+const PREFETCH_BATCH_CANDIDATES_MAX: usize = 8_192;
+
+fn scan_block_prefetch_outpoints(
     block: &crate::block::CheckedBlock,
     forest: &crate::utxo_forest::ExternalCoinForest,
     bip30_check: Bip30Check,
-) -> Vec<crate::transaction::NonNullOutPoint> {
+    created_in_batch: &mut std::collections::BTreeSet<crate::transaction::NonNullOutPoint>,
+    spent_from_nursery: &mut std::collections::BTreeSet<crate::transaction::NonNullOutPoint>,
+    block_keys: &mut Vec<crate::transaction::NonNullOutPoint>,
+) -> (usize, bool) {
     let enforce_bip30 = bip30_check == Bip30Check::Enforce;
-    let mut keys = Vec::new();
+    let mut estimated_bytes = 0usize;
+    let mut nursery_conflict = false;
     let coinbase = block.coinbase();
     let coinbase_txid = coinbase.txid();
-    let mut created_in_block = std::collections::BTreeSet::new();
     for (vout, output) in (0u32..).zip(coinbase.outputs().iter()) {
         let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(coinbase_txid, vout);
-        if enforce_bip30
-            && matches!(
+        if enforce_bip30 {
+            if spent_from_nursery.contains(&outpoint) {
+                nursery_conflict = true;
+            } else if matches!(
                 forest.nursery().get(outpoint),
                 crate::utxo_forest::NurseryLookup::Miss
-            )
-            && forest.might_exist_on_disk(outpoint)
-        {
-            keys.push(outpoint);
+            ) && forest.might_exist_on_disk(outpoint)
+            {
+                block_keys.push(outpoint);
+            }
         }
-        if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
-            created_in_block.insert(outpoint);
+        if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
+            created_in_batch.insert(outpoint);
+            estimated_bytes = estimated_bytes.saturating_add(
+                crate::utxo_forest::NURSERY_COIN_FIXED_BYTES
+                    + spendable.script_pubkey().as_slice().len(),
+            );
         }
     }
     if enforce_bip30 {
@@ -502,12 +515,14 @@ fn collect_prefetch_outpoints(
             let txid = transaction.txid();
             for (vout, _) in (0u32..).zip(transaction.outputs().iter()) {
                 let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
-                if matches!(
+                if spent_from_nursery.contains(&outpoint) {
+                    nursery_conflict = true;
+                } else if matches!(
                     forest.nursery().get(outpoint),
                     crate::utxo_forest::NurseryLookup::Miss
                 ) && forest.might_exist_on_disk(outpoint)
                 {
-                    keys.push(outpoint);
+                    block_keys.push(outpoint);
                 }
             }
         }
@@ -515,25 +530,115 @@ fn collect_prefetch_outpoints(
     for transaction in block.rest() {
         for tx_in in transaction.inputs() {
             let prev = tx_in.previous_output();
-            if !created_in_block.contains(&prev)
-                && matches!(
-                    forest.nursery().get(prev),
-                    crate::utxo_forest::NurseryLookup::Miss
-                )
-            {
-                keys.push(prev);
+            if created_in_batch.remove(&prev) {
+                continue;
+            }
+            if spent_from_nursery.contains(&prev) {
+                nursery_conflict = true;
+                continue;
+            }
+            match forest.nursery().get(prev) {
+                crate::utxo_forest::NurseryLookup::Coin(_) => {
+                    spent_from_nursery.insert(prev);
+                }
+                crate::utxo_forest::NurseryLookup::Spent => {}
+                crate::utxo_forest::NurseryLookup::Miss => {
+                    block_keys.push(prev);
+                    estimated_bytes =
+                        estimated_bytes.saturating_add(crate::utxo_forest::NURSERY_TOMBSTONE_BYTES);
+                }
             }
         }
         let txid = transaction.txid();
         for (vout, output) in (0u32..).zip(transaction.outputs().iter()) {
-            if matches!(output, crate::transaction::CheckedOutput::Spendable(_)) {
-                created_in_block.insert(crate::transaction::NonNullOutPoint::from_txid_vout(
+            if let crate::transaction::CheckedOutput::Spendable(spendable) = output {
+                created_in_batch.insert(crate::transaction::NonNullOutPoint::from_txid_vout(
                     txid, vout,
                 ));
+                estimated_bytes = estimated_bytes.saturating_add(
+                    crate::utxo_forest::NURSERY_COIN_FIXED_BYTES
+                        + spendable.script_pubkey().as_slice().len(),
+                );
             }
         }
     }
+    (estimated_bytes, nursery_conflict)
+}
+
+fn collect_prefetch_outpoints(
+    block: &crate::block::CheckedBlock,
+    forest: &crate::utxo_forest::ExternalCoinForest,
+    bip30_check: Bip30Check,
+) -> Vec<crate::transaction::NonNullOutPoint> {
+    let mut created_in_block = std::collections::BTreeSet::new();
+    let mut spent_from_nursery = std::collections::BTreeSet::new();
+    let mut keys = Vec::new();
+    let _ = scan_block_prefetch_outpoints(
+        block,
+        forest,
+        bip30_check,
+        &mut created_in_block,
+        &mut spent_from_nursery,
+        &mut keys,
+    );
     keys
+}
+
+fn plan_prefetch_block_batch(
+    blocks: &[(&crate::block::CheckedBlock, Bip30Check)],
+    forest: &crate::utxo_forest::ExternalCoinForest,
+) -> (usize, Vec<crate::transaction::NonNullOutPoint>) {
+    assert!(!blocks.is_empty());
+    assert!(blocks.len() <= PREFETCH_BATCH_BLOCKS_MAX);
+    let nursery_headroom = forest
+        .nursery()
+        .bytes_budget()
+        .saturating_sub(forest.nursery().bytes_used());
+    let mut created_in_batch = std::collections::BTreeSet::new();
+    let mut spent_from_nursery = std::collections::BTreeSet::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut keys = Vec::new();
+    let mut block_keys = Vec::new();
+    let mut total_estimated_bytes = 0usize;
+    let mut chunk_len = 0usize;
+
+    for (offset, &(block, bip30_check)) in blocks.iter().enumerate() {
+        block_keys.clear();
+        let (estimated_bytes, nursery_conflict) = scan_block_prefetch_outpoints(
+            block,
+            forest,
+            bip30_check,
+            &mut created_in_batch,
+            &mut spent_from_nursery,
+            &mut block_keys,
+        );
+        if offset > 0 {
+            if nursery_conflict {
+                break;
+            }
+            let new_unique = block_keys
+                .iter()
+                .filter(|key| !seen_keys.contains(*key))
+                .count();
+            if seen_keys.len().saturating_add(new_unique) > PREFETCH_BATCH_CANDIDATES_MAX {
+                break;
+            }
+            if total_estimated_bytes.saturating_add(estimated_bytes) > nursery_headroom {
+                break;
+            }
+        }
+        chunk_len += 1;
+        total_estimated_bytes = total_estimated_bytes.saturating_add(estimated_bytes);
+        for key in block_keys.drain(..) {
+            if seen_keys.insert(key) {
+                keys.push(key);
+            }
+        }
+    }
+
+    assert!(chunk_len >= 1);
+    assert!(chunk_len <= blocks.len());
+    (chunk_len, keys)
 }
 
 enum CoinSource<'a> {
@@ -1213,6 +1318,36 @@ impl UtxoSet {
         })
     }
 
+    pub(crate) fn prefetch_block_batch(
+        &self,
+        source: Option<PrefetchSource<'_>>,
+        blocks: &[(&crate::block::CheckedBlock, Bip30Check)],
+    ) -> Result<(usize, PrefetchedBlockBatch), ConnectError> {
+        assert!(!blocks.is_empty());
+        assert!(blocks.len() <= PREFETCH_BATCH_BLOCKS_MAX);
+        let mut expected_prev = self.best_block();
+        for (expected_height, &(block, _)) in (self.height() + 1..).zip(blocks.iter()) {
+            let position = block.position();
+            assert_eq!(position.network(), self.network);
+            assert_eq!(position.height().get(), expected_height);
+            assert_eq!(block.header().prev, expected_prev);
+            expected_prev = position.hash();
+        }
+        match (&self.backend, source) {
+            (CoinBackend::Forest { forest, .. }, Some(source)) => {
+                let (chunk_len, keys) = plan_prefetch_block_batch(blocks, forest);
+                let coins = forest
+                    .prefetch_from_source(source, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                    .map_err(|error| ConnectError::Storage(error.to_storage_error()))?;
+                Ok((chunk_len, PrefetchedBlockBatch { coins: Some(coins) }))
+            }
+            (CoinBackend::NurseryOnly { .. }, _) => {
+                Ok((blocks.len(), PrefetchedBlockBatch { coins: None }))
+            }
+            (CoinBackend::Forest { .. }, None) => Err(ConnectError::Storage(missing_storage())),
+        }
+    }
+
     pub(crate) fn connect_block_with_storage(
         &mut self,
         storage: Option<&dyn crate::storage::Storage>,
@@ -1242,18 +1377,47 @@ impl UtxoSet {
         Ok(self.apply_prepared_block(prepared))
     }
 
+    pub(crate) fn connect_prefetched_block_from_batch(
+        &mut self,
+        block: &crate::block::CheckedBlock,
+        bip30_check: Bip30Check,
+        batch: &PrefetchedBlockBatch,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        session: &mut crate::script_pool::ScriptSession<'_>,
+    ) -> Result<ConnectedBlockUndo, ConnectError> {
+        let prepared = self.prepare_block_with_coins(
+            block,
+            bip30_check,
+            batch.coins.as_ref(),
+            ancestor_median_time_past,
+            session,
+        )?;
+        Ok(self.apply_prepared_block(prepared))
+    }
+
     fn prepare_block(
         &self,
         prefetched: &PrefetchedBlock<'_>,
         ancestor_median_time_past: impl Fn(usize) -> u32,
         session: &mut crate::script_pool::ScriptSession<'_>,
     ) -> Result<PreparedBlock, ConnectError> {
-        let PrefetchedBlock {
-            block,
-            bip30_check,
-            coins,
-        } = prefetched;
-        let bip30_check = *bip30_check;
+        self.prepare_block_with_coins(
+            prefetched.block,
+            prefetched.bip30_check,
+            prefetched.coins.as_ref(),
+            ancestor_median_time_past,
+            session,
+        )
+    }
+
+    fn prepare_block_with_coins(
+        &self,
+        block: &crate::block::CheckedBlock,
+        bip30_check: Bip30Check,
+        coins: Option<&crate::utxo_forest::PrefetchedCoins>,
+        ancestor_median_time_past: impl Fn(usize) -> u32,
+        session: &mut crate::script_pool::ScriptSession<'_>,
+    ) -> Result<PreparedBlock, ConnectError> {
         let position = block.position();
         assert_eq!(position.network(), self.network);
         let height = position.height();
@@ -1923,6 +2087,10 @@ impl<'a> OverlayBase<'a> {
 pub(crate) struct PrefetchedBlock<'block> {
     block: &'block crate::block::CheckedBlock,
     bip30_check: Bip30Check,
+    coins: Option<crate::utxo_forest::PrefetchedCoins>,
+}
+
+pub(crate) struct PrefetchedBlockBatch {
     coins: Option<crate::utxo_forest::PrefetchedCoins>,
 }
 
