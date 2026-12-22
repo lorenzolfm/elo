@@ -62,7 +62,7 @@ pub(crate) fn load(
     network: crate::chainparams::Network,
 ) -> std::io::Result<Vec<crate::net::PeerAddress>> {
     let (anchors, removal) = prepare(dir, network)?;
-    removal.commit()?;
+    removal.commit_with_outcome()?;
     Ok(anchors)
 }
 
@@ -79,11 +79,6 @@ enum Removal {
 }
 
 impl PendingRemoval {
-    #[cfg(test)]
-    fn commit(self) -> std::io::Result<()> {
-        self.commit_with_outcome().map(|_| ())
-    }
-
     pub fn commit_with_outcome(self) -> std::io::Result<LoadOutcome> {
         let (path, outcome) = match self.0 {
             Removal::Missing => return Ok(LoadOutcome::Missing),

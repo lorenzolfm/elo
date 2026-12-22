@@ -751,14 +751,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
-    #[cfg(test)]
-    async fn drain_and_flush(&mut self) -> Result<(), ShutdownError> {
-        self.abort_all_tasks();
-        let flushed = self.drain_connect_and_flush().await;
-        self.drain_background().await;
-        flushed
-    }
-
     pub async fn shutdown(
         &mut self,
         anchors_dir: Option<&std::path::Path>,
@@ -6586,7 +6578,7 @@ mod tests {
                 Some(dir.path().to_path_buf()),
             );
 
-            node.drain_and_flush().await.unwrap();
+            node.shutdown(None).await.unwrap();
             assert_eq!(node.chain.snapshot().forest().nursery_bytes, 0);
             assert!(node.chain.snapshot().forest().flushes_total > 0);
             assert!(!dir.path().join("anchors.dat").exists());
@@ -9536,11 +9528,11 @@ mod tests {
             assert!(sent.is_ok());
             node.in_flight_connect = Some(in_flight);
             assert!(matches!(
-                node.drain_and_flush().await,
+                node.shutdown(None).await,
                 Err(super::ShutdownError::Storage(_))
             ));
             assert!(node.in_flight_connect.is_none());
-            node.drain_and_flush().await.unwrap();
+            node.shutdown(None).await.unwrap();
         });
     }
 

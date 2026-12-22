@@ -256,11 +256,6 @@ impl StoredTransaction {
     pub fn block_hash_display(&self) -> impl std::fmt::Display {
         crate::chain::hash_display(self.block_hash)
     }
-
-    #[cfg(test)]
-    fn txid_display(&self) -> impl std::fmt::Display {
-        crate::chain::hash_display(self.txid)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3960,11 +3955,8 @@ mod tests {
             crate::chain::hash_display(network.genesis().hash()).to_string()
         );
         assert_eq!(
-            genesis_stored.txid_display().to_string(),
-            crate::chain::hash_display(bitcoin_hashes::sha256d::Hash::from_byte_array(
-                genesis_txid
-            ))
-            .to_string()
+            genesis_stored.txid,
+            bitcoin_hashes::sha256d::Hash::from_byte_array(genesis_txid)
         );
         let raw_genesis = network.genesis_block_bytes();
         let (gen_off, gen_len) = crate::txindex::tx_spans_from_raw_block(&raw_genesis).unwrap()[0];
