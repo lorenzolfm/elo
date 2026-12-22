@@ -1030,7 +1030,11 @@
             cargo fuzz build --sanitizer none "$first_target"
             RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib --no-run
           '';
-          preInstall = "rm --force target/.rustc_info.json fuzz/target/.rustc_info.json";
+          preInstall = ''
+            rm target/.rustc_info.json fuzz/target/.rustc_info.json
+            find target fuzz/target -path "*/build/*/output" -type f \
+              -exec sed --in-place '/^cargo:warning=/d' {} +
+          '';
           postInstall = ''
             prepareAndInstallCargoArtifactsDir "$out/fuzz" fuzz/target
           '';
