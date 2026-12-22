@@ -2148,85 +2148,52 @@ impl ExternalGrid {
     }
 }
 
-impl GridBlockReader for ExternalGridRef<'_> {
-    fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError> {
-        self.grid.read_block(self.storage, pointer, expected_kind)
-    }
+macro_rules! impl_external_grid_reader {
+    ($ty:ty) => {
+        impl GridBlockReader for $ty {
+            fn read_block(
+                &self,
+                pointer: BlockPointer,
+                expected_kind: UserBlockKind,
+            ) -> Result<Vec<u8>, GridError> {
+                self.grid.read_block(self.storage, pointer, expected_kind)
+            }
+        }
+
+        impl GridReader for $ty {
+            fn read_blocks(
+                &self,
+                pointers: &[BlockPointer],
+                expected_kind: UserBlockKind,
+            ) -> Result<Vec<Vec<u8>>, GridError> {
+                self.grid.read_blocks(self.storage, pointers, expected_kind)
+            }
+
+            #[cfg(any(test, fuzzing))]
+            fn read_user_block(
+                &self,
+                pointer: BlockPointer,
+            ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
+                self.grid.read_user_block(self.storage, pointer)
+            }
+
+            fn free_set(&self) -> &FreeSet {
+                self.grid.free_set()
+            }
+
+            fn free_set_pointers(&self) -> &[BlockPointer] {
+                self.grid.free_set_pointers()
+            }
+
+            fn user_root(&self) -> Option<BlockPointer> {
+                self.grid.user_root()
+            }
+        }
+    };
 }
 
-impl GridReader for ExternalGridRef<'_> {
-    fn read_blocks(
-        &self,
-        pointers: &[BlockPointer],
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<Vec<u8>>, GridError> {
-        self.grid.read_blocks(self.storage, pointers, expected_kind)
-    }
-
-    #[cfg(any(test, fuzzing))]
-    fn read_user_block(
-        &self,
-        pointer: BlockPointer,
-    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
-        self.grid.read_user_block(self.storage, pointer)
-    }
-
-    fn free_set(&self) -> &FreeSet {
-        self.grid.free_set()
-    }
-
-    fn free_set_pointers(&self) -> &[BlockPointer] {
-        self.grid.free_set_pointers()
-    }
-
-    fn user_root(&self) -> Option<BlockPointer> {
-        self.grid.user_root()
-    }
-}
-
-impl GridBlockReader for ExternalGridMut<'_> {
-    fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError> {
-        self.grid.read_block(self.storage, pointer, expected_kind)
-    }
-}
-
-impl GridReader for ExternalGridMut<'_> {
-    fn read_blocks(
-        &self,
-        pointers: &[BlockPointer],
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<Vec<u8>>, GridError> {
-        self.grid.read_blocks(self.storage, pointers, expected_kind)
-    }
-
-    #[cfg(any(test, fuzzing))]
-    fn read_user_block(
-        &self,
-        pointer: BlockPointer,
-    ) -> Result<(UserBlockKind, Vec<u8>), GridError> {
-        self.grid.read_user_block(self.storage, pointer)
-    }
-
-    fn free_set(&self) -> &FreeSet {
-        self.grid.free_set()
-    }
-
-    fn free_set_pointers(&self) -> &[BlockPointer] {
-        self.grid.free_set_pointers()
-    }
-
-    fn user_root(&self) -> Option<BlockPointer> {
-        self.grid.user_root()
-    }
-}
+impl_external_grid_reader!(ExternalGridRef<'_>);
+impl_external_grid_reader!(ExternalGridMut<'_>);
 
 impl GridWriter for ExternalGridMut<'_> {
     fn write_block(

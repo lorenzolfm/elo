@@ -13000,73 +13000,41 @@ fn replay_pending_migration_versioned(
     let mut scratch_block_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
     let mut scratch_filter_metas: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
 
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        0,
-        headers_sectors,
-        active.last_sector_digest,
-        &mut chunk,
-        &mut scratch_headers,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        block_meta_reorg_offset,
-        block_meta_sectors,
-        active.blocks.meta_last_digest,
-        &mut chunk,
-        &mut scratch_block_metas,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        filter_meta_reorg_offset,
-        filter_meta_sectors,
-        active.filters.meta_last_digest(),
-        &mut chunk,
-        &mut scratch_filter_metas,
-    )?;
-
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        0,
-        headers_sectors,
-        active.last_sector_digest,
-        &mut chunk,
-        &mut scratch_headers,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        block_meta_reorg_offset,
-        block_meta_sectors,
-        active.blocks.meta_last_digest,
-        &mut chunk,
-        &mut scratch_block_metas,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        filter_meta_reorg_offset,
-        filter_meta_sectors,
-        active.filters.meta_last_digest(),
-        &mut chunk,
-        &mut scratch_filter_metas,
-    )?;
+    for mode in [MigrationStreamMode::Verify, MigrationStreamMode::Copy] {
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            0,
+            headers_sectors,
+            active.last_sector_digest,
+            &mut chunk,
+            &mut scratch_headers,
+        )?;
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            block_meta_reorg_offset,
+            block_meta_sectors,
+            active.blocks.meta_last_digest,
+            &mut chunk,
+            &mut scratch_block_metas,
+        )?;
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            filter_meta_reorg_offset,
+            filter_meta_sectors,
+            active.filters.meta_last_digest(),
+            &mut chunk,
+            &mut scratch_filter_metas,
+        )?;
+    }
 
     active.state = SuperblockState::Clean {
         sequence: pending_sequence.next_clean(),

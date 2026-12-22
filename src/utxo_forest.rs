@@ -4872,50 +4872,23 @@ fn push_prefetch_group_target(
     }
 }
 
-fn build_table_prefetch_groups(
-    table: &TableMeta,
+fn build_prefetch_groups<'a, F>(
     unresolved: &[UnresolvedPrefetchCandidate],
-) -> (Vec<PrefetchBlockGroup>, Option<(usize, ForestError)>) {
+    select_table: F,
+) -> (Vec<PrefetchBlockGroup>, Option<(usize, ForestError)>)
+where
+    F: Fn(crate::transaction::NonNullOutPoint) -> Option<&'a TableMeta>,
+{
     let mut group_indices = std::collections::HashMap::new();
     let mut groups = Vec::new();
     let mut earliest_error: Option<(usize, ForestError)> = None;
     for &candidate in unresolved {
-        if !(table.min_key..=table.max_key).contains(&candidate.outpoint) {
-            continue;
-        }
-        if !table.filter.contains(candidate.key_hash) {
-            continue;
-        }
-        match resolve_table_data_block_expectation(table, candidate.outpoint) {
-            Ok(Some(expectation)) => {
-                push_prefetch_group_target(&mut group_indices, &mut groups, expectation, candidate);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                earliest_error = Some((candidate.candidate_index, error));
-                break;
-            }
-        }
-    }
-    for group in &mut groups {
-        group.targets.sort_unstable();
-    }
-    (groups, earliest_error)
-}
-
-fn build_level_prefetch_groups(
-    level: &[std::sync::Arc<TableMeta>],
-    unresolved: &[UnresolvedPrefetchCandidate],
-) -> (Vec<PrefetchBlockGroup>, Option<(usize, ForestError)>) {
-    let mut group_indices = std::collections::HashMap::new();
-    let mut groups = Vec::new();
-    let mut earliest_error: Option<(usize, ForestError)> = None;
-    for &candidate in unresolved {
-        let idx = level.partition_point(|table| table.max_key < candidate.outpoint);
-        let Some(table) = level.get(idx) else {
+        let Some(table) = select_table(candidate.outpoint) else {
             continue;
         };
-        if candidate.outpoint < table.min_key || !table.filter.contains(candidate.key_hash) {
+        assert!(table.min_key <= candidate.outpoint);
+        assert!(candidate.outpoint <= table.max_key);
+        if !table.filter.contains(candidate.key_hash) {
             continue;
         }
         match resolve_table_data_block_expectation(table, candidate.outpoint) {
@@ -5434,7 +5407,11 @@ where
         if unresolved.is_empty() {
             break;
         }
-        let (groups, build_error) = build_table_prefetch_groups(table, &unresolved);
+        let (groups, build_error) = build_prefetch_groups(&unresolved, |outpoint| {
+            (table.min_key..=table.max_key)
+                .contains(&outpoint)
+                .then_some(table.as_ref())
+        });
         run_prefetch_step(
             groups,
             build_error,
@@ -5449,7 +5426,13 @@ where
         if unresolved.is_empty() {
             break;
         }
-        let (groups, build_error) = build_level_prefetch_groups(level, &unresolved);
+        let (groups, build_error) = build_prefetch_groups(&unresolved, |outpoint| {
+            let idx = level.partition_point(|table| table.max_key < outpoint);
+            level
+                .get(idx)
+                .filter(|table| outpoint >= table.min_key)
+                .map(std::sync::Arc::as_ref)
+        });
         run_prefetch_step(
             groups,
             build_error,

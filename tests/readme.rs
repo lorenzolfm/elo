@@ -5,17 +5,10 @@ use parity::*;
 
 type Events = std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>;
 
-fn reference_intro(reference: &str) -> &str {
-    match reference.find("\n## ") {
-        Some(end) => &reference[..end],
-        None => reference,
-    }
-}
-
 fn extract_cli_synopsis(reference: &str) -> Result<String, String> {
-    let intro = reference_intro(reference);
+    let cli = reference_section(reference, "CLI");
     let mut in_sh = false;
-    for line in intro.lines() {
+    for line in cli.lines() {
         let trimmed = line.trim();
         if trimmed == "```sh" {
             in_sh = true;
@@ -380,9 +373,10 @@ fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), St
     }
 
     let mut reference_flags = extract_long_flags(&synopsis);
-    let intro = reference_intro(reference);
+    let cli = reference_section(reference, "CLI");
+    let signals = reference_section(reference, "Signals and exit codes");
     for meta_flag in ["--help", "--version"] {
-        if intro.contains(&format!("`{meta_flag}`")) {
+        if signals.contains(&format!("`{meta_flag}`")) {
             reference_flags.insert(meta_flag.to_owned());
         }
     }
@@ -395,17 +389,19 @@ fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), St
         ));
     }
 
-    if !intro.contains("BIP324 v2") {
+    if !cli.contains("BIP324 v2") {
         return Err(
-            "docs/reference.md intro does not document BIP324 v2 default transport".to_owned(),
+            "docs/reference.md CLI section does not document BIP324 v2 default transport"
+                .to_owned(),
         );
     }
-    if !intro.contains("`--rpc`") || !intro.contains("`--rpc-cookie`") {
+    if !cli.contains("`--rpc`") || !cli.contains("`--rpc-cookie`") {
         return Err(
-            "docs/reference.md intro does not document --rpc and --rpc-cookie rules".to_owned(),
+            "docs/reference.md CLI section does not document --rpc and --rpc-cookie rules"
+                .to_owned(),
         );
     }
-    check_cookie_paths("docs/reference.md intro", intro)?;
+    check_cookie_paths("docs/reference.md CLI section", cli)?;
     check_cookie_paths("elo --help", help)?;
     Ok(())
 }
@@ -430,18 +426,18 @@ fn extract_config_keys(config_rs: &str) -> Result<std::collections::BTreeSet<Str
 fn extract_reference_config_keys(
     reference: &str,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    let intro = reference_intro(reference);
+    let config = reference_section(reference, "Configuration");
     let marker = "Supported TOML keys match the";
-    let start = intro
-        .find(marker)
-        .ok_or_else(|| "docs/reference.md intro missing supported TOML keys list".to_owned())?;
-    let rest = &intro[start + marker.len()..];
+    let start = config.find(marker).ok_or_else(|| {
+        "docs/reference.md Configuration section missing supported TOML keys list".to_owned()
+    })?;
+    let rest = &config[start + marker.len()..];
     let open = rest.find('(').ok_or_else(|| {
-        "docs/reference.md intro missing '(' in supported TOML keys list".to_owned()
+        "docs/reference.md Configuration section missing '(' in supported TOML keys list".to_owned()
     })?;
     let after_open = &rest[open + 1..];
     let close = after_open.find(')').ok_or_else(|| {
-        "docs/reference.md intro missing ')' in supported TOML keys list".to_owned()
+        "docs/reference.md Configuration section missing ')' in supported TOML keys list".to_owned()
     })?;
     let keys: std::collections::BTreeSet<String> = backtick_tokens(&after_open[..close])
         .into_iter()
