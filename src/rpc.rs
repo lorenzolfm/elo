@@ -2540,12 +2540,12 @@ fn execute_get_raw_transaction(
     execute_get_raw_transaction_bytes(&raw_block, &plan.info(), txid, verbosity, target)
 }
 
-fn execute_get_block(
-    plan: crate::chain::BlockReadPlan,
+fn execute_get_block_bytes(
+    raw: &[u8],
+    info: crate::chain::HeaderInfo,
     verbosity: Verbosity,
     target: &ReplyTarget,
 ) -> Result<DispatchReply, DispatchError> {
-    let raw = plan.read_raw().map_err(read_stored_block_error)?;
     match verbosity {
         Verbosity::Hex => {
             let ReplyTarget::Encode {
@@ -2556,27 +2556,26 @@ fn execute_get_block(
                 return Ok(DispatchReply::Omitted);
             };
             return Ok(DispatchReply::Encoded(
-                envelope.encode_hex(&raw, *bytes_max)?,
+                envelope.encode_hex(raw, *bytes_max)?,
             ));
         }
         Verbosity::Json => {}
     }
 
-    let info = plan.info();
-    let Some(block) = crate::block::Block::decode_exact(&raw) else {
+    let Some(summary) = crate::block::Block::scan_summary(raw) else {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be decoded").into());
     };
-    if block.header.hash() != info.hash {
+    if summary.header.hash() != info.hash {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data hash mismatch").into());
     }
-    let Some(transactions) = &block.transactions else {
+    let Some(transactions) = &summary.transactions else {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
     };
     let Some(coinbase_in) = transactions.first.coinbase_input() else {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no coinbase input").into());
     };
     if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
-        && usize_to_u64(transactions.len()) != u64::from(tx_count.get())
+        && usize_to_u64(transactions.txids.len()) != u64::from(tx_count.get())
     {
         return Err(
             RpcError::new(RPC_INTERNAL_ERROR, "Block data transaction count mismatch").into(),
@@ -2589,11 +2588,6 @@ fn execute_get_block(
     else {
         return Ok(DispatchReply::Omitted);
     };
-
-    let stripped_size = block.size_without_witness();
-    let size = block.size_with_witness();
-    let weight = block.weight();
-    assert_eq!(size, raw.len());
 
     let mut coinbase_fields = Vec::with_capacity(5);
     coinbase_fields.push((
@@ -2620,22 +2614,22 @@ fn execute_get_block(
     }
 
     let txids = crate::json::Value::reversed_hex_array(
-        transactions.len(),
-        transactions.iter().map(|tx| tx.txid().to_byte_array()),
+        transactions.txids.len(),
+        transactions.txids.iter().map(|txid| txid.to_byte_array()),
     );
 
     let mut fields = header_fields(info);
     fields.push((
         String::from("strippedsize"),
-        crate::json::Value::unsigned(usize_to_u64(stripped_size)),
+        crate::json::Value::unsigned(usize_to_u64(summary.size_without_witness())),
     ));
     fields.push((
         String::from("size"),
-        crate::json::Value::unsigned(usize_to_u64(size)),
+        crate::json::Value::unsigned(usize_to_u64(summary.size_with_witness())),
     ));
     fields.push((
         String::from("weight"),
-        crate::json::Value::unsigned(usize_to_u64(weight)),
+        crate::json::Value::unsigned(usize_to_u64(summary.weight())),
     ));
     fields.push((
         String::from("coinbase_tx"),
@@ -2646,6 +2640,15 @@ fn execute_get_block(
     Ok(DispatchReply::Encoded(
         envelope.encode_value(&value, *bytes_max)?,
     ))
+}
+
+fn execute_get_block(
+    plan: crate::chain::BlockReadPlan,
+    verbosity: Verbosity,
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    let raw = plan.read_raw().map_err(read_stored_block_error)?;
+    execute_get_block_bytes(&raw, plan.info(), verbosity, target)
 }
 
 fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
@@ -8843,6 +8846,134 @@ mod tests {
         };
         assert_eq!(superfluous_err.code, super::RPC_INTERNAL_ERROR);
         assert_eq!(superfluous_err.message, "Block data could not be decoded");
+    }
+
+    #[test]
+    fn execute_get_block_bytes_renders_the_block_and_reports_each_mismatch() {
+        fn connected(header: crate::block::BlockHeader, tx_count: u32) -> crate::chain::HeaderInfo {
+            crate::chain::HeaderInfo {
+                header,
+                hash: header.hash(),
+                status: crate::chain::HeaderStatus::Connected {
+                    confirmations: std::num::NonZeroU64::new(5).unwrap(),
+                    tx_count: std::num::NonZeroU32::new(tx_count).unwrap(),
+                    next_hash: None,
+                },
+                height: 103,
+                median_time: header.time,
+                target: [0xff; 32],
+                chain_work: crate::pow::Work::ZERO,
+                prev_hash: Some(header.prev),
+            }
+        }
+
+        let target = super::ReplyTarget::Encode {
+            envelope: super::ReplyEnvelope::raw_result(),
+            bytes_max: usize::MAX,
+        };
+        let render = |raw: &[u8], info, verbosity| {
+            let super::DispatchReply::Encoded(encoded) =
+                super::execute_get_block_bytes(raw, info, verbosity, &target).unwrap()
+            else {
+                panic!("expected Encoded");
+            };
+            encoded.as_str().to_owned()
+        };
+
+        let raw = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = crate::block::Block::decode_exact(&raw).unwrap();
+        let transactions = block.transactions.as_ref().unwrap();
+        let info = connected(block.header, u32::try_from(transactions.len()).unwrap());
+        assert_eq!(
+            render(&raw, info, super::Verbosity::Json),
+            concat!(
+                r#"{"hash":"2e1b26f32330298af67653f3e37c35937b07ebf828864abeb68456eef3acdc31","#,
+                r#""confirmations":5,"#,
+                r#""height":103,"#,
+                r#""version":536870912,"#,
+                r#""versionHex":"20000000","#,
+                r#""merkleroot":"25b82fa865e2a4c134b60c5d4d5c15b00fc0f544b083e29840eb4cec44b8ec8e","#,
+                r#""time":1795564087,"#,
+                r#""mediantime":1795564087,"#,
+                r#""nonce":1,"#,
+                r#""bits":"207fffff","#,
+                r#""target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","#,
+                r#""difficulty":0.00000000046565423739069247,"#,
+                r#""chainwork":"0000000000000000000000000000000000000000000000000000000000000000","#,
+                r#""nTx":3,"#,
+                r#""previousblockhash":"4a7b08332755aa5955c301b9b2c3b562cc4fc92d5cb5bca51fd0cdea010a05bf","#,
+                r#""strippedsize":486,"#,
+                r#""size":631,"#,
+                r#""weight":2089,"#,
+                r#""coinbase_tx":{"version":2,"#,
+                r#""locktime":102,"#,
+                r#""sequence":4294967294,"#,
+                r#""coinbase":"016700","#,
+                r#""witness":"0000000000000000000000000000000000000000000000000000000000000000"},"#,
+                r#""tx":["efce6cee0fd4dd9f3542a8e7b1cbac943d87d22383a6a0ab358025cb2ad85927","#,
+                r#""85cd22b7b5402a07a3b0cb8e4e5ea71a315e5a3c6b519cd03cf586c8b40a87f2","#,
+                r#""a041d4b35c28a2577a728ae1f7300ec3cd7d35e0fcba70850a2e7ce223942176"]}"#,
+            )
+        );
+        assert_eq!(
+            render(&raw, info, super::Verbosity::Hex),
+            format!("\"{}\"", super::hex_lower(&raw))
+        );
+        for verbosity in [super::Verbosity::Json, super::Verbosity::Hex] {
+            assert!(matches!(
+                super::execute_get_block_bytes(&raw, info, verbosity, &super::ReplyTarget::Omit),
+                Ok(super::DispatchReply::Omitted)
+            ));
+        }
+
+        let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let genesis_info = connected(crate::chainparams::Network::Regtest.genesis(), 1);
+        let genesis_json =
+            crate::json::parse(render(&genesis, genesis_info, super::Verbosity::Json).as_bytes())
+                .unwrap();
+        let crate::json::Value::Object(coinbase_fields) = field(&genesis_json, "coinbase_tx")
+        else {
+            panic!("coinbase_tx is not an object");
+        };
+        assert!(coinbase_fields.iter().all(|(name, _)| name != "witness"));
+
+        let mut empty = block.header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut empty, 0);
+        let mut no_coinbase = block.header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut no_coinbase, 1);
+        <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+            &transactions.rest[0],
+            &mut no_coinbase,
+        );
+        let mut other_hash = info;
+        other_hash.hash = bitcoin_hashes::sha256d::Hash::hash(b"other");
+        for (raw, info, message) in [
+            (
+                &raw[..raw.len() - 1],
+                other_hash,
+                "Block data could not be decoded",
+            ),
+            (&raw[..], other_hash, "Block data hash mismatch"),
+            (&empty[..], other_hash, "Block data hash mismatch"),
+            (&empty[..], info, "Block data has no transactions"),
+            (&no_coinbase[..], info, "Block data has no coinbase input"),
+            (
+                &raw[..],
+                connected(block.header, 99),
+                "Block data transaction count mismatch",
+            ),
+        ] {
+            let super::DispatchError::Rpc(error) =
+                super::execute_get_block_bytes(raw, info, super::Verbosity::Json, &target)
+                    .unwrap_err()
+            else {
+                panic!("expected RpcError");
+            };
+            assert_eq!(
+                error,
+                super::RpcError::new(super::RPC_INTERNAL_ERROR, message)
+            );
+        }
     }
 
     #[test]
