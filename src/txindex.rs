@@ -2404,11 +2404,12 @@ mod tests {
     }
 
     impl GridBlockReader for FakeGrid {
-        fn read_block(
+        fn read_block_into<'a>(
             &self,
             pointer: crate::grid::BlockPointer,
             expected_kind: crate::grid::UserBlockKind,
-        ) -> Result<Vec<u8>, crate::grid::GridError> {
+            scratch: &'a mut crate::storage::AlignedSectorBuf,
+        ) -> Result<&'a [u8], crate::grid::GridError> {
             self.read_kinds.borrow_mut().push(expected_kind);
             let (kind, payload) = self.read_user_block(pointer)?;
             if kind != expected_kind {
@@ -2416,7 +2417,8 @@ mod tests {
                     crate::grid::GridCorruptReason::BlockKindMismatch,
                 ));
             }
-            Ok(payload)
+            scratch.as_bytes_mut()[..payload.len()].copy_from_slice(&payload);
+            Ok(&scratch.as_bytes()[..payload.len()])
         }
     }
 
