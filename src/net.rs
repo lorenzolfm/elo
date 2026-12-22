@@ -37,9 +37,9 @@ pub(crate) const DESTINATION_LENGTH_MAX: usize = NAME_LENGTH_MAX + ".".len() + "
 
 const _: () = assert!(crate::transport::GARBAGE_LEN_MAX <= u16::MAX as usize);
 
-pub use crate::net_processing::HandshakeError as PeerHandshakeError;
+pub(crate) use crate::net_processing::HandshakeError as PeerHandshakeError;
 pub use crate::net_processing::StallWarning;
-pub use crate::transport::Error as TransportError;
+pub(crate) use crate::transport::Error as TransportError;
 pub use crate::transport::Transport;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,19 +194,6 @@ impl PeerTraffic {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Source {
-    Seeds(Seeds),
-}
-
-impl Source {
-    pub(crate) fn destination(&self) -> std::borrow::Cow<'_, Destination> {
-        match self {
-            Source::Seeds(seeds) => std::borrow::Cow::Owned(seeds.choose()),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Seeds {
     first: &'static str,
     rest: &'static [&'static str],
@@ -223,7 +210,7 @@ impl Seeds {
         })
     }
 
-    fn choose(&self) -> Destination {
+    pub(crate) fn choose(&self) -> Destination {
         let random = std::hash::RandomState::new();
         let first = (random.hash_one(self.first), self.first);
         let (_, seed) = self
@@ -1283,7 +1270,7 @@ fn is_number(label: &str) -> bool {
 }
 
 #[derive(Debug)]
-pub enum LookupError {
+pub(crate) enum LookupError {
     Failed(std::io::Error),
     Timeout { host: String },
     Empty,
@@ -4043,19 +4030,19 @@ mod tests {
     }
 
     #[test]
-    fn a_seeds_source_chooses_each_seed_of_the_network() {
+    fn seeds_choose_each_seed_of_the_network() {
         let network = crate::chainparams::Network::Mainnet;
-        let source = super::Source::Seeds(super::Seeds::new(network).unwrap());
+        let seeds = super::Seeds::new(network).unwrap();
         let mut chosen = std::collections::BTreeSet::new();
         for _ in 0..1000 {
-            let super::Destination::Seed { seed, port } = source.destination().into_owned() else {
+            let super::Destination::Seed { seed, port } = seeds.choose() else {
                 panic!();
             };
             assert_eq!(port, network.default_port());
             chosen.insert(seed.0);
         }
-        let seeds: std::collections::BTreeSet<&str> = network.seeds().iter().copied().collect();
-        assert_eq!(chosen, seeds);
+        let expected: std::collections::BTreeSet<&str> = network.seeds().iter().copied().collect();
+        assert_eq!(chosen, expected);
     }
 
     #[test]

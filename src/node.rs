@@ -23,12 +23,12 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReconnectBackoff {
+pub(crate) struct ReconnectBackoff {
     next: std::time::Duration,
 }
 
 impl ReconnectBackoff {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             next: RECONNECT_WAIT_MIN,
         }
@@ -48,12 +48,6 @@ impl ReconnectBackoff {
         assert!(wait <= RECONNECT_WAIT_MAX, "{wait:?}");
         self.next = wait.saturating_mul(2).min(RECONNECT_WAIT_MAX);
         wait
-    }
-}
-
-impl Default for ReconnectBackoff {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -1231,8 +1225,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     seed.activity = SeedActivity::Backoff(now_instant + wait);
                     self.metrics.record_reconnect();
                     if let Some(seeds) = crate::net::Seeds::new(self.chain.network()) {
-                        let source = crate::net::Source::Seeds(seeds);
-                        let dest = source.destination();
+                        let dest = seeds.choose();
                         on_log(&crate::logging::Event::End {
                             destination: &dest,
                             reason: &reason,
@@ -4061,7 +4054,7 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_peer_end_and_peer_mode_enforce_bounds() {
-        let mut backoff = super::ReconnectBackoff::default();
+        let mut backoff = super::ReconnectBackoff::new();
         let closed = super::PeerEnd::Handshake(crate::net::HandshakeError::Closed);
         assert_eq!(backoff.wait_after(&closed), super::RECONNECT_WAIT_MIN);
         assert_eq!(
