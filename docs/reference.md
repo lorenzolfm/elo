@@ -156,7 +156,8 @@ randomized RFC 1929 credentials for stream isolation and disables OS DNS
 resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
 routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
 `--proxy` if set). Both `--proxy` and `--onion` also accept `localhost:<port>`
-(resolved to `127.0.0.1:<port>` without a DNS lookup). `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
+(resolved to `127.0.0.1:<port>` without a DNS lookup).
+`--onlynet <ipv4|ipv6|onion>` restricts outbound connections
 to the specified network(s) and may be repeated. `--onlynet onion` without
 clearnet networks requires `--proxy` or `--onion`; because DNS seeds and
 clearnet fixed seeds are unavailable under `--onlynet onion`, a fresh node
@@ -207,8 +208,7 @@ Pass `--no-conf` to disable automatic loading.
 Supported TOML keys match the 17 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`, `peer`, and
-`connect`), placed at
-top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
 which overrides global settings. Omitted settings use built-in defaults.
 
