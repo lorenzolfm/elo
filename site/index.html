@@ -440,7 +440,7 @@ nix build</code></pre>
                   <div class="code-group">
                     <p class="code-label" id="docker-step-2-regtest-label">Regtest</p>
                     <div class="code-wrap" data-copy-label="Run the rootless OCI image (regtest)">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-regtest-label"><code>docker run --rm --read-only --cap-drop ALL --network host ghcr.io/lorenzolfm/elo:main --connect 127.0.0.1 regtest</code></pre>
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-regtest-label"><code>docker run --rm --read-only --cap-drop ALL --platform linux/amd64 --network host ghcr.io/lorenzolfm/elo:main --connect 127.0.0.1 regtest</code></pre>
                     </div>
                   </div>
                 </div>
