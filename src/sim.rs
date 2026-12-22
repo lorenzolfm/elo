@@ -2844,10 +2844,9 @@ fn sim_candidate_eligible_for_height(
     has_tip_or_unknown: bool,
 ) -> bool {
     assert!(height >= 1);
-    match candidate.best_height {
-        None => true,
-        Some(best) => height <= best || !has_tip_or_unknown,
-    }
+    candidate
+        .best_height
+        .is_none_or(|best| height <= best || !has_tip_or_unknown)
 }
 
 #[cfg(test)]

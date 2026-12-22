@@ -1081,10 +1081,9 @@ impl Conditions {
 }
 
 fn cast_to_bool(element: &[u8]) -> bool {
-    match element.split_last() {
-        None => false,
-        Some((&last, rest)) => rest.iter().any(|&byte| byte != 0) || (last != 0 && last != 0x80),
-    }
+    element.split_last().is_some_and(|(&last, rest)| {
+        rest.iter().any(|&byte| byte != 0) || (last != 0 && last != 0x80)
+    })
 }
 
 fn script_num(element: &[u8], encoding: NumEncoding) -> Result<i64, ScriptError> {

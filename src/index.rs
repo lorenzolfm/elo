@@ -66,12 +66,9 @@ impl IndexProgressThrottle {
         let slot = &mut self.last[progress.name.slot()];
         let emit = progress.rewound
             || progress.height >= tip_height
-            || match *slot {
-                None => true,
-                Some(last_time) => {
-                    now.saturating_duration_since(last_time) >= INDEX_PROGRESS_INTERVAL
-                }
-            };
+            || slot.is_none_or(|last_time| {
+                now.saturating_duration_since(last_time) >= INDEX_PROGRESS_INTERVAL
+            });
         if emit {
             *slot = Some(now);
         }
