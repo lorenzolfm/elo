@@ -4913,22 +4913,16 @@ fn linked_prefetch_candidates<'block>(
 ) -> Vec<(&'block crate::block::CheckedBlock, crate::utxo::Bip30Check)> {
     assert!(blocks.len() <= crate::utxo::PREFETCH_BATCH_BLOCKS_MAX);
     let network = utxo.network();
-    let mut expected_prev = utxo.best_block();
     let mut candidates = Vec::with_capacity(blocks.len());
-    for (expected_height, &block) in (utxo.height() + 1..).zip(blocks) {
-        let position = block.position();
-        let height = position.height();
-        if height.get() != expected_height
-            || block.header().prev != expected_prev
-            || block_position_from_headers(network, below_tip, tip, height) != Some(position)
-        {
+    for (offset, &block) in blocks.iter().enumerate() {
+        let height = std::num::NonZeroUsize::MIN.saturating_add(utxo.height() + offset);
+        if block_position_from_headers(network, below_tip, tip, height) != Some(block.position()) {
             break;
         }
         candidates.push((
             block,
             bip30_check_from_headers(network, below_tip, tip, height),
         ));
-        expected_prev = position.hash();
     }
     assert!(
         !candidates.is_empty(),
