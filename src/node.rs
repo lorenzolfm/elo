@@ -523,6 +523,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     next_manager_tick: tokio::time::Instant,
     start_instant: tokio::time::Instant,
     start_unix_secs: u64,
+    wall_clock: fn() -> u64,
     _peers_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -620,6 +621,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             next_manager_tick: now_instant,
             start_instant: now_instant,
             start_unix_secs: now_secs,
+            wall_clock: crate::net::clock,
             _peers_guard: peers_guard,
         })
     }
@@ -630,7 +632,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .saturating_duration_since(self.start_instant)
                 .as_secs(),
         );
-        let now_secs = crate::net::clock().max(mono_secs);
+        let now_secs = (self.wall_clock)().max(mono_secs);
         assert!(now_secs >= self.start_unix_secs);
         assert!(now_secs >= mono_secs);
         now_secs
@@ -3522,6 +3524,12 @@ mod tests {
             addrman_dir,
         )
         .unwrap()
+    }
+
+    fn follow_paused_time_only<G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>(
+        node: &mut super::Node<'_, G, R>,
+    ) {
+        node.wall_clock = || 0;
     }
 
     async fn make_synced_on_handle(
@@ -7738,6 +7746,7 @@ mod tests {
                 &rpc_peers_stale,
                 None,
             );
+            follow_paused_time_only(&mut node);
 
             let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
             let start = tokio::time::Instant::now().into_std();
@@ -8354,6 +8363,7 @@ mod tests {
                 &rpc_peers_stale,
                 None,
             );
+            follow_paused_time_only(&mut node);
 
             let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
             let start = tokio::time::Instant::now().into_std();
@@ -10148,6 +10158,7 @@ mod tests {
                 &rpc_stale_tip,
                 None,
             );
+            follow_paused_time_only(&mut node);
 
             let work_min = crate::pow::chain_work_min(crate::chainparams::Network::Regtest);
             let start = tokio::time::Instant::now().into_std();
