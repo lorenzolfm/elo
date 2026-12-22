@@ -758,7 +758,7 @@ impl PendingSyncingStateCommit {
                 committed.is_full().then_some(next)
             }
         };
-        let best = best_after(self.best, self.last, chain.tip());
+        let best = best_after(self.best, self.last, chain);
         Ok(finish_syncing_state_headers(
             self.activity,
             self.sync_timer,
@@ -853,7 +853,7 @@ impl PendingSyncedStateCommit {
             }
         };
         let chain_sync = ChainSync {
-            best: best_after(self.chain_sync.best, self.last, synced_chain.chain().tip()),
+            best: best_after(self.chain_sync.best, self.last, synced_chain.chain()),
             ..self.chain_sync
         };
         Ok(finish_synced_state_headers(
@@ -1860,7 +1860,7 @@ impl SyncingState {
                     )? {
                         InitialAnswer::Ready(Answer::Next(next)) => next,
                         InitialAnswer::Ready(Answer::Skipped(download)) => {
-                            let best = best_after(best, last, chain.tip());
+                            let best = best_after(best, last, chain);
                             let state = SyncingState {
                                 activity,
                                 sync: InitialSync::Outstanding {
@@ -1898,7 +1898,7 @@ impl SyncingState {
             }
             InitialSync::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
-        let best = best_after(best, last, chain.tip());
+        let best = best_after(best, last, chain);
         Ok(SyncingStateStep::Done(finish_syncing_state_headers(
             activity, sync_timer, chain, work_min, salt, branch_tip, best, next,
         )))
@@ -1975,7 +1975,15 @@ impl SyncingState {
                 let InitialSync::Due(download) = sync else {
                     unreachable!("local tick already handled outstanding initial sync");
                 };
-                let get_headers = crate::protocol::GetHeaders::new(download.locator(chain));
+                let locator =
+                    if matches!(download, InitialDownload::PostSync(PostSyncDownload::Chain))
+                        && is_behind(best, chain.tip())
+                    {
+                        locator_below_tip(chain)
+                    } else {
+                        download.locator(chain)
+                    };
+                let get_headers = crate::protocol::GetHeaders::new(locator);
                 let sync = InitialSync::Outstanding {
                     download,
                     sent: now,
@@ -2248,8 +2256,7 @@ impl SyncedState {
                 match answer {
                     PostSyncAnswer::Ready(Answer::Next(next)) => next,
                     PostSyncAnswer::Ready(Answer::Skipped(download)) => {
-                        chain_sync.best =
-                            best_after(chain_sync.best, last, synced_chain.chain().tip());
+                        chain_sync.best = best_after(chain_sync.best, last, synced_chain.chain());
                         let state = SyncedState {
                             activity,
                             sync: PostSyncState::Outstanding {
@@ -2319,7 +2326,7 @@ impl SyncedState {
             }
             PostSyncState::Due(_) => return Err(PeerError::UnsolicitedHeaders),
         };
-        chain_sync.best = best_after(chain_sync.best, last, synced_chain.chain().tip());
+        chain_sync.best = best_after(chain_sync.best, last, synced_chain.chain());
         let (state, received) = finish_synced_state_headers(
             activity,
             send_headers,
@@ -3198,7 +3205,7 @@ impl ChainSync {
         tip: crate::chain::Tip,
         synced: bool,
     ) -> Result<(ChainSync, bool, Option<StallWarning>), PeerError> {
-        let behind = tip.height() > 0 && self.best.is_none_or(|best| best.work < tip.work());
+        let behind = is_behind(self.best, tip);
         let (timer, ask, stall) = match self.timer {
             _ if !behind => (ChainSyncTimer::Off, false, None),
             ChainSyncTimer::Off => (ChainSyncTimer::Behind(now), false, None),
@@ -3284,22 +3291,22 @@ impl ChainSync {
     }
 }
 
+fn is_behind(best: Option<PeerBest>, tip: crate::chain::Tip) -> bool {
+    tip.height() > 0 && best.is_none_or(|best| best.work < tip.work())
+}
+
 fn best_after(
     best: Option<PeerBest>,
     last: Option<bitcoin_hashes::sha256d::Hash>,
-    tip: crate::chain::Tip,
+    chain: &impl crate::chain::ChainAccess,
 ) -> Option<PeerBest> {
-    if last == Some(tip.hash()) {
-        if let Some(prev) = best {
-            assert!(tip.work() >= prev.work);
-        }
-        Some(PeerBest {
-            work: tip.work(),
-            height: tip.height(),
-        })
-    } else {
-        best
+    let Some((work, height)) = last.and_then(|hash| chain.header_work_and_height(hash)) else {
+        return best;
+    };
+    if best.is_some_and(|prev| work < prev.work) {
+        return best;
     }
+    Some(PeerBest { work, height })
 }
 
 fn locator_below_tip(chain: &impl crate::chain::ChainAccess) -> Vec<bitcoin_hashes::sha256d::Hash> {
@@ -5099,6 +5106,10 @@ pub(crate) mod fuzz {
             matches!(self.get_headers, GetHeadersModel::Ended)
         }
 
+        fn is_behind(&self) -> bool {
+            self.height() > 0 && self.best.is_none_or(|best| best < self.work())
+        }
+
         fn tick(
             &mut self,
             now: std::time::Instant,
@@ -5132,8 +5143,14 @@ pub(crate) mod fuzz {
             if let Some(stall) = chain_sync_stall {
                 stalls.push(stall);
             }
-            let locator = if ask {
-                self.get_headers = GetHeadersModel::Due;
+            let probe_below_tip = matches!(self.chain_sync, ChainSyncModel::Syncing)
+                && matches!(self.download, DownloadModel::Chain)
+                && self.work() >= self.work_min
+                && self.is_behind();
+            let locator = if ask || probe_below_tip {
+                if ask {
+                    self.get_headers = GetHeadersModel::Due;
+                }
                 self.locator_below()
                     .into_iter()
                     .map(|(hash, _)| hash)
@@ -5244,7 +5261,7 @@ pub(crate) mod fuzz {
             &mut self,
             now: std::time::Instant,
         ) -> Result<(bool, Option<super::StallWarning>), super::PeerError> {
-            let behind = self.height() > 0 && self.best.is_none_or(|best| best < self.work());
+            let behind = self.is_behind();
             let synced = matches!(self.get_headers, GetHeadersModel::Ended);
             let (chain_sync, ask, stall) = match self.chain_sync {
                 ChainSyncModel::Syncing => (ChainSyncModel::Syncing, false, None),
@@ -5323,8 +5340,10 @@ pub(crate) mod fuzz {
                 let last = crate::protocol::Headers::decode(&mut message.payload())
                     .ok()
                     .and_then(|headers| headers.last().map(crate::block::BlockHeader::hash));
-                if last == Some(self.tip()) {
-                    self.best = self.best.max(Some(self.work()));
+                if let Some(height) =
+                    last.and_then(|hash| self.chain.iter().position(|active| *active == hash))
+                {
+                    self.best = self.best.max(Some(self.work_at(height)));
                 }
                 if matches!(received, ReceivedExpected::Synced)
                     && matches!(self.chain_sync, ChainSyncModel::Syncing)
@@ -7151,7 +7170,7 @@ mod tests {
         let work_min = chain.tip().work();
         let peer = peer_with(start_with(&mut chain, work_min));
         let (peer, get_headers) = first_get_headers(peer, start);
-        assert_eq!(get_headers, get_headers_on(&headers));
+        assert_eq!(get_headers, get_headers_on(&headers[..headers.len() - 1]));
         let received = peer.receive(&headers_message(&[]), crate::fixtures::CLOCK);
         let Ok(TestSyncingReceived::Synced(_, tip)) = received else {
             panic!("{received:?}");
@@ -10395,5 +10414,322 @@ mod tests {
         else {
             panic!("synced locator-due tick should require chain");
         };
+    }
+
+    fn regtest_with(headers: &[crate::block::BlockHeader]) -> crate::chain::Chain {
+        let mut chain = regtest();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        assert_eq!(chain.tip().height(), headers.len());
+        chain
+    }
+
+    fn syncing_on(chain: &crate::chain::Chain) -> super::SyncingState {
+        super::SyncingState::new(chain, chain.tip().work(), SALT, 0)
+    }
+
+    fn ask_for_headers(
+        syncing: super::SyncingState,
+        chain: &crate::chain::Chain,
+        now: std::time::Instant,
+    ) -> (super::SyncingState, crate::protocol::GetHeaders) {
+        let (syncing, outbound, _) = syncing.tick(chain, now, 1).unwrap();
+        let get_headers = outbound.get_headers.unwrap();
+        let Some(nonce) = outbound.ping else {
+            return (syncing, get_headers);
+        };
+        let super::LocalReceive::NoReply(syncing) =
+            syncing.receive_local(&pong(nonce), now).unwrap()
+        else {
+            panic!("expected pong handled locally");
+        };
+        (syncing, get_headers)
+    }
+
+    fn sync_with(
+        syncing: super::SyncingState,
+        chain: &mut crate::chain::Chain,
+        headers: &[crate::block::BlockHeader],
+        now: std::time::Instant,
+    ) -> super::SyncedState {
+        let step = syncing
+            .receive_step(
+                chain,
+                None,
+                &headers_message(headers),
+                crate::fixtures::CLOCK,
+                now,
+            )
+            .unwrap();
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced, tip)) = step
+        else {
+            panic!("expected synced without a commit: {step:?}");
+        };
+        assert_eq!(tip, chain.tip());
+        *synced
+    }
+
+    fn tick_and_pong(
+        synced: super::SyncedState,
+        chain: &crate::chain::Chain,
+        now: std::time::Instant,
+    ) -> Result<
+        (
+            super::SyncedState,
+            super::SyncedOutbound,
+            std::time::Instant,
+        ),
+        super::PeerError,
+    > {
+        let (synced, outbound, wake) = synced.tick(chain, None, now, 1)?;
+        let Some(nonce) = outbound.ping else {
+            return Ok((synced, outbound, wake));
+        };
+        let super::LocalReceive::NoReply(synced) =
+            synced.receive_local_non_block(&pong(nonce), now)?
+        else {
+            panic!("expected pong handled locally");
+        };
+        Ok((synced, outbound, wake))
+    }
+
+    fn has_chain_sync_stall(outbound: &super::SyncedOutbound) -> bool {
+        outbound
+            .stalls
+            .iter()
+            .any(|stall| stall.kind() == super::StallKind::ChainSync)
+    }
+
+    #[test]
+    fn tip_peer_proves_tip_in_one_round_trip_without_chain_sync_stalls() {
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let mut chain = regtest_with(&headers);
+        let tip = chain.tip();
+        let start = std::time::Instant::now();
+        let (syncing, get_headers) = ask_for_headers(syncing_on(&chain), &chain, start);
+        assert_eq!(get_headers, get_headers_on(&headers[..2]));
+        let mut synced = sync_with(syncing, &mut chain, &headers[2..], start);
+        assert_eq!(
+            synced.best(),
+            Some(super::PeerBest::for_test(tip.work(), tip.height()))
+        );
+
+        let end = start + super::CHAIN_SYNC_TIMEOUT + super::HEADERS_TIMEOUT * 2;
+        let mut now = start;
+        while now < end {
+            let (next, outbound, wake) = tick_and_pong(synced, &chain, now).unwrap();
+            assert!(!has_chain_sync_stall(&outbound));
+            assert!(!matches!(
+                outbound.action,
+                super::SyncedAction::GetHeaders(_)
+            ));
+            assert!(wake > now);
+            synced = next;
+            now = wake;
+        }
+    }
+
+    #[test]
+    fn initial_sync_on_genesis_asks_from_genesis() {
+        let chain = regtest();
+        let start = std::time::Instant::now();
+        let (_, get_headers) = ask_for_headers(syncing_on(&chain), &chain, start);
+        assert_eq!(get_headers, get_headers_on(&[]));
+    }
+
+    #[test]
+    fn initial_sync_asks_below_the_tip_until_the_peer_has_our_tip() {
+        let headers = crate::fixtures::headers_on_genesis(2001);
+        let mut chain = regtest_with(&headers[..1]);
+        let start = std::time::Instant::now();
+        let (syncing, get_headers) = ask_for_headers(syncing_on(&chain), &chain, start);
+        assert_eq!(get_headers, get_headers_on(&[]));
+
+        let step = syncing
+            .receive_step(
+                &mut chain,
+                None,
+                &headers_message(&headers[..2000]),
+                crate::fixtures::CLOCK,
+                start,
+            )
+            .unwrap();
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::NoReply(syncing)) = step
+        else {
+            panic!("expected a full batch to continue the sync: {step:?}");
+        };
+        assert_eq!(chain.tip().height(), 2000);
+        let (syncing, get_headers) = ask_for_headers(syncing, &chain, start);
+        assert_eq!(get_headers, get_headers_on(&headers[..2000]));
+
+        let empty = sync_with(syncing, &mut chain, &[], start);
+        assert_eq!(empty.best().map(super::PeerBest::height), Some(2000));
+    }
+
+    #[test]
+    fn initial_sync_asks_below_a_tip_that_moved_past_the_best_of_the_peer() {
+        let headers = crate::fixtures::headers_on_genesis(2001);
+        let mut chain = regtest();
+        let start = std::time::Instant::now();
+        let (syncing, _) = ask_for_headers(syncing_on(&chain), &chain, start);
+        let step = syncing
+            .receive_step(
+                &mut chain,
+                None,
+                &headers_message(&headers[..2000]),
+                crate::fixtures::CLOCK,
+                start,
+            )
+            .unwrap();
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::NoReply(syncing)) = step
+        else {
+            panic!("expected a full batch to continue the sync: {step:?}");
+        };
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[2000..]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+
+        let (syncing, get_headers) = ask_for_headers(syncing, &chain, start);
+        assert_eq!(
+            get_headers,
+            crate::protocol::GetHeaders::new(super::locator_below_tip(&chain))
+        );
+        let synced = sync_with(syncing, &mut chain, &headers[2000..], start);
+        assert_eq!(synced.best().map(super::PeerBest::height), Some(2001));
+        let (_, outbound, _) = tick_and_pong(synced, &chain, start).unwrap();
+        assert!(!has_chain_sync_stall(&outbound));
+    }
+
+    #[test]
+    fn peer_without_our_tip_is_warned_asked_and_dropped() {
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let mut chain = regtest_with(&headers);
+        let start = std::time::Instant::now();
+        let (syncing, get_headers) = ask_for_headers(syncing_on(&chain), &chain, start);
+        assert_eq!(get_headers, get_headers_on(&headers[..2]));
+        let mut synced = sync_with(syncing, &mut chain, &[], start);
+        assert_eq!(synced.best(), None);
+
+        let drop_at = start + super::CHAIN_SYNC_TIMEOUT + super::HEADERS_TIMEOUT;
+        let mut warned_at = Vec::new();
+        let mut asked_at = Vec::new();
+        let mut now = start;
+        while now < drop_at {
+            let (next, outbound, wake) = tick_and_pong(synced, &chain, now).unwrap();
+            if has_chain_sync_stall(&outbound) {
+                warned_at.push(now.duration_since(start));
+            }
+            if let super::SyncedAction::GetHeaders(get_headers) = outbound.action {
+                assert_eq!(get_headers, get_headers_on(&headers[..2]));
+                asked_at.push(now.duration_since(start));
+            }
+            assert!(wake > now);
+            synced = next;
+            now = wake;
+        }
+        assert_eq!(now, drop_at);
+        assert_eq!(warned_at, [super::CHAIN_SYNC_STALL_WARN]);
+        assert_eq!(asked_at, [super::CHAIN_SYNC_TIMEOUT]);
+        assert_eq!(
+            tick_and_pong(synced, &chain, now).err(),
+            Some(super::PeerError::ChainSyncTimeout)
+        );
+    }
+
+    #[test]
+    fn best_after_resolves_active_ancestors_monotonically_and_handles_reorg_equal_work() {
+        let mut chain = regtest();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let clock = u64::from(headers.last().unwrap().time);
+        chain
+            .extend(crate::fixtures::headers_batch(&headers[..2]), clock)
+            .unwrap();
+        let tip_2 = chain.tip();
+        let start = std::time::Instant::now();
+
+        let syncing = super::SyncingState::new(
+            &chain,
+            tip_2.work(),
+            crate::headerssync::Salt::new([9, 10], 0),
+            0,
+        );
+        let (syncing, outbound, _) = syncing.tick(&chain, start, 1).unwrap();
+        assert_eq!(
+            outbound.get_headers,
+            Some(crate::protocol::GetHeaders::new(super::locator_below_tip(
+                &chain
+            )))
+        );
+
+        chain
+            .extend(crate::fixtures::headers_batch(&headers[2..]), clock)
+            .unwrap();
+        let tip_3 = chain.tip();
+        assert_eq!(tip_3.height(), 3);
+
+        let reply_h2 = headers_message(&headers[1..2]);
+        let super::SyncingStateStep::Done(super::SyncingStateReceived::Synced(synced, _)) = syncing
+            .receive_step(&mut chain, None, &reply_h2, clock, start)
+            .unwrap()
+        else {
+            panic!("expected stale tip reply to complete sync");
+        };
+        assert_eq!(
+            synced.best(),
+            Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
+
+        let h1_hash = headers[0].hash();
+        let h2_hash = headers[1].hash();
+        let genesis_hash = crate::chainparams::Network::Regtest.genesis().hash();
+        let unknown_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x42; 32]);
+        assert_eq!(
+            chain.header_work_and_height(genesis_hash).map(|(_, h)| h),
+            Some(0)
+        );
+        assert_eq!(chain.header_work_and_height(unknown_hash), None);
+        let (work_1, height_1) = chain.header_work_and_height(h1_hash).unwrap();
+        assert_eq!(height_1, 1);
+        assert!(work_1 < tip_2.work());
+
+        assert_eq!(
+            super::best_after(
+                Some(super::PeerBest::for_test(tip_2.work(), 2)),
+                None,
+                &chain
+            ),
+            Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
+        assert_eq!(
+            super::best_after(
+                Some(super::PeerBest::for_test(tip_2.work(), 2)),
+                Some(unknown_hash),
+                &chain
+            ),
+            Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
+        assert_eq!(
+            super::best_after(
+                Some(super::PeerBest::for_test(tip_2.work(), 2)),
+                Some(h1_hash),
+                &chain
+            ),
+            Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
+        assert_eq!(
+            super::best_after(
+                Some(super::PeerBest::for_test(tip_2.work(), 1)),
+                Some(h2_hash),
+                &chain
+            ),
+            Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
     }
 }

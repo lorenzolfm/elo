@@ -475,6 +475,10 @@ pub(crate) trait ChainAccess {
     fn forest_metrics(&self) -> crate::utxo::UtxoForestMetrics;
     fn blocks_connected(&self) -> u64;
     fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool;
+    fn header_work_and_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(crate::pow::Work, usize)>;
     fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash>;
     fn block_position(&self, height: std::num::NonZeroUsize) -> Option<BlockPosition>;
     fn sync_start_on_tip(&self) -> SyncStart;
@@ -1426,6 +1430,13 @@ impl Chain {
         self.inner.borrow().header_heights.contains_key(&hash)
     }
 
+    pub(crate) fn header_work_and_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(crate::pow::Work, usize)> {
+        self.inner.borrow().header_work_and_height(hash)
+    }
+
     pub(crate) fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
         self.inner.borrow().locator()
     }
@@ -1564,6 +1575,13 @@ impl ChainAccess for Chain {
         Chain::contains_header(self, hash)
     }
 
+    fn header_work_and_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(crate::pow::Work, usize)> {
+        Chain::header_work_and_height(self, hash)
+    }
+
     fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
         Chain::locator(self)
     }
@@ -1663,6 +1681,13 @@ impl ChainAccess for ChainInner {
 
     fn contains_header(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
         self.header_heights.contains_key(&hash)
+    }
+
+    fn header_work_and_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(crate::pow::Work, usize)> {
+        ChainInner::header_work_and_height(self, hash)
     }
 
     fn locator(&self) -> Vec<bitcoin_hashes::sha256d::Hash> {
@@ -3627,6 +3652,14 @@ impl ChainInner {
         assert!(work > crate::pow::Work::ZERO);
         assert!(work <= self.work);
         work
+    }
+
+    fn header_work_and_height(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(crate::pow::Work, usize)> {
+        let height = self.header_height(hash)?;
+        Some((self.work_at(height), height))
     }
 
     fn sync_start(&self, height: usize) -> SyncStart {
