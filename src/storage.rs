@@ -1317,6 +1317,11 @@ struct PosixBlockFiles {
     cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
 }
 
+enum PosixBlockTarget<'a> {
+    Segment(SegmentKind, u32),
+    Fixed(&'a std::fs::File),
+}
+
 impl PosixBlockFiles {
     fn new(
         dir: std::path::PathBuf,
@@ -1379,7 +1384,6 @@ impl PosixBlockFiles {
             .map(|active| (active.segment, active.sync_state))
     }
 
-    #[cfg(test)]
     fn flush_dirty_segment(&self, kind: SegmentKind) -> Result<bool, StorageError> {
         assert_ne!(kind, SegmentKind::Filter);
         let dirty = {
@@ -1414,27 +1418,16 @@ impl PosixBlockFiles {
     ) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
         assert_ne!(kind, SegmentKind::Filter);
         self.invalidate_cached_read_segment(kind, segment);
-        let previous_dirty = {
+        {
             let mut active_slots = self.lock_active();
-            if let Some(active) = &mut active_slots[kind.index()] {
-                if active.segment == segment {
-                    active.sync_state = SegmentSyncState::Dirty;
-                    return Ok(std::sync::Arc::clone(&active.handle));
-                }
-                if active.sync_state == SegmentSyncState::Dirty {
-                    Some((active.segment, std::sync::Arc::clone(&active.handle)))
-                } else {
-                    None
-                }
-            } else {
-                None
+            if let Some(active) = &mut active_slots[kind.index()]
+                && active.segment == segment
+            {
+                active.sync_state = SegmentSyncState::Dirty;
+                return Ok(std::sync::Arc::clone(&active.handle));
             }
-        };
-        if let Some((prev_segment, prev_handle)) = previous_dirty {
-            prev_handle.sync_all().map_err(|error| {
-                StorageError::from_io(kind.file_id(prev_segment), Operation::Sync, &error)
-            })?;
         }
+        let _flushed = self.flush_dirty_segment(kind)?;
         let dir_path = self.dir.join(kind.dir_name());
         let path = dir_path.join(kind.file_name(segment));
         let opened =
@@ -1479,32 +1472,30 @@ impl PosixBlockFiles {
         }
     }
 
+    fn target(&self, file: FileId) -> PosixBlockTarget<'_> {
+        match file {
+            FileId::BlockSegment(segment) => PosixBlockTarget::Segment(SegmentKind::Block, segment),
+            FileId::UndoSegment(segment) => PosixBlockTarget::Segment(SegmentKind::Undo, segment),
+            FileId::BlockMeta => PosixBlockTarget::Fixed(self.block_meta.as_ref()),
+            FileId::UtxoGrid => PosixBlockTarget::Fixed(&self.utxo_grid.0),
+            other => panic!("not a block storage file: {other:?}"),
+        }
+    }
+
     fn with_read_handle<R>(
         &self,
         file: FileId,
         read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        assert!(file.is_block_storage_file());
-        match file {
-            FileId::BlockSegment(segment) => {
-                if let Some(handle) = self.cached_active_segment(SegmentKind::Block, segment) {
+        match self.target(file) {
+            PosixBlockTarget::Segment(kind, segment) => {
+                if let Some(handle) = self.cached_active_segment(kind, segment) {
                     return read(handle.as_ref());
                 }
-                let handle =
-                    open_existing_data_file(&self.segment_path(SegmentKind::Block, segment), file)?;
+                let handle = open_existing_data_file(&self.segment_path(kind, segment), file)?;
                 read(&handle)
             }
-            FileId::UndoSegment(segment) => {
-                if let Some(handle) = self.cached_active_segment(SegmentKind::Undo, segment) {
-                    return read(handle.as_ref());
-                }
-                let handle =
-                    open_existing_data_file(&self.segment_path(SegmentKind::Undo, segment), file)?;
-                read(&handle)
-            }
-            FileId::BlockMeta => read(self.block_meta.as_ref()),
-            FileId::UtxoGrid => read(&self.utxo_grid.0),
-            other => panic!("not a block storage file: {other:?}"),
+            PosixBlockTarget::Fixed(handle) => read(handle),
         }
     }
 
@@ -1513,19 +1504,12 @@ impl PosixBlockFiles {
         file: FileId,
         write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
     ) -> Result<R, StorageError> {
-        assert!(file.is_block_storage_file());
-        match file {
-            FileId::BlockSegment(segment) => {
-                let handle = self.ensure_segment_open_for_write(SegmentKind::Block, segment)?;
+        match self.target(file) {
+            PosixBlockTarget::Segment(kind, segment) => {
+                let handle = self.ensure_segment_open_for_write(kind, segment)?;
                 write(handle.as_ref())
             }
-            FileId::UndoSegment(segment) => {
-                let handle = self.ensure_segment_open_for_write(SegmentKind::Undo, segment)?;
-                write(handle.as_ref())
-            }
-            FileId::BlockMeta => write(self.block_meta.as_ref()),
-            FileId::UtxoGrid => write(&self.utxo_grid.0),
-            other => panic!("not a block storage file: {other:?}"),
+            PosixBlockTarget::Fixed(handle) => write(handle),
         }
     }
 
@@ -1536,7 +1520,6 @@ impl PosixBlockFiles {
         start_sector: u64,
         out: &mut [Sector],
     ) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         assert!(!out.is_empty());
         self.with_read_handle(file, |handle| {
             read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
@@ -1549,7 +1532,6 @@ impl PosixBlockFiles {
         start_sector: u64,
         out: AlignedReadBuffer<'_>,
     ) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         self.with_read_handle(file, |handle| {
             read_aligned_bytes_from_handle(handle, file, start_sector, out)
         })
@@ -1562,7 +1544,6 @@ impl PosixBlockFiles {
         start_sector: u64,
         data: &[Sector],
     ) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         assert!(!data.is_empty());
         let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
         self.with_write_handle(file, |handle| {
@@ -1576,7 +1557,6 @@ impl PosixBlockFiles {
         start_sector: u64,
         data: &AlignedSectorBuf,
     ) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
         self.with_write_handle(file, |handle| {
             write_aligned_bytes_to_handle(handle, file, range, data)
@@ -1590,7 +1570,6 @@ impl PosixBlockFiles {
         start_sector: u64,
         data: &[u8],
     ) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         assert!(!data.is_empty());
         let total_sectors = data.len().div_ceil(SECTOR_SIZE);
         let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
@@ -1601,25 +1580,15 @@ impl PosixBlockFiles {
 
     #[cfg_attr(false, mutants::skip)]
     fn sync(&self, file: FileId) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
-        match file {
-            FileId::BlockSegment(segment) => self.sync_segment(SegmentKind::Block, segment),
-            FileId::UndoSegment(segment) => self.sync_segment(SegmentKind::Undo, segment),
-            FileId::BlockMeta => self
-                .block_meta
+        match self.target(file) {
+            PosixBlockTarget::Segment(kind, segment) => self.sync_segment(kind, segment),
+            PosixBlockTarget::Fixed(handle) => handle
                 .sync_all()
                 .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
-            FileId::UtxoGrid => self
-                .utxo_grid
-                .0
-                .sync_all()
-                .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
-            other => panic!("not a block storage file: {other:?}"),
         }
     }
 
     fn truncate_sectors(&self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
-        assert!(file.is_block_storage_file());
         let byte_len = sector_byte_offset(sector_count);
         self.with_write_handle(file, |handle| {
             handle
@@ -1629,25 +1598,14 @@ impl PosixBlockFiles {
     }
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
-        assert!(file.is_block_storage_file());
-        match file {
-            FileId::BlockSegment(segment) => self.segment_file_bytes(SegmentKind::Block, segment),
-            FileId::UndoSegment(segment) => self.segment_file_bytes(SegmentKind::Undo, segment),
-            FileId::BlockMeta => {
-                let metadata = self
-                    .block_meta
+        match self.target(file) {
+            PosixBlockTarget::Segment(kind, segment) => self.segment_file_bytes(kind, segment),
+            PosixBlockTarget::Fixed(handle) => {
+                let metadata = handle
                     .metadata()
                     .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
                 Ok(metadata.len())
             }
-            FileId::UtxoGrid => {
-                let metadata =
-                    self.utxo_grid.0.metadata().map_err(|error| {
-                        StorageError::from_io(file, Operation::Metadata, &error)
-                    })?;
-                Ok(metadata.len())
-            }
-            other => panic!("not a block storage file: {other:?}"),
         }
     }
 
@@ -4030,6 +3988,17 @@ impl BlockCursor {
         next_tx_num: 0,
         next_out_num: 0,
     };
+
+    const fn staged_cursor(&self) -> StagedCursor {
+        StagedCursor {
+            blk_active_segment: self.blk_active_segment,
+            blk_active_sectors: self.blk_active_sectors,
+            undo_active_segment: self.undo_active_segment,
+            undo_active_sectors: self.undo_active_sectors,
+            next_tx_num: self.next_tx_num,
+            next_out_num: self.next_out_num,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -6067,45 +6036,60 @@ pub(crate) struct LoadedHeaders {
     pub(crate) block_tx_counts: Vec<std::num::NonZeroU32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedCursor {
+    blk_active_segment: u32,
+    blk_active_sectors: u32,
+    undo_active_segment: u32,
+    undo_active_sectors: u32,
+    next_tx_num: u64,
+    next_out_num: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedVersion {
+    blocks: BlockCursor,
+    staged_height: u64,
+    reorg_epoch: u64,
+}
+
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedBlocksCommit {
-    expected_blocks: BlockCursor,
-    staged_height: u64,
-    reorg_epoch: u64,
+    base: StagedVersion,
     new_blocks: BlockCursor,
     new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
     new_meta_tail: Vec<BlockMeta>,
 }
 
+#[derive(Debug)]
+struct StageBlocksSnapshot {
+    base: StagedVersion,
+    cursor: StagedCursor,
+    segment_sectors_max: u32,
+}
+
 #[must_use]
 #[derive(Debug)]
-pub(crate) struct StageBlocksSnapshot {
-    expected_blocks: BlockCursor,
-    expected_staged_height: u64,
-    expected_reorg_epoch: u64,
-    blk_active_segment: u32,
-    blk_active_sectors: u32,
-    undo_active_segment: u32,
-    undo_active_sectors: u32,
-    next_tx_num: u64,
-    next_out_num: u64,
-    segment_sectors_max: u32,
+pub(crate) struct StageBlocksPlan {
+    snapshot: StageBlocksSnapshot,
     storage: Box<dyn Storage>,
+}
+
+impl StageBlocksPlan {
+    pub(crate) fn prepare(
+        mut self,
+        records: &[BlockRecord<'_>],
+    ) -> Result<PreparedStagedBlocks, StorageError> {
+        prepare_stage_blocks(self.snapshot, self.storage.as_mut(), records)
+    }
 }
 
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedStagedBlocks {
-    expected_blocks: BlockCursor,
-    expected_staged_height: u64,
-    expected_reorg_epoch: u64,
-    blk_active_segment: u32,
-    blk_active_sectors: u32,
-    undo_active_segment: u32,
-    undo_active_sectors: u32,
-    next_tx_num: u64,
-    next_out_num: u64,
+    base: StagedVersion,
+    cursor: StagedCursor,
     appended_metas: Vec<BlockMeta>,
     touched_blk_segments: Vec<u32>,
     touched_undo_segments: Vec<u32>,
@@ -6117,16 +6101,9 @@ pub(crate) struct PreparedStagedBlocks {
 #[derive(Debug)]
 pub(crate) struct StagedBlocksPrepareSnapshot {
     network: crate::chainparams::Network,
-    expected_blocks: BlockCursor,
-    reorg_epoch: u64,
-    staged_height: u64,
+    base: StagedVersion,
     header_count: u64,
-    staged_blk_active_segment: u32,
-    staged_blk_active_sectors: u32,
-    staged_undo_active_segment: u32,
-    staged_undo_active_sectors: u32,
-    staged_next_tx_num: u64,
-    staged_next_out_num: u64,
+    cursor: StagedCursor,
     touched_blk_segments: Vec<u32>,
     touched_undo_segments: Vec<u32>,
     block_meta_tail: Vec<BlockMeta>,
@@ -6134,6 +6111,7 @@ pub(crate) struct StagedBlocksPrepareSnapshot {
 }
 
 #[must_use]
+#[derive(Debug)]
 pub(crate) struct StagedBlocksPreparePlan {
     pub(crate) snapshot: StagedBlocksPrepareSnapshot,
     pub(crate) storage: Box<dyn Storage>,
@@ -6141,12 +6119,7 @@ pub(crate) struct StagedBlocksPreparePlan {
 
 #[derive(Clone, Debug)]
 struct StagedBlocks {
-    blk_active_segment: u32,
-    blk_active_sectors: u32,
-    undo_active_segment: u32,
-    undo_active_sectors: u32,
-    next_tx_num: u64,
-    next_out_num: u64,
+    cursor: StagedCursor,
     metas: Vec<BlockMeta>,
     touched_blk_segments: Vec<u32>,
     touched_undo_segments: Vec<u32>,
@@ -6157,12 +6130,7 @@ struct StagedBlocks {
 impl StagedBlocks {
     fn empty() -> StagedBlocks {
         let staged = StagedBlocks {
-            blk_active_segment: BlockCursor::EMPTY.blk_active_segment,
-            blk_active_sectors: BlockCursor::EMPTY.blk_active_sectors,
-            undo_active_segment: BlockCursor::EMPTY.undo_active_segment,
-            undo_active_sectors: BlockCursor::EMPTY.undo_active_sectors,
-            next_tx_num: BlockCursor::EMPTY.next_tx_num,
-            next_out_num: BlockCursor::EMPTY.next_out_num,
+            cursor: BlockCursor::EMPTY.staged_cursor(),
             metas: Vec::new(),
             touched_blk_segments: Vec::new(),
             touched_undo_segments: Vec::new(),
@@ -6188,12 +6156,7 @@ impl StagedBlocks {
             cursor.undo_active_segment,
         )?;
         let staged = StagedBlocks {
-            blk_active_segment: cursor.blk_active_segment,
-            blk_active_sectors: cursor.blk_active_sectors,
-            undo_active_segment: cursor.undo_active_segment,
-            undo_active_sectors: cursor.undo_active_sectors,
-            next_tx_num: cursor.next_tx_num,
-            next_out_num: cursor.next_out_num,
+            cursor: cursor.staged_cursor(),
             metas: Vec::new(),
             touched_blk_segments: Vec::new(),
             touched_undo_segments: Vec::new(),
@@ -6208,21 +6171,16 @@ impl StagedBlocks {
     fn assert_invariants(&self) {
         assert_eq!(
             self.blk_sealed_bytes.segment_count(),
-            self.blk_active_segment
+            self.cursor.blk_active_segment
         );
         assert_eq!(
             self.undo_sealed_bytes.segment_count(),
-            self.undo_active_segment
+            self.cursor.undo_active_segment
         );
     }
 
     fn set_cursor_fields(&mut self, cursor: BlockCursor) {
-        self.blk_active_segment = cursor.blk_active_segment;
-        self.blk_active_sectors = cursor.blk_active_sectors;
-        self.undo_active_segment = cursor.undo_active_segment;
-        self.undo_active_sectors = cursor.undo_active_sectors;
-        self.next_tx_num = cursor.next_tx_num;
-        self.next_out_num = cursor.next_out_num;
+        self.cursor = cursor.staged_cursor();
         self.metas.clear();
         self.touched_blk_segments.clear();
         self.touched_undo_segments.clear();
@@ -6238,12 +6196,7 @@ impl StagedBlocks {
 
     fn commit_to_cursor(&mut self, cursor: BlockCursor) {
         self.assert_invariants();
-        assert_eq!(cursor.blk_active_segment, self.blk_active_segment);
-        assert_eq!(cursor.blk_active_sectors, self.blk_active_sectors);
-        assert_eq!(cursor.undo_active_segment, self.undo_active_segment);
-        assert_eq!(cursor.undo_active_sectors, self.undo_active_sectors);
-        assert_eq!(cursor.next_tx_num, self.next_tx_num);
-        assert_eq!(cursor.next_out_num, self.next_out_num);
+        assert_eq!(cursor.staged_cursor(), self.cursor);
         self.set_cursor_fields(cursor);
         self.assert_invariants();
     }
@@ -6258,8 +6211,8 @@ impl StagedBlocks {
     ) {
         self.assert_invariants();
         assert!(self.metas.is_empty());
-        assert_eq!(self.blk_active_segment, base.blk_active_segment);
-        assert_eq!(self.undo_active_segment, base.undo_active_segment);
+        assert_eq!(self.cursor.blk_active_segment, base.blk_active_segment);
+        assert_eq!(self.cursor.undo_active_segment, base.undo_active_segment);
         self.blk_sealed_bytes.extend(sealed_blk_bytes);
         self.undo_sealed_bytes.extend(sealed_undo_bytes);
         self.set_cursor_fields(new_cursor);
@@ -9070,19 +9023,19 @@ impl HeaderStore {
     pub(crate) fn size_on_disk(&self) -> u64 {
         self.staged.assert_invariants();
         if self.staged_blocks_height() == 0 {
-            assert_eq!(self.staged.blk_active_segment, 0);
-            assert_eq!(self.staged.undo_active_segment, 0);
+            assert_eq!(self.staged.cursor.blk_active_segment, 0);
+            assert_eq!(self.staged.cursor.undo_active_segment, 0);
             assert_eq!(self.staged.blk_sealed_bytes.total(), 0);
             assert_eq!(self.staged.undo_sealed_bytes.total(), 0);
             return 0;
         }
         let blk_active = self
             .storage
-            .file_bytes(FileId::BlockSegment(self.staged.blk_active_segment))
+            .file_bytes(FileId::BlockSegment(self.staged.cursor.blk_active_segment))
             .unwrap_or(0);
         let undo_active = self
             .storage
-            .file_bytes(FileId::UndoSegment(self.staged.undo_active_segment))
+            .file_bytes(FileId::UndoSegment(self.staged.cursor.undo_active_segment))
             .unwrap_or(0);
         self.staged
             .blk_sealed_bytes
@@ -9093,8 +9046,8 @@ impl HeaderStore {
     }
 
     pub(crate) fn staged_next_out_num(&self) -> u64 {
-        assert!(self.staged.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        self.staged.next_out_num
+        assert!(self.staged.cursor.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        self.staged.cursor.next_out_num
     }
 
     pub(crate) fn next_out_num(&self) -> u64 {
@@ -9480,7 +9433,7 @@ impl HeaderStore {
         assert!(
             records
                 .iter()
-                .try_fold(self.staged.next_out_num, |acc, record| {
+                .try_fold(self.staged.cursor.next_out_num, |acc, record| {
                     acc.checked_add(u64::from(record.out_count))
                 })
                 .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
@@ -9488,48 +9441,32 @@ impl HeaderStore {
         Ok(())
     }
 
+    fn staged_version(&self) -> StagedVersion {
+        const { assert!(usize::BITS <= u64::BITS) };
+        StagedVersion {
+            blocks: self.blocks,
+            staged_height: self.staged_blocks_height() as u64,
+            reorg_epoch: self.reorg_epoch,
+        }
+    }
+
+    fn stage_blocks_snapshot(&self) -> StageBlocksSnapshot {
+        StageBlocksSnapshot {
+            base: self.staged_version(),
+            cursor: self.staged.cursor,
+            segment_sectors_max: self.segment_sectors_max,
+        }
+    }
+
     pub(crate) fn begin_stage_blocks(
         &self,
         records: &[BlockRecord<'_>],
-    ) -> Result<Option<StageBlocksSnapshot>, StorageError> {
+    ) -> Result<Option<StageBlocksPlan>, StorageError> {
         self.validate_stage_blocks_preconditions(records)?;
-        let Some(storage) = self.storage.block_storage() else {
-            return Ok(None);
-        };
-        const { assert!(usize::BITS <= u64::BITS) };
-        Ok(Some(StageBlocksSnapshot {
-            expected_blocks: self.blocks,
-            expected_staged_height: self.staged_blocks_height() as u64,
-            expected_reorg_epoch: self.reorg_epoch,
-            blk_active_segment: self.staged.blk_active_segment,
-            blk_active_sectors: self.staged.blk_active_sectors,
-            undo_active_segment: self.staged.undo_active_segment,
-            undo_active_sectors: self.staged.undo_active_sectors,
-            next_tx_num: self.staged.next_tx_num,
-            next_out_num: self.staged.next_out_num,
-            segment_sectors_max: self.segment_sectors_max,
+        Ok(self.storage.block_storage().map(|storage| StageBlocksPlan {
+            snapshot: self.stage_blocks_snapshot(),
             storage,
         }))
-    }
-
-    pub(crate) fn prepare_stage_blocks(
-        mut snapshot: StageBlocksSnapshot,
-        records: &[BlockRecord<'_>],
-    ) -> Result<PreparedStagedBlocks, StorageError> {
-        prepare_stage_blocks_on_storage(
-            snapshot.storage.as_mut(),
-            snapshot.expected_blocks,
-            snapshot.expected_staged_height,
-            snapshot.expected_reorg_epoch,
-            snapshot.blk_active_segment,
-            snapshot.blk_active_sectors,
-            snapshot.undo_active_segment,
-            snapshot.undo_active_sectors,
-            snapshot.next_tx_num,
-            snapshot.next_out_num,
-            snapshot.segment_sectors_max,
-            records,
-        )
     }
 
     pub(crate) fn commit_staged_blocks(
@@ -9537,19 +9474,8 @@ impl HeaderStore {
         prepared: PreparedStagedBlocks,
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        const { assert!(usize::BITS <= u64::BITS) };
-        assert_eq!(self.blocks, prepared.expected_blocks);
-        assert_eq!(
-            self.staged_blocks_height() as u64,
-            prepared.expected_staged_height
-        );
-        assert_eq!(self.reorg_epoch, prepared.expected_reorg_epoch);
-        self.staged.blk_active_segment = prepared.blk_active_segment;
-        self.staged.blk_active_sectors = prepared.blk_active_sectors;
-        self.staged.undo_active_segment = prepared.undo_active_segment;
-        self.staged.undo_active_sectors = prepared.undo_active_sectors;
-        self.staged.next_tx_num = prepared.next_tx_num;
-        self.staged.next_out_num = prepared.next_out_num;
+        assert_eq!(self.staged_version(), prepared.base);
+        self.staged.cursor = prepared.cursor;
         self.staged
             .metas
             .extend_from_slice(&prepared.appended_metas);
@@ -9576,22 +9502,8 @@ impl HeaderStore {
 
     pub(crate) fn stage_blocks(&mut self, records: &[BlockRecord<'_>]) -> Result<(), StorageError> {
         self.validate_stage_blocks_preconditions(records)?;
-        const { assert!(usize::BITS <= u64::BITS) };
-        let expected_staged_height = self.staged_blocks_height() as u64;
-        let prepared = prepare_stage_blocks_on_storage(
-            self.storage.as_mut(),
-            self.blocks,
-            expected_staged_height,
-            self.reorg_epoch,
-            self.staged.blk_active_segment,
-            self.staged.blk_active_sectors,
-            self.staged.undo_active_segment,
-            self.staged.undo_active_sectors,
-            self.staged.next_tx_num,
-            self.staged.next_out_num,
-            self.segment_sectors_max,
-            records,
-        )?;
+        let snapshot = self.stage_blocks_snapshot();
+        let prepared = prepare_stage_blocks(snapshot, self.storage.as_mut(), records)?;
         self.commit_staged_blocks(prepared)
     }
 
@@ -9637,15 +9549,15 @@ impl HeaderStore {
         let keep = target_height - committed;
         self.staged.metas.truncate(keep);
         if let Some(last) = self.staged.metas.last() {
-            self.staged.blk_active_segment = last.blk_segment;
-            self.staged.blk_active_sectors = last.blk_end_sector();
-            self.staged.undo_active_segment = last.undo_segment;
-            self.staged.undo_active_sectors = last.undo_end_sector();
-            self.staged.next_tx_num = last
+            self.staged.cursor.blk_active_segment = last.blk_segment;
+            self.staged.cursor.blk_active_sectors = last.blk_end_sector();
+            self.staged.cursor.undo_active_segment = last.undo_segment;
+            self.staged.cursor.undo_active_sectors = last.undo_end_sector();
+            self.staged.cursor.next_tx_num = last
                 .first_tx_num
                 .checked_add(u64::from(last.tx_count))
                 .expect("transaction count fits in u64");
-            self.staged.next_out_num = last
+            self.staged.cursor.next_out_num = last
                 .first_out_num
                 .checked_add(u64::from(last.out_count))
                 .expect("output count fits in u64");
@@ -9657,10 +9569,10 @@ impl HeaderStore {
                 .retain(|&segment| segment <= last.undo_segment);
             self.staged
                 .blk_sealed_bytes
-                .truncate(self.staged.blk_active_segment);
+                .truncate(self.staged.cursor.blk_active_segment);
             self.staged
                 .undo_sealed_bytes
-                .truncate(self.staged.undo_active_segment);
+                .truncate(self.staged.cursor.undo_active_segment);
             self.staged.assert_invariants();
         } else {
             self.staged.reset_to_cursor_truncating(self.blocks);
@@ -9669,19 +9581,11 @@ impl HeaderStore {
     }
 
     fn staged_blocks_prepare_snapshot(&self) -> StagedBlocksPrepareSnapshot {
-        const { assert!(usize::BITS <= u64::BITS) };
         StagedBlocksPrepareSnapshot {
             network: self.network,
-            expected_blocks: self.blocks,
-            reorg_epoch: self.reorg_epoch,
-            staged_height: self.staged_blocks_height() as u64,
+            base: self.staged_version(),
             header_count: self.header_count,
-            staged_blk_active_segment: self.staged.blk_active_segment,
-            staged_blk_active_sectors: self.staged.blk_active_sectors,
-            staged_undo_active_segment: self.staged.undo_active_segment,
-            staged_undo_active_sectors: self.staged.undo_active_sectors,
-            staged_next_tx_num: self.staged.next_tx_num,
-            staged_next_out_num: self.staged.next_out_num,
+            cursor: self.staged.cursor,
             touched_blk_segments: self.staged.touched_blk_segments.clone(),
             touched_undo_segments: self.staged.touched_undo_segments.clone(),
             block_meta_tail: self.block_meta_tail.clone(),
@@ -9716,8 +9620,8 @@ impl HeaderStore {
         let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
             storage,
             FileId::BlockMeta,
-            snapshot.expected_blocks.meta_full_sectors,
-            snapshot.expected_blocks.meta_last_digest,
+            snapshot.base.blocks.meta_full_sectors,
+            snapshot.base.blocks.meta_last_digest,
             &snapshot.block_meta_tail,
             &snapshot.staged_metas,
             |sector_index, prev_digest, rows| {
@@ -9725,23 +9629,21 @@ impl HeaderStore {
             },
         )?;
 
-        let new_blocks_height = snapshot.staged_height;
+        let new_blocks_height = snapshot.base.staged_height;
         assert!(new_blocks_height < snapshot.header_count);
         let new_blocks = BlockCursor {
             height: new_blocks_height,
-            blk_active_segment: snapshot.staged_blk_active_segment,
-            blk_active_sectors: snapshot.staged_blk_active_sectors,
-            undo_active_segment: snapshot.staged_undo_active_segment,
-            undo_active_sectors: snapshot.staged_undo_active_sectors,
+            blk_active_segment: snapshot.cursor.blk_active_segment,
+            blk_active_sectors: snapshot.cursor.blk_active_sectors,
+            undo_active_segment: snapshot.cursor.undo_active_segment,
+            undo_active_sectors: snapshot.cursor.undo_active_sectors,
             meta_full_sectors: flushed_meta.new_full_sectors,
             meta_last_digest: flushed_meta.last_digest,
-            next_tx_num: snapshot.staged_next_tx_num,
-            next_out_num: snapshot.staged_next_out_num,
+            next_tx_num: snapshot.cursor.next_tx_num,
+            next_out_num: snapshot.cursor.next_out_num,
         };
         Ok(PreparedBlocksCommit {
-            expected_blocks: snapshot.expected_blocks,
-            staged_height: new_blocks_height,
-            reorg_epoch: snapshot.reorg_epoch,
+            base: snapshot.base,
             new_blocks,
             new_meta_digests: flushed_meta.new_digests,
             new_meta_tail: flushed_meta.new_tail,
@@ -9763,17 +9665,13 @@ impl HeaderStore {
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
         let PreparedBlocksCommit {
-            expected_blocks,
-            staged_height,
-            reorg_epoch,
+            base,
             new_blocks,
             new_meta_digests,
             new_meta_tail,
         } = prepared;
+        assert_eq!(base, self.staged_version());
         const { assert!(usize::BITS <= u64::BITS) };
-        assert_eq!(expected_blocks, self.blocks);
-        assert_eq!(staged_height, self.staged_blocks_height() as u64);
-        assert_eq!(reorg_epoch, self.reorg_epoch);
         assert_eq!(
             (self.block_meta_sector_digests.len() as u64) + (new_meta_digests.len() as u64),
             new_blocks.meta_full_sectors
@@ -12902,21 +12800,17 @@ fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_stage_blocks_on_storage(
+fn prepare_stage_blocks(
+    snapshot: StageBlocksSnapshot,
     storage: &mut dyn Storage,
-    expected_blocks: BlockCursor,
-    expected_staged_height: u64,
-    expected_reorg_epoch: u64,
-    mut blk_segment: u32,
-    mut blk_sectors_used: u32,
-    mut undo_segment: u32,
-    mut undo_sectors_used: u32,
-    mut next_tx_num: u64,
-    mut next_out_num: u64,
-    segment_sectors_max: u32,
     records: &[BlockRecord<'_>],
 ) -> Result<PreparedStagedBlocks, StorageError> {
+    assert!(!records.is_empty());
+    let StageBlocksSnapshot {
+        base,
+        mut cursor,
+        segment_sectors_max,
+    } = snapshot;
     let mut touched_blk_segments = Vec::new();
     let mut touched_undo_segments = Vec::new();
     let mut sealed_blk_bytes = Vec::new();
@@ -12927,7 +12821,7 @@ fn prepare_stage_blocks_on_storage(
         let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
             return Err(StorageError::from_io(
-                FileId::BlockSegment(blk_segment),
+                FileId::BlockSegment(cursor.blk_active_segment),
                 Operation::Write,
                 &io,
             ));
@@ -12935,7 +12829,7 @@ fn prepare_stage_blocks_on_storage(
         let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
             return Err(StorageError::from_io(
-                FileId::UndoSegment(undo_segment),
+                FileId::UndoSegment(cursor.undo_active_segment),
                 Operation::Write,
                 &io,
             ));
@@ -12951,89 +12845,95 @@ fn prepare_stage_blocks_on_storage(
 
         let blk_sector_count = sectors_for_bytes(blk_len);
         let sealed_blk_len;
-        (blk_segment, blk_sectors_used, sealed_blk_len) = next_segment_slot_with_sealed_bytes(
+        (
+            cursor.blk_active_segment,
+            cursor.blk_active_sectors,
+            sealed_blk_len,
+        ) = next_segment_slot_with_sealed_bytes(
             storage,
             SegmentKind::Block,
-            blk_segment,
-            blk_sectors_used,
+            cursor.blk_active_segment,
+            cursor.blk_active_sectors,
             blk_sector_count,
             segment_sectors_max,
         )?;
         if let Some(sealed_len) = sealed_blk_len {
             sealed_blk_bytes.push(sealed_len);
         }
-        let blk_start = blk_sectors_used;
+        let blk_start = cursor.blk_active_sectors;
         storage.write_padded_bytes(
-            FileId::BlockSegment(blk_segment),
+            FileId::BlockSegment(cursor.blk_active_segment),
             u64::from(blk_start),
             record.raw_block,
         )?;
-        if touched_blk_segments.last() != Some(&blk_segment) {
-            touched_blk_segments.push(blk_segment);
+        if touched_blk_segments.last() != Some(&cursor.blk_active_segment) {
+            touched_blk_segments.push(cursor.blk_active_segment);
         }
-        blk_sectors_used = blk_sectors_used
+        cursor.blk_active_sectors = cursor
+            .blk_active_sectors
             .checked_add(blk_sector_count)
             .unwrap_or_else(|| panic!("block segment sectors fit in u32"));
 
         let undo_sector_count = sectors_for_bytes(undo_len);
         let sealed_undo_len;
-        (undo_segment, undo_sectors_used, sealed_undo_len) = next_segment_slot_with_sealed_bytes(
+        (
+            cursor.undo_active_segment,
+            cursor.undo_active_sectors,
+            sealed_undo_len,
+        ) = next_segment_slot_with_sealed_bytes(
             storage,
             SegmentKind::Undo,
-            undo_segment,
-            undo_sectors_used,
+            cursor.undo_active_segment,
+            cursor.undo_active_sectors,
             undo_sector_count,
             segment_sectors_max,
         )?;
         if let Some(sealed_len) = sealed_undo_len {
             sealed_undo_bytes.push(sealed_len);
         }
-        let undo_start = undo_sectors_used;
+        let undo_start = cursor.undo_active_sectors;
         storage.write_padded_bytes(
-            FileId::UndoSegment(undo_segment),
+            FileId::UndoSegment(cursor.undo_active_segment),
             u64::from(undo_start),
             record.raw_undo,
         )?;
-        if touched_undo_segments.last() != Some(&undo_segment) {
-            touched_undo_segments.push(undo_segment);
+        if touched_undo_segments.last() != Some(&cursor.undo_active_segment) {
+            touched_undo_segments.push(cursor.undo_active_segment);
         }
-        undo_sectors_used = undo_sectors_used
+        cursor.undo_active_sectors = cursor
+            .undo_active_sectors
             .checked_add(undo_sector_count)
             .unwrap_or_else(|| panic!("undo segment sectors fit in u32"));
 
         appended_metas.push(BlockMeta {
-            blk_segment,
+            blk_segment: cursor.blk_active_segment,
             blk_sector: blk_start,
             blk_len,
-            undo_segment,
+            undo_segment: cursor.undo_active_segment,
             undo_sector: undo_start,
             undo_len,
-            first_tx_num: next_tx_num,
+            first_tx_num: cursor.next_tx_num,
             tx_count: record.tx_count,
             out_count: record.out_count,
-            first_out_num: next_out_num,
+            first_out_num: cursor.next_out_num,
             blk_digest: sha256_bytes(record.raw_block),
             undo_digest: sha256_bytes(record.raw_undo),
         });
-        next_tx_num = next_tx_num
+        cursor.next_tx_num = cursor
+            .next_tx_num
             .checked_add(u64::from(record.tx_count))
             .unwrap_or_else(|| panic!("transaction count fits in u64"));
-        next_out_num = next_out_num
+        cursor.next_out_num = cursor
+            .next_out_num
             .checked_add(u64::from(record.out_count))
             .unwrap_or_else(|| panic!("output count fits in u64"));
-        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        assert!(cursor.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
     }
 
+    assert_eq!(appended_metas.len(), records.len());
     Ok(PreparedStagedBlocks {
-        expected_blocks,
-        expected_staged_height,
-        expected_reorg_epoch,
-        blk_active_segment: blk_segment,
-        blk_active_sectors: blk_sectors_used,
-        undo_active_segment: undo_segment,
-        undo_active_sectors: undo_sectors_used,
-        next_tx_num,
-        next_out_num,
+        base,
+        cursor,
         appended_metas,
         touched_blk_segments,
         touched_undo_segments,
@@ -20768,8 +20668,8 @@ mod tests {
                     assert_eq!(calls, 2);
                     let expected = sum_active_and_sealed_segments(
                         &shared,
-                        store.staged.blk_active_segment,
-                        store.staged.undo_active_segment,
+                        store.staged.cursor.blk_active_segment,
+                        store.staged.cursor.undo_active_segment,
                     );
                     assert_eq!(actual, expected);
                 }
@@ -20812,13 +20712,13 @@ mod tests {
         store
             .stage_blocks(&make_records(6, &blk_two_sectors, &undo_one_sector))
             .unwrap();
-        assert_eq!(store.staged.blk_active_segment, 5);
-        assert_eq!(store.staged.undo_active_segment, 2);
+        assert_eq!(store.staged.cursor.blk_active_segment, 5);
+        assert_eq!(store.staged.cursor.undo_active_segment, 2);
         assert_cached_size(&store, &counting);
 
         store.discard_staged_blocks_to(3);
-        assert_eq!(store.staged.blk_active_segment, 2);
-        assert_eq!(store.staged.undo_active_segment, 1);
+        assert_eq!(store.staged.cursor.blk_active_segment, 2);
+        assert_eq!(store.staged.cursor.undo_active_segment, 1);
         assert_cached_size(&store, &counting);
 
         store
@@ -20852,8 +20752,8 @@ mod tests {
         store
             .append_blocks(&make_records(4, &blk_two_sectors, &undo_one_sector))
             .unwrap();
-        assert!(store.staged.blk_active_segment >= 7);
-        assert!(store.staged.undo_active_segment >= 4);
+        assert!(store.staged.cursor.blk_active_segment >= 7);
+        assert!(store.staged.cursor.undo_active_segment >= 4);
         assert_cached_size(&store, &counting);
 
         store.truncate_blocks_to(4).unwrap();
@@ -20908,8 +20808,8 @@ mod tests {
         store
             .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
             .unwrap();
-        assert!(store.staged.blk_active_segment >= 3);
-        assert!(store.staged.undo_active_segment >= 1);
+        assert!(store.staged.cursor.blk_active_segment >= 3);
+        assert!(store.staged.cursor.undo_active_segment >= 1);
         assert_cached_size(&store, &counting);
         drop(store);
 
@@ -20957,8 +20857,8 @@ mod tests {
             migrated_actual,
             sum_active_and_sealed_segments(
                 &v3_shared,
-                migrated.staged.blk_active_segment,
-                migrated.staged.undo_active_segment,
+                migrated.staged.cursor.blk_active_segment,
+                migrated.staged.cursor.undo_active_segment,
             )
         );
     }

@@ -276,6 +276,21 @@ pub(crate) fn lock_header_store(
     }
 }
 
+fn stage_blocks(
+    store: &StoreLocks,
+    records: &[crate::storage::BlockRecord<'_>],
+) -> Result<(), crate::storage::StorageError> {
+    let plan = {
+        let mut guard = lock_header_store(store);
+        match guard.begin_stage_blocks(records)? {
+            Some(plan) => plan,
+            None => return guard.stage_blocks(records),
+        }
+    };
+    let prepared = plan.prepare(records)?;
+    lock_header_store(store).commit_staged_blocks(prepared)
+}
+
 #[derive(Debug)]
 enum StoreState {
     Memory,
@@ -4231,113 +4246,67 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(());
         };
-        enum CheckpointPlan {
-            NothingToCommit,
-            OffLock(Box<crate::storage::StagedBlocksPreparePlan>),
-            InLock,
-        }
         let plan = {
             let store = lock_header_store(store);
             assert_eq!(store.staged_blocks_height(), self.utxo.height());
             assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
             if store.staged_blocks_height() == store.blocks_height() {
                 assert!(self.utxo.nursery().is_empty());
-                CheckpointPlan::NothingToCommit
-            } else {
-                assert!(store.staged_blocks_height() > store.blocks_height());
-                match store.begin_prepare_staged_blocks_for_commit()? {
-                    Some(plan) => CheckpointPlan::OffLock(plan),
-                    None => CheckpointPlan::InLock,
-                }
+                return Ok(());
             }
+            assert!(store.staged_blocks_height() > store.blocks_height());
+            store.begin_prepare_staged_blocks_for_commit()?
         };
-        match plan {
-            CheckpointPlan::NothingToCommit => Ok(()),
-            CheckpointPlan::OffLock(plan) => {
-                let crate::storage::StagedBlocksPreparePlan {
-                    snapshot,
-                    mut storage,
-                } = *plan;
-                let prepared_blocks =
-                    crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
-                        snapshot,
-                        storage.as_mut(),
-                    )?;
-                let prepared_forest = if let Some(forest) = self.utxo.forest_mut() {
-                    forest
-                        .prepare_flush_all(storage.as_mut(), true)
-                        .map_err(crate::utxo_forest::ForestError::to_storage_error)?
-                } else {
-                    assert!(self.utxo.forest().is_some());
-                    None
-                };
-                drop(storage);
-                let mut store = lock_header_store(store);
-                let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-                    coins_count: self.utxo.coins_count(),
-                    grid: prepared_forest
-                        .as_ref()
-                        .map(|flush| flush.grid_checkpoint().clone())
-                        .or_else(|| store.utxo_checkpoint().grid.clone()),
-                };
-                if let Err(error) =
-                    store.commit_prepared_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
-                {
-                    if let Some(forest) = self.utxo.forest_mut() {
-                        forest.mark_needs_recovery();
-                    }
-                    return Err(error);
-                }
-                if let Some(flush) = prepared_forest
-                    && let Some(forest) = self.utxo.forest_mut()
-                {
-                    let (flushes, flush_bytes) = forest.finish_flush(flush);
-                    self.utxo.record_flush(flushes, flush_bytes);
-                }
-                assert_eq!(store.blocks_height(), self.utxo.height());
-                assert!(self.utxo.nursery().is_empty());
-                Ok(())
+        let Some(forest) = self.utxo.forest_mut() else {
+            panic!("persistent store has a forest");
+        };
+        let (prepared_blocks, prepared_forest) = if let Some(plan) = plan {
+            let crate::storage::StagedBlocksPreparePlan {
+                snapshot,
+                mut storage,
+            } = *plan;
+            let prepared_blocks = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
+                snapshot,
+                storage.as_mut(),
+            )?;
+            (
+                prepared_blocks,
+                forest.prepare_flush_all(storage.as_mut(), true),
+            )
+        } else {
+            let mut store = lock_header_store(store);
+            let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
+            (
+                prepared_blocks,
+                forest.prepare_flush_all(store.storage_mut(), true),
+            )
+        };
+        let prepared_forest =
+            prepared_forest.map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        let mut store = lock_header_store(store);
+        let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+            coins_count: self.utxo.coins_count(),
+            grid: prepared_forest
+                .as_ref()
+                .map(|flush| flush.grid_checkpoint().clone())
+                .or_else(|| store.utxo_checkpoint().grid.clone()),
+        };
+        if let Err(error) = store.commit_prepared_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
+        {
+            if let Some(forest) = self.utxo.forest_mut() {
+                forest.mark_needs_recovery();
             }
-            CheckpointPlan::InLock => {
-                let mut store = lock_header_store(store);
-                assert_eq!(store.staged_blocks_height(), self.utxo.height());
-                assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
-                assert!(store.staged_blocks_height() > store.blocks_height());
-                let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
-                let prepared_forest = if let Some(forest) = self.utxo.forest_mut() {
-                    forest
-                        .prepare_flush_all(store.storage_mut(), true)
-                        .map_err(crate::utxo_forest::ForestError::to_storage_error)?
-                } else {
-                    assert!(self.utxo.forest().is_some());
-                    None
-                };
-                let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-                    coins_count: self.utxo.coins_count(),
-                    grid: prepared_forest
-                        .as_ref()
-                        .map(|flush| flush.grid_checkpoint().clone())
-                        .or_else(|| store.utxo_checkpoint().grid.clone()),
-                };
-                if let Err(error) =
-                    store.commit_prepared_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
-                {
-                    if let Some(forest) = self.utxo.forest_mut() {
-                        forest.mark_needs_recovery();
-                    }
-                    return Err(error);
-                }
-                if let Some(flush) = prepared_forest
-                    && let Some(forest) = self.utxo.forest_mut()
-                {
-                    let (flushes, flush_bytes) = forest.finish_flush(flush);
-                    self.utxo.record_flush(flushes, flush_bytes);
-                }
-                assert_eq!(store.blocks_height(), self.utxo.height());
-                assert!(self.utxo.nursery().is_empty());
-                Ok(())
-            }
+            return Err(error);
         }
+        if let Some(flush) = prepared_forest
+            && let Some(forest) = self.utxo.forest_mut()
+        {
+            let (flushes, flush_bytes) = forest.finish_flush(flush);
+            self.utxo.record_flush(flushes, flush_bytes);
+        }
+        assert_eq!(store.blocks_height(), self.utxo.height());
+        assert!(self.utxo.nursery().is_empty());
+        Ok(())
     }
 
     fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
@@ -4623,63 +4592,29 @@ impl ChainInner {
                     out_count: block.outputs_count(),
                 });
             }
-            let stage_phase = {
-                let mut guard = lock_header_store(store);
-                assert_eq!(guard.staged_blocks_height(), connected_before);
-                assert_eq!(self.utxo.height() - connected_before, records.len());
-                assert_eq!(
-                    self.utxo.best_block(),
-                    rest[..connected_rest_len]
-                        .last()
-                        .copied()
-                        .unwrap_or(first)
-                        .position()
-                        .hash()
-                );
-                match guard.begin_stage_blocks(&records) {
-                    Ok(Some(snapshot)) => Ok(Some(snapshot)),
-                    Ok(None) => match guard.stage_blocks(&records) {
-                        Ok(()) => {
-                            assert_eq!(self.utxo.next_out_num(), guard.staged_next_out_num());
-                            Ok(None)
-                        }
-                        Err(error) => Err((error, guard.staged_next_out_num())),
-                    },
-                    Err(error) => Err((error, guard.staged_next_out_num())),
-                }
-            };
-            let stage_result = match stage_phase {
-                Ok(Some(snapshot)) => {
-                    match crate::storage::HeaderStore::prepare_stage_blocks(snapshot, &records) {
-                        Ok(prepared) => {
-                            let mut guard = lock_header_store(store);
-                            match guard.commit_staged_blocks(prepared) {
-                                Ok(()) => {
-                                    assert_eq!(
-                                        self.utxo.next_out_num(),
-                                        guard.staged_next_out_num()
-                                    );
-                                    Ok(())
-                                }
-                                Err(error) => Err((error, guard.staged_next_out_num())),
-                            }
-                        }
-                        Err(error) => {
-                            let expected_next_out_num =
-                                lock_header_store(store).staged_next_out_num();
-                            Err((error, expected_next_out_num))
-                        }
-                    }
-                }
-                Ok(None) => Ok(()),
-                Err(err) => Err(err),
-            };
-            if let Err((error, expected_next_out_num)) = stage_result {
+            assert_eq!(self.utxo.height() - connected_before, records.len());
+            assert_eq!(
+                self.utxo.best_block(),
+                rest[..connected_rest_len]
+                    .last()
+                    .copied()
+                    .unwrap_or(first)
+                    .position()
+                    .hash()
+            );
+            assert_eq!(
+                lock_header_store(store).staged_blocks_height(),
+                connected_before
+            );
+            let stage_result = stage_blocks(store, &records);
+            let staged_next_out_num = lock_header_store(store).staged_next_out_num();
+            if let Err(error) = stage_result {
                 self.rollback_batch(rollbacks);
                 assert_eq!(self.utxo.height(), connected_before);
-                assert_eq!(self.utxo.next_out_num(), expected_next_out_num);
+                assert_eq!(self.utxo.next_out_num(), staged_next_out_num);
                 return Err(ConnectBlocksError::Storage(error));
             }
+            assert_eq!(self.utxo.next_out_num(), staged_next_out_num);
         }
         const { assert!(usize::BITS <= u64::BITS) };
         let count = (1 + connected_rest_len) as u64;
@@ -14533,229 +14468,228 @@ mod tests {
         assert_eq!(rest_connected.len(), 1);
     }
 
-    #[test]
-    fn off_lock_staging_and_checkpoint_allow_concurrent_reads_and_index_commits() {
-        const GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const BLOCK_STORAGE_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-        type GateSender = std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<()>>;
+    type GateSender = std::sync::mpsc::SyncSender<std::sync::mpsc::SyncSender<()>>;
 
-        #[derive(Debug, Default)]
-        struct OpGate {
-            pending: std::sync::Mutex<Option<GateSender>>,
-            hits: std::sync::atomic::AtomicUsize,
+    #[derive(Debug, Default)]
+    struct OpGate {
+        pending: std::sync::Mutex<Option<GateSender>>,
+    }
+
+    impl OpGate {
+        fn arm(&self) -> std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<()>> {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let mut guard = self.pending.lock().unwrap();
+            assert!(guard.is_none());
+            *guard = Some(entered_tx);
+            entered_rx
         }
 
-        impl OpGate {
-            fn arm(&self) -> std::sync::mpsc::Receiver<std::sync::mpsc::SyncSender<()>> {
-                let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
-                let mut guard = self.pending.lock().unwrap();
-                assert!(guard.is_none());
-                *guard = Some(entered_tx);
-                entered_rx
-            }
-
-            fn hit(&self) {
-                self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let sender = self.pending.lock().unwrap().take();
-                if let Some(entered_tx) = sender {
-                    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
-                    entered_tx.send(release_tx).unwrap();
-                    release_rx.recv_timeout(GATE_TIMEOUT).unwrap();
-                }
+        fn hit(&self) {
+            let sender = self.pending.lock().unwrap().take();
+            if let Some(entered_tx) = sender {
+                let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+                entered_tx.send(release_tx).unwrap();
+                release_rx.recv_timeout(BLOCK_STORAGE_GATE_TIMEOUT).unwrap();
             }
         }
+    }
 
-        #[derive(Debug)]
-        struct GatedDetachedBlockStorage {
-            inner: Box<dyn crate::storage::Storage>,
-            blk_write_gate: std::sync::Arc<OpGate>,
-            block_meta_sync_gate: std::sync::Arc<OpGate>,
-            utxo_grid_sync_gate: std::sync::Arc<OpGate>,
+    #[derive(Debug)]
+    struct GatedDetachedBlockStorage {
+        inner: Box<dyn crate::storage::Storage>,
+        blk_write_gate: std::sync::Arc<OpGate>,
+        block_meta_sync_gate: std::sync::Arc<OpGate>,
+        utxo_grid_sync_gate: std::sync::Arc<OpGate>,
+    }
+
+    impl crate::storage::Storage for GatedDetachedBlockStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
         }
 
-        impl crate::storage::Storage for GatedDetachedBlockStorage {
-            fn read_sectors(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: &mut [crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.read_sectors(file, start_sector, out)
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                self.blk_write_gate.hit();
             }
-
-            fn write_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                if matches!(file, crate::storage::FileId::BlockSegment(_)) {
-                    self.blk_write_gate.hit();
-                }
-                self.inner.write_sectors(file, start_sector, data)
-            }
-
-            fn write_padded_bytes(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[u8],
-            ) -> Result<(), crate::storage::StorageError> {
-                if matches!(file, crate::storage::FileId::BlockSegment(_)) {
-                    self.blk_write_gate.hit();
-                }
-                self.inner.write_padded_bytes(file, start_sector, data)
-            }
-
-            fn sync(
-                &mut self,
-                file: crate::storage::FileId,
-            ) -> Result<(), crate::storage::StorageError> {
-                match file {
-                    crate::storage::FileId::BlockMeta => self.block_meta_sync_gate.hit(),
-                    crate::storage::FileId::UtxoGrid => self.utxo_grid_sync_gate.hit(),
-                    _ => {}
-                }
-                self.inner.sync(file)
-            }
-
-            fn truncate_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                sector_count: u64,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.truncate_sectors(file, sector_count)
-            }
-
-            fn file_bytes(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Result<u64, crate::storage::StorageError> {
-                self.inner.file_bytes(file)
-            }
-
-            fn remove_segments_above(
-                &mut self,
-                kind: crate::storage::SegmentKind,
-                max_segment: u32,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.remove_segments_above(kind, max_segment)
-            }
-
-            fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-                self.inner.block_sector_reader()
-            }
-
-            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
-                self.inner.index_sector_reader()
-            }
+            self.inner.write_sectors(file, start_sector, data)
         }
 
-        #[derive(Clone, Debug)]
-        struct GatedBlockStorage {
-            inner: crate::storage::test_support::SharedSimStorage,
-            blk_write_gate: std::sync::Arc<OpGate>,
-            block_meta_sync_gate: std::sync::Arc<OpGate>,
-            utxo_grid_sync_gate: std::sync::Arc<OpGate>,
-            provide_block_storage: bool,
+        fn write_padded_bytes(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[u8],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::BlockSegment(_)) {
+                self.blk_write_gate.hit();
+            }
+            self.inner.write_padded_bytes(file, start_sector, data)
         }
 
-        impl crate::storage::Storage for GatedBlockStorage {
-            fn sector_reader(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-                self.inner.sector_reader(file)
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            match file {
+                crate::storage::FileId::BlockMeta => self.block_meta_sync_gate.hit(),
+                crate::storage::FileId::UtxoGrid => self.utxo_grid_sync_gate.hit(),
+                _ => {}
             }
-
-            fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
-                self.inner.segment_reader()
-            }
-
-            fn index_storage(
-                &self,
-                name: crate::index::IndexName,
-            ) -> Option<Box<dyn crate::storage::Storage>> {
-                self.inner.index_storage(name)
-            }
-
-            fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
-                self.inner.utxo_grid_storage()
-            }
-
-            fn block_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
-                if !self.provide_block_storage {
-                    return None;
-                }
-                Some(Box::new(GatedDetachedBlockStorage {
-                    inner: self.inner.block_storage().unwrap(),
-                    blk_write_gate: std::sync::Arc::clone(&self.blk_write_gate),
-                    block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
-                    utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
-                }))
-            }
-
-            fn read_sectors(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: &mut [crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.read_sectors(file, start_sector, out)
-            }
-
-            fn write_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.write_sectors(file, start_sector, data)
-            }
-
-            fn sync(
-                &mut self,
-                file: crate::storage::FileId,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.sync(file)
-            }
-
-            fn truncate_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                sector_count: u64,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.truncate_sectors(file, sector_count)
-            }
-
-            fn file_bytes(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Result<u64, crate::storage::StorageError> {
-                self.inner.file_bytes(file)
-            }
-
-            fn remove_segments_above(
-                &mut self,
-                kind: crate::storage::SegmentKind,
-                max_segment: u32,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.inner.remove_segments_above(kind, max_segment)
-            }
-
-            fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-                self.inner.block_sector_reader()
-            }
-
-            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
-                self.inner.index_sector_reader()
-            }
+            self.inner.sync(file)
         }
 
-        let network = crate::chainparams::Network::Regtest;
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedBlockStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        blk_write_gate: std::sync::Arc<OpGate>,
+        block_meta_sync_gate: std::sync::Arc<OpGate>,
+        utxo_grid_sync_gate: std::sync::Arc<OpGate>,
+        provide_block_storage: bool,
+    }
+
+    impl crate::storage::Storage for GatedBlockStorage {
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner.sector_reader(file)
+        }
+
+        fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
+            self.inner.segment_reader()
+        }
+
+        fn index_storage(
+            &self,
+            name: crate::index::IndexName,
+        ) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.index_storage(name)
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage()
+        }
+
+        fn block_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            if !self.provide_block_storage {
+                return None;
+            }
+            Some(Box::new(GatedDetachedBlockStorage {
+                inner: self.inner.block_storage().unwrap(),
+                blk_write_gate: std::sync::Arc::clone(&self.blk_write_gate),
+                block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
+                utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
+            }))
+        }
+
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+    }
+
+    fn coinbase_blocks(
+        network: crate::chainparams::Network,
+        count: usize,
+    ) -> Vec<crate::block::Block> {
         let mut blocks = Vec::new();
         let mut prev = network.genesis();
-        for height in 1..=45usize {
+        for height in 1..=count {
             let mut script_sig =
                 crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
                     .as_slice()
@@ -14795,6 +14729,26 @@ mod tests {
                 }),
             });
         }
+        blocks
+    }
+
+    fn decode_checked(
+        chain: &super::Chain,
+        height: usize,
+        block: &crate::block::Block,
+    ) -> crate::block::CheckedBlock {
+        let mut raw = Vec::new();
+        crate::serialize::Encode::encode(block, &mut raw);
+        let position = chain
+            .block_position(std::num::NonZeroUsize::new(height).unwrap())
+            .unwrap();
+        crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
+    }
+
+    #[test]
+    fn off_lock_staging_and_checkpoint_allow_concurrent_reads_and_index_commits() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_blocks(network, 45);
         let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
 
         let shared_disk = crate::storage::test_support::SharedSimStorage::new(
@@ -14823,15 +14777,6 @@ mod tests {
                 u64::from(headers.last().unwrap().time),
             )
             .unwrap();
-
-        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
-            let mut raw = Vec::new();
-            crate::serialize::Encode::encode(block, &mut raw);
-            let position = chain
-                .block_position(std::num::NonZeroUsize::new(height).unwrap())
-                .unwrap();
-            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
-        };
 
         let first_checked = decode_checked(&chain, 1, &blocks[0]);
         chain.connect_blocks(&first_checked, &[]).unwrap();
@@ -14864,7 +14809,7 @@ mod tests {
         let block1_hash = headers[0].hash().to_byte_array();
         let stage_observer = std::thread::spawn(move || {
             let release = stage_entered
-                .recv_timeout(GATE_TIMEOUT)
+                .recv_timeout(BLOCK_STORAGE_GATE_TIMEOUT)
                 .expect("expected off-lock BlockSegment write");
             let guard = store_for_stage
                 .store
@@ -14892,7 +14837,7 @@ mod tests {
         let block2_hash = headers[1].hash();
         let meta_observer = std::thread::spawn(move || {
             let release = meta_sync_entered
-                .recv_timeout(GATE_TIMEOUT)
+                .recv_timeout(BLOCK_STORAGE_GATE_TIMEOUT)
                 .expect("expected off-lock BlockMeta sync");
             let mut guard = store_for_meta
                 .store
@@ -14921,7 +14866,7 @@ mod tests {
         let store_for_grid = std::sync::Arc::clone(&shared_store);
         let grid_observer = std::thread::spawn(move || {
             let release = grid_sync_entered
-                .recv_timeout(GATE_TIMEOUT)
+                .recv_timeout(BLOCK_STORAGE_GATE_TIMEOUT)
                 .expect("expected off-lock UtxoGrid sync");
             let guard = store_for_grid
                 .store
@@ -15207,48 +15152,7 @@ mod tests {
         }
 
         let network = crate::chainparams::Network::Regtest;
-        let mut blocks = Vec::new();
-        let mut prev = network.genesis();
-        for height in 1..=45usize {
-            let mut script_sig =
-                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
-                    .as_slice()
-                    .to_vec();
-            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
-            let coinbase = crate::transaction::Transaction::new(
-                1,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                        vout: u32::MAX,
-                    },
-                    script_sig,
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 50_0000_0000,
-                    script_pubkey: vec![0x51; 24],
-                }],
-                0,
-            )
-            .unwrap();
-            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
-                time: prev.time + 1,
-                ..network.genesis()
-            });
-            prev = header;
-            blocks.push(crate::block::Block {
-                header,
-                transactions: Some(crate::block::Transactions {
-                    first: coinbase,
-                    rest: Vec::new(),
-                }),
-            });
-        }
+        let blocks = coinbase_blocks(network, 45);
         let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
 
         let shared = crate::storage::test_support::SharedSimStorage::new(
@@ -15272,15 +15176,6 @@ mod tests {
                 u64::from(headers.last().unwrap().time),
             )
             .unwrap();
-
-        let decode_checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
-            let mut raw = Vec::new();
-            crate::serialize::Encode::encode(block, &mut raw);
-            let position = chain
-                .block_position(std::num::NonZeroUsize::new(height).unwrap())
-                .unwrap();
-            crate::block::CheckedBlock::decode_raw(position, &raw).unwrap()
-        };
 
         fail.arm(
             crate::storage::FileId::BlockSegment(0),
@@ -15349,262 +15244,96 @@ mod tests {
     }
 
     #[test]
-    fn off_lock_staging_and_nursery_flush_reduce_header_store_lock_wait() {
-        #[derive(Debug)]
-        struct InLockPosixStorage(crate::storage::PosixStorage);
-
-        impl crate::storage::Storage for InLockPosixStorage {
-            fn io_scratch(&self) -> Option<&crate::storage::IoScratch> {
-                self.0.io_scratch()
-            }
-
-            fn sector_reader(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
-                self.0.sector_reader(file)
-            }
-
-            fn segment_reader(&self) -> Option<Box<dyn crate::storage::SegmentReader>> {
-                self.0.segment_reader()
-            }
-
-            fn index_storage(
-                &self,
-                name: crate::index::IndexName,
-            ) -> Option<Box<dyn crate::storage::Storage>> {
-                self.0.index_storage(name)
-            }
-
-            fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
-                self.0.utxo_grid_storage()
-            }
-
-            fn read_sectors(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: &mut [crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.read_sectors(file, start_sector, out)
-            }
-
-            fn read_aligned_bytes(
-                &self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                out: crate::storage::AlignedReadBuffer<'_>,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.read_aligned_bytes(file, start_sector, out)
-            }
-
-            fn write_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[crate::storage::Sector],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.write_sectors(file, start_sector, data)
-            }
-
-            fn write_aligned_bytes(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &crate::storage::AlignedSectorBuf,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.write_aligned_bytes(file, start_sector, data)
-            }
-
-            fn write_padded_bytes(
-                &mut self,
-                file: crate::storage::FileId,
-                start_sector: u64,
-                data: &[u8],
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.write_padded_bytes(file, start_sector, data)
-            }
-
-            fn sync(
-                &mut self,
-                file: crate::storage::FileId,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.sync(file)
-            }
-
-            fn truncate_sectors(
-                &mut self,
-                file: crate::storage::FileId,
-                sector_count: u64,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.truncate_sectors(file, sector_count)
-            }
-
-            fn file_bytes(
-                &self,
-                file: crate::storage::FileId,
-            ) -> Result<u64, crate::storage::StorageError> {
-                self.0.file_bytes(file)
-            }
-
-            fn remove_segments_above(
-                &mut self,
-                kind: crate::storage::SegmentKind,
-                max_segment: u32,
-            ) -> Result<(), crate::storage::StorageError> {
-                self.0.remove_segments_above(kind, max_segment)
-            }
-
-            fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
-                self.0.block_sector_reader()
-            }
-
-            fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
-                self.0.index_sector_reader()
-            }
-        }
-
+    fn index_commit_failure_during_off_lock_block_storage_work_stops_the_chain_commit() {
         let network = crate::chainparams::Network::Regtest;
-        let block_count = 16usize;
-        let outputs_per_block = 512usize;
-        let mut blocks = Vec::with_capacity(block_count);
-        let mut prev = network.genesis();
-        for height in 1..=block_count {
-            let mut script_sig =
-                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
-                    .as_slice()
-                    .to_vec();
-            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
-            let mut outputs = Vec::with_capacity(outputs_per_block);
-            for index in 0..outputs_per_block {
-                outputs.push(crate::transaction::TxOut {
-                    value: 1_000 + index as i64,
-                    script_pubkey: vec![0x51; 34],
-                });
-            }
-            let coinbase = crate::transaction::Transaction::new(
-                1,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                        vout: u32::MAX,
-                    },
-                    script_sig,
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                outputs,
-                0,
-            )
-            .unwrap();
-            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
-                time: prev.time + 1,
-                ..network.genesis()
-            });
-            prev = header;
-            blocks.push(crate::block::Block {
-                header,
-                transactions: Some(crate::block::Transactions {
-                    first: coinbase,
-                    rest: Vec::new(),
-                }),
-            });
-        }
+        let blocks = coinbase_blocks(network, 2);
         let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
-        let raw_blocks: Vec<Vec<u8>> = blocks
-            .iter()
-            .map(|block| {
-                let mut raw = Vec::new();
-                crate::serialize::Encode::encode(block, &mut raw);
-                raw
-            })
-            .collect();
+        let clock = u64::from(headers.last().unwrap().time);
 
-        let measure_run = |label: &str,
-                           off_lock: bool|
-         -> (std::time::Duration, std::time::Duration) {
-            let dir = std::env::temp_dir().join(format!(
-                "elo-bench-lock-wait-{label}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            let posix = crate::storage::PosixStorage::open(&dir).unwrap();
-            let storage: Box<dyn crate::storage::Storage> = if off_lock {
-                Box::new(posix)
-            } else {
-                Box::new(InLockPosixStorage(posix))
-            };
+        for fail_during_checkpoint in [false, true] {
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let blk_write_gate = std::sync::Arc::new(OpGate::default());
+            let utxo_grid_sync_gate = std::sync::Arc::new(OpGate::default());
             let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
                 network,
-                storage,
-                u64::from(headers.last().unwrap().time),
-                std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap(),
+                Box::new(GatedBlockStorage {
+                    inner: shared.clone(),
+                    blk_write_gate: std::sync::Arc::clone(&blk_write_gate),
+                    block_meta_sync_gate: std::sync::Arc::new(OpGate::default()),
+                    utxo_grid_sync_gate: std::sync::Arc::clone(&utxo_grid_sync_gate),
+                    provide_block_storage: true,
+                }),
+                clock,
+                std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
             )
             .unwrap();
             chain
-                .extend(
-                    crate::fixtures::headers_batch(&headers),
-                    u64::from(headers.last().unwrap().time),
-                )
+                .extend(crate::fixtures::headers_batch(&headers), clock)
                 .unwrap();
-            let checked: Vec<_> = raw_blocks
-                .iter()
-                .enumerate()
-                .map(|(index, raw)| {
-                    let position = chain
-                        .block_position(std::num::NonZeroUsize::new(index + 1).unwrap())
-                        .unwrap();
-                    crate::block::CheckedBlock::decode_raw(position, raw).unwrap()
-                })
-                .collect();
-            let rest: Vec<&_> = checked[1..].iter().collect();
-            let shared_store = chain.shared_store().unwrap();
+            let first = decode_checked(&chain, 1, &blocks[0]);
+            chain.connect_blocks(&first, &[]).unwrap();
+            chain.flush().unwrap();
+            let second = decode_checked(&chain, 2, &blocks[1]);
+            if fail_during_checkpoint {
+                chain.connect_blocks(&second, &[]).unwrap();
+            }
 
-            let probe_phase = |work: &mut dyn FnMut()| -> (std::time::Duration, u64) {
-                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let stop_probe = std::sync::Arc::clone(&stop);
-                let store_probe = std::sync::Arc::clone(&shared_store);
-                let handle = std::thread::spawn(move || {
-                    let mut max_wait = std::time::Duration::ZERO;
-                    let mut count = 0u64;
-                    while !stop_probe.load(std::sync::atomic::Ordering::Relaxed) {
-                        let start = std::time::Instant::now();
-                        let guard = super::lock_header_store(&store_probe);
-                        let waited = start.elapsed();
-                        let _ = guard.blocks_height();
-                        drop(guard);
-                        if waited > max_wait {
-                            max_wait = waited;
-                        }
-                        count += 1;
-                        std::thread::yield_now();
-                    }
-                    (max_wait, count)
-                });
-                work();
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                handle.join().unwrap()
+            let entered = if fail_during_checkpoint {
+                utxo_grid_sync_gate.arm()
+            } else {
+                blk_write_gate.arm()
             };
+            let store = chain.shared_store().unwrap();
+            let disk = shared.clone();
+            let index_worker = std::thread::spawn(move || {
+                let release = entered.recv_timeout(BLOCK_STORAGE_GATE_TIMEOUT).unwrap();
+                let mut guard = store.store.try_lock().unwrap();
+                let filter = crate::blockfilter::BasicFilter::from_elements(
+                    network.genesis().hash(),
+                    std::iter::empty::<&[u8]>(),
+                );
+                let (pending, _) = crate::storage::PendingFilter::new(
+                    filter,
+                    bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                );
+                guard.append_filters(&[pending.record()]).unwrap();
+                let snapshot = guard.begin_flush_filters().unwrap().unwrap();
+                let prepared = crate::storage::HeaderStore::prepare_filter_flush(snapshot).unwrap();
+                disk.disk().set_fail_once_at(0, std::io::ErrorKind::Other);
+                assert!(guard.commit_prepared_filters(prepared).is_err());
+                assert!(guard.needs_recovery());
+                drop(guard);
+                release.send(()).unwrap();
+            });
 
-            let (stage_max_wait, stage_acqs) = probe_phase(&mut || {
-                chain.connect_blocks(&checked[0], &rest).unwrap();
-            });
-            let (checkpoint_max_wait, checkpoint_acqs) = probe_phase(&mut || {
-                chain.inner.borrow_mut().checkpoint_utxo().unwrap();
-            });
-            eprintln!(
-                "{label}: stage_max_wait={stage_max_wait:?} (acqs={stage_acqs}), checkpoint_max_wait={checkpoint_max_wait:?} (acqs={checkpoint_acqs})"
+            if fail_during_checkpoint {
+                assert!(chain.inner.borrow_mut().checkpoint_utxo().is_err());
+                assert_eq!(chain.blocks_connected(), 2);
+            } else {
+                assert!(matches!(
+                    chain.connect_blocks_indexed(&second, &[]),
+                    Err(super::ConnectBlocksError::Storage(_))
+                ));
+                assert_eq!(chain.blocks_connected(), 1);
+            }
+            index_worker.join().unwrap();
+            assert!(chain.inner.borrow().needs_recovery());
+            assert_eq!(
+                super::lock_header_store(&chain.shared_store().unwrap()).blocks_height(),
+                1
             );
-            assert_eq!(chain.blocks_connected(), block_count as u64);
             drop(chain);
-            let _ = std::fs::remove_dir_all(&dir);
-            (stage_max_wait, checkpoint_max_wait)
-        };
 
-        let _in_lock = measure_run("in-lock", false);
-        let _off_lock = measure_run("off-lock", true);
+            let recovered = super::Chain::open_with_storage_and_nursery_bytes(
+                network,
+                Box::new(shared),
+                clock,
+                std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(recovered.blocks_connected(), 1);
+        }
     }
 }
