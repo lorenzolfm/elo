@@ -469,6 +469,9 @@ specified connected block even when `--txindex` is disabled. Verbose results inc
 Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 `rust-toolchain.toml` pins the compiler.
 
+Building needs Linux (`x86_64` or `aarch64`), with Nix or with Cargo. On other systems, run
+the [published image](#image) with Docker.
+
 ```sh
 nix build          # the binary, at ./result/bin/elo
 nix flake check    # run the PR checks for the current system
@@ -527,6 +530,15 @@ cleanly on stop.
 
 The image takes the same arguments as elo and runs as user 65534. It needs a port only for
 `--metrics` or `--rpc`. It needs a writable path only for `--datadir` or the RPC cookie file.
+
+The published image is `linux/amd64` only. Docker on macOS or Windows runs it in a Linux VM,
+and emulates `amd64` on ARM machines such as Apple silicon, which is slower:
+
+```sh
+docker run --rm --read-only --cap-drop ALL --platform linux/amd64 ghcr.io/lorenzolfm/elo:main signet
+```
+
+To build the image on Linux and run it against a local regtest peer:
 
 ```sh
 nix build .#elo-image && docker load --input result
