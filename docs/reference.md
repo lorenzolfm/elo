@@ -2,6 +2,8 @@
 
 Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, and reproducibility reference for [elo](../README.md).
 
+## Protocol
+
 A Bitcoin node daemon. Work in progress: by default, the binary runs 8 full
 outbound and 2 block-relay-only connections concurrently (one owner task holding
 the chain, UTXO set, and peer manager; one task per connection over bounded
@@ -118,42 +120,11 @@ chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
+## CLI
+
 ```sh
 elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
-
-With `--conf <path>`, elo loads runtime options from a TOML configuration file
-(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
-automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
-top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
-`[regtest]` table sections. CLI arguments override the active network section,
-which overrides global settings. Omitted settings use built-in defaults.
-
-The loader accepts bare keys, single-line quoted strings, single-line and
-multi-line arrays of quoted strings (with optional trailing commas and `#`
-comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
-comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
-
-Use either `peer` or `connect` in each section. Each takes an array of up to 8
-distinct targets in the same format as its CLI flag. The loader checks every
-section, including inactive sections. Omitted ports use the network default,
-so a global list can contain a duplicate on one network and be valid on another.
-The active network's list replaces the global list. CLI `--peer` or `--connect`
-replaces the entire configured list and selects the corresponding mode.
-`peer = []` clears inherited targets and restores automatic discovery.
-`connect` requires at least one target and disables automatic discovery.
-
-Keep the configuration file separate from the RPC cookie and its `.tmp` file.
-elo checks for collisions only with a loaded configuration. With `--no-conf`,
-pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
-and deletes it on clean shutdown.
-Only use trusted data directories because an auto-loaded file can change
-listener addresses, file paths, and outbound peers.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -222,6 +193,43 @@ file gives no anchors. elo logs a `peer_cache` warning for a torn, corrupt or
 too large file. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
+
+## Configuration
+
+With `--conf <path>`, elo loads runtime options from a TOML configuration file
+(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Pass `--no-conf` to disable automatic loading.
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
+`script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
+top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`[regtest]` table sections. CLI arguments override the active network section,
+which overrides global settings. Omitted settings use built-in defaults.
+
+The loader accepts bare keys, single-line quoted strings, single-line and
+multi-line arrays of quoted strings (with optional trailing commas and `#`
+comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
+comments. Quote paths and addresses that include a host. Use integers
+for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
+
+Use either `peer` or `connect` in each section. Each takes an array of up to 8
+distinct targets in the same format as its CLI flag. The loader checks every
+section, including inactive sections. Omitted ports use the network default,
+so a global list can contain a duplicate on one network and be valid on another.
+The active network's list replaces the global list. CLI `--peer` or `--connect`
+replaces the entire configured list and selects the corresponding mode.
+`peer = []` clears inherited targets and restores automatic discovery.
+`connect` requires at least one target and disables automatic discovery.
+
+Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration. With `--no-conf`,
+pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
+and deletes it on clean shutdown.
+Only use trusted data directories because an auto-loaded file can change
+listener addresses, file paths, and outbound peers.
+
+## Signals and exit codes
 
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
