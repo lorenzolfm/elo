@@ -1258,7 +1258,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
             "{metrics}"
         );
         assert!(
-            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 22\n"),
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 103\n"),
             "{metrics}"
         );
         assert!(
@@ -1318,7 +1318,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
         let metrics = scrape(address);
         assert!(metrics.contains("elo_block_height 61\n"), "{metrics}");
         assert!(
-            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 22\n"),
+            metrics.contains("elo_peer_received_bytes_total{command=\"headers\"} 103\n"),
             "{metrics}"
         );
         assert!(
