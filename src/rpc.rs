@@ -2571,7 +2571,7 @@ fn execute_get_block_bytes(
     let Some(transactions) = &summary.transactions else {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
     };
-    let Some(coinbase_in) = transactions.coinbase.coinbase_input() else {
+    let Some(coinbase_in) = transactions.first.coinbase_input() else {
         return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no coinbase input").into());
     };
     if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
@@ -2589,16 +2589,14 @@ fn execute_get_block_bytes(
         return Ok(DispatchReply::Omitted);
     };
 
-    assert_eq!(summary.size, raw.len());
-
     let mut coinbase_fields = Vec::with_capacity(5);
     coinbase_fields.push((
         String::from("version"),
-        crate::json::Value::unsigned(u64::from(transactions.coinbase.version())),
+        crate::json::Value::unsigned(u64::from(transactions.first.version())),
     ));
     coinbase_fields.push((
         String::from("locktime"),
-        crate::json::Value::unsigned(u64::from(transactions.coinbase.lock_time().to_u32())),
+        crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
     ));
     coinbase_fields.push((
         String::from("sequence"),
@@ -2623,15 +2621,15 @@ fn execute_get_block_bytes(
     let mut fields = header_fields(info);
     fields.push((
         String::from("strippedsize"),
-        crate::json::Value::unsigned(usize_to_u64(summary.stripped_size)),
+        crate::json::Value::unsigned(usize_to_u64(summary.size_without_witness())),
     ));
     fields.push((
         String::from("size"),
-        crate::json::Value::unsigned(usize_to_u64(summary.size)),
+        crate::json::Value::unsigned(usize_to_u64(summary.size_with_witness())),
     ));
     fields.push((
         String::from("weight"),
-        crate::json::Value::unsigned(usize_to_u64(summary.weight)),
+        crate::json::Value::unsigned(usize_to_u64(summary.weight())),
     ));
     fields.push((
         String::from("coinbase_tx"),
@@ -8851,133 +8849,8 @@ mod tests {
     }
 
     #[test]
-    fn execute_get_block_streams_spans_and_matches_decode_exact_output() {
-        fn decode_exact_reference(
-            raw: &[u8],
-            info: crate::chain::HeaderInfo,
-            verbosity: super::Verbosity,
-            target: &super::ReplyTarget,
-        ) -> Result<super::DispatchReply, super::DispatchError> {
-            match verbosity {
-                super::Verbosity::Hex => {
-                    let super::ReplyTarget::Encode {
-                        envelope,
-                        bytes_max,
-                    } = target
-                    else {
-                        return Ok(super::DispatchReply::Omitted);
-                    };
-                    return Ok(super::DispatchReply::Encoded(
-                        envelope.encode_hex(raw, *bytes_max)?,
-                    ));
-                }
-                super::Verbosity::Json => {}
-            }
-
-            let Some(block) = crate::block::Block::decode_exact(raw) else {
-                return Err(super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    "Block data could not be decoded",
-                )
-                .into());
-            };
-            if block.header.hash() != info.hash {
-                return Err(super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    "Block data hash mismatch",
-                )
-                .into());
-            }
-            let Some(transactions) = &block.transactions else {
-                return Err(super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    "Block data has no transactions",
-                )
-                .into());
-            };
-            let Some(coinbase_in) = transactions.first.coinbase_input() else {
-                return Err(super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    "Block data has no coinbase input",
-                )
-                .into());
-            };
-            if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
-                && super::usize_to_u64(transactions.len()) != u64::from(tx_count.get())
-            {
-                return Err(super::RpcError::new(
-                    super::RPC_INTERNAL_ERROR,
-                    "Block data transaction count mismatch",
-                )
-                .into());
-            }
-            let super::ReplyTarget::Encode {
-                envelope,
-                bytes_max,
-            } = target
-            else {
-                return Ok(super::DispatchReply::Omitted);
-            };
-
-            let stripped_size = block.size_without_witness();
-            let size = block.size_with_witness();
-            let weight = block.weight();
-            assert_eq!(size, raw.len());
-
-            let mut coinbase_fields = Vec::with_capacity(5);
-            coinbase_fields.push((
-                String::from("version"),
-                crate::json::Value::unsigned(u64::from(transactions.first.version())),
-            ));
-            coinbase_fields.push((
-                String::from("locktime"),
-                crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
-            ));
-            coinbase_fields.push((
-                String::from("sequence"),
-                crate::json::Value::unsigned(u64::from(coinbase_in.sequence)),
-            ));
-            coinbase_fields.push((
-                String::from("coinbase"),
-                crate::json::Value::String(super::hex_lower(&coinbase_in.script_sig)),
-            ));
-            if let Some(witness_item) = coinbase_in.witness.single_item() {
-                coinbase_fields.push((
-                    String::from("witness"),
-                    crate::json::Value::String(super::hex_lower(witness_item)),
-                ));
-            }
-
-            let txids = crate::json::Value::reversed_hex_array(
-                transactions.len(),
-                transactions.iter().map(|tx| tx.txid().to_byte_array()),
-            );
-
-            let mut fields = super::header_fields(info);
-            fields.push((
-                String::from("strippedsize"),
-                crate::json::Value::unsigned(super::usize_to_u64(stripped_size)),
-            ));
-            fields.push((
-                String::from("size"),
-                crate::json::Value::unsigned(super::usize_to_u64(size)),
-            ));
-            fields.push((
-                String::from("weight"),
-                crate::json::Value::unsigned(super::usize_to_u64(weight)),
-            ));
-            fields.push((
-                String::from("coinbase_tx"),
-                crate::json::Value::Object(coinbase_fields),
-            ));
-            fields.push((String::from("tx"), txids));
-            let value = crate::json::Value::Object(fields);
-            Ok(super::DispatchReply::Encoded(
-                envelope.encode_value(&value, *bytes_max)?,
-            ))
-        }
-
-        fn make_info(header: crate::block::BlockHeader, tx_count: u32) -> crate::chain::HeaderInfo {
+    fn execute_get_block_bytes_renders_the_block_and_reports_each_mismatch() {
+        fn connected(header: crate::block::BlockHeader, tx_count: u32) -> crate::chain::HeaderInfo {
             crate::chain::HeaderInfo {
                 header,
                 hash: header.hash(),
@@ -8986,7 +8859,7 @@ mod tests {
                     tx_count: std::num::NonZeroU32::new(tx_count).unwrap(),
                     next_hash: None,
                 },
-                height: 1,
+                height: 103,
                 median_time: header.time,
                 target: [0xff; 32],
                 chain_work: crate::pow::Work::ZERO,
@@ -8994,448 +8867,113 @@ mod tests {
             }
         }
 
-        fn assert_same_outcome(
-            raw: &[u8],
-            info_a: crate::chain::HeaderInfo,
-            info_b: crate::chain::HeaderInfo,
-            verbosity: super::Verbosity,
-            target: &super::ReplyTarget,
-        ) {
-            let actual = super::execute_get_block_bytes(raw, info_a, verbosity, target);
-            let expected = decode_exact_reference(raw, info_b, verbosity, target);
-            match (actual, expected) {
-                (Ok(super::DispatchReply::Encoded(a)), Ok(super::DispatchReply::Encoded(b))) => {
-                    assert_eq!(a.as_str(), b.as_str());
-                }
-                (Ok(super::DispatchReply::Omitted), Ok(super::DispatchReply::Omitted)) => {}
-                (Err(super::DispatchError::Rpc(a)), Err(super::DispatchError::Rpc(b))) => {
-                    assert_eq!(a, b);
-                }
-                _ => panic!("streaming getblock diverged from decode_exact reference"),
-            }
-        }
-
-        fn encode_block(
-            header: &crate::block::BlockHeader,
-            txs: &[crate::transaction::Transaction],
-        ) -> Vec<u8> {
-            let mut raw = Vec::new();
-            <crate::block::BlockHeader as crate::serialize::Encode>::encode(header, &mut raw);
-            crate::serialize::write_compact_size(&mut raw, txs.len());
-            for tx in txs {
-                <crate::transaction::Transaction as crate::serialize::Encode>::encode(tx, &mut raw);
-            }
-            raw
-        }
-
-        let raw_target = super::ReplyTarget::Encode {
-            envelope: super::ReplyEnvelope::raw_result(),
-            bytes_max: usize::MAX,
-        };
-
-        let genesis_raw = crate::chainparams::Network::Regtest.genesis_block_bytes();
-        let genesis_header = crate::chainparams::Network::Regtest.genesis();
-        assert_same_outcome(
-            &genesis_raw,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-        assert_same_outcome(
-            &genesis_raw,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Hex,
-            &raw_target,
-        );
-        assert_same_outcome(
-            &genesis_raw,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Json,
-            &super::ReplyTarget::Omit,
-        );
-
-        let coinbase = crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                    vout: u32::MAX,
-                },
-                script_sig: vec![0x01, 0x01],
-                sequence: u32::MAX,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
-            0,
-        )
-        .unwrap();
-        let legacy = crate::transaction::Transaction::new(
-            1,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: coinbase.txid(),
-                    vout: 0,
-                },
-                script_sig: vec![0x01, 0x51],
-                sequence: 0xffff_fffe,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 1_000,
-                script_pubkey: vec![0x51],
-            }],
-            10,
-        )
-        .unwrap();
-
-        let legacy_block = encode_block(&genesis_header, &[coinbase.clone(), legacy.clone()]);
-        assert_same_outcome(
-            &legacy_block,
-            make_info(genesis_header, 2),
-            make_info(genesis_header, 2),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let mut witness_bytes = Vec::new();
-        crate::serialize::write_compact_size(&mut witness_bytes, 1);
-        crate::serialize::write_string(&mut witness_bytes, &[0xaa; 32]);
-        let mut witness_slice = witness_bytes.as_slice();
-        let single_witness =
-            <crate::transaction::Witness as crate::serialize::Decode>::decode(&mut witness_slice)
-                .unwrap();
-        let witness_coinbase = crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                    vout: u32::MAX,
-                },
-                script_sig: vec![0x01, 0x02],
-                sequence: 0xffff_fffe,
-                witness: single_witness.clone(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
-            7,
-        )
-        .unwrap();
-        let segwit_spend = crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: legacy.txid(),
-                    vout: 0,
-                },
-                script_sig: Vec::new(),
-                sequence: 0xffff_fffd,
-                witness: single_witness,
-            }],
-            vec![crate::transaction::TxOut {
-                value: 500,
-                script_pubkey: vec![0x00, 0x14, 0x11, 0x22],
-            }],
-            42,
-        )
-        .unwrap();
-        let segwit_block = encode_block(
-            &genesis_header,
-            &[witness_coinbase, legacy.clone(), segwit_spend],
-        );
-        assert_same_outcome(
-            &segwit_block,
-            make_info(genesis_header, 3),
-            make_info(genesis_header, 3),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let empty_block = encode_block(&genesis_header, &[]);
-        assert_same_outcome(
-            &empty_block,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let mut wrong_hash_info_a = make_info(genesis_header, 1);
-        wrong_hash_info_a.hash = bitcoin_hashes::sha256d::Hash::hash(b"wrong-hash");
-        let mut wrong_hash_info_b = make_info(genesis_header, 1);
-        wrong_hash_info_b.hash = bitcoin_hashes::sha256d::Hash::hash(b"wrong-hash");
-        assert_same_outcome(
-            &empty_block,
-            wrong_hash_info_a,
-            wrong_hash_info_b,
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let non_coinbase_block = encode_block(&genesis_header, &[legacy]);
-        assert_same_outcome(
-            &non_coinbase_block,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        assert_same_outcome(
-            &segwit_block,
-            make_info(genesis_header, 99),
-            make_info(genesis_header, 99),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        assert_same_outcome(
-            &segwit_block[..segwit_block.len() - 1],
-            make_info(genesis_header, 3),
-            make_info(genesis_header, 3),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let mut with_trailing = segwit_block.clone();
-        with_trailing.push(0x00);
-        assert_same_outcome(
-            &with_trailing,
-            make_info(genesis_header, 3),
-            make_info(genesis_header, 3),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let mut empty_with_trailing = empty_block;
-        empty_with_trailing.push(0x00);
-        assert_same_outcome(
-            &empty_with_trailing,
-            make_info(genesis_header, 1),
-            make_info(genesis_header, 1),
-            super::Verbosity::Json,
-            &raw_target,
-        );
-
-        let mut wrong_hash_valid_a = make_info(genesis_header, 3);
-        wrong_hash_valid_a.hash = bitcoin_hashes::sha256d::Hash::hash(b"mismatch");
-        let mut wrong_hash_valid_b = make_info(genesis_header, 3);
-        wrong_hash_valid_b.hash = bitcoin_hashes::sha256d::Hash::hash(b"mismatch");
-        assert_same_outcome(
-            &segwit_block,
-            wrong_hash_valid_a,
-            wrong_hash_valid_b,
-            super::Verbosity::Json,
-            &raw_target,
-        );
-    }
-
-    #[test]
-    fn execute_get_block_large_synthetic_block_matches_decode_exact() {
-        let header = crate::chainparams::Network::Regtest.genesis();
-        let tx_count = 3_500usize;
-        let coinbase = crate::transaction::Transaction::new(
-            2,
-            vec![crate::transaction::TxIn {
-                previous_output: crate::transaction::OutPoint {
-                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                    vout: u32::MAX,
-                },
-                script_sig: vec![0x01, 0x01],
-                sequence: u32::MAX,
-                witness: crate::transaction::Witness::default(),
-            }],
-            vec![crate::transaction::TxOut {
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51],
-            }],
-            0,
-        )
-        .unwrap();
-        let mut witness_bytes = Vec::new();
-        crate::serialize::write_compact_size(&mut witness_bytes, 2);
-        crate::serialize::write_string(&mut witness_bytes, &[0x30; 72]);
-        crate::serialize::write_string(&mut witness_bytes, &[0x02; 33]);
-        let mut witness_slice = witness_bytes.as_slice();
-        let witness =
-            <crate::transaction::Witness as crate::serialize::Decode>::decode(&mut witness_slice)
-                .unwrap();
-
-        let mut raw_block = Vec::with_capacity(tx_count * 250);
-        <crate::block::BlockHeader as crate::serialize::Encode>::encode(&header, &mut raw_block);
-        crate::serialize::write_compact_size(&mut raw_block, tx_count);
-        <crate::transaction::Transaction as crate::serialize::Encode>::encode(
-            &coinbase,
-            &mut raw_block,
-        );
-        for index in 1..tx_count {
-            let mut prev = [0u8; 32];
-            prev[..8].copy_from_slice(&(index as u64).to_le_bytes());
-            let tx = crate::transaction::Transaction::new(
-                2,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array(prev),
-                        vout: 0,
-                    },
-                    script_sig: if index % 2 == 0 {
-                        Vec::new()
-                    } else {
-                        vec![0x47; 72]
-                    },
-                    sequence: 0xffff_fffe,
-                    witness: if index % 2 == 0 {
-                        witness.clone()
-                    } else {
-                        crate::transaction::Witness::default()
-                    },
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 10_000,
-                    script_pubkey: vec![0x00, 0x14, 0x11, 0x22, 0x33, 0x44],
-                }],
-                u32::try_from(index).unwrap(),
-            )
-            .unwrap();
-            <crate::transaction::Transaction as crate::serialize::Encode>::encode(
-                &tx,
-                &mut raw_block,
-            );
-        }
-
-        let info = crate::chain::HeaderInfo {
-            header,
-            hash: header.hash(),
-            status: crate::chain::HeaderStatus::Connected {
-                confirmations: std::num::NonZeroU64::new(10).unwrap(),
-                tx_count: std::num::NonZeroU32::new(u32::try_from(tx_count).unwrap()).unwrap(),
-                next_hash: None,
-            },
-            height: 100,
-            median_time: header.time,
-            target: [0xff; 32],
-            chain_work: crate::pow::Work::ZERO,
-            prev_hash: Some(header.prev),
-        };
         let target = super::ReplyTarget::Encode {
             envelope: super::ReplyEnvelope::raw_result(),
             bytes_max: usize::MAX,
         };
-
-        let decode_exact_json = |raw: &[u8]| -> String {
-            let decoded = crate::block::Block::decode_exact(raw).unwrap();
-            let txs = decoded.transactions.as_ref().unwrap();
-            let coinbase_in = txs.first.coinbase_input().unwrap();
-            let mut coinbase_fields = Vec::with_capacity(5);
-            coinbase_fields.push((
-                String::from("version"),
-                crate::json::Value::unsigned(u64::from(txs.first.version())),
-            ));
-            coinbase_fields.push((
-                String::from("locktime"),
-                crate::json::Value::unsigned(u64::from(txs.first.lock_time().to_u32())),
-            ));
-            coinbase_fields.push((
-                String::from("sequence"),
-                crate::json::Value::unsigned(u64::from(coinbase_in.sequence)),
-            ));
-            coinbase_fields.push((
-                String::from("coinbase"),
-                crate::json::Value::String(super::hex_lower(&coinbase_in.script_sig)),
-            ));
-            if let Some(witness_item) = coinbase_in.witness.single_item() {
-                coinbase_fields.push((
-                    String::from("witness"),
-                    crate::json::Value::String(super::hex_lower(witness_item)),
-                ));
-            }
-            let txids = crate::json::Value::reversed_hex_array(
-                txs.len(),
-                txs.iter().map(|tx| tx.txid().to_byte_array()),
-            );
-            let mut fields = super::header_fields(crate::chain::HeaderInfo {
-                header,
-                hash: info.hash,
-                status: info.status,
-                height: info.height,
-                median_time: info.median_time,
-                target: info.target,
-                chain_work: info.chain_work,
-                prev_hash: info.prev_hash,
-            });
-            fields.push((
-                String::from("strippedsize"),
-                crate::json::Value::unsigned(super::usize_to_u64(decoded.size_without_witness())),
-            ));
-            fields.push((
-                String::from("size"),
-                crate::json::Value::unsigned(super::usize_to_u64(decoded.size_with_witness())),
-            ));
-            fields.push((
-                String::from("weight"),
-                crate::json::Value::unsigned(super::usize_to_u64(decoded.weight())),
-            ));
-            fields.push((
-                String::from("coinbase_tx"),
-                crate::json::Value::Object(coinbase_fields),
-            ));
-            fields.push((String::from("tx"), txids));
-            super::ReplyEnvelope::raw_result()
-                .encode_value(&crate::json::Value::Object(fields), usize::MAX)
-                .unwrap()
-                .as_str()
-                .to_owned()
-        };
-
-        let iterations = 5usize;
-        let baseline_start = std::time::Instant::now();
-        let mut baseline_out = String::new();
-        for _ in 0..iterations {
-            baseline_out = decode_exact_json(&raw_block);
-        }
-        let baseline_elapsed = baseline_start.elapsed();
-
-        let streaming_start = std::time::Instant::now();
-        let mut streamed_out = String::new();
-        for _ in 0..iterations {
-            let super::DispatchReply::Encoded(streamed) = super::execute_get_block_bytes(
-                &raw_block,
-                crate::chain::HeaderInfo {
-                    header,
-                    hash: info.hash,
-                    status: info.status,
-                    height: info.height,
-                    median_time: info.median_time,
-                    target: info.target,
-                    chain_work: info.chain_work,
-                    prev_hash: info.prev_hash,
-                },
-                super::Verbosity::Json,
-                &target,
-            )
-            .unwrap() else {
+        let render = |raw: &[u8], info, verbosity| {
+            let super::DispatchReply::Encoded(encoded) =
+                super::execute_get_block_bytes(raw, info, verbosity, &target).unwrap()
+            else {
                 panic!("expected Encoded");
             };
-            streamed_out = streamed.as_str().to_owned();
-        }
-        let streaming_elapsed = streaming_start.elapsed();
+            encoded.as_str().to_owned()
+        };
 
-        assert_eq!(streamed_out, baseline_out);
-        eprintln!(
-            "getblock_v1_bench txs={} raw_bytes={} iters={} decode_exact_us={} streaming_us={}",
-            tx_count,
-            raw_block.len(),
-            iterations,
-            baseline_elapsed.as_micros(),
-            streaming_elapsed.as_micros()
+        let raw = crate::fixtures::hex(crate::fixtures::REGTEST_BLOCK_103);
+        let block = crate::block::Block::decode_exact(&raw).unwrap();
+        let transactions = block.transactions.as_ref().unwrap();
+        let info = connected(block.header, u32::try_from(transactions.len()).unwrap());
+        assert_eq!(
+            render(&raw, info, super::Verbosity::Json),
+            concat!(
+                r#"{"hash":"2e1b26f32330298af67653f3e37c35937b07ebf828864abeb68456eef3acdc31","#,
+                r#""confirmations":5,"#,
+                r#""height":103,"#,
+                r#""version":536870912,"#,
+                r#""versionHex":"20000000","#,
+                r#""merkleroot":"25b82fa865e2a4c134b60c5d4d5c15b00fc0f544b083e29840eb4cec44b8ec8e","#,
+                r#""time":1795564087,"#,
+                r#""mediantime":1795564087,"#,
+                r#""nonce":1,"#,
+                r#""bits":"207fffff","#,
+                r#""target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","#,
+                r#""difficulty":0.00000000046565423739069247,"#,
+                r#""chainwork":"0000000000000000000000000000000000000000000000000000000000000000","#,
+                r#""nTx":3,"#,
+                r#""previousblockhash":"4a7b08332755aa5955c301b9b2c3b562cc4fc92d5cb5bca51fd0cdea010a05bf","#,
+                r#""strippedsize":486,"#,
+                r#""size":631,"#,
+                r#""weight":2089,"#,
+                r#""coinbase_tx":{"version":2,"#,
+                r#""locktime":102,"#,
+                r#""sequence":4294967294,"#,
+                r#""coinbase":"016700","#,
+                r#""witness":"0000000000000000000000000000000000000000000000000000000000000000"},"#,
+                r#""tx":["efce6cee0fd4dd9f3542a8e7b1cbac943d87d22383a6a0ab358025cb2ad85927","#,
+                r#""85cd22b7b5402a07a3b0cb8e4e5ea71a315e5a3c6b519cd03cf586c8b40a87f2","#,
+                r#""a041d4b35c28a2577a728ae1f7300ec3cd7d35e0fcba70850a2e7ce223942176"]}"#,
+            )
         );
+        assert_eq!(
+            render(&raw, info, super::Verbosity::Hex),
+            format!("\"{}\"", super::hex_lower(&raw))
+        );
+        for verbosity in [super::Verbosity::Json, super::Verbosity::Hex] {
+            assert!(matches!(
+                super::execute_get_block_bytes(&raw, info, verbosity, &super::ReplyTarget::Omit),
+                Ok(super::DispatchReply::Omitted)
+            ));
+        }
+
+        let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
+        let genesis_info = connected(crate::chainparams::Network::Regtest.genesis(), 1);
+        let genesis_json =
+            crate::json::parse(render(&genesis, genesis_info, super::Verbosity::Json).as_bytes())
+                .unwrap();
+        let crate::json::Value::Object(coinbase_fields) = field(&genesis_json, "coinbase_tx")
+        else {
+            panic!("coinbase_tx is not an object");
+        };
+        assert!(coinbase_fields.iter().all(|(name, _)| name != "witness"));
+
+        let mut empty = block.header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut empty, 0);
+        let mut no_coinbase = block.header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut no_coinbase, 1);
+        <crate::transaction::Transaction as crate::serialize::Encode>::encode(
+            &transactions.rest[0],
+            &mut no_coinbase,
+        );
+        let mut other_hash = info;
+        other_hash.hash = bitcoin_hashes::sha256d::Hash::hash(b"other");
+        for (raw, info, message) in [
+            (
+                &raw[..raw.len() - 1],
+                other_hash,
+                "Block data could not be decoded",
+            ),
+            (&raw[..], other_hash, "Block data hash mismatch"),
+            (&empty[..], other_hash, "Block data hash mismatch"),
+            (&empty[..], info, "Block data has no transactions"),
+            (&no_coinbase[..], info, "Block data has no coinbase input"),
+            (
+                &raw[..],
+                connected(block.header, 99),
+                "Block data transaction count mismatch",
+            ),
+        ] {
+            let super::DispatchError::Rpc(error) =
+                super::execute_get_block_bytes(raw, info, super::Verbosity::Json, &target)
+                    .unwrap_err()
+            else {
+                panic!("expected RpcError");
+            };
+            assert_eq!(
+                error,
+                super::RpcError::new(super::RPC_INTERNAL_ERROR, message)
+            );
+        }
     }
 
     #[test]
