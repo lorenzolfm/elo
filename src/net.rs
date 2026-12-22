@@ -1071,17 +1071,12 @@ impl ProxyConfig {
     }
 
     pub const fn has_reachable_network(self) -> bool {
-        self.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv4)
-            || self.is_network_reachable(crate::addr_relay::AddrNetwork::Ipv6)
-            || self.is_network_reachable(crate::addr_relay::AddrNetwork::Onion)
+        let reachable = self.reachable_networks();
+        reachable.allows_clearnet() || reachable.onion
     }
 
-    pub const fn is_configured(self) -> bool {
-        self.proxy.is_some()
-            || self.onion.is_some()
-            || !self.onlynet.ipv4
-            || !self.onlynet.ipv6
-            || !self.onlynet.onion
+    pub fn is_configured(self) -> bool {
+        self != Self::default()
     }
 
     pub const fn reachable_networks(self) -> AllowedNetworks {

@@ -236,6 +236,14 @@ pub enum ConfigErrorKind {
     },
     TooManyPeers(&'static str),
     MissingRegtestPeer,
+    PeerNetworkDisabled {
+        key: &'static str,
+        peer: String,
+    },
+    OnionPeerRequiresProxy {
+        key: &'static str,
+        peer: String,
+    },
     InvalidBytes {
         key: &'static str,
         value: String,
@@ -309,6 +317,13 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::MissingRegtestPeer => write!(
                 f,
                 "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
+            ),
+            ConfigErrorKind::PeerNetworkDisabled { key, peer } => {
+                write!(f, "peer '{peer}' for '{key}' is disallowed by '--onlynet'")
+            }
+            ConfigErrorKind::OnionPeerRequiresProxy { key, peer } => write!(
+                f,
+                "onion peer '{peer}' for '{key}' requires '--proxy' or '--onion'"
             ),
             ConfigErrorKind::InvalidBytes { key, value } => write!(
                 f,
