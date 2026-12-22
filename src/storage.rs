@@ -6354,20 +6354,22 @@ struct FlushedChainedSectors<T> {
     new_tail: Vec<T>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_chained_sector_append<T: Copy>(
+fn flush_chained_sector_append<T: Copy, const ROWS_PER_SECTOR: usize>(
     storage: &mut dyn Storage,
     file_id: FileId,
     old_full_sectors: u64,
     prev_digest: [u8; DIGEST_SIZE],
     tail: &[T],
     appended: &[T],
-    rows_per_sector: usize,
-    mut encode_sector: impl FnMut(u64, [u8; DIGEST_SIZE], &[T]) -> (Sector, [u8; DIGEST_SIZE]),
+    mut encode_sector: impl FnMut(
+        u64,
+        [u8; DIGEST_SIZE],
+        &[T; ROWS_PER_SECTOR],
+    ) -> (Sector, [u8; DIGEST_SIZE]),
 ) -> Result<FlushedChainedSectors<T>, StorageError> {
+    assert!(tail.len() < ROWS_PER_SECTOR);
     let combined = [tail, appended].concat();
-    let full_chunks = combined.chunks_exact(rows_per_sector);
-    let new_tail = full_chunks.remainder().to_vec();
+    let (full_chunks, new_tail) = combined.as_chunks::<ROWS_PER_SECTOR>();
     let new_full_count = full_chunks.len();
     const { assert!(usize::BITS <= u64::BITS) };
     let new_full_sectors = old_full_sectors + new_full_count as u64;
@@ -6388,7 +6390,7 @@ fn flush_chained_sector_append<T: Copy>(
         new_full_sectors,
         last_digest,
         new_digests,
-        new_tail,
+        new_tail: new_tail.to_vec(),
     })
 }
 
@@ -6410,14 +6412,13 @@ impl TxIndexMetaAppend<'_> {
         assert!(!self.buffered.is_empty());
         assert_eq!(self.tail.len() as u64, self.height_count % metas_per_sector);
         let old_meta_full_sectors = self.height_count / metas_per_sector;
-        let flushed = flush_chained_sector_append(
+        let flushed = flush_chained_sector_append::<_, TX_INDEX_HEIGHT_METAS_PER_SECTOR>(
             storage,
             file.file_id(),
             old_meta_full_sectors,
             self.last_digest,
             self.tail,
             self.buffered,
-            TX_INDEX_HEIGHT_METAS_PER_SECTOR,
             |sector_index, prev_digest, chunk| {
                 encode_tx_index_height_meta_sector(
                     file.layout(),
@@ -9432,14 +9433,13 @@ impl HeaderStore {
             self.storage.sync(FileId::UndoSegment(segment))?;
         }
 
-        let flushed_meta = flush_chained_sector_append(
+        let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
             self.storage.as_mut(),
             FileId::BlockMeta,
             self.blocks.meta_full_sectors,
             self.blocks.meta_last_digest,
             &self.block_meta_tail,
             &self.staged.metas,
-            BLOCK_METAS_PER_SECTOR,
             |sector_index, prev_digest, rows| {
                 encode_chained_rows(self.network, sector_index, prev_digest, rows)
             },
@@ -9738,14 +9738,13 @@ impl HeaderStore {
             self.storage.sync(FileId::UndoSegment(segment))?;
         }
 
-        let flushed_meta = flush_chained_sector_append(
+        let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
             self.storage.as_mut(),
             FileId::BlockMeta,
             self.blocks.meta_full_sectors,
             self.blocks.meta_last_digest,
             &self.block_meta_tail,
             &appended_metas,
-            BLOCK_METAS_PER_SECTOR,
             |sector_index, prev_digest, rows| {
                 encode_chained_rows(self.network, sector_index, prev_digest, rows)
             },
@@ -10485,14 +10484,13 @@ impl HeaderStore {
                 .sync(FileId::FilterSegment(segment))?;
         }
 
-        let flushed_meta = flush_chained_sector_append(
+        let flushed_meta = flush_chained_sector_append::<_, FILTER_METAS_PER_SECTOR>(
             snapshot.index_storage.as_mut(),
             FileId::FilterMeta,
             snapshot.expected_filters.meta_full_sectors(),
             snapshot.expected_filters.meta_last_digest(),
             &snapshot.filter_meta_tail,
             &appended_metas,
-            FILTER_METAS_PER_SECTOR,
             |sector_index, prev_digest, rows| {
                 encode_chained_rows(snapshot.network, sector_index, prev_digest, rows)
             },
@@ -11169,14 +11167,13 @@ impl HeaderStore {
             snapshot.index_storage.sync(FileId::TxposData)?;
         }
 
-        let flushed_dir = flush_chained_sector_append(
+        let flushed_dir = flush_chained_sector_append::<_, TXPOS_DIR_PER_SECTOR>(
             snapshot.index_storage.as_mut(),
             FileId::TxposDir,
             snapshot.expected_txpos.dir_full_sectors(),
             snapshot.expected_txpos.dir_last_digest(),
             &snapshot.txpos_dir_tail,
             &appended_dir_entries,
-            TXPOS_DIR_PER_SECTOR,
             |sector_index, prev_digest, entries| {
                 encode_txpos_dir_sector(snapshot.network, sector_index, prev_digest, entries)
             },
