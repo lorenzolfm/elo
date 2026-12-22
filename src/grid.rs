@@ -420,17 +420,25 @@ pub(crate) fn verify_block_sectors(
     verify_block_bytes(block.as_bytes(), expected_pointer, expected_kind)
 }
 
-fn block_payload_slice(block: &crate::storage::AlignedSectorBuf, payload_len: usize) -> &[u8] {
-    let bytes = block.as_bytes();
+fn block_payload_slice(bytes: &[u8], payload_len: usize) -> &[u8] {
     assert_eq!(bytes.len(), BLOCK_SIZE);
     assert!(payload_len <= BLOCK_PAYLOAD_MAX);
     &bytes[BLOCK_HEADER_SIZE..BLOCK_HEADER_SIZE + payload_len]
 }
 
+fn verified_user_payload(
+    block: &crate::storage::AlignedSectorBuf,
+    pointer: BlockPointer,
+    expected_kind: UserBlockKind,
+) -> Result<&[u8], GridError> {
+    let header = verify_block_sectors(block, pointer, ExpectedBlockKind::User(expected_kind))
+        .map_err(GridError::Corrupt)?;
+    let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
+    Ok(block_payload_slice(block.as_bytes(), payload_len))
+}
+
 fn extract_block_payload_bytes(bytes: &[u8], payload_len: usize) -> Vec<u8> {
-    assert_eq!(bytes.len(), BLOCK_SIZE);
-    assert!(payload_len <= BLOCK_PAYLOAD_MAX);
-    bytes[BLOCK_HEADER_SIZE..BLOCK_HEADER_SIZE + payload_len].to_vec()
+    block_payload_slice(bytes, payload_len).to_vec()
 }
 
 fn extract_block_payload(block: &crate::storage::AlignedSectorBuf, payload_len: usize) -> Vec<u8> {
@@ -1170,8 +1178,8 @@ pub(crate) struct OwnedGridBlockReader {
     reader: std::sync::Arc<dyn crate::storage::SectorReader>,
 }
 
-impl OwnedGridBlockReader {
-    pub(crate) fn read_block_into<'a>(
+impl GridBlockReader for OwnedGridBlockReader {
+    fn read_block_into<'a>(
         &self,
         pointer: BlockPointer,
         expected_kind: UserBlockKind,
@@ -1183,41 +1191,7 @@ impl OwnedGridBlockReader {
             scratch,
             |start, out| self.reader.read_aligned_bytes(start, out),
         )?;
-        let header = verify_block_sectors(scratch, pointer, ExpectedBlockKind::User(expected_kind))
-            .map_err(GridError::Corrupt)?;
-        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
-        assert!(payload_len <= BLOCK_PAYLOAD_MAX);
-        Ok(block_payload_slice(scratch, payload_len))
-    }
-
-    pub(crate) fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError> {
-        let mut block = crate::storage::AlignedSectorBuf::new(BLOCK_SECTORS);
-        Ok(self
-            .read_block_into(pointer, expected_kind, &mut block)?
-            .to_vec())
-    }
-}
-
-impl GridBlockReader for OwnedGridBlockReader {
-    fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError> {
-        OwnedGridBlockReader::read_block(self, pointer, expected_kind)
-    }
-
-    fn read_block_into<'a>(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-        scratch: &'a mut crate::storage::AlignedSectorBuf,
-    ) -> Result<&'a [u8], GridError> {
-        OwnedGridBlockReader::read_block_into(self, pointer, expected_kind, scratch)
+        verified_user_payload(scratch, pointer, expected_kind)
     }
 }
 
@@ -1523,11 +1497,7 @@ impl<S: crate::storage::Storage> Grid<S> {
             pointer.address,
             scratch,
         )?;
-        let header = verify_block_sectors(scratch, pointer, ExpectedBlockKind::User(expected_kind))
-            .map_err(GridError::Corrupt)?;
-        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
-        assert!(payload_len <= BLOCK_PAYLOAD_MAX);
-        Ok(block_payload_slice(scratch, payload_len))
+        verified_user_payload(scratch, pointer, expected_kind)
     }
 
     pub(crate) fn read_block(
@@ -1675,24 +1645,22 @@ impl<S: crate::storage::Storage> Grid<S> {
 }
 
 pub(crate) trait GridBlockReader {
-    fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError>;
-
     fn read_block_into<'a>(
         &self,
         pointer: BlockPointer,
         expected_kind: UserBlockKind,
         scratch: &'a mut crate::storage::AlignedSectorBuf,
-    ) -> Result<&'a [u8], GridError> {
-        assert_eq!(scratch.as_bytes().len(), BLOCK_SIZE);
-        let payload = self.read_block(pointer, expected_kind)?;
-        assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
-        let payload_end = BLOCK_HEADER_SIZE + payload.len();
-        scratch.as_bytes_mut()[BLOCK_HEADER_SIZE..payload_end].copy_from_slice(&payload);
-        Ok(&scratch.as_bytes()[BLOCK_HEADER_SIZE..payload_end])
+    ) -> Result<&'a [u8], GridError>;
+
+    fn read_block(
+        &self,
+        pointer: BlockPointer,
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<u8>, GridError> {
+        let mut scratch = crate::storage::AlignedSectorBuf::new(BLOCK_SECTORS);
+        Ok(self
+            .read_block_into(pointer, expected_kind, &mut scratch)?
+            .to_vec())
     }
 }
 
@@ -1741,14 +1709,6 @@ pub(crate) trait GridWriter {
 
 #[cfg(any(test, fuzzing))]
 impl<S: crate::storage::Storage> GridBlockReader for Grid<S> {
-    fn read_block(
-        &self,
-        pointer: BlockPointer,
-        expected_kind: UserBlockKind,
-    ) -> Result<Vec<u8>, GridError> {
-        Grid::read_block(self, pointer, expected_kind)
-    }
-
     fn read_block_into<'a>(
         &self,
         pointer: BlockPointer,
@@ -2107,13 +2067,10 @@ impl ExternalGrid {
             pointer.address,
             scratch,
         )?;
-        let header = verify_block_sectors(scratch, pointer, ExpectedBlockKind::User(expected_kind))
-            .map_err(GridError::Corrupt)?;
-        let payload_len = usize::try_from(header.payload_len).expect("u32 fits in usize");
-        assert!(payload_len <= BLOCK_PAYLOAD_MAX);
-        Ok(block_payload_slice(scratch, payload_len))
+        verified_user_payload(scratch, pointer, expected_kind)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_block(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -2262,14 +2219,6 @@ impl ExternalGrid {
 macro_rules! impl_external_grid_reader {
     ($ty:ty) => {
         impl GridBlockReader for $ty {
-            fn read_block(
-                &self,
-                pointer: BlockPointer,
-                expected_kind: UserBlockKind,
-            ) -> Result<Vec<u8>, GridError> {
-                self.grid.read_block(self.storage, pointer, expected_kind)
-            }
-
             fn read_block_into<'a>(
                 &self,
                 pointer: BlockPointer,
@@ -3513,6 +3462,8 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod tests {
+    use crate::grid::GridBlockReader;
+
     fn addr(raw: u64) -> super::BlockAddress {
         super::BlockAddress::new(raw).unwrap()
     }

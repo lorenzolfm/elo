@@ -167,7 +167,8 @@ const _: () = assert!(FOREST_TABLE_BYTES_MAX == 33_554_432);
 const _: () = assert!(FOREST_COMPACTION_BYTES_MAX == 134_217_728);
 const _: () = assert!(
     FOREST_TABLE_BYTES_MAX
-        / (crate::grid::BLOCK_PAYLOAD_MAX - TABLE_DATA_HEADER_SIZE - TABLE_ENTRY_ENCODED_SIZE_MAX)
+        / (crate::grid::BLOCK_PAYLOAD_MAX
+            - table_data_v2_block_len(TABLE_ENTRY_ENCODED_SIZE_MAX, TABLE_DATA_ENTRIES_MAX))
         < TABLE_INDEX_CHUNKS_MAX
 );
 const _: () = assert!(FOREST_FLUSH_BYTES_MAX <= FOREST_TABLE_BYTES_MAX);
@@ -2250,30 +2251,43 @@ impl ForestError {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TableDataVersion {
+#[derive(Clone, Copy, Debug)]
+struct RestartOffsets<'a>(&'a [[u8; TABLE_DATA_RESTART_OFFSET_SIZE]]);
+
+impl RestartOffsets<'_> {
+    fn count(self) -> usize {
+        self.0.len()
+    }
+
+    fn offset(self, index: usize) -> usize {
+        usize::from(u16::from_le_bytes(self.0[index]))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TableDataLayout<'a> {
     V1,
-    V2,
+    V2(RestartOffsets<'a>),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ParsedTableDataBlock<'a> {
-    version: TableDataVersion,
     entry_count: usize,
     entries_bytes: &'a [u8],
-    restart_offsets_bytes: &'a [u8],
-    restart_count: usize,
+    layout: TableDataLayout<'a>,
 }
 
-impl ParsedTableDataBlock<'_> {
-    fn restart_offset(&self, index: usize) -> usize {
-        assert!(index < self.restart_count);
-        let start = index * TABLE_DATA_RESTART_OFFSET_SIZE;
-        usize::from(u16::from_le_bytes([
-            self.restart_offsets_bytes[start],
-            self.restart_offsets_bytes[start + 1],
-        ]))
+fn encode_table_data_trailer(restart_offsets: &[u16], entry_count: usize, out: &mut Vec<u8>) {
+    assert_eq!(
+        restart_offsets.len(),
+        table_data_v2_restart_count(entry_count)
+    );
+    for offset in restart_offsets {
+        offset.encode(out);
     }
+    u16::try_from(restart_offsets.len())
+        .expect("table data restart count fits in u16")
+        .encode(out);
 }
 
 fn encode_table_data_block(entries: &[TableEntry]) -> Result<Vec<u8>, ForestError> {
@@ -2285,8 +2299,7 @@ fn encode_table_data_block(entries: &[TableEntry]) -> Result<Vec<u8>, ForestErro
     if encoded_len > crate::grid::BLOCK_PAYLOAD_MAX {
         return Err(ForestError::TableTooLarge);
     }
-    let restart_count = table_data_v2_restart_count(entries.len());
-    let mut restart_offsets = Vec::with_capacity(restart_count);
+    let mut restart_offsets = Vec::with_capacity(table_data_v2_restart_count(entries.len()));
     let mut payload = Vec::with_capacity(encoded_len);
     TABLE_DATA_MAGIC.encode(&mut payload);
     TABLE_DATA_FORMAT_VERSION_V2.encode(&mut payload);
@@ -2300,13 +2313,7 @@ fn encode_table_data_block(entries: &[TableEntry]) -> Result<Vec<u8>, ForestErro
         }
         encode_table_entry(entry, &mut payload);
     }
-    assert_eq!(restart_offsets.len(), restart_count);
-    for offset in restart_offsets {
-        offset.encode(&mut payload);
-    }
-    u16::try_from(restart_count)
-        .expect("table data restart count fits in u16")
-        .encode(&mut payload);
+    encode_table_data_trailer(&restart_offsets, entries.len(), &mut payload);
     assert_eq!(payload.len(), encoded_len);
     Ok(payload)
 }
@@ -2318,78 +2325,69 @@ fn parse_table_data_header(bytes: &[u8]) -> Result<ParsedTableDataBlock<'_>, For
     if header[0..4] != TABLE_DATA_MAGIC {
         return Err(ForestCorruptReason::TableDataHeader);
     }
-    let version = match u32::from_le_bytes([header[4], header[5], header[6], header[7]]) {
-        GRID_FORMAT_VERSION => TableDataVersion::V1,
-        TABLE_DATA_FORMAT_VERSION_V2 => TableDataVersion::V2,
-        _ => return Err(ForestCorruptReason::TableDataHeader),
-    };
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if version != GRID_FORMAT_VERSION && version != TABLE_DATA_FORMAT_VERSION_V2 {
+        return Err(ForestCorruptReason::TableDataHeader);
+    }
     let entry_count_u32 = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
     let entry_count = u32_to_usize(entry_count_u32);
     if entry_count > TABLE_DATA_ENTRIES_MAX {
         return Err(ForestCorruptReason::TableDataHeader);
     }
-    if version == TableDataVersion::V1 {
+    if version == GRID_FORMAT_VERSION {
         return Ok(ParsedTableDataBlock {
-            version,
             entry_count,
             entries_bytes: rest,
-            restart_offsets_bytes: &[],
-            restart_count: 0,
+            layout: TableDataLayout::V1,
         });
     }
-    let expected_restart_count = table_data_v2_restart_count(entry_count);
-    let trailer_len = table_data_v2_trailer_len(entry_count);
-    if rest.len() < TABLE_DATA_RESTART_COUNT_SIZE {
-        return Err(ForestCorruptReason::TableDataTruncated);
-    }
-    let count_start = rest.len() - TABLE_DATA_RESTART_COUNT_SIZE;
-    let stored_restart_count = usize::from(u16::from_le_bytes([
-        rest[count_start],
-        rest[count_start + 1],
-    ]));
-    if stored_restart_count != expected_restart_count {
-        return Err(ForestCorruptReason::TableDataHeader);
-    }
-    if rest.len() < trailer_len {
-        return Err(ForestCorruptReason::TableDataTruncated);
-    }
-    let entries_end = rest.len() - trailer_len;
-    let entries_bytes = &rest[..entries_end];
-    let restart_offsets_bytes = &rest[entries_end..count_start];
-    assert_eq!(
-        restart_offsets_bytes.len(),
-        expected_restart_count * TABLE_DATA_RESTART_OFFSET_SIZE
-    );
-    if expected_restart_count > 0 {
-        let mut previous_offset: Option<usize> = None;
-        for index in 0..expected_restart_count {
-            let start = index * TABLE_DATA_RESTART_OFFSET_SIZE;
-            let offset = usize::from(u16::from_le_bytes([
-                restart_offsets_bytes[start],
-                restart_offsets_bytes[start + 1],
-            ]));
-            if index == 0 {
-                if offset != 0 {
-                    return Err(ForestCorruptReason::TableDataHeader);
-                }
-            } else if let Some(prev) = previous_offset
-                && offset <= prev
-            {
-                return Err(ForestCorruptReason::TableDataHeader);
-            }
-            if offset >= entries_bytes.len() {
-                return Err(ForestCorruptReason::TableDataTruncated);
-            }
-            previous_offset = Some(offset);
-        }
-    }
+    let (entries_bytes, restarts) = split_table_data_trailer(entry_count, rest)?;
     Ok(ParsedTableDataBlock {
-        version,
         entry_count,
         entries_bytes,
-        restart_offsets_bytes,
-        restart_count: expected_restart_count,
+        layout: TableDataLayout::V2(restarts),
     })
+}
+
+fn split_table_data_trailer(
+    entry_count: usize,
+    bytes: &[u8],
+) -> Result<(&[u8], RestartOffsets<'_>), ForestCorruptReason> {
+    let restart_count = table_data_v2_restart_count(entry_count);
+    let Some((rest, stored_restart_count)) =
+        bytes.split_last_chunk::<TABLE_DATA_RESTART_COUNT_SIZE>()
+    else {
+        return Err(ForestCorruptReason::TableDataTruncated);
+    };
+    if usize::from(u16::from_le_bytes(*stored_restart_count)) != restart_count {
+        return Err(ForestCorruptReason::TableDataHeader);
+    }
+    let Some(entries_len) = rest
+        .len()
+        .checked_sub(restart_count * TABLE_DATA_RESTART_OFFSET_SIZE)
+    else {
+        return Err(ForestCorruptReason::TableDataTruncated);
+    };
+    let (entries_bytes, offsets_bytes) = rest.split_at(entries_len);
+    let (offsets, remainder) = offsets_bytes.as_chunks::<TABLE_DATA_RESTART_OFFSET_SIZE>();
+    assert!(remainder.is_empty());
+    assert_eq!(offsets.len(), restart_count);
+    let restarts = RestartOffsets(offsets);
+    for index in 0..restarts.count() {
+        let offset = restarts.offset(index);
+        let ordered = if index == 0 {
+            offset == 0
+        } else {
+            offset > restarts.offset(index - 1)
+        };
+        if !ordered {
+            return Err(ForestCorruptReason::TableDataHeader);
+        }
+        if offset >= entries_bytes.len() {
+            return Err(ForestCorruptReason::TableDataTruncated);
+        }
+    }
+    Ok((entries_bytes, restarts))
 }
 
 fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorruptReason> {
@@ -2399,12 +2397,12 @@ fn decode_table_data_block(bytes: &[u8]) -> Result<Vec<TableEntry>, ForestCorrup
     let mut entries = Vec::with_capacity(decoded_entry_capacity(parsed.entry_count, rest.len()));
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     for entry_index in 0..parsed.entry_count {
-        if parsed.version == TableDataVersion::V2
+        if let TableDataLayout::V2(restarts) = parsed.layout
             && entry_index.is_multiple_of(TABLE_DATA_RESTART_INTERVAL)
         {
             let restart_index = entry_index / TABLE_DATA_RESTART_INTERVAL;
             let actual_offset = entries_start.len() - rest.len();
-            if actual_offset != parsed.restart_offset(restart_index) {
+            if actual_offset != restarts.offset(restart_index) {
                 return Err(ForestCorruptReason::TableDataHeader);
             }
         }
@@ -2476,18 +2474,20 @@ enum ScannedTableDataBlockTargets {
     },
 }
 
-fn scan_table_data_block_targets_v1(
-    entry_count: usize,
+struct ScannedTableEntries {
+    first_key: crate::transaction::NonNullOutPoint,
+    last_key: Option<crate::transaction::NonNullOutPoint>,
+}
+
+fn scan_table_entries(
+    entry_count: std::num::NonZeroUsize,
     mut rest: &[u8],
     targets: &[crate::transaction::NonNullOutPoint],
-) -> Result<ScannedTableDataBlockTargets, ForestCorruptReason> {
-    let Some(non_zero_count) = std::num::NonZeroUsize::new(entry_count) else {
-        if !rest.is_empty() {
-            return Err(ForestCorruptReason::TableDataTrailingBytes);
-        }
-        return Ok(ScannedTableDataBlockTargets::Empty);
-    };
-    let mut lookups = Vec::with_capacity(targets.len());
+    lookups: &mut Vec<OwnedTableLookup>,
+) -> Result<ScannedTableEntries, ForestCorruptReason> {
+    assert!(!targets.is_empty());
+    let entry_count = entry_count.get();
+    let lookups_start = lookups.len();
     let mut first_key: Option<crate::transaction::NonNullOutPoint> = None;
     let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
     let mut target_index = 0usize;
@@ -2555,7 +2555,7 @@ fn scan_table_data_block_targets_v1(
         lookups.push(OwnedTableLookup::Miss);
         target_index += 1;
     }
-    assert_eq!(lookups.len(), targets.len());
+    assert_eq!(lookups.len() - lookups_start, targets.len());
 
     let last_key = if scanned_all_entries {
         if !rest.is_empty() {
@@ -2572,201 +2572,81 @@ fn scan_table_data_block_targets_v1(
     if let Some(last_key) = last_key {
         assert!(first_key <= last_key);
     }
-    Ok(ScannedTableDataBlockTargets::NonEmpty {
-        entry_count: non_zero_count,
+    Ok(ScannedTableEntries {
         first_key,
         last_key,
-        lookups,
     })
 }
 
-fn scan_table_data_block_targets_v2(
-    parsed: ParsedTableDataBlock<'_>,
+fn scan_table_restart_buckets(
+    entry_count: std::num::NonZeroUsize,
+    entries_bytes: &[u8],
+    restarts: RestartOffsets<'_>,
     targets: &[crate::transaction::NonNullOutPoint],
-) -> Result<ScannedTableDataBlockTargets, ForestCorruptReason> {
-    let Some(non_zero_count) = std::num::NonZeroUsize::new(parsed.entry_count) else {
-        if !parsed.entries_bytes.is_empty() {
-            return Err(ForestCorruptReason::TableDataTrailingBytes);
-        }
-        return Ok(ScannedTableDataBlockTargets::Empty);
-    };
-    assert!(parsed.restart_count >= 1);
-    assert_eq!(parsed.restart_offset(0), 0);
-
-    let first_key = decode_restart_key(parsed.entries_bytes, 0)?;
-    let mut lookups = Vec::with_capacity(targets.len());
+    lookups: &mut Vec<OwnedTableLookup>,
+) -> Result<ScannedTableEntries, ForestCorruptReason> {
+    assert_eq!(
+        restarts.count(),
+        table_data_v2_restart_count(entry_count.get())
+    );
+    let first_key = decode_restart_key(entries_bytes, restarts.offset(0))?;
+    let mut bucket_index = 0usize;
+    let mut bucket_key = first_key;
+    let mut last_key = None;
     let mut target_index = 0usize;
-    while target_index < targets.len() && targets[target_index] < first_key {
-        lookups.push(OwnedTableLookup::Miss);
-        target_index += 1;
-    }
-
-    let mut min_restart = 0usize;
-    let mut last_scanned_key: Option<crate::transaction::NonNullOutPoint> = None;
-    let mut last_key: Option<crate::transaction::NonNullOutPoint> = None;
 
     while target_index < targets.len() {
-        let target = targets[target_index];
-        let mut search_lo = min_restart + 1;
-        let mut search_hi = parsed.restart_count;
-        while search_lo < search_hi {
-            let mid = search_lo + (search_hi - search_lo) / 2;
-            let mid_key = decode_restart_key(parsed.entries_bytes, parsed.restart_offset(mid))?;
-            if mid_key <= first_key {
+        let mut next_index = restarts.count();
+        let mut next_key: Option<crate::transaction::NonNullOutPoint> = None;
+        while bucket_index + 1 < next_index {
+            let mid_index = bucket_index + (next_index - bucket_index) / 2;
+            let mid_key = decode_restart_key(entries_bytes, restarts.offset(mid_index))?;
+            if mid_key <= bucket_key || next_key.is_some_and(|next_key| mid_key >= next_key) {
                 return Err(ForestCorruptReason::TableDataUnsorted);
             }
-            if mid_key <= target {
-                search_lo = mid + 1;
+            if mid_key <= targets[target_index] {
+                bucket_index = mid_index;
+                bucket_key = mid_key;
             } else {
-                search_hi = mid;
+                next_index = mid_index;
+                next_key = Some(mid_key);
             }
         }
-        let bucket_index = search_lo - 1;
-        assert!(bucket_index >= min_restart);
-        assert!(bucket_index < parsed.restart_count);
+        assert_eq!(next_index, bucket_index + 1);
 
-        let bucket_start_entry = bucket_index * TABLE_DATA_RESTART_INTERVAL;
-        let bucket_end_entry =
-            (bucket_start_entry + TABLE_DATA_RESTART_INTERVAL).min(parsed.entry_count);
-        let bucket_len = bucket_end_entry - bucket_start_entry;
-        assert!(bucket_len >= 1);
-        assert!(bucket_len <= TABLE_DATA_RESTART_INTERVAL);
-
-        let bucket_start_offset = parsed.restart_offset(bucket_index);
-        let (bucket_end_offset, next_restart_key) = if bucket_index + 1 < parsed.restart_count {
-            let next_offset = parsed.restart_offset(bucket_index + 1);
-            let next_key = decode_restart_key(parsed.entries_bytes, next_offset)?;
-            if next_key <= first_key {
-                return Err(ForestCorruptReason::TableDataUnsorted);
+        let bucket_entries_start = bucket_index * TABLE_DATA_RESTART_INTERVAL;
+        let bucket_entry_count = std::num::NonZeroUsize::new(
+            (entry_count.get() - bucket_entries_start).min(TABLE_DATA_RESTART_INTERVAL),
+        )
+        .expect("restart bucket has an entry");
+        let bucket_start = restarts.offset(bucket_index);
+        let (bucket_bytes, bucket_targets) = match next_key {
+            Some(next_key) => {
+                let remaining = &targets[target_index..];
+                (
+                    &entries_bytes[bucket_start..restarts.offset(next_index)],
+                    &remaining[..remaining.partition_point(|&target| target < next_key)],
+                )
             }
-            (next_offset, Some(next_key))
-        } else {
-            (parsed.entries_bytes.len(), None)
+            None => (&entries_bytes[bucket_start..], &targets[target_index..]),
         };
-        assert!(bucket_start_offset < bucket_end_offset);
+        let scanned =
+            scan_table_entries(bucket_entry_count, bucket_bytes, bucket_targets, lookups)?;
+        assert_eq!(scanned.first_key, bucket_key);
+        target_index += bucket_targets.len();
 
-        let mut bucket_rest = &parsed.entries_bytes[bucket_start_offset..bucket_end_offset];
-        let mut prev_in_bucket: Option<crate::transaction::NonNullOutPoint> = None;
-        let mut stopped_early = false;
-
-        for local_index in 0..bucket_len {
-            let outpoint = decode_outpoint(
-                &mut bucket_rest,
-                ForestCorruptReason::TableDataTruncated,
-                ForestCorruptReason::TableDecode(TableError::NullOutPoint),
-            )?;
-            if let Some(prev) = prev_in_bucket {
-                if outpoint <= prev {
-                    return Err(ForestCorruptReason::TableDataUnsorted);
-                }
-            } else {
-                if bucket_index > 0 && outpoint <= first_key {
-                    return Err(ForestCorruptReason::TableDataUnsorted);
-                }
-                if let Some(prev_bucket_key) = last_scanned_key
-                    && outpoint <= prev_bucket_key
-                {
-                    return Err(ForestCorruptReason::TableDataUnsorted);
-                }
-            }
-            prev_in_bucket = Some(outpoint);
-            last_scanned_key = Some(outpoint);
-
-            while target_index < targets.len() && targets[target_index] < outpoint {
-                lookups.push(OwnedTableLookup::Miss);
-                target_index += 1;
-            }
-            if target_index == targets.len() {
-                stopped_early = true;
-                break;
-            }
-            if let Some(next_key) = next_restart_key
-                && targets[target_index] >= next_key
-            {
-                stopped_early = true;
-                break;
-            }
-
-            let is_match = outpoint == targets[target_index];
-            let tag = decode_u8_byte(&mut bucket_rest, ForestCorruptReason::TableDataTruncated)?;
-            match tag {
-                TABLE_TAG_TOMBSTONE => {
-                    if is_match {
-                        lookups.push(OwnedTableLookup::Tombstone);
-                        target_index += 1;
-                    }
-                }
-                TABLE_TAG_COIN => {
-                    if is_match {
-                        let coin = ForestCoin::decode_coin(&mut bucket_rest)
-                            .map_err(ForestCorruptReason::TableDecode)?;
-                        lookups.push(OwnedTableLookup::Coin(coin));
-                        target_index += 1;
-                    } else {
-                        ForestCoin::skip_coin(&mut bucket_rest)
-                            .map_err(ForestCorruptReason::TableDecode)?;
-                    }
-                }
-                other => {
-                    return Err(ForestCorruptReason::TableDecode(
-                        TableError::InvalidEntryTag(other),
-                    ));
-                }
-            }
-
-            if bucket_start_entry + local_index + 1 == parsed.entry_count {
-                if !bucket_rest.is_empty() {
-                    return Err(ForestCorruptReason::TableDataTrailingBytes);
-                }
-                last_key = Some(outpoint);
-            }
-
-            if target_index == targets.len() {
-                stopped_early = true;
-                break;
-            }
-            if let Some(next_key) = next_restart_key
-                && targets[target_index] >= next_key
-            {
-                stopped_early = true;
-                break;
-            }
-        }
-
-        if !stopped_early {
-            if !bucket_rest.is_empty() {
-                return Err(ForestCorruptReason::TableDataTrailingBytes);
-            }
-            if let Some(next_key) = next_restart_key {
-                if let Some(prev) = prev_in_bucket
-                    && next_key <= prev
-                {
-                    return Err(ForestCorruptReason::TableDataUnsorted);
-                }
-                while target_index < targets.len() && targets[target_index] < next_key {
-                    lookups.push(OwnedTableLookup::Miss);
-                    target_index += 1;
-                }
-            } else {
-                while target_index < targets.len() {
-                    lookups.push(OwnedTableLookup::Miss);
-                    target_index += 1;
-                }
-            }
-        }
-
-        min_restart = bucket_index + 1;
+        let Some(next_key) = next_key else {
+            assert_eq!(target_index, targets.len());
+            last_key = scanned.last_key;
+            break;
+        };
+        bucket_index = next_index;
+        bucket_key = next_key;
     }
 
-    assert_eq!(lookups.len(), targets.len());
-    if let Some(last_key) = last_key {
-        assert!(first_key <= last_key);
-    }
-    Ok(ScannedTableDataBlockTargets::NonEmpty {
-        entry_count: non_zero_count,
+    Ok(ScannedTableEntries {
         first_key,
         last_key,
-        lookups,
     })
 }
 
@@ -2776,13 +2656,33 @@ fn scan_table_data_block_targets(
 ) -> Result<ScannedTableDataBlockTargets, ForestCorruptReason> {
     assert!(!targets.is_empty());
     assert!(targets.is_sorted_by(|a, b| a < b));
-    let parsed = parse_table_data_header(bytes)?;
-    match parsed.version {
-        TableDataVersion::V1 => {
-            scan_table_data_block_targets_v1(parsed.entry_count, parsed.entries_bytes, targets)
+    let ParsedTableDataBlock {
+        entry_count,
+        entries_bytes,
+        layout,
+    } = parse_table_data_header(bytes)?;
+    let Some(entry_count) = std::num::NonZeroUsize::new(entry_count) else {
+        if !entries_bytes.is_empty() {
+            return Err(ForestCorruptReason::TableDataTrailingBytes);
         }
-        TableDataVersion::V2 => scan_table_data_block_targets_v2(parsed, targets),
-    }
+        return Ok(ScannedTableDataBlockTargets::Empty);
+    };
+    let mut lookups = Vec::with_capacity(targets.len());
+    let scanned = match layout {
+        TableDataLayout::V1 => {
+            scan_table_entries(entry_count, entries_bytes, targets, &mut lookups)?
+        }
+        TableDataLayout::V2(restarts) => {
+            scan_table_restart_buckets(entry_count, entries_bytes, restarts, targets, &mut lookups)?
+        }
+    };
+    assert_eq!(lookups.len(), targets.len());
+    Ok(ScannedTableDataBlockTargets::NonEmpty {
+        entry_count,
+        first_key: scanned.first_key,
+        last_key: scanned.last_key,
+        lookups,
+    })
 }
 
 #[cfg(test)]
@@ -6499,15 +6399,11 @@ impl StreamingTableWriter {
             }
             return Ok(());
         }
-        let expected_restarts =
-            table_data_v2_restart_count(u32_to_usize(self.active_block_entries));
-        assert_eq!(self.active_block_restarts.len(), expected_restarts);
-        for &offset in &self.active_block_restarts {
-            offset.encode(&mut self.active_block);
-        }
-        u16::try_from(expected_restarts)
-            .expect("table data restart count fits in u16")
-            .encode(&mut self.active_block);
+        encode_table_data_trailer(
+            &self.active_block_restarts,
+            u32_to_usize(self.active_block_entries),
+            &mut self.active_block,
+        );
         assert!(self.active_block.len() <= crate::grid::BLOCK_PAYLOAD_MAX);
         self.active_block[8..12].copy_from_slice(&self.active_block_entries.to_le_bytes());
         let last_key = self
@@ -7797,7 +7693,46 @@ pub(crate) mod fuzz {
         }
     }
 
+    fn check_table_data_scan(data: &[u8], entries: &[super::TableEntry]) {
+        let expected = |entry: &super::TableEntry| match &entry.value {
+            super::TableValue::Coin(coin) => super::OwnedTableLookup::Coin(coin.clone()),
+            super::TableValue::Tombstone => super::OwnedTableLookup::Tombstone,
+        };
+        for stride in [1, 17, entries.len().max(1)] {
+            let probed: Vec<&super::TableEntry> = entries.iter().step_by(stride).collect();
+            let targets: Vec<crate::transaction::NonNullOutPoint> =
+                probed.iter().map(|entry| entry.outpoint()).collect();
+            if targets.is_empty() {
+                return;
+            }
+            let Ok(super::ScannedTableDataBlockTargets::NonEmpty {
+                entry_count,
+                first_key,
+                last_key,
+                lookups,
+            }) = super::scan_table_data_block_targets(data, &targets)
+            else {
+                panic!("scan failed on a decodable table data block");
+            };
+            assert_eq!(entry_count.get(), entries.len());
+            assert_eq!(Some(first_key), targets.first().copied());
+            let reaches_end =
+                targets.last().copied() == entries.last().map(super::TableEntry::outpoint);
+            assert_eq!(last_key, targets.last().copied().filter(|_| reaches_end));
+            assert!(lookups.into_iter().eq(probed.into_iter().map(expected)));
+        }
+    }
+
     fn check_decoders(data: &[u8]) {
+        let mut probes: Vec<crate::transaction::NonNullOutPoint> =
+            (0..4).map(|tag| make_outpoint(tag, 0)).collect();
+        probes.sort();
+        if let Ok(super::ScannedTableDataBlockTargets::NonEmpty { lookups, .. }) =
+            super::scan_table_data_block_targets(data, &probes)
+        {
+            assert_eq!(lookups.len(), probes.len());
+        }
+
         if let Ok(filter) = super::BinaryFuse8::decode(data) {
             assert!(
                 filter.fingerprints_len() <= super::u32_to_usize(super::FILTER_ARRAY_LENGTH_MAX)
@@ -7820,10 +7755,11 @@ pub(crate) mod fuzz {
         if let Ok(entries) = super::decode_table_data_block(data) {
             assert!(entries.len() <= super::TABLE_DATA_ENTRIES_MAX);
             assert!(entries.is_sorted_by(|a, b| a.outpoint < b.outpoint));
+            check_table_data_scan(data, &entries);
             let parsed = super::parse_table_data_header(data)
                 .expect("decoded table data block has valid header");
-            match parsed.version {
-                super::TableDataVersion::V2 => {
+            match parsed.layout {
+                super::TableDataLayout::V2(_) => {
                     if data.len() <= crate::grid::BLOCK_PAYLOAD_MAX {
                         assert_eq!(super::encode_table_data_block(&entries), Ok(data.to_vec()));
                     } else {
@@ -7833,7 +7769,7 @@ pub(crate) mod fuzz {
                         );
                     }
                 }
-                super::TableDataVersion::V1 => match super::encode_table_data_block(&entries) {
+                super::TableDataLayout::V1 => match super::encode_table_data_block(&entries) {
                     Ok(reencoded) => {
                         assert_eq!(super::decode_table_data_block(&reencoded), Ok(entries));
                     }
@@ -14317,11 +14253,13 @@ mod tests {
         );
 
         let parsed_v1 = super::parse_table_data_header(&v1_block).unwrap();
-        assert_eq!(parsed_v1.version, super::TableDataVersion::V1);
+        assert!(matches!(parsed_v1.layout, super::TableDataLayout::V1));
         let parsed_v2 = super::parse_table_data_header(&v2_block).unwrap();
-        assert_eq!(parsed_v2.version, super::TableDataVersion::V2);
-        assert_eq!(parsed_v2.restart_count, 5);
-        assert_eq!(parsed_v2.restart_offset(0), 0);
+        let super::TableDataLayout::V2(restarts) = parsed_v2.layout else {
+            panic!("encoder writes v2 blocks");
+        };
+        assert_eq!(restarts.count(), 5);
+        assert_eq!(restarts.offset(0), 0);
 
         for &probe in &ops {
             assert_eq!(
@@ -14543,6 +14481,38 @@ mod tests {
     }
 
     #[test]
+    fn table_data_v2_lookup_rejects_unsorted_restart_keys() {
+        let table = make_sorted_table(85_000, 64, 25, true);
+        let entries = table.entries();
+        let interval = super::TABLE_DATA_RESTART_INTERVAL;
+        let block_with_buckets = |order: [usize; 4]| {
+            let reordered: Vec<super::TableEntry> = order
+                .iter()
+                .flat_map(|&bucket| entries[bucket * interval..(bucket + 1) * interval].to_vec())
+                .collect();
+            super::encode_table_data_block(&reordered).unwrap()
+        };
+        assert_eq!(
+            super::decode_table_data_block(&block_with_buckets([0, 1, 2, 3])).as_deref(),
+            Ok(entries)
+        );
+        for (order, target_index) in [
+            ([1, 2, 0, 3], 40),
+            ([0, 2, 1, 3], 5),
+            ([0, 1, 3, 2], 63),
+            ([0, 2, 2, 3], 5),
+            ([0, 1, 2, 2], 40),
+        ] {
+            let block = block_with_buckets(order);
+            assert_eq!(
+                super::lookup_in_table_data_block(&block, entries[target_index].outpoint()),
+                Err(super::ForestCorruptReason::TableDataUnsorted),
+                "{order:?}"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_table_writer_v2_matches_partition_and_encode_block_boundaries() {
         let table = make_sorted_table(95_000, 1_800, 10, true);
         let (ranges, expected_bytes) = super::partition_entries_for_blocks(table.entries());
@@ -14587,7 +14557,7 @@ mod tests {
                 .unwrap();
             assert_eq!(payload_direct, payload_stream);
             let parsed = super::parse_table_data_header(&payload_stream).unwrap();
-            assert_eq!(parsed.version, super::TableDataVersion::V2);
+            assert!(matches!(parsed.layout, super::TableDataLayout::V2(_)));
         }
         assert_eq!(
             super::read_table_from_grid(&grid_stream, meta_stream.root()),
