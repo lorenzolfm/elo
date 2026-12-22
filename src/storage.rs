@@ -13,23 +13,17 @@ const BLOCK_META_SECTOR_PAD_SIZE: usize = 32;
 
 const FILTER_META_ROW_SIZE: usize = 128;
 
-const FILTER_METAS_PER_SECTOR_U32: u32 = 31;
-
-const FILTER_METAS_PER_SECTOR: usize = FILTER_METAS_PER_SECTOR_U32 as usize;
+const FILTER_METAS_PER_SECTOR: usize = 31;
 
 const FILTER_META_SECTOR_PAD_SIZE: usize = 32;
 
 const TX_INDEX_HEIGHT_META_ROW_SIZE: usize = 40;
 
-const TX_INDEX_HEIGHT_METAS_PER_SECTOR_U32: u32 = 100;
-
-const TX_INDEX_HEIGHT_METAS_PER_SECTOR: usize = TX_INDEX_HEIGHT_METAS_PER_SECTOR_U32 as usize;
+const TX_INDEX_HEIGHT_METAS_PER_SECTOR: usize = 100;
 
 const TXPOS_DIR_ROW_SIZE: usize = 8;
 
-const TXPOS_DIR_PER_SECTOR_U32: u32 = 500;
-
-const TXPOS_DIR_PER_SECTOR: usize = TXPOS_DIR_PER_SECTOR_U32 as usize;
+const TXPOS_DIR_PER_SECTOR: usize = 500;
 
 const TXPOS_DATA_HEADER_SIZE: usize = 72;
 
@@ -104,65 +98,50 @@ const TXPOS_DATA_SECTOR_MAGIC: [u8; 4] = *b"ELOP";
 const TXID_META_SECTOR_MAGIC: [u8; 4] = *b"ELOI";
 
 #[derive(Clone, Copy)]
-struct ChainedSectorLayout {
+struct ChainedSectorLayout<T> {
     magic: [u8; 4],
-    entry_count: u32,
-    row_size: usize,
+    _row: std::marker::PhantomData<T>,
 }
 
-impl ChainedSectorLayout {
-    const fn new(magic: [u8; 4], entry_count: u32, row_size: usize) -> ChainedSectorLayout {
-        assert!(entry_count > 0);
-        assert!(row_size > 0);
-        let layout = ChainedSectorLayout {
+impl<T: RowCodec> ChainedSectorLayout<T> {
+    const PAYLOAD_END: usize = {
+        assert!(T::PER_SECTOR > 0);
+        assert!(T::ROW_SIZE > 0);
+        let payload_end = HEADER_SECTOR_HEADER_SIZE + T::PER_SECTOR * T::ROW_SIZE;
+        assert!(payload_end <= SECTOR_SIZE - DIGEST_SIZE);
+        payload_end
+    };
+
+    const ENTRY_COUNT: u32 = {
+        assert!(T::PER_SECTOR <= u32::MAX as usize);
+        T::PER_SECTOR as u32
+    };
+
+    const fn new(magic: [u8; 4]) -> ChainedSectorLayout<T> {
+        ChainedSectorLayout {
             magic,
-            entry_count,
-            row_size,
-        };
-        assert!(layout.payload_end() <= SECTOR_SIZE - DIGEST_SIZE);
-        layout
-    }
-
-    const fn payload_end(self) -> usize {
-        HEADER_SECTOR_HEADER_SIZE + self.entry_count as usize * self.row_size
+            _row: std::marker::PhantomData,
+        }
     }
 }
 
-const HEADER_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    HEADER_SECTOR_MAGIC,
-    HEADERS_PER_SECTOR as u32,
-    crate::block::BLOCK_HEADER_SIZE,
-);
+const HEADER_SECTOR_LAYOUT: ChainedSectorLayout<crate::block::BlockHeader> =
+    ChainedSectorLayout::new(HEADER_SECTOR_MAGIC);
 
-const BLOCK_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    BLOCK_META_SECTOR_MAGIC,
-    BLOCK_METAS_PER_SECTOR as u32,
-    BLOCK_META_ROW_SIZE,
-);
+const BLOCK_META_SECTOR_LAYOUT: ChainedSectorLayout<BlockMeta> =
+    ChainedSectorLayout::new(BLOCK_META_SECTOR_MAGIC);
 
-const FILTER_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    FILTER_META_SECTOR_MAGIC,
-    FILTER_METAS_PER_SECTOR_U32,
-    FILTER_META_ROW_SIZE,
-);
+const FILTER_META_SECTOR_LAYOUT: ChainedSectorLayout<FilterMeta> =
+    ChainedSectorLayout::new(FILTER_META_SECTOR_MAGIC);
 
-const TXPOS_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    TXPOS_META_SECTOR_MAGIC,
-    TX_INDEX_HEIGHT_METAS_PER_SECTOR_U32,
-    TX_INDEX_HEIGHT_META_ROW_SIZE,
-);
+const TXPOS_META_SECTOR_LAYOUT: ChainedSectorLayout<TxIndexHeightMeta> =
+    ChainedSectorLayout::new(TXPOS_META_SECTOR_MAGIC);
 
-const TXPOS_DIR_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    TXPOS_DIR_SECTOR_MAGIC,
-    TXPOS_DIR_PER_SECTOR_U32,
-    TXPOS_DIR_ROW_SIZE,
-);
+const TXPOS_DIR_SECTOR_LAYOUT: ChainedSectorLayout<TxposDirEntry> =
+    ChainedSectorLayout::new(TXPOS_DIR_SECTOR_MAGIC);
 
-const TXID_META_SECTOR_LAYOUT: ChainedSectorLayout = ChainedSectorLayout::new(
-    TXID_META_SECTOR_MAGIC,
-    TX_INDEX_HEIGHT_METAS_PER_SECTOR_U32,
-    TX_INDEX_HEIGHT_META_ROW_SIZE,
-);
+const TXID_META_SECTOR_LAYOUT: ChainedSectorLayout<TxIndexHeightMeta> =
+    ChainedSectorLayout::new(TXID_META_SECTOR_MAGIC);
 
 const SUPERBLOCK_MAGIC: [u8; 4] = *b"ELOS";
 
@@ -3848,14 +3827,14 @@ trait RowCodec: Sized {
 }
 
 trait SectorRow: RowCodec {
-    const LAYOUT: ChainedSectorLayout;
+    const LAYOUT: ChainedSectorLayout<Self>;
     const FILE: FileId;
     const CORRUPT_SECTOR: CorruptReason;
 }
 
 impl RowCodec for crate::block::BlockHeader {
-    const ROW_SIZE: usize = HEADER_SECTOR_LAYOUT.row_size;
-    const PER_SECTOR: usize = HEADER_SECTOR_LAYOUT.entry_count as usize;
+    const ROW_SIZE: usize = crate::block::BLOCK_HEADER_SIZE;
+    const PER_SECTOR: usize = HEADERS_PER_SECTOR;
 
     fn encode_row(&self, out: &mut [u8]) {
         assert_eq!(out.len(), Self::ROW_SIZE);
@@ -3872,7 +3851,7 @@ impl RowCodec for crate::block::BlockHeader {
 }
 
 impl SectorRow for crate::block::BlockHeader {
-    const LAYOUT: ChainedSectorLayout = HEADER_SECTOR_LAYOUT;
+    const LAYOUT: ChainedSectorLayout<Self> = HEADER_SECTOR_LAYOUT;
     const FILE: FileId = FileId::Headers;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::HeaderSector;
 }
@@ -3897,7 +3876,7 @@ macro_rules! impl_row_codec {
 impl_row_codec!(BlockMeta, BLOCK_META_ROW_SIZE, BLOCK_METAS_PER_SECTOR);
 
 impl SectorRow for BlockMeta {
-    const LAYOUT: ChainedSectorLayout = BLOCK_META_SECTOR_LAYOUT;
+    const LAYOUT: ChainedSectorLayout<Self> = BLOCK_META_SECTOR_LAYOUT;
     const FILE: FileId = FileId::BlockMeta;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::BlockMetaSector;
 }
@@ -3905,7 +3884,7 @@ impl SectorRow for BlockMeta {
 impl_row_codec!(FilterMeta, FILTER_META_ROW_SIZE, FILTER_METAS_PER_SECTOR);
 
 impl SectorRow for FilterMeta {
-    const LAYOUT: ChainedSectorLayout = FILTER_META_SECTOR_LAYOUT;
+    const LAYOUT: ChainedSectorLayout<Self> = FILTER_META_SECTOR_LAYOUT;
     const FILE: FileId = FileId::FilterMeta;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::FilterMetaSector;
 }
@@ -3919,7 +3898,7 @@ impl_row_codec!(
 impl_row_codec!(TxposDirEntry, TXPOS_DIR_ROW_SIZE, TXPOS_DIR_PER_SECTOR);
 
 impl SectorRow for TxposDirEntry {
-    const LAYOUT: ChainedSectorLayout = TXPOS_DIR_SECTOR_LAYOUT;
+    const LAYOUT: ChainedSectorLayout<Self> = TXPOS_DIR_SECTOR_LAYOUT;
     const FILE: FileId = FileId::TxposDir;
     const CORRUPT_SECTOR: CorruptReason = CorruptReason::TxposDirSector;
 }
@@ -5240,8 +5219,8 @@ fn decode_superblock_inner(
     DecodedSuperblock::Valid(decoded)
 }
 
-fn encode_chained_sector(
-    layout: ChainedSectorLayout,
+fn encode_chained_sector<T: RowCodec>(
+    layout: ChainedSectorLayout<T>,
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
@@ -5257,9 +5236,9 @@ fn encode_chained_sector(
     )
 }
 
-fn encode_chained_sector_versioned(
+fn encode_chained_sector_versioned<T: RowCodec>(
     format_version: FormatVersion,
-    layout: ChainedSectorLayout,
+    layout: ChainedSectorLayout<T>,
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
@@ -5270,10 +5249,10 @@ fn encode_chained_sector_versioned(
     sector.0[0..4].copy_from_slice(&layout.magic);
     sector.0[4..8].copy_from_slice(&format_version.as_u32().to_le_bytes());
     sector.0[8..12].copy_from_slice(&network.magic());
-    sector.0[12..16].copy_from_slice(&layout.entry_count.to_le_bytes());
+    sector.0[12..16].copy_from_slice(&ChainedSectorLayout::<T>::ENTRY_COUNT.to_le_bytes());
     sector.0[16..24].copy_from_slice(&sector_index.to_le_bytes());
     sector.0[24..56].copy_from_slice(&prev_sector_digest);
-    let payload_end = layout.payload_end();
+    let payload_end = ChainedSectorLayout::<T>::PAYLOAD_END;
     write_payload(&mut sector.0[HEADER_SECTOR_HEADER_SIZE..payload_end]);
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     let digest = sha256_bytes(&sector.0[..body_end]);
@@ -5281,9 +5260,9 @@ fn encode_chained_sector_versioned(
     (sector, digest)
 }
 
-fn decode_chained_sector_versioned<B: SectorBytes>(
+fn decode_chained_sector_versioned<T: RowCodec, B: SectorBytes>(
     expected_version: FormatVersion,
-    layout: ChainedSectorLayout,
+    layout: ChainedSectorLayout<T>,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
@@ -5302,7 +5281,7 @@ fn decode_chained_sector_versioned<B: SectorBytes>(
         return None;
     }
     let count = u32::from_le_bytes(read_array(&bytes[12..16]));
-    if count != layout.entry_count {
+    if count != ChainedSectorLayout::<T>::ENTRY_COUNT {
         return None;
     }
     let sector_index = u64::from_le_bytes(read_array(&bytes[16..24]));
@@ -5313,7 +5292,7 @@ fn decode_chained_sector_versioned<B: SectorBytes>(
     if prev_digest != expected_prev_digest {
         return None;
     }
-    let payload_end = layout.payload_end();
+    let payload_end = ChainedSectorLayout::<T>::PAYLOAD_END;
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
     if !bytes[56..HEADER_SECTOR_HEADER_SIZE]
         .iter()
@@ -5333,14 +5312,12 @@ fn decode_chained_sector_versioned<B: SectorBytes>(
 }
 
 fn encode_chained_rows_with_layout<T: RowCodec>(
-    layout: ChainedSectorLayout,
+    layout: ChainedSectorLayout<T>,
     network: crate::chainparams::Network,
     sector_index: u64,
     prev_sector_digest: [u8; DIGEST_SIZE],
     rows: &[T],
 ) -> (Sector, [u8; DIGEST_SIZE]) {
-    assert_eq!(layout.row_size, T::ROW_SIZE);
-    assert_eq!(layout.entry_count as usize, T::PER_SECTOR);
     assert_eq!(rows.len(), T::PER_SECTOR);
     encode_chained_sector(
         layout,
@@ -5387,15 +5364,13 @@ fn decode_chained_rows<T: SectorRow>(
 
 fn decode_chained_rows_versioned_with_layout<T: RowCodec, B: SectorBytes>(
     expected_version: FormatVersion,
-    layout: ChainedSectorLayout,
+    layout: ChainedSectorLayout<T>,
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &B,
     out_rows: &mut Vec<T>,
 ) -> Option<[u8; DIGEST_SIZE]> {
-    assert_eq!(layout.row_size, T::ROW_SIZE);
-    assert_eq!(layout.entry_count as usize, T::PER_SECTOR);
     let (payload, stored_digest) = decode_chained_sector_versioned(
         expected_version,
         layout,
@@ -6212,7 +6187,7 @@ impl TxIndexMetaFile {
         }
     }
 
-    const fn layout(self) -> ChainedSectorLayout {
+    const fn layout(self) -> ChainedSectorLayout<TxIndexHeightMeta> {
         match self {
             TxIndexMetaFile::Txpos => TXPOS_META_SECTOR_LAYOUT,
             TxIndexMetaFile::Txid => TXID_META_SECTOR_LAYOUT,
@@ -6868,7 +6843,7 @@ impl MetaSectorRead {
     fn read_with_layout<T: RowCodec>(
         self,
         format_version: FormatVersion,
-        layout: ChainedSectorLayout,
+        layout: ChainedSectorLayout<T>,
         network: crate::chainparams::Network,
         read: impl FnOnce(u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<Vec<T>, ReadBlockError> {
@@ -6891,7 +6866,7 @@ impl MetaSectorRead {
         Ok(rows)
     }
 
-    fn read<T: MetaSectorRow>(
+    fn read<T: SectorRow>(
         self,
         format_version: FormatVersion,
         network: crate::chainparams::Network,
@@ -6931,9 +6906,8 @@ impl TxposTables<'_> {
         sector_index: usize,
         read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
     ) -> Result<Vec<TxposDirEntry>, ReadBlockError> {
-        MetaSectorRead::new(self.dir_sector_digests, sector_index).read_with_layout(
+        MetaSectorRead::new(self.dir_sector_digests, sector_index).read(
             FormatVersion::V5,
-            TXPOS_DIR_SECTOR_LAYOUT,
             self.network,
             |index, out| read(FileId::TxposDir, index, out),
         )
@@ -12086,7 +12060,7 @@ impl TxIndexHeightMetaCursorCheck {
 fn verify_and_truncate_tx_index_meta_file(
     storage: &mut dyn Storage,
     file: FileId,
-    layout: ChainedSectorLayout,
+    layout: ChainedSectorLayout<TxIndexHeightMeta>,
     network: crate::chainparams::Network,
     genesis_hash_bytes: [u8; 32],
     height_count: u64,
@@ -13638,11 +13612,11 @@ pub(crate) mod test_support {
         }
     }
 
-    fn rewrite_chained_file_v5_to_legacy(
+    fn rewrite_chained_file_v5_to_legacy<T: super::RowCodec + Copy>(
         target: super::LegacyFormatVersion,
         disk: &mut SimDisk,
         file: super::FileId,
-        layout: super::ChainedSectorLayout,
+        layout: super::ChainedSectorLayout<T>,
         network: crate::chainparams::Network,
     ) -> Vec<[u8; super::DIGEST_SIZE]> {
         let bytes = disk.durable_bytes_mut(file);
