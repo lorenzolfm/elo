@@ -1163,9 +1163,13 @@ mod tests {
             65535,
         ));
         for (kind, name, elapsed_s) in [
-            (crate::net::StallKind::Block, "block", 60),
-            (crate::net::StallKind::Ping, "ping", 125),
-            (crate::net::StallKind::ChainSync, "chain_sync", 300),
+            (crate::net_processing::StallKind::Block, "block", 60),
+            (crate::net_processing::StallKind::Ping, "ping", 125),
+            (
+                crate::net_processing::StallKind::ChainSync,
+                "chain_sync",
+                300,
+            ),
         ] {
             let formatted = line(super::Event::Stall {
                 peer: ipv6_peer.into(),

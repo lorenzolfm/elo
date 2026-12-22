@@ -1640,10 +1640,8 @@ mod support {
     }
 
     fn fee_at(points: &[FeeFrac], size: i32) -> (i128, i128) {
-        for pair in points.windows(2) {
-            if let [start, end] = pair
-                && size <= end.size
-            {
+        for [start, end] in points.array_windows() {
+            if size <= end.size {
                 let width = i128::from(end.size - start.size);
                 let rise = i128::from(end.fee - start.fee);
                 let offset = i128::from(size - start.size);
@@ -1698,11 +1696,7 @@ mod support {
             todo -= chunk.transactions;
         }
         assert!(todo.is_empty());
-        for pair in feerates.windows(2) {
-            if let [high, low] = pair {
-                assert!(!low.higher(*high));
-            }
-        }
+        assert!(feerates.is_sorted_by(|high, low| !low.higher(*high)));
     }
 
     fn assert_tie_order(depgraph: &super::DepGraph, linearization: &[usize]) {

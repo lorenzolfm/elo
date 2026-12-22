@@ -488,7 +488,7 @@ impl Snapshot {
                 assert_eq!(id, new_entry.id);
                 *slot = bucket;
             }
-            assert!(active.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(active.is_sorted_by(|a, b| a < b));
             merged_new.push(MergedNewEntry {
                 entry: &new_entry.entry,
                 buckets,
@@ -503,11 +503,7 @@ impl Snapshot {
     pub fn encode(&self) -> Vec<u8> {
         assert!(self.tried_entries.len() <= TRIED_CAPACITY);
         assert!(self.new_entries.len() <= NEW_CAPACITY);
-        assert!(
-            self.new_entries
-                .windows(2)
-                .all(|pair| pair[0].id < pair[1].id)
-        );
+        assert!(self.new_entries.is_sorted_by(|a, b| a.id < b.id));
 
         let mut total_bucket_refs = 0_usize;
         let mut exact_len = HEADER_BYTES_MIN + crate::peer_file::CHECKSUM_LEN;
@@ -580,16 +576,8 @@ fn assert_addrs_unique_and_disjoint(
     mut sorted_tried: &[&SnapshotEntry],
     mut merged_new: &[MergedNewEntry<'_>],
 ) {
-    assert!(
-        sorted_tried
-            .windows(2)
-            .all(|pair| pair[0].addr < pair[1].addr)
-    );
-    assert!(
-        merged_new
-            .windows(2)
-            .all(|pair| pair[0].entry.addr < pair[1].entry.addr)
-    );
+    assert!(sorted_tried.is_sorted_by(|a, b| a.addr < b.addr));
+    assert!(merged_new.is_sorted_by(|a, b| a.entry.addr < b.entry.addr));
     while let ([tried, rest_tried @ ..], [new, rest_new @ ..]) = (sorted_tried, merged_new) {
         match tried.addr.cmp(&new.entry.addr) {
             std::cmp::Ordering::Less => sorted_tried = rest_tried,
@@ -1023,11 +1011,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         self.mapper.group_net(addr)
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.new_table.entry_count() + self.tried_table.entry_count()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 

@@ -5824,8 +5824,8 @@ mod tests {
             panic!("expected NurseryOnly");
         };
         let undo = undo.last().unwrap();
-        assert!(undo.created.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(undo.spent.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(undo.created.is_sorted_by(|a, b| a < b));
+        assert!(undo.spent.is_sorted_by(|a, b| a.0 < b.0));
         for _ in 0..8 {
             let mut other = utxo_at(regtest, 1, genesis.hash(), seed_coins.clone());
             other.connect_block(&block, |_| prev_mtp).unwrap();

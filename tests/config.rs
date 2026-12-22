@@ -385,6 +385,76 @@ fn regtest_starts_from_conf_connect_and_multiline_peer_without_cli_flags() {
 }
 
 #[test]
+fn proxy_onion_and_onlynet_config_errors_report_path_line_and_escape_controls() {
+    let dir = temp_dir("proxy-diagnostics");
+    let path = dir.join("elo.toml");
+    for key in ["proxy", "onion"] {
+        std::fs::write(
+            &path,
+            format!(
+                r#"[signet]
+{key} = "bad\nline\r\u001b[0m"
+"#
+            ),
+        )
+        .unwrap();
+        let stderr = config_diagnostic("--conf", &path);
+        assert!(
+            stderr.starts_with(&format!(
+                "elo: {}:2: invalid proxy address ",
+                path.display()
+            )),
+            "{stderr:?}"
+        );
+        assert!(stderr.contains(r"'bad\nline\r\u{1b}[0m'"), "{stderr:?}");
+        assert!(stderr.contains(&format!("for '{key}'")), "{stderr:?}");
+    }
+
+    std::fs::write(
+        &path,
+        r#"[main]
+onlynet = [
+  "ipv4",
+  "bad\nnet\u001b[0m",
+]
+"#,
+    )
+    .unwrap();
+    let stderr = config_diagnostic("--conf", &path);
+    assert!(
+        stderr.starts_with(&format!("elo: {}:4: invalid network ", path.display())),
+        "{stderr:?}"
+    );
+    assert!(stderr.contains(r"'bad\nnet\u{1b}[0m'"), "{stderr:?}");
+
+    std::fs::write(
+        &path,
+        "[main]\nonlynet = [\n  \"onion\",\n  \"onion\",\n]\n",
+    )
+    .unwrap();
+    let stderr = config_diagnostic("--conf", &path);
+    assert_eq!(
+        stderr,
+        format!(
+            "elo: {}:4: duplicate network 'onion' for 'onlynet'\n",
+            path.display()
+        )
+    );
+
+    std::fs::write(&path, "[main]\nonlynet = []\n").unwrap();
+    let stderr = config_diagnostic("--conf", &path);
+    assert_eq!(
+        stderr,
+        format!(
+            "elo: {}:2: expected non-empty array of strings for 'onlynet'\n",
+            path.display()
+        )
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn proxy_routing_validation_and_startup_events() {
     let tor_host = elo::net::NetAddr::TorV3([7u8; elo::net::TORV3_PUBKEY_LEN]).to_string();
 

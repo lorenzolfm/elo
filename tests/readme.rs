@@ -449,8 +449,49 @@ fn extract_reference_config_keys(
     Ok(keys)
 }
 
-fn check_config_parity(reference: &str, config_rs: &str, help: &str) -> Result<(), String> {
+const CLI_ONLY_FLAGS: &[&str] = &[
+    "--help",
+    "--version",
+    "--conf",
+    "--no-conf",
+    "--no-blockfilterindex",
+    "--no-txindex",
+    "--no-v1",
+    "--embedded-asmap",
+];
+
+fn check_config_parity(
+    reference: &str,
+    main_rs: &str,
+    config_rs: &str,
+    help: &str,
+) -> Result<(), String> {
     let code_keys = extract_config_keys(config_rs)?;
+    let parse_flags = extract_main_parse_flags(main_rs);
+    let allowlist: std::collections::BTreeSet<&str> = CLI_ONLY_FLAGS.iter().copied().collect();
+    for flag in &allowlist {
+        if !parse_flags.contains(*flag) {
+            return Err(format!(
+                "CLI_ONLY_FLAGS allowlist entry '{flag}' does not exist in src/main.rs"
+            ));
+        }
+    }
+    let expected_keys: std::collections::BTreeSet<String> = parse_flags
+        .iter()
+        .filter(|flag| !allowlist.contains(flag.as_str()))
+        .map(|flag| {
+            flag.strip_prefix("--")
+                .expect("parsed CLI flag starts with --")
+                .to_owned()
+        })
+        .collect();
+    if expected_keys != code_keys {
+        let missing: Vec<&String> = expected_keys.difference(&code_keys).collect();
+        let extra: Vec<&String> = code_keys.difference(&expected_keys).collect();
+        return Err(format!(
+            "src/config.rs keys drifted from src/main.rs runtime flags: missing={missing:?}, extra={extra:?}"
+        ));
+    }
     let help_keys = extract_help_config_keys(help)?;
     if help_keys != code_keys {
         return Err(format!(
@@ -462,6 +503,15 @@ fn check_config_parity(reference: &str, config_rs: &str, help: &str) -> Result<(
         return Err(format!(
             "docs/reference.md config keys {reference_keys:?} differ from src/config.rs keys {code_keys:?}"
         ));
+    }
+    if !help.contains("no-asmap = false") {
+        return Err("elo --help does not document 'no-asmap = false'".to_owned());
+    }
+    if !reference_section(reference, "Configuration").contains("`no-asmap = false`") {
+        return Err(
+            "docs/reference.md Configuration section does not document `no-asmap = false`"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -1086,9 +1136,10 @@ fn reference_cli_matches_main() {
 #[test]
 fn reference_config_keys_match_config() {
     let reference = manifest_file("docs/reference.md");
+    let main_rs = manifest_file("src/main.rs");
     let config_rs = manifest_file("src/config.rs");
     let help = run_help();
-    check_config_parity(&reference, &config_rs, &help).unwrap();
+    check_config_parity(&reference, &main_rs, &config_rs, &help).unwrap();
 }
 
 #[test]
@@ -1211,13 +1262,27 @@ fn drift_checks_detect_removed_interfaces() {
     assert_ne!(missing_flag, reference);
     assert!(check_cli_parity(&missing_flag, &main_rs, &help).is_err());
 
-    let missing_config_key = reference.replacen(", and `connect`", "", 1);
+    let missing_config_key = reference.replacen(", and\n`connect`", "", 1);
     assert_ne!(missing_config_key, reference);
-    assert!(check_config_parity(&missing_config_key, &config_rs, &help).is_err());
+    assert!(check_config_parity(&missing_config_key, &main_rs, &config_rs, &help).is_err());
 
     let missing_help_config_key = help.replacen(", connect", "", 1);
     assert_ne!(missing_help_config_key, help);
-    assert!(check_config_parity(&reference, &config_rs, &missing_help_config_key).is_err());
+    assert!(
+        check_config_parity(&reference, &main_rs, &config_rs, &missing_help_config_key).is_err()
+    );
+
+    let omitted_from_config_rs = config_rs.replacen(
+        "        \"onlynet\" => set_onlynet(section, value, line),\n",
+        "",
+        1,
+    );
+    assert_ne!(omitted_from_config_rs, config_rs);
+    assert!(check_config_parity(&reference, &main_rs, &omitted_from_config_rs, &help).is_err());
+
+    let missing_no_asmap_doc = help.replacen("no-asmap = false", "no-asmap", 1);
+    assert_ne!(missing_no_asmap_doc, help);
+    assert!(check_config_parity(&reference, &main_rs, &config_rs, &missing_no_asmap_doc).is_err());
 
     let missing_cookie_rule = reference.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
     assert_ne!(missing_cookie_rule, reference);

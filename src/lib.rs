@@ -31,7 +31,7 @@ mod mempool;
 mod mempool_accept;
 mod merkle;
 pub mod metrics;
-pub mod misbehavior;
+mod misbehavior;
 pub mod net;
 mod net_processing;
 pub mod netgroup;
