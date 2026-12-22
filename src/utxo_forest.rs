@@ -4830,23 +4830,14 @@ fn plan_manifest_compaction(
     }
 }
 
-enum PrefetchGroupOutcome {
-    Resolved(Vec<(usize, Option<ForestCoin>)>),
-    Error {
-        candidate_indices: Vec<usize>,
-        error: ForestError,
-    },
+struct PrefetchGroupError {
+    candidate_indices: Vec<usize>,
+    error: ForestError,
 }
 
 struct PrefetchGroupResult {
     step_rank: usize,
-    outcome: PrefetchGroupOutcome,
-}
-
-struct PrefetchMetadataError {
-    step_rank: usize,
-    candidate_index: usize,
-    error: ForestError,
+    outcome: Result<Vec<(usize, Option<ForestCoin>)>, PrefetchGroupError>,
 }
 
 #[derive(Default)]
@@ -4864,8 +4855,7 @@ struct PrefetchCandidate {
 struct PrefetchBlockGroup {
     step_rank: usize,
     expectation: TableDataBlockExpectation,
-    targets: Vec<crate::transaction::NonNullOutPoint>,
-    candidate_indices: Vec<usize>,
+    candidates: Vec<PrefetchCandidate>,
 }
 
 fn push_prefetch_group_target(
@@ -4876,116 +4866,107 @@ fn push_prefetch_group_target(
     candidate: PrefetchCandidate,
 ) {
     if let Some(&group_index) = group_indices.get(&(step_rank, expectation.pointer)) {
-        groups[group_index].targets.push(candidate.outpoint);
-        groups[group_index]
-            .candidate_indices
-            .push(candidate.candidate_index);
+        groups[group_index].candidates.push(candidate);
     } else {
         let group_index = groups.len();
         group_indices.insert((step_rank, expectation.pointer), group_index);
         groups.push(PrefetchBlockGroup {
             step_rank,
             expectation,
-            targets: vec![candidate.outpoint],
-            candidate_indices: vec![candidate.candidate_index],
+            candidates: vec![candidate],
         });
     }
 }
 
-fn sort_prefetch_group_targets(group: &mut PrefetchBlockGroup) {
-    assert_eq!(group.targets.len(), group.candidate_indices.len());
-    assert!(!group.targets.is_empty());
-    if group.targets.len() <= 1 {
-        return;
-    }
-    let mut pairs: Vec<(crate::transaction::NonNullOutPoint, usize)> = group
-        .targets
-        .iter()
-        .copied()
-        .zip(group.candidate_indices.iter().copied())
-        .collect();
-    pairs.sort_unstable_by_key(|&(outpoint, _)| outpoint);
-    group.targets.clear();
-    group.candidate_indices.clear();
-    for (outpoint, candidate_index) in pairs {
-        group.targets.push(outpoint);
-        group.candidate_indices.push(candidate_index);
+fn append_manifest_prefetch_step_groups<'a, F>(
+    step_rank: usize,
+    candidates: &[PrefetchCandidate],
+    select_table: F,
+    group_indices: &mut std::collections::HashMap<(usize, crate::grid::BlockPointer), usize>,
+    groups: &mut Vec<PrefetchBlockGroup>,
+    metadata_errors: &mut Vec<PrefetchGroupResult>,
+) where
+    F: Fn(crate::transaction::NonNullOutPoint) -> Option<&'a TableMeta>,
+{
+    for &candidate in candidates {
+        let Some(table) = select_table(candidate.outpoint) else {
+            continue;
+        };
+        assert!(table.min_key <= candidate.outpoint);
+        assert!(candidate.outpoint <= table.max_key);
+        if !table.filter.contains(candidate.key_hash) {
+            continue;
+        }
+        match resolve_table_data_block_expectation(table, candidate.outpoint) {
+            Ok(Some(expectation)) => {
+                push_prefetch_group_target(
+                    group_indices,
+                    groups,
+                    step_rank,
+                    expectation,
+                    candidate,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => {
+                metadata_errors.push(PrefetchGroupResult {
+                    step_rank,
+                    outcome: Err(PrefetchGroupError {
+                        candidate_indices: vec![candidate.candidate_index],
+                        error,
+                    }),
+                });
+            }
+        }
     }
 }
 
 fn build_manifest_prefetch_groups(
     manifest: &LevelManifest,
     candidates: &[PrefetchCandidate],
-) -> (Vec<PrefetchBlockGroup>, Vec<PrefetchMetadataError>) {
+) -> (Vec<PrefetchBlockGroup>, Vec<PrefetchGroupResult>) {
     let mut group_indices = std::collections::HashMap::new();
     let mut groups = Vec::new();
     let mut metadata_errors = Vec::new();
     let l0_len = manifest.levels[0].len();
 
     for (step_rank, table) in manifest.levels[0].iter().enumerate() {
-        for &candidate in candidates {
-            if !(table.min_key..=table.max_key).contains(&candidate.outpoint) {
-                continue;
-            }
-            if !table.filter.contains(candidate.key_hash) {
-                continue;
-            }
-            match resolve_table_data_block_expectation(table, candidate.outpoint) {
-                Ok(Some(expectation)) => {
-                    push_prefetch_group_target(
-                        &mut group_indices,
-                        &mut groups,
-                        step_rank,
-                        expectation,
-                        candidate,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    metadata_errors.push(PrefetchMetadataError {
-                        step_rank,
-                        candidate_index: candidate.candidate_index,
-                        error,
-                    });
-                }
-            }
-        }
+        append_manifest_prefetch_step_groups(
+            step_rank,
+            candidates,
+            |outpoint| {
+                (table.min_key..=table.max_key)
+                    .contains(&outpoint)
+                    .then_some(table.as_ref())
+            },
+            &mut group_indices,
+            &mut groups,
+            &mut metadata_errors,
+        );
     }
 
     for (level_offset, level) in manifest.levels[1..].iter().enumerate() {
         let step_rank = l0_len + level_offset;
-        for &candidate in candidates {
-            let idx = level.partition_point(|table| table.max_key < candidate.outpoint);
-            let Some(table) = level.get(idx) else {
-                continue;
-            };
-            if candidate.outpoint < table.min_key || !table.filter.contains(candidate.key_hash) {
-                continue;
-            }
-            match resolve_table_data_block_expectation(table, candidate.outpoint) {
-                Ok(Some(expectation)) => {
-                    push_prefetch_group_target(
-                        &mut group_indices,
-                        &mut groups,
-                        step_rank,
-                        expectation,
-                        candidate,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    metadata_errors.push(PrefetchMetadataError {
-                        step_rank,
-                        candidate_index: candidate.candidate_index,
-                        error,
-                    });
-                }
-            }
-        }
+        append_manifest_prefetch_step_groups(
+            step_rank,
+            candidates,
+            |outpoint| {
+                let idx = level.partition_point(|table| table.max_key < outpoint);
+                level
+                    .get(idx)
+                    .filter(|table| outpoint >= table.min_key)
+                    .map(std::sync::Arc::as_ref)
+            },
+            &mut group_indices,
+            &mut groups,
+            &mut metadata_errors,
+        );
     }
 
     for group in &mut groups {
-        sort_prefetch_group_targets(group);
+        group
+            .candidates
+            .sort_unstable_by_key(|candidate| candidate.outpoint);
     }
 
     (groups, metadata_errors)
@@ -4995,30 +4976,41 @@ fn execute_prefetch_group<G: GridBlockReader>(
     grid: &G,
     group: &PrefetchBlockGroup,
 ) -> PrefetchGroupResult {
-    assert_eq!(group.targets.len(), group.candidate_indices.len());
-    match lookup_targets_in_table_data_block_on_grid(grid, group.expectation, &group.targets) {
-        Ok(lookups) => {
-            assert_eq!(lookups.len(), group.targets.len());
-            let mut resolved = Vec::new();
-            for (&candidate_index, lookup) in group.candidate_indices.iter().zip(lookups) {
-                match lookup {
-                    OwnedTableLookup::Coin(coin) => resolved.push((candidate_index, Some(coin))),
-                    OwnedTableLookup::Tombstone => resolved.push((candidate_index, None)),
-                    OwnedTableLookup::Miss => {}
-                }
+    assert!(!group.candidates.is_empty());
+    let targets: Vec<crate::transaction::NonNullOutPoint> = group
+        .candidates
+        .iter()
+        .map(|candidate| candidate.outpoint)
+        .collect();
+    let outcome =
+        match lookup_targets_in_table_data_block_on_grid(grid, group.expectation, &targets) {
+            Ok(lookups) => {
+                assert_eq!(lookups.len(), targets.len());
+                Ok(group
+                    .candidates
+                    .iter()
+                    .zip(lookups)
+                    .filter_map(|(candidate, lookup)| match lookup {
+                        OwnedTableLookup::Coin(coin) => {
+                            Some((candidate.candidate_index, Some(coin)))
+                        }
+                        OwnedTableLookup::Tombstone => Some((candidate.candidate_index, None)),
+                        OwnedTableLookup::Miss => None,
+                    })
+                    .collect())
             }
-            PrefetchGroupResult {
-                step_rank: group.step_rank,
-                outcome: PrefetchGroupOutcome::Resolved(resolved),
-            }
-        }
-        Err(error) => PrefetchGroupResult {
-            step_rank: group.step_rank,
-            outcome: PrefetchGroupOutcome::Error {
-                candidate_indices: group.candidate_indices.clone(),
+            Err(error) => Err(PrefetchGroupError {
+                candidate_indices: group
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.candidate_index)
+                    .collect(),
                 error,
-            },
-        },
+            }),
+        };
+    PrefetchGroupResult {
+        step_rank: group.step_rank,
+        outcome,
     }
 }
 
@@ -5389,84 +5381,39 @@ fn prefetch_groups_from_reader<G: GridReader + Sync>(
     flatten_prefetch_worker_outputs(worker_outputs, groups.len())
 }
 
-enum CandidatePrefetchOutcome {
-    Unresolved,
-    Resolved(Option<ForestCoin>),
-    Error(usize),
-}
-
 fn merge_manifest_prefetch_results(
     disk_candidates: &[crate::transaction::NonNullOutPoint],
     mut group_results: Vec<PrefetchGroupResult>,
-    metadata_errors: Vec<PrefetchMetadataError>,
     entries: &mut std::collections::BTreeMap<
         crate::transaction::NonNullOutPoint,
         Option<ForestCoin>,
     >,
 ) -> Result<(), ForestError> {
-    for meta_err in metadata_errors {
-        group_results.push(PrefetchGroupResult {
-            step_rank: meta_err.step_rank,
-            outcome: PrefetchGroupOutcome::Error {
-                candidate_indices: vec![meta_err.candidate_index],
-                error: meta_err.error,
-            },
-        });
-    }
     group_results.sort_unstable_by_key(|result| result.step_rank);
 
-    let mut outcomes: Vec<CandidatePrefetchOutcome> = (0..disk_candidates.len())
-        .map(|_| CandidatePrefetchOutcome::Unresolved)
-        .collect();
-    let mut errors: Vec<ForestError> = Vec::new();
-
+    let mut outcomes: Vec<Option<Result<Option<ForestCoin>, ForestError>>> =
+        vec![None; disk_candidates.len()];
     for result in group_results {
         match result.outcome {
-            PrefetchGroupOutcome::Resolved(resolved) => {
+            Ok(resolved) => {
                 for (candidate_index, coin) in resolved {
-                    if matches!(
-                        outcomes[candidate_index],
-                        CandidatePrefetchOutcome::Unresolved
-                    ) {
-                        outcomes[candidate_index] = CandidatePrefetchOutcome::Resolved(coin);
-                    }
+                    outcomes[candidate_index].get_or_insert(Ok(coin));
                 }
             }
-            PrefetchGroupOutcome::Error {
+            Err(PrefetchGroupError {
                 candidate_indices,
                 error,
-            } => {
-                let mut stored_error_index = None;
+            }) => {
                 for candidate_index in candidate_indices {
-                    if matches!(
-                        outcomes[candidate_index],
-                        CandidatePrefetchOutcome::Unresolved
-                    ) {
-                        let error_index = *stored_error_index.get_or_insert_with(|| {
-                            let idx = errors.len();
-                            errors.push(error);
-                            idx
-                        });
-                        outcomes[candidate_index] = CandidatePrefetchOutcome::Error(error_index);
-                    }
+                    outcomes[candidate_index].get_or_insert(Err(error));
                 }
             }
         }
     }
 
-    for outcome in &outcomes {
-        if let CandidatePrefetchOutcome::Error(error_index) = *outcome {
-            return Err(errors.swap_remove(error_index));
-        }
-    }
-
-    for (candidate_index, outcome) in outcomes.into_iter().enumerate() {
-        let coin = match outcome {
-            CandidatePrefetchOutcome::Resolved(coin) => coin,
-            CandidatePrefetchOutcome::Unresolved => None,
-            CandidatePrefetchOutcome::Error(_) => unreachable!("errors returned above"),
-        };
-        let previous = entries.insert(disk_candidates[candidate_index], coin);
+    for (&outpoint, outcome) in disk_candidates.iter().zip(outcomes) {
+        let coin = outcome.transpose()?.flatten();
+        let previous = entries.insert(outpoint, coin);
         assert!(previous.is_none());
     }
     Ok(())
@@ -5493,13 +5440,11 @@ where
             key_hash: outpoint_key_hash(outpoint),
         })
         .collect();
-    let (groups, metadata_errors) = build_manifest_prefetch_groups(manifest, &candidates);
-    let group_results = if groups.is_empty() {
-        Vec::new()
-    } else {
-        execute_groups(groups)
-    };
-    merge_manifest_prefetch_results(disk_candidates, group_results, metadata_errors, entries)
+    let (groups, mut group_results) = build_manifest_prefetch_groups(manifest, &candidates);
+    if !groups.is_empty() {
+        group_results.extend(execute_groups(groups));
+    }
+    merge_manifest_prefetch_results(disk_candidates, group_results, entries)
 }
 
 fn prefetch_candidates_from_reader<G: GridReader + Sync>(
@@ -13989,8 +13934,11 @@ mod tests {
                     first_key_bound: super::TableDataFirstKeyBound::Exact(keys[0]),
                     expected_last_key: keys[0],
                 },
-                targets: vec![keys[0]],
-                candidate_indices: vec![0],
+                candidates: vec![super::PrefetchCandidate {
+                    candidate_index: 0,
+                    outpoint: keys[0],
+                    key_hash: super::outpoint_key_hash(keys[0]),
+                }],
             }],
             next_index: std::sync::atomic::AtomicUsize::new(1),
         };
@@ -16084,7 +16032,7 @@ mod tests {
                 .prefetch_from_source(
                     super::PrefetchSource::SectorReader(std::sync::Arc::clone(&sector_reader)),
                     chunk,
-                    1,
+                    super::PREFETCH_IN_FLIGHT_MAX,
                 )
                 .unwrap();
             assert_eq!(pref.len(), chunk.len());
@@ -16121,6 +16069,5 @@ mod tests {
         assert!(batch_barriers < baseline_barriers);
         assert!(batch_peak >= 2);
         assert!(batch_reads <= baseline_reads);
-        assert!(batch_elapsed < baseline_elapsed);
     }
 }

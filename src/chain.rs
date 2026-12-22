@@ -4394,67 +4394,26 @@ impl ChainInner {
             let mut session = self.script_pool.begin_session();
             let mut non_script_error = None;
             let mut stopped_on_script_failure = false;
-            let mut stopped_on_flush = false;
-            let mut all_blocks = Vec::with_capacity(total_blocks);
-            all_blocks.push(first);
-            all_blocks.extend_from_slice(rest);
-            let mut chunk_candidates =
-                Vec::with_capacity(total_blocks.min(crate::utxo::PREFETCH_BATCH_BLOCKS_MAX));
-            let mut cursor = 0usize;
-            while cursor < total_blocks {
-                if session.has_failure_before(cursor) {
+            let blocks: Vec<&crate::block::CheckedBlock> =
+                std::iter::once(first).chain(rest.iter().copied()).collect();
+            let mut prefetch_blocks_max = crate::utxo::PREFETCH_BATCH_BLOCKS_MAX;
+            'connect: while rollbacks.len() < total_blocks {
+                let batch_start = rollbacks.len();
+                if session.has_failure_before(batch_start) {
                     stopped_on_script_failure = true;
                     break;
                 }
-                let network = self.utxo.network();
-                chunk_candidates.clear();
-                let max_end = total_blocks.min(cursor + crate::utxo::PREFETCH_BATCH_BLOCKS_MAX);
-                let mut expected_prev = self.utxo.best_block();
-                for (expected_height, (offset, &block)) in
-                    (self.utxo.height() + 1..).zip(all_blocks[cursor..max_end].iter().enumerate())
-                {
-                    let position = block.position();
-                    let height = block.height();
-                    if offset == 0 {
-                        if std::num::NonZeroU32::try_from(block.transactions_count()).is_err() {
-                            non_script_error =
-                                Some((cursor, crate::utxo::ConnectError::OutNumOverflow));
-                            break;
-                        }
-                        assert_eq!(height.get(), expected_height);
-                        assert_eq!(
-                            block_position_from_headers(
-                                network,
-                                &self.below_tip,
-                                &self.tip,
-                                height
-                            ),
-                            Some(position)
-                        );
-                        assert_eq!(block.header().prev, expected_prev);
-                    } else if std::num::NonZeroU32::try_from(block.transactions_count()).is_err()
-                        || position.network() != network
-                        || height.get() != expected_height
-                        || block_position_from_headers(network, &self.below_tip, &self.tip, height)
-                            != Some(position)
-                        || block.header().prev != expected_prev
-                    {
-                        break;
-                    }
-                    let bip30_check =
-                        bip30_check_from_headers(network, &self.below_tip, &self.tip, height);
-                    chunk_candidates.push((block, bip30_check));
-                    expected_prev = position.hash();
-                }
-                if non_script_error.is_some() {
-                    break;
-                }
-                assert!(!chunk_candidates.is_empty());
-
-                let batch_prefetch = if let Some(reader) = self.store.utxo_grid_reader() {
-                    self.utxo.prefetch_block_batch(
+                let batch_end = total_blocks.min(batch_start + prefetch_blocks_max);
+                let candidates = linked_prefetch_candidates(
+                    &self.utxo,
+                    &self.below_tip,
+                    &self.tip,
+                    &blocks[batch_start..batch_end],
+                );
+                let prefetched = if let Some(reader) = self.store.utxo_grid_reader() {
+                    self.utxo.prefetch_blocks(
                         Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
-                        &chunk_candidates,
+                        &candidates,
                     )
                 } else {
                     let guard = self.store.lock_if_persistent();
@@ -4462,169 +4421,74 @@ impl ChainInner {
                         .as_deref()
                         .map(crate::storage::HeaderStore::storage)
                         .map(crate::utxo_forest::PrefetchSource::Storage);
-                    self.utxo.prefetch_block_batch(storage, &chunk_candidates)
+                    self.utxo.prefetch_blocks(storage, &candidates)
                 };
-
-                match batch_prefetch {
-                    Ok((chunk_len, batch)) => {
-                        assert!(chunk_len >= 1);
-                        assert!(chunk_len <= chunk_candidates.len());
-                        for (offset, &(block, bip30_check)) in
-                            chunk_candidates[..chunk_len].iter().enumerate()
-                        {
-                            let block_index = cursor + offset;
-                            if session.has_failure_before(block_index) {
-                                stopped_on_script_failure = true;
-                                break;
-                            }
-                            let tx_count =
-                                std::num::NonZeroU32::try_from(block.transactions_count())
-                                    .expect("checked block tx count");
-                            let position = block.position();
-                            let height = block.height();
-                            assert_eq!(height.get(), self.utxo.height() + 1);
-                            assert_eq!(block.header().prev, self.utxo.best_block());
-                            let block_work = header_work(
-                                header_at(&self.below_tip, &self.tip, height.get()),
-                                network,
-                            );
-                            let block_chain_work = self.connected_work.saturating_add(block_work);
-                            assert!(block_chain_work <= self.work);
-
-                            let below_tip = &self.below_tip;
-                            let tip = &self.tip;
-                            let outcome = match self.utxo.connect_prefetched_block_from_batch(
-                                block,
-                                bip30_check,
-                                &batch,
-                                |ancestor_height| {
-                                    median_time_past_at(below_tip, tip, ancestor_height)
-                                },
-                                &mut session,
-                            ) {
-                                Ok(outcome) => outcome,
-                                Err(error) => {
-                                    non_script_error = Some((block_index, error));
-                                    break;
-                                }
-                            };
-
-                            assert_eq!(self.utxo.height(), height.get());
-                            assert_eq!(self.utxo.best_block(), position.hash());
-                            self.connected_work = block_chain_work;
-                            tx_counts.push(tx_count);
-                            if has_store {
-                                undos.push(outcome.raw_undo);
-                            }
-                            rollbacks.push((outcome.batch_rollback, block_work));
-                            if block_index == 0 {
-                                first_connected = Some(outcome.connected);
-                            } else {
-                                rest_connected.push(outcome.connected);
-                            }
-                            if stop_on_flush && self.utxo.needs_flush() {
-                                stopped_on_flush = true;
-                                break;
-                            }
-                        }
-                        if stopped_on_script_failure
-                            || non_script_error.is_some()
-                            || stopped_on_flush
-                        {
-                            break;
-                        }
-                        cursor += chunk_len;
+                let prefetched = match prefetched {
+                    Ok(prefetched) => prefetched,
+                    Err(_) if candidates.len() > 1 => {
+                        prefetch_blocks_max = 1;
+                        continue;
                     }
                     Err(error) => {
-                        if chunk_candidates.len() == 1 {
-                            non_script_error = Some((cursor, error));
-                            break;
-                        }
-                        for (offset, &(block, bip30_check)) in chunk_candidates.iter().enumerate() {
-                            let block_index = cursor + offset;
-                            if session.has_failure_before(block_index) {
-                                stopped_on_script_failure = true;
-                                break;
-                            }
-                            let tx_count =
-                                std::num::NonZeroU32::try_from(block.transactions_count())
-                                    .expect("checked block tx count");
-                            let position = block.position();
-                            let height = block.height();
-                            assert_eq!(height.get(), self.utxo.height() + 1);
-                            assert_eq!(block.header().prev, self.utxo.best_block());
-                            let block_work = header_work(
-                                header_at(&self.below_tip, &self.tip, height.get()),
-                                network,
-                            );
-                            let block_chain_work = self.connected_work.saturating_add(block_work);
-                            assert!(block_chain_work <= self.work);
+                        non_script_error = Some((batch_start, error));
+                        break;
+                    }
+                };
 
-                            let prefetched = if let Some(reader) = self.store.utxo_grid_reader() {
-                                self.utxo.prefetch_block(
-                                    Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
-                                    block,
-                                    bip30_check,
-                                )
-                            } else {
-                                let guard = self.store.lock_if_persistent();
-                                let storage = guard
-                                    .as_deref()
-                                    .map(crate::storage::HeaderStore::storage)
-                                    .map(crate::utxo_forest::PrefetchSource::Storage);
-                                self.utxo.prefetch_block(storage, block, bip30_check)
-                            };
-                            let prefetched = match prefetched {
-                                Ok(prefetched) => prefetched,
-                                Err(block_error) => {
-                                    non_script_error = Some((block_index, block_error));
-                                    break;
-                                }
-                            };
+                for prefetched_block in prefetched.iter() {
+                    let block_index = rollbacks.len();
+                    if session.has_failure_before(block_index) {
+                        stopped_on_script_failure = true;
+                        break 'connect;
+                    }
+                    let block = prefetched_block.block();
+                    let Ok(tx_count) = std::num::NonZeroU32::try_from(block.transactions_count())
+                    else {
+                        non_script_error =
+                            Some((block_index, crate::utxo::ConnectError::OutNumOverflow));
+                        break 'connect;
+                    };
+                    let position = block.position();
+                    let height = block.height();
+                    let block_work = header_work(
+                        header_at(&self.below_tip, &self.tip, height.get()),
+                        self.utxo.network(),
+                    );
+                    let block_chain_work = self.connected_work.saturating_add(block_work);
+                    assert!(block_chain_work <= self.work);
 
-                            let below_tip = &self.below_tip;
-                            let tip = &self.tip;
-                            let outcome = match self.utxo.connect_prefetched_block(
-                                &prefetched,
-                                |ancestor_height| {
-                                    median_time_past_at(below_tip, tip, ancestor_height)
-                                },
-                                &mut session,
-                            ) {
-                                Ok(outcome) => outcome,
-                                Err(block_error) => {
-                                    non_script_error = Some((block_index, block_error));
-                                    break;
-                                }
-                            };
+                    let below_tip = &self.below_tip;
+                    let tip = &self.tip;
+                    let outcome = match self.utxo.connect_prefetched_block(
+                        &prefetched_block,
+                        |ancestor_height| median_time_past_at(below_tip, tip, ancestor_height),
+                        &mut session,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            non_script_error = Some((block_index, error));
+                            break 'connect;
+                        }
+                    };
 
-                            assert_eq!(self.utxo.height(), height.get());
-                            assert_eq!(self.utxo.best_block(), position.hash());
-                            self.connected_work = block_chain_work;
-                            tx_counts.push(tx_count);
-                            if has_store {
-                                undos.push(outcome.raw_undo);
-                            }
-                            rollbacks.push((outcome.batch_rollback, block_work));
-                            if block_index == 0 {
-                                first_connected = Some(outcome.connected);
-                            } else {
-                                rest_connected.push(outcome.connected);
-                            }
-                            if stop_on_flush && self.utxo.needs_flush() {
-                                stopped_on_flush = true;
-                                break;
-                            }
-                        }
-                        if stopped_on_script_failure
-                            || non_script_error.is_some()
-                            || stopped_on_flush
-                        {
-                            break;
-                        }
-                        cursor += chunk_candidates.len();
+                    assert_eq!(self.utxo.height(), height.get());
+                    assert_eq!(self.utxo.best_block(), position.hash());
+                    self.connected_work = block_chain_work;
+                    tx_counts.push(tx_count);
+                    if has_store {
+                        undos.push(outcome.raw_undo);
+                    }
+                    rollbacks.push((outcome.batch_rollback, block_work));
+                    if block_index == 0 {
+                        first_connected = Some(outcome.connected);
+                    } else {
+                        rest_connected.push(outcome.connected);
+                    }
+                    if stop_on_flush && self.utxo.needs_flush() {
+                        break 'connect;
                     }
                 }
+                assert!(rollbacks.len() > batch_start);
             }
             let script_result = match &non_script_error {
                 Some((failed_block, _)) => session.finish_before(*failed_block),
@@ -5039,6 +4903,38 @@ fn block_position_from_headers(
     } else {
         None
     }
+}
+
+fn linked_prefetch_candidates<'block>(
+    utxo: &crate::utxo::UtxoSet,
+    below_tip: &[crate::block::BlockHeader],
+    tip: &crate::block::BlockHeader,
+    blocks: &[&'block crate::block::CheckedBlock],
+) -> Vec<(&'block crate::block::CheckedBlock, crate::utxo::Bip30Check)> {
+    assert!(blocks.len() <= crate::utxo::PREFETCH_BATCH_BLOCKS_MAX);
+    let network = utxo.network();
+    let mut expected_prev = utxo.best_block();
+    let mut candidates = Vec::with_capacity(blocks.len());
+    for (expected_height, &block) in (utxo.height() + 1..).zip(blocks) {
+        let position = block.position();
+        let height = position.height();
+        if height.get() != expected_height
+            || block.header().prev != expected_prev
+            || block_position_from_headers(network, below_tip, tip, height) != Some(position)
+        {
+            break;
+        }
+        candidates.push((
+            block,
+            bip30_check_from_headers(network, below_tip, tip, height),
+        ));
+        expected_prev = position.hash();
+    }
+    assert!(
+        !candidates.is_empty(),
+        "the next block does not extend the connected chain"
+    );
+    candidates
 }
 
 fn bip30_check_from_headers(
@@ -14484,5 +14380,65 @@ mod tests {
                 error: crate::utxo::ConnectError::CoinbaseAmount,
             }
         ));
+
+        let retry_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut retry_chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(retry_shared.clone()),
+            u64::from(all_headers.last().unwrap().time) + 10,
+            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
+        )
+        .unwrap();
+        let good_102 = make_coinbase_block(102, base_blocks.last().unwrap().header, 1, None);
+        let (spend_103, _) = make_spend_block(
+            103,
+            good_102.header,
+            &[(mature_coinbase_txids[0], 0)],
+            4_000_000_000,
+        );
+        let retry_headers: Vec<_> = base_blocks
+            .iter()
+            .map(|b| b.header)
+            .chain([good_102.header, spend_103.header])
+            .collect();
+        extend_all(&mut retry_chain, &retry_headers);
+        for (index, block) in base_blocks.iter().enumerate() {
+            let checked = decode_checked(&retry_chain, index + 1, block);
+            retry_chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        retry_chain.flush().unwrap();
+        let flip_grid_bits = || {
+            let grid_bytes = crate::storage::Storage::file_bytes(
+                &retry_shared,
+                crate::storage::FileId::UtxoGrid,
+            )
+            .unwrap();
+            let mut disk = retry_shared.disk();
+            for offset in
+                (0..usize::try_from(grid_bytes).unwrap()).step_by(crate::storage::SECTOR_SIZE)
+            {
+                disk.corrupt_bit(crate::storage::FileId::UtxoGrid, offset, 0);
+            }
+        };
+        let checked_102 = decode_checked(&retry_chain, 102, &good_102);
+        let checked_103 = decode_checked(&retry_chain, 103, &spend_103);
+
+        flip_grid_bits();
+        let err = retry_chain
+            .inner
+            .borrow_mut()
+            .connect_blocks_indexed(&checked_102, &[&checked_103])
+            .unwrap_err();
+        assert!(matches!(err, super::ConnectBlocksError::Storage(_)));
+        assert_eq!(retry_chain.inner.borrow().connected_height(), 101);
+
+        flip_grid_bits();
+        let (first_connected, rest_connected) = retry_chain
+            .connect_blocks(&checked_102, &[&checked_103])
+            .unwrap();
+        assert_eq!(first_connected.height().get(), 102);
+        assert_eq!(rest_connected.len(), 1);
     }
 }
