@@ -88,8 +88,6 @@ pub struct WireAddr {
     pub time: u32,
 }
 
-pub type ReceivedAddr = WireAddr;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrFormat {
     V1,
@@ -881,7 +879,7 @@ mod tests {
     fn accept_all_entries(
         msg_type: crate::protocol::MessageType,
         payload: &[u8],
-    ) -> Result<Vec<super::ReceivedAddr>, super::AddrError> {
+    ) -> Result<Vec<super::WireAddr>, super::AddrError> {
         let mut bucket = super::AddrBucket {
             tokens_tenths: super::TOKENS_TENTHS_MAX,
             updated: 0,
@@ -894,17 +892,17 @@ mod tests {
     #[test]
     fn core_addr_and_addrv2_vectors_decode_to_the_same_addresses() {
         let expected = vec![
-            super::ReceivedAddr {
+            super::WireAddr {
                 addr: localhost(0).into(),
                 services: 0,
                 time: 0x4966_bc61,
             },
-            super::ReceivedAddr {
+            super::WireAddr {
                 addr: localhost(0x00f1).into(),
                 services: 1,
                 time: 0x8376_6279,
             },
-            super::ReceivedAddr {
+            super::WireAddr {
                 addr: localhost(0xf1f2).into(),
                 services: 0x0448,
                 time: u32::MAX,

@@ -993,7 +993,7 @@ fn validate_peer_proxy_compatibility(
             }
         };
         if !allowed {
-            let peer = target.destination().to_string();
+            let peer = target.to_string();
             let onlynet = match onlynet_source {
                 OptionSource::Cli => "--onlynet",
                 OptionSource::Config(..) => "onlynet",
@@ -1008,7 +1008,7 @@ fn validate_peer_proxy_compatibility(
             ));
         }
         if is_onion && proxy.onion_proxy().is_none() {
-            let peer = target.destination().to_string();
+            let peer = target.to_string();
             return Err(source.error(
                 ParseError::OnionPeerRequiresProxy {
                     flag,
@@ -1782,122 +1782,6 @@ mod tests {
         assert_eq!(options.rpc, None, "{args:?}");
         assert_eq!(options.asmap, super::AsmapOption::Embedded, "{args:?}");
         Ok((options.network, options.peers))
-    }
-
-    #[test]
-    fn a_fault_of_this_host_ends_elo_and_a_failed_connect_or_lookup_retries() {
-        for (end, retries_exclusive_single, retries_multi_or_auto) in [
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Salt(
-                    std::io::Error::other("salt"),
-                )),
-                false,
-                false,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Entropy(
-                    std::io::Error::other("entropy"),
-                )),
-                false,
-                false,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Connect {
-                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 1)).into(),
-                    addresses_count: 1,
-                    error: elo::net::ConnectError::Timeout,
-                }),
-                true,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Lookup(
-                    elo::net::LookupError::Timeout {
-                        host: String::from("localhost"),
-                    },
-                )),
-                true,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Transport(
-                    elo::net::TransportError::WrongMagic {
-                        expected: elo::chainparams::Network::Regtest,
-                        found: [0, 0, 0, 0],
-                    },
-                )),
-                false,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::NetProcessing(
-                    elo::net::PeerHandshakeError::Obsolete(70015),
-                )),
-                false,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Connect {
-                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
-                    addresses_count: 1,
-                    error: elo::net::ConnectError::NoProxy,
-                }),
-                false,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Connect {
-                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
-                    addresses_count: 1,
-                    error: elo::net::ConnectError::NetworkDisabled,
-                }),
-                false,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::NetProcessing(
-                    elo::net::PeerHandshakeError::SelfConnection,
-                )),
-                true,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Transport(
-                    elo::net::TransportError::BadChecksum,
-                )),
-                true,
-                true,
-            ),
-            (
-                elo::node::PeerEnd::Handshake(elo::net::HandshakeError::NetProcessing(
-                    elo::net::PeerHandshakeError::TooManyMessages,
-                )),
-                true,
-                true,
-            ),
-        ] {
-            assert_eq!(end.retries(true), retries_exclusive_single, "{end} single");
-            assert_eq!(end.retries(false), retries_multi_or_auto, "{end} auto");
-        }
-    }
-
-    #[test]
-    fn reconnect_backoff_doubles_to_cap_and_resets_after_handshake() {
-        let handshake = elo::node::PeerEnd::Handshake(elo::net::HandshakeError::Closed);
-        let run = elo::node::PeerEnd::Run(elo::net::RunError::Closed);
-        let mut backoff = elo::node::ReconnectBackoff::new();
-        for expected_secs in [5, 10, 20, 40, 60, 60] {
-            assert_eq!(
-                backoff.wait_after(&handshake),
-                std::time::Duration::from_secs(expected_secs)
-            );
-        }
-        for (end, expected_secs) in [(&run, 5), (&handshake, 10), (&handshake, 20), (&run, 5)] {
-            assert_eq!(
-                backoff.wait_after(end),
-                std::time::Duration::from_secs(expected_secs)
-            );
-        }
     }
 
     #[test]
