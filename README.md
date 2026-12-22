@@ -17,6 +17,16 @@ inspired by TigerBeetle rather than a generic embedded key-value store.
 
 ## Quickstart
 
+Building needs Linux (`x86_64` or `aarch64`). On macOS or Windows, run the published
+`linux/amd64` image with Docker instead. On Apple silicon, Docker emulates `amd64`, so it is
+slower. This command keeps the chain in memory only:
+
+```sh
+docker run --rm --read-only --cap-drop ALL --platform linux/amd64 ghcr.io/lorenzolfm/elo:main signet
+```
+
+On Linux, build and run from the repository root:
+
 ```sh
 nix build
 nix flake check

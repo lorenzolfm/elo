@@ -314,7 +314,7 @@
           <p class="section-kicker">Quickstart</p>
           <h2 id="start-heading">Build and run with Cargo, Nix, or Docker</h2>
           <p class="section-intro">
-            Build the Rust 2024 crate with Cargo or Nix, or run the published rootless GHCR container image. Full CLI flags, TOML config, RPC, and metrics schemas live on GitHub.
+            Building with Cargo or Nix needs Linux (<code>x86_64</code> or <code>aarch64</code>). On macOS or Windows, run the published rootless GHCR image with Docker. The image is <code>linux/amd64</code> only, so Docker emulates it on Apple silicon, which is slower. Full CLI flags, TOML config, RPC, and metrics schemas live on GitHub.
           </p>
         </div>
 
@@ -418,7 +418,7 @@ nix build</code></pre>
                   <div class="code-group">
                     <p class="code-label" id="docker-step-1-pull-label">Pull image</p>
                     <div class="code-wrap" data-copy-label="Pull the GHCR image">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-pull-label"><code>docker pull ghcr.io/lorenzolfm/elo:main</code></pre>
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-pull-label"><code>docker pull --platform linux/amd64 ghcr.io/lorenzolfm/elo:main</code></pre>
                     </div>
                   </div>
                 </div>
@@ -429,12 +429,12 @@ nix build</code></pre>
                   <span class="step-num">2</span>
                   <h3 id="docker-step-2-heading">Run the hardened container</h3>
                 </div>
-                <p class="step-desc">The regtest command uses host networking to reach a local peer on port <code>18444</code>. To build locally on Linux, run <code>nix build .#elo-image &amp;&amp; docker load --input result</code> in the repository and use <code>elo:local</code> as the image.</p>
+                <p class="step-desc">On Linux, the regtest command uses host networking to reach a local peer on port <code>18444</code>. To build locally on Linux, run <code>nix build .#elo-image &amp;&amp; docker load --input result</code> in the repository and use <code>elo:local</code> as the image.</p>
                 <div class="code-stack">
                   <div class="code-group">
                     <p class="code-label" id="docker-step-2-signet-label">Signet</p>
                     <div class="code-wrap" data-copy-label="Run the rootless OCI image (signet)">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-signet-label"><code>docker run --rm --read-only --cap-drop ALL ghcr.io/lorenzolfm/elo:main signet</code></pre>
+                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-signet-label"><code>docker run --rm --read-only --cap-drop ALL --platform linux/amd64 ghcr.io/lorenzolfm/elo:main signet</code></pre>
                     </div>
                   </div>
                   <div class="code-group">
