@@ -2204,9 +2204,7 @@ pub(crate) mod fuzz {
             let values: Vec<u64> = iter.collect();
             assert_eq!(values.len(), ef.len());
             assert_eq!(values.last().copied(), ef.max_value());
-            for pair in values.windows(2) {
-                assert!(pair[0] <= pair[1]);
-            }
+            assert!(values.is_sorted());
             assert_eq!(super::EliasFano::from_sorted(&values), Ok(ef));
         }
     }

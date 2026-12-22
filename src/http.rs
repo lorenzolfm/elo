@@ -548,7 +548,7 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     assert!(head.ends_with(HEAD_END));
     assert!(head.len() <= HEAD_LENGTH_MAX);
     let line_end = head
-        .windows(2)
+        .array_windows()
         .position(|window| window == b"\r\n")
         .ok_or(HeadParseError::BadRequest)?;
     let line = std::str::from_utf8(&head[..line_end]).map_err(|_| HeadParseError::BadRequest)?;
