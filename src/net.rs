@@ -99,10 +99,9 @@ struct DialProgressThrottle {
 
 impl DialProgressThrottle {
     fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
-        let emit = match self.last {
-            None => true,
-            Some(last_time) => now.saturating_duration_since(last_time) >= DIAL_PROGRESS_INTERVAL,
-        };
+        let emit = self.last.is_none_or(|last_time| {
+            now.saturating_duration_since(last_time) >= DIAL_PROGRESS_INTERVAL
+        });
         if emit {
             self.last = Some(now);
         }
@@ -121,13 +120,10 @@ impl SyncProgressThrottle {
         progress: SyncProgress,
         now: tokio::time::Instant,
     ) -> bool {
-        let emit = match self.last {
-            None => true,
-            Some((last_phase, last_time)) => {
-                progress.phase != last_phase
-                    || now.saturating_duration_since(last_time) >= SYNC_PROGRESS_INTERVAL
-            }
-        };
+        let emit = self.last.is_none_or(|(last_phase, last_time)| {
+            progress.phase != last_phase
+                || now.saturating_duration_since(last_time) >= SYNC_PROGRESS_INTERVAL
+        });
         if emit {
             self.last = Some((progress.phase, now));
         }
@@ -150,12 +146,9 @@ impl BlockProgressThrottle {
         assert!(block_height >= 1);
         assert!(block_height <= tip_height);
         let emit = block_height == tip_height
-            || match self.last {
-                None => true,
-                Some(last_time) => {
-                    now.saturating_duration_since(last_time) >= BLOCK_PROGRESS_INTERVAL
-                }
-            };
+            || self.last.is_none_or(|last_time| {
+                now.saturating_duration_since(last_time) >= BLOCK_PROGRESS_INTERVAL
+            });
         if emit {
             self.last = Some(now);
         }
@@ -1011,6 +1004,21 @@ impl Default for AllowedNetworks {
     }
 }
 
+impl std::fmt::Display for AllowedNetworks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.ipv4, self.ipv6, self.onion) {
+            (true, true, true) => f.write_str("all"),
+            (true, true, false) => f.write_str("ipv4,ipv6"),
+            (true, false, true) => f.write_str("ipv4,onion"),
+            (false, true, true) => f.write_str("ipv6,onion"),
+            (true, false, false) => f.write_str("ipv4"),
+            (false, true, false) => f.write_str("ipv6"),
+            (false, false, true) => f.write_str("onion"),
+            (false, false, false) => f.write_str("none"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
     pub proxy: Option<std::net::SocketAddr>,
@@ -1056,6 +1064,15 @@ impl ProxyConfig {
         self.reachable_networks().allows_network(network)
     }
 
+    pub const fn has_reachable_network(self) -> bool {
+        let reachable = self.reachable_networks();
+        reachable.allows_clearnet() || reachable.onion
+    }
+
+    pub fn is_configured(self) -> bool {
+        self != Self::default()
+    }
+
     pub const fn reachable_networks(self) -> AllowedNetworks {
         AllowedNetworks {
             ipv4: self.onlynet.ipv4,
@@ -1094,6 +1111,10 @@ impl Name {
             return None;
         }
         Some(Name(host.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -1371,8 +1392,13 @@ impl std::fmt::Display for ConnectError {
             ConnectError::Io(error) => write!(f, "{error}"),
             ConnectError::Timeout => write!(f, "took longer than {} s", CONNECT_TIMEOUT.as_secs()),
             ConnectError::Socks5(error) => write!(f, "{error}"),
-            ConnectError::NoProxy => write!(f, "no SOCKS5 proxy configured for destination"),
-            ConnectError::NetworkDisabled => write!(f, "destination network is disabled"),
+            ConnectError::NoProxy => write!(
+                f,
+                "no SOCKS5 proxy configured for destination (set --proxy or --onion)"
+            ),
+            ConnectError::NetworkDisabled => {
+                write!(f, "destination network is disabled by --onlynet")
+            }
         }
     }
 }
@@ -6083,12 +6109,103 @@ mod tests {
                 .to_string()
                 .contains(&super::SOCKS5_CONNECT_TIMEOUT.as_secs().to_string())
         );
-        assert!(super::ConnectError::NoProxy.to_string().contains("SOCKS5"));
-        assert!(
-            super::ConnectError::NetworkDisabled
-                .to_string()
-                .contains("disabled")
-        );
+        let no_proxy = super::ConnectError::NoProxy.to_string();
+        assert!(no_proxy.contains("SOCKS5"));
+        assert!(no_proxy.contains("--proxy"));
+        assert!(no_proxy.contains("--onion"));
+        let network_disabled = super::ConnectError::NetworkDisabled.to_string();
+        assert!(network_disabled.contains("disabled"));
+        assert!(network_disabled.contains("--onlynet"));
+    }
+
+    #[test]
+    fn allowed_networks_display_and_proxy_config_reachability_and_configured() {
+        for (onlynet, expected) in [
+            (super::AllowedNetworks::ALL, "all"),
+            (
+                super::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: true,
+                    onion: false,
+                },
+                "ipv4,ipv6",
+            ),
+            (
+                super::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: false,
+                    onion: true,
+                },
+                "ipv4,onion",
+            ),
+            (
+                super::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: true,
+                    onion: true,
+                },
+                "ipv6,onion",
+            ),
+            (
+                super::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: false,
+                    onion: false,
+                },
+                "ipv4",
+            ),
+            (
+                super::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: true,
+                    onion: false,
+                },
+                "ipv6",
+            ),
+            (
+                super::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: false,
+                    onion: true,
+                },
+                "onion",
+            ),
+            (super::AllowedNetworks::NONE, "none"),
+        ] {
+            assert_eq!(onlynet.to_string(), expected);
+        }
+
+        let default_cfg = super::ProxyConfig::default();
+        assert!(default_cfg.has_reachable_network());
+        assert!(!default_cfg.is_configured());
+
+        let onion_only_no_proxy = super::ProxyConfig {
+            proxy: None,
+            onion: None,
+            onlynet: super::AllowedNetworks {
+                ipv4: false,
+                ipv6: false,
+                onion: true,
+            },
+        };
+        assert!(!onion_only_no_proxy.has_reachable_network());
+        assert!(onion_only_no_proxy.is_configured());
+
+        let proxy_addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9050));
+        let onion_only_with_onion = super::ProxyConfig {
+            onion: Some(proxy_addr),
+            ..onion_only_no_proxy
+        };
+        assert!(onion_only_with_onion.has_reachable_network());
+        assert!(onion_only_with_onion.is_configured());
+
+        let proxy_only = super::ProxyConfig {
+            proxy: Some(proxy_addr),
+            onion: None,
+            onlynet: super::AllowedNetworks::ALL,
+        };
+        assert!(proxy_only.has_reachable_network());
+        assert!(proxy_only.is_configured());
     }
 
     #[test]

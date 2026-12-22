@@ -6347,6 +6347,53 @@ struct TxIndexMetaView<'a> {
     buffered: &'a [TxIndexHeightMeta],
 }
 
+struct FlushedChainedSectors<T> {
+    new_full_sectors: u64,
+    last_digest: [u8; DIGEST_SIZE],
+    new_digests: Vec<[u8; DIGEST_SIZE]>,
+    new_tail: Vec<T>,
+}
+
+fn flush_chained_sector_append<T: Copy, const ROWS_PER_SECTOR: usize>(
+    storage: &mut dyn Storage,
+    file_id: FileId,
+    old_full_sectors: u64,
+    prev_digest: [u8; DIGEST_SIZE],
+    tail: &[T],
+    appended: &[T],
+    mut encode_sector: impl FnMut(
+        u64,
+        [u8; DIGEST_SIZE],
+        &[T; ROWS_PER_SECTOR],
+    ) -> (Sector, [u8; DIGEST_SIZE]),
+) -> Result<FlushedChainedSectors<T>, StorageError> {
+    assert!(tail.len() < ROWS_PER_SECTOR);
+    let combined = [tail, appended].concat();
+    let (full_chunks, new_tail) = combined.as_chunks::<ROWS_PER_SECTOR>();
+    let new_full_count = full_chunks.len();
+    const { assert!(usize::BITS <= u64::BITS) };
+    let new_full_sectors = old_full_sectors + new_full_count as u64;
+    let mut last_digest = prev_digest;
+    let mut new_sectors = Vec::with_capacity(new_full_count);
+    let mut new_digests = Vec::with_capacity(new_full_count);
+    for (sector_index, chunk) in (old_full_sectors..).zip(full_chunks) {
+        let (sector, digest) = encode_sector(sector_index, last_digest, chunk);
+        new_sectors.push(sector);
+        new_digests.push(digest);
+        last_digest = digest;
+    }
+    if !new_sectors.is_empty() {
+        storage.write_sectors(file_id, old_full_sectors, &new_sectors)?;
+        storage.sync(file_id)?;
+    }
+    Ok(FlushedChainedSectors {
+        new_full_sectors,
+        last_digest,
+        new_digests,
+        new_tail: new_tail.to_vec(),
+    })
+}
+
 struct TxIndexMetaAppend<'a> {
     network: crate::chainparams::Network,
     height_count: u64,
@@ -6365,28 +6412,23 @@ impl TxIndexMetaAppend<'_> {
         assert!(!self.buffered.is_empty());
         assert_eq!(self.tail.len() as u64, self.height_count % metas_per_sector);
         let old_meta_full_sectors = self.height_count / metas_per_sector;
-        let combined_meta = [self.tail, self.buffered].concat();
-        let (full_chunks, new_meta_tail) =
-            combined_meta.as_chunks::<TX_INDEX_HEIGHT_METAS_PER_SECTOR>();
-        let mut meta_last_digest = self.last_digest;
-        let mut new_meta_sectors = Vec::with_capacity(full_chunks.len());
-        let mut new_meta_digests = Vec::with_capacity(full_chunks.len());
-        for (sector_index, chunk) in (old_meta_full_sectors..).zip(full_chunks) {
-            let (sector, digest) = encode_tx_index_height_meta_sector(
-                file.layout(),
-                self.network,
-                sector_index,
-                meta_last_digest,
-                chunk,
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            meta_last_digest = digest;
-        }
-        if !new_meta_sectors.is_empty() {
-            storage.write_sectors(file.file_id(), old_meta_full_sectors, &new_meta_sectors)?;
-            storage.sync(file.file_id())?;
-        }
+        let flushed = flush_chained_sector_append::<_, TX_INDEX_HEIGHT_METAS_PER_SECTOR>(
+            storage,
+            file.file_id(),
+            old_meta_full_sectors,
+            self.last_digest,
+            self.tail,
+            self.buffered,
+            |sector_index, prev_digest, chunk| {
+                encode_tx_index_height_meta_sector(
+                    file.layout(),
+                    self.network,
+                    sector_index,
+                    prev_digest,
+                    chunk,
+                )
+            },
+        )?;
         let added_heights =
             u64::try_from(self.buffered.len()).expect("buffered tx index height count fits in u64");
         let new_height_count = self
@@ -6394,15 +6436,17 @@ impl TxIndexMetaAppend<'_> {
             .checked_add(added_heights)
             .expect("tx index height count fits in u64");
         assert!(new_height_count <= HEADER_COUNT_MAX);
-        let meta_full_sectors = old_meta_full_sectors + new_meta_digests.len() as u64;
-        assert_eq!(meta_full_sectors, new_height_count / metas_per_sector);
+        assert_eq!(
+            flushed.new_full_sectors,
+            new_height_count / metas_per_sector
+        );
         Ok(FlushedTxIndexMeta {
             height_count: std::num::NonZeroU64::new(new_height_count)
                 .expect("flushed tx index height count is nonzero"),
-            meta_full_sectors,
-            meta_last_digest,
-            new_meta_digests,
-            new_meta_tail: new_meta_tail.to_vec(),
+            meta_full_sectors: flushed.new_full_sectors,
+            meta_last_digest: flushed.last_digest,
+            new_meta_digests: flushed.new_digests,
+            new_meta_tail: flushed.new_tail,
         })
     }
 }
@@ -9389,51 +9433,28 @@ impl HeaderStore {
             self.storage.sync(FileId::UndoSegment(segment))?;
         }
 
-        let mut combined = Vec::with_capacity(self.block_meta_tail.len() + self.staged.metas.len());
-        combined.extend_from_slice(&self.block_meta_tail);
-        combined.extend_from_slice(&self.staged.metas);
-
-        let old_meta_full_sectors = self.blocks.meta_full_sectors;
-        let new_full_count = combined.len() / BLOCK_METAS_PER_SECTOR;
-        const { assert!(usize::BITS <= u64::BITS) };
-        let new_meta_full_sectors = old_meta_full_sectors + new_full_count as u64;
-        let mut prev_digest = self.blocks.meta_last_digest;
-        let mut new_meta_sectors = Vec::with_capacity(new_full_count);
-        let mut new_meta_digests = Vec::with_capacity(new_full_count);
-
-        for chunk_index in 0..new_full_count {
-            let start = chunk_index * BLOCK_METAS_PER_SECTOR;
-            let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_chained_rows(
-                self.network,
-                sector_index,
-                prev_digest,
-                &combined[start..start + BLOCK_METAS_PER_SECTOR],
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            prev_digest = digest;
-        }
-        if !new_meta_sectors.is_empty() {
-            self.storage.write_sectors(
-                FileId::BlockMeta,
-                old_meta_full_sectors,
-                &new_meta_sectors,
-            )?;
-            self.storage.sync(FileId::BlockMeta)?;
-        }
+        let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
+            self.storage.as_mut(),
+            FileId::BlockMeta,
+            self.blocks.meta_full_sectors,
+            self.blocks.meta_last_digest,
+            &self.block_meta_tail,
+            &self.staged.metas,
+            |sector_index, prev_digest, rows| {
+                encode_chained_rows(self.network, sector_index, prev_digest, rows)
+            },
+        )?;
 
         let new_blocks_height = self.staged_blocks_height() as u64;
         assert!(new_blocks_height < self.header_count);
-        let new_meta_tail = combined[new_full_count * BLOCK_METAS_PER_SECTOR..].to_vec();
         let new_blocks = BlockCursor {
             height: new_blocks_height,
             blk_active_segment: self.staged.blk_active_segment,
             blk_active_sectors: self.staged.blk_active_sectors,
             undo_active_segment: self.staged.undo_active_segment,
             undo_active_sectors: self.staged.undo_active_sectors,
-            meta_full_sectors: new_meta_full_sectors,
-            meta_last_digest: prev_digest,
+            meta_full_sectors: flushed_meta.new_full_sectors,
+            meta_last_digest: flushed_meta.last_digest,
             next_tx_num: self.staged.next_tx_num,
             next_out_num: self.staged.next_out_num,
         };
@@ -9441,8 +9462,8 @@ impl HeaderStore {
             base_sequence: self.sequence,
             staged_height: new_blocks_height,
             new_blocks,
-            new_meta_digests,
-            new_meta_tail,
+            new_meta_digests: flushed_meta.new_digests,
+            new_meta_tail: flushed_meta.new_tail,
         })
     }
 
@@ -9717,55 +9738,33 @@ impl HeaderStore {
             self.storage.sync(FileId::UndoSegment(segment))?;
         }
 
-        let mut combined = Vec::with_capacity(self.block_meta_tail.len() + appended_metas.len());
-        combined.extend_from_slice(&self.block_meta_tail);
-        combined.extend_from_slice(&appended_metas);
+        let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
+            self.storage.as_mut(),
+            FileId::BlockMeta,
+            self.blocks.meta_full_sectors,
+            self.blocks.meta_last_digest,
+            &self.block_meta_tail,
+            &appended_metas,
+            |sector_index, prev_digest, rows| {
+                encode_chained_rows(self.network, sector_index, prev_digest, rows)
+            },
+        )?;
 
-        let old_meta_full_sectors = self.blocks.meta_full_sectors;
-        let new_full_count = combined.len() / BLOCK_METAS_PER_SECTOR;
-        let new_meta_full_sectors = old_meta_full_sectors + new_full_count as u64;
-        let mut prev_digest = self.blocks.meta_last_digest;
-        let mut new_meta_sectors = Vec::with_capacity(new_full_count);
-        let mut new_meta_digests = Vec::with_capacity(new_full_count);
-
-        for chunk_index in 0..new_full_count {
-            let start = chunk_index * BLOCK_METAS_PER_SECTOR;
-            let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_chained_rows(
-                self.network,
-                sector_index,
-                prev_digest,
-                &combined[start..start + BLOCK_METAS_PER_SECTOR],
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            prev_digest = digest;
-        }
-        if !new_meta_sectors.is_empty() {
-            self.storage.write_sectors(
-                FileId::BlockMeta,
-                old_meta_full_sectors,
-                &new_meta_sectors,
-            )?;
-            self.storage.sync(FileId::BlockMeta)?;
-        }
-
-        let new_meta_tail = combined[new_full_count * BLOCK_METAS_PER_SECTOR..].to_vec();
         let new_blocks = BlockCursor {
             height: new_blocks_height,
             blk_active_segment: blk_segment,
             blk_active_sectors: blk_sectors_used,
             undo_active_segment: undo_segment,
             undo_active_sectors: undo_sectors_used,
-            meta_full_sectors: new_meta_full_sectors,
-            meta_last_digest: prev_digest,
+            meta_full_sectors: flushed_meta.new_full_sectors,
+            meta_last_digest: flushed_meta.last_digest,
             next_tx_num,
             next_out_num,
         };
 
         let superblock = Superblock {
             blocks: new_blocks,
-            block_meta_tail: new_meta_tail.clone(),
+            block_meta_tail: flushed_meta.new_tail.clone(),
             ..self.clean_superblock(next_sequence)
         };
         write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
@@ -9774,8 +9773,8 @@ impl HeaderStore {
         self.sequence = next_sequence;
         self.blocks = new_blocks;
         self.block_meta_sector_digests
-            .extend_from_slice(&new_meta_digests);
-        self.block_meta_tail = new_meta_tail;
+            .extend_from_slice(&flushed_meta.new_digests);
+        self.block_meta_tail = flushed_meta.new_tail;
         self.staged.replace_with_appended_cursor(
             prev_blocks,
             new_blocks,
@@ -10485,49 +10484,26 @@ impl HeaderStore {
                 .sync(FileId::FilterSegment(segment))?;
         }
 
-        let mut combined =
-            Vec::with_capacity(snapshot.filter_meta_tail.len() + appended_metas.len());
-        combined.extend_from_slice(&snapshot.filter_meta_tail);
-        combined.extend_from_slice(&appended_metas);
+        let flushed_meta = flush_chained_sector_append::<_, FILTER_METAS_PER_SECTOR>(
+            snapshot.index_storage.as_mut(),
+            FileId::FilterMeta,
+            snapshot.expected_filters.meta_full_sectors(),
+            snapshot.expected_filters.meta_last_digest(),
+            &snapshot.filter_meta_tail,
+            &appended_metas,
+            |sector_index, prev_digest, rows| {
+                encode_chained_rows(snapshot.network, sector_index, prev_digest, rows)
+            },
+        )?;
 
-        let old_meta_full_sectors = snapshot.expected_filters.meta_full_sectors();
-        let new_full_count = combined.len() / FILTER_METAS_PER_SECTOR;
-        let new_meta_full_sectors = old_meta_full_sectors + new_full_count as u64;
-        let mut prev_digest = snapshot.expected_filters.meta_last_digest();
-        let mut new_meta_sectors = Vec::with_capacity(new_full_count);
-        let mut new_meta_digests = Vec::with_capacity(new_full_count);
-
-        for chunk_index in 0..new_full_count {
-            let start = chunk_index * FILTER_METAS_PER_SECTOR;
-            let sector_index = old_meta_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_chained_rows(
-                snapshot.network,
-                sector_index,
-                prev_digest,
-                &combined[start..start + FILTER_METAS_PER_SECTOR],
-            );
-            new_meta_sectors.push(sector);
-            new_meta_digests.push(digest);
-            prev_digest = digest;
-        }
-        if !new_meta_sectors.is_empty() {
-            snapshot.index_storage.write_sectors(
-                FileId::FilterMeta,
-                old_meta_full_sectors,
-                &new_meta_sectors,
-            )?;
-            snapshot.index_storage.sync(FileId::FilterMeta)?;
-        }
-
-        let new_meta_tail = combined[new_full_count * FILTER_METAS_PER_SECTOR..].to_vec();
         let new_filters = FilterCursor::Populated(NonEmptyFilterCursor {
             count: std::num::NonZeroU64::new(new_filter_count)
                 .expect("flushed filter count is nonzero"),
             active_segment: filter_segment,
             active_sectors: std::num::NonZeroU32::new(filter_sectors_used)
                 .expect("flushed filter sectors are nonzero"),
-            meta_full_sectors: new_meta_full_sectors,
-            meta_last_digest: prev_digest,
+            meta_full_sectors: flushed_meta.new_full_sectors,
+            meta_last_digest: flushed_meta.last_digest,
             tip_filter_header: prev_filter_header,
             tip_block_hash,
         });
@@ -10536,8 +10512,8 @@ impl HeaderStore {
             expected_filters: snapshot.expected_filters,
             expected_buffer_len: snapshot.expected_buffer_len,
             new_filters,
-            new_meta_digests,
-            new_meta_tail,
+            new_meta_digests: flushed_meta.new_digests,
+            new_meta_tail: flushed_meta.new_tail,
         })
     }
 
@@ -11191,38 +11167,17 @@ impl HeaderStore {
             snapshot.index_storage.sync(FileId::TxposData)?;
         }
 
-        let mut combined_dir =
-            Vec::with_capacity(snapshot.txpos_dir_tail.len() + appended_dir_entries.len());
-        combined_dir.extend_from_slice(&snapshot.txpos_dir_tail);
-        combined_dir.extend_from_slice(&appended_dir_entries);
-        let old_dir_full_sectors = snapshot.expected_txpos.dir_full_sectors();
-        let new_dir_full_count = combined_dir.len() / TXPOS_DIR_PER_SECTOR;
-        let new_dir_full_sectors = old_dir_full_sectors + new_dir_full_count as u64;
-        let mut dir_prev_digest = snapshot.expected_txpos.dir_last_digest();
-        let mut new_dir_sectors = Vec::with_capacity(new_dir_full_count);
-        let mut new_dir_digests = Vec::with_capacity(new_dir_full_count);
-        for chunk_index in 0..new_dir_full_count {
-            let start = chunk_index * TXPOS_DIR_PER_SECTOR;
-            let sector_index = old_dir_full_sectors + chunk_index as u64;
-            let (sector, digest) = encode_txpos_dir_sector(
-                snapshot.network,
-                sector_index,
-                dir_prev_digest,
-                &combined_dir[start..start + TXPOS_DIR_PER_SECTOR],
-            );
-            new_dir_sectors.push(sector);
-            new_dir_digests.push(digest);
-            dir_prev_digest = digest;
-        }
-        if !new_dir_sectors.is_empty() {
-            snapshot.index_storage.write_sectors(
-                FileId::TxposDir,
-                old_dir_full_sectors,
-                &new_dir_sectors,
-            )?;
-            snapshot.index_storage.sync(FileId::TxposDir)?;
-        }
-        let new_dir_tail = combined_dir[new_dir_full_count * TXPOS_DIR_PER_SECTOR..].to_vec();
+        let flushed_dir = flush_chained_sector_append::<_, TXPOS_DIR_PER_SECTOR>(
+            snapshot.index_storage.as_mut(),
+            FileId::TxposDir,
+            snapshot.expected_txpos.dir_full_sectors(),
+            snapshot.expected_txpos.dir_last_digest(),
+            &snapshot.txpos_dir_tail,
+            &appended_dir_entries,
+            |sector_index, prev_digest, entries| {
+                encode_txpos_dir_sector(snapshot.network, sector_index, prev_digest, entries)
+            },
+        )?;
 
         let flushed_meta = TxIndexMetaAppend {
             network: snapshot.network,
@@ -11243,10 +11198,10 @@ impl HeaderStore {
                 .expect("flushed txpos tx count is nonzero"),
             flushed_chunk_count,
             data_full_sectors: data_sector_index,
-            dir_full_sectors: new_dir_full_sectors,
+            dir_full_sectors: flushed_dir.new_full_sectors,
             meta_full_sectors: flushed_meta.meta_full_sectors,
             data_last_digest: data_prev_digest,
-            dir_last_digest: dir_prev_digest,
+            dir_last_digest: flushed_dir.last_digest,
             meta_last_digest: flushed_meta.meta_last_digest,
             tip_block_hash,
         });
@@ -11256,10 +11211,10 @@ impl HeaderStore {
             expected_buffer_metas_len: snapshot.expected_buffer_metas_len,
             new_txpos,
             new_data_digests,
-            new_dir_digests,
+            new_dir_digests: flushed_dir.new_digests,
             new_meta_digests: flushed_meta.new_meta_digests,
             new_data_tail,
-            new_dir_tail,
+            new_dir_tail: flushed_dir.new_tail,
             new_meta_tail: flushed_meta.new_meta_tail,
         })
     }
@@ -13000,73 +12955,41 @@ fn replay_pending_migration_versioned(
     let mut scratch_block_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
     let mut scratch_filter_metas: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
 
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        0,
-        headers_sectors,
-        active.last_sector_digest,
-        &mut chunk,
-        &mut scratch_headers,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        block_meta_reorg_offset,
-        block_meta_sectors,
-        active.blocks.meta_last_digest,
-        &mut chunk,
-        &mut scratch_block_metas,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Verify,
-        target_version,
-        storage,
-        network,
-        filter_meta_reorg_offset,
-        filter_meta_sectors,
-        active.filters.meta_last_digest(),
-        &mut chunk,
-        &mut scratch_filter_metas,
-    )?;
-
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        0,
-        headers_sectors,
-        active.last_sector_digest,
-        &mut chunk,
-        &mut scratch_headers,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        block_meta_reorg_offset,
-        block_meta_sectors,
-        active.blocks.meta_last_digest,
-        &mut chunk,
-        &mut scratch_block_metas,
-    )?;
-    replay_migration_stream(
-        MigrationStreamMode::Copy,
-        target_version,
-        storage,
-        network,
-        filter_meta_reorg_offset,
-        filter_meta_sectors,
-        active.filters.meta_last_digest(),
-        &mut chunk,
-        &mut scratch_filter_metas,
-    )?;
+    for mode in [MigrationStreamMode::Verify, MigrationStreamMode::Copy] {
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            0,
+            headers_sectors,
+            active.last_sector_digest,
+            &mut chunk,
+            &mut scratch_headers,
+        )?;
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            block_meta_reorg_offset,
+            block_meta_sectors,
+            active.blocks.meta_last_digest,
+            &mut chunk,
+            &mut scratch_block_metas,
+        )?;
+        replay_migration_stream(
+            mode,
+            target_version,
+            storage,
+            network,
+            filter_meta_reorg_offset,
+            filter_meta_sectors,
+            active.filters.meta_last_digest(),
+            &mut chunk,
+            &mut scratch_filter_metas,
+        )?;
+    }
 
     active.state = SuperblockState::Clean {
         sequence: pending_sequence.next_clean(),

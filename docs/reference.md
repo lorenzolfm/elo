@@ -2,6 +2,8 @@
 
 Complete CLI, protocol, logging, metrics, RPC, build, container, fuzzing, mutation testing, and reproducibility reference for [elo](../README.md).
 
+## Protocol
+
 A Bitcoin node daemon. Work in progress: by default, the binary runs 8 full
 outbound and 2 block-relay-only connections concurrently (one owner task holding
 the chain, UTXO set, and peer manager; one task per connection over bounded
@@ -118,42 +120,11 @@ chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
+## CLI
+
 ```sh
 elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
-
-With `--conf <path>`, elo loads runtime options from a TOML configuration file
-(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
-automatically loads `<path>/elo.toml` if present and ignores a missing file.
-Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
-top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
-`[regtest]` table sections. CLI arguments override the active network section,
-which overrides global settings. Omitted settings use built-in defaults.
-
-The loader accepts bare keys, single-line quoted strings, single-line and
-multi-line arrays of quoted strings (with optional trailing commas and `#`
-comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
-comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
-
-Use either `peer` or `connect` in each section. Each takes an array of up to 8
-distinct targets in the same format as its CLI flag. The loader checks every
-section, including inactive sections. Omitted ports use the network default,
-so a global list can contain a duplicate on one network and be valid on another.
-The active network's list replaces the global list. CLI `--peer` or `--connect`
-replaces the entire configured list and selects the corresponding mode.
-`peer = []` clears inherited targets and restores automatic discovery.
-`connect` requires at least one target and disables automatic discovery.
-
-Keep the configuration file separate from the RPC cookie and its `.tmp` file.
-elo checks for collisions only with a loaded configuration. With `--no-conf`,
-pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
-and deletes it on clean shutdown.
-Only use trusted data directories because an auto-loaded file can change
-listener addresses, file paths, and outbound peers.
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
 and per-height block metadata under `<path>/<network>/` in 4 KiB-aligned
@@ -185,7 +156,10 @@ randomized RFC 1929 credentials for stream isolation and disables OS DNS
 resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
 routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
 `--proxy` if set). `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
-to the specified network(s) and may be repeated. Value
+to the specified network(s) and may be repeated. `--onlynet onion` without
+clearnet networks requires `--proxy` or `--onion`; because DNS seeds and
+clearnet fixed seeds are unavailable under `--onlynet onion`, a fresh node
+requires `--peer`, `--connect`, or a populated `addrman.dat` to bootstrap. Value
 options accept both `--flag value` and `--flag=value`. For paths starting with
 `--` or a dash followed by an ASCII letter, use `--flag=value` (for example,
 `--datadir=-data`). Run `elo --help` for the full list of options.
@@ -223,6 +197,43 @@ too large file. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
+## Configuration
+
+With `--conf <path>`, elo loads runtime options from a TOML configuration file
+(at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
+automatically loads `<path>/elo.toml` if present and ignores a missing file.
+Pass `--no-conf` to disable automatic loading.
+Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
+`script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
+top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`[regtest]` table sections. CLI arguments override the active network section,
+which overrides global settings. Omitted settings use built-in defaults.
+
+The loader accepts bare keys, single-line quoted strings, single-line and
+multi-line arrays of quoted strings (with optional trailing commas and `#`
+comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
+comments. Quote paths and addresses that include a host. Use integers
+for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
+
+Use either `peer` or `connect` in each section. Each takes an array of up to 8
+distinct targets in the same format as its CLI flag. The loader checks every
+section, including inactive sections. Omitted ports use the network default,
+so a global list can contain a duplicate on one network and be valid on another.
+The active network's list replaces the global list. CLI `--peer` or `--connect`
+replaces the entire configured list and selects the corresponding mode.
+`peer = []` clears inherited targets and restores automatic discovery.
+`connect` requires at least one target and disables automatic discovery.
+
+Keep the configuration file separate from the RPC cookie and its `.tmp` file.
+elo checks for collisions only with a loaded configuration. With `--no-conf`,
+pointing `--rpc-cookie` at `<datadir>/elo.toml` replaces that file at startup
+and deletes it on clean shutdown.
+Only use trusted data directories because an auto-loaded file can change
+listener addresses, file paths, and outbound peers.
+
+## Signals and exit codes
+
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
 logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
@@ -256,6 +267,8 @@ level=info event=stop signal=SIGTERM
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
 | `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
+| `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
+| `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat` |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
 | `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |

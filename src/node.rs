@@ -80,7 +80,12 @@ impl PeerEnd {
                 | crate::net::HandshakeError::NetProcessing(
                     crate::net::PeerHandshakeError::Obsolete(_)
                     | crate::net::PeerHandshakeError::MissingServices(_),
-                ),
+                )
+                | crate::net::HandshakeError::Connect {
+                    error:
+                        crate::net::ConnectError::NoProxy | crate::net::ConnectError::NetworkDisabled,
+                    ..
+                },
             ) => !exclusive_single_peer,
             PeerEnd::Handshake(
                 crate::net::HandshakeError::Lookup(
@@ -92,9 +97,7 @@ impl PeerEnd {
                     error:
                         crate::net::ConnectError::Io(_)
                         | crate::net::ConnectError::Timeout
-                        | crate::net::ConnectError::Socks5(_)
-                        | crate::net::ConnectError::NoProxy
-                        | crate::net::ConnectError::NetworkDisabled,
+                        | crate::net::ConnectError::Socks5(_),
                     ..
                 }
                 | crate::net::HandshakeError::HandshakeTimeout
@@ -233,6 +236,12 @@ impl PeerTarget {
             PeerTarget::Address(address) => Some(address.net_socket_addr().to_canonical()),
             PeerTarget::Name { .. } => None,
         }
+    }
+}
+
+impl std::fmt::Display for PeerTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.destination())
     }
 }
 
@@ -4095,6 +4104,22 @@ mod tests {
         assert!(!obsolete.retries(true));
         assert!(obsolete.retries(false));
 
+        let no_proxy = super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+            addresses_count: 1,
+            error: crate::net::ConnectError::NoProxy,
+        });
+        assert!(!no_proxy.retries(true));
+        assert!(no_proxy.retries(false));
+
+        let network_disabled = super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+            address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+            addresses_count: 1,
+            error: crate::net::ConnectError::NetworkDisabled,
+        });
+        assert!(!network_disabled.retries(true));
+        assert!(network_disabled.retries(false));
+
         let salt_err = super::PeerEnd::Handshake(crate::net::HandshakeError::Salt(
             std::io::Error::other("entropy"),
         ));
@@ -4105,6 +4130,7 @@ mod tests {
 
         let mapped: std::net::SocketAddr = "[::ffff:203.0.113.5]:8333".parse().unwrap();
         let target_addr = super::PeerTarget::Address(crate::net::PeerAddress::new(mapped).unwrap());
+        assert_eq!(target_addr.to_string(), "203.0.113.5:8333");
         assert_eq!(
             target_addr.canonical_addr(),
             Some("203.0.113.5:8333".parse().unwrap())
@@ -4113,6 +4139,7 @@ mod tests {
             name: crate::net::Name::new("localhost").unwrap(),
             port: std::num::NonZeroU16::new(18444).unwrap(),
         };
+        assert_eq!(target_name.to_string(), "localhost:18444");
         assert_eq!(target_name.canonical_addr(), None);
 
         let mode_auto = super::PeerMode::Automatic {
@@ -6608,6 +6635,24 @@ mod tests {
                 super::PeerEnd::Handshake(crate::net::HandshakeError::NetProcessing(
                     crate::net::PeerHandshakeError::Obsolete(70015),
                 )),
+                false,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+                    addresses_count: 1,
+                    error: crate::net::ConnectError::NoProxy,
+                }),
+                false,
+                true,
+            ),
+            (
+                super::PeerEnd::Handshake(crate::net::HandshakeError::Connect {
+                    address: std::net::SocketAddr::from(([127, 0, 0, 1], 18444)).into(),
+                    addresses_count: 1,
+                    error: crate::net::ConnectError::NetworkDisabled,
+                }),
                 false,
                 true,
             ),

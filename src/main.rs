@@ -75,6 +75,9 @@ Options:
       Connect to Tor v3 (.onion) peers through a SOCKS5 proxy.
   --onlynet <ipv4|ipv6|onion>
       Only connect to peers on the specified network. Repeatable.
+      Using only 'onion' requires --proxy or --onion, and a fresh node needs
+      --peer, --connect, or an existing addrman.dat because DNS and clearnet
+      fixed seeds are unavailable.
   --peer <host[:port]>
       Connect to an additional peer as IPv4, [IPv6], or hostname with optional :port.
       Repeatable up to 8 times. Exempt from automatic slot and network-group limits.
@@ -224,6 +227,11 @@ async fn run(options: Options) -> std::process::ExitCode {
             .as_ref()
             .map(|config| (config.path.as_path(), config.source)),
     }) {
+        return exit_stdout(error);
+    }
+    if options.proxy.is_configured()
+        && let Err(error) = log(&elo::logging::Event::Proxy(options.proxy))
+    {
         return exit_stdout(error);
     }
     let open_started = std::time::Instant::now();
@@ -404,6 +412,12 @@ async fn run_opened(
             .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?,
         None => Default::default(),
     };
+    let no_bootstrap_peers = needs_onion_bootstrap_warning(
+        &options.peers,
+        options.proxy,
+        &anchors,
+        addrman.reachable_len(options.proxy),
+    );
     let peer_config = options
         .peers
         .build_policy(anchors)
@@ -429,6 +443,9 @@ async fn run_opened(
             elo::logging::PeerCacheWarning::AnchorsReset,
         ))
         .map_err(RunFailure::Stdout)?;
+    }
+    if no_bootstrap_peers {
+        log(&elo::logging::Event::Bootstrap).map_err(RunFailure::Stdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
@@ -782,6 +799,15 @@ enum ParseError {
         value: String,
     },
     InvalidOnlyNet(String),
+    NoReachableNetwork,
+    PeerNetworkDisabled {
+        flag: &'static str,
+        peer: String,
+    },
+    OnionPeerRequiresProxy {
+        flag: &'static str,
+        peer: String,
+    },
     InvalidBytes {
         flag: &'static str,
         value: String,
@@ -836,6 +862,16 @@ impl std::fmt::Display for ParseError {
             ParseError::InvalidOnlyNet(value) => write!(
                 f,
                 "invalid network '{value}' for '--onlynet' (expected ipv4, ipv6, or onion)"
+            ),
+            ParseError::NoReachableNetwork => {
+                write!(f, "'--onlynet onion' requires '--proxy' or '--onion'")
+            }
+            ParseError::PeerNetworkDisabled { flag, peer } => {
+                write!(f, "peer '{peer}' for '{flag}' is disallowed by '--onlynet'")
+            }
+            ParseError::OnionPeerRequiresProxy { flag, peer } => write!(
+                f,
+                "onion peer '{peer}' for '{flag}' requires '--proxy' or '--onion'"
             ),
             ParseError::InvalidBytes { flag, value } => write!(
                 f,
@@ -899,6 +935,74 @@ fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Even
     } else {
         Some(elo::logging::Event::RpcExposed { address })
     }
+}
+
+fn needs_onion_bootstrap_warning(
+    peers: &elo::node::PeerMode,
+    proxy: elo::net::ProxyConfig,
+    anchors: &[elo::net::PeerAddress],
+    reachable_addrs: usize,
+) -> bool {
+    !peers.is_connect_only()
+        && !proxy.onlynet.allows_clearnet()
+        && peers.targets().is_empty()
+        && !anchors
+            .iter()
+            .any(|anchor| proxy.allows_net_addr(anchor.net_addr()))
+        && reachable_addrs == 0
+}
+
+fn validate_peer_proxy_compatibility(
+    peers: &elo::node::PeerMode,
+    proxy: elo::net::ProxyConfig,
+    source: OptionSource,
+) -> Result<(), ParseError> {
+    use elo::config::ConfigErrorKind;
+
+    let (flag, key) = if peers.is_connect_only() {
+        ("--connect", "connect")
+    } else {
+        ("--peer", "peer")
+    };
+    for target in peers.targets() {
+        let (allowed, is_onion) = match target {
+            elo::node::PeerTarget::Address(address) => {
+                let addr = address.net_addr();
+                (
+                    proxy.onlynet.allows_net_addr(addr),
+                    matches!(addr, elo::net::NetAddr::TorV3(_)),
+                )
+            }
+            elo::node::PeerTarget::Name { name, .. } => {
+                if elo::net::is_onion_host(name.as_str()) {
+                    (proxy.onlynet.onion, true)
+                } else {
+                    (proxy.onlynet.allows_clearnet(), false)
+                }
+            }
+        };
+        if !allowed {
+            let peer = target.to_string();
+            return Err(source.error(
+                ParseError::PeerNetworkDisabled {
+                    flag,
+                    peer: peer.clone(),
+                },
+                ConfigErrorKind::PeerNetworkDisabled { key, peer },
+            ));
+        }
+        if is_onion && proxy.onion_proxy().is_none() {
+            let peer = target.to_string();
+            return Err(source.error(
+                ParseError::OnionPeerRequiresProxy {
+                    flag,
+                    peer: peer.clone(),
+                },
+                ConfigErrorKind::OnionPeerRequiresProxy { key, peer },
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn looks_like_flag(value: &std::ffi::OsStr) -> bool {
@@ -1563,14 +1667,20 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         (None, None) => None,
     };
     let storage = storage.map(|(storage, _)| storage);
-    let peers = match peer_flag {
+    let (peers, peers_source) = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
             let manual_peers = parse_peer_targets("--peer", &raw, network)?;
-            elo::node::PeerMode::Automatic { manual_peers }
+            (
+                elo::node::PeerMode::Automatic { manual_peers },
+                OptionSource::Cli,
+            )
         }
         Some((PeerFlagKind::Connect, raw)) => {
             let peers = parse_peer_targets("--connect", &raw, network)?;
-            elo::node::PeerMode::ConnectOnly { peers }
+            (
+                elo::node::PeerMode::ConnectOnly { peers },
+                OptionSource::Cli,
+            )
         }
         None => {
             if let Some((config, entry)) = config_peers {
@@ -1583,17 +1693,29 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         config.error(entry.line, ConfigErrorKind::MissingRegtestPeer),
                     ));
                 }
-                mode
+                (mode, OptionSource::Config(config, entry.line))
             } else {
                 if network == elo::chainparams::Network::Regtest {
                     return Err(ParseError::MissingRegtestPeer);
                 }
-                elo::node::PeerMode::Automatic {
-                    manual_peers: Vec::new(),
-                }
+                (
+                    elo::node::PeerMode::Automatic {
+                        manual_peers: Vec::new(),
+                    },
+                    OptionSource::Cli,
+                )
             }
         }
     };
+    let proxy_config = elo::net::ProxyConfig {
+        proxy,
+        onion,
+        onlynet: onlynet.unwrap_or(elo::net::AllowedNetworks::ALL),
+    };
+    validate_peer_proxy_compatibility(&peers, proxy_config, peers_source)?;
+    if !proxy_config.has_reachable_network() {
+        return Err(ParseError::NoReachableNetwork);
+    }
     let config = loaded.map(|(config, source)| ConfigFile {
         path: config.path,
         source,
@@ -1603,11 +1725,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         Some(false) | None => elo::net::Transport::V2FallbackV1,
     };
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
-    let proxy_config = elo::net::ProxyConfig {
-        proxy,
-        onion,
-        onlynet: onlynet.unwrap_or(elo::net::AllowedNetworks::ALL),
-    };
     Ok(CliAction::Run(Box::new(Options {
         network,
         peers,
@@ -3149,8 +3266,25 @@ mod tests {
             ]),
             Err(super::ParseError::DuplicateFlag("--onion"))
         );
-        let repeated_onlynet =
-            parse_options(&["--onlynet", "onion", "--onlynet", "onion", "mainnet"]).unwrap();
+        assert_eq!(
+            parse_options(&["--onlynet", "onion", "mainnet"]),
+            Err(super::ParseError::NoReachableNetwork)
+        );
+        let no_reachable_msg = super::ParseError::NoReachableNetwork.to_string();
+        assert!(no_reachable_msg.contains("--onlynet"));
+        assert!(no_reachable_msg.contains("--proxy"));
+        assert!(no_reachable_msg.contains("--onion"));
+
+        let repeated_onlynet = parse_options(&[
+            "--onlynet",
+            "onion",
+            "--onlynet",
+            "onion",
+            "--onion",
+            "127.0.0.1:9050",
+            "mainnet",
+        ])
+        .unwrap();
         assert!(!repeated_onlynet.proxy.onlynet.ipv4);
         assert!(!repeated_onlynet.proxy.onlynet.ipv6);
         assert!(repeated_onlynet.proxy.onlynet.onion);
@@ -3159,6 +3293,207 @@ mod tests {
         assert!(only_ipv4.proxy.onlynet.ipv4);
         assert!(!only_ipv4.proxy.onlynet.ipv6);
         assert!(!only_ipv4.proxy.onlynet.onion);
+
+        let ipv4_and_onion_no_proxy =
+            parse_options(&["--onlynet", "ipv4", "--onlynet", "onion", "mainnet"]).unwrap();
+        assert!(ipv4_and_onion_no_proxy.proxy.onlynet.ipv4);
+        assert!(!ipv4_and_onion_no_proxy.proxy.onlynet.ipv6);
+        assert!(ipv4_and_onion_no_proxy.proxy.onlynet.onion);
+
+        let tor_host = elo::net::NetAddr::TorV3([7u8; elo::net::TORV3_PUBKEY_LEN]).to_string();
+        let tor_peer = format!("{tor_host}:18444");
+
+        let v4_under_onion = parse_options(&[
+            "--connect",
+            "127.0.0.1:18444",
+            "--onlynet",
+            "onion",
+            "regtest",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            v4_under_onion,
+            super::ParseError::PeerNetworkDisabled {
+                flag: "--connect",
+                peer: String::from("127.0.0.1:18444"),
+            }
+        );
+        assert!(v4_under_onion.to_string().contains("--connect"));
+        assert!(v4_under_onion.to_string().contains("--onlynet"));
+
+        let v6_under_v4 =
+            parse_options(&["--peer", "[::1]:18444", "--onlynet", "ipv4", "regtest"]).unwrap_err();
+        assert_eq!(
+            v6_under_v4,
+            super::ParseError::PeerNetworkDisabled {
+                flag: "--peer",
+                peer: String::from("[::1]:18444"),
+            }
+        );
+
+        let onion_no_proxy = parse_options(&["--connect", &tor_host, "regtest"]).unwrap_err();
+        assert_eq!(
+            onion_no_proxy,
+            super::ParseError::OnionPeerRequiresProxy {
+                flag: "--connect",
+                peer: tor_peer.clone(),
+            }
+        );
+        assert!(onion_no_proxy.to_string().contains("--connect"));
+        assert!(onion_no_proxy.to_string().contains("--proxy"));
+        assert!(onion_no_proxy.to_string().contains("--onion"));
+
+        let onion_under_v4 = parse_options(&[
+            "--connect",
+            &tor_host,
+            "--onlynet",
+            "ipv4",
+            "--onion",
+            "127.0.0.1:9050",
+            "regtest",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            onion_under_v4,
+            super::ParseError::PeerNetworkDisabled {
+                flag: "--connect",
+                peer: tor_peer.clone(),
+            }
+        );
+
+        let onion_name_no_proxy = parse_options(&["--peer", "foo.onion", "regtest"]).unwrap_err();
+        assert_eq!(
+            onion_name_no_proxy,
+            super::ParseError::OnionPeerRequiresProxy {
+                flag: "--peer",
+                peer: String::from("foo.onion:18444"),
+            }
+        );
+
+        let onion_name_under_v4 = parse_options(&[
+            "--peer",
+            "foo.onion",
+            "--onlynet",
+            "ipv4",
+            "--onion",
+            "127.0.0.1:9050",
+            "regtest",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            onion_name_under_v4,
+            super::ParseError::PeerNetworkDisabled {
+                flag: "--peer",
+                peer: String::from("foo.onion:18444"),
+            }
+        );
+
+        let clearnet_host_under_onion = parse_options(&[
+            "--connect",
+            "example.com",
+            "--onlynet",
+            "onion",
+            "--onion",
+            "127.0.0.1:9050",
+            "regtest",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            clearnet_host_under_onion,
+            super::ParseError::PeerNetworkDisabled {
+                flag: "--connect",
+                peer: String::from("example.com:18444"),
+            }
+        );
+
+        assert!(
+            parse_options(&[
+                "--connect",
+                &tor_host,
+                "--onlynet",
+                "onion",
+                "--onion",
+                "127.0.0.1:9050",
+                "regtest",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_options(&[
+                "--connect",
+                &tor_host,
+                "--proxy",
+                "127.0.0.1:9050",
+                "regtest",
+            ])
+            .is_ok()
+        );
+
+        let onion_proxy = elo::net::ProxyConfig {
+            proxy: None,
+            onion: Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
+            onlynet: elo::net::AllowedNetworks {
+                ipv4: false,
+                ipv6: false,
+                onion: true,
+            },
+        };
+        let auto_empty = elo::node::PeerMode::Automatic {
+            manual_peers: Vec::new(),
+        };
+        let tor_anchor =
+            elo::net::PeerAddress::from_tor_v3([7u8; elo::net::TORV3_PUBKEY_LEN], 8333).unwrap();
+        let v4_anchor =
+            elo::net::PeerAddress::new(std::net::SocketAddr::from(([198, 51, 100, 1], 8333)))
+                .unwrap();
+        assert!(super::needs_onion_bootstrap_warning(
+            &auto_empty,
+            onion_proxy,
+            &[],
+            0
+        ));
+        assert!(super::needs_onion_bootstrap_warning(
+            &auto_empty,
+            onion_proxy,
+            &[v4_anchor],
+            0
+        ));
+        assert!(!super::needs_onion_bootstrap_warning(
+            &auto_empty,
+            onion_proxy,
+            &[tor_anchor],
+            0
+        ));
+        assert!(!super::needs_onion_bootstrap_warning(
+            &auto_empty,
+            onion_proxy,
+            &[],
+            1
+        ));
+        assert!(!super::needs_onion_bootstrap_warning(
+            &auto_empty,
+            elo::net::ProxyConfig::default(),
+            &[],
+            0
+        ));
+        let auto_with_manual = elo::node::PeerMode::Automatic {
+            manual_peers: vec![elo::node::PeerTarget::Address(tor_anchor)],
+        };
+        assert!(!super::needs_onion_bootstrap_warning(
+            &auto_with_manual,
+            onion_proxy,
+            &[],
+            0
+        ));
+        let connect_only = elo::node::PeerMode::ConnectOnly {
+            peers: vec![elo::node::PeerTarget::Address(tor_anchor)],
+        };
+        assert!(!super::needs_onion_bootstrap_warning(
+            &connect_only,
+            onion_proxy,
+            &[],
+            0
+        ));
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
@@ -4041,6 +4376,57 @@ peer = [
 
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&autoload_dir).unwrap();
+    }
+
+    #[test]
+    fn config_peers_that_routing_flags_block_name_the_file_line_and_key() {
+        let dir = temp_dir("config-peer-routing");
+        let conf = dir.join("elo.toml");
+        let conf_arg = conf.to_str().unwrap();
+        let tor_host = elo::net::NetAddr::TorV3([7u8; elo::net::TORV3_PUBKEY_LEN]).to_string();
+        for key in ["peer", "connect"] {
+            std::fs::write(&conf, format!("[regtest]\n{key} = [\"127.0.0.1:18444\"]\n")).unwrap();
+            let blocked = ["--conf", conf_arg, "--onlynet", "onion", "regtest"];
+            let error = parse_options(&blocked).unwrap_err();
+            assert_eq!(
+                error,
+                super::ParseError::Config(elo::config::ConfigError {
+                    path: conf.clone(),
+                    line: Some(2),
+                    kind: elo::config::ConfigErrorKind::PeerNetworkDisabled {
+                        key,
+                        peer: String::from("127.0.0.1:18444"),
+                    },
+                })
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{conf_arg}:2: peer '127.0.0.1:18444' for '{key}' is disallowed by '--onlynet'"
+                )
+            );
+
+            std::fs::write(&conf, format!("[regtest]\n{key} = [\"{tor_host}\"]\n")).unwrap();
+            let error = parse_options(&["--conf", conf_arg, "regtest"]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{conf_arg}:2: onion peer '{tor_host}:18444' for '{key}' requires '--proxy' or '--onion'"
+                )
+            );
+            let proxied = ["--conf", conf_arg, "--onion", "127.0.0.1:9050", "regtest"];
+            assert!(parse_options(&proxied).is_ok());
+
+            let overridden = [
+                "--conf",
+                conf_arg,
+                "--connect",
+                "127.0.0.1:18444",
+                "regtest",
+            ];
+            assert!(parse_options(&overridden).is_ok());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

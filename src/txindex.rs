@@ -1,4 +1,4 @@
-use crate::grid::{GridReader, GridWriter};
+use crate::grid::{GridBlockReader, GridReader, GridWriter};
 use crate::serialize::{Decode, Encode};
 use crate::transaction::SizeMin;
 
@@ -1473,35 +1473,7 @@ fn scan_data_block_for_prefix(
     Ok(())
 }
 
-trait GridBlockSource {
-    fn read_grid_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError>;
-}
-
-impl<G: GridReader> GridBlockSource for G {
-    fn read_grid_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError> {
-        GridReader::read_block(self, pointer, expected_kind)
-    }
-}
-
-impl GridBlockSource for crate::grid::OwnedGridBlockReader {
-    fn read_grid_block(
-        &self,
-        pointer: crate::grid::BlockPointer,
-        expected_kind: crate::grid::UserBlockKind,
-    ) -> Result<Vec<u8>, crate::grid::GridError> {
-        crate::grid::OwnedGridBlockReader::read_block(self, pointer, expected_kind)
-    }
-}
-
-fn find_prefix_in_table<G: GridBlockSource>(
+fn find_prefix_in_table<G: GridBlockReader>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
@@ -1513,7 +1485,7 @@ fn find_prefix_in_table<G: GridBlockSource>(
     find_prefix_in_overlapping_table(grid, meta, prefix, out)
 }
 
-fn find_prefix_in_overlapping_table<G: GridBlockSource>(
+fn find_prefix_in_overlapping_table<G: GridBlockReader>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
@@ -1528,7 +1500,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockSource>(
     let high = TxidKey::prefix_max(prefix);
     match &meta.storage {
         TxidTableStorage::SingleBlock { root } => {
-            let raw = grid.read_grid_block(*root, crate::grid::UserBlockKind::TableData)?;
+            let raw = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
             let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
             scan_data_block_for_prefix(&keys, prefix, out)?;
         }
@@ -1539,8 +1511,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockSource>(
                 if chunk.first_key > high {
                     break;
                 }
-                let raw =
-                    grid.read_grid_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+                let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
                 let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
                 scan_data_block_for_prefix(&keys, prefix, out)?;
             }
@@ -1672,7 +1643,7 @@ impl PreparedTxidUpdate {
     }
 }
 
-fn find_candidates_with_reader<G: GridBlockSource>(
+fn find_candidates_with_reader<G: GridBlockReader>(
     manifest: &TxidManifest,
     reader: &G,
     prefix: [u8; TXID_PREFIX_BYTES],
@@ -2439,6 +2410,23 @@ mod tests {
         }
     }
 
+    impl GridBlockReader for FakeGrid {
+        fn read_block(
+            &self,
+            pointer: crate::grid::BlockPointer,
+            expected_kind: crate::grid::UserBlockKind,
+        ) -> Result<Vec<u8>, crate::grid::GridError> {
+            self.read_kinds.borrow_mut().push(expected_kind);
+            let (kind, payload) = self.read_user_block(pointer)?;
+            if kind != expected_kind {
+                return Err(crate::grid::GridError::Corrupt(
+                    crate::grid::GridCorruptReason::BlockKindMismatch,
+                ));
+            }
+            Ok(payload)
+        }
+    }
+
     impl GridReader for FakeGrid {
         fn user_root(&self) -> Option<crate::grid::BlockPointer> {
             self.user_root
@@ -2455,21 +2443,6 @@ mod tests {
                 .ok_or(crate::grid::GridError::Corrupt(
                     crate::grid::GridCorruptReason::AddressOutOfBounds,
                 ))
-        }
-
-        fn read_block(
-            &self,
-            pointer: crate::grid::BlockPointer,
-            expected_kind: crate::grid::UserBlockKind,
-        ) -> Result<Vec<u8>, crate::grid::GridError> {
-            self.read_kinds.borrow_mut().push(expected_kind);
-            let (kind, payload) = self.read_user_block(pointer)?;
-            if kind != expected_kind {
-                return Err(crate::grid::GridError::Corrupt(
-                    crate::grid::GridCorruptReason::BlockKindMismatch,
-                ));
-            }
-            Ok(payload)
         }
 
         fn read_blocks(
