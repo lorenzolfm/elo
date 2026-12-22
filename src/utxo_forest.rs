@@ -4914,6 +4914,8 @@ where
         let Some(table) = select_table(candidate.outpoint) else {
             continue;
         };
+        assert!(table.min_key <= candidate.outpoint);
+        assert!(candidate.outpoint <= table.max_key);
         if !table.filter.contains(candidate.key_hash) {
             continue;
         }
