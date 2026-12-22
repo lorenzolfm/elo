@@ -2858,11 +2858,10 @@ fn partition_entries_for_blocks(entries: &[TableEntry]) -> (Vec<std::ops::Range<
     for (index, entry) in entries.iter().enumerate() {
         let entry_size = encoded_table_entry_size(entry);
         total_encoded_bytes = total_encoded_bytes.saturating_add(usize_to_u64(entry_size));
-        if chunk_entry_count > 0
-            && table_data_v2_block_len(
-                chunk_entries_bytes.saturating_add(entry_size),
-                chunk_entry_count + 1,
-            ) > crate::grid::BLOCK_PAYLOAD_MAX
+        if table_data_v2_block_len(
+            chunk_entries_bytes.saturating_add(entry_size),
+            chunk_entry_count + 1,
+        ) > crate::grid::BLOCK_PAYLOAD_MAX
         {
             assert!(index > chunk_start);
             ranges.push(chunk_start..index);
@@ -6514,12 +6513,12 @@ impl StreamingTableWriter {
         self.table_max_key = Some(outpoint);
         let active_entries_bytes = self.active_block.len() - TABLE_DATA_HEADER_SIZE;
         let next_active_entries = u32_to_usize(self.active_block_entries) + 1;
-        if self.active_block_entries > 0
-            && table_data_v2_block_len(
-                active_entries_bytes.saturating_add(entry_bytes),
-                next_active_entries,
-            ) > crate::grid::BLOCK_PAYLOAD_MAX
+        if table_data_v2_block_len(
+            active_entries_bytes.saturating_add(entry_bytes),
+            next_active_entries,
+        ) > crate::grid::BLOCK_PAYLOAD_MAX
         {
+            assert!(self.active_block_entries >= 1);
             self.finalize_active_block(grid, false)?;
         }
         if u32_to_usize(self.active_block_entries).is_multiple_of(TABLE_DATA_RESTART_INTERVAL) {
@@ -14508,6 +14507,70 @@ mod tests {
                 super::lookup_in_table_data_block(&block, entries[target_index].outpoint()),
                 Err(super::ForestCorruptReason::TableDataUnsorted),
                 "{order:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_data_v2_block_boundary_counts_the_restart_of_the_next_entry() {
+        let entry_count = super::TABLE_DATA_RESTART_INTERVAL + 1;
+        let entries_with_last_script = |script_len: usize| {
+            let mut entries = make_sorted_table(97_000, entry_count, 3_800, false)
+                .entries()
+                .to_vec();
+            let last = entries.last_mut().unwrap();
+            *last = super::TableEntry::new(
+                last.outpoint(),
+                super::TableValue::Coin(make_coin(1, vec![0x51; script_len], 1, false, 0)),
+            );
+            entries
+        };
+        let block_len = |entries: &[super::TableEntry]| {
+            let bytes = entries.iter().map(super::encoded_table_entry_size).sum();
+            super::table_data_v2_block_len(bytes, entries.len())
+        };
+        let base_script_len = 1_000;
+        let slack =
+            crate::grid::BLOCK_PAYLOAD_MAX - block_len(&entries_with_last_script(base_script_len));
+
+        for (extra_bytes, expected_block_entries) in
+            [(0, vec![entry_count]), (1, vec![entry_count - 1, 1])]
+        {
+            let entries = entries_with_last_script(base_script_len + slack + extra_bytes);
+            assert_eq!(
+                block_len(&entries),
+                crate::grid::BLOCK_PAYLOAD_MAX + extra_bytes
+            );
+            let (ranges, _) = super::partition_entries_for_blocks(&entries);
+            assert_eq!(
+                ranges
+                    .iter()
+                    .map(std::iter::ExactSizeIterator::len)
+                    .collect::<Vec<_>>(),
+                expected_block_entries
+            );
+
+            let mut grid = crate::grid::Grid::open(
+                crate::grid::sim::SimStorage::new(),
+                crate::storage::FileId::UtxoGrid,
+                64,
+            )
+            .unwrap();
+            let mut writer = super::StreamingTableWriter::new(super::FOREST_TABLE_BYTES_MAX, 1);
+            for entry in entries.iter().cloned() {
+                writer.push_entry(&mut grid, entry).unwrap();
+            }
+            let (emitted, _, _) = writer.finish(&mut grid).unwrap();
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(
+                super::u32_to_usize(emitted[0].data_block_count()),
+                expected_block_entries.len()
+            );
+            assert_eq!(
+                super::read_table_from_grid(&grid, emitted[0].root())
+                    .unwrap()
+                    .entries(),
+                entries
             );
         }
     }
