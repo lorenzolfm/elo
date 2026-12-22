@@ -88,7 +88,8 @@ impl NetGroupManager {
         Self { asmap }
     }
 
-    pub fn embedded() -> Result<Self, crate::asmap::AsmapError> {
+    #[cfg(test)]
+    pub(crate) fn embedded() -> Result<Self, crate::asmap::AsmapError> {
         Ok(Self {
             asmap: Some(crate::asmap::Asmap::embedded()?),
         })
@@ -98,11 +99,8 @@ impl NetGroupManager {
         Self { asmap: None }
     }
 
-    pub const fn asmap(&self) -> Option<&crate::asmap::Asmap> {
-        self.asmap.as_ref()
-    }
-
-    pub fn mapped_asn(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn mapped_asn(&self, ip: std::net::IpAddr) -> Option<std::num::NonZeroU32> {
         self.group(ip).asn()
     }
 
@@ -153,7 +151,7 @@ mod tests {
     #[test]
     fn embedded_asmap_groups_by_asn_and_unifies_ipv4_ipv6_and_transition_addresses() {
         let manager = super::NetGroupManager::embedded().unwrap();
-        assert!(manager.asmap().is_some());
+        assert!(manager.asmap.is_some());
 
         let cloudflare = asn(13_335);
         for text in [
@@ -227,7 +225,7 @@ mod tests {
     #[test]
     fn unmapped_addresses_fall_back_to_ipv4_16_and_ipv6_32() {
         let manager = skeleton_manager();
-        assert!(manager.asmap().is_some());
+        assert!(manager.asmap.is_some());
 
         assert_eq!(manager.group(ip("101.0.0.1")), asn(1));
         assert_eq!(manager.group(ip("101.1.0.1")), asn(1));
@@ -266,7 +264,7 @@ mod tests {
     #[test]
     fn disabled_asmap_always_groups_by_ipv4_16_ipv6_32_or_local() {
         let manager = super::NetGroupManager::disabled();
-        assert_eq!(manager.asmap(), None);
+        assert_eq!(manager.asmap, None);
         assert_eq!(manager, super::NetGroupManager::new(None));
 
         for (text, expected) in [
