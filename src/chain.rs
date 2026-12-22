@@ -3654,11 +3654,11 @@ impl ChainInner {
         work
     }
 
-    pub(crate) fn header_work_and_height(
+    fn header_work_and_height(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Option<(crate::pow::Work, usize)> {
-        let &height = self.header_heights.get(&hash)?;
+        let height = self.header_height(hash)?;
         Some((self.work_at(height), height))
     }
 
