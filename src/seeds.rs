@@ -49,7 +49,8 @@ pub struct SeedFallback {
 }
 
 impl SeedFallback {
-    pub fn new(network: crate::chainparams::Network, now_secs: u64, draw: u64) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(network: crate::chainparams::Network, now_secs: u64, draw: u64) -> Self {
         Self::new_with_dns_allowed(network, now_secs, draw, true)
     }
 

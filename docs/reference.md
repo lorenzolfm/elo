@@ -150,12 +150,14 @@ always empty.
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
-disables ASMap, or restores the embedded ASMap.
+disables ASMap, or restores the embedded ASMap (`no-asmap = false` in `elo.toml`).
 `--proxy <ip:port>` routes all outbound connections through a SOCKS5 proxy with
 randomized RFC 1929 credentials for stream isolation and disables OS DNS
 resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
 routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
-`--proxy` if set). `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
+`--proxy` if set). Both `--proxy` and `--onion` also accept `localhost:<port>`
+(resolved to `127.0.0.1:<port>` without a DNS lookup).
+`--onlynet <ipv4|ipv6|onion>` restricts outbound connections
 to the specified network(s) and may be repeated. `--onlynet onion` without
 clearnet networks requires `--proxy` or `--onion`; because DNS seeds and
 clearnet fixed seeds are unavailable under `--onlynet onion`, a fresh node
@@ -203,10 +205,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 14 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 17 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `peer`, and `connect`), placed at
-top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
+`script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`, `peer`, and
+`connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
 which overrides global settings. Omitted settings use built-in defaults.
 
@@ -214,7 +216,16 @@ The loader accepts bare keys, single-line quoted strings, single-line and
 multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
-for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer.
+for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer
+for `metrics` and `rpc`. Set `no-asmap = false` in a section to restore the embedded
+ASMap (the TOML equivalent of `--embedded-asmap`) when a global setting specifies
+`asmap` or `no-asmap = true`.
+
+For `proxy` and `onion`, use a quoted `<ip>:<port>` or `localhost:<port>` string
+(`localhost:<port>` resolves to `127.0.0.1:<port>` without a DNS lookup; bare ports,
+port `0`, and unspecified IPs are rejected). `onlynet` takes a non-empty array of
+distinct `ipv4`, `ipv6`, and/or `onion` strings; the active network section's
+`onlynet` replaces the global list, and CLI `--onlynet` replaces the configured set.
 
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every

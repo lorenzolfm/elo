@@ -193,6 +193,9 @@ pub struct Section {
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
+    pub proxy: Option<Spanned<std::net::SocketAddr>>,
+    pub onion: Option<Spanned<std::net::SocketAddr>>,
+    pub onlynet: Option<Spanned<crate::net::AllowedNetworks>>,
     pub peers: Option<Spanned<PeerConfig>>,
 }
 
@@ -226,6 +229,12 @@ pub enum ConfigErrorKind {
         key: &'static str,
         value: String,
     },
+    InvalidProxyAddress {
+        key: &'static str,
+        value: String,
+    },
+    InvalidOnlyNet(String),
+    DuplicateOnlyNet(&'static str),
     InvalidPeer {
         key: &'static str,
         value: String,
@@ -236,9 +245,11 @@ pub enum ConfigErrorKind {
     },
     TooManyPeers(&'static str),
     MissingRegtestPeer,
+    NoReachableNetwork,
     PeerNetworkDisabled {
         key: &'static str,
         peer: String,
+        onlynet: &'static str,
     },
     OnionPeerRequiresProxy {
         key: &'static str,
@@ -301,6 +312,19 @@ impl std::fmt::Display for ConfigError {
                 "invalid address '{}' for '{key}' (expected <port> or <ip>:<port>)",
                 value.escape_debug()
             ),
+            ConfigErrorKind::InvalidProxyAddress { key, value } => write!(
+                f,
+                "invalid proxy address '{}' for '{key}' (expected <ip>:<port> or localhost:<port>)",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::InvalidOnlyNet(value) => write!(
+                f,
+                "invalid network '{}' for 'onlynet' (expected ipv4, ipv6, or onion)",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::DuplicateOnlyNet(value) => {
+                write!(f, "duplicate network '{value}' for 'onlynet'")
+            }
             ConfigErrorKind::InvalidPeer { key, value } => write!(
                 f,
                 "invalid peer '{}' for '{key}' (expected IPv4, [IPv6], or hostname with optional :port)",
@@ -318,12 +342,15 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
             ),
-            ConfigErrorKind::PeerNetworkDisabled { key, peer } => {
-                write!(f, "peer '{peer}' for '{key}' is disallowed by '--onlynet'")
+            ConfigErrorKind::NoReachableNetwork => {
+                write!(f, "'onlynet' with only 'onion' requires 'proxy' or 'onion'")
+            }
+            ConfigErrorKind::PeerNetworkDisabled { key, peer, onlynet } => {
+                write!(f, "peer '{peer}' for '{key}' is disallowed by '{onlynet}'")
             }
             ConfigErrorKind::OnionPeerRequiresProxy { key, peer } => write!(
                 f,
-                "onion peer '{peer}' for '{key}' requires '--proxy' or '--onion'"
+                "onion peer '{peer}' for '{key}' requires 'proxy' or 'onion'"
             ),
             ConfigErrorKind::InvalidBytes { key, value } => write!(
                 f,
@@ -435,7 +462,8 @@ enum TomlValue {
     String(String),
     Bool(bool),
     Integer(String),
-    Array(Vec<Spanned<PeerEndpoint>>),
+    Peers(Vec<Spanned<PeerEndpoint>>),
+    OnlyNet(crate::net::AllowedNetworks),
 }
 
 impl Config {
@@ -501,25 +529,41 @@ impl Config {
             }
             let value_text = trim_toml_ws(raw_value);
             let value = if let Some(after_open) = value_text.strip_prefix('[') {
-                let peer_key = match key {
-                    "peer" => Some("peer"),
-                    "connect" => Some("connect"),
-                    _ => None,
-                };
-                let mut items = Vec::new();
-                parse_string_array(after_open, line_number, &mut lines, |item, line| {
-                    if let Some(key) = peer_key {
-                        if items.len() == crate::peer_manager::MANUAL_PEERS_MAX {
-                            return Err(ConfigErrorKind::TooManyPeers(key));
+                if key == "onlynet" {
+                    let mut allowed = crate::net::AllowedNetworks::NONE;
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        let Some((name, enabled)) = onlynet_entry(&mut allowed, &item) else {
+                            return Err(ConfigErrorKind::InvalidOnlyNet(item));
+                        };
+                        if *enabled {
+                            return Err(ConfigErrorKind::DuplicateOnlyNet(name));
                         }
-                        let endpoint = PeerEndpoint::parse(&item)
-                            .ok_or(ConfigErrorKind::InvalidPeer { key, value: item })?;
-                        items.push(Spanned::new(endpoint, line));
-                    }
-                    Ok(())
-                })
-                .map_err(|(err_line, kind)| error(path, err_line, kind))?;
-                TomlValue::Array(items)
+                        *enabled = true;
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::OnlyNet(allowed)
+                } else {
+                    let peer_key = match key {
+                        "peer" => Some("peer"),
+                        "connect" => Some("connect"),
+                        _ => None,
+                    };
+                    let mut items = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, line| {
+                        if let Some(key) = peer_key {
+                            if items.len() == crate::peer_manager::MANUAL_PEERS_MAX {
+                                return Err(ConfigErrorKind::TooManyPeers(key));
+                            }
+                            let endpoint = PeerEndpoint::parse(&item)
+                                .ok_or(ConfigErrorKind::InvalidPeer { key, value: item })?;
+                            items.push(Spanned::new(endpoint, line));
+                        }
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::Peers(items)
+                }
             } else {
                 parse_toml_value(value_text)
                     .ok_or_else(|| error(path, line_number, ConfigErrorKind::Syntax))?
@@ -576,6 +620,9 @@ impl Config {
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
+            proxy: specific.proxy.or(self.global.proxy),
+            onion: specific.onion.or(self.global.onion),
+            onlynet: specific.onlynet.or(self.global.onlynet),
             peers: specific.peers.clone().or_else(|| self.global.peers.clone()),
         }
     }
@@ -747,6 +794,16 @@ fn parse_toml_uint(token: &str) -> Option<String> {
     Some(digits)
 }
 
+fn expect_string(key: &'static str, value: TomlValue) -> Result<String, ConfigErrorKind> {
+    match value {
+        TomlValue::String(text) => Ok(text),
+        _ => Err(ConfigErrorKind::InvalidType {
+            key,
+            expected: "string",
+        }),
+    }
+}
+
 fn expect_path(key: &'static str, value: TomlValue) -> Result<String, ConfigErrorKind> {
     match value {
         TomlValue::String(text) if text.is_empty() => Err(ConfigErrorKind::EmptyPath(key)),
@@ -784,11 +841,38 @@ fn expect_string_or_integer(
 ) -> Result<String, ConfigErrorKind> {
     match value {
         TomlValue::String(text) | TomlValue::Integer(text) => Ok(text),
-        TomlValue::Bool(_) | TomlValue::Array(_) => Err(ConfigErrorKind::InvalidType {
-            key,
-            expected: "string or integer",
-        }),
+        TomlValue::Bool(_) | TomlValue::Peers(_) | TomlValue::OnlyNet(_) => {
+            Err(ConfigErrorKind::InvalidType {
+                key,
+                expected: "string or integer",
+            })
+        }
     }
+}
+
+fn set_onlynet(
+    section: &mut Section,
+    value: TomlValue,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
+    let TomlValue::OnlyNet(networks) = value else {
+        return Err(ConfigErrorKind::InvalidType {
+            key: "onlynet",
+            expected: "array of strings",
+        });
+    };
+    if section.onlynet.is_some() {
+        return Err(ConfigErrorKind::DuplicateKey("onlynet"));
+    }
+    if networks == crate::net::AllowedNetworks::NONE {
+        return Err(ConfigErrorKind::InvalidType {
+            key: "onlynet",
+            expected: "non-empty array of strings",
+        });
+    }
+    assert!(networks.ipv4 || networks.ipv6 || networks.onion);
+    section.onlynet = Some(Spanned::new(networks, line));
+    Ok(())
 }
 
 fn set_peers(
@@ -798,7 +882,7 @@ fn set_peers(
     line: usize,
 ) -> Result<(), ConfigErrorKind> {
     let key = kind.key();
-    let TomlValue::Array(entries) = value else {
+    let TomlValue::Peers(entries) = value else {
         return Err(ConfigErrorKind::InvalidType {
             key,
             expected: "array of strings",
@@ -822,6 +906,30 @@ fn set_peers(
     Ok(())
 }
 
+pub fn onlynet_entry<'a>(
+    networks: &'a mut crate::net::AllowedNetworks,
+    text: &str,
+) -> Option<(&'static str, &'a mut bool)> {
+    match text {
+        "ipv4" => Some(("ipv4", &mut networks.ipv4)),
+        "ipv6" => Some(("ipv6", &mut networks.ipv6)),
+        "onion" => Some(("onion", &mut networks.onion)),
+        _ => None,
+    }
+}
+
+fn localhost_address(text: &str) -> Option<std::net::SocketAddr> {
+    let (host, port) = text.split_once(':')?;
+    if !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let port = port.parse().ok()?;
+    Some(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        port,
+    )))
+}
+
 pub fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
     if let Ok(port) = text.parse() {
         return Some(std::net::SocketAddr::from((
@@ -829,16 +937,25 @@ pub fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
             port,
         )));
     }
-    if let Some((host, port)) = text.split_once(':')
-        && host.eq_ignore_ascii_case("localhost")
-    {
-        let port = port.parse().ok()?;
-        return Some(std::net::SocketAddr::from((
-            std::net::Ipv4Addr::LOCALHOST,
-            port,
-        )));
+    localhost_address(text).or_else(|| text.parse().ok())
+}
+
+pub fn proxy_address(text: &str) -> Option<std::net::SocketAddr> {
+    let address = localhost_address(text).or_else(|| text.parse().ok())?;
+    if address.port() == 0 || address.ip().to_canonical().is_unspecified() {
+        return None;
     }
-    text.parse().ok()
+    assert_ne!(address.port(), 0);
+    assert!(!address.ip().to_canonical().is_unspecified());
+    Some(address)
+}
+
+fn expect_proxy_address(
+    key: &'static str,
+    value: TomlValue,
+) -> Result<std::net::SocketAddr, ConfigErrorKind> {
+    let value = expect_string(key, value)?;
+    proxy_address(&value).ok_or(ConfigErrorKind::InvalidProxyAddress { key, value })
 }
 
 fn expect_address(
@@ -961,6 +1078,15 @@ fn apply_key(
                 }
             }
         }
+        "proxy" => {
+            let address = expect_proxy_address("proxy", value)?;
+            set_once(&mut section.proxy, "proxy", address, line)
+        }
+        "onion" => {
+            let address = expect_proxy_address("onion", value)?;
+            set_once(&mut section.onion, "onion", address, line)
+        }
+        "onlynet" => set_onlynet(section, value, line),
         "peer" => set_peers(section, PeerKind::Peer, value, line),
         "connect" => set_peers(section, PeerKind::Connect, value, line),
         _ => Err(ConfigErrorKind::UnknownKey(key.to_owned())),
@@ -988,6 +1114,9 @@ pub(crate) mod fuzz {
             v1,
             script_threads,
             asmap,
+            proxy,
+            onion,
+            onlynet,
             peers,
         } = section;
         if let Some(datadir) = datadir {
@@ -1030,6 +1159,20 @@ pub(crate) mod fuzz {
             if let super::AsmapConfig::File(path) = &asmap.value {
                 assert_path(path);
             }
+        }
+        if let Some(proxy) = proxy {
+            assert!(proxy.line.get() <= line_count);
+            assert_ne!(proxy.value.port(), 0);
+            assert!(!proxy.value.ip().to_canonical().is_unspecified());
+        }
+        if let Some(onion) = onion {
+            assert!(onion.line.get() <= line_count);
+            assert_ne!(onion.value.port(), 0);
+            assert!(!onion.value.ip().to_canonical().is_unspecified());
+        }
+        if let Some(onlynet) = onlynet {
+            assert!(onlynet.line.get() <= line_count);
+            assert!(onlynet.value.ipv4 || onlynet.value.ipv6 || onlynet.value.onion);
         }
         if let Some(peers) = peers {
             assert!(peers.line.get() <= line_count);
@@ -1091,6 +1234,18 @@ pub(crate) mod fuzz {
             left.asmap.as_ref().map(|entry| &entry.value),
             right.asmap.as_ref().map(|entry| &entry.value)
         );
+        assert_eq!(
+            left.proxy.map(|entry| entry.value),
+            right.proxy.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.onion.map(|entry| entry.value),
+            right.onion.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.onlynet.map(|entry| entry.value),
+            right.onlynet.map(|entry| entry.value)
+        );
         let values = |section: &super::Section| {
             section.peers.as_ref().map(|peers| {
                 (
@@ -1143,6 +1298,26 @@ pub(crate) mod fuzz {
         assert!(out.ends_with('"'));
     }
 
+    fn push_onlynet_array(out: &mut String, onlynet: crate::net::AllowedNetworks) {
+        assert!(onlynet.ipv4 || onlynet.ipv6 || onlynet.onion);
+        out.push_str("onlynet = [");
+        let mut first = true;
+        for (enabled, name) in [
+            (onlynet.ipv4, "\"ipv4\""),
+            (onlynet.ipv6, "\"ipv6\""),
+            (onlynet.onion, "\"onion\""),
+        ] {
+            if enabled {
+                if !first {
+                    out.push_str(", ");
+                }
+                out.push_str(name);
+                first = false;
+            }
+        }
+        out.push_str("]\n");
+    }
+
     fn push_string_array(out: &mut String, peers: &super::PeerConfig) {
         let entries = &peers.entries;
         assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
@@ -1187,6 +1362,9 @@ pub(crate) mod fuzz {
             v1,
             script_threads,
             asmap,
+            proxy,
+            onion,
+            onlynet,
             peers,
         } = section;
         if let Some(datadir) = datadir {
@@ -1254,6 +1432,19 @@ pub(crate) mod fuzz {
             Some(super::AsmapConfig::Disabled) => out.push_str("no-asmap = true\n"),
             Some(super::AsmapConfig::Embedded) => out.push_str("no-asmap = false\n"),
             None => {}
+        }
+        if let Some(proxy) = proxy {
+            out.push_str("proxy = ");
+            push_escaped_string(out, &proxy.value.to_string());
+            out.push('\n');
+        }
+        if let Some(onion) = onion {
+            out.push_str("onion = ");
+            push_escaped_string(out, &onion.value.to_string());
+            out.push('\n');
+        }
+        if let Some(onlynet) = onlynet {
+            push_onlynet_array(out, onlynet.value);
         }
         if let Some(peers) = peers {
             push_string_array(out, &peers.value);
@@ -1350,6 +1541,9 @@ pub(crate) mod fuzz {
                             .clone()
                             .or_else(|| config.global.asmap.clone())
                     );
+                    assert_eq!(resolved.proxy, specific.proxy.or(config.global.proxy));
+                    assert_eq!(resolved.onion, specific.onion.or(config.global.onion));
+                    assert_eq!(resolved.onlynet, specific.onlynet.or(config.global.onlynet));
                     assert_eq!(
                         resolved.peers,
                         specific
@@ -2128,6 +2322,256 @@ connect = [ # comment after open
             render(9, ConfigErrorKind::RpcCookieRequiresRpc),
             "/etc/elo/elo.toml:9: 'rpc-cookie' requires 'rpc'"
         );
+        assert_eq!(
+            render(
+                10,
+                ConfigErrorKind::InvalidProxyAddress {
+                    key: "proxy",
+                    value: "0.0.0.0:9050".to_owned(),
+                }
+            ),
+            "/etc/elo/elo.toml:10: invalid proxy address '0.0.0.0:9050' for 'proxy' (expected <ip>:<port> or localhost:<port>)"
+        );
+        assert_eq!(
+            render(11, ConfigErrorKind::InvalidOnlyNet("i2p".to_owned())),
+            "/etc/elo/elo.toml:11: invalid network 'i2p' for 'onlynet' (expected ipv4, ipv6, or onion)"
+        );
+        assert_eq!(
+            render(13, ConfigErrorKind::NoReachableNetwork),
+            "/etc/elo/elo.toml:13: 'onlynet' with only 'onion' requires 'proxy' or 'onion'"
+        );
+        assert_eq!(
+            render(12, ConfigErrorKind::DuplicateOnlyNet("onion")),
+            "/etc/elo/elo.toml:12: duplicate network 'onion' for 'onlynet'"
+        );
+    }
+
+    #[test]
+    fn parses_proxy_onion_and_onlynet_globally_and_per_network() {
+        assert_eq!(
+            super::proxy_address("127.0.0.1:9050"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            super::proxy_address("[::1]:9050"),
+            Some(std::net::SocketAddr::from((
+                std::net::Ipv6Addr::LOCALHOST,
+                9050
+            )))
+        );
+        assert_eq!(
+            super::proxy_address("localhost:9050"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9050)))
+        );
+        assert_eq!(
+            super::proxy_address("LocalHost:9150"),
+            Some(std::net::SocketAddr::from(([127, 0, 0, 1], 9150)))
+        );
+        for invalid in [
+            "9050",
+            "localhost",
+            "localhost:0",
+            "localhost:65536",
+            "127.0.0.1:0",
+            "0.0.0.0:9050",
+            "[::]:9050",
+            "[::ffff:0.0.0.0]:9050",
+            "example.com:9050",
+        ] {
+            assert_eq!(super::proxy_address(invalid), None, "input={invalid:?}");
+        }
+
+        let toml = "\
+proxy = \"localhost:9050\"
+onion = \"127.0.0.1:9150\"
+onlynet = [\"ipv4\", \"ipv6\"]
+
+[main]
+proxy = \"LOCALHOST:9051\"
+onlynet = [
+  # tor only on mainnet
+  \"onion\",
+]
+
+[testnet4]
+onion = \"[::1]:9151\"
+onlynet = [\"ipv4\", \"ipv6\", \"onion\"]
+
+[signet]
+proxy = \"127.0.0.1:9250\"
+
+[regtest]
+onlynet = [\"ipv4\"]
+";
+        let config = parse(toml).unwrap();
+
+        let main = config.for_network(Network::Mainnet);
+        assert_eq!(
+            main.proxy,
+            Some(Spanned::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9051)),
+                6
+            ))
+        );
+        assert_eq!(
+            main.onion,
+            Some(Spanned::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9150)),
+                2
+            ))
+        );
+        assert_eq!(
+            main.onlynet,
+            Some(Spanned::new(
+                crate::net::AllowedNetworks {
+                    ipv4: false,
+                    ipv6: false,
+                    onion: true,
+                },
+                7
+            ))
+        );
+
+        let t4 = config.for_network(Network::Testnet4);
+        assert_eq!(
+            t4.proxy,
+            Some(Spanned::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9050)),
+                1
+            ))
+        );
+        assert_eq!(
+            t4.onion,
+            Some(Spanned::new(
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9151)),
+                13
+            ))
+        );
+        assert_eq!(
+            t4.onlynet,
+            Some(Spanned::new(crate::net::AllowedNetworks::ALL, 14))
+        );
+
+        let signet = config.for_network(Network::Signet);
+        assert_eq!(
+            signet.proxy,
+            Some(Spanned::new(
+                std::net::SocketAddr::from(([127, 0, 0, 1], 9250)),
+                17
+            ))
+        );
+        assert_eq!(
+            signet.onlynet,
+            Some(Spanned::new(
+                crate::net::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: true,
+                    onion: false,
+                },
+                3
+            ))
+        );
+
+        let regtest = config.for_network(Network::Regtest);
+        assert_eq!(
+            regtest.onlynet,
+            Some(Spanned::new(
+                crate::net::AllowedNetworks {
+                    ipv4: true,
+                    ipv6: false,
+                    onion: false,
+                },
+                20
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_proxy_onion_and_onlynet_config_values() {
+        for key in ["proxy", "onion"] {
+            let err = parse(&format!("{key} = 9050\n")).unwrap_err();
+            assert_eq!(err.line, Some(1));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::InvalidType {
+                    key,
+                    expected: "string",
+                }
+            );
+
+            let err = parse(&format!("{key} = [\"127.0.0.1:9050\"]\n")).unwrap_err();
+            assert_eq!(err.line, Some(1));
+            assert_eq!(
+                err.kind,
+                ConfigErrorKind::InvalidType {
+                    key,
+                    expected: "string",
+                }
+            );
+
+            for bad in [
+                "9050",
+                "127.0.0.1:0",
+                "localhost:0",
+                "0.0.0.0:9050",
+                "[::]:9050",
+            ] {
+                let err = parse(&format!("{key} = \"{bad}\"\n")).unwrap_err();
+                assert_eq!(err.line, Some(1));
+                assert_eq!(
+                    err.kind,
+                    ConfigErrorKind::InvalidProxyAddress {
+                        key,
+                        value: bad.to_owned(),
+                    }
+                );
+            }
+
+            let err = parse(&format!(
+                "{key} = \"127.0.0.1:9050\"\n{key} = \"127.0.0.1:9051\"\n"
+            ))
+            .unwrap_err();
+            assert_eq!(err.line, Some(2));
+            assert_eq!(err.kind, ConfigErrorKind::DuplicateKey(key));
+        }
+
+        let err = parse("onlynet = \"onion\"\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "onlynet",
+                expected: "array of strings",
+            }
+        );
+
+        let err = parse("onlynet = []\n").unwrap_err();
+        assert_eq!(err.line, Some(1));
+        assert_eq!(
+            err.kind,
+            ConfigErrorKind::InvalidType {
+                key: "onlynet",
+                expected: "non-empty array of strings",
+            }
+        );
+
+        let err = parse("onlynet = [\"ipv4\"]\nonlynet = [\"onion\"]\n").unwrap_err();
+        assert_eq!(err.line, Some(2));
+        assert_eq!(err.kind, ConfigErrorKind::DuplicateKey("onlynet"));
+
+        let err = parse("onlynet = [\n  \"ipv4\",\n  \"i2p\",\n]\n").unwrap_err();
+        assert_eq!(err.line, Some(3));
+        assert_eq!(err.kind, ConfigErrorKind::InvalidOnlyNet("i2p".to_owned()));
+
+        for (net, input) in [
+            ("ipv4", "onlynet = [\n  \"ipv4\",\n  \"ipv4\",\n]\n"),
+            ("ipv6", "onlynet = [\n  \"ipv6\",\n  \"ipv6\",\n]\n"),
+            ("onion", "onlynet = [\n  \"onion\",\n  \"onion\",\n]\n"),
+        ] {
+            let err = parse(input).unwrap_err();
+            assert_eq!(err.line, Some(3));
+            assert_eq!(err.kind, ConfigErrorKind::DuplicateOnlyNet(net));
+        }
     }
 
     #[cfg(fuzzing)]
@@ -2147,5 +2591,13 @@ connect = [ # comment after open
             }
         }
         assert!(count > 0);
+    }
+
+    #[cfg(fuzzing)]
+    #[test]
+    fn fuzz_round_trips_proxy_onion_and_onlynet() {
+        super::fuzz::config_toml(
+            b"proxy = \"localhost:9050\"\nonion = \"[::1]:9150\"\nonlynet = [\"ipv4\", \"onion\"]\n[main]\nproxy = \"127.0.0.1:9051\"\nonlynet = [\"onion\"]\n",
+        );
     }
 }

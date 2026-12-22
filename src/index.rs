@@ -256,10 +256,6 @@ impl StoredTransaction {
     pub fn block_hash_display(&self) -> impl std::fmt::Display {
         crate::chain::hash_display(self.block_hash)
     }
-
-    pub fn txid_display(&self) -> impl std::fmt::Display {
-        crate::chain::hash_display(self.txid)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1935,7 +1931,8 @@ pub(crate) fn open_consumers_with_heights(
 }
 
 impl IndexRunner {
-    pub async fn open_handle(
+    #[cfg(test)]
+    pub(crate) async fn open_handle(
         chain: crate::chain::ChainHandle,
         config: IndexConfig,
     ) -> Result<IndexRunner, IndexError> {
@@ -1976,7 +1973,8 @@ impl IndexRunner {
         }
     }
 
-    pub async fn with_block_filter_handle(
+    #[cfg(test)]
+    pub(crate) async fn with_block_filter_handle(
         chain: crate::chain::ChainHandle,
     ) -> Result<IndexRunner, IndexError> {
         IndexRunner::open_handle(
@@ -3957,11 +3955,8 @@ mod tests {
             crate::chain::hash_display(network.genesis().hash()).to_string()
         );
         assert_eq!(
-            genesis_stored.txid_display().to_string(),
-            crate::chain::hash_display(bitcoin_hashes::sha256d::Hash::from_byte_array(
-                genesis_txid
-            ))
-            .to_string()
+            genesis_stored.txid,
+            bitcoin_hashes::sha256d::Hash::from_byte_array(genesis_txid)
         );
         let raw_genesis = network.genesis_block_bytes();
         let (gen_off, gen_len) = crate::txindex::tx_spans_from_raw_block(&raw_genesis).unwrap()[0];

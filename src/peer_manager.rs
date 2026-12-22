@@ -1,4 +1,4 @@
-pub use crate::addr_relay::{AddrError, AddrFormat};
+pub use crate::addr_relay::AddrFormat;
 pub use crate::p2p_bounds::PeerId;
 
 pub const OUTBOUND_FULL_MAX: usize = 8;
