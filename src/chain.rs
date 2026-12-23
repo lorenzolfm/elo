@@ -13100,6 +13100,20 @@ mod tests {
             .disk()
             .durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
         assert!(plan_before_corrupt.read_raw().is_ok());
+        let (raw, spent) = plan_before_corrupt.read_raw_and_spent().unwrap();
+        assert_eq!(Ok(raw), plan_before_corrupt.read_raw());
+        assert!(spent.is_empty());
+        for file in [
+            crate::storage::FileId::BlockSegment(0),
+            crate::storage::FileId::UndoSegment(0),
+        ] {
+            shared.disk().durable_bytes_mut(file)[0] ^= 0xff;
+            assert_eq!(
+                plan_before_corrupt.read_raw_and_spent().unwrap_err(),
+                super::ReadStoredBlockError::ReadFailed
+            );
+            shared.disk().durable_bytes_mut(file)[0] ^= 0xff;
+        }
         let mismatched_header_plan = super::BlockReadPlan {
             info: chain.header_info(genesis.hash()).unwrap(),
             source: plan_before_corrupt.source,
@@ -13107,6 +13121,10 @@ mod tests {
         assert_eq!(
             mismatched_header_plan.read_raw(),
             Err(super::ReadStoredBlockError::ReadFailed)
+        );
+        assert_eq!(
+            mismatched_header_plan.read_raw_and_spent().unwrap_err(),
+            super::ReadStoredBlockError::ReadFailed
         );
     }
 

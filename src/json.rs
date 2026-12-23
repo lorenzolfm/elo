@@ -349,9 +349,7 @@ impl Value {
         {
             String::from(trim_fraction(&format!("{value:.decimals$}")))
         } else {
-            let sign = if exponent < 0 { '-' } else { '+' };
-            let magnitude = exponent.unsigned_abs();
-            format!("{}e{sign}{magnitude:02}", trim_fraction(mantissa))
+            format!("{}e{exponent:+03}", trim_fraction(mantissa))
         };
         Value::Number(Number(text))
     }

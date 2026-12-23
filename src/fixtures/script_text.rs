@@ -1,6 +1,6 @@
 use crate::chainparams::Network;
 
-pub(crate) const SCRIPT_PUBKEYS: [(Network, &str); 60] = [
+pub(crate) const SCRIPT_PUBKEYS: [(Network, &str); 62] = [
     (
         Network::Mainnet,
         r##"{"asm":"","desc":"raw()#58lrscpx","hex":"","type":"nonstandard"}"##,
@@ -112,6 +112,14 @@ pub(crate) const SCRIPT_PUBKEYS: [(Network, &str); 60] = [
     (
         Network::Mainnet,
         r##"{"asm":"2 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 1 OP_CHECKMULTISIG","desc":"raw(52210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae)#5ltdfpgv","hex":"52210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae","type":"nonstandard"}"##,
+    ),
+    (
+        Network::Mainnet,
+        r##"{"asm":"1 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 2 OP_CHECKMULTISIG","desc":"raw(51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179852ae)#5phmyqrl","hex":"51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179852ae","type":"nonstandard"}"##,
+    ),
+    (
+        Network::Mainnet,
+        r##"{"asm":"1 0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798 1 1 OP_CHECKMULTISIG","desc":"raw(51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817985151ae)#jp4axkkm","hex":"51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817985151ae","type":"nonstandard"}"##,
     ),
     (
         Network::Mainnet,
