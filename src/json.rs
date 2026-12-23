@@ -2,6 +2,12 @@ use std::fmt::Write;
 
 pub(crate) const DEPTH_MAX: usize = 512;
 
+const FLOAT_MANTISSA_DECIMALS: usize = 15;
+
+const FLOAT_FIXED_EXPONENT_MIN: i32 = -4;
+
+const FLOAT_FIXED_EXPONENT_MAX: i32 = 15;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Number(String);
 
@@ -106,6 +112,14 @@ impl Encoded {
     pub(crate) fn write_to(&self, out: &mut Writer) -> std::fmt::Result {
         assert!(!self.0.is_empty());
         out.write_str(&self.0)
+    }
+}
+
+fn trim_fraction(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
     }
 }
 
@@ -325,7 +339,21 @@ impl Value {
 
     pub(crate) fn float(value: f64) -> Value {
         assert!(value.is_finite(), "{value}");
-        Value::Number(Number(value.to_string()))
+        let scientific = format!("{value:.FLOAT_MANTISSA_DECIMALS$e}");
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("scientific notation has an exponent");
+        let exponent: i32 = exponent.parse().expect("a float exponent fits in i32");
+        let text = if exponent >= FLOAT_FIXED_EXPONENT_MIN
+            && let Ok(decimals) = usize::try_from(FLOAT_FIXED_EXPONENT_MAX - exponent)
+        {
+            String::from(trim_fraction(&format!("{value:.decimals$}")))
+        } else {
+            let sign = if exponent < 0 { '-' } else { '+' };
+            let magnitude = exponent.unsigned_abs();
+            format!("{}e{sign}{magnitude:02}", trim_fraction(mantissa))
+        };
+        Value::Number(Number(text))
     }
 
     pub(crate) fn btc_amount(satoshis: i64) -> Value {
@@ -976,6 +1004,29 @@ mod tests {
             "{\"a\":-5,\"b\":42,\"c\":1.5,\"d\":false,\"e\":null,\"f\":[1,\"x\"]}"
         );
         assert_eq!(super::parse(serialized.as_bytes()), Ok(object));
+    }
+
+    #[test]
+    fn floats_have_16_significant_digits_and_an_exponent_outside_the_fixed_range() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (1.0, "1"),
+            (-1.5, "-1.5"),
+            (100.0, "100"),
+            (0.1 + 0.2, "0.3"),
+            (2.0 / 3.0, "0.6666666666666666"),
+            (4.656542373906925e-10, "4.656542373906925e-10"),
+            (0.0001, "0.0001"),
+            (0.000_123_456_789, "0.000123456789"),
+            (0.000_01, "1e-05"),
+            (126_411_437_451_912.23, "126411437451912.2"),
+            (1_234_567_890_123_456.0, "1234567890123456"),
+            (9_999_999_999_999_998.0, "9999999999999998"),
+            (1e16, "1e+16"),
+            (1.5e100, "1.5e+100"),
+        ] {
+            assert_eq!(super::Value::float(value).to_json(), expected);
+        }
     }
 
     #[test]

@@ -9380,7 +9380,7 @@ mod tests {
                 r#""nonce":1,"#,
                 r#""bits":"207fffff","#,
                 r#""target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","#,
-                r#""difficulty":0.00000000046565423739069247,"#,
+                r#""difficulty":4.656542373906925e-10,"#,
                 r#""chainwork":"0000000000000000000000000000000000000000000000000000000000000000","#,
                 r#""nTx":3,"#,
                 r#""previousblockhash":"4a7b08332755aa5955c301b9b2c3b562cc4fc92d5cb5bca51fd0cdea010a05bf","#,
