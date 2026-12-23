@@ -842,7 +842,26 @@ impl CorruptReason {
     const fn recovery(self) -> &'static str {
         match self {
             CorruptReason::GenesisMismatch => "check network and datadir",
-            _ => "restore from backup or resync in a fresh data directory",
+            CorruptReason::Superblock
+            | CorruptReason::HeaderSector
+            | CorruptReason::HeadersTruncated
+            | CorruptReason::ReorgStaging
+            | CorruptReason::TipMismatch
+            | CorruptReason::BlockMetaSector
+            | CorruptReason::BlockMetaTruncated
+            | CorruptReason::FilterMetaSector
+            | CorruptReason::FilterMetaTruncated
+            | CorruptReason::TxposMetaSector
+            | CorruptReason::TxposMetaTruncated
+            | CorruptReason::TxposDirSector
+            | CorruptReason::TxposDirTruncated
+            | CorruptReason::TxposDataSector
+            | CorruptReason::TxposDataTruncated
+            | CorruptReason::TxidMetaSector
+            | CorruptReason::TxidMetaTruncated
+            | CorruptReason::TxidGrid
+            | CorruptReason::UtxoGrid
+            | CorruptReason::BlockData => "restore from backup or resync in a fresh data directory",
         }
     }
 }
@@ -21041,11 +21060,12 @@ mod tests {
 
     #[test]
     fn open_errors_fit_in_the_exit_event_with_a_100_byte_datadir() {
+        const ELOOP: i32 = 40;
         let network_dir = format!("/{}", "d".repeat(99));
         let longest_io = super::StorageError::Io {
             file: super::FileId::FilterSegment(u32::MAX),
             operation: super::Operation::CreateDir,
-            kind: std::io::ErrorKind::ReadOnlyFilesystem,
+            kind: std::io::Error::from_raw_os_error(ELOOP).kind(),
             os_code: Some(i32::MIN),
         };
         let errors = CORRUPT_REASONS
