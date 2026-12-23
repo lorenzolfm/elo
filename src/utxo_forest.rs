@@ -3802,6 +3802,30 @@ fn read_verified_table_index<G: GridReader>(
     Ok(index)
 }
 
+fn check_release_block(
+    free_set: &crate::grid::FreeSet,
+    free_set_pointers: &[crate::grid::BlockPointer],
+    is_releasable: fn(&crate::grid::FreeSet, crate::grid::BlockAddress) -> bool,
+    seen_addresses: &mut std::collections::BTreeSet<crate::grid::BlockAddress>,
+    address: crate::grid::BlockAddress,
+) -> Result<(), ForestError> {
+    if !is_releasable(free_set, address) {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::ManifestUnallocatedBlock,
+        ));
+    }
+    if free_set_pointers
+        .iter()
+        .any(|pointer| pointer.address == address)
+        || !seen_addresses.insert(address)
+    {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::ManifestDuplicateBlock,
+        ));
+    }
+    Ok(())
+}
+
 fn load_manifest_from_grid<G: GridReader>(
     grid: &G,
 ) -> Result<(LevelManifest, Vec<crate::grid::BlockPointer>), ForestError> {
@@ -4794,22 +4818,13 @@ impl<S: crate::storage::Storage> CoinForest<S> {
         }
         let mut release_unique = std::collections::BTreeSet::new();
         for &address in &release_addresses {
-            if !self.grid.free_set().is_committed(address) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestUnallocatedBlock,
-                ));
-            }
-            if self
-                .grid
-                .free_set_pointers()
-                .iter()
-                .any(|pointer| pointer.address == address)
-                || !release_unique.insert(address)
-            {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestDuplicateBlock,
-                ));
-            }
+            check_release_block(
+                self.grid.free_set(),
+                self.grid.free_set_pointers(),
+                crate::grid::FreeSet::is_committed,
+                &mut release_unique,
+                address,
+            )?;
         }
 
         let input_tables_count = source_slice.len() + consumed_dest_slice.len();
@@ -6610,6 +6625,36 @@ impl StreamingTableWriter {
     }
 }
 
+#[derive(Default)]
+struct SplitCursor {
+    dest_count: usize,
+    entry_count: usize,
+    source_bytes: u64,
+    dest_bytes: u64,
+}
+
+impl SplitCursor {
+    fn try_accept_dest(
+        &mut self,
+        dest_table_bytes: u64,
+        seen_entries: usize,
+        seen_bytes: u64,
+        compaction_bytes_max: u64,
+    ) -> bool {
+        assert!(seen_entries >= self.entry_count);
+        assert!(seen_bytes >= self.source_bytes);
+        let dest_bytes = self.dest_bytes.saturating_add(dest_table_bytes);
+        if self.dest_count > 0 && seen_bytes.saturating_add(dest_bytes) > compaction_bytes_max {
+            return false;
+        }
+        self.dest_count += 1;
+        self.entry_count = seen_entries;
+        self.source_bytes = seen_bytes;
+        self.dest_bytes = dest_bytes;
+        true
+    }
+}
+
 fn plan_source_split_streaming<G: GridReader>(
     grid: &G,
     source_table: &PreparedInputTable,
@@ -6622,13 +6667,9 @@ fn plan_source_split_streaming<G: GridReader>(
     assert!(dest_tables_max >= 1);
     let max_dest_tables = dest_slice.len().min(dest_tables_max);
     let mut reader = StreamingTableReader::new(source_table, None);
-    let mut bucket = 0usize;
     let mut seen_entries = 0usize;
     let mut seen_bytes = 0u64;
-    let mut chosen_dest_count = 0usize;
-    let mut chosen_entry_cursor = 0usize;
-    let mut chosen_left_bytes = 0u64;
-    let mut prefix_dest_bytes = 0u64;
+    let mut cursor = SplitCursor::default();
     let mut stopped_early = false;
 
     for _ in 0..source_table.entry_count {
@@ -6636,26 +6677,16 @@ fn plan_source_split_streaming<G: GridReader>(
             break;
         };
         let key = entry.outpoint();
-        while bucket < max_dest_tables && key > dest_slice[bucket].max_key {
-            if bucket == 0 {
-                chosen_dest_count = 1;
-                chosen_entry_cursor = seen_entries;
-                chosen_left_bytes = seen_bytes;
-                prefix_dest_bytes = dest_slice[0].byte_size;
-            } else {
-                let candidate_dest_bytes =
-                    prefix_dest_bytes.saturating_add(dest_slice[bucket].byte_size);
-                if seen_bytes.saturating_add(candidate_dest_bytes) <= compaction_bytes_max {
-                    chosen_dest_count = bucket + 1;
-                    chosen_entry_cursor = seen_entries;
-                    chosen_left_bytes = seen_bytes;
-                    prefix_dest_bytes = candidate_dest_bytes;
-                } else {
-                    stopped_early = true;
-                    break;
-                }
+        while cursor.dest_count < max_dest_tables && key > dest_slice[cursor.dest_count].max_key {
+            if !cursor.try_accept_dest(
+                dest_slice[cursor.dest_count].byte_size,
+                seen_entries,
+                seen_bytes,
+                compaction_bytes_max,
+            ) {
+                stopped_early = true;
+                break;
             }
-            bucket += 1;
         }
         if stopped_early {
             break;
@@ -6666,36 +6697,26 @@ fn plan_source_split_streaming<G: GridReader>(
 
     if !stopped_early {
         reader.verify_exhausted(grid)?;
-        while bucket < max_dest_tables {
-            if bucket == 0 {
-                chosen_dest_count = 1;
-                chosen_entry_cursor = seen_entries;
-                chosen_left_bytes = seen_bytes;
-                prefix_dest_bytes = dest_slice[0].byte_size;
-            } else {
-                let candidate_dest_bytes =
-                    prefix_dest_bytes.saturating_add(dest_slice[bucket].byte_size);
-                if seen_bytes.saturating_add(candidate_dest_bytes) <= compaction_bytes_max {
-                    chosen_dest_count = bucket + 1;
-                    chosen_entry_cursor = seen_entries;
-                    chosen_left_bytes = seen_bytes;
-                    prefix_dest_bytes = candidate_dest_bytes;
-                } else {
-                    break;
-                }
+        while cursor.dest_count < max_dest_tables {
+            if !cursor.try_accept_dest(
+                dest_slice[cursor.dest_count].byte_size,
+                seen_entries,
+                seen_bytes,
+                compaction_bytes_max,
+            ) {
+                break;
             }
-            bucket += 1;
         }
     }
 
-    assert!(chosen_dest_count >= 1);
-    assert!(chosen_dest_count <= max_dest_tables);
-    assert!(chosen_entry_cursor >= 1);
-    assert!(chosen_entry_cursor <= source_table.entry_count);
+    assert!(cursor.dest_count >= 1);
+    assert!(cursor.dest_count <= max_dest_tables);
+    assert!(cursor.entry_count >= 1);
+    assert!(cursor.entry_count <= source_table.entry_count);
     Ok((
-        chosen_dest_count,
-        chosen_entry_cursor,
-        chosen_left_bytes.saturating_add(prefix_dest_bytes),
+        cursor.dest_count,
+        cursor.entry_count,
+        cursor.source_bytes.saturating_add(cursor.dest_bytes),
     ))
 }
 
@@ -7248,22 +7269,13 @@ impl ExternalCoinForest {
             let mut release_unique = std::collections::BTreeSet::new();
             for old_ptr in &self.manifest_blocks {
                 let address = old_ptr.address;
-                if !self.grid.free_set().is_allocated(address) {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::ManifestUnallocatedBlock,
-                    ));
-                }
-                if self
-                    .grid
-                    .free_set_pointers()
-                    .iter()
-                    .any(|pointer| pointer.address == address)
-                    || !release_unique.insert(address)
-                {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::ManifestDuplicateBlock,
-                    ));
-                }
+                check_release_block(
+                    self.grid.free_set(),
+                    self.grid.free_set_pointers(),
+                    crate::grid::FreeSet::is_allocated,
+                    &mut release_unique,
+                    address,
+                )?;
                 release_addresses.push(address);
             }
 
@@ -7388,22 +7400,13 @@ impl ExternalCoinForest {
 
                 for prepared in prepared_sources.iter().chain(prepared_dests.iter()) {
                     for &address in &prepared.release_blocks {
-                        if !self.grid.free_set().is_allocated(address) {
-                            return Err(ForestError::Corrupt(
-                                ForestCorruptReason::ManifestUnallocatedBlock,
-                            ));
-                        }
-                        if self
-                            .grid
-                            .free_set_pointers()
-                            .iter()
-                            .any(|pointer| pointer.address == address)
-                            || !release_unique.insert(address)
-                        {
-                            return Err(ForestError::Corrupt(
-                                ForestCorruptReason::ManifestDuplicateBlock,
-                            ));
-                        }
+                        check_release_block(
+                            self.grid.free_set(),
+                            self.grid.free_set_pointers(),
+                            crate::grid::FreeSet::is_allocated,
+                            &mut release_unique,
+                            address,
+                        )?;
                         release_addresses.push(address);
                     }
                 }
