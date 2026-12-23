@@ -295,6 +295,61 @@ fn spawn_mock_peer(
     (addr, handle)
 }
 
+fn lines(stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stream)) {
+            if sender.send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+fn next_line(log: &std::sync::mpsc::Receiver<String>, found: impl Fn(&str) -> bool) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let line = log.recv_timeout(left).expect("elo logged no such line");
+        if found(&line) {
+            return line;
+        }
+    }
+}
+
+fn is_stopping(line: &str) -> bool {
+    line.contains(" event=stopping ")
+}
+
+fn stop_lines(log: &std::sync::mpsc::Receiver<String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        match log.recv_timeout(std::time::Duration::from_secs(15)) {
+            Ok(line) if is_stopping(&line) || !lines.is_empty() => lines.push(line),
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return lines,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("elo kept stdout open"),
+        }
+    }
+}
+
+fn signal(child: &std::process::Child, name: &str) {
+    let status = std::process::Command::new("kill")
+        .args(["-s", name, &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+fn make_fifo(path: &std::path::Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 fn wait_for_exit(
     child: &mut std::process::Child,
     timeout: std::time::Duration,
@@ -365,10 +420,11 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
             "--connect",
             &peer_addr.to_string(),
         ])
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let log = lines(child.stdout.take().unwrap());
 
     let (cookie, connected) = wait_for_connected_blocks(rpc_addr, &datadir);
     let response = rpc_post(
@@ -384,6 +440,15 @@ fn stop_rpc_during_active_sync_flushes_and_reopens_cleanly() {
     stop_peer.store(true, std::sync::atomic::Ordering::Release);
     peer_thread.join().unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
+    assert_eq!(
+        stop_lines(&log),
+        [
+            "level=info event=stopping reason=rpc phase=index_drain",
+            "level=info event=stopping reason=rpc phase=utxo_flush",
+            "level=info event=stopping reason=rpc phase=peer_cache",
+            "level=info event=stop reason=rpc",
+        ]
+    );
 
     let reopened_blocks = reopen_and_verify_datadir(&datadir);
     assert!(
@@ -418,27 +483,165 @@ fn sigint_during_active_sync_flushes_and_reopens_cleanly() {
             "--connect",
             &peer_addr.to_string(),
         ])
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    let log = lines(child.stdout.take().unwrap());
 
     let (_, connected) = wait_for_connected_blocks(rpc_addr, &datadir);
-    let kill_status = std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(kill_status.success());
+    signal(&child, "INT");
 
     let status = wait_for_exit(&mut child, std::time::Duration::from_secs(15));
     stop_peer.store(true, std::sync::atomic::Ordering::Release);
     peer_thread.join().unwrap();
     assert!(status.success(), "expected clean exit 0, got {status:?}");
+    assert_eq!(
+        stop_lines(&log),
+        [
+            "level=info event=stopping signal=SIGINT phase=index_drain",
+            "level=info event=stopping signal=SIGINT phase=utxo_flush",
+            "level=info event=stopping signal=SIGINT phase=peer_cache",
+            "level=info event=stop signal=SIGINT",
+        ]
+    );
 
     let reopened_blocks = reopen_and_verify_datadir(&datadir);
     assert!(
         reopened_blocks >= connected,
         "expected at least {connected} flushed blocks on reopen, got {reopened_blocks}"
     );
+    let _ = std::fs::remove_dir_all(&datadir);
+}
+
+#[test]
+fn a_signal_during_startup_logs_the_startup_phase_before_the_stop() {
+    let datadir = unique_temp_dir("startup");
+    let asmap = datadir.join("asmap.dat");
+    make_fifo(&asmap);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir)
+        .arg("--asmap")
+        .arg(&asmap)
+        .args(["--blockfilterindex", "regtest"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = lines(child.stdout.take().unwrap());
+
+    let mut pipe = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&asmap)
+        .unwrap();
+    signal(&child, "INT");
+    pipe.write_all(&[0; 3]).unwrap();
+    drop(pipe);
+
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        stop_lines(&log),
+        [
+            "level=info event=stopping signal=SIGINT phase=startup",
+            "level=info event=stop signal=SIGINT",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&datadir);
+}
+
+#[test]
+fn repeat_signals_during_a_blocked_write_are_logged_and_do_not_end_the_shutdown() {
+    let datadir = unique_temp_dir("repeat");
+    let anchors = datadir.join("regtest").join("anchors.dat.tmp");
+    std::fs::create_dir_all(anchors.parent().unwrap()).unwrap();
+    make_fifo(&anchors);
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir)
+        .args(["--no-asmap", "--metrics", "0", "--peer", "127.0.0.1:1"])
+        .arg("regtest")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let log = lines(child.stdout.take().unwrap());
+    next_line(&log, |line| line.contains(" event=metrics "));
+
+    signal(&child, "TERM");
+    for phase in ["utxo_flush", "peer_cache"] {
+        assert_eq!(
+            next_line(&log, is_stopping),
+            format!("level=info event=stopping signal=SIGTERM phase={phase}")
+        );
+    }
+    signal(&child, "INT");
+    assert_eq!(
+        next_line(&log, is_stopping),
+        "level=info event=stopping signal=SIGINT phase=peer_cache"
+    );
+    assert!(child.try_wait().unwrap().is_none());
+
+    drop(std::fs::File::open(&anchors).unwrap());
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(15));
+    assert_eq!(status.code(), Some(1));
+    let exit = next_line(&log, |_| true);
+    assert!(
+        exit.starts_with("level=error event=exit reason=\"anchors: "),
+        "{exit}"
+    );
+    let _ = std::fs::remove_dir_all(&datadir);
+}
+
+#[test]
+fn a_signal_with_a_broken_stdout_flushes_and_logs_the_stop_to_stderr() {
+    const BLOCKS: usize = 3;
+    let datadir = unique_temp_dir("broken-stdout");
+    let rpc_addr = free_loopback_addr();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir)
+        .args(["--no-asmap", "--rpc", &rpc_addr.to_string(), "regtest"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = lines(child.stderr.take().unwrap());
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut read_to = |event: &str| {
+        let mut line = String::new();
+        while !line.contains(event) {
+            line.clear();
+            assert_ne!(
+                std::io::BufRead::read_line(&mut stdout, &mut line).unwrap(),
+                0
+            );
+        }
+    };
+    read_to(" event=rpc ");
+    let cookie = std::fs::read_to_string(datadir.join("regtest").join(".cookie")).unwrap();
+    let generated = rpc_post(
+        rpc_addr,
+        &cookie,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"generatetoaddress","params":[{BLOCKS},"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"]}}"#
+        ),
+    )
+    .unwrap();
+    assert!(generated.contains(r#""result":["#), "{generated}");
+    read_to(&format!(" event=block height={BLOCKS} "));
+    drop(stdout);
+
+    signal(&child, "TERM");
+    let status = wait_for_exit(&mut child, std::time::Duration::from_secs(15));
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        stop_lines(&stderr),
+        [
+            "level=info event=stopping signal=SIGTERM phase=utxo_flush",
+            "level=info event=stopping signal=SIGTERM phase=peer_cache",
+            "level=info event=stop signal=SIGTERM",
+        ]
+    );
+    assert_eq!(reopen_and_verify_datadir(&datadir), BLOCKS);
     let _ = std::fs::remove_dir_all(&datadir);
 }

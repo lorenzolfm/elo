@@ -1320,6 +1320,12 @@ impl Server {
         self.stop.send_replace(true);
     }
 
+    pub async fn stop_requested(&self) {
+        let mut stop = self.stop.subscribe();
+        let stopped = stop.wait_for(|stopping| *stopping).await;
+        assert!(stopped.is_ok());
+    }
+
     pub async fn finish_waits(&self) {
         const PERMITS: u32 = crate::http::WAITS_MAX as u32;
         const _: () = assert!(PERMITS as usize == crate::http::WAITS_MAX);
@@ -5368,8 +5374,16 @@ mod tests {
         assert_eq!(field(info_ahead_obj, "blocks").as_i64(), Some(1));
         assert_eq!(field(info_ahead_obj, "headers").as_i64(), Some(2));
 
+        let stop_requested = || {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            std::pin::pin!(server.stop_requested())
+                .poll(&mut context)
+                .is_ready()
+        };
+        assert!(!stop_requested());
         assert!(!server.is_stopping());
         let stopped = call(r#"{"jsonrpc":"2.0","id":17,"method":"stop","params":[]}"#);
+        assert!(stop_requested());
         assert_eq!(field(&stopped, "result").as_str(), Some(super::STOP_RESULT));
         assert!(server.is_stopping());
     }

@@ -141,6 +141,8 @@ const EXIT_USAGE: u8 = 2;
 
 const RPC_WAITS_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
+const REPEAT_SIGNAL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn main() -> std::process::ExitCode {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -233,6 +235,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         Ok(signals) => signals,
         Err(error) => return exit(&format_args!("signals: {error}")),
     };
+    let stopping = Stopping::new(log_stopping);
     let asmap = match load_asmap(&options.asmap) {
         Ok(asmap) => asmap,
         Err(error) => return exit(&format_args!("asmap: {error}")),
@@ -288,9 +291,11 @@ async fn run(options: Options) -> std::process::ExitCode {
                 Ok(opened) => opened,
                 Err(signal) => {
                     cancelled.set(signal).expect("first signal while opening");
-                    match opening.await {
+                    stopping.begin(Stopped::Signal(signal), elo::logging::StopPhase::Startup);
+                    match signals.during(&stopping, opening).await {
                         Ok((owner, _)) => {
-                            return match owner.shutdown_without_flush().await {
+                            let shutdown = owner.shutdown_without_flush();
+                            return match signals.during(&stopping, shutdown).await {
                                 Ok(()) => stop(signal),
                                 Err(error) => exit(&format_args!("storage: {error}")),
                             };
@@ -321,11 +326,25 @@ async fn run(options: Options) -> std::process::ExitCode {
             Err(error) => return exit(&format_args!("chain: {error}")),
         },
     };
-    let outcome = run_opened(&options, asmap, chain, signals, started, open_started).await;
+    let outcome = run_opened(
+        &options,
+        asmap,
+        chain,
+        &mut signals,
+        &stopping,
+        started,
+        open_started,
+    )
+    .await;
     let shutdown = match &outcome {
-        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => chain_owner.shutdown().await,
+        Err(RunFailure::Fatal(_) | RunFailure::Stdout(_)) => {
+            stopping.enter(elo::logging::StopPhase::UtxoFlush);
+            signals.during(&stopping, chain_owner.shutdown()).await
+        }
         Ok(_) | Err(RunFailure::Storage(_) | RunFailure::Shutdown(_)) => {
-            chain_owner.shutdown_without_flush().await
+            signals
+                .during(&stopping, chain_owner.shutdown_without_flush())
+                .await
         }
     };
     match (outcome, shutdown) {
@@ -341,9 +360,74 @@ async fn run(options: Options) -> std::process::ExitCode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stopped {
     Rpc,
     Signal(Signal),
+}
+
+struct Stopping<L> {
+    cause: std::cell::Cell<Option<Stopped>>,
+    phase: std::cell::Cell<elo::logging::StopPhase>,
+    acknowledged: std::cell::Cell<Option<tokio::time::Instant>>,
+    log: L,
+}
+
+impl<L: Fn(&elo::logging::Event<'_>)> Stopping<L> {
+    fn new(log: L) -> Self {
+        Self {
+            cause: std::cell::Cell::new(None),
+            phase: std::cell::Cell::new(elo::logging::StopPhase::Startup),
+            acknowledged: std::cell::Cell::new(None),
+            log,
+        }
+    }
+
+    fn begin(&self, cause: Stopped, phase: elo::logging::StopPhase) {
+        let Some(previous) = self.cause.replace(Some(cause)) else {
+            self.phase.set(phase);
+            self.write(cause);
+            return;
+        };
+        assert_eq!(previous, Stopped::Rpc);
+        assert_eq!(self.phase.get(), phase);
+        if let Stopped::Signal(signal) = cause {
+            self.acknowledge(signal);
+        }
+    }
+
+    fn enter(&self, phase: elo::logging::StopPhase) {
+        let previous = self.phase.replace(phase);
+        assert!(previous <= phase);
+        if previous != phase
+            && let Some(cause) = self.cause.get()
+        {
+            self.write(cause);
+        }
+    }
+
+    fn acknowledge(&self, signal: Signal) {
+        let now = tokio::time::Instant::now();
+        let throttled = self
+            .acknowledged
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < REPEAT_SIGNAL_INTERVAL);
+        if !throttled {
+            self.acknowledged.set(Some(now));
+            self.write(Stopped::Signal(signal));
+        }
+    }
+
+    fn write(&self, cause: Stopped) {
+        let trigger = match &cause {
+            Stopped::Rpc => elo::logging::StopTrigger::Rpc,
+            Stopped::Signal(signal) => elo::logging::StopTrigger::Signal(signal),
+        };
+        (self.log)(&elo::logging::Event::Stopping {
+            trigger,
+            phase: self.phase.get(),
+        });
+    }
 }
 
 enum RunFailure {
@@ -377,7 +461,8 @@ async fn run_opened(
     options: &Options,
     asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
     chain: elo::chain::ChainHandle,
-    mut signals: Signals,
+    signals: &mut Signals,
+    stopping: &Stopping<impl Fn(&elo::logging::Event<'_>)>,
     started: std::time::Instant,
     open_started: std::time::Instant,
 ) -> Result<Stopped, RunFailure> {
@@ -396,13 +481,27 @@ async fn run_opened(
         None => elo::index::IndexConfig::default(),
     };
     let (mut index_runner, indexes) = if index_config.blockfilterindex || index_config.txindex {
-        let (runner, heights) =
-            elo::index::IndexRunner::open_handle_with_heights(chain.clone(), index_config)
-                .await
-                .map_err(RunFailure::index)?;
+        let mut opening = std::pin::pin!(elo::index::IndexRunner::open_handle_with_heights(
+            chain.clone(),
+            index_config
+        ));
+        let opened = match signals.unless(opening.as_mut()).await {
+            Ok(opened) => opened,
+            Err(signal) => {
+                let stopped = Stopped::Signal(signal);
+                stopping.begin(stopped, elo::logging::StopPhase::Startup);
+                let opened = signals.during(stopping, opening).await;
+                return opened.map(|_| stopped).map_err(RunFailure::index);
+            }
+        };
+        let (runner, heights) = opened.map_err(RunFailure::index)?;
         (Some(runner), heights)
     } else {
         (None, elo::index::IndexHeights::default())
+    };
+    let first_phase = match &index_runner {
+        Some(_) => elo::logging::StopPhase::IndexDrain,
+        None => elo::logging::StopPhase::UtxoFlush,
     };
     let snapshot = chain.snapshot();
     log(&elo::logging::Event::Ready {
@@ -463,7 +562,9 @@ async fn run_opened(
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
 
     if let Err(signal) = signals.unless(tokio::task::yield_now()).await {
-        return Ok(Stopped::Signal(signal));
+        let stopped = Stopped::Signal(signal);
+        stopping.begin(stopped, elo::logging::StopPhase::Startup);
+        return Ok(stopped);
     }
     let metrics_listener = options
         .metrics
@@ -586,6 +687,13 @@ async fn run_opened(
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     let done = {
         let (rpc_server, rpc_listener) = rpc.unzip();
+        let stop_rpc = async {
+            if let Some(server) = &rpc_server {
+                server.stop_requested().await;
+                stopping.begin(Stopped::Rpc, first_phase);
+            }
+            std::future::pending().await
+        };
         let mut rpc_serve = std::pin::pin!(async {
             match rpc_server.as_ref().zip(rpc_listener) {
                 Some((server, listener)) => {
@@ -601,17 +709,22 @@ async fn run_opened(
         });
         let done = beside(
             serve,
-            either(
-                index_serve,
-                either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+            beside(
+                stop_rpc,
+                either(
+                    index_serve,
+                    either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+                ),
             ),
         )
         .await;
-        if let Either::Second(Either::Second(Err(_))) = &done
-            && let Some(server) = &rpc_server
-        {
-            let finish = either(rpc_serve, server.finish_waits());
-            let _ = tokio::time::timeout(RPC_WAITS_FINISH_TIMEOUT, finish).await;
+        if let Either::Second(Either::Second(Err(signal))) = &done {
+            stopping.begin(Stopped::Signal(*signal), first_phase);
+            if let Some(server) = &rpc_server {
+                let finish = either(rpc_serve, server.finish_waits());
+                let finish = tokio::time::timeout(RPC_WAITS_FINISH_TIMEOUT, finish);
+                let _ = signals.during(stopping, finish).await;
+            }
         }
         done
     };
@@ -620,7 +733,10 @@ async fn run_opened(
         Either::First(Err(elo::index::RunError::Stdout(error)))
         | Either::Second(Either::First(Err(error))) => Err(RunFailure::Stdout(error)),
         Either::First(Ok(never)) => match never {},
-        Either::Second(Either::First(Ok(()))) => Ok(Stopped::Rpc),
+        Either::Second(Either::First(Ok(()))) => {
+            stopping.begin(Stopped::Rpc, first_phase);
+            Ok(Stopped::Rpc)
+        }
         Either::Second(Either::Second(Err(signal))) => Ok(Stopped::Signal(signal)),
         Either::Second(Either::Second(Ok(error))) => Err(match error {
             elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
@@ -628,8 +744,9 @@ async fn run_opened(
             elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
         }),
     };
+    stopping.enter(first_phase);
     if let Some(runner) = &mut index_runner
-        && let Err(error) = runner.drain().await
+        && let Err(error) = signals.during(stopping, runner.drain()).await
     {
         outcome = Err(match outcome {
             Err(reason) if matches!(reason, RunFailure::Storage(_)) || error.is_storage() => {
@@ -640,12 +757,17 @@ async fn run_opened(
         });
     }
     match outcome {
-        Ok(reason) => match node.shutdown(anchors_dir.as_deref()).await {
-            Ok(()) => Ok(reason),
-            Err(error) => Err(RunFailure::Shutdown(error)),
-        },
+        Ok(reason) => {
+            let shutdown =
+                node.shutdown_with_log(anchors_dir.as_deref(), |phase| stopping.enter(phase), log);
+            match signals.during(stopping, shutdown).await {
+                Ok(()) => Ok(reason),
+                Err(error) => Err(RunFailure::Shutdown(error)),
+            }
+        }
         Err(error) => {
-            node.drain_background().await;
+            stopping.enter(elo::logging::StopPhase::UtxoFlush);
+            signals.during(stopping, node.drain_background()).await;
             Err(error)
         }
     }
@@ -775,11 +897,15 @@ fn log(event: &elo::logging::Event<'_>) -> Result<(), std::io::Error> {
     event.write(&mut std::io::stdout().lock())
 }
 
+fn log_stopping(event: &elo::logging::Event<'_>) {
+    event.write_or_fallback(&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
+}
+
 fn last(event: &elo::logging::Last<'_>) {
     event.write(&mut std::io::stdout().lock(), &mut std::io::stderr().lock());
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Signal {
     Terminate,
     Interrupt,
@@ -816,6 +942,20 @@ impl Signals {
             work.as_mut().poll(context).map(Ok)
         })
         .await
+    }
+
+    async fn during<T>(
+        &mut self,
+        stopping: &Stopping<impl Fn(&elo::logging::Event<'_>)>,
+        work: impl Future<Output = T>,
+    ) -> T {
+        let mut work = std::pin::pin!(work);
+        loop {
+            match self.unless(work.as_mut()).await {
+                Ok(output) => return output,
+                Err(signal) => stopping.acknowledge(signal),
+            }
+        }
     }
 
     fn poll_next(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<Signal> {
@@ -3264,6 +3404,110 @@ mod tests {
         let no_datadir = parse_options(&["testnet4"]).unwrap();
         assert_eq!(super::anchors_dir(&no_datadir), None);
         assert_eq!(super::addrman_dir(&no_datadir), None);
+    }
+
+    type Lines = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    fn stopping_lines() -> (Lines, super::Stopping<impl Fn(&elo::logging::Event<'_>)>) {
+        let lines = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = std::rc::Rc::clone(&lines);
+        let stopping = super::Stopping::new(move |event: &elo::logging::Event<'_>| {
+            let mut line = Vec::new();
+            event.write(&mut line).unwrap();
+            let line = String::from_utf8(line).unwrap();
+            let line = line.strip_prefix("level=info event=stopping ").unwrap();
+            sink.borrow_mut().push(line.trim_end().to_owned());
+        });
+        (lines, stopping)
+    }
+
+    #[test]
+    fn each_stop_phase_is_logged_once_and_repeat_signals_at_most_once_a_second() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use elo::logging::StopPhase;
+
+            let (lines, stopping) = stopping_lines();
+            let logged = || std::mem::take(&mut *lines.borrow_mut());
+            let terminate = super::Stopped::Signal(super::Signal::Terminate);
+
+            stopping.begin(super::Stopped::Rpc, StopPhase::IndexDrain);
+            assert_eq!(logged(), ["reason=rpc phase=index_drain"]);
+            stopping.begin(super::Stopped::Rpc, StopPhase::IndexDrain);
+            stopping.enter(StopPhase::IndexDrain);
+            assert!(logged().is_empty());
+
+            stopping.begin(terminate, StopPhase::IndexDrain);
+            assert_eq!(logged(), ["signal=SIGTERM phase=index_drain"]);
+            stopping.acknowledge(super::Signal::Interrupt);
+            assert!(logged().is_empty());
+            stopping.enter(StopPhase::UtxoFlush);
+            assert_eq!(logged(), ["signal=SIGTERM phase=utxo_flush"]);
+
+            let millisecond = std::time::Duration::from_millis(1);
+            tokio::time::advance(super::REPEAT_SIGNAL_INTERVAL - millisecond).await;
+            stopping.acknowledge(super::Signal::Interrupt);
+            stopping.acknowledge(super::Signal::Terminate);
+            assert!(logged().is_empty());
+            tokio::time::advance(millisecond).await;
+            stopping.acknowledge(super::Signal::Interrupt);
+            stopping.acknowledge(super::Signal::Interrupt);
+            assert_eq!(logged(), ["signal=SIGINT phase=utxo_flush"]);
+        });
+    }
+
+    #[test]
+    fn cleanup_after_a_fault_logs_no_phase_but_answers_a_signal() {
+        let (lines, stopping) = stopping_lines();
+        stopping.enter(elo::logging::StopPhase::IndexDrain);
+        stopping.enter(elo::logging::StopPhase::UtxoFlush);
+        assert!(lines.borrow().is_empty());
+        stopping.acknowledge(super::Signal::Interrupt);
+        assert_eq!(*lines.borrow(), ["signal=SIGINT phase=utxo_flush"]);
+    }
+
+    #[test]
+    fn a_signal_during_cleanup_is_logged_and_the_cleanup_finishes() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (lines, stopping) = stopping_lines();
+            let mut signals = super::Signals::new().unwrap();
+            stopping.begin(
+                super::Stopped::Signal(super::Signal::Terminate),
+                elo::logging::StopPhase::UtxoFlush,
+            );
+            let cleanup = async {
+                let status = std::process::Command::new("kill")
+                    .args(["-s", "INT", &std::process::id().to_string()])
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                while lines.borrow().len() < 2 {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                "flushed"
+            };
+            let finished = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                signals.during(&stopping, cleanup),
+            );
+            assert_eq!(finished.await, Ok("flushed"));
+            assert_eq!(
+                *lines.borrow(),
+                [
+                    "signal=SIGTERM phase=utxo_flush",
+                    "signal=SIGINT phase=utxo_flush",
+                ]
+            );
+        });
     }
 
     #[test]

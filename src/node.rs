@@ -941,19 +941,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
-    pub async fn shutdown(
+    #[cfg(test)]
+    pub(crate) async fn shutdown(
         &mut self,
         anchors_dir: Option<&std::path::Path>,
     ) -> Result<(), ShutdownError> {
-        self.shutdown_with_log(anchors_dir, |event| {
-            event.write(&mut std::io::stdout().lock())
-        })
-        .await
+        self.shutdown_with_log(anchors_dir, |_| {}, |_| Ok(()))
+            .await
     }
 
-    async fn shutdown_with_log(
+    pub async fn shutdown_with_log(
         &mut self,
         anchors_dir: Option<&std::path::Path>,
+        on_phase: impl Fn(crate::logging::StopPhase),
         mut on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
     ) -> Result<(), ShutdownError> {
         let now = self.now_secs(tokio::time::Instant::now());
@@ -963,6 +963,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .values()
             .filter_map(|session| session.meta.address.net_socket_addr())
             .collect();
+        on_phase(crate::logging::StopPhase::UtxoFlush);
         self.abort_all_tasks();
         if let Err(error) = self.drain_connect_and_flush().await {
             if let Some(handle) = self.in_flight_addrman_save.take() {
@@ -970,13 +971,23 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             return Err(error);
         }
-        if let Some(dir) = anchors_dir
-            && let Err(error) = crate::anchors::save(dir, self.chain.network(), &block_relay_addrs)
-        {
-            if let Some(handle) = self.in_flight_addrman_save.take() {
-                let _ = handle.await;
+        if anchors_dir.is_some() || self.addrman_dir.is_some() {
+            on_phase(crate::logging::StopPhase::PeerCache);
+        }
+        if let Some(dir) = anchors_dir {
+            let dir = dir.to_path_buf();
+            let network = self.chain.network();
+            let saved = tokio::task::spawn_blocking(move || {
+                crate::anchors::save(&dir, network, &block_relay_addrs)
+            })
+            .await
+            .expect("anchors save task panicked");
+            if let Err(error) = saved {
+                if let Some(handle) = self.in_flight_addrman_save.take() {
+                    let _ = handle.await;
+                }
+                return Err(ShutdownError::Anchors(error));
             }
-            return Err(ShutdownError::Anchors(error));
         }
         for addr in connected_addrs {
             self.peer_manager.record_peer_connected(addr, now);
@@ -990,7 +1001,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if let Some(dir) = &self.addrman_dir
             && let Some(snapshot) = self.peer_manager.addrman().snapshot_if_dirty()
         {
-            let saved = snapshot.write(dir).map_err(ShutdownError::AddrMan)?;
+            let dir = dir.clone();
+            let saved = tokio::task::spawn_blocking(move || snapshot.write(&dir))
+                .await
+                .expect("addrman save task panicked")
+                .map_err(ShutdownError::AddrMan)?;
             self.peer_manager.mark_addrman_saved(saved);
         }
         warning.map_err(ShutdownError::Stdout)
@@ -5173,7 +5188,22 @@ mod tests {
 
             let expected_anchors = node.peer_manager().block_relay_only_addrs();
             assert_eq!(expected_anchors.len(), 2);
-            node.shutdown(Some(dir.path())).await.unwrap();
+            let phases = std::cell::RefCell::new(Vec::new());
+            let on_phase = |phase| {
+                assert!(!dir.path().join("anchors.dat").exists());
+                assert!(!dir.path().join("addrman.dat").exists());
+                phases.borrow_mut().push(phase);
+            };
+            node.shutdown_with_log(Some(dir.path()), on_phase, |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                phases.into_inner(),
+                [
+                    crate::logging::StopPhase::UtxoFlush,
+                    crate::logging::StopPhase::PeerCache,
+                ]
+            );
 
             let loaded_anchors =
                 crate::anchors::load(dir.path(), crate::chainparams::Network::Regtest).unwrap();
@@ -5317,7 +5347,11 @@ mod tests {
                     .load(std::sync::atomic::Ordering::SeqCst)
             );
 
-            node.shutdown(None).await.unwrap();
+            let phases = std::cell::RefCell::new(Vec::new());
+            node.shutdown_with_log(None, |phase| phases.borrow_mut().push(phase), |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(phases.into_inner(), [crate::logging::StopPhase::UtxoFlush]);
             assert!(!dir.path().join("anchors.dat").exists());
         });
     }
@@ -7298,19 +7332,23 @@ mod tests {
                 }
                 let mut warnings = 0;
                 let shutdown = node
-                    .shutdown_with_log(None, |event| {
-                        assert!(matches!(
-                            event,
-                            crate::logging::Event::PeerCache(
-                                crate::logging::PeerCacheWarning::AddrManSave(_)
-                            )
-                        ));
-                        warnings += 1;
-                        if stdout_fails {
-                            return Err(std::io::Error::other("broken pipe"));
-                        }
-                        Ok(())
-                    })
+                    .shutdown_with_log(
+                        None,
+                        |_| {},
+                        |event| {
+                            assert!(matches!(
+                                event,
+                                crate::logging::Event::PeerCache(
+                                    crate::logging::PeerCacheWarning::AddrManSave(_)
+                                )
+                            ));
+                            warnings += 1;
+                            if stdout_fails {
+                                return Err(std::io::Error::other("broken pipe"));
+                            }
+                            Ok(())
+                        },
+                    )
                     .await;
                 assert_eq!(warnings, 1);
                 assert!(node.in_flight_addrman_save.is_none());
@@ -7391,7 +7429,21 @@ mod tests {
                 Some(dir.path().to_path_buf()),
             );
 
-            node.shutdown(None).await.unwrap();
+            let phases = std::cell::RefCell::new(Vec::new());
+            let on_phase = |phase| {
+                let flushed = chain.handle.snapshot().forest().nursery_bytes == 0;
+                phases.borrow_mut().push((phase, flushed));
+            };
+            node.shutdown_with_log(None, on_phase, |_| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                phases.into_inner(),
+                [
+                    (crate::logging::StopPhase::UtxoFlush, false),
+                    (crate::logging::StopPhase::PeerCache, true),
+                ]
+            );
             assert_eq!(node.chain.snapshot().forest().nursery_bytes, 0);
             assert!(node.chain.snapshot().forest().flushes_total > 0);
             assert!(!dir.path().join("anchors.dat").exists());
