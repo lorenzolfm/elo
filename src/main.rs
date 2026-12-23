@@ -384,16 +384,22 @@ impl<L: Fn(&elo::logging::Event<'_>)> Stopping<L> {
     }
 
     fn begin(&self, cause: Stopped, phase: elo::logging::StopPhase) {
-        if self.cause.replace(Some(cause)) == Some(cause) {
-            self.enter(phase);
-        } else {
+        let Some(previous) = self.cause.replace(Some(cause)) else {
             self.phase.set(phase);
             self.write(cause);
+            return;
+        };
+        assert_eq!(previous, Stopped::Rpc);
+        assert_eq!(self.phase.get(), phase);
+        if let Stopped::Signal(signal) = cause {
+            self.acknowledge(signal);
         }
     }
 
     fn enter(&self, phase: elo::logging::StopPhase) {
-        if self.phase.replace(phase) != phase
+        let previous = self.phase.replace(phase);
+        assert!(previous <= phase);
+        if previous != phase
             && let Some(cause) = self.cause.get()
         {
             self.write(cause);
@@ -492,6 +498,10 @@ async fn run_opened(
         (Some(runner), heights)
     } else {
         (None, elo::index::IndexHeights::default())
+    };
+    let first_phase = match &index_runner {
+        Some(_) => elo::logging::StopPhase::IndexDrain,
+        None => elo::logging::StopPhase::UtxoFlush,
     };
     let snapshot = chain.snapshot();
     log(&elo::logging::Event::Ready {
@@ -675,11 +685,6 @@ async fn run_opened(
     .with_submissions(submissions)
     .with_peer_commands(peer_commands)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
-    let first_phase = if index_config.blockfilterindex || index_config.txindex {
-        elo::logging::StopPhase::IndexDrain
-    } else {
-        elo::logging::StopPhase::UtxoFlush
-    };
     let done = {
         let (rpc_server, rpc_listener) = rpc.unzip();
         let stop_rpc = async {
@@ -3435,11 +3440,11 @@ mod tests {
             stopping.begin(super::Stopped::Rpc, StopPhase::IndexDrain);
             stopping.enter(StopPhase::IndexDrain);
             assert!(logged().is_empty());
+
             stopping.begin(terminate, StopPhase::IndexDrain);
             assert_eq!(logged(), ["signal=SIGTERM phase=index_drain"]);
-
             stopping.acknowledge(super::Signal::Interrupt);
-            assert_eq!(logged(), ["signal=SIGINT phase=index_drain"]);
+            assert!(logged().is_empty());
             stopping.enter(StopPhase::UtxoFlush);
             assert_eq!(logged(), ["signal=SIGTERM phase=utxo_flush"]);
 

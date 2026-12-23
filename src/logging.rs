@@ -77,7 +77,7 @@ pub enum StopTrigger<'a> {
     Rpc,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StopPhase {
     Startup,
     IndexDrain,

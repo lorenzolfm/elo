@@ -316,7 +316,8 @@ data is on disk. A flush to a slow disk can take a while, so wait for that line 
 not send SIGKILL. A signal during the stop does not force an exit: elo finishes the
 stop and logs the signal with the current phase, at most one line each second.
 
-elo exits with 1 on a fault of this host: its async runtime or its signal handlers do not start, it cannot
+elo exits with 1 on a fault of
+this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
