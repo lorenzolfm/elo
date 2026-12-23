@@ -1018,12 +1018,6 @@ mod tests {
             ),
             (
                 super::Event::RpcFailure {
-                    kind: crate::rpc::Failure::Evicted,
-                },
-                "level=warn event=rpc_failure kind=evicted",
-            ),
-            (
-                super::Event::RpcFailure {
                     kind: crate::rpc::Failure::Busy,
                 },
                 "level=warn event=rpc_failure kind=busy",

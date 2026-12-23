@@ -156,24 +156,12 @@ impl From<Response> for Answer<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
+pub(crate) enum Failure {
     Accept,
     Io,
     Timeout,
     Evicted,
     Busy,
-}
-
-impl Failure {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Failure::Accept => "accept",
-            Failure::Io => "io",
-            Failure::Timeout => "timeout",
-            Failure::Evicted => "evicted",
-            Failure::Busy => "busy",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -255,6 +243,7 @@ struct ActiveExchange<F> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admission {
     Free { slot_index: usize },
+    Reclaim { slot_index: usize },
     Evict { slot_index: usize },
     Refuse { refusal_index: usize },
 }
@@ -383,6 +372,19 @@ fn waits_count<F>(exchanges: &[Option<ActiveExchange<F>>]) -> usize {
     count
 }
 
+fn oldest_in_phase<F>(
+    exchanges: &[Option<ActiveExchange<F>>],
+    phase: ExchangePhase,
+) -> Option<usize> {
+    exchanges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
+        .filter(|(_, active)| active.phase.get() == phase)
+        .min_by_key(|(_, active)| active.sequence)
+        .map(|(index, _)| index)
+}
+
 fn admission<F, R>(
     exchanges: &[Option<ActiveExchange<F>>],
     refusals: &[Option<R>; REFUSALS_MAX],
@@ -397,22 +399,21 @@ fn admission<F, R>(
         };
         return Some(Admission::Free { slot_index });
     }
-    let oldest_evictable = exchanges
-        .iter()
-        .enumerate()
-        .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
-        .filter(|(_, active)| match active.phase.get() {
-            ExchangePhase::Idle => true,
-            ExchangePhase::Active => config.overflow_policy == OverflowPolicy::EvictOldest,
-            ExchangePhase::Waits => false,
-        })
-        .min_by_key(|(_, active)| active.sequence);
-    if let Some((slot_index, _)) = oldest_evictable {
-        return Some(Admission::Evict { slot_index });
+    if let Some(slot_index) = oldest_in_phase(exchanges, ExchangePhase::Idle) {
+        return Some(Admission::Reclaim { slot_index });
     }
-    assert_eq!(config.overflow_policy, OverflowPolicy::RejectBusy);
-    let refusal_index = refusals.iter().position(Option::is_none)?;
-    Some(Admission::Refuse { refusal_index })
+    match config.overflow_policy {
+        OverflowPolicy::EvictOldest => {
+            let Some(slot_index) = oldest_in_phase(exchanges, ExchangePhase::Active) else {
+                unreachable!("a full server with no idle connection has an active one");
+            };
+            Some(Admission::Evict { slot_index })
+        }
+        OverflowPolicy::RejectBusy => {
+            let refusal_index = refusals.iter().position(Option::is_none)?;
+            Some(Admission::Refuse { refusal_index })
+        }
+    }
 }
 
 fn poll_refusal<R: Future>(
@@ -485,7 +486,9 @@ pub(crate) async fn serve_until_async<'a, E>(
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, _))) => {
                         let slot_index = match admission {
-                            Admission::Free { slot_index } => slot_index,
+                            Admission::Free { slot_index } | Admission::Reclaim { slot_index } => {
+                                slot_index
+                            }
                             Admission::Evict { slot_index } => {
                                 if let Err(error) = failed(Failure::Evicted) {
                                     return std::task::Poll::Ready(Err(error));
@@ -1933,11 +1936,19 @@ mod tests {
         exchanges_max: usize,
         clients: impl FnOnce(std::net::SocketAddr) -> F,
     ) -> (F::Output, Vec<super::Failure>) {
+        served_full(exchanges_max, super::OverflowPolicy::RejectBusy, clients)
+    }
+
+    fn served_full<F: Future>(
+        exchanges_max: usize,
+        overflow_policy: super::OverflowPolicy,
+        clients: impl FnOnce(std::net::SocketAddr) -> F,
+    ) -> (F::Output, Vec<super::Failure>) {
         let config = super::Config {
             body_length_max: 0,
             exchange_timeout: std::time::Duration::from_secs(20),
             exchanges_max,
-            overflow_policy: super::OverflowPolicy::RejectBusy,
+            overflow_policy,
         };
         block_on(async {
             let listener = super::listen_with_backlog("127.0.0.1:0".parse().unwrap(), 32).unwrap();
@@ -2028,7 +2039,7 @@ mod tests {
                 assert_open(client).await;
             }
         });
-        assert_eq!(failures, [super::Failure::Evicted, super::Failure::Busy]);
+        assert_eq!(failures, [super::Failure::Busy]);
     }
 
     #[test]
@@ -2268,6 +2279,90 @@ mod tests {
                 assert_eq!(failures, [], "{idle_count}");
             }
         }
+    }
+
+    async fn connect_idle(address: std::net::SocketAddr) -> tokio::net::TcpStream {
+        let mut client = connect_and_send(address, "/idle").await;
+        assert!(reply_line(&mut client).await.ends_with("\r\n\r\nGET /idle"));
+        client
+    }
+
+    async fn connect_silent(
+        address: std::net::SocketAddr,
+        count: usize,
+    ) -> Vec<tokio::net::TcpStream> {
+        let mut clients = Vec::new();
+        for _ in 0..count {
+            clients.push(tokio::net::TcpStream::connect(address).await.unwrap());
+        }
+        clients
+    }
+
+    #[test]
+    fn full_server_closes_a_newer_idle_connection_and_answers_the_oldest_active_one() {
+        let policy = super::OverflowPolicy::EvictOldest;
+        let ((), failures) = served_full(super::EXCHANGES_MAX, policy, async |address| {
+            let mut oldest = tokio::net::TcpStream::connect(address).await.unwrap();
+            oldest.write_all(b"GET /oldest ").await.unwrap();
+            let mut silent = connect_silent(address, super::EXCHANGES_MAX - 2).await;
+            let mut idle = connect_idle(address).await;
+
+            assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
+            assert_eq!(reply_line(&mut idle).await, "");
+            assert_open(&mut silent[0]).await;
+            oldest.write_all(b"HTTP/1.1\r\n\r\n").await.unwrap();
+            assert!(
+                reply_line(&mut oldest)
+                    .await
+                    .ends_with("\r\n\r\nGET /oldest")
+            );
+        });
+        assert_eq!(failures, []);
+    }
+
+    #[test]
+    fn full_server_closes_idle_connections_from_the_oldest_to_the_newest() {
+        let policy = super::OverflowPolicy::EvictOldest;
+        let ((), failures) = served_full(super::EXCHANGES_MAX, policy, async |address| {
+            let first = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut older = connect_idle(address).await;
+            drop(first);
+            let mut newer = connect_idle(address).await;
+            older
+                .write_all(b"GET /again HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(reply_line(&mut older).await.ends_with("\r\n\r\nGET /again"));
+            let mut silent = connect_silent(address, super::EXCHANGES_MAX - 2).await;
+            assert_open(&mut older).await;
+
+            silent.extend(connect_silent(address, 1).await);
+            assert_eq!(reply_line(&mut older).await, "");
+            assert_open(&mut newer).await;
+
+            silent.extend(connect_silent(address, 1).await);
+            assert_eq!(reply_line(&mut newer).await, "");
+            assert_open(&mut silent[0]).await;
+        });
+        assert_eq!(failures, []);
+    }
+
+    #[test]
+    fn full_server_with_no_idle_connection_evicts_the_oldest_active_one() {
+        let policy = super::OverflowPolicy::EvictOldest;
+        let ((), failures) = served_full(super::EXCHANGES_MAX, policy, async |address| {
+            let mut oldest = connect_idle(address).await;
+            oldest.write_all(b"GET /started ").await.unwrap();
+            let mut silent = connect_silent(address, super::EXCHANGES_MAX - 1).await;
+            assert_open(&mut oldest).await;
+
+            assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
+            assert_eq!(reply_line(&mut oldest).await, "");
+            for client in &mut silent {
+                assert_open(client).await;
+            }
+        });
+        assert_eq!(failures, [super::Failure::Evicted]);
     }
 
     #[test]
@@ -2850,7 +2945,7 @@ mod tests {
                     assert!(reply_line(&mut client).await.ends_with("\r\n\r\nshort"));
                     idle.push(client);
                 }
-                assert_eq!(*failures.borrow(), [super::Failure::Evicted]);
+                assert_eq!(*failures.borrow(), []);
                 assert_eq!(reply_line(&mut idle[0]).await, "");
                 tokio::time::sleep(2 * config.exchange_timeout).await;
                 assert_eq!(permits.available_permits(), 0);
@@ -2886,7 +2981,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(permits.available_permits(), super::WAITS_MAX);
-            assert_eq!(*failures.borrow(), [super::Failure::Evicted]);
+            assert_eq!(*failures.borrow(), []);
         });
     }
 
