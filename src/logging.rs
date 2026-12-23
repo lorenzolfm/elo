@@ -130,6 +130,7 @@ pub enum Event<'a> {
         height: usize,
     },
     Migrate(crate::storage::MigrationEvent),
+    #[cfg(test)]
     ProofFailed {
         peer: crate::net::RemoteAddrRef<'a>,
         height: u32,
@@ -183,6 +184,7 @@ impl Event<'_> {
             Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
             Event::Migrate(_) => "migrate",
+            #[cfg(test)]
             Event::ProofFailed { .. } => "proof_failed",
             Event::PeerCache(_) => "peer_cache",
             Event::End { .. } => "end",
@@ -210,9 +212,10 @@ impl Event<'_> {
             | Event::StaleTip { .. }
             | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
-            | Event::ProofFailed { .. }
             | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
+            #[cfg(test)]
+            Event::ProofFailed { .. } => Level::Warn,
         }
     }
 
@@ -419,6 +422,7 @@ impl Event<'_> {
                     line.field("blocks", blocks);
                 }
             },
+            #[cfg(test)]
             Event::ProofFailed {
                 peer,
                 height,
