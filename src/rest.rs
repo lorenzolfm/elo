@@ -7,6 +7,8 @@ const HEADERS_COUNT_MAX: usize = 2_000;
 
 const HEADERS_COUNT_DEFAULT: &str = "5";
 
+const BLOCK_DETAILS_UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
+
 const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 
 const CONTENT_TYPE_HEX: &str = "text/plain";
@@ -331,7 +333,14 @@ async fn block(
                     .map_err(Failure::internal)
             }
             (Format::Json, TransactionsView::Details) => {
-                let (raw, spent) = plan.read_raw_and_spent().map_err(read_failure)?;
+                let (raw, spent) = plan
+                    .read_raw_and_spent(BLOCK_DETAILS_UNDO_LENGTH_MAX)
+                    .map_err(read_failure)?
+                    .ok_or_else(|| {
+                        Failure::internal(format!(
+                            "The outputs that {name} spends are too large for JSON"
+                        ))
+                    })?;
                 block_details_json(&raw, spent, plan.info(), network)
                     .map(json_response)
                     .map_err(Failure::internal)

@@ -592,6 +592,11 @@ binary hash has the byte order of the P2P protocol, the reverse of the order in 
 does not have or an unknown format, and `500` for a failed read. Another method gets `405` with
 `Allow: GET`. Blocks other than genesis require `--datadir`.
 
+The JSON of `/rest/block/` has the script of each output that the block spends, and these scripts
+can be much larger than the block. If the undo data of a block is more than 4 MiB, this path gets
+`500`, which Bitcoin Core does not do. Blocks that spend only standard outputs stay below the limit.
+The other paths and formats still serve such a block.
+
 Raw blocks and block parts have `Cache-Control: public, immutable, max-age=86400`. All other replies
 have `Cache-Control: no-store`, because a new block or a reorganization can change them. This
 includes the JSON of a block, which has its confirmations and the next block.

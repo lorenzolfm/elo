@@ -7418,6 +7418,11 @@ enum StoredBlockMetaSource {
     },
 }
 
+pub(crate) struct RawBlockWithUndo {
+    pub(crate) block: Vec<u8>,
+    pub(crate) undo: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub(crate) struct StoredBlockReadPlan {
     reader: BlockSectorReader,
@@ -7448,11 +7453,17 @@ impl StoredBlockReadPlan {
         verify_payload(payload, meta.blk_digest)
     }
 
-    pub(crate) fn read_with_undo(&self) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
+    pub(crate) fn read_with_undo(
+        &self,
+        undo_len_max: u32,
+    ) -> Result<Option<RawBlockWithUndo>, ReadBlockError> {
         let meta = self.resolve_meta()?;
-        let raw_block = verify_payload(self.reader.read_block_payload(&meta)?, meta.blk_digest)?;
-        let raw_undo = verify_payload(self.reader.read_undo_payload(&meta)?, meta.undo_digest)?;
-        Ok((raw_block, raw_undo))
+        if meta.undo_len > undo_len_max {
+            return Ok(None);
+        }
+        let block = verify_payload(self.reader.read_block_payload(&meta)?, meta.blk_digest)?;
+        let undo = verify_payload(self.reader.read_undo_payload(&meta)?, meta.undo_digest)?;
+        Ok(Some(RawBlockWithUndo { block, undo }))
     }
 
     pub(crate) fn read_part(&self, offset: u32, len: u32) -> Result<Vec<u8>, ReadBlockError> {

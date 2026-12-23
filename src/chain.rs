@@ -5329,17 +5329,21 @@ impl BlockReadPlan {
 
     pub(crate) fn read_raw_and_spent(
         &self,
-    ) -> Result<(Vec<u8>, crate::utxo::UndoCoins), ReadStoredBlockError> {
+        undo_len_max: u32,
+    ) -> Result<Option<(Vec<u8>, crate::utxo::UndoCoins)>, ReadStoredBlockError> {
         let BlockReadSource::Stored(plan) = &self.source else {
-            return Ok((self.read_raw()?, Vec::new()));
+            return Ok(Some((self.read_raw()?, Vec::new())));
         };
-        let (raw, raw_undo) = plan
-            .read_with_undo()
-            .map_err(|_| ReadStoredBlockError::ReadFailed)?;
-        self.check_header(&raw)?;
-        let undo = crate::utxo::decode_undo(self.info.hash, &raw_undo)
+        let Some(stored) = plan
+            .read_with_undo(undo_len_max)
+            .map_err(|_| ReadStoredBlockError::ReadFailed)?
+        else {
+            return Ok(None);
+        };
+        self.check_header(&stored.block)?;
+        let undo = crate::utxo::decode_undo(self.info.hash, &stored.undo)
             .ok_or(ReadStoredBlockError::ReadFailed)?;
-        Ok((raw, undo.spent))
+        Ok(Some((stored.block, undo.spent)))
     }
 
     fn check_header(&self, raw: &[u8]) -> Result<(), ReadStoredBlockError> {
@@ -13100,7 +13104,17 @@ mod tests {
             .disk()
             .durable_bytes_mut(crate::storage::FileId::BlockSegment(0))[0] ^= 0xff;
         assert!(plan_before_corrupt.read_raw().is_ok());
-        let (raw, spent) = plan_before_corrupt.read_raw_and_spent().unwrap();
+        let undo_len = 38;
+        assert!(
+            plan_before_corrupt
+                .read_raw_and_spent(undo_len - 1)
+                .unwrap()
+                .is_none()
+        );
+        let (raw, spent) = plan_before_corrupt
+            .read_raw_and_spent(undo_len)
+            .unwrap()
+            .unwrap();
         assert_eq!(Ok(raw), plan_before_corrupt.read_raw());
         assert!(spent.is_empty());
         for file in [
@@ -13109,7 +13123,9 @@ mod tests {
         ] {
             shared.disk().durable_bytes_mut(file)[0] ^= 0xff;
             assert_eq!(
-                plan_before_corrupt.read_raw_and_spent().unwrap_err(),
+                plan_before_corrupt
+                    .read_raw_and_spent(undo_len)
+                    .unwrap_err(),
                 super::ReadStoredBlockError::ReadFailed
             );
             shared.disk().durable_bytes_mut(file)[0] ^= 0xff;
@@ -13123,7 +13139,9 @@ mod tests {
             Err(super::ReadStoredBlockError::ReadFailed)
         );
         assert_eq!(
-            mismatched_header_plan.read_raw_and_spent().unwrap_err(),
+            mismatched_header_plan
+                .read_raw_and_spent(undo_len)
+                .unwrap_err(),
             super::ReadStoredBlockError::ReadFailed
         );
     }
