@@ -7,6 +7,7 @@ use crate::json::hex_lower;
 use crate::serialize::Decode;
 
 mod mempool;
+mod peer_control;
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -174,9 +175,15 @@ enum RpcMethod {
     GenerateBlock,
     GenerateToAddress,
     SubmitBlock,
+    AddNode,
+    ClearBanned,
+    DisconnectNode,
+    GetAddedNodeInfo,
     GetConnectionCount,
     GetNetworkInfo,
     GetPeerInfo,
+    ListBanned,
+    SetBan,
     GetRawTransaction,
     SendRawTransaction,
     TestMempoolAccept,
@@ -427,9 +434,15 @@ impl RpcMethod {
         RpcMethod::GenerateBlock,
         RpcMethod::GenerateToAddress,
         RpcMethod::SubmitBlock,
+        RpcMethod::AddNode,
+        RpcMethod::ClearBanned,
+        RpcMethod::DisconnectNode,
+        RpcMethod::GetAddedNodeInfo,
         RpcMethod::GetConnectionCount,
         RpcMethod::GetNetworkInfo,
         RpcMethod::GetPeerInfo,
+        RpcMethod::ListBanned,
+        RpcMethod::SetBan,
         RpcMethod::GetRawTransaction,
         RpcMethod::SendRawTransaction,
         RpcMethod::TestMempoolAccept,
@@ -622,6 +635,12 @@ For verbose = true:
                 args: &[],
                 result: "n    (numeric) The proof-of-work difficulty as a multiple of the minimum difficulty.",
             },
+            RpcMethod::AddNode => peer_control::ADD_NODE_HELP,
+            RpcMethod::ClearBanned => peer_control::CLEAR_BANNED_HELP,
+            RpcMethod::DisconnectNode => peer_control::DISCONNECT_NODE_HELP,
+            RpcMethod::GetAddedNodeInfo => peer_control::GET_ADDED_NODE_INFO_HELP,
+            RpcMethod::ListBanned => peer_control::LIST_BANNED_HELP,
+            RpcMethod::SetBan => peer_control::SET_BAN_HELP,
             RpcMethod::EstimateSmartFee => mempool::ESTIMATE_SMART_FEE_HELP,
             RpcMethod::GetMempoolEntry => mempool::GET_MEMPOOL_ENTRY_HELP,
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
@@ -1201,6 +1220,7 @@ pub struct Server {
     block_reads: std::sync::Arc<tokio::sync::Semaphore>,
     generating: tokio::sync::Mutex<()>,
     submitter: Option<crate::submission::BlockSubmitter>,
+    peer_controller: Option<crate::peer_control::PeerController>,
     standalone: bool,
     rest: bool,
 }
@@ -1256,6 +1276,7 @@ impl Server {
             block_reads: block_read_slots(),
             generating: tokio::sync::Mutex::new(()),
             submitter: None,
+            peer_controller: None,
             standalone: false,
             rest: false,
         })
@@ -1264,6 +1285,12 @@ impl Server {
     #[must_use]
     pub fn with_submitter(mut self, submitter: crate::submission::BlockSubmitter) -> Self {
         self.submitter = Some(submitter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_peer_controller(mut self, controller: crate::peer_control::PeerController) -> Self {
+        self.peer_controller = Some(controller);
         self
     }
 
@@ -1895,6 +1922,18 @@ impl Server {
             RpcMethod::GenerateBlock => self.generate_block(params).await?,
             RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
             RpcMethod::SubmitBlock => self.submit_block(params).await?,
+            RpcMethod::AddNode => self.add_node(params).await?,
+            RpcMethod::ClearBanned => {
+                require_no_params(params)?;
+                self.clear_banned().await?
+            }
+            RpcMethod::DisconnectNode => self.disconnect_node(params).await?,
+            RpcMethod::GetAddedNodeInfo => self.get_added_node_info(params).await?,
+            RpcMethod::ListBanned => {
+                require_no_params(params)?;
+                self.list_banned().await?
+            }
+            RpcMethod::SetBan => self.set_ban(params).await?,
             RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
                 self.get_network_info()
@@ -4105,6 +4144,15 @@ async fn reply_singleton(
     }
 }
 
+fn object<const N: usize>(entries: [(&str, crate::json::Value); N]) -> crate::json::Value {
+    crate::json::Value::Object(
+        entries
+            .into_iter()
+            .map(|(name, value)| (String::from(name), value))
+            .collect(),
+    )
+}
+
 fn int_param(value: &crate::json::Value) -> Result<i32, RpcError> {
     let integer = value
         .as_i64()
@@ -4459,6 +4507,7 @@ pub(crate) mod fuzz {
                 block_reads: super::block_read_slots(),
                 generating: tokio::sync::Mutex::new(()),
                 submitter: None,
+                peer_controller: None,
                 standalone: true,
                 rest: true,
             };

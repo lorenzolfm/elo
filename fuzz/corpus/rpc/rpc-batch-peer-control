@@ -1,0 +1,1 @@
+[{"id":1,"method":"getaddednodeinfo","params":["192.0.2.7"]},{"id":2,"method":"listbanned"},{"id":3,"method":"clearbanned"}]

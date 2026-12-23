@@ -489,6 +489,7 @@ async fn run_opened(
     let rpc_stale_tip: std::rc::Rc<elo::node::RpcStaleTip> =
         std::rc::Rc::new(std::cell::Cell::new(false));
     let (submitter, submissions) = elo::submission::channel();
+    let (peer_controller, peer_commands) = elo::peer_control::channel();
     let rpc = match &options.rpc {
         None => None,
         Some(rpc_options) => {
@@ -512,6 +513,7 @@ async fn run_opened(
                 server
                     .with_indexes(index_config)
                     .with_submitter(submitter)
+                    .with_peer_controller(peer_controller)
                     .with_rest(rpc_options.rest)
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
@@ -580,6 +582,7 @@ async fn run_opened(
     )
     .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
     .with_submissions(submissions)
+    .with_peer_commands(peer_commands)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     let done = {
         let (rpc_server, rpc_listener) = rpc.unzip();
@@ -1090,47 +1093,33 @@ fn validate_targets_proxy_compatibility(
     use elo::config::ConfigErrorKind;
 
     for target in targets {
-        let (allowed, is_onion) = match target {
-            elo::node::PeerTarget::Address(address) => {
-                let addr = address.net_addr();
-                (
-                    proxy.onlynet.allows_net_addr(addr),
-                    matches!(addr, elo::net::NetAddr::TorV3(_)),
+        let Err(error) = target.check_route(proxy) else {
+            continue;
+        };
+        let peer = target.to_string();
+        return Err(match error {
+            elo::node::RouteError::NetworkDisabled => {
+                let onlynet = match onlynet_source {
+                    OptionSource::Cli => "--onlynet",
+                    OptionSource::Config(..) => "onlynet",
+                };
+                source.error(
+                    ParseError::PeerNetworkDisabled {
+                        flag,
+                        peer: peer.clone(),
+                        onlynet,
+                    },
+                    ConfigErrorKind::PeerNetworkDisabled { key, peer, onlynet },
                 )
             }
-            elo::node::PeerTarget::Name { name, .. } => {
-                if elo::net::is_onion_host(name.as_str()) {
-                    (proxy.onlynet.onion, true)
-                } else {
-                    (proxy.onlynet.allows_clearnet(), false)
-                }
-            }
-        };
-        if !allowed {
-            let peer = target.to_string();
-            let onlynet = match onlynet_source {
-                OptionSource::Cli => "--onlynet",
-                OptionSource::Config(..) => "onlynet",
-            };
-            return Err(source.error(
-                ParseError::PeerNetworkDisabled {
-                    flag,
-                    peer: peer.clone(),
-                    onlynet,
-                },
-                ConfigErrorKind::PeerNetworkDisabled { key, peer, onlynet },
-            ));
-        }
-        if is_onion && proxy.onion_proxy().is_none() {
-            let peer = target.to_string();
-            return Err(source.error(
+            elo::node::RouteError::OnionNeedsProxy => source.error(
                 ParseError::OnionPeerRequiresProxy {
                     flag,
                     peer: peer.clone(),
                 },
                 ConfigErrorKind::OnionPeerRequiresProxy { key, peer },
-            ));
-        }
+            ),
+        });
     }
     Ok(())
 }

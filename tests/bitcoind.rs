@@ -2045,6 +2045,139 @@ fn wait_rpcs_give_the_answers_of_bitcoind_across_new_blocks_and_a_reorganization
     assert!(elo_rpc(&["stop"]).status.success());
 }
 
+#[test]
+fn peer_control_rpcs_manage_the_connection_and_give_the_answers_of_bitcoind() {
+    let bitcoind = Bitcoind::start();
+    let peer = bitcoind.peer.to_string();
+    let cookie = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-peer-control-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&cookie.0).unwrap();
+    let cookie_path = cookie.0.join("cookie");
+    let mut elo = Elo::start_with(&[
+        "--rpc",
+        "127.0.0.1:0",
+        "--rpc-cookie",
+        cookie_path.to_str().unwrap(),
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let base_args = [
+        String::from("-regtest"),
+        format!("-rpccookiefile={}", cookie_path.display()),
+        format!("-rpcport={}", rpc_address.port()),
+    ];
+    let elo_rpc = |args: &[&str]| cli_command(&base_args.each_ref().map(String::as_str), args);
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    for args in [
+        &["listbanned"][..],
+        &["setban", "1.2.3.4/24", "add", "60"],
+        &["setban", "1.2.3.0/24", "add"],
+        &["setban", "1.2.3.4", "add"],
+        &["setban", "1.2.3.4/32", "add"],
+        &["setban", "1.2.0.0/255.255.0.0", "add"],
+        &["setban", "2a00:1450::1", "add"],
+        &["setban", "1.2.3.4/33", "add"],
+        &["setban", "::1/129", "add"],
+        &["setban", "1.2.3.4/255.0.255.0", "add"],
+        &["setban", "5.5.5.5", "add", "1", "true"],
+        &["setban", "1.2.3.4/255.255.255.0", "remove"],
+        &["setban", "1.2.3.4/255.255.255.0", "remove"],
+        &["disconnectnode", "9.9.9.9:1"],
+        &["disconnectnode", "", "99"],
+        &["disconnectnode", "9.9.9.9:1", "99"],
+        &["addnode", "127.0.0.1:1", "remove"],
+        &["getaddednodeinfo", "127.0.0.1:1"],
+        &["getaddednodeinfo"],
+        &["addnode", "127.0.0.1:1", "add"],
+        &["addnode", "127.0.0.1:1", "add"],
+        &["getaddednodeinfo", "127.0.0.1:1"],
+        &["addnode", "127.0.0.1:1", "remove"],
+    ] {
+        let ours = elo_rpc(args);
+        let theirs = bitcoind.rpc(args);
+        assert_eq!(ours.status.code(), theirs.status.code(), "{args:?}");
+        assert_eq!(
+            String::from_utf8(ours.stdout),
+            String::from_utf8(theirs.stdout),
+            "{args:?}"
+        );
+        assert_eq!(
+            String::from_utf8(ours.stderr),
+            String::from_utf8(theirs.stderr),
+            "{args:?}"
+        );
+    }
+    let banned = |list: &str| -> Vec<(String, u64)> {
+        list.split("\"address\"")
+            .skip(1)
+            .map(|entry| {
+                let address = String::from(entry.split('"').nth(1).unwrap());
+                (address, u64_field(entry, "ban_duration"))
+            })
+            .collect()
+    };
+    let ours = banned(&elo_cli(&["listbanned"]));
+    assert_eq!(ours.len(), 3);
+    assert_eq!(ours, banned(&bitcoind.cli(&["listbanned"])));
+    for output in [elo_cli(&["clearbanned"]), bitcoind.cli(&["clearbanned"])] {
+        assert_eq!(output, "");
+    }
+    assert_eq!(elo_cli(&["listbanned"]), "[\n]\n");
+
+    bitcoind.cli(&["generatetodescriptor", "2", "raw(51)"]);
+    let tip = bitcoind.cli(&["getbestblockhash"]);
+    assert_eq!(elo_cli(&["addnode", &peer, "add"]), "");
+    let _ = elo.tip_at(bitcoind.peer, 2, tip.trim_end());
+    assert!(elo_cli(&["getaddednodeinfo", &peer]).contains("\"outbound\""));
+    assert!(elo_cli(&["getpeerinfo"]).contains("\"connection_type\": \"manual\""));
+
+    assert_eq!(elo_cli(&["disconnectnode", &peer]), "");
+    let end = elo.event("end", END_TIMEOUT);
+    assert!(end.contains("disconnect requested over RPC"), "{end}");
+    elo.event("version", SYNC_TIMEOUT);
+
+    assert_eq!(elo_cli(&["setban", "127.0.0.0/8", "add"]), "");
+    let end = elo.event("end", END_TIMEOUT);
+    assert!(end.contains("peer address is banned"), "{end}");
+    assert_eq!(elo_cli(&["getconnectioncount"]), "0\n");
+    assert_eq!(
+        elo_rpc(&["addnode", &peer, "onetry"]).status.code(),
+        Some(8)
+    );
+    assert_eq!(elo_cli(&["setban", "127.0.0.0/8", "remove"]), "");
+    elo.event("version", SYNC_TIMEOUT);
+
+    assert_eq!(elo_cli(&["addnode", &peer, "remove"]), "");
+    assert_eq!(elo_cli(&["getaddednodeinfo"]), "[\n]\n");
+    let id = u64_field(&elo_cli(&["getpeerinfo"]), "id").to_string();
+    assert_eq!(elo_cli(&["disconnectnode", "", &id]), "");
+    elo.event("end", END_TIMEOUT);
+    assert_eq!(elo_cli(&["getconnectioncount"]), "0\n");
+
+    assert_eq!(elo_cli(&["addnode", &peer, "onetry", "false"]), "");
+    let version = elo.event("version", SYNC_TIMEOUT);
+    assert!(version.contains("transport=v1"), "{version}");
+    assert_eq!(elo_cli(&["getaddednodeinfo"]), "[\n]\n");
+    assert_eq!(elo_cli(&["stop"]), "elo stopping\n");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}
+
 fn tip_hex(bitcoind: &Bitcoind, hash: &str) -> String {
     let hex = bitcoind.cli(&["getblock", hash, "0"]);
     String::from(hex.trim_end())

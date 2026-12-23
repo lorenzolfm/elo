@@ -220,6 +220,18 @@ impl Discouraged {
         self.len() == 0
     }
 
+    pub(crate) fn remove_within(&mut self, subnet: crate::ban::Subnet) -> bool {
+        let len_before = self.len();
+        self.order.retain(|&addr| !subnet.contains(addr));
+        self.members.retain(|&addr| !subnet.contains(addr));
+        self.len() < len_before
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.order.clear();
+        self.members.clear();
+    }
+
     pub(crate) fn punish(
         &mut self,
         addr: impl Into<crate::net::NetAddr>,
@@ -308,6 +320,26 @@ mod tests {
         let mut discouraged = super::Discouraged::new();
         discouraged.punish(ip(1), None);
         assert!(!discouraged.contains(ip(1)));
+    }
+
+    #[test]
+    fn a_subnet_or_all_addresses_leave_the_set() {
+        let subnet = |text| crate::ban::BanTarget::parse(text).unwrap().subnet();
+        let mut discouraged = super::Discouraged::new();
+        for index in [0, 1, 256] {
+            discouraged.discourage(ip(index));
+        }
+        assert!(!discouraged.remove_within(subnet("198.51.102.0/24")));
+        assert_eq!(discouraged.len(), 3);
+        assert!(discouraged.remove_within(subnet("198.51.100.0/24")));
+        assert!(!discouraged.contains(ip(0)));
+        assert!(!discouraged.contains(ip(1)));
+        assert!(discouraged.contains(ip(256)));
+        assert_eq!(discouraged.len(), 1);
+        discouraged.clear();
+        assert!(discouraged.is_empty());
+        discouraged.discourage(ip(0));
+        assert!(discouraged.contains(ip(0)));
     }
 
     #[test]

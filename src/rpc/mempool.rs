@@ -247,17 +247,8 @@ fn rate_value(sat_per_kvb: u64) -> crate::json::Value {
     crate::json::Value::btc_amount(i64::try_from(sat_per_kvb).unwrap_or(i64::MAX))
 }
 
-fn object<const N: usize>(entries: [(&str, crate::json::Value); N]) -> crate::json::Value {
-    crate::json::Value::Object(
-        entries
-            .into_iter()
-            .map(|(name, value)| (String::from(name), value))
-            .collect(),
-    )
-}
-
 fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
-    object([
+    super::object([
         ("vsize", count_value(entry.virtual_size)),
         ("weight", count_value(entry.weight)),
         ("time", crate::json::Value::unsigned(entry.time)),
@@ -276,7 +267,7 @@ fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
         ),
         (
             "fees",
-            object([
+            super::object([
                 ("base", crate::json::Value::btc_amount(entry.fee_sats)),
                 ("modified", crate::json::Value::btc_amount(entry.fee_sats)),
                 (
@@ -305,7 +296,7 @@ fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
 
 fn info_json(info: crate::mempool::Info) -> crate::json::Value {
     let cluster_weight = usize::try_from(crate::txgraph::CLUSTER_WEIGHT_MAX).unwrap_or(0);
-    object([
+    super::object([
         ("loaded", crate::json::Value::Bool(true)),
         ("size", count_value(info.total.count)),
         ("bytes", count_value(info.total.virtual_size)),
@@ -502,7 +493,7 @@ fn test_json(
     if crate::mempool_accept::exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
         return refused(String::from("max-fee-exceeded"));
     }
-    let fees = object([
+    let fees = super::object([
         (
             "base",
             crate::json::Value::btc_amount(tested.fee.satoshis()),
@@ -639,7 +630,10 @@ impl super::Server {
                 ))]),
             ),
         };
-        Ok(object([first, ("blocks", count_value(estimate.target))]))
+        Ok(super::object([
+            first,
+            ("blocks", count_value(estimate.target)),
+        ]))
     }
 
     pub(super) async fn get_mempool_info(&self) -> Result<crate::json::Value, super::RpcError> {

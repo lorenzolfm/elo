@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"addnode","params":{"node":"[2001:db8::1]:18444","command":"onetry","v2transport":false}}
