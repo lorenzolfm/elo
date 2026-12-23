@@ -61,6 +61,10 @@ pub(crate) struct HeaderInfo {
 
 const IBD_TIP_AGE_SECONDS_MAX: u64 = 24 * 60 * 60;
 
+const FEE_ESTIMATE_TIP_AGE_SECONDS_MAX: u64 = 3 * 60 * 60;
+
+const _: () = assert!(FEE_ESTIMATE_TIP_AGE_SECONDS_MAX <= IBD_TIP_AGE_SECONDS_MAX);
+
 const PROGRESS_TIP_RECENT_SECONDS_MAX: u64 = 2 * 60 * 60;
 
 fn verification_progress(
@@ -426,6 +430,11 @@ impl ChainSnapshot {
         self.best_block_bits
     }
 
+    pub(crate) fn is_initial_download(self, clock: u64) -> bool {
+        self.connected_work < self.work_min
+            || u64::from(self.best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX)
+    }
+
     pub(crate) fn blockchain_info(self, clock: u64) -> BlockchainInfo {
         let blocks = self.utxo.height();
         let headers = self.tip.height();
@@ -434,8 +443,7 @@ impl ChainSnapshot {
         if blocks == headers {
             assert_eq!(self.connected_work, self.tip.work());
         }
-        let initial_block_download = self.connected_work < self.work_min
-            || u64::from(self.best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX);
+        let initial_block_download = self.is_initial_download(clock);
         let verification_progress = verification_progress(
             self.network.chain_tx_data(),
             self.connected_tx_total,
@@ -583,6 +591,26 @@ pub(crate) struct ChainInner {
     work_min: crate::pow::Work,
     store: StoreState,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
+    connect_log: Option<Vec<LoggedBlock>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LoggedBlock {
+    pub(crate) height: usize,
+    pub(crate) hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) bytes: usize,
+    pub(crate) transactions: std::sync::Arc<[crate::transaction::CheckedRegularTransaction]>,
+}
+
+impl LoggedBlock {
+    fn new(block: &crate::block::CheckedBlock) -> LoggedBlock {
+        LoggedBlock {
+            height: block.position().height().get(),
+            hash: block.position().hash(),
+            bytes: block.buffered_bytes(),
+            transactions: block.rest_shared(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2357,6 +2385,7 @@ impl ChainInner {
             work_min,
             store: StoreState::Memory,
             snapshot_tx: None,
+            connect_log: None,
         }
     }
 
@@ -2423,6 +2452,13 @@ impl ChainInner {
             StoreState::Persistent(store) => Some(std::sync::Arc::clone(store)),
             StoreState::Memory | StoreState::CommitInFlight => None,
         }
+    }
+
+    pub(crate) fn is_current(&self, clock: u64) -> bool {
+        let height = self.connected_height();
+        let is_tip_recent = u64::from(self.header_at(height).time)
+            >= clock.saturating_sub(FEE_ESTIMATE_TIP_AGE_SECONDS_MAX);
+        is_tip_recent && height + 1 >= self.below_tip.len() && self.connected_work >= self.work_min
     }
 
     pub(crate) fn header_hash_at(&self, height: usize) -> bitcoin_hashes::sha256d::Hash {
@@ -4915,6 +4951,7 @@ impl ChainInner {
         if self.utxo.needs_flush() {
             if let Err(error) = self.checkpoint_utxo() {
                 if self.needs_recovery() {
+                    self.log_connected(first, &rest[..connected_rest_len]);
                     self.blocks_connected = self.blocks_connected.saturating_add(count);
                     assert!(self.blocks_connected >= self.utxo.height() as u64);
                 } else {
@@ -4928,6 +4965,7 @@ impl ChainInner {
             }
             flushed = true;
         }
+        self.log_connected(first, &rest[..connected_rest_len]);
         self.blocks_connected = self.blocks_connected.saturating_add(count);
         assert!(
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
@@ -4937,6 +4975,36 @@ impl ChainInner {
             self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
         }
         Ok((first_connected, rest_connected))
+    }
+
+    fn log_connected(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) {
+        if let Some(log) = &mut self.connect_log {
+            let first_height = first.position().height().get();
+            while log.pop_if(|block| block.height >= first_height).is_some() {}
+            log.push(LoggedBlock::new(first));
+            log.extend(rest.iter().map(|block| LoggedBlock::new(block)));
+        }
+    }
+
+    pub(crate) fn start_connect_log(&mut self) {
+        self.connect_log = Some(Vec::new());
+    }
+
+    pub(crate) fn take_connected(&mut self) -> Vec<LoggedBlock> {
+        let mut connected = self
+            .connect_log
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        connected.retain(|block| {
+            block.height <= self.connected_height()
+                && self.header_hash_at(block.height) == block.hash
+        });
+        connected
     }
 
     fn push_connected_tx_count(&mut self, tx_count: std::num::NonZeroU32) {
@@ -6277,6 +6345,7 @@ mod tests {
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
             snapshot_tx: None,
+            connect_log: None,
         })
     }
 

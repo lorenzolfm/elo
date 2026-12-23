@@ -488,9 +488,25 @@ impl DeferredChainWork {
     }
 }
 
+const RELAY_OUTBOX_FREE_MIN: usize = crate::net::PEER_OUTBOX_CAPACITY / 2;
+
+const _: () = assert!(RELAY_OUTBOX_FREE_MIN > crate::p2p_bounds::TX_SERVE_BATCH_MAX);
+
 struct ConnectedSession {
     meta: SessionMeta,
     sync: PeerSync,
+}
+
+type RelayJob = std::pin::Pin<
+    Box<
+        dyn Future<Output = Result<crate::tx_relay::JobDone, crate::chain_owner::ChainCallError>>
+            + Send,
+    >,
+>;
+
+struct RelayEvents {
+    job: Option<RelayJob>,
+    announcements: tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
 }
 
 type AddrmanSaveHandle =
@@ -506,6 +522,9 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     decode_pool: Option<crate::block_decode_pool::BlockDecodePool>,
     in_flight_connect:
         Option<tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>>,
+    relay: crate::tx_relay::TxRelay,
+    relay_events: RelayEvents,
+    relay_tip: bitcoin_hashes::sha256d::Hash,
     deferred_chain_work: std::collections::VecDeque<DeferredChainWork>,
     draining_deferred_chain_work: bool,
     pending_schedule: bool,
@@ -600,6 +619,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .as_ref()
             .map(|_| now_instant + crate::addrman::SAVE_INTERVAL);
         let synced_connected_height = chain.snapshot().block_count();
+        let relay_events = RelayEvents {
+            job: None,
+            announcements: chain.watch_announcements(),
+        };
+        let relay_tip = chain.snapshot().best_block_hash();
         Ok(Self {
             chain,
             synced_connected_height,
@@ -609,6 +633,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             window_positions: std::collections::BTreeMap::new(),
             decode_pool: None,
             in_flight_connect: None,
+            relay: crate::tx_relay::TxRelay::new(now_instant.into_std()),
+            relay_events,
+            relay_tip,
             deferred_chain_work: std::collections::VecDeque::new(),
             draining_deferred_chain_work: false,
             pending_schedule: false,
@@ -900,11 +927,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.refresh_metrics(tokio::time::Instant::now().into_std());
 
         loop {
+            if let Err(stop) = self.drive_relay(&mut on_log).await {
+                return stop;
+            }
             let next_wake = self.next_wake();
             let event = next_owner_event(
                 &mut self.inbox_rx,
                 &mut self.in_flight_addrman_save,
                 &mut self.in_flight_connect,
+                &mut self.relay_events,
                 &mut self.decode_pool,
                 &mut self.submissions,
                 next_wake,
@@ -934,6 +965,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 OwnerLoopEvent::BlockSubmitted(submission) => {
                     if let Err(stop) = self.handle_submission(submission, &mut on_log).await {
+                        return stop;
+                    }
+                }
+                OwnerLoopEvent::Relay(event) => {
+                    if let Err(stop) = self.handle_relay_event(*event, &mut on_log).await {
                         return stop;
                     }
                 }
@@ -993,6 +1029,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         if let Some(download_wake) = self.downloader.next_wake() {
             wake = wake.min(tokio::time::Instant::from_std(download_wake));
+        }
+        let now = tokio::time::Instant::now().into_std();
+        let has_relay_job = self.relay_events.job.is_some();
+        if let Some(relay_wake) = self.relay.next_wake(now, has_relay_job) {
+            wake = wake.min(tokio::time::Instant::from_std(relay_wake));
         }
         if self.in_flight_addrman_save.is_none()
             && let Some(save_at) = self.next_addrman_save
@@ -1432,6 +1473,122 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    fn relay_conditions(&self) -> crate::tx_relay::Conditions {
+        let clock = crate::net::clock();
+        crate::tx_relay::Conditions {
+            now: tokio::time::Instant::now().into_std(),
+            is_initial_download: self.chain.snapshot().is_initial_download(clock),
+            min_sat_per_kvb: self
+                .chain
+                .watch_mempool()
+                .borrow()
+                .min_fee
+                .sat_per_kvb(clock),
+        }
+    }
+
+    async fn drive_relay(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let tip = self.chain.snapshot().best_block_hash();
+        if self.relay_tip != tip {
+            self.relay_tip = tip;
+            self.relay.tip_changed();
+        }
+        let conditions = self.relay_conditions();
+        let rng = &mut self.rng;
+        let outbounds = self.relay.tick(&conditions, || rng.next_u64());
+        self.send_relay(outbounds, on_log).await?;
+        if self.relay_events.job.is_none() {
+            let connected = &self.connected;
+            let can_serve = |peer_id| {
+                connected
+                    .get(&peer_id)
+                    .is_some_and(|session| session.meta.tx.capacity() >= RELAY_OUTBOX_FREE_MIN)
+            };
+            if let Some(job) = self.relay.next_job(&conditions, can_serve) {
+                let job = job.run(self.chain.clone(), crate::net::clock());
+                self.relay_events.job = Some(Box::pin(job));
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_relay_event(
+        &mut self,
+        event: RelayEvent,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let done = match event {
+            RelayEvent::Announced(announcement) => {
+                self.relay.announce(announcement);
+                return Ok(());
+            }
+            RelayEvent::JobDone(done) => done.map_err(|_| chain_closed_stop())?,
+        };
+        let now = tokio::time::Instant::now().into_std();
+        let outbounds = self.relay.finish_job(done, now);
+        self.send_relay(outbounds, on_log).await
+    }
+
+    async fn send_relay(
+        &mut self,
+        outbounds: Vec<(crate::peer_manager::PeerId, crate::tx_relay::Outbound)>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        let mut has_dropped = false;
+        for (peer_id, outbound) in outbounds {
+            if !self.connected.contains_key(&peer_id) {
+                continue;
+            }
+            let outbound = crate::net_processing::PeerOutbound::Relay(outbound);
+            if let Err(error) = self.send_to_peer(peer_id, outbound) {
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                has_dropped = true;
+            }
+        }
+        if has_dropped {
+            self.recover_after_peer_drop(on_log).await?;
+        }
+        Ok(())
+    }
+
+    fn receive_relay_part(
+        &mut self,
+        peer_id: crate::peer_manager::PeerId,
+        message: &crate::transport::Message,
+    ) -> Result<(), crate::net::RunError> {
+        let mut input = message.payload();
+        let decode = |input: &mut &[u8]| {
+            crate::protocol::TxEntries::decode(input).map_err(|error| {
+                crate::net::RunError::from(crate::net_processing::PeerError::Inv(error))
+            })
+        };
+        match message.msg_type() {
+            crate::protocol::INV => {
+                let entries = decode(&mut input)?;
+                let now = tokio::time::Instant::now().into_std();
+                self.relay.receive_inv(peer_id, &entries, now);
+            }
+            crate::protocol::GETDATA => {
+                self.relay.receive_get_data(peer_id, decode(&mut input)?);
+            }
+            crate::protocol::NOTFOUND => {
+                let entries = decode(&mut input)?;
+                let now = tokio::time::Instant::now().into_std();
+                self.relay.receive_not_found(peer_id, &entries, now);
+            }
+            crate::protocol::FEEFILTER => {
+                if let Ok(sat_per_kvb) = crate::serialize::Decode::decode(&mut input) {
+                    self.relay.receive_fee_filter(peer_id, sat_per_kvb);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn send_to_peer(
         &self,
         peer_id: crate::peer_manager::PeerId,
@@ -1543,6 +1700,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 address,
                 role,
                 version,
+                tx_id_kind,
                 session_id,
                 handshake_sent,
                 handshake_received,
@@ -1682,6 +1840,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 );
                 assert!(previous_conn.is_none());
                 let now = tokio::time::Instant::now().into_std();
+                if role.relay() == crate::tx_relay::Relay::Transactions && version.relay() {
+                    self.relay.add_peer(peer_id, tx_id_kind, now);
+                }
                 self.update_rpc_stats(peer_id, now);
                 self.refresh_metrics(now);
                 on_log(&crate::logging::Event::Version {
@@ -2252,6 +2413,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if message.msg_type() == crate::protocol::GETADDR {
             self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
             return Ok(());
+        }
+
+        if self.relay.has_peer(peer_id) {
+            if let Err(error) = self.receive_relay_part(peer_id, &message) {
+                self.drop_connected_peer(peer_id, &PeerEnd::Run(error), on_log)?;
+                return self.recover_after_peer_drop(on_log).await;
+            }
+            if message.msg_type() == crate::protocol::TX {
+                self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
+                if let Some(transaction) = crate::tx_relay::decode_transaction(message.payload()) {
+                    self.relay.receive_transaction(peer_id, transaction, permit);
+                }
+                return Ok(());
+            }
         }
 
         let msg_type = message.msg_type();
@@ -3443,6 +3618,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         self.deferred_chain_work
             .retain(|item| item.peer_id() != peer_id);
+        self.relay
+            .remove_peer(peer_id, tokio::time::Instant::now().into_std());
         self.downloader
             .remove_peer(peer_id, self.synced_connected_height);
 
@@ -3575,7 +3752,13 @@ enum OwnerLoopEvent {
     ),
     Inbox(Box<crate::net::ConnToOwner>),
     BlockSubmitted(crate::submission::BlockSubmission),
+    Relay(Box<RelayEvent>),
     Timer,
+}
+
+enum RelayEvent {
+    Announced(crate::tx_relay::Announcement),
+    JobDone(Result<crate::tx_relay::JobDone, crate::chain_owner::ChainCallError>),
 }
 
 fn chain_closed_stop() -> RunStop {
@@ -3590,18 +3773,33 @@ fn shuffle_candidates<T>(items: &mut [T], rng: &mut impl crate::addrman::AddrRng
     }
 }
 
+async fn next_announcement(
+    announcements: &mut tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
+) -> crate::tx_relay::Announcement {
+    loop {
+        match announcements.recv().await {
+            Ok(announcement) => return announcement,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
+        }
+    }
+}
+
 async fn next_owner_event(
     inbox: &mut tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
     in_flight_save: &mut Option<AddrmanSaveHandle>,
     in_flight_connect: &mut Option<
         tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>,
     >,
+    relay_events: &mut RelayEvents,
     decode_pool: &mut Option<crate::block_decode_pool::BlockDecodePool>,
     submissions: &mut Option<crate::submission::BlockSubmissions>,
     next_wake: tokio::time::Instant,
 ) -> OwnerLoopEvent {
     let mut recv = std::pin::pin!(inbox.recv());
     let mut sleep = std::pin::pin!(tokio::time::sleep_until(next_wake));
+    let RelayEvents { job, announcements } = relay_events;
+    let mut announced = std::pin::pin!(next_announcement(announcements));
     std::future::poll_fn(|context| {
         if let Some(handle) = in_flight_save.as_mut()
             && let std::task::Poll::Ready(joined) = std::pin::Pin::new(handle).poll(context)
@@ -3636,6 +3834,19 @@ async fn next_owner_event(
                 }
                 None => *submissions = None,
             }
+        }
+        if let std::task::Poll::Ready(announcement) = announced.as_mut().poll(context) {
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::Announced(
+                announcement,
+            ))));
+        }
+        if let Some(running) = job.as_mut()
+            && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
+        {
+            *job = None;
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::JobDone(
+                done,
+            ))));
         }
         if let std::task::Poll::Ready(()) = sleep.as_mut().poll(context) {
             return std::task::Poll::Ready(OwnerLoopEvent::Timer);
@@ -4532,6 +4743,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut None,
                     wake,
@@ -4542,6 +4754,9 @@ mod tests {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4662,6 +4877,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut None,
                     wake,
@@ -4672,6 +4888,9 @@ mod tests {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4797,6 +5016,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut None,
                     wake,
@@ -4807,6 +5027,9 @@ mod tests {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4921,6 +5144,7 @@ mod tests {
                     &mut node2.inbox_rx,
                     &mut node2.in_flight_addrman_save,
                     &mut node2.in_flight_connect,
+                    &mut node2.relay_events,
                     &mut node2.decode_pool,
                     &mut None,
                     wake,
@@ -4934,6 +5158,9 @@ mod tests {
                         node2.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node2.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node2.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -5026,6 +5253,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut None,
                     wake,
@@ -5036,6 +5264,9 @@ mod tests {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -5622,6 +5853,7 @@ mod tests {
                     destination: node.manual_targets[1].destination(),
                     address: manual_addr.into(),
                     role: crate::peer_manager::PeerRole::Manual,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: None,
                     handshake_sent: Vec::new(),
@@ -6361,6 +6593,7 @@ mod tests {
                         destination: dest,
                         address: addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
+                        tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                         version: fake_version(),
                         session_id: None,
                         handshake_sent: Vec::new(),
@@ -7310,6 +7543,7 @@ mod tests {
                     destination: s_dest,
                     address: auto_during_seed_addr.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: None,
                     handshake_sent: Vec::new(),
@@ -7374,6 +7608,7 @@ mod tests {
                     destination: i_dest,
                     address: auto_idle_addr.into(),
                     role: crate::peer_manager::PeerRole::OutboundFull,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: None,
                     handshake_sent: Vec::new(),
@@ -7869,6 +8104,7 @@ mod tests {
                         destination: dest,
                         address: remote,
                         role: crate::peer_manager::PeerRole::Manual,
+                        tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                         version: fake_version(),
                         session_id: None,
                         handshake_sent: Vec::new(),
@@ -9150,6 +9386,7 @@ mod tests {
                     destination: dest1,
                     address: addr1.into(),
                     role: crate::peer_manager::PeerRole::Manual,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: None,
                     handshake_sent: Vec::new(),
@@ -9210,6 +9447,7 @@ mod tests {
                     destination: dest2,
                     address: addr2.into(),
                     role: crate::peer_manager::PeerRole::Manual,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: Some(sid),
                     handshake_sent: Vec::new(),
@@ -10242,6 +10480,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut None,
                     next_wake,
@@ -10272,6 +10511,9 @@ mod tests {
                         node.handle_conn_event(*message, &mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                    super::OwnerLoopEvent::Relay(event) => {
+                        node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                    }
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -10508,6 +10750,7 @@ mod tests {
                         destination: dest,
                         address: addr.into(),
                         role,
+                        tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                         version: fake_version(),
                         session_id: None,
                         handshake_sent: Vec::new(),
@@ -10632,6 +10875,7 @@ mod tests {
                         destination: dest,
                         address: manual_addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
+                        tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                         version: fake_version(),
                         session_id: None,
                         handshake_sent: Vec::new(),
@@ -10776,6 +11020,7 @@ mod tests {
                     destination: dest_a.clone(),
                     address: addr_a.into(),
                     role: crate::peer_manager::PeerRole::Manual,
+                    tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                     version: fake_version(),
                     session_id: None,
                     handshake_sent: vec![(crate::protocol::VERSION, 111)],
@@ -11062,6 +11307,7 @@ mod tests {
                         destination: dest,
                         address: addr.into(),
                         role: crate::peer_manager::PeerRole::Manual,
+                        tx_id_kind: crate::tx_relay::IdKind::Wtxid,
                         version: fake_version(),
                         session_id: None,
                         handshake_sent: Vec::new(),
@@ -11149,6 +11395,7 @@ mod tests {
                 &mut node.inbox_rx,
                 &mut node.in_flight_addrman_save,
                 &mut node.in_flight_connect,
+                &mut node.relay_events,
                 &mut node.decode_pool,
                 &mut None,
                 wake,
@@ -11159,6 +11406,9 @@ mod tests {
                     node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                 }
                 super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
+                super::OwnerLoopEvent::Relay(event) => {
+                    node.handle_relay_event(*event, &mut on_log).await.unwrap();
+                }
                 super::OwnerLoopEvent::Timer => {
                     node.handle_timers(&mut on_log).await.unwrap();
                 }

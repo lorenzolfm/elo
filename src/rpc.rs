@@ -6,6 +6,8 @@ pub use crate::http::Failure;
 use crate::json::hex_lower;
 use crate::serialize::Decode;
 
+mod mempool;
+
 const COOKIE_USER: &str = "__cookie__";
 
 const COOKIE_SECRET_BYTES: usize = 32;
@@ -16,13 +18,12 @@ const WWW_AUTHENTICATE: &str = "Basic realm=\"jsonrpc\"";
 
 const CONTENT_TYPE_JSON: &str = "application/json";
 
-const BODY_LENGTH_MAX: usize = 64 * 1024;
+const BODY_LENGTH_MAX: usize = 1024 * 1024;
 
-const BLOCK_BODY_LENGTH_MAX: usize = 2 * crate::transaction::BLOCK_WEIGHT_MAX + 512 * 1024;
+const BLOCK_BODY_LENGTH_MAX: usize = 2 * crate::transaction::BLOCK_WEIGHT_MAX + BODY_LENGTH_MAX;
 
 const _: () = assert!(BODY_LENGTH_MAX < BLOCK_BODY_LENGTH_MAX);
-const _: () =
-    assert!(BLOCK_BODY_LENGTH_MAX >= 2 * crate::transaction::BLOCK_WEIGHT_MAX + BODY_LENGTH_MAX);
+const _: () = assert!(BODY_LENGTH_MAX >= 2 * crate::policy::STANDARD_TX_WEIGHT_MAX + 64 * 1024);
 
 const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -110,6 +111,7 @@ enum HelpCategory {
     Mining,
     Network,
     Rawtransactions,
+    Util,
 }
 
 impl HelpCategory {
@@ -121,6 +123,7 @@ impl HelpCategory {
             HelpCategory::Mining => "Mining",
             HelpCategory::Network => "Network",
             HelpCategory::Rawtransactions => "Rawtransactions",
+            HelpCategory::Util => "Util",
         }
     }
 }
@@ -162,6 +165,9 @@ enum RpcMethod {
     GetChainTips,
     GetDifficulty,
     GetIndexInfo,
+    GetMempoolEntry,
+    GetMempoolInfo,
+    GetRawMempool,
     Help,
     Stop,
     Uptime,
@@ -172,6 +178,9 @@ enum RpcMethod {
     GetNetworkInfo,
     GetPeerInfo,
     GetRawTransaction,
+    SendRawTransaction,
+    TestMempoolAccept,
+    EstimateSmartFee,
 }
 
 const BLOCK_HASH_ARG: HelpArg = HelpArg {
@@ -270,7 +279,7 @@ const GENERATE_BLOCK_ARGS: [HelpArg; 3] = [
         aliases: &[],
         arg_type: "json array",
         requirement: Requirement::Required,
-        description: "The raw transactions in hex, in block order. Transaction ids are refused: elo has no mempool to look them up in",
+        description: "The raw transactions in hex, or the ids of mempool transactions, in block order",
     },
     HelpArg {
         name: "submit",
@@ -358,6 +367,9 @@ impl RpcMethod {
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
         RpcMethod::GetIndexInfo,
+        RpcMethod::GetMempoolEntry,
+        RpcMethod::GetMempoolInfo,
+        RpcMethod::GetRawMempool,
         RpcMethod::Help,
         RpcMethod::Stop,
         RpcMethod::Uptime,
@@ -368,6 +380,9 @@ impl RpcMethod {
         RpcMethod::GetNetworkInfo,
         RpcMethod::GetPeerInfo,
         RpcMethod::GetRawTransaction,
+        RpcMethod::SendRawTransaction,
+        RpcMethod::TestMempoolAccept,
+        RpcMethod::EstimateSmartFee,
     ];
 
     const fn parse(name: &str) -> Option<RpcMethod> {
@@ -532,6 +547,12 @@ For verbose = true:
                 args: &[],
                 result: "n    (numeric) The proof-of-work difficulty as a multiple of the minimum difficulty.",
             },
+            RpcMethod::EstimateSmartFee => mempool::ESTIMATE_SMART_FEE_HELP,
+            RpcMethod::GetMempoolEntry => mempool::GET_MEMPOOL_ENTRY_HELP,
+            RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
+            RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
+            RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
+            RpcMethod::TestMempoolAccept => mempool::TEST_MEMPOOL_ACCEPT_HELP,
             RpcMethod::GetIndexInfo => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getindexinfo",
@@ -699,7 +720,7 @@ For verbose = true:
                 category: HelpCategory::Rawtransactions,
                 name: "getrawtransaction",
                 synopsis: "getrawtransaction \"txid\" ( verbosity \"blockhash\" )",
-                description: "Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash.",
+                description: "Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash.",
                 args: &GET_RAW_TRANSACTION_ARGS,
                 result: "\
 For verbosity = false or 0:
@@ -722,10 +743,10 @@ For verbosity = true or 1:
     ...
   ],
   \"hex\": \"hex\",                    (string) The serialized, hex-encoded data for 'txid'
-  \"blockhash\": \"hex\",              (string) The block hash
-  \"confirmations\": n,              (numeric) The confirmations
-  \"time\": n,                       (numeric) The block time in UNIX epoch seconds
-  \"blocktime\": n                   (numeric) The block time in UNIX epoch seconds
+  \"blockhash\": \"hex\",              (string, optional) The block hash. Absent for a mempool transaction
+  \"confirmations\": n,              (numeric, optional) The confirmations
+  \"time\": n,                       (numeric, optional) The block time in UNIX epoch seconds
+  \"blocktime\": n                   (numeric, optional) The block time in UNIX epoch seconds
 }",
             },
         }
@@ -910,6 +931,13 @@ impl From<crate::peer_manager::ConnectedPeer> for ConnectionType {
 }
 
 impl ConnectionType {
+    const fn relays_transactions(self) -> bool {
+        match self {
+            ConnectionType::BlockRelayOnly => false,
+            ConnectionType::OutboundFullRelay | ConnectionType::Manual => true,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             ConnectionType::BlockRelayOnly => "block-relay-only",
@@ -930,6 +958,7 @@ pub struct PeerInfo {
     time_offset: i64,
     session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     connection_type: ConnectionType,
+    relays_transactions: bool,
     mapped_as: Option<std::num::NonZeroU32>,
     starting_height: i32,
     last_send: u64,
@@ -966,6 +995,7 @@ impl PeerInfo {
             time_offset,
             session_id,
             connection_type,
+            relays_transactions: connection_type.relays_transactions() && version.relay(),
             mapped_as,
             starting_height: version.start_height(),
             last_send: 0,
@@ -1593,6 +1623,15 @@ impl Server {
                 self.get_difficulty()
             }
             RpcMethod::GetIndexInfo => self.get_index_info(params)?,
+            RpcMethod::GetMempoolEntry => self.get_mempool_entry(params).await?,
+            RpcMethod::GetMempoolInfo => {
+                require_no_params(params)?;
+                self.get_mempool_info().await?
+            }
+            RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
+            RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
+            RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
+            RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
             RpcMethod::GenerateBlock => self.generate_block(params).await?,
             RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
             RpcMethod::SubmitBlock => self.submit_block(params).await?,
@@ -1800,7 +1839,7 @@ impl Server {
                 "Error: Invalid address or descriptor",
             )
         })?;
-        let transactions = run_blocking(move || raw_transactions(&transactions)).await??;
+        let transactions = self.listed_transactions(transactions).await?;
         let has_transactions = !transactions.is_empty();
 
         let _generating = self.generating.lock().await;
@@ -1830,6 +1869,35 @@ impl Server {
             ));
         }
         Ok(crate::json::Value::Object(entries))
+    }
+
+    async fn listed_transactions(
+        &self,
+        value: crate::json::Value,
+    ) -> Result<Vec<crate::transaction::Transaction>, RpcError> {
+        let listed = run_blocking(move || listed_transactions(&value)).await??;
+        let mut transactions = Vec::with_capacity(listed.len());
+        for item in listed {
+            transactions.push(match item {
+                ListedTransaction::Raw(transaction) => transaction,
+                ListedTransaction::Id(txid) => {
+                    let raw = self
+                        .chain
+                        .raw_mempool_transaction(txid)
+                        .await
+                        .map_err(chain_unavailable)?;
+                    raw.and_then(|raw| crate::transaction::Transaction::decode(&mut &*raw).ok())
+                        .ok_or_else(|| {
+                            let txid = crate::chain::hash_display(txid);
+                            RpcError::new(
+                                RPC_INVALID_ADDRESS_OR_KEY,
+                                format!("Transaction {txid} not in mempool."),
+                            )
+                        })?
+                }
+            });
+        }
+        Ok(transactions)
     }
 
     fn require_regtest(&self) -> Result<(), RpcError> {
@@ -2109,6 +2177,16 @@ impl Server {
                 .await;
         }
 
+        let unconfirmed = self
+            .chain
+            .raw_mempool_transaction(txid)
+            .await
+            .map_err(chain_unavailable)?;
+        if let Some(raw) = unconfirmed {
+            return run_blocking(move || encode_mempool_transaction(&raw, verbosity, &target))
+                .await?;
+        }
+
         if !self.indexes.txindex {
             return Err(RpcError::new(
                 RPC_INVALID_ADDRESS_OR_KEY,
@@ -2209,7 +2287,7 @@ impl Server {
                 String::from("localservicesnames"),
                 service_flag_names_json(local_services),
             ),
-            (String::from("localrelay"), crate::json::Value::Bool(false)),
+            (String::from("localrelay"), crate::json::Value::Bool(true)),
             (String::from("timeoffset"), crate::json::Value::integer(0)),
             (
                 String::from("networkactive"),
@@ -2284,7 +2362,10 @@ impl Server {
                         String::from("servicesnames"),
                         service_flag_names_json(peer.services),
                     ),
-                    (String::from("relaytxes"), crate::json::Value::Bool(false)),
+                    (
+                        String::from("relaytxes"),
+                        crate::json::Value::Bool(peer.relays_transactions),
+                    ),
                     (
                         String::from("lastsend"),
                         crate::json::Value::unsigned(peer.last_send),
@@ -2536,6 +2617,30 @@ fn encode_block_filter(
     ))
 }
 
+fn encode_mempool_transaction(
+    raw: &[u8],
+    verbosity: Verbosity,
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
+    };
+    let encoded = match verbosity {
+        Verbosity::Hex => envelope.encode_hex(raw, *bytes_max)?,
+        Verbosity::Json => {
+            let transaction = crate::transaction::Transaction::decode(&mut &*raw)
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Transaction decode failed"))?;
+            let hashed = crate::transaction::HashedTransaction::new(transaction);
+            envelope.encode_value(&transaction_json(&hashed, raw, None), *bytes_max)?
+        }
+    };
+    Ok(DispatchReply::Encoded(encoded))
+}
+
 fn encode_indexed_transaction(
     indexed: &crate::chain::IndexedTransaction,
     verbosity: Verbosity,
@@ -2555,12 +2660,12 @@ fn encode_indexed_transaction(
             let value = transaction_json(
                 &indexed.transaction,
                 bytes,
-                TransactionLocation {
+                Some(TransactionLocation {
                     source: TransactionSource::Indexed,
                     hash: indexed.stored.block_hash,
                     time: indexed.block_time,
                     confirmations: indexed.confirmations,
-                },
+                }),
             );
             envelope.encode_value(&value, *bytes_max)?
         }
@@ -2713,7 +2818,7 @@ pub(crate) fn transaction_head_fields(
 fn transaction_json(
     hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
-    location: TransactionLocation,
+    location: Option<TransactionLocation>,
 ) -> crate::json::Value {
     let tx = hashed.transaction();
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
@@ -2789,13 +2894,6 @@ fn transaction_json(
         ]));
     }
 
-    let TransactionLocation {
-        source,
-        hash,
-        time,
-        confirmations,
-    } = location;
-    let block_time = u64::from(time);
     let mut fields = transaction_head_fields(hashed, raw_tx);
     fields.extend([
         (String::from("vin"), crate::json::Value::Array(vin)),
@@ -2804,6 +2902,18 @@ fn transaction_json(
             String::from("hex"),
             crate::json::Value::String(hex_lower(raw_tx)),
         ),
+    ]);
+    let Some(TransactionLocation {
+        source,
+        hash,
+        time,
+        confirmations,
+    }) = location
+    else {
+        return crate::json::Value::Object(fields);
+    };
+    let block_time = u64::from(time);
+    fields.extend([
         (
             String::from("blockhash"),
             crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
@@ -2896,12 +3006,12 @@ fn execute_get_raw_transaction_bytes(
             let value = transaction_json(
                 &hashed,
                 raw_tx,
-                TransactionLocation {
+                Some(TransactionLocation {
                     source: TransactionSource::Explicit,
                     hash: info.hash,
                     time: info.header.time,
                     confirmations,
-                },
+                }),
             );
             envelope.encode_value(&value, *bytes_max)?
         }
@@ -3801,9 +3911,12 @@ fn output_script_pubkey(output: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn raw_transactions(
-    value: &crate::json::Value,
-) -> Result<Vec<crate::transaction::Transaction>, RpcError> {
+enum ListedTransaction {
+    Raw(crate::transaction::Transaction),
+    Id(bitcoin_hashes::sha256d::Hash),
+}
+
+fn listed_transactions(value: &crate::json::Value) -> Result<Vec<ListedTransaction>, RpcError> {
     let crate::json::Value::Array(items) = value else {
         return Err(RpcError::new(
             RPC_TYPE_ERROR,
@@ -3818,25 +3931,16 @@ fn raw_transactions(
     }
     items
         .iter()
-        .map(|item| raw_transaction(parse_str_param(item)?))
+        .map(|item| listed_transaction(parse_str_param(item)?))
         .collect()
 }
 
-fn raw_transaction(text: &str) -> Result<crate::transaction::Transaction, RpcError> {
-    let raw = hex_bytes(text);
-    if raw.as_ref().is_some_and(|raw| raw.len() == 32) {
-        return Err(RpcError::new(
-            RPC_INVALID_ADDRESS_OR_KEY,
-            format!(
-                "Transaction {text} is a transaction id. elo has no mempool: pass the raw transaction in hex."
-            ),
-        ));
+fn listed_transaction(text: &str) -> Result<ListedTransaction, RpcError> {
+    if let Ok(txid) = parse_display_hash(text) {
+        return Ok(ListedTransaction::Id(txid));
     }
-    raw.as_deref()
-        .and_then(|mut raw| {
-            let transaction = crate::transaction::Transaction::decode(&mut raw).ok()?;
-            (raw.is_empty() && !transaction.inputs().is_empty()).then_some(transaction)
-        })
+    mempool::decode_transaction(text)
+        .map(ListedTransaction::Raw)
         .ok_or_else(|| {
             RpcError::new(
                 RPC_DESERIALIZATION_ERROR,
@@ -4297,7 +4401,7 @@ mod tests {
         out
     }
 
-    fn temp_cookie(tag: &str) -> std::path::PathBuf {
+    pub(super) fn temp_cookie(tag: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::env::temp_dir().join(format!(
@@ -4372,7 +4476,7 @@ mod tests {
         )
     }
 
-    fn start_server(
+    pub(super) fn start_server(
         chain: &crate::chain_owner::test_support::TestChain,
         path: std::path::PathBuf,
     ) -> Result<super::Server, std::io::Error> {
@@ -4395,7 +4499,11 @@ mod tests {
             .block_on(server.answer(request))
     }
 
-    fn post(server: &super::Server, auth: Option<&str>, body: &str) -> crate::http::Response {
+    pub(super) fn post(
+        server: &super::Server,
+        auth: Option<&str>,
+        body: &str,
+    ) -> crate::http::Response {
         block_on_answer(
             server,
             crate::http::Request {
@@ -4407,7 +4515,7 @@ mod tests {
         )
     }
 
-    fn ok_json(response: crate::http::Response) -> crate::json::Value {
+    pub(super) fn ok_json(response: crate::http::Response) -> crate::json::Value {
         match response {
             crate::http::Response::Ok { content_type, body } => {
                 assert_eq!(content_type, "application/json");
@@ -4418,7 +4526,7 @@ mod tests {
         }
     }
 
-    fn field<'a>(object: &'a crate::json::Value, key: &str) -> &'a crate::json::Value {
+    pub(super) fn field<'a>(object: &'a crate::json::Value, key: &str) -> &'a crate::json::Value {
         let crate::json::Value::Object(entries) = object else {
             panic!("not an object: {object:?}");
         };
@@ -4429,7 +4537,7 @@ mod tests {
             .1
     }
 
-    fn has_field(object: &crate::json::Value, key: &str) -> bool {
+    pub(super) fn has_field(object: &crate::json::Value, key: &str) -> bool {
         let crate::json::Value::Object(entries) = object else {
             panic!("not an object: {object:?}");
         };
@@ -5266,7 +5374,7 @@ mod tests {
                 response
             };
 
-            assert_eq!(super::BODY_LENGTH_MAX, 65_536);
+            assert_eq!(super::BODY_LENGTH_MAX, 1_048_576);
             let base = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
             let exact_fit = format!("{base}{}", " ".repeat(super::BODY_LENGTH_MAX - base.len()));
             assert_eq!(exact_fit.len(), super::BODY_LENGTH_MAX);
@@ -6014,7 +6122,7 @@ mod tests {
             field(net_obj, "localservicesnames"),
             &crate::json::Value::Array(Vec::new())
         );
-        assert_eq!(field(net_obj, "localrelay").as_bool(), Some(false));
+        assert_eq!(field(net_obj, "localrelay").as_bool(), Some(true));
         assert_eq!(field(net_obj, "timeoffset").as_i64(), Some(0));
         assert_eq!(field(net_obj, "networkactive").as_bool(), Some(true));
         assert_eq!(field(net_obj, "connections").as_i64(), Some(0));
@@ -8503,12 +8611,12 @@ mod tests {
         let regular_json = super::transaction_json(
             &crate::transaction::HashedTransaction::new(regular_tx),
             &regular_raw,
-            super::TransactionLocation {
+            Some(super::TransactionLocation {
                 source: super::TransactionSource::Indexed,
                 hash: header1.hash(),
                 time: header1.time,
                 confirmations: std::num::NonZeroU64::MIN,
-            },
+            }),
         );
         assert_ne!(
             field(&regular_json, "txid").as_str(),
@@ -9364,12 +9472,12 @@ mod tests {
             let expected_json = super::transaction_json(
                 &crate::transaction::HashedTransaction::new(tx.clone()),
                 &expected_raw,
-                super::TransactionLocation {
+                Some(super::TransactionLocation {
                     source: super::TransactionSource::Explicit,
                     hash: info.hash,
                     time: info.header.time,
                     confirmations,
-                },
+                }),
             );
             assert_eq!(json_encoded.as_str(), expected_json.to_json());
             let json_val = crate::json::parse(json_encoded.as_str().as_bytes()).unwrap();
@@ -10539,7 +10647,7 @@ mod tests {
                 "generateblock",
                 format!(r#"["raw(51)",["{txid}"]]"#),
                 super::RPC_INVALID_ADDRESS_OR_KEY,
-                "elo has no mempool",
+                "not in mempool.",
             ),
             (
                 "generateblock",
@@ -10716,7 +10824,7 @@ mod tests {
         assert_eq!(server.warnings_at(&[], now), Vec::new());
     }
 
-    fn basic_auth(server: &super::Server) -> String {
+    pub(super) fn basic_auth(server: &super::Server) -> String {
         format!(
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())

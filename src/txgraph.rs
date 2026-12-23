@@ -363,6 +363,7 @@ impl Graph {
         self.put(id, cluster);
     }
 
+    #[cfg(any(test, fuzzing))]
     fn set_fee(&mut self, id: TxId, fee: i64) -> Result<(), Error> {
         let Some(&location) = self.txs.get(&id) else {
             return Ok(());
@@ -599,6 +600,7 @@ impl Scope<'_> {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     fn trim(&mut self) -> Result<Vec<TxId>, Error> {
         self.settle();
         let touched: std::collections::BTreeSet<ClusterId> = self
@@ -692,6 +694,7 @@ impl Groups {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 struct TrimTx {
     id: TxId,
     chunk: Chunk,
@@ -702,12 +705,14 @@ struct TrimTx {
     group: Option<usize>,
 }
 
+#[cfg(any(test, fuzzing))]
 fn link(txs: &mut [TrimTx], parent: usize, child: usize) {
     txs[parent].children.push(child);
     txs[child].parents.push(parent);
     txs[child].waits_for += 1;
 }
 
+#[cfg(any(test, fuzzing))]
 fn trim_txs(txs: &mut [TrimTx], limits: &Limits) -> Vec<TxId> {
     let mut groups = Groups::default();
     let mut ready: std::collections::BTreeSet<(Chunk, usize)> = txs
@@ -827,6 +832,7 @@ impl TxGraph {
         graph.settled = false;
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn set_fee(&mut self, id: TxId, fee: i64) -> Result<(), Error> {
         self.main.set_fee(id, fee)?;
         if let Some(staging) = &mut self.staging {
@@ -904,6 +910,7 @@ impl TxGraph {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn has_staging(&self) -> bool {
         self.staging.is_some()
     }
@@ -912,6 +919,7 @@ impl TxGraph {
         self.scope(level).settled().is_err()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn contains(&self, id: TxId, level: Level) -> bool {
         self.view(level).find(id).is_some()
     }
@@ -920,6 +928,7 @@ impl TxGraph {
         self.view(level).tx_count()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn fee_rate(&self, id: TxId) -> Option<crate::cluster_linearize::FeeFrac> {
         [Level::Main, Level::Top].into_iter().find_map(|level| {
             let view = self.view(level);
@@ -929,6 +938,7 @@ impl TxGraph {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn cluster(&mut self, id: TxId, level: Level) -> Result<Vec<TxId>, Error> {
         let mut scope = self.scope(level);
         scope.settled()?;
@@ -1019,6 +1029,7 @@ impl TxGraph {
         self.main_place(id).map(|(chunk, _)| chunk.feerate)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn compare_main_order(
         &mut self,
         a: TxId,
@@ -1055,6 +1066,7 @@ impl TxGraph {
         })
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn trim(&mut self) -> Result<Vec<TxId>, Error> {
         self.scope(Level::Top).trim()
     }
@@ -1109,6 +1121,7 @@ impl BlockBuilder<'_> {
         self.chunk = self.rest.find(|chunk| !skipped.contains(&chunk.cluster));
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn skip(&mut self) {
         if let Some(chunk) = self.chunk {
             self.skipped.insert(chunk.cluster);

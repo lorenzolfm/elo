@@ -287,11 +287,7 @@ enum ChainCommand {
             Result<crate::submission::Accepted, crate::submission::SubmitError>,
         >,
     },
-    AcceptTransaction {
-        transaction: Box<crate::transaction::Transaction>,
-        clock: u64,
-        reply: tokio::sync::oneshot::Sender<Result<(), crate::mempool_accept::Error>>,
-    },
+    Mempool(crate::mempool_desk::MempoolCommand),
     NodeNewSyncing {
         work_min: crate::pow::Work,
         salt: crate::headerssync::Salt,
@@ -433,6 +429,7 @@ pub struct ChainHandle {
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+    announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
 }
 
 #[derive(Debug)]
@@ -466,24 +463,38 @@ impl ChainOwner {
         inner.attach_snapshot_sender(snapshot_tx);
         let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
+        let announcements = crate::mempool_desk::announcements();
+        let owner_announcements = announcements.clone();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
-            .spawn(move || owner_loop(inner, mempool, cmd_rx))
+            .spawn(move || {
+                let desk =
+                    crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
+                owner_loop(inner, desk, cmd_rx);
+            })
             .map_err(ChainThreadError::Spawn)?;
-        Ok(Self::with_handle(cmd_tx, snapshot_rx, mempool_rx, join))
+        Ok(Self::with_handle(
+            cmd_tx,
+            snapshot_rx,
+            mempool_rx,
+            announcements,
+            join,
+        ))
     }
 
     fn with_handle(
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+        announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
             tx: tx.clone(),
             snapshot,
             mempool,
+            announcements,
             peers: Default::default(),
             indexes: Default::default(),
         };
@@ -527,6 +538,8 @@ impl ChainOwner {
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
+        let announcements = crate::mempool_desk::announcements();
+        let owner_announcements = announcements.clone();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -551,7 +564,12 @@ impl ChainOwner {
                         if open_tx.send(Ok(snapshot_rx)).is_err() {
                             return;
                         }
-                        owner_loop(inner, mempool, cmd_rx);
+                        let desk = crate::mempool_desk::MempoolDesk::new(
+                            mempool,
+                            &mut inner,
+                            owner_announcements,
+                        );
+                        owner_loop(inner, desk, cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -561,7 +579,15 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok(snapshot)) => return Ok(Self::with_handle(cmd_tx, snapshot, mempool_rx, join)),
+            Ok(Ok(snapshot)) => {
+                return Ok(Self::with_handle(
+                    cmd_tx,
+                    snapshot,
+                    mempool_rx,
+                    announcements,
+                    join,
+                ));
+            }
             Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
                 OpenChainProgressError::Open(OpenChainError::Open(error))
             }
@@ -1011,24 +1037,143 @@ impl ChainHandle {
             .await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "until peers (#382) and RPC (#386) send transactions"
-        )
-    )]
+    async fn call_mempool<R>(
+        &self,
+        make_command: impl FnOnce(
+            tokio::sync::oneshot::Sender<R>,
+        ) -> crate::mempool_desk::MempoolCommand,
+    ) -> Result<R, ChainCallError> {
+        self.call(|reply| ChainCommand::Mempool(make_command(reply)))
+            .await
+    }
+
     pub(crate) async fn accept_transaction(
         &self,
         transaction: crate::transaction::Transaction,
         clock: u64,
     ) -> Result<Result<(), crate::mempool_accept::Error>, ChainCallError> {
-        self.call(|reply| ChainCommand::AcceptTransaction {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Accept {
             transaction: Box::new(transaction),
             clock,
             reply,
         })
         .await
+    }
+
+    pub(crate) async fn send_transaction(
+        &self,
+        transaction: crate::transaction::Transaction,
+        sat_per_kvb_max: u64,
+        clock: u64,
+    ) -> Result<Result<crate::mempool_accept::Sent, crate::mempool_accept::SendError>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Send {
+            transaction: Box::new(transaction),
+            sat_per_kvb_max,
+            clock,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn test_transactions(
+        &self,
+        transactions: Vec<crate::transaction::Transaction>,
+        clock: u64,
+    ) -> Result<Result<crate::mempool_desk::Tests, crate::mempool_accept::Error>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Test {
+            transactions,
+            clock,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn mempool_info(
+        &self,
+        clock: u64,
+    ) -> Result<crate::mempool::Info, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Info { clock, reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_txids(
+        &self,
+    ) -> Result<Result<Vec<crate::mempool::Hash>, crate::mempool::Error>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Txids { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_entry(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<Result<Option<crate::mempool::EntryInfo>, crate::mempool::Error>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Entry { txid, reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_entries(
+        &self,
+    ) -> Result<Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Entries { reply })
+            .await
+    }
+
+    pub(crate) async fn raw_mempool_transaction(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<Option<Vec<u8>>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Raw { txid, reply })
+            .await
+    }
+
+    pub(crate) async fn estimate_fee(
+        &self,
+        target: usize,
+        mode: crate::fee_estimator::Mode,
+        clock: u64,
+    ) -> Result<crate::fee_estimator::Estimate, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::EstimateFee {
+            target,
+            mode,
+            clock,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn unknown_transactions(
+        &self,
+        hashes: Vec<crate::protocol::TxHash>,
+    ) -> Result<Vec<crate::protocol::TxHash>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FindUnknown {
+            hashes,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn serve_transactions(
+        &self,
+        entries: Vec<crate::protocol::TxEntry>,
+    ) -> Result<crate::mempool_desk::Served, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Serve { entries, reply })
+            .await
+    }
+
+    pub(crate) async fn announce_unbroadcast(&self) -> Result<(), ChainCallError> {
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::AnnounceUnbroadcast { reply },
+        )
+        .await
+    }
+
+    pub(crate) fn watch_announcements(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement> {
+        self.announcements.subscribe()
     }
 
     pub(crate) async fn node_new_syncing(
@@ -1307,7 +1452,7 @@ pub(crate) fn connect_window_blocks(
 
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
-    mut mempool: crate::mempool::Mempool,
+    mut desk: crate::mempool_desk::MempoolDesk,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     #[cfg(test)]
@@ -1436,13 +1581,7 @@ fn owner_loop(
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }
-            ChainCommand::AcceptTransaction {
-                transaction,
-                clock,
-                reply,
-            } => {
-                let _ = reply.send(mempool.accept(&mut inner, *transaction, clock));
-            }
+            ChainCommand::Mempool(command) => desk.run(command, &mut inner),
             ChainCommand::NodeNewSyncing {
                 work_min,
                 salt,
@@ -1651,6 +1790,7 @@ fn owner_loop(
                 break;
             }
         }
+        desk.follow(&mut inner, crate::net::clock());
     }
 }
 
@@ -1663,7 +1803,12 @@ pub(crate) mod test_support {
 
     impl TestChain {
         pub(crate) fn from_chain(chain: crate::chain::Chain) -> Self {
-            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            Self::from_inner(chain.into_inner())
+        }
+
+        pub(crate) fn from_inner(chain: crate::chain::ChainInner) -> Self {
+            let (owner, handle) =
+                super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES).unwrap();
             Self {
                 owner: Some(owner),
                 handle,
@@ -1791,7 +1936,9 @@ mod tests {
         let stats = *handle.mempool.borrow();
         let rejects: u64 = stats.rejects.by_reason().map(|(_, count)| count).sum();
         let accepts = usize::try_from(stats.accepts).unwrap();
-        assert_eq!(stats.transactions, accepts);
+        let replaced = usize::try_from(stats.evictions.replaced).unwrap();
+        assert_eq!(replaced, 3);
+        assert_eq!(stats.transactions, accepts - replaced);
         assert_eq!(
             accepts + usize::try_from(rejects).unwrap(),
             transactions.len()

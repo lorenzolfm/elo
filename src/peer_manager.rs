@@ -73,6 +73,13 @@ impl PeerRole {
     pub const fn is_automatic_outbound(self) -> bool {
         matches!(self, Self::OutboundFull | Self::BlockRelayOnly)
     }
+
+    pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
+        match self {
+            Self::OutboundFull | Self::Manual => crate::tx_relay::Relay::Transactions,
+            Self::BlockRelayOnly | Self::Feeler => crate::tx_relay::Relay::BlocksOnly,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -2096,7 +2096,12 @@ fn check_pre_handshake_message(
     nonce: u64,
 ) -> crate::misbehavior::Violation {
     let timestamp = i64::try_from(now_secs).unwrap_or(i64::MAX);
-    let (machine, _) = crate::net_processing::HandshakeMachine::begin(addr, timestamp, nonce);
+    let (machine, _) = crate::net_processing::HandshakeMachine::begin(
+        addr,
+        timestamp,
+        nonce,
+        crate::tx_relay::Relay::Transactions,
+    );
     let frame = crate::transport::encode(ADDR_NETWORK, crate::protocol::PING, &0_u64.to_le_bytes());
     let (header, payload) = frame.split_first_chunk().expect("a frame holds a header");
     let header =

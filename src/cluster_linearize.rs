@@ -65,6 +65,7 @@ impl TxSet {
         self.into_iter().next()
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn last(self) -> Option<usize> {
         self.0.checked_ilog2().map(|bit| bit as usize)
     }
@@ -156,6 +157,7 @@ impl FeeFrac {
         FeeFrac { fee, size }
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn is_empty(self) -> bool {
         self.size == 0
     }
@@ -312,6 +314,7 @@ impl DepGraph {
         Ok(index)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn remove_transactions(&mut self, removed: TxSet) {
         self.used -= removed;
         let used = self.used;
@@ -343,6 +346,7 @@ impl DepGraph {
         Ok(())
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn set_fee(&mut self, index: usize, fee: i64) -> Result<(), Error> {
         if !(-FEE_MAX..=FEE_MAX).contains(&fee) {
             return Err(Error::FeeOutOfRange);
@@ -416,6 +420,7 @@ impl DepGraph {
         parents
     }
 
+    #[cfg(test)]
     pub(crate) fn reduced_children(&self, index: usize) -> TxSet {
         let mut children = self.descendants(index) - TxSet::singleton(index);
         for child in children {
@@ -498,6 +503,7 @@ pub(crate) fn chunk_linearization_info(
     chunks
 }
 
+#[cfg(any(test, fuzzing))]
 pub(crate) fn chunk_linearization(depgraph: &DepGraph, linearization: &[usize]) -> Vec<FeeFrac> {
     chunk_linearization_info(depgraph, linearization)
         .into_iter()

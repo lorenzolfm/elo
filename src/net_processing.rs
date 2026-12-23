@@ -322,6 +322,7 @@ fn our_version(
     peer: impl Into<crate::net::RemoteAddr>,
     timestamp: i64,
     nonce: u64,
+    relay: crate::tx_relay::Relay,
 ) -> crate::protocol::Version {
     let unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let addr_recv = peer.into().socket_addr().unwrap_or(unspecified);
@@ -334,7 +335,7 @@ fn our_version(
         nonce,
         user_agent: crate::protocol::UserAgent::elo(),
         start_height: 0,
-        relay: false,
+        relay: relay == crate::tx_relay::Relay::Transactions,
     }
 }
 
@@ -346,6 +347,7 @@ enum State {
     AwaitingVerack {
         theirs: crate::protocol::Version,
         addr_format: crate::addr_relay::AddrFormat,
+        tx_id_kind: crate::tx_relay::IdKind,
         messages_left: std::num::NonZeroU32,
     },
 }
@@ -357,7 +359,11 @@ pub(crate) struct HandshakeMachine(State);
 pub(crate) enum HandshakeMachineStep {
     Wait(HandshakeMachine),
     Reply(HandshakeMachine, HandshakeOutbound),
-    Done(crate::protocol::Version, crate::addr_relay::AddrFormat),
+    Done {
+        version: crate::protocol::Version,
+        addr_format: crate::addr_relay::AddrFormat,
+        tx_id_kind: crate::tx_relay::IdKind,
+    },
 }
 
 impl HandshakeMachine {
@@ -365,8 +371,9 @@ impl HandshakeMachine {
         peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
+        relay: crate::tx_relay::Relay,
     ) -> (HandshakeMachine, HandshakeOutbound) {
-        let ours = our_version(peer, timestamp, nonce);
+        let ours = our_version(peer, timestamp, nonce, relay);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
         let mut input = payload.as_slice();
@@ -391,32 +398,41 @@ impl HandshakeMachine {
                 let machine = HandshakeMachine(State::AwaitingVerack {
                     theirs,
                     addr_format: crate::addr_relay::AddrFormat::V1,
+                    tx_id_kind: crate::tx_relay::IdKind::Txid,
                     messages_left: const { std::num::NonZeroU32::new(MESSAGE_COUNT_MAX - 1).unwrap() },
                 });
                 Ok(HandshakeMachineStep::Reply(
                     machine,
-                    HandshakeOutbound::SendAddrV2AndVerack,
+                    HandshakeOutbound::FeaturesAndVerack,
                 ))
             }
             State::AwaitingVerack {
                 theirs,
-                addr_format,
+                mut addr_format,
+                mut tx_id_kind,
                 messages_left,
             } => {
-                let addr_format = match message.msg_type() {
+                match message.msg_type() {
                     crate::protocol::VERACK => {
-                        return Ok(HandshakeMachineStep::Done(theirs, addr_format));
+                        return Ok(HandshakeMachineStep::Done {
+                            version: theirs,
+                            addr_format,
+                            tx_id_kind,
+                        });
                     }
-                    crate::protocol::SENDADDRV2 => crate::addr_relay::AddrFormat::V2,
-                    crate::protocol::WTXIDRELAY => addr_format,
+                    crate::protocol::SENDADDRV2 => {
+                        addr_format = crate::addr_relay::AddrFormat::V2;
+                    }
+                    crate::protocol::WTXIDRELAY => tx_id_kind = crate::tx_relay::IdKind::Wtxid,
                     _ => return Err(HandshakeError::PreHandshakeMessage),
-                };
+                }
                 let messages_left = std::num::NonZeroU32::new(messages_left.get() - 1)
                     .ok_or(HandshakeError::TooManyMessages)?;
                 Ok(HandshakeMachineStep::Wait(HandshakeMachine(
                     State::AwaitingVerack {
                         theirs,
                         addr_format,
+                        tx_id_kind,
                         messages_left,
                     },
                 )))
@@ -428,7 +444,7 @@ impl HandshakeMachine {
 #[derive(Debug)]
 pub(crate) enum HandshakeOutbound {
     Version(Vec<u8>),
-    SendAddrV2AndVerack,
+    FeaturesAndVerack,
 }
 
 #[derive(Debug)]
@@ -439,6 +455,7 @@ pub(crate) enum PeerOutbound {
     GetAddr,
     GetHeaders(crate::protocol::GetHeaders),
     GetData(crate::protocol::GetData),
+    Relay(crate::tx_relay::Outbound),
 }
 
 #[derive(Debug)]
@@ -4082,7 +4099,12 @@ pub(crate) mod fuzz {
             network,
             crate::script_pool::ScriptPool::single_thread(),
         );
-        let (handshake, outbound) = super::HandshakeMachine::begin(PEER_ADDRESS, timestamp, nonce);
+        let (handshake, outbound) = super::HandshakeMachine::begin(
+            PEER_ADDRESS,
+            timestamp,
+            nonce,
+            crate::tx_relay::Relay::Transactions,
+        );
         machines_start_check(&outbound, timestamp, nonce);
         match handshake_run(&mut script, handshake, nonce) {
             Ok(()) => {
@@ -4167,7 +4189,7 @@ pub(crate) mod fuzz {
         assert_eq!(ours.nonce, nonce);
         assert_eq!(ours.user_agent.as_bytes(), user_agent.as_bytes());
         assert_eq!(ours.start_height, 0);
-        assert!(!ours.relay);
+        assert!(ours.relay);
     }
 
     #[derive(Debug)]
@@ -4266,6 +4288,7 @@ pub(crate) mod fuzz {
             nonce,
             theirs: None,
             addr_format: crate::addr_relay::AddrFormat::V1,
+            tx_id_kind: crate::tx_relay::IdKind::Txid,
             message_count: 0,
         };
         while !script.unread.is_empty() {
@@ -4282,16 +4305,21 @@ pub(crate) mod fuzz {
                 (
                     Ok(super::HandshakeMachineStep::Reply(
                         next,
-                        super::HandshakeOutbound::SendAddrV2AndVerack,
+                        super::HandshakeOutbound::FeaturesAndVerack,
                     )),
                     Ok(HandshakeExpected::Reply),
                 ) => handshake = next,
                 (
-                    Ok(super::HandshakeMachineStep::Done(theirs, addr_format)),
-                    Ok(HandshakeExpected::Done(expected, expected_format)),
+                    Ok(super::HandshakeMachineStep::Done {
+                        version,
+                        addr_format,
+                        tx_id_kind,
+                    }),
+                    Ok(HandshakeExpected::Done(expected, expected_format, expected_kind)),
                 ) => {
-                    assert_eq!(theirs, expected);
+                    assert_eq!(version, expected);
                     assert_eq!(addr_format, expected_format);
+                    assert_eq!(tx_id_kind, expected_kind);
                     return Ok(());
                 }
                 (Err(error), Err(expected)) => {
@@ -4624,7 +4652,12 @@ pub(crate) mod fuzz {
 
         fn version_payload(&mut self, our_nonce: u64, services_selector: u8) -> Vec<u8> {
             let their_nonce = our_nonce.wrapping_add(u64::from(self.byte()));
-            let mut theirs = super::our_version(PEER_ADDRESS, 0, their_nonce);
+            let mut theirs = super::our_version(
+                PEER_ADDRESS,
+                0,
+                their_nonce,
+                crate::tx_relay::Relay::Transactions,
+            );
             theirs.version = super::PROTOCOL_VERSION_MIN + i32::from(self.signed_byte());
             theirs.services = match services_selector.checked_sub(1) {
                 None => crate::protocol::ServiceFlags::NETWORK_WITNESS,
@@ -4824,6 +4857,7 @@ pub(crate) mod fuzz {
         nonce: u64,
         theirs: Option<crate::protocol::Version>,
         addr_format: crate::addr_relay::AddrFormat,
+        tx_id_kind: crate::tx_relay::IdKind,
         message_count: u32,
     }
 
@@ -4831,7 +4865,11 @@ pub(crate) mod fuzz {
     enum HandshakeExpected {
         Wait,
         Reply,
-        Done(crate::protocol::Version, crate::addr_relay::AddrFormat),
+        Done(
+            crate::protocol::Version,
+            crate::addr_relay::AddrFormat,
+            crate::tx_relay::IdKind,
+        ),
     }
 
     impl HandshakeModel {
@@ -4867,13 +4905,20 @@ pub(crate) mod fuzz {
                     HandshakeExpected::Reply
                 }
                 Some(theirs) if msg_type == crate::protocol::VERACK => {
-                    return Ok(HandshakeExpected::Done(theirs.clone(), self.addr_format));
+                    return Ok(HandshakeExpected::Done(
+                        theirs.clone(),
+                        self.addr_format,
+                        self.tx_id_kind,
+                    ));
                 }
                 Some(_) if msg_type == crate::protocol::SENDADDRV2 => {
                     self.addr_format = crate::addr_relay::AddrFormat::V2;
                     HandshakeExpected::Wait
                 }
-                Some(_) if msg_type == crate::protocol::WTXIDRELAY => HandshakeExpected::Wait,
+                Some(_) if msg_type == crate::protocol::WTXIDRELAY => {
+                    self.tx_id_kind = crate::tx_relay::IdKind::Wtxid;
+                    HandshakeExpected::Wait
+                }
                 _ => return Err(super::HandshakeError::PreHandshakeMessage),
             };
             if self.message_count < super::MESSAGE_COUNT_MAX {
@@ -5997,7 +6042,12 @@ mod tests {
             salt: crate::headerssync::Salt,
         ) -> Result<(TestHandshake<'a>, super::HandshakeOutbound), crate::storage::StorageError>
         {
-            let (machine, outbound) = super::HandshakeMachine::begin(peer, timestamp, nonce);
+            let (machine, outbound) = super::HandshakeMachine::begin(
+                peer,
+                timestamp,
+                nonce,
+                crate::tx_relay::Relay::Transactions,
+            );
             if let Some(commit) = chain.prepare_restart_if_below(work_min)? {
                 let completed = commit.run();
                 chain.finish_restart(completed)?;
@@ -6047,7 +6097,11 @@ mod tests {
                         outbound,
                     ))
                 }
-                super::HandshakeMachineStep::Done(_theirs, addr_format) => {
+                super::HandshakeMachineStep::Done {
+                    version: _,
+                    addr_format,
+                    tx_id_kind: _,
+                } => {
                     let state = super::SyncingState::new(
                         self.chain,
                         self.work_min,

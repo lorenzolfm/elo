@@ -452,12 +452,12 @@ pub(crate) fn check_on_tip(
 
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
-mod support {
-    pub(super) const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
+pub(crate) mod support {
+    pub(crate) const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
 
     const STEPS_MAX: usize = 64;
 
-    pub(super) fn clock() -> u64 {
+    pub(crate) fn clock() -> u64 {
         u64::from(NETWORK.genesis().time) + 1_000_000
     }
 
@@ -465,7 +465,7 @@ mod support {
         crate::transaction::Amount::from_satoshis(value).unwrap()
     }
 
-    pub(super) fn block_on(
+    pub(crate) fn block_on(
         prev: crate::block::BlockHeader,
         height: usize,
         tag: u8,
@@ -490,7 +490,7 @@ mod support {
             .unwrap()
     }
 
-    pub(super) fn submit(
+    pub(crate) fn submit(
         chain: &mut crate::chain::ChainInner,
         pool: &mut super::BlockPool,
         block: &crate::block::Block,
