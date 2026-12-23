@@ -1432,6 +1432,15 @@ impl Transaction {
         )
     }
 
+    pub(crate) fn with_output_script(&self, index: usize, script_pubkey: Vec<u8>) -> Transaction {
+        let mut transaction = self.clone();
+        let Transfers::NonEmpty { outputs, .. } = &mut transaction.transfers else {
+            panic!("a transaction with the output {index} has transfers");
+        };
+        outputs[index].script_pubkey = script_pubkey;
+        transaction
+    }
+
     pub(crate) fn coinbase_input(&self) -> Option<&TxIn> {
         match &self.transfers {
             Transfers::NonEmpty { inputs, .. } => match inputs.split_first() {

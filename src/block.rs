@@ -426,6 +426,7 @@ pub enum BlockError {
     BaseSizeTooLarge,
     CoinbaseMissing,
     MultipleCoinbases,
+    SignetSolution(crate::signet::SolutionError),
     Transaction(crate::transaction::TransactionError),
     SigOpsTooMany,
     NonFinalTransaction,
@@ -743,6 +744,20 @@ impl Unmutated {
         }
 
         let network = self.position.network();
+        if self.position.height() > 0
+            && let Some(challenge) = network.signet_challenge()
+        {
+            crate::signet::check_solution(
+                &challenge,
+                &self.header,
+                transactions.first.transaction(),
+                transactions
+                    .rest
+                    .iter()
+                    .map(crate::transaction::HashedTransaction::txid),
+            )
+            .map_err(BlockError::SignetSolution)?;
+        }
         let (height, lock_time_cutoff, bip34_height) = match self.position {
             crate::chain::Position::Block(block) => {
                 assert!(self.header.time > block.prev_median_time_past());
@@ -880,13 +895,24 @@ pub(crate) fn witness_commitment_script(
     script
 }
 
+fn output_commitment(output: &crate::transaction::TxOut) -> Option<&[u8; 32]> {
+    output
+        .script_pubkey
+        .strip_prefix(&WITNESS_COMMITMENT_HEADER)?
+        .first_chunk()
+}
+
 pub(crate) fn witness_commitment(coinbase: &crate::transaction::Transaction) -> Option<&[u8; 32]> {
-    coinbase.outputs().iter().rev().find_map(|output| {
-        output
-            .script_pubkey
-            .strip_prefix(&WITNESS_COMMITMENT_HEADER)?
-            .first_chunk()
-    })
+    coinbase.outputs().iter().rev().find_map(output_commitment)
+}
+
+pub(crate) fn witness_commitment_index(
+    coinbase: &crate::transaction::Transaction,
+) -> Option<usize> {
+    coinbase
+        .outputs()
+        .iter()
+        .rposition(|output| output_commitment(output).is_some())
 }
 
 impl Encode for Block {
@@ -960,6 +986,7 @@ impl std::fmt::Display for BlockError {
             }
             BlockError::CoinbaseMissing => write!(f, "the first transaction is not a coinbase"),
             BlockError::MultipleCoinbases => write!(f, "more than one transaction is a coinbase"),
+            BlockError::SignetSolution(error) => write!(f, "invalid signet solution: {error}"),
             BlockError::Transaction(error) => write!(f, "{error}"),
             BlockError::SigOpsTooMany => {
                 write!(f, "the legacy sigop cost is above {SIGOPS_COST_MAX}")
@@ -1000,12 +1027,24 @@ impl std::error::Error for CheckError {}
 pub(crate) mod fuzz {
     use crate::serialize::{Decode, Encode};
 
-    const NETWORKS: [crate::chainparams::Network; 4] = [
-        crate::chainparams::Network::Mainnet,
-        crate::chainparams::Network::Testnet4,
-        crate::chainparams::Network::Signet,
-        crate::chainparams::Network::Regtest,
-    ];
+    pub(crate) fn op_true_signet() -> crate::chainparams::Network {
+        static NETWORK: std::sync::OnceLock<crate::chainparams::Network> =
+            std::sync::OnceLock::new();
+        *NETWORK.get_or_init(|| {
+            crate::chainparams::SignetConfig::from_hex("51")
+                .expect("OP_TRUE is a challenge")
+                .into_network()
+        })
+    }
+
+    fn networks() -> [crate::chainparams::Network; 4] {
+        [
+            crate::chainparams::Network::Mainnet,
+            crate::chainparams::Network::Testnet4,
+            op_true_signet(),
+            crate::chainparams::Network::Regtest,
+        ]
+    }
 
     fn assert_raw_scan_matches_decode(data: &[u8]) {
         let mut input = data;
@@ -1110,7 +1149,8 @@ pub(crate) mod fuzz {
         let prev_median_time_past = block.header.time.checked_sub(1)?;
         let [network_byte, height_byte, commit_byte, extra_byte] =
             block.header.version.to_le_bytes();
-        let network = NETWORKS[usize::from(network_byte) % NETWORKS.len()];
+        let networks = networks();
+        let network = networks[usize::from(network_byte) % networks.len()];
         let base_height = [
             1,
             network.bip34_height().get(),
@@ -1276,6 +1316,13 @@ pub(crate) mod fuzz {
                 | super::BlockError::CoinbaseHeight => {
                     panic!("a repaired block gives {error:?}")
                 }
+                super::BlockError::SignetSolution(error) => {
+                    assert_eq!(position.network(), op_true_signet());
+                    assert_eq!(
+                        *error == crate::signet::SolutionError::CommitmentMissing,
+                        !commits
+                    );
+                }
                 super::BlockError::MultipleCoinbases
                 | super::BlockError::Transaction(_)
                 | super::BlockError::SigOpsTooMany
@@ -1357,7 +1404,10 @@ pub(crate) mod fuzz {
         let mut rooted = block.clone();
         rooted.header.merkle_root = block.merkle_root().hash;
         let prev_median_time_past = block.header.time.saturating_sub(1);
-        for network in NETWORKS {
+        for network in networks()
+            .into_iter()
+            .chain([crate::chainparams::Network::Signet])
+        {
             for height in [
                 0,
                 network.bip34_height().get(),
@@ -2593,5 +2643,133 @@ mod tests {
             0x00, 0x00, 0x01, 0x01, 0xaa, 0x00, 0x00, 0x00, 0x00,
         ]);
         assert_eq!(super::Block::scan_summary(&malformed_second), None);
+    }
+
+    fn with_solution(block: &super::Block, change: impl FnOnce(&mut Vec<u8>)) -> super::Block {
+        let mut block = block.clone();
+        let transactions = block.transactions.as_mut().unwrap();
+        let index = super::witness_commitment_index(&transactions.first).unwrap();
+        let mut script = transactions.first.outputs()[index].script_pubkey.clone();
+        change(&mut script);
+        transactions.first = transactions.first.with_output_script(index, script);
+        with_merkle_root(block)
+    }
+
+    fn signet_error(
+        block: super::Block,
+        network: crate::chainparams::Network,
+    ) -> crate::signet::SolutionError {
+        match check(block, network, 1) {
+            Err(super::CheckError::Invalid(super::BlockError::SignetSolution(error))) => error,
+            other => panic!("expected a signet solution error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn signed_signet_blocks_pass_only_the_challenge_of_their_network() {
+        let signet = crate::chainparams::Network::Signet;
+        let mutinynet = crate::fixtures::mutinynet();
+        for (raw, network, other, height) in [
+            (crate::fixtures::SIGNET_BLOCK_1, signet, mutinynet, 1),
+            (crate::fixtures::SIGNET_BLOCK_8998, signet, mutinynet, 8998),
+            (crate::fixtures::MUTINYNET_BLOCK_1, mutinynet, signet, 1),
+        ] {
+            let block = crate::fixtures::block(raw);
+            assert_eq!(check(block.clone(), network, height), Ok(()));
+            assert_eq!(
+                check(block, other, height),
+                Err(super::CheckError::Invalid(
+                    super::BlockError::SignetSolution(crate::signet::SolutionError::Script(
+                        crate::script::ScriptError::EvalFalse
+                    ))
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn signet_blocks_without_a_valid_solution_are_invalid() {
+        use crate::signet::SolutionError;
+
+        let signet = crate::chainparams::Network::Signet;
+        let block = crate::fixtures::block(crate::fixtures::SIGNET_BLOCK_1);
+        assert_eq!(
+            signet_error(with_solution(&block, |script| script.truncate(38)), signet),
+            SolutionError::Script(crate::script::ScriptError::InvalidStackOperation)
+        );
+        assert_eq!(
+            signet_error(
+                with_solution(&block, |script| {
+                    script[39] += 1;
+                    script.push(0);
+                }),
+                signet
+            ),
+            SolutionError::Malformed
+        );
+        assert_eq!(
+            signet_error(
+                with_solution(&block, |script| {
+                    script[39] -= 1;
+                    script.pop();
+                }),
+                signet
+            ),
+            SolutionError::Malformed
+        );
+        assert_eq!(
+            signet_error(
+                with_solution(&block, |script| {
+                    script.splice(38.., [6, 0xec, 0xc7, 0xda, 0xa2, 0xff, 0]);
+                }),
+                signet
+            ),
+            SolutionError::Malformed
+        );
+
+        let mut other_time = block.clone();
+        other_time.header.time += 1;
+        let mut other_version = block.clone();
+        other_version.header.version += 1;
+        let mut other_prev = block.clone();
+        other_prev.header.prev = block.header.hash();
+        let mut other_outputs = block.clone();
+        let transactions = other_outputs.transactions.as_mut().unwrap();
+        transactions.first = changed(&transactions.first, |_, outputs| outputs[0].value -= 1);
+        for changed in [
+            other_time,
+            other_version,
+            other_prev,
+            with_merkle_root(other_outputs),
+        ] {
+            assert_eq!(
+                signet_error(changed, signet),
+                SolutionError::Script(crate::script::ScriptError::EvalFalse)
+            );
+        }
+
+        let mut other_nonce = block;
+        other_nonce.header.nonce += 1;
+        other_nonce.header.bits += 1;
+        assert_eq!(check(other_nonce, signet, 1), Ok(()));
+    }
+
+    #[test]
+    fn a_trivial_signet_challenge_needs_only_a_witness_commitment() {
+        let network = crate::chainparams::SignetConfig::from_hex("51")
+            .unwrap()
+            .into_network();
+        let block = valid_block_at(1);
+        assert_eq!(
+            signet_error(block.clone(), network),
+            crate::signet::SolutionError::CommitmentMissing
+        );
+        let committed = with_commitment(block.clone());
+        assert_eq!(check(committed.clone(), network, 1), Ok(()));
+        assert_eq!(check(block, network, 0), Ok(()));
+        assert_eq!(
+            signet_error(committed, crate::chainparams::Network::Signet),
+            crate::signet::SolutionError::Script(crate::script::ScriptError::InvalidStackOperation)
+        );
     }
 }

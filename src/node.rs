@@ -650,6 +650,25 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self
     }
 
+    pub fn with_signet_seed_nodes(mut self, seeds: Vec<crate::net::SeedNode>) -> Self {
+        assert!(seeds.len() <= crate::seeds::SIGNET_SEED_NODES_MAX);
+        if seeds.is_empty() || self.standalone || self.peer_manager.is_connect_only() {
+            return self;
+        }
+        let network = self.chain.network();
+        assert!(network.signet_challenge().is_some());
+        self.seed = Some(SeedCoordinator::new(
+            crate::seeds::SeedFallback::with_seed_nodes(
+                network,
+                seeds,
+                self.start_unix_secs,
+                self.rng.next_u64(),
+                self.proxy.allows_dns_seeds(),
+            ),
+        ));
+        self
+    }
+
     fn now_secs(&self, now_instant: tokio::time::Instant) -> u64 {
         let mono_secs = self.start_unix_secs.saturating_add(
             now_instant
@@ -1211,8 +1230,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .next_action(table_len, || has_dialable.then_some(()), now_secs);
         match action {
             crate::seeds::SeedAction::DialAddrMan(()) => {}
-            crate::seeds::SeedAction::QueryDnsSeed { seed, port } => {
-                let seed_dest = crate::net::Destination::seed(seed, port);
+            crate::seeds::SeedAction::QuerySeed(seed) => {
+                let seed_dest = seed.destination();
                 on_log(&crate::logging::Event::Dial {
                     destination: &seed_dest,
                     role: None,
@@ -1220,12 +1239,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     failure: None,
                 })
                 .map_err(RunStop::Stdout)?;
-                let handle = crate::net::spawn_seed_lookup(
-                    seed,
-                    port,
-                    self.proxy.onlynet,
-                    self.inbox_tx.clone(),
-                );
+                let handle =
+                    crate::net::spawn_seed_lookup(seed, self.proxy.onlynet, self.inbox_tx.clone());
                 self.seed
                     .as_mut()
                     .expect("seed coordinator present")
@@ -1260,8 +1275,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     let wait = seed.backoff.wait_after(&reason);
                     seed.activity = SeedActivity::Backoff(now_instant + wait);
                     self.metrics.record_reconnect();
-                    if let Some(seeds) = crate::net::Seeds::new(self.chain.network()) {
-                        let dest = seeds.choose();
+                    let dest = seed
+                        .fallback
+                        .first_seed()
+                        .map(crate::net::SeedNode::destination)
+                        .or_else(|| {
+                            crate::net::Seeds::new(self.chain.network()).map(|seeds| seeds.choose())
+                        });
+                    if let Some(dest) = dest {
                         on_log(&crate::logging::Event::End {
                             destination: &dest,
                             reason: &reason,
@@ -1728,7 +1749,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.drop_connected_peer(peer_id, &end, on_log)?;
                 self.recover_after_peer_drop(on_log).await?;
             }
-            crate::net::ConnToOwner::SeedLookup { seed, port, result } => {
+            crate::net::ConnToOwner::SeedLookup { seed, result } => {
                 let in_flight = self.seed.as_mut().and_then(SeedCoordinator::take_in_flight);
                 if in_flight.is_none() {
                     return Ok(());
@@ -1750,7 +1771,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         self.drive_dials(on_log)?
                     }
                     Err(error) => {
-                        let seed_dest = crate::net::Destination::seed(seed, port);
+                        let seed_dest = seed.destination();
                         let reason = PeerEnd::Handshake(crate::net::HandshakeError::Lookup(error));
                         on_log(&crate::logging::Event::End {
                             destination: &seed_dest,
@@ -5888,12 +5909,13 @@ mod tests {
             );
             node.seed.as_mut().unwrap().activity =
                 super::SeedActivity::InFlight(tokio::spawn(std::future::pending::<()>()));
-            let seed = crate::chainparams::Network::Signet.seeds()[0];
-            let port = crate::chainparams::Network::Signet.default_port();
+            let seed = crate::net::SeedNode::from_static(
+                crate::chainparams::Network::Signet.seeds()[0],
+                crate::chainparams::Network::Signet.default_port(),
+            );
             node.handle_conn_event(
                 crate::net::ConnToOwner::SeedLookup {
-                    seed,
-                    port,
+                    seed: seed.clone(),
                     result: Ok(vec![
                         crate::net::PeerAddress::new("23.20.0.1:38333".parse().unwrap()).unwrap(),
                     ]),
@@ -5918,8 +5940,7 @@ mod tests {
                 .unwrap();
             node.handle_conn_event(
                 crate::net::ConnToOwner::SeedLookup {
-                    seed,
-                    port,
+                    seed: seed.clone(),
                     result: Err(crate::net::LookupError::Empty),
                 },
                 &mut on_log,
@@ -6040,8 +6061,7 @@ mod tests {
             node2
                 .handle_conn_event(
                     crate::net::ConnToOwner::SeedLookup {
-                        seed,
-                        port,
+                        seed: seed.clone(),
                         result: Ok(vec![a1]),
                     },
                     &mut on_log,
@@ -6090,8 +6110,7 @@ mod tests {
                 node2
                     .handle_conn_event(
                         crate::net::ConnToOwner::SeedLookup {
-                            seed,
-                            port,
+                            seed: seed.clone(),
                             result: Err(crate::net::LookupError::Empty),
                         },
                         &mut on_log,
@@ -6142,8 +6161,7 @@ mod tests {
                 node3
                     .handle_conn_event(
                         crate::net::ConnToOwner::SeedLookup {
-                            seed,
-                            port,
+                            seed: seed.clone(),
                             result: Err(crate::net::LookupError::Empty),
                         },
                         &mut on_log,
@@ -7256,12 +7274,13 @@ mod tests {
                 .unwrap();
             assert!(node.seed.as_ref().unwrap().is_in_flight());
 
-            let seed = crate::chainparams::Network::Signet.seeds()[0];
-            let port = crate::chainparams::Network::Signet.default_port();
+            let seed = crate::net::SeedNode::from_static(
+                crate::chainparams::Network::Signet.seeds()[0],
+                crate::chainparams::Network::Signet.default_port(),
+            );
             node.handle_conn_event(
                 crate::net::ConnToOwner::SeedLookup {
-                    seed,
-                    port,
+                    seed: seed.clone(),
                     result: Ok(vec![bad_seed_addr]),
                 },
                 &mut on_log,
@@ -7303,8 +7322,7 @@ mod tests {
             .unwrap();
             node.handle_conn_event(
                 crate::net::ConnToOwner::SeedLookup {
-                    seed,
-                    port,
+                    seed: seed.clone(),
                     result: Ok(vec![bad_seed_addr]),
                 },
                 &mut on_log,
@@ -13211,6 +13229,77 @@ mod tests {
             node.prune_window_positions_through(5);
             assert!(node.window_positions.is_empty());
             assert_eq!(node.first_missing_window_height(6, 8), Some(6));
+        });
+    }
+
+    #[test]
+    fn a_signet_seed_node_address_goes_to_addrman_only_in_automatic_mode() {
+        runtime().block_on(async {
+            let network = crate::fixtures::mutinynet();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(
+                crate::chain::Chain::new(network),
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let seed = crate::config::signet_seed_node("45.79.52.207:39000").unwrap();
+            let target = crate::config::peer_target("127.0.0.1", network).unwrap();
+            for (mode, seeded) in [
+                (
+                    super::PeerMode::ConnectOnly {
+                        peers: vec![target],
+                    },
+                    false,
+                ),
+                (
+                    super::PeerMode::Automatic {
+                        manual_peers: Vec::new(),
+                    },
+                    true,
+                ),
+            ] {
+                let addrman =
+                    crate::addrman::AddrMan::new([18; 32], network, LoopbackOctetGroup::distinct());
+                let policy = mode.build_policy(Vec::new()).unwrap();
+                let mut node = new_test_node(
+                    &chain,
+                    crate::peer_manager::PeerManager::new(policy, addrman),
+                    DetRng(18),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_stale_tip,
+                    None,
+                )
+                .with_signet_seed_nodes(Vec::new());
+                assert!(node.seed.is_none());
+                node = node.with_signet_seed_nodes(vec![seed.clone()]);
+                assert_eq!(node.seed.is_some(), seeded);
+                if seeded {
+                    let mut destinations = Vec::new();
+                    let mut on_log = |event: &crate::logging::Event<'_>| {
+                        if let crate::logging::Event::Dial { destination, .. } = event {
+                            destinations.push(destination.to_string());
+                        }
+                        Ok(())
+                    };
+                    node.drive_seeds(
+                        tokio::time::Instant::now(),
+                        crate::net::clock(),
+                        &mut on_log,
+                    )
+                    .unwrap();
+                    let event = node.inbox_rx.recv().await.unwrap();
+                    node.handle_conn_event(event, &mut on_log).await.unwrap();
+                    assert_eq!(destinations[0], "45.79.52.207:39000");
+                    let address = "45.79.52.207:39000"
+                        .parse::<std::net::SocketAddr>()
+                        .unwrap();
+                    assert!(node.peer_manager.addrman().get(address).is_some());
+                }
+                node.drain_background().await;
+            }
         });
     }
 }

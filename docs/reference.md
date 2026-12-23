@@ -34,7 +34,8 @@ unconnected blocks (from height 1 on an empty state) in parallel across synced p
 `getdata` (`MSG_WITNESS_BLOCK`) across a 1024-block moving window above the connected tip,
 with at most 16 blocks in flight per peer. On each `block` that it asked for, elo checks that its transactions match the
 merkle root and witness commitment of its header, and checks the transaction,
-size, coinbase, sigop, finality, BIP34 height and weight rules. It buffers
+size, coinbase, sigop, finality, BIP34 height and weight rules. On signet, it also
+checks the BIP325 block solution of each block above genesis. It buffers
 out-of-order blocks up to the 1024-block window and a 64 MiB byte cap and connects each block in order
 to its in-memory UTXO set, checking BIP30, input availability, coinbase
 maturity, value conservation, BIP68 relative lock-times, P2SH and witness
@@ -123,7 +124,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -137,7 +138,8 @@ For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
 JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
-and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`.
+and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
+[custom signet](#custom-signet), `<network>` is `signet_<magic>`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 elo verifies every script of every block. `--v1` forces the
@@ -207,15 +209,55 @@ too large file. A crash leaves no file, so elo does
 not dial the same anchors again after each crash. `--connect` mode does not
 use anchors.
 
+### Custom signet
+
+`--signetchallenge <hex>` selects a custom signet by its BIP325 block challenge, a
+script of 1 to 10,000 bytes. `--signetseednode <host[:port]>` adds a seed
+(repeatable up to 8). Both options apply only to `signet`; with another network,
+elo exits with 2.
+
+```sh
+elo --datadir /tmp/elo-data --signetchallenge <hex> --signetseednode <host[:port]> signet
+```
+
+elo derives the P2P magic from the challenge: the first 4 bytes of the double
+SHA-256 of the script with its compact-size length. This magic goes into the v1
+frames, the BIP324 handshake, the block storage, `addrman.dat` and `anchors.dat`.
+The state of a custom signet is in `<datadir>/signet_<magic>/`, with the magic in
+8 hex digits. The challenge of the global signet selects the global signet, with
+its directory `<datadir>/signet/`.
+
+A custom signet has the genesis block, the default port (38333) and the consensus
+rules of signet, with the 10 min block interval in the difficulty rule. elo does not
+support a signet with another block interval. A custom signet has a minimum chain
+work of zero, no DNS seeds and no fixed seeds. Without `--signetseednode`, `--peer`,
+`--connect`, an anchor or a populated `addrman.dat`, elo has no first peer and logs a
+`bootstrap` warning.
+
+A seed node is a public IP address, an `.onion` address or a name. An address goes
+into the address table. For a name, elo looks up `x9.<name>` first and then the name,
+as for the built-in seeds.
+A name needs DNS, so automatic mode refuses it with `--proxy` or with only
+`--onlynet onion`. For a node on a private or loopback address, use `--peer` or
+`--connect`. On the global signet, the seed nodes replace the built-in DNS seeds, and
+the fixed seeds stay as a fallback. `--connect` does not use seed nodes.
+
+For each block above genesis, elo runs the block solution against the challenge, as
+Bitcoin Core does, with the P2SH, WITNESS, DERSIG and NULLDUMMY script flags. The
+solution is in the witness commitment output of the coinbase, in the first push that
+starts with `ecc7daa2`. A block with no witness commitment, or with a malformed or
+invalid solution, is invalid.
+
 ## Configuration
 
 With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 17 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 19 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`, `peer`, and
+`script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`,
+`signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
 which overrides global settings. Omitted settings use built-in defaults.
@@ -244,6 +286,11 @@ replaces the entire configured list and selects the corresponding mode.
 `peer = []` clears inherited targets and restores automatic discovery, or
 standalone mode on regtest.
 `connect` requires at least one target and disables automatic discovery.
+
+`signetchallenge` takes a hex string, and `signetseednode` takes a non-empty array of
+up to 8 distinct seeds. Put them under `[signet]`. At top level, they are an error when
+the network is not `signet`. In `[main]`, `[testnet4]` or `[regtest]`, they are always
+an error. CLI `--signetseednode` replaces the entire configured list.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -288,7 +335,7 @@ level=info event=stop signal=SIGTERM
 | `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
-| `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat` |
+| `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |
 | `dial` | `info` | `destination` `role` `asn`: elo starts a lookup and dial (`role` is `outbound_full`, `block_relay_only`, `feeler`, or `manual` for peer dials, and `asn` is emitted when ASMap maps the IP). When the dial of one address of a name fails and another address comes next, also `address` `attempt` `addresses` `reason`, at most one line each 5 s |
 | `version` | `info` | `peer` `version` `services` `user_agent` `start_height` `relay` `role` `transport`: `transport` is `v1` or `v2`. When ASMap maps the peer IP, also `asn`. For `v2` connections, also `session_id` |
 | `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
@@ -417,7 +464,8 @@ Each `POST /` requires credentials from the cookie file in
 `__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
 Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
 default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
-`<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`, or to the path passed to
+`<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`
+(`<datadir>/signet_<magic>/.cookie` on a custom signet), or to the path passed to
 `--rpc-cookie <path>`. elo creates the cookie file atomically with mode `0600` and deletes it on a
 clean stop.
 
@@ -466,6 +514,9 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash. |
+
+On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks
+do not have this field.
 
 `getindexinfo` accepts `txindex` or `basic block filter index`. An empty name returns all
 enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.

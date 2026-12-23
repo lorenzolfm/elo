@@ -1397,7 +1397,8 @@ const _: () = match ALL_NETWORKS[0] {
     crate::chainparams::Network::Mainnet
     | crate::chainparams::Network::Testnet4
     | crate::chainparams::Network::Signet
-    | crate::chainparams::Network::Regtest => {}
+    | crate::chainparams::Network::Regtest
+    | crate::chainparams::Network::CustomSignet(_) => {}
 };
 
 #[cfg(any(test, fuzzing))]

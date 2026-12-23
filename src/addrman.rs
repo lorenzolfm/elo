@@ -193,7 +193,8 @@ pub fn is_acceptable(
                 crate::chainparams::Network::Regtest => true,
                 crate::chainparams::Network::Mainnet
                 | crate::chainparams::Network::Testnet4
-                | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
+                | crate::chainparams::Network::Signet
+                | crate::chainparams::Network::CustomSignet(_) => !crate::net::is_reserved(ip),
             }
         }
         crate::net::NetAddr::V6(v6) => {
@@ -205,7 +206,8 @@ pub fn is_acceptable(
                 crate::chainparams::Network::Regtest => true,
                 crate::chainparams::Network::Mainnet
                 | crate::chainparams::Network::Testnet4
-                | crate::chainparams::Network::Signet => !crate::net::is_reserved(ip),
+                | crate::chainparams::Network::Signet
+                | crate::chainparams::Network::CustomSignet(_) => !crate::net::is_reserved(ip),
             }
         }
     }
@@ -4720,5 +4722,21 @@ mod tests {
         assert_eq!(selected.addr, addr);
         assert!(selected.from_tried);
         assert_eq!(rng.idx, rng.values.len());
+    }
+
+    #[test]
+    fn a_custom_signet_has_its_own_addrman_file_and_takes_only_routable_addresses() {
+        let custom = crate::fixtures::mutinynet();
+        let signet = crate::chainparams::Network::Signet;
+        let mapper = crate::netgroup::NetGroupManager::disabled();
+        let written = super::AddrMan::new([0x42; 32], custom, mapper.clone()).encode();
+        assert_eq!(written[8..12], [0xa5, 0xdf, 0x2d, 0xcb]);
+        assert!(super::AddrMan::decode(custom, mapper.clone(), &written).is_ok());
+        assert!(super::AddrMan::decode(signet, mapper, &written).is_err());
+
+        assert!(super::is_acceptable(v4_addr(44, 1, 2, 3, 38333), custom));
+        assert!(!super::is_acceptable(v4_addr(10, 1, 2, 3, 38333), custom));
+        let loopback = std::net::SocketAddr::new("::1".parse().unwrap(), 38333);
+        assert!(!super::is_acceptable(loopback, custom));
     }
 }

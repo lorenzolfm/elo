@@ -1265,7 +1265,8 @@ impl UtxoSet {
             crate::chainparams::Network::Mainnet => Bip30Check::Enforce,
             crate::chainparams::Network::Testnet4
             | crate::chainparams::Network::Signet
-            | crate::chainparams::Network::Regtest => Bip30Check::SkipPostBip34,
+            | crate::chainparams::Network::Regtest
+            | crate::chainparams::Network::CustomSignet(_) => Bip30Check::SkipPostBip34,
         };
         let outcome = self.connect_block_with_storage(
             None,
@@ -2688,7 +2689,7 @@ pub(crate) mod fuzz {
             0 => crate::chainparams::Network::Regtest,
             1 => crate::chainparams::Network::Mainnet,
             2 => crate::chainparams::Network::Testnet4,
-            _ => crate::chainparams::Network::Signet,
+            _ => crate::block::fuzz::op_true_signet(),
         };
         let (mut utxo, mut model_coins, mut headers, mut median_times_past) =
             initial_state(network);
@@ -3035,7 +3036,8 @@ pub(crate) mod fuzz {
             let has_witness = rest
                 .iter()
                 .any(crate::transaction::Transaction::has_witness);
-            let coinbase_witness = if has_witness && allow_witness {
+            let needs_commitment = has_witness || network.signet_challenge().is_some();
+            let coinbase_witness = if needs_commitment && allow_witness {
                 let reserved = [0; 32];
                 let wtxids = std::iter::once([0; 32])
                     .chain(rest.iter().map(|tx| tx.wtxid().to_byte_array()))

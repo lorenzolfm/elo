@@ -67,6 +67,7 @@ fn body_reject(error: crate::block::CheckError) -> &'static str {
             BlockError::Empty | BlockError::BaseSizeTooLarge => "bad-blk-length",
             BlockError::CoinbaseMissing => "bad-cb-missing",
             BlockError::MultipleCoinbases => "bad-cb-multiple",
+            BlockError::SignetSolution(_) => "bad-signet-blksig",
             BlockError::Transaction(error) => crate::mempool_accept::Rule::from(
                 crate::mempool::InvalidTransaction::Transaction(error),
             )
@@ -1186,5 +1187,16 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(runtime.block_on(submitter.submit(Vec::new())), None);
+    }
+
+    #[test]
+    fn a_bad_signet_solution_has_the_reject_reason_of_core() {
+        let error = crate::block::BlockError::SignetSolution(
+            crate::signet::SolutionError::CommitmentMissing,
+        );
+        assert_eq!(
+            super::body_reject(crate::block::CheckError::Invalid(error)),
+            "bad-signet-blksig"
+        );
     }
 }

@@ -3364,6 +3364,9 @@ mod tests {
         let signet = super::SessionKeys::derive(&secret, crate::chainparams::Network::Signet);
         assert_ne!(mainnet.session_id, signet.session_id);
         assert_ne!(mainnet.initiator_l, signet.initiator_l);
+        let custom = super::SessionKeys::derive(&secret, crate::fixtures::mutinynet());
+        assert_ne!(custom.session_id, signet.session_id);
+        assert_ne!(custom.initiator_l, signet.initiator_l);
 
         let initiator = super::Bip324Cipher::from_session_keys(&mainnet, super::Role::Initiator);
         let responder = super::Bip324Cipher::from_session_keys(&mainnet, super::Role::Responder);

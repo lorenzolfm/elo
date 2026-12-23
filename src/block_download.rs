@@ -1466,7 +1466,7 @@ mod tests {
         BufferedInvalid {
             culprit: crate::p2p_bounds::PeerId,
             error: crate::utxo::ConnectError,
-            connected_prefix: super::ConnectedBatch,
+            connected_prefix: Box<super::ConnectedBatch>,
         },
     }
 
@@ -1521,7 +1521,7 @@ mod tests {
                     Err(AcceptError::BufferedInvalid {
                         culprit,
                         error,
-                        connected_prefix,
+                        connected_prefix: Box::new(connected_prefix),
                     })
                 }
                 crate::chain_owner::NodeConnectBlocksOutcome::Storage {

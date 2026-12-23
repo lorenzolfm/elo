@@ -132,10 +132,18 @@ mod tests {
             Err(super::DecodeError::BadMagic)
         );
 
-        let wrong_network = super::encode(TEST_MAGIC, other_net, LEN_MIN, |_| {});
-        assert_eq!(
-            super::decode(&wrong_network, TEST_MAGIC, net, LEN_MIN, LEN_MAX),
-            Err(super::DecodeError::WrongNetwork)
-        );
+        let signet = crate::chainparams::Network::Signet;
+        let custom_signet = crate::fixtures::mutinynet();
+        for (written, read) in [
+            (other_net, net),
+            (signet, custom_signet),
+            (custom_signet, signet),
+        ] {
+            let wrong_network = super::encode(TEST_MAGIC, written, LEN_MIN, |_| {});
+            assert_eq!(
+                super::decode(&wrong_network, TEST_MAGIC, read, LEN_MIN, LEN_MAX),
+                Err(super::DecodeError::WrongNetwork)
+            );
+        }
     }
 }

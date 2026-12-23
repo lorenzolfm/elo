@@ -219,14 +219,14 @@ impl Seeds {
             .map(|&seed| (random.hash_one(seed), seed))
             .fold(first, std::cmp::min);
         Destination::Seed {
-            seed: Seed(seed),
+            seed: Seed(std::borrow::Cow::Borrowed(seed)),
             port: self.port,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Seed(&'static str);
+pub(crate) struct Seed(std::borrow::Cow<'static, str>);
 
 impl Seed {
     fn services_name(&self) -> String {
@@ -254,13 +254,69 @@ pub(crate) enum Destination {
     },
 }
 
-impl Destination {
-    pub(crate) fn seed(seed: &'static str, port: std::num::NonZeroU16) -> Destination {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeedHost {
+    Address(PeerAddress),
+    Dns {
+        seed: Seed,
+        port: std::num::NonZeroU16,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedNode(SeedHost);
+
+impl SeedNode {
+    pub(crate) fn from_static(seed: &'static str, port: std::num::NonZeroU16) -> SeedNode {
         assert!(!seed.is_empty());
-        Destination::Seed {
-            seed: Seed(seed),
+        SeedNode(SeedHost::Dns {
+            seed: Seed(std::borrow::Cow::Borrowed(seed)),
             port,
+        })
+    }
+
+    pub(crate) fn from_name(name: &Name, port: std::num::NonZeroU16) -> Option<SeedNode> {
+        if is_onion_host(name.as_str()) {
+            return None;
         }
+        Some(SeedNode(SeedHost::Dns {
+            seed: Seed(std::borrow::Cow::Owned(name.as_str().to_owned())),
+            port,
+        }))
+    }
+
+    pub(crate) fn from_address(address: PeerAddress) -> Option<SeedNode> {
+        if address.net_addr().as_ip().is_some_and(is_reserved) {
+            return None;
+        }
+        Some(SeedNode(SeedHost::Address(address)))
+    }
+
+    pub fn needs_dns(&self) -> bool {
+        matches!(self.0, SeedHost::Dns { .. })
+    }
+
+    pub(crate) fn destination(&self) -> Destination {
+        match &self.0 {
+            SeedHost::Address(address) => Destination::Address(*address),
+            SeedHost::Dns { seed, port } => Destination::Seed {
+                seed: seed.clone(),
+                port: *port,
+            },
+        }
+    }
+
+    pub fn peer_target(&self) -> Option<crate::node::PeerTarget> {
+        match &self.0 {
+            SeedHost::Address(address) => Some(crate::node::PeerTarget::Address(*address)),
+            SeedHost::Dns { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SeedNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.destination())
     }
 }
 
@@ -1519,7 +1575,7 @@ async fn lookup_seed(
     discouraged: Option<&crate::misbehavior::Discouraged>,
 ) -> Result<Vec<PeerAddress>, LookupError> {
     assert!(!seed.is_empty());
-    lookup_seed_addresses(&Seed(seed), port, AllowedNetworks::ALL, discouraged)
+    lookup_seed_addresses(&Seed(seed.into()), port, AllowedNetworks::ALL, discouraged)
         .await
         .map(Addresses::into_vec)
 }
@@ -1554,7 +1610,7 @@ where
         Ok(addresses) => Ok(addresses),
         Err(error @ LookupError::Timeout { .. }) => Err(error),
         Err(LookupError::Failed(_) | LookupError::Empty) => seed_order(
-            resolver(seed.0.to_owned(), port).await?,
+            resolver(seed.0.clone().into_owned(), port).await?,
             allowed,
             discouraged,
         ),
@@ -2477,8 +2533,7 @@ pub(crate) enum ConnToOwner {
         error: RunError,
     },
     SeedLookup {
-        seed: &'static str,
-        port: std::num::NonZeroU16,
+        seed: SeedNode,
         result: Result<Vec<PeerAddress>, LookupError>,
     },
 }
@@ -2516,17 +2571,19 @@ pub(crate) fn spawn_connection(
 }
 
 pub(crate) fn spawn_seed_lookup(
-    seed: &'static str,
-    port: std::num::NonZeroU16,
+    seed: SeedNode,
     allowed: AllowedNetworks,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let result = lookup_seed_addresses(&Seed(seed), port, allowed, None)
-            .await
-            .map(Addresses::into_vec);
+        let result = match &seed.0 {
+            SeedHost::Address(address) => Ok(vec![*address]),
+            SeedHost::Dns { seed, port } => lookup_seed_addresses(seed, *port, allowed, None)
+                .await
+                .map(Addresses::into_vec),
+        };
         let _ = to_owner
-            .send(ConnToOwner::SeedLookup { seed, port, result })
+            .send(ConnToOwner::SeedLookup { seed, result })
             .await;
     })
 }
@@ -4235,7 +4292,7 @@ mod tests {
             let seeds = super::Seeds::new(network).unwrap();
             assert_eq!(seeds.port, network.default_port(), "{network:?}");
             for seed in std::iter::once(seeds.first).chain(seeds.rest.iter().copied()) {
-                let seed = super::Seed(seed);
+                let seed = super::Seed(seed.into());
                 assert_eq!(seed.services_name(), format!("x9.{seed}"));
                 for name in [seed.services_name(), seed.to_string()] {
                     assert!(super::Name::new(&name).is_some(), "{name}");
@@ -4256,7 +4313,8 @@ mod tests {
             assert_eq!(port, network.default_port());
             chosen.insert(seed.0);
         }
-        let expected: std::collections::BTreeSet<&str> = network.seeds().iter().copied().collect();
+        let expected: std::collections::BTreeSet<std::borrow::Cow<'static, str>> =
+            network.seeds().iter().map(|&seed| seed.into()).collect();
         assert_eq!(chosen, expected);
     }
 
@@ -4933,7 +4991,7 @@ mod tests {
     #[test]
     fn lookup_seed_helpers_and_post_sync_address_callback_work() {
         let port = std::num::NonZeroU16::new(8333).unwrap();
-        let seed_dest = super::Destination::seed("seed.bitcoin.sipa.be.", port);
+        let seed_dest = super::SeedNode::from_static("seed.bitcoin.sipa.be.", port).destination();
         assert_eq!(seed_dest.to_string(), "seed.bitcoin.sipa.be.:8333");
 
         let addr1 = std::net::SocketAddr::from(([1, 1, 1, 1], 8333));
@@ -4948,7 +5006,7 @@ mod tests {
         .into_vec();
         assert_eq!(list, vec![p1, p2]);
 
-        let seed = super::Seed("seed.example.");
+        let seed = super::Seed("seed.example.".into());
         let mut queried = Vec::new();
         let ok = block_on(super::lookup_seed_with(
             &seed,
@@ -5851,7 +5909,7 @@ mod tests {
         ));
 
         let seed_dest = super::Destination::Seed {
-            seed: super::Seed("seed.example.invalid"),
+            seed: super::Seed("seed.example.invalid".into()),
             port: std::num::NonZeroU16::new(8333).unwrap(),
         };
         assert!(matches!(

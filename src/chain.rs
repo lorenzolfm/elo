@@ -5848,7 +5848,8 @@ pub(crate) mod fuzz {
                 crate::chainparams::Network::Testnet4 => (i64::from(header.time) - 600).max(0),
                 crate::chainparams::Network::Mainnet
                 | crate::chainparams::Network::Signet
-                | crate::chainparams::Network::Regtest => 0,
+                | crate::chainparams::Network::Regtest
+                | crate::chainparams::Network::CustomSignet(_) => 0,
             };
             assert_eq!(
                 i64::from(crate::pow::timewarp_time_min(network, ancestors(2016))),

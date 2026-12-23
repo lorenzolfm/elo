@@ -10,6 +10,24 @@ const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback addr
 
 const ONION_BOOTSTRAP_REASON: &str = "DNS and clearnet fixed seeds are unavailable under --onlynet onion; pass --peer, --connect, or a populated addrman.dat";
 
+const CUSTOM_SIGNET_BOOTSTRAP_REASON: &str =
+    "a custom signet has no built-in seeds; pass --signetseednode, --peer, or --connect";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapWarning {
+    Onion,
+    CustomSignet,
+}
+
+impl BootstrapWarning {
+    const fn reason(self) -> &'static str {
+        match self {
+            BootstrapWarning::Onion => ONION_BOOTSTRAP_REASON,
+            BootstrapWarning::CustomSignet => CUSTOM_SIGNET_BOOTSTRAP_REASON,
+        }
+    }
+}
+
 const FIELDS_COUNT_MAX: usize = 12;
 
 const KEY_LENGTH_MAX: usize = 16;
@@ -75,7 +93,7 @@ pub enum Event<'a> {
         asmap: &'a crate::asmap::Asmap,
     },
     Proxy(crate::net::ProxyConfig),
-    Bootstrap,
+    Bootstrap(BootstrapWarning),
     Dial {
         destination: &'a dyn std::fmt::Display,
         role: Option<crate::peer_manager::PeerRole>,
@@ -169,7 +187,7 @@ impl Event<'_> {
             Event::Ready { .. } => "ready",
             Event::Asmap { .. } => "asmap",
             Event::Proxy(_) => "proxy",
-            Event::Bootstrap => "bootstrap",
+            Event::Bootstrap(_) => "bootstrap",
             Event::Dial { .. } => "dial",
             Event::Version { .. } => "version",
             Event::V2Fallback { .. } => "v2_fallback",
@@ -206,7 +224,7 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Index { .. }
             | Event::Migrate(_) => Level::Info,
-            Event::Bootstrap
+            Event::Bootstrap(_)
             | Event::V2Fallback { .. }
             | Event::Stall { .. }
             | Event::StaleTip { .. }
@@ -279,8 +297,8 @@ impl Event<'_> {
                     line.field("onion", onion);
                 }
             }
-            Event::Bootstrap => {
-                line.field("reason", ONION_BOOTSTRAP_REASON);
+            Event::Bootstrap(warning) => {
+                line.field("reason", warning.reason());
             }
             Event::Dial {
                 destination,
@@ -1398,14 +1416,22 @@ mod tests {
         assert!(all_fields.len() <= super::LINE_LENGTH_MAX);
         assert!(all_fields.split_whitespace().count() <= super::FIELDS_COUNT_MAX);
 
-        let warning = line(super::Event::Bootstrap);
-        assert_eq!(
-            warning,
-            format!(
-                "level=warn event=bootstrap reason=\"{}\"\n",
-                super::ONION_BOOTSTRAP_REASON
-            )
-        );
-        assert!(warning.len() <= super::LINE_LENGTH_MAX);
+        for (warning, reason) in [
+            (
+                super::BootstrapWarning::Onion,
+                super::ONION_BOOTSTRAP_REASON,
+            ),
+            (
+                super::BootstrapWarning::CustomSignet,
+                super::CUSTOM_SIGNET_BOOTSTRAP_REASON,
+            ),
+        ] {
+            let warning = line(super::Event::Bootstrap(warning));
+            assert_eq!(
+                warning,
+                format!("level=warn event=bootstrap reason=\"{reason}\"\n")
+            );
+            assert!(warning.len() <= super::LINE_LENGTH_MAX);
+        }
     }
 }

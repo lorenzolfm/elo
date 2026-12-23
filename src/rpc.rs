@@ -450,6 +450,7 @@ For verbosity = 1:
   \"chainwork\": \"hex\",            (string) Total amount of work in active chain, in hexadecimal
   \"size_on_disk\": n,             (numeric) Estimated size of the block and undo files on disk in bytes
   \"pruned\": bool,                (boolean) Whether blocks are subject to pruning (always false)
+  \"signet_challenge\": \"hex\",     (string, optional) The block challenge (aka. block script) (only present on signet)
   \"warnings\": [                  (json array) Any network and blockchain warnings
     \"str\",
     ...
@@ -1900,7 +1901,7 @@ impl Server {
 
     fn get_blockchain_info(&self) -> crate::json::Value {
         let info = self.chain.snapshot().blockchain_info(crate::net::clock());
-        crate::json::Value::Object(vec![
+        let mut fields = vec![
             (
                 String::from("chain"),
                 crate::json::Value::String(String::from(info.network.rpc_chain_name())),
@@ -1956,11 +1957,18 @@ impl Server {
                 crate::json::Value::unsigned(info.size_on_disk),
             ),
             (String::from("pruned"), crate::json::Value::Bool(false)),
-            (
-                String::from("warnings"),
-                crate::json::Value::Array(self.warnings(&self.peers())),
-            ),
-        ])
+        ];
+        if let Some(challenge) = info.network.signet_challenge() {
+            fields.push((
+                String::from("signet_challenge"),
+                crate::json::Value::String(hex_lower(challenge.as_slice())),
+            ));
+        }
+        fields.push((
+            String::from("warnings"),
+            crate::json::Value::Array(self.warnings(&self.peers())),
+        ));
+        crate::json::Value::Object(fields)
     }
 
     fn get_chain_tips(&self) -> crate::json::Value {
@@ -3721,7 +3729,7 @@ fn parse_hash_argument(name: &str, text: &str) -> Result<bitcoin_hashes::sha256d
     Ok(bitcoin_hashes::sha256d::Hash::from_byte_array(out))
 }
 
-fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
     let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
     if !remainder.is_empty() {
         return None;
@@ -10556,5 +10564,38 @@ mod tests {
             "Basic {}",
             encode_base64(server.cookie.credentials.as_bytes())
         )
+    }
+
+    #[test]
+    fn getblockchaininfo_has_the_challenge_only_on_signet() {
+        for (network, chain_name, challenge) in [
+            (crate::chainparams::Network::Mainnet, "main", None),
+            (crate::chainparams::Network::Testnet4, "testnet4", None),
+            (crate::chainparams::Network::Regtest, "regtest", None),
+            (
+                crate::chainparams::Network::Signet,
+                "signet",
+                Some(
+                    "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae",
+                ),
+            ),
+            (
+                crate::fixtures::mutinynet(),
+                "signet",
+                Some(crate::fixtures::MUTINYNET_CHALLENGE),
+            ),
+        ] {
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(
+                crate::chain::Chain::new(network),
+            );
+            let server = start_server(&chain, temp_cookie(network.dir_name())).unwrap();
+            let info = server.get_blockchain_info();
+            assert_eq!(field(&info, "chain").as_str(), Some(chain_name));
+            let crate::json::Value::Object(fields) = &info else {
+                panic!("expected an object");
+            };
+            let found = fields.iter().find(|(name, _)| name == "signet_challenge");
+            assert_eq!(found.and_then(|(_, value)| value.as_str()), challenge);
+        }
     }
 }

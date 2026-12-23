@@ -3073,4 +3073,28 @@ mod tests {
         input.extend_from_slice(&[0xaa; 16]);
         super::fuzz::v2_frame(&input);
     }
+
+    #[test]
+    fn a_custom_signet_frames_with_the_magic_of_its_challenge() {
+        let custom = crate::fixtures::mutinynet();
+        let signet = crate::chainparams::Network::Signet;
+        let mut framed = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
+        framed[..4].copy_from_slice(&[0xa5, 0xdf, 0x2d, 0xcb]);
+        let (header, _) = split(&framed);
+        assert!(super::decode_header(custom, header).is_ok());
+        assert_eq!(
+            super::decode_header(signet, header),
+            Err(super::Error::WrongMagic {
+                expected: signet,
+                found: [0xa5, 0xdf, 0x2d, 0xcb],
+            })
+        );
+        framed[..4].copy_from_slice(&signet.magic());
+        let (header, _) = split(&framed);
+        let error = super::decode_header(custom, header).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "wrong network: peer sent signet, expected signet_a5df2dcb"
+        );
+    }
 }
