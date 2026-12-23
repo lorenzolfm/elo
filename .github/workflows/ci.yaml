@@ -132,25 +132,7 @@ jobs:
       - id: push
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
-          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          head="$(git ls-remote --exit-code origin refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
-          tags=("sha-$GITHUB_SHA")
-          if test "$head_sha" = "$GITHUB_SHA"; then
-            tags+=("main")
-          fi
-          for tag in "${tags[@]}"; do
-            docker tag elo-fuzz:local "ghcr.io/lorenzolfm/elo-fuzz:$tag"
-            docker push "ghcr.io/lorenzolfm/elo-fuzz:$tag"
-          done
-          digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo-fuzz:sha-$GITHUB_SHA" \
-            --format '{{.Manifest.Digest}}')"
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        run: bash ci/push-image.sh elo-fuzz:local ghcr.io/lorenzolfm/elo-fuzz
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
@@ -202,25 +184,7 @@ jobs:
       - id: push
         env:
           GHCR_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
-          echo "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-          head="$(git ls-remote --exit-code origin refs/heads/main)"
-          head_sha="${head%%[[:space:]]*}"
-          [[ $head_sha =~ ^[0-9a-f]{40}$ ]]
-          tags=("sha-$GITHUB_SHA")
-          if test "$head_sha" = "$GITHUB_SHA"; then
-            tags+=("main")
-          fi
-          for tag in "${tags[@]}"; do
-            docker tag elo-mutants:local "ghcr.io/lorenzolfm/elo-mutants:$tag"
-            docker push "ghcr.io/lorenzolfm/elo-mutants:$tag"
-          done
-          digest="$(docker buildx imagetools inspect "ghcr.io/lorenzolfm/elo-mutants:sha-$GITHUB_SHA" \
-            --format '{{.Manifest.Digest}}')"
-          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        run: bash ci/push-image.sh elo-mutants:local ghcr.io/lorenzolfm/elo-mutants
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
