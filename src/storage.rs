@@ -1374,6 +1374,110 @@ struct SharedActiveSegment {
     sync_state: SegmentSyncState,
 }
 
+trait PosixFileGroup: std::fmt::Debug + Send + Sync + 'static {
+    const WORKFLOW: &'static str;
+
+    fn check_file(_file: FileId) {}
+
+    fn check_removed_kind(_kind: SegmentKind) {}
+
+    fn with_read_handle<R>(
+        &self,
+        file: FileId,
+        read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError>;
+
+    fn with_write_handle<R>(
+        &self,
+        file: FileId,
+        write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError>;
+
+    fn read_sectors(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        out: &mut [Sector],
+    ) -> Result<(), StorageError> {
+        Self::check_file(file);
+        assert!(!out.is_empty());
+        self.with_read_handle(file, |handle| {
+            read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
+        })
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        out: AlignedReadBuffer<'_>,
+    ) -> Result<(), StorageError> {
+        Self::check_file(file);
+        self.with_read_handle(file, |handle| {
+            read_aligned_bytes_from_handle(handle, file, start_sector, out)
+        })
+    }
+
+    fn write_sectors(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        data: &[Sector],
+    ) -> Result<(), StorageError> {
+        Self::check_file(file);
+        assert!(!data.is_empty());
+        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_sectors_to_handle(handle, file, range, data, scratch)
+        })
+    }
+
+    fn write_aligned_bytes(
+        &self,
+        file: FileId,
+        start_sector: u64,
+        data: &AlignedSectorBuf,
+    ) -> Result<(), StorageError> {
+        Self::check_file(file);
+        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_aligned_bytes_to_handle(handle, file, range, data)
+        })
+    }
+
+    fn write_padded_bytes(
+        &self,
+        scratch: &IoScratch,
+        file: FileId,
+        start_sector: u64,
+        data: &[u8],
+    ) -> Result<(), StorageError> {
+        Self::check_file(file);
+        assert!(!data.is_empty());
+        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
+        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
+        self.with_write_handle(file, |handle| {
+            write_padded_bytes_to_handle(handle, file, range, data, scratch)
+        })
+    }
+
+    fn sync(&self, file: FileId) -> Result<(), StorageError>;
+
+    fn truncate_sectors(&self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
+        Self::check_file(file);
+        let byte_len = sector_byte_offset(sector_count);
+        self.with_write_handle(file, |handle| {
+            handle
+                .set_len(byte_len)
+                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
+        })
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError>;
+}
+
 #[derive(Debug)]
 struct PosixBlockFiles {
     dir: std::path::PathBuf,
@@ -1548,6 +1652,27 @@ impl PosixBlockFiles {
         }
     }
 
+    fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
+        assert_ne!(kind, SegmentKind::Filter);
+        let file = kind.file_id(segment);
+        if let Some(handle) = self.cached_active_segment(kind, segment) {
+            let metadata = handle
+                .metadata()
+                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+            return Ok(metadata.len());
+        }
+        let path = self.segment_path(kind, segment);
+        match std::fs::metadata(&path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
+        }
+    }
+}
+
+impl PosixFileGroup for PosixBlockFiles {
+    const WORKFLOW: &'static str = "block staging or checkpoint";
+
     fn with_read_handle<R>(
         &self,
         file: FileId,
@@ -1579,71 +1704,6 @@ impl PosixBlockFiles {
         }
     }
 
-    fn read_sectors(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        assert!(!out.is_empty());
-        self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
-        })
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.with_read_handle(file, |handle| {
-            read_aligned_bytes_from_handle(handle, file, start_sector, out)
-        })
-    }
-
-    fn write_sectors(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        data: &[Sector],
-    ) -> Result<(), StorageError> {
-        assert!(!data.is_empty());
-        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        self.with_write_handle(file, |handle| {
-            write_sectors_to_handle(handle, file, range, data, scratch)
-        })
-    }
-
-    fn write_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        data: &AlignedSectorBuf,
-    ) -> Result<(), StorageError> {
-        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
-        self.with_write_handle(file, |handle| {
-            write_aligned_bytes_to_handle(handle, file, range, data)
-        })
-    }
-
-    fn write_padded_bytes(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        assert!(!data.is_empty());
-        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
-        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        self.with_write_handle(file, |handle| {
-            write_padded_bytes_to_handle(handle, file, range, data, scratch)
-        })
-    }
-
     #[cfg_attr(false, mutants::skip)]
     fn sync(&self, file: FileId) -> Result<(), StorageError> {
         match self.target(file) {
@@ -1652,15 +1712,6 @@ impl PosixBlockFiles {
                 .sync_all()
                 .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
         }
-    }
-
-    fn truncate_sectors(&self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
-        let byte_len = sector_byte_offset(sector_count);
-        self.with_write_handle(file, |handle| {
-            handle
-                .set_len(byte_len)
-                .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
-        })
     }
 
     fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
@@ -1673,121 +1724,6 @@ impl PosixBlockFiles {
                 Ok(metadata.len())
             }
         }
-    }
-
-    fn segment_file_bytes(&self, kind: SegmentKind, segment: u32) -> Result<u64, StorageError> {
-        assert_ne!(kind, SegmentKind::Filter);
-        let file = kind.file_id(segment);
-        if let Some(handle) = self.cached_active_segment(kind, segment) {
-            let metadata = handle
-                .metadata()
-                .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
-            return Ok(metadata.len());
-        }
-        let path = self.segment_path(kind, segment);
-        match std::fs::metadata(&path) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(StorageError::from_io(file, Operation::Metadata, &error)),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct PosixBlockStorage {
-    files: std::sync::Arc<PosixBlockFiles>,
-    io_scratch: std::sync::Arc<IoScratch>,
-}
-
-impl PosixBlockStorage {
-    fn with_shared(
-        files: std::sync::Arc<PosixBlockFiles>,
-        io_scratch: std::sync::Arc<IoScratch>,
-    ) -> PosixBlockStorage {
-        PosixBlockStorage { files, io_scratch }
-    }
-}
-
-impl Storage for PosixBlockStorage {
-    fn io_scratch(&self) -> Option<&IoScratch> {
-        Some(self.io_scratch.as_ref())
-    }
-
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        self.files
-            .read_sectors(self.io_scratch.as_ref(), file, start_sector, out)
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        self.files.read_aligned_bytes(file, start_sector, out)
-    }
-
-    fn write_sectors(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &[Sector],
-    ) -> Result<(), StorageError> {
-        self.files
-            .write_sectors(self.io_scratch.as_ref(), file, start_sector, data)
-    }
-
-    fn write_aligned_bytes(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &AlignedSectorBuf,
-    ) -> Result<(), StorageError> {
-        self.files.write_aligned_bytes(file, start_sector, data)
-    }
-
-    fn write_padded_bytes(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        self.files
-            .write_padded_bytes(self.io_scratch.as_ref(), file, start_sector, data)
-    }
-
-    #[cfg_attr(false, mutants::skip)]
-    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
-        self.files.sync(file)
-    }
-
-    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
-        self.files.truncate_sectors(file, sector_count)
-    }
-
-    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
-        self.files.file_bytes(file)
-    }
-
-    fn remove_segments_above(
-        &mut self,
-        _kind: SegmentKind,
-        _max_segment: u32,
-    ) -> Result<(), StorageError> {
-        panic!("remove_segments_above is not used by off-lock block staging or checkpoint");
-    }
-
-    fn block_sector_reader(&self) -> BlockSectorReader {
-        panic!("block_sector_reader is not used by off-lock block staging or checkpoint");
-    }
-
-    fn index_sector_reader(&self) -> IndexSectorReader {
-        panic!("index_sector_reader is not used by off-lock block staging or checkpoint");
     }
 }
 
@@ -1980,13 +1916,17 @@ impl PosixIndexFiles {
             .join(SegmentKind::Filter.dir_name())
             .join(SegmentKind::Filter.file_name(segment))
     }
+}
 
-    fn write_handle(&self, file: FileId) -> Result<std::sync::Arc<std::fs::File>, StorageError> {
+impl PosixFileGroup for PosixIndexFiles {
+    const WORKFLOW: &'static str = "index preparation";
+
+    fn check_file(file: FileId) {
         assert!(file.is_index_file());
-        match file {
-            FileId::FilterSegment(segment) => self.ensure_filter_segment_open_for_write(segment),
-            file => self.ensure_lazy_file_open(file),
-        }
+    }
+
+    fn check_removed_kind(kind: SegmentKind) {
+        assert_eq!(kind, SegmentKind::Filter);
     }
 
     fn with_read_handle<R>(
@@ -2013,71 +1953,17 @@ impl PosixIndexFiles {
         }
     }
 
-    fn read_sectors(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        assert!(file.is_index_file());
-        assert!(!out.is_empty());
-        self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
-        })
-    }
-
-    fn read_aligned_bytes(
+    fn with_write_handle<R>(
         &self,
         file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
+        write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
         assert!(file.is_index_file());
-        self.with_read_handle(file, |handle| {
-            read_aligned_bytes_from_handle(handle, file, start_sector, out)
-        })
-    }
-
-    fn write_sectors(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        data: &[Sector],
-    ) -> Result<(), StorageError> {
-        assert!(file.is_index_file());
-        assert!(!data.is_empty());
-        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        let handle = self.write_handle(file)?;
-        write_sectors_to_handle(handle.as_ref(), file, range, data, scratch)
-    }
-
-    fn write_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        data: &AlignedSectorBuf,
-    ) -> Result<(), StorageError> {
-        assert!(file.is_index_file());
-        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
-        let handle = self.write_handle(file)?;
-        write_aligned_bytes_to_handle(handle.as_ref(), file, range, data)
-    }
-
-    fn write_padded_bytes(
-        &self,
-        scratch: &IoScratch,
-        file: FileId,
-        start_sector: u64,
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        assert!(file.is_index_file());
-        assert!(!data.is_empty());
-        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
-        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        let handle = self.write_handle(file)?;
-        write_padded_bytes_to_handle(handle.as_ref(), file, range, data, scratch)
+        let handle = match file {
+            FileId::FilterSegment(segment) => self.ensure_filter_segment_open_for_write(segment)?,
+            file => self.ensure_lazy_file_open(file)?,
+        };
+        write(handle.as_ref())
     }
 
     #[cfg_attr(false, mutants::skip)]
@@ -2159,6 +2045,49 @@ impl SectorReader for PosixUtxoGridReader {
         out: AlignedReadBuffer<'_>,
     ) -> Result<(), StorageError> {
         read_aligned_bytes_from_handle(&self.0, FileId::UtxoGrid, start_sector, out)
+    }
+}
+
+impl PosixFileGroup for PosixUtxoGridReader {
+    const WORKFLOW: &'static str = "utxo grid compaction";
+
+    fn check_file(file: FileId) {
+        assert_eq!(file, FileId::UtxoGrid);
+    }
+
+    fn with_read_handle<R>(
+        &self,
+        file: FileId,
+        read: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        read(&self.0)
+    }
+
+    fn with_write_handle<R>(
+        &self,
+        file: FileId,
+        write: impl FnOnce(&std::fs::File) -> Result<R, StorageError>,
+    ) -> Result<R, StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        write(&self.0)
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn sync(&self, file: FileId) -> Result<(), StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        self.0
+            .sync_all()
+            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
+    }
+
+    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
+        assert_eq!(file, FileId::UtxoGrid);
+        let metadata = self
+            .0
+            .metadata()
+            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
+        Ok(metadata.len())
     }
 }
 
@@ -2268,20 +2197,25 @@ impl SegmentReader for PosixSegmentReader {
 }
 
 #[derive(Debug)]
-struct PosixIndexStorage {
-    files: std::sync::Arc<PosixIndexFiles>,
+struct DetachedPosixStorage<F> {
+    files: std::sync::Arc<F>,
     io_scratch: std::sync::Arc<IoScratch>,
 }
 
-impl PosixIndexStorage {
+impl<F: PosixFileGroup> DetachedPosixStorage<F> {
     fn with_shared(
-        files: std::sync::Arc<PosixIndexFiles>,
+        files: std::sync::Arc<F>,
         io_scratch: std::sync::Arc<IoScratch>,
-    ) -> PosixIndexStorage {
-        PosixIndexStorage { files, io_scratch }
+    ) -> DetachedPosixStorage<F> {
+        DetachedPosixStorage { files, io_scratch }
     }
+}
 
-    #[cfg(test)]
+#[cfg(test)]
+type PosixIndexStorage = DetachedPosixStorage<PosixIndexFiles>;
+
+#[cfg(test)]
+impl PosixIndexStorage {
     fn new(dir: std::path::PathBuf) -> PosixIndexStorage {
         PosixIndexStorage::with_shared(
             std::sync::Arc::new(PosixIndexFiles::new(dir)),
@@ -2289,13 +2223,12 @@ impl PosixIndexStorage {
         )
     }
 
-    #[cfg(test)]
     fn cached_handle(&self, file: FileId) -> Option<std::sync::Arc<std::fs::File>> {
         self.files.cached_handle(file)
     }
 }
 
-impl Storage for PosixIndexStorage {
+impl<F: PosixFileGroup> Storage for DetachedPosixStorage<F> {
     fn io_scratch(&self) -> Option<&IoScratch> {
         Some(self.io_scratch.as_ref())
     }
@@ -2366,159 +2299,25 @@ impl Storage for PosixIndexStorage {
         kind: SegmentKind,
         _max_segment: u32,
     ) -> Result<(), StorageError> {
-        assert_eq!(kind, SegmentKind::Filter);
-        panic!("remove_segments_above is not used by off-lock index preparation");
+        F::check_removed_kind(kind);
+        panic!(
+            "remove_segments_above is not used by off-lock {}",
+            F::WORKFLOW
+        );
     }
 
     fn block_sector_reader(&self) -> BlockSectorReader {
-        panic!("block_sector_reader is not used by off-lock index preparation");
+        panic!(
+            "block_sector_reader is not used by off-lock {}",
+            F::WORKFLOW
+        );
     }
 
     fn index_sector_reader(&self) -> IndexSectorReader {
-        panic!("index_sector_reader is not used by off-lock index preparation");
-    }
-}
-
-#[derive(Debug)]
-struct PosixUtxoGridStorage {
-    utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-    io_scratch: std::sync::Arc<IoScratch>,
-}
-
-impl PosixUtxoGridStorage {
-    fn with_shared(
-        utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-        io_scratch: std::sync::Arc<IoScratch>,
-    ) -> PosixUtxoGridStorage {
-        PosixUtxoGridStorage {
-            utxo_grid,
-            io_scratch,
-        }
-    }
-}
-
-impl Storage for PosixUtxoGridStorage {
-    fn io_scratch(&self) -> Option<&IoScratch> {
-        Some(self.io_scratch.as_ref())
-    }
-
-    fn read_sectors(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: &mut [Sector],
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        assert!(!out.is_empty());
-        read_sectors_from_handle(
-            &self.utxo_grid.0,
-            FileId::UtxoGrid,
-            start_sector,
-            out,
-            Some(self.io_scratch.as_ref()),
-        )
-    }
-
-    fn read_aligned_bytes(
-        &self,
-        file: FileId,
-        start_sector: u64,
-        out: AlignedReadBuffer<'_>,
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        read_aligned_bytes_from_handle(&self.utxo_grid.0, FileId::UtxoGrid, start_sector, out)
-    }
-
-    fn write_sectors(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &[Sector],
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        assert!(!data.is_empty());
-        let range = SectorByteRange::new(start_sector, data.len(), file, Operation::Write)?;
-        write_sectors_to_handle(
-            &self.utxo_grid.0,
-            file,
-            range,
-            data,
-            self.io_scratch.as_ref(),
-        )
-    }
-
-    fn write_aligned_bytes(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &AlignedSectorBuf,
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        let range = SectorByteRange::new(start_sector, data.sector_count, file, Operation::Write)?;
-        write_aligned_bytes_to_handle(&self.utxo_grid.0, file, range, data)
-    }
-
-    fn write_padded_bytes(
-        &mut self,
-        file: FileId,
-        start_sector: u64,
-        data: &[u8],
-    ) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        assert!(!data.is_empty());
-        let total_sectors = data.len().div_ceil(SECTOR_SIZE);
-        let range = SectorByteRange::new(start_sector, total_sectors, file, Operation::Write)?;
-        write_padded_bytes_to_handle(
-            &self.utxo_grid.0,
-            file,
-            range,
-            data,
-            self.io_scratch.as_ref(),
-        )
-    }
-
-    #[cfg_attr(false, mutants::skip)]
-    fn sync(&mut self, file: FileId) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        self.utxo_grid
-            .0
-            .sync_all()
-            .map_err(|error| StorageError::from_io(file, Operation::Sync, &error))
-    }
-
-    fn truncate_sectors(&mut self, file: FileId, sector_count: u64) -> Result<(), StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        let byte_len = sector_byte_offset(sector_count);
-        self.utxo_grid
-            .0
-            .set_len(byte_len)
-            .map_err(|error| StorageError::from_io(file, Operation::Truncate, &error))
-    }
-
-    fn file_bytes(&self, file: FileId) -> Result<u64, StorageError> {
-        assert_eq!(file, FileId::UtxoGrid);
-        let metadata = self
-            .utxo_grid
-            .0
-            .metadata()
-            .map_err(|error| StorageError::from_io(file, Operation::Metadata, &error))?;
-        Ok(metadata.len())
-    }
-
-    fn remove_segments_above(
-        &mut self,
-        _kind: SegmentKind,
-        _max_segment: u32,
-    ) -> Result<(), StorageError> {
-        panic!("remove_segments_above is not used by off-lock utxo grid compaction");
-    }
-
-    fn block_sector_reader(&self) -> BlockSectorReader {
-        panic!("block_sector_reader is not used by off-lock utxo grid compaction");
-    }
-
-    fn index_sector_reader(&self) -> IndexSectorReader {
-        panic!("index_sector_reader is not used by off-lock utxo grid compaction");
+        panic!(
+            "index_sector_reader is not used by off-lock {}",
+            F::WORKFLOW
+        );
     }
 }
 
@@ -3238,21 +3037,21 @@ impl Storage for PosixStorage {
     }
 
     fn index_storage(&self, name: crate::index::IndexName) -> Option<Box<dyn Storage>> {
-        Some(Box::new(PosixIndexStorage::with_shared(
+        Some(Box::new(DetachedPosixStorage::with_shared(
             std::sync::Arc::clone(&self.index_files),
             std::sync::Arc::clone(&self.index_io_scratch[name.slot()]),
         )))
     }
 
     fn utxo_grid_storage(&self) -> Option<Box<dyn Storage>> {
-        Some(Box::new(PosixUtxoGridStorage::with_shared(
+        Some(Box::new(DetachedPosixStorage::with_shared(
             std::sync::Arc::clone(&self.utxo_grid),
             std::sync::Arc::clone(&self.utxo_grid_io_scratch),
         )))
     }
 
     fn block_storage(&self) -> Option<Box<dyn Storage>> {
-        Some(Box::new(PosixBlockStorage::with_shared(
+        Some(Box::new(DetachedPosixStorage::with_shared(
             std::sync::Arc::clone(&self.block_files),
             std::sync::Arc::clone(&self.block_io_scratch),
         )))
@@ -24876,6 +24675,90 @@ mod tests {
         writer
             .remove_segments_above(super::SegmentKind::Filter, 0)
             .unwrap();
+    }
+
+    #[test]
+    fn posix_detached_storages_keep_their_panic_texts_and_check_order() {
+        use super::{FileId, SegmentKind, Storage};
+
+        fn panic_text(run: impl FnOnce()) -> String {
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_err();
+            match payload.downcast::<String>() {
+                Ok(text) => *text,
+                Err(payload) => (*payload.downcast::<&'static str>().unwrap()).to_string(),
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-posix-detached-panics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = super::PosixStorage::open(&dir).unwrap();
+        let block = storage.block_storage().unwrap();
+        let index = storage
+            .index_storage(crate::index::IndexName::BlockFilter)
+            .unwrap();
+        let grid = storage.utxo_grid_storage().unwrap();
+        let cases = [
+            (
+                block,
+                "block staging or checkpoint",
+                "assertion failed: !out.is_empty()",
+                "assertion failed: !data.is_empty()",
+            ),
+            (
+                index,
+                "index preparation",
+                "assertion failed: file.is_index_file()",
+                "assertion failed: file.is_index_file()",
+            ),
+            (
+                grid,
+                "utxo grid compaction",
+                "right: UtxoGrid",
+                "right: UtxoGrid",
+            ),
+        ];
+        for (mut detached, workflow, empty_read, empty_write) in cases {
+            let wrong_file = FileId::Headers;
+            let texts = [
+                panic_text(|| detached.read_sectors(wrong_file, 0, &mut []).unwrap()),
+                panic_text(|| detached.write_sectors(wrong_file, 0, &[]).unwrap()),
+                panic_text(|| detached.write_padded_bytes(wrong_file, 0, &[]).unwrap()),
+            ];
+            for (text, expected) in texts.iter().zip([empty_read, empty_write, empty_write]) {
+                assert!(text.ends_with(expected), "{workflow}: {text}");
+            }
+            let unused = [
+                panic_text(|| {
+                    detached
+                        .remove_segments_above(SegmentKind::Filter, 0)
+                        .unwrap();
+                }),
+                panic_text(|| drop(detached.block_sector_reader())),
+                panic_text(|| drop(detached.index_sector_reader())),
+            ];
+            let methods = [
+                "remove_segments_above",
+                "block_sector_reader",
+                "index_sector_reader",
+            ];
+            for (text, method) in unused.iter().zip(methods) {
+                assert_eq!(
+                    *text,
+                    format!("{method} is not used by off-lock {workflow}")
+                );
+            }
+            let block_kind = panic_text(|| {
+                detached
+                    .remove_segments_above(SegmentKind::Block, 0)
+                    .unwrap();
+            });
+            assert_eq!(
+                block_kind.contains("right: Filter"),
+                workflow == "index preparation"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
