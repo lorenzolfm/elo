@@ -441,7 +441,7 @@ async fn spawn_index_read<T: Send + 'static>(
 pub struct ChainHandle {
     pub(crate) peers: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
-    utxo_scans: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) utxo_scans: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,

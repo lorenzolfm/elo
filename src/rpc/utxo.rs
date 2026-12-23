@@ -241,11 +241,15 @@ impl super::Server {
         &self,
         hash: crate::utxo::UtxoSetHash,
     ) -> Result<crate::json::Value, super::RpcError> {
+        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+        if self.is_stopping() {
+            return Err(shutting_down());
+        }
         let mut stop = self.stop.subscribe();
         let stopped = stop.wait_for(|stopping| *stopping);
         crate::http::unless(self.chain.utxo_stats(hash), stopped)
             .await
-            .map_err(|_| super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down"))?
+            .map_err(|_| shutting_down())?
             .map_err(super::chain_unavailable)?
             .map(|stats| stats_json(&stats))
             .map_err(read_error)
@@ -512,9 +516,15 @@ mod tests {
             };
             assert_eq!(field(&replies[0], "result").to_json(), hashed);
 
+            let scan_slot = chain.handle.utxo_scans.lock().await;
             let mut waits = Vec::new();
             for _ in 0..crate::http::WAITS_MAX {
-                waits.push(start(&body("[]")).await);
+                let crate::http::Answer::Wait(mut wait) = start(&body("[]")).await else {
+                    panic!("the scan holds a wait slot");
+                };
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(wait.reply.as_mut().poll(&mut context).is_pending());
+                waits.push(wait);
             }
             let crate::http::Answer::Reply(refused) = start(&body("[]")).await else {
                 panic!("the wait slots are full");
@@ -523,10 +533,15 @@ mod tests {
             assert!(refused.contains("Too many wait requests"), "{refused}");
 
             server.stop();
-            for wait in waits {
-                let error = field(&ok_json(finish(wait).await), "error").to_json();
+            let assert_refused = async |answer| {
+                let error = field(&ok_json(finish(answer).await), "error").to_json();
                 assert_eq!(error, r#"{"code":-32603,"message":"Shutting down"}"#);
+            };
+            for wait in waits {
+                assert_refused(crate::http::Answer::Wait(wait)).await;
             }
+            drop(scan_slot);
+            assert_refused(start(&body("[]")).await).await;
             server.finish_waits().await;
         });
     }
