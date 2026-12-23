@@ -6,6 +6,14 @@ pub(crate) const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 
 pub(crate) const EXCHANGES_MAX: usize = 8;
 
+pub(crate) const WAITS_MAX: usize = 16;
+
+const SLOTS_MAX: usize = EXCHANGES_MAX + WAITS_MAX;
+
+const DRAIN_LENGTH: usize = 1024;
+
+const DRAIN_READS_MAX: usize = 64;
+
 pub(crate) const CONNECTION_REQUESTS_MAX: usize = 128;
 
 const LISTEN_BACKLOG: u32 = 4;
@@ -15,6 +23,10 @@ pub(crate) const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::f
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
 const _: () = assert!(EXCHANGES_MAX > 0);
+const _: () = assert!(WAITS_MAX > 0);
+const _: () = assert!(DRAIN_LENGTH > 0);
+const _: () = assert!(DRAIN_READS_MAX > 0);
+const _: () = assert!(SLOTS_MAX - WAITS_MAX == EXCHANGES_MAX);
 const _: () = assert!(HEAD_LENGTH_MAX > HEAD_END.len());
 const _: () = assert!(CONNECTION_REQUESTS_MAX > 0);
 
@@ -97,6 +109,22 @@ pub(crate) enum Response {
     },
 }
 
+pub(crate) struct Wait<'a> {
+    pub(crate) permit: tokio::sync::SemaphorePermit<'a>,
+    pub(crate) reply: std::pin::Pin<Box<dyn Future<Output = Response> + 'a>>,
+}
+
+pub(crate) enum Answer<'a> {
+    Reply(Response),
+    Wait(Wait<'a>),
+}
+
+impl From<Response> for Answer<'_> {
+    fn from(response: Response) -> Self {
+        Answer::Reply(response)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
     Accept,
@@ -165,8 +193,21 @@ enum ExchangeError {
     Timeout,
 }
 
+enum Exchanged<'a> {
+    Replied(Connection),
+    Waits(Wait<'a>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReply {
+    Absent,
+    Pending { slot_index: usize },
+    Finished,
+}
+
 struct ActiveExchange<F> {
     sequence: u64,
+    waits: std::rc::Rc<std::cell::Cell<bool>>,
     future: std::pin::Pin<Box<F>>,
 }
 
@@ -211,8 +252,7 @@ pub(crate) async fn serve(
 fn poll_exchange<F, E>(
     index: usize,
     slot: &mut Option<ActiveExchange<F>>,
-    stop_slot: &mut Option<usize>,
-    stop_finished: &mut bool,
+    stop_reply: &mut StopReply,
     should_stop: &impl Fn() -> bool,
     failed: &impl Fn(Failure) -> Result<(), E>,
     context: &mut std::task::Context<'_>,
@@ -226,15 +266,15 @@ where
     let was_stopped = should_stop();
     let polled = active.future.as_mut().poll(context);
     if !was_stopped && should_stop() {
-        assert!(stop_slot.is_none());
-        *stop_slot = Some(index);
+        assert_eq!(*stop_reply, StopReply::Absent);
+        *stop_reply = StopReply::Pending { slot_index: index };
     }
     let std::task::Poll::Ready(exchanged) = polled else {
         return Ok(());
     };
     *slot = None;
-    if *stop_slot == Some(index) {
-        *stop_finished = true;
+    if *stop_reply == (StopReply::Pending { slot_index: index }) {
+        *stop_reply = StopReply::Finished;
     }
     match exchanged {
         Ok(()) => Ok(()),
@@ -254,18 +294,43 @@ pub(crate) async fn serve_until<E>(
         listener,
         config,
         |_| config.body_length_max,
-        async |request| answer(request),
+        async |request| Answer::Reply(answer(request)),
         failed,
         should_stop,
     )
     .await
 }
 
-pub(crate) async fn serve_until_async<E>(
+pub(crate) async fn unless<T, I>(
+    work: impl Future<Output = T>,
+    interrupt: impl Future<Output = I>,
+) -> Result<T, I> {
+    let mut work = std::pin::pin!(work);
+    let mut interrupt = std::pin::pin!(interrupt);
+    std::future::poll_fn(|context| {
+        if let std::task::Poll::Ready(output) = work.as_mut().poll(context) {
+            return std::task::Poll::Ready(Ok(output));
+        }
+        interrupt.as_mut().poll(context).map(Err)
+    })
+    .await
+}
+
+fn waits_count<F>(exchanges: &[Option<ActiveExchange<F>>; SLOTS_MAX]) -> usize {
+    let count = exchanges
+        .iter()
+        .flatten()
+        .filter(|active| active.waits.get())
+        .count();
+    assert!(count <= WAITS_MAX);
+    count
+}
+
+pub(crate) async fn serve_until_async<'a, E>(
     listener: tokio::net::TcpListener,
     config: Config,
     body_length_max_for: impl Fn(Option<&str>) -> usize,
-    answer: impl AsyncFn(Request<'_>) -> Response,
+    answer: impl AsyncFn(Request<'_>) -> Answer<'a>,
     failed: impl Fn(Failure) -> Result<(), E>,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), E> {
@@ -273,23 +338,16 @@ pub(crate) async fn serve_until_async<E>(
     let body_length_max_for = &body_length_max_for;
     let answer = &answer;
     let should_stop = &should_stop;
-    let mut exchanges: [Option<ActiveExchange<_>>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
+    let mut exchanges: [Option<ActiveExchange<_>>; SLOTS_MAX] = std::array::from_fn(|_| None);
     let mut next_sequence: u64 = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
     let mut accept_waits = false;
-    let mut stop_slot: Option<usize> = None;
+    let mut stop_reply = StopReply::Absent;
     std::future::poll_fn(|context| {
-        let mut stop_finished = false;
         for (index, slot) in exchanges.iter_mut().enumerate() {
-            if let Err(error) = poll_exchange(
-                index,
-                slot,
-                &mut stop_slot,
-                &mut stop_finished,
-                should_stop,
-                &failed,
-                context,
-            ) {
+            if let Err(error) =
+                poll_exchange(index, slot, &mut stop_reply, should_stop, &failed, context)
+            {
                 return std::task::Poll::Ready(Err(error));
             }
         }
@@ -306,28 +364,38 @@ pub(crate) async fn serve_until_async<E>(
                 }
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, _))) => {
-                        let slot_index =
-                            if let Some(index) = exchanges.iter().position(Option::is_none) {
-                                index
-                            } else {
+                        let active_count =
+                            exchanges.iter().flatten().count() - waits_count(&exchanges);
+                        assert!(active_count <= EXCHANGES_MAX);
+                        let oldest_active = exchanges
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
+                            .filter(|(_, active)| !active.waits.get())
+                            .min_by_key(|(_, active)| active.sequence)
+                            .map(|(index, _)| index);
+                        let slot_index = match oldest_active {
+                            Some(index) if active_count == EXCHANGES_MAX => {
                                 if let Err(error) = failed(Failure::Evicted) {
                                     return std::task::Poll::Ready(Err(error));
                                 }
-                                exchanges
-                                    .iter()
-                                    .enumerate()
-                                    .min_by_key(|(_, slot)| {
-                                        slot.as_ref().expect("all slots occupied").sequence
-                                    })
-                                    .map(|(index, _)| index)
-                                    .expect("EXCHANGES_MAX > 0")
-                            };
+                                index
+                            }
+                            _ => {
+                                let Some(index) = exchanges.iter().position(Option::is_none) else {
+                                    unreachable!("fewer connections than slots");
+                                };
+                                index
+                            }
+                        };
                         let sequence = next_sequence;
                         next_sequence = next_sequence
                             .checked_add(1)
                             .expect("exchange sequence overflow");
+                        let waits = std::rc::Rc::new(std::cell::Cell::new(false));
                         exchanges[slot_index] = Some(ActiveExchange {
                             sequence,
+                            waits: std::rc::Rc::clone(&waits),
                             future: Box::pin(async move {
                                 exchange(
                                     &mut stream,
@@ -335,6 +403,7 @@ pub(crate) async fn serve_until_async<E>(
                                     body_length_max_for,
                                     answer,
                                     should_stop,
+                                    &waits,
                                 )
                                 .await
                             }),
@@ -342,8 +411,7 @@ pub(crate) async fn serve_until_async<E>(
                         if let Err(error) = poll_exchange(
                             slot_index,
                             &mut exchanges[slot_index],
-                            &mut stop_slot,
-                            &mut stop_finished,
+                            &mut stop_reply,
                             should_stop,
                             &failed,
                             context,
@@ -372,9 +440,12 @@ pub(crate) async fn serve_until_async<E>(
                 context.waker().wake_by_ref();
             }
         }
-        if stop_finished
-            || (stop_slot.is_none() && should_stop() && exchanges.iter().all(Option::is_none))
-        {
+        let is_finished = match stop_reply {
+            StopReply::Absent => should_stop() && exchanges.iter().all(Option::is_none),
+            StopReply::Pending { .. } => false,
+            StopReply::Finished => waits_count(&exchanges) == 0,
+        };
+        if is_finished {
             return std::task::Poll::Ready(Ok(()));
         }
         std::task::Poll::Pending
@@ -382,12 +453,13 @@ pub(crate) async fn serve_until_async<E>(
     .await
 }
 
-async fn exchange(
+async fn exchange<'a>(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     body_length_max_for: &impl Fn(Option<&str>) -> usize,
-    answer: &impl AsyncFn(Request<'_>) -> Response,
+    answer: &impl AsyncFn(Request<'_>) -> Answer<'a>,
     should_stop: impl Fn() -> bool,
+    waits: &std::cell::Cell<bool>,
 ) -> Result<(), ExchangeError> {
     assert!(!config.exchange_timeout.is_zero());
     let mut pending = Vec::new();
@@ -413,10 +485,14 @@ async fn exchange(
         )
         .await;
         match step {
-            Ok(Ok(Connection::KeepAlive | Connection::KeepAliveHttp10)) => {
+            Ok(Ok(Exchanged::Replied(Connection::KeepAlive | Connection::KeepAliveHttp10))) => {
                 assert!(!is_last_request);
             }
-            Ok(Ok(Connection::Close)) => return Ok(()),
+            Ok(Ok(Exchanged::Replied(Connection::Close))) => return Ok(()),
+            Ok(Ok(Exchanged::Waits(wait))) => {
+                waits.set(true);
+                return finish_wait(stream, config, wait).await;
+            }
             Ok(Err(_)) => return Err(ExchangeError::Io),
             Err(_) => {
                 return match phase {
@@ -429,17 +505,55 @@ async fn exchange(
     unreachable!("last request forces Connection::Close")
 }
 
+async fn finish_wait(
+    stream: &mut tokio::net::TcpStream,
+    config: Config,
+    wait: Wait<'_>,
+) -> Result<(), ExchangeError> {
+    let Wait {
+        permit: _permit,
+        reply,
+    } = wait;
+    let response = match unless(reply, read_until_closed(stream)).await {
+        Ok(response) => response,
+        Err(Ok(())) => return Ok(()),
+        Err(Err(_)) => return Err(ExchangeError::Io),
+    };
+    match tokio::time::timeout(
+        config.exchange_timeout,
+        write_response(stream, &response, Connection::Close),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(ExchangeError::Io),
+        Err(_) => Err(ExchangeError::Timeout),
+    }
+}
+
+async fn read_until_closed(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Result<(), std::io::Error> {
+    let mut discarded = [0; DRAIN_LENGTH];
+    for _ in 0..DRAIN_READS_MAX {
+        if stream.read(&mut discarded).await? == 0 {
+            return Ok(());
+        }
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+
 #[expect(clippy::too_many_arguments)]
-async fn exchange_once_async(
+async fn exchange_once_async<'a>(
     stream: &mut tokio::net::TcpStream,
     config: Config,
     body_length_max_for: &impl Fn(Option<&str>) -> usize,
-    answer: &impl AsyncFn(Request<'_>) -> Response,
+    answer: &impl AsyncFn(Request<'_>) -> Answer<'a>,
     should_stop: &impl Fn() -> bool,
     force_close: bool,
     pending: &mut Vec<u8>,
     phase: &mut ExchangePhase,
-) -> Result<Connection, std::io::Error> {
+) -> Result<Exchanged<'a>, std::io::Error> {
     let (response, requested_connection) = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => {
@@ -452,17 +566,21 @@ async fn exchange_once_async(
                         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                     }
                     match read_body(stream, pending, parsed.content_length).await {
-                        Ok(body) => (
-                            answer(Request {
+                        Ok(body) => {
+                            let request = Request {
                                 method: parsed.method,
                                 target: parsed.target,
                                 authorization: parsed.authorization,
                                 body: &body,
-                            })
-                            .await,
-                            parsed.connection,
-                        ),
-                        Err(BodyError::Closed) => return Ok(Connection::Close),
+                            };
+                            match answer(request).await {
+                                Answer::Reply(response) => (response, parsed.connection),
+                                Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
+                            }
+                        }
+                        Err(BodyError::Closed) => {
+                            return Ok(Exchanged::Replied(Connection::Close));
+                        }
                         Err(BodyError::Io(error)) => return Err(error),
                     }
                 }
@@ -472,12 +590,12 @@ async fn exchange_once_async(
             Err(HeadParseError::NotImplemented) => (Response::NotImplemented, Connection::Close),
         },
         Err(HeadError::TooLong) => (Response::RequestHeaderFieldsTooLarge, Connection::Close),
-        Err(HeadError::Closed) => return Ok(Connection::Close),
+        Err(HeadError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
         Err(HeadError::Io(error)) => return Err(error),
     };
     let connection = response.connection(requested_connection, force_close || should_stop());
     write_response(stream, &response, connection).await?;
-    Ok(connection)
+    Ok(Exchanged::Replied(connection))
 }
 
 async fn write_response(
@@ -863,8 +981,9 @@ mod tests {
             &mut server,
             config,
             &|_| config.body_length_max,
-            &async |request| handler(request),
+            &async |request| super::Answer::Reply(handler(request)),
             || false,
+            &std::cell::Cell::new(false),
         )
         .await;
         result.unwrap();
@@ -1635,10 +1754,18 @@ mod tests {
 
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
-            let echo_async = async |request: super::Request<'_>| echo(request);
+            let echo_async =
+                async |request: super::Request<'_>| super::Answer::Reply(echo(request));
+            let waits = std::cell::Cell::new(false);
             let body_length_max = |_: Option<&str>| config.body_length_max;
-            let server_task =
-                super::exchange(&mut server, config, &body_length_max, &echo_async, || false);
+            let server_task = super::exchange(
+                &mut server,
+                config,
+                &body_length_max,
+                &echo_async,
+                || false,
+                &waits,
+            );
             let client_task = async {
                 client
                     .write_all(
@@ -2002,6 +2129,133 @@ mod tests {
         );
     }
 
+    async fn connect_and_send(address: std::net::SocketAddr, head: &str) -> tokio::net::TcpStream {
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(format!("GET {head} HTTP/1.1\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn reply_line(client: &mut tokio::net::TcpStream) -> String {
+        let mut received = vec![0; 1024];
+        let length = client.read(&mut received).await.unwrap();
+        String::from(String::from_utf8_lossy(&received[..length]).trim_end())
+    }
+
+    #[test]
+    fn a_wait_discards_a_bounded_number_of_reads_from_its_client() {
+        block_on(async {
+            let below = vec![0; (super::DRAIN_READS_MAX - 1) * super::DRAIN_LENGTH];
+            assert!(super::read_until_closed(&mut &below[..]).await.is_ok());
+            let mut flood = tokio::io::repeat(0);
+            let error = super::read_until_closed(&mut flood).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        });
+    }
+
+    #[test]
+    fn waits_outlive_the_exchange_timeout_and_every_other_connection_until_the_stop() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = super::Config {
+                body_length_max: 0,
+                exchange_timeout: std::time::Duration::from_millis(200),
+            };
+            let permits = tokio::sync::Semaphore::new(super::WAITS_MAX);
+            let stop = tokio::sync::watch::Sender::new(false);
+            let failures = std::cell::RefCell::new(Vec::new());
+            let ok = |body: &str| super::Response::Ok {
+                content_type: "text/plain",
+                body: String::from(body),
+            };
+            let serve = super::serve_until_async(
+                listener,
+                config,
+                |_| 0,
+                async |request| match request.target {
+                    "/wait" => {
+                        let mut stopped = stop.subscribe();
+                        super::Answer::Wait(super::Wait {
+                            permit: permits.try_acquire().unwrap(),
+                            reply: Box::pin(async move {
+                                stopped.wait_for(|stopped| *stopped).await.unwrap();
+                                ok("waited")
+                            }),
+                        })
+                    }
+                    "/stop" => {
+                        stop.send_replace(true);
+                        ok("stopped").into()
+                    }
+                    _ => ok("short").into(),
+                },
+                |failure| -> Result<(), std::convert::Infallible> {
+                    failures.borrow_mut().push(failure);
+                    Ok(())
+                },
+                || *stop.borrow(),
+            );
+            let available = async |count: usize| {
+                while permits.available_permits() != count {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            };
+            let clients = async {
+                let mut waiting = Vec::new();
+                for _ in 0..super::WAITS_MAX {
+                    waiting.push(connect_and_send(address, "/wait").await);
+                }
+                available(0).await;
+
+                let mut idle = Vec::new();
+                for _ in 0..=super::EXCHANGES_MAX {
+                    let mut client = connect_and_send(address, "/short").await;
+                    assert!(reply_line(&mut client).await.ends_with("\r\n\r\nshort"));
+                    idle.push(client);
+                }
+                assert_eq!(*failures.borrow(), [super::Failure::Evicted]);
+                assert_eq!(reply_line(&mut idle[0]).await, "");
+                tokio::time::sleep(2 * config.exchange_timeout).await;
+                assert_eq!(permits.available_permits(), 0);
+
+                waiting[1].write_all(b"\r\nmore").await.unwrap();
+                drop(waiting.remove(0));
+                available(1).await;
+                waiting.push(connect_and_send(address, "/wait").await);
+                available(0).await;
+
+                let mut stopper = connect_and_send(address, "/stop").await;
+                assert!(reply_line(&mut stopper).await.ends_with("\r\n\r\nstopped"));
+                for mut client in waiting {
+                    let mut reply = String::new();
+                    client.read_to_string(&mut reply).await.unwrap();
+                    assert!(reply.contains("\r\nConnection: close\r\n"), "{reply}");
+                    assert!(reply.ends_with("\r\n\r\nwaited"), "{reply}");
+                }
+            };
+            let mut serve = std::pin::pin!(serve);
+            let both = async {
+                let mut clients = std::pin::pin!(clients);
+                match super::unless(clients.as_mut(), serve.as_mut()).await {
+                    Ok(()) => serve.await,
+                    Err(served) => {
+                        clients.await;
+                        served
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), both)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(permits.available_permits(), super::WAITS_MAX);
+            assert_eq!(*failures.borrow(), [super::Failure::Evicted]);
+        });
+    }
+
     #[test]
     fn serve_until_async_awaits_handler_and_flushes_stop_reply() {
         block_on(async {
@@ -2021,10 +2275,10 @@ mod tests {
                     if request.target == "/stop" {
                         stop.set(true);
                     }
-                    super::Response::Ok {
+                    super::Answer::Reply(super::Response::Ok {
                         content_type: "text/plain",
                         body: format!("async {}", request.target),
-                    }
+                    })
                 },
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 || stop.get(),

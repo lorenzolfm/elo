@@ -90,6 +90,10 @@ impl Elo {
     }
 
     fn post(&self, body: &str) -> String {
+        Elo::reply(self.send(body))
+    }
+
+    fn send(&self, body: &str) -> std::net::TcpStream {
         let auth = rpc_auth::base64_encode(&std::fs::read(&self.cookie).unwrap());
         let mut stream = std::net::TcpStream::connect(self.address).unwrap();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -99,6 +103,10 @@ impl Elo {
             body.len()
         )
         .unwrap();
+        stream
+    }
+
+    fn reply(mut stream: std::net::TcpStream) -> String {
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
         let (head, payload) = response.split_once("\r\n\r\n").unwrap();
@@ -119,6 +127,12 @@ impl Elo {
         let end = head.windows(4).position(|bytes| bytes == b"\r\n\r\n");
         let body = head.split_off(end.unwrap() + 4);
         (String::from_utf8(head).unwrap(), body)
+    }
+
+    fn start_wait(&self, method: &str, params: &str) -> std::net::TcpStream {
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#
+        ))
     }
 
     fn call(&self, method: &str, params: &str) -> String {
@@ -484,4 +498,67 @@ fn rest_serves_block_json_until_the_spent_scripts_are_too_large() {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{target}: {head}");
     }
     elo.stop();
+}
+
+#[test]
+fn wait_rpcs_follow_new_blocks_and_a_reorganization_and_end_on_a_stop_and_a_signal() {
+    let best = |hash: &str, height: usize| {
+        format!(r#"{{"jsonrpc":"2.0","result":{{"hash":"{hash}","height":{height}}},"id":1}}"#)
+    };
+    let source_datadir = TempDir::new("wait-source");
+    let source = Elo::start(&source_datadir, &[]);
+    let branch: Vec<(String, String)> = source
+        .generate(3, ADDRESSES[1].0)
+        .into_iter()
+        .map(|hash| (source.block_hex(&hash), hash))
+        .collect();
+    source.stop();
+
+    let datadir = TempDir::new("wait");
+    let elo = Elo::start(&datadir, &["--blockfilterindex"]);
+    let new_block = elo.start_wait("waitfornewblock", "[]");
+    let height_2 = elo.start_wait("waitforblockheight", "[2]");
+    let branch_tip = elo.start_wait("waitforblock", &format!(r#"["{}",0]"#, branch[2].1));
+    let branch_block = elo.start_wait("waitforblock", &format!(r#"["{}"]"#, branch[0].1));
+    let timed_out = elo.call("waitforblockheight", "[1,100]");
+    assert!(timed_out.contains("\"height\":0"), "{timed_out}");
+    for _ in 0..20 {
+        elo.result("getblockcount", "[]");
+    }
+
+    let ours = elo.generate(1, ADDRESSES[0].0).remove(0);
+    assert_eq!(Elo::reply(new_block), best(&ours, 1));
+    let ours = elo.generate(1, ADDRESSES[0].0).remove(0);
+    assert_eq!(Elo::reply(height_2), best(&ours, 2));
+
+    let reorganized = elo.start_wait("waitfornewblock", &format!(r#"[60000,"{ours}"]"#));
+    for (hex, _) in &branch {
+        elo.result("submitblock", &format!(r#"["{hex}"]"#));
+    }
+    let expected = best(&branch[2].1, 3);
+    for wait in [reorganized, branch_tip, branch_block] {
+        assert_eq!(Elo::reply(wait), expected);
+    }
+
+    let waits: Vec<_> = (0..16)
+        .map(|_| elo.start_wait("waitfornewblock", "[0]"))
+        .collect();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !elo
+        .call("waitfornewblock", "[1]")
+        .contains("Too many wait requests")
+    {
+        assert!(std::time::Instant::now() < deadline);
+    }
+    let log = elo.stop();
+    for wait in waits {
+        assert_eq!(Elo::reply(wait), expected);
+    }
+    assert!(log.iter().all(|line| !line.contains("event=rpc_failure ")));
+
+    let elo = Elo::start(&datadir, &[]);
+    let wait = elo.start_wait("waitforblockheight", "[4]");
+    assert!(elo.result("getblockcount", "[]").contains("\"result\":3"));
+    elo.terminate();
+    assert_eq!(Elo::reply(wait), expected);
 }

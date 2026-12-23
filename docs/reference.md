@@ -305,7 +305,8 @@ listener addresses, file paths, and outbound peers.
 
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
-logging `reason=rpc`, and exits with 0. elo exits with 1 on a fault of
+logging `reason=rpc`, and exits with 0. Both first answer the RPC requests that
+[wait for a block](#waiting-for-blocks). elo exits with 1 on a fault of
 this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
@@ -491,7 +492,8 @@ return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP st
 Request bodies are capped at 1 MiB, so that the largest standard transaction fits in hex. Only a single `submitblock` or `generateblock` request with
 valid credentials can have a body of up to 9,048,576 bytes, so that a block of maximum
 weight fits in hex. A longer body gets `413`. Batches exceeding 64 requests or 16 MiB of serialized replies
-return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
+return HTTP `400`. Each request/response exchange times out after 30 s, except while a
+[wait request](#waiting-for-blocks) waits. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
 | Category | Synopsis | Summary |
@@ -509,6 +511,9 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Blockchain` | `getmempoolentry "txid"` | Returns the mempool data of one transaction. |
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
+| `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
+| `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
+| `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
 | `Control` | `stop` | Request a graceful shutdown of elo. |
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
@@ -535,6 +540,28 @@ and `synced: false` until it rewinds to an active block.
 the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+### Waiting for blocks
+
+```sh
+bitcoin-cli -datadir=/path/to/datadir -rpcclienttimeout=0 waitfornewblock 0 "<current tip>"
+```
+
+`waitfornewblock`, `waitforblock` and `waitforblockheight` keep the request open until the best block
+matches, and then return `hash` and `height` of the best block. `timeout` is in milliseconds, and 0
+waits with no time limit. When the time is up, or elo stops, the reply has the current best block, so
+compare it with the block you wait for.
+
+Give `waitfornewblock` the `current_tip` from the last reply. Without it, elo compares with the best
+block at the time of the request, and a block that connects between two requests goes unseen.
+A reorganization is also a change of the best block: the reply comes when the new branch has
+more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
+in the best chain, while Bitcoin Core returns only while that block is the tip.
+
+At most 16 requests wait at a time, apart from the 8 connections that serve other requests. One more
+gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
+client closes its side of the connection. It also closes the connection when the client keeps sending
+data during the wait. A wait method in a batch gets error `-32600`.
 
 ### Transactions
 
