@@ -452,7 +452,7 @@ impl TxRelay {
             return;
         };
         for entry in entries {
-            let ready_at = match (peer.id_kind, entry.hash) {
+            let ready_at = match (peer.id_kind, entry.hash()) {
                 (IdKind::Wtxid, crate::protocol::TxHash::Wtxid(_)) => now,
                 (IdKind::Txid, crate::protocol::TxHash::Txid(_)) if has_wtxid_peer => {
                     now + TXID_REQUEST_DELAY
@@ -460,12 +460,12 @@ impl TxRelay {
                 (IdKind::Txid, crate::protocol::TxHash::Txid(_)) => now,
                 _ => continue,
             };
-            peer.known.insert(entry.hash);
-            if !self.rejects.contains(&entry.hash)
-                && !peer.in_flight.contains_key(&entry.hash)
-                && !self.orphanage.contains(entry.hash)
+            peer.known.insert(entry.hash());
+            if !self.rejects.contains(&entry.hash())
+                && !peer.in_flight.contains_key(&entry.hash())
+                && !self.orphanage.contains(entry.hash())
             {
-                peer.offers.insert(entry.hash, ready_at);
+                peer.offers.insert(entry.hash(), ready_at);
             }
         }
     }
@@ -480,8 +480,8 @@ impl TxRelay {
             let Some(peer) = self.peers.get_mut(&from) else {
                 return;
             };
-            if peer.in_flight.remove(&entry.hash).is_some() {
-                self.release(entry.hash, now);
+            if peer.in_flight.remove(&entry.hash()).is_some() {
+                self.release(entry.hash(), now);
             }
         }
     }
@@ -581,7 +581,7 @@ impl TxRelay {
             let batch: Vec<crate::protocol::TxEntry> = peer.serve_queue.drain(..count).collect();
             let (hidden, entries) = batch
                 .into_iter()
-                .partition(|entry| peer.is_queued(entry.hash));
+                .partition(|entry| peer.is_queued(entry.hash()));
             return Some(Job::Serve {
                 peer: id,
                 entries,
@@ -884,17 +884,11 @@ mod tests {
     }
 
     fn wtxid(tag: u32) -> TxEntry {
-        TxEntry {
-            hash: TxHash::Wtxid(hash(tag)),
-            encoding: TxEncoding::Witness,
-        }
+        TxEntry::Wtxid(hash(tag))
     }
 
     fn txid(tag: u32) -> TxEntry {
-        TxEntry {
-            hash: TxHash::Txid(hash(tag)),
-            encoding: TxEncoding::Stripped,
-        }
+        TxEntry::Txid(hash(tag), TxEncoding::Stripped)
     }
 
     fn transaction(parent: super::Hash, tag: u32) -> Transaction {
@@ -1011,24 +1005,24 @@ mod tests {
         let mut relay = two_peers(now);
         relay.receive_inv(A, &[wtxid(1)], now);
         relay.receive_inv(B, &[wtxid(1)], now);
-        assert_eq!(request(&mut relay, now), Some((A, vec![wtxid(1).hash])));
+        assert_eq!(request(&mut relay, now), Some((A, vec![wtxid(1).hash()])));
         assert_eq!(request(&mut relay, now), None);
         let later = now + super::TXID_REQUEST_DELAY;
         relay.receive_not_found(A, &[wtxid(1)], later);
-        assert_eq!(request(&mut relay, later), Some((B, vec![wtxid(1).hash])));
+        assert_eq!(request(&mut relay, later), Some((B, vec![wtxid(1).hash()])));
         relay.receive_inv(A, &[wtxid(1)], later);
         assert_eq!(request(&mut relay, later), None);
         let deadline = later + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
         assert_eq!(
             request(&mut relay, deadline),
-            Some((A, vec![wtxid(1).hash]))
+            Some((A, vec![wtxid(1).hash()]))
         );
         relay.receive_inv(B, &[wtxid(1)], deadline);
         assert_eq!(request(&mut relay, deadline), None);
         relay.remove_peer(A, deadline);
         assert_eq!(
             request(&mut relay, deadline),
-            Some((B, vec![wtxid(1).hash]))
+            Some((B, vec![wtxid(1).hash()]))
         );
     }
 
@@ -1044,9 +1038,9 @@ mod tests {
         let done = JobDone::FoundUnknown {
             peer,
             hashes,
-            unknown: vec![wtxid(2).hash],
+            unknown: vec![wtxid(2).hash()],
         };
-        let get_data = TxEntries::request([wtxid(2).hash].into_iter());
+        let get_data = TxEntries::request([wtxid(2).hash()].into_iter());
         assert_eq!(
             relay.finish_job(done, now),
             [(A, Outbound::GetData(get_data))]
@@ -1073,13 +1067,13 @@ mod tests {
         assert_eq!(relay.next_wake(now, false), Some(now));
         let (_, hashes) = request(&mut relay, now).unwrap();
         assert_eq!(hashes.len(), crate::p2p_bounds::TX_REQUESTS_IN_FLIGHT_MAX);
-        assert_eq!(hashes[0], wtxid(0).hash);
+        assert_eq!(hashes[0], wtxid(0).hash());
         assert_eq!(request(&mut relay, now), None);
         let deadline = now + crate::p2p_bounds::TX_REQUEST_TIMEOUT;
         assert_eq!(relay.next_wake(now, false), Some(deadline));
         relay.receive_not_found(A, &[wtxid(0)], now);
         let (_, hashes) = request(&mut relay, now).unwrap();
-        assert_eq!(hashes, [wtxid(100).hash]);
+        assert_eq!(hashes, [wtxid(100).hash()]);
     }
 
     #[test]
@@ -1090,10 +1084,10 @@ mod tests {
         relay.receive_inv(B, &[txid(3)], now);
         assert_eq!(request(&mut relay, now), None);
         let later = now + super::TXID_REQUEST_DELAY;
-        assert_eq!(request(&mut relay, later), Some((A, vec![txid(2).hash])));
+        assert_eq!(request(&mut relay, later), Some((A, vec![txid(2).hash()])));
         relay.remove_peer(B, now);
         relay.receive_inv(A, &[txid(4)], later);
-        assert_eq!(request(&mut relay, later), Some((A, vec![txid(4).hash])));
+        assert_eq!(request(&mut relay, later), Some((A, vec![txid(4).hash()])));
     }
 
     #[test]
@@ -1148,10 +1142,7 @@ mod tests {
         let now = Instant::now();
         let mut relay = two_peers(now);
         let sent = transaction(hash(1), 0);
-        let entry = TxEntry {
-            hash: TxHash::Wtxid(sent.wtxid()),
-            encoding: TxEncoding::Witness,
-        };
+        let entry = TxEntry::Wtxid(sent.wtxid());
         relay.receive_inv(A, &[entry], now);
         request(&mut relay, now).unwrap();
         deliver(&mut relay, A, &sent, Ok(()), now);
@@ -1162,7 +1153,7 @@ mod tests {
             virtual_size: 100,
         };
         relay.announce(announcement);
-        let inv = TxEntries::announce([entry.hash].into_iter());
+        let inv = TxEntries::announce([entry.hash()].into_iter());
         assert_eq!(invs(&mut relay, now), [(B, inv)]);
         relay.announce(announcement);
         assert_eq!(invs(&mut relay, now + MINUTE), []);
@@ -1192,10 +1183,7 @@ mod tests {
         let now = Instant::now();
         let mut relay = two_peers(now);
         let refused = transaction(hash(1), 0);
-        let entry = TxEntry {
-            hash: TxHash::Wtxid(refused.wtxid()),
-            encoding: TxEncoding::Witness,
-        };
+        let entry = TxEntry::Wtxid(refused.wtxid());
         relay.receive_inv(A, &[entry], now);
         request(&mut relay, now).unwrap();
         deliver(&mut relay, A, &refused, rule(Rule::Dust), now);
@@ -1203,7 +1191,7 @@ mod tests {
         assert_eq!(request(&mut relay, now), None);
         relay.tip_changed();
         relay.receive_inv(B, &[entry], now);
-        assert_eq!(request(&mut relay, now), Some((B, vec![entry.hash])));
+        assert_eq!(request(&mut relay, now), Some((B, vec![entry.hash()])));
     }
 
     #[test]
@@ -1212,10 +1200,7 @@ mod tests {
         let mut relay = two_peers(now);
         let parent = transaction(hash(1), 0);
         let child = transaction(parent.txid(), 0);
-        let entry = TxEntry {
-            hash: TxHash::Wtxid(child.wtxid()),
-            encoding: TxEncoding::Witness,
-        };
+        let entry = TxEntry::Wtxid(child.wtxid());
         relay.receive_inv(A, &[entry], now);
         request(&mut relay, now).unwrap();
         deliver(&mut relay, A, &child, rule(Rule::MissingInputs), now);

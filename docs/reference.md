@@ -99,6 +99,7 @@ the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
 `getheaders` from the parent of its tip. It drops the peer if the peer then
 shows no such tip within 2 min. A tip at genesis never starts this timer. It
 also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
+elo ignores a `sendtxrcncl` (BIP330) before the `verack` of a peer.
 elo sends `wtxidrelay` and `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
 the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4,
 IPv6, and Tor v3 addresses. It ignores the addresses from an anchor. It disconnects and

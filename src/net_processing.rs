@@ -424,6 +424,7 @@ impl HandshakeMachine {
                         addr_format = crate::addr_relay::AddrFormat::V2;
                     }
                     crate::protocol::WTXIDRELAY => tx_id_kind = crate::tx_relay::IdKind::Wtxid,
+                    crate::protocol::SENDTXRCNCL => {}
                     _ => return Err(HandshakeError::PreHandshakeMessage),
                 }
                 let messages_left = std::num::NonZeroU32::new(messages_left.get() - 1)
@@ -4627,6 +4628,7 @@ pub(crate) mod fuzz {
                     self.headers_payload(base.last, false, false),
                 ),
                 2 if kind / 8 == 30 => (crate::protocol::SENDADDRV2, Vec::new()),
+                2 if kind / 8 == 29 => (crate::protocol::SENDTXRCNCL, vec![0; 12]),
                 2 => (crate::protocol::VERACK, Vec::new()),
                 3 => (crate::protocol::PING, self.nonce().to_le_bytes().to_vec()),
                 4 => (crate::protocol::PONG, self.pong_payload(base.ping_nonce)),
@@ -4919,6 +4921,7 @@ pub(crate) mod fuzz {
                     self.tx_id_kind = crate::tx_relay::IdKind::Wtxid;
                     HandshakeExpected::Wait
                 }
+                Some(_) if msg_type == crate::protocol::SENDTXRCNCL => HandshakeExpected::Wait,
                 _ => return Err(super::HandshakeError::PreHandshakeMessage),
             };
             if self.message_count < super::MESSAGE_COUNT_MAX {
@@ -6816,6 +6819,11 @@ mod tests {
             for feature in features {
                 handshake = wait(handshake.receive(&core_message(feature)));
             }
+            handshake = wait(handshake.receive(&message(&crate::transport::encode(
+                crate::chainparams::Network::Regtest,
+                crate::protocol::SENDTXRCNCL,
+                &[0; 12],
+            ))));
             match handshake.receive(&core_message(crate::fixtures::VERACK_FRAME)) {
                 Ok(TestHandshakeStep::Done(_, format)) => assert_eq!(format, expected),
                 other => panic!("{other:?}"),

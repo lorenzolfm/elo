@@ -113,9 +113,9 @@ impl MempoolDesk {
         &mut self,
         entry: crate::protocol::TxEntry,
     ) -> (crate::protocol::TxEntry, Option<Vec<u8>>) {
-        let found = self.find(entry.hash).map(|found| {
+        let found = self.find(entry.hash()).map(|found| {
             let transaction = &found.transaction;
-            (transaction.txid(), transaction.encoded(entry.encoding))
+            (transaction.txid(), transaction.encoded(entry.encoding()))
         });
         let Some((txid, bytes)) = found else {
             return (entry, None);

@@ -101,6 +101,7 @@ message_types! {
     FEEFILTER = "feefilter",
 }
 
+pub(crate) const SENDTXRCNCL: MessageType = MessageType::from_name("sendtxrcncl");
 pub(crate) const UPROOF: MessageType = MessageType::from_name("uproof");
 pub(crate) const GETUPROOF: MessageType = MessageType::from_name("getuproof");
 
@@ -579,28 +580,48 @@ pub(crate) enum TxEncoding {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct TxEntry {
-    pub(crate) hash: TxHash,
-    pub(crate) encoding: TxEncoding,
+pub(crate) enum TxEntry {
+    Txid(bitcoin_hashes::sha256d::Hash, TxEncoding),
+    Wtxid(bitcoin_hashes::sha256d::Hash),
 }
 
 impl TxEntry {
     fn from_inv(entry_type: u32, hash: [u8; 32]) -> Option<TxEntry> {
         let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(hash);
-        let (hash, encoding) = match entry_type {
-            INV_TYPE_TX => (TxHash::Txid(hash), TxEncoding::Stripped),
-            INV_TYPE_WITNESS_TX => (TxHash::Txid(hash), TxEncoding::Witness),
-            INV_TYPE_WTX => (TxHash::Wtxid(hash), TxEncoding::Witness),
+        Some(match entry_type {
+            INV_TYPE_TX => TxEntry::Txid(hash, TxEncoding::Stripped),
+            INV_TYPE_WITNESS_TX => TxEntry::Txid(hash, TxEncoding::Witness),
+            INV_TYPE_WTX => TxEntry::Wtxid(hash),
             _ => return None,
-        };
-        Some(TxEntry { hash, encoding })
+        })
+    }
+
+    fn new(hash: TxHash, txid_encoding: TxEncoding) -> TxEntry {
+        match hash {
+            TxHash::Txid(txid) => TxEntry::Txid(txid, txid_encoding),
+            TxHash::Wtxid(wtxid) => TxEntry::Wtxid(wtxid),
+        }
+    }
+
+    pub(crate) fn hash(self) -> TxHash {
+        match self {
+            TxEntry::Txid(txid, _) => TxHash::Txid(txid),
+            TxEntry::Wtxid(wtxid) => TxHash::Wtxid(wtxid),
+        }
+    }
+
+    pub(crate) fn encoding(self) -> TxEncoding {
+        match self {
+            TxEntry::Txid(_, encoding) => encoding,
+            TxEntry::Wtxid(_) => TxEncoding::Witness,
+        }
     }
 
     fn to_inv(self) -> (u32, bitcoin_hashes::sha256d::Hash) {
-        match (self.hash, self.encoding) {
-            (TxHash::Txid(hash), TxEncoding::Stripped) => (INV_TYPE_TX, hash),
-            (TxHash::Txid(hash), TxEncoding::Witness) => (INV_TYPE_WITNESS_TX, hash),
-            (TxHash::Wtxid(hash), _) => (INV_TYPE_WTX, hash),
+        match self {
+            TxEntry::Txid(txid, TxEncoding::Stripped) => (INV_TYPE_TX, txid),
+            TxEntry::Txid(txid, TxEncoding::Witness) => (INV_TYPE_WITNESS_TX, txid),
+            TxEntry::Wtxid(wtxid) => (INV_TYPE_WTX, wtxid),
         }
     }
 }
@@ -616,18 +637,12 @@ impl TxEntries {
     }
 
     pub(crate) fn announce(hashes: impl Iterator<Item = TxHash>) -> TxEntries {
-        let entry = |hash| TxEntry {
-            hash,
-            encoding: TxEncoding::Stripped,
-        };
+        let entry = |hash| TxEntry::new(hash, TxEncoding::Stripped);
         TxEntries::new(hashes.map(entry).collect())
     }
 
     pub(crate) fn request(hashes: impl Iterator<Item = TxHash>) -> TxEntries {
-        let entry = |hash| TxEntry {
-            hash,
-            encoding: TxEncoding::Witness,
-        };
+        let entry = |hash| TxEntry::new(hash, TxEncoding::Witness);
         TxEntries::new(hashes.map(entry).collect())
     }
 
