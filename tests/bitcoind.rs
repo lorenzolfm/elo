@@ -1957,6 +1957,94 @@ fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() 
     elo_cli(&["stop"]);
 }
 
+#[test]
+fn wait_rpcs_give_the_answers_of_bitcoind_across_new_blocks_and_a_reorganization() {
+    let bitcoind = Bitcoind::start();
+    let cookie = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-wait-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&cookie.0).unwrap();
+    let cookie_path = cookie.0.join("cookie");
+    let elo = Elo::start_with(&[
+        "--rpc",
+        "127.0.0.1:0",
+        "--rpc-cookie",
+        cookie_path.to_str().unwrap(),
+        "--connect",
+        &bitcoind.peer.to_string(),
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let base_args = [
+        String::from("-regtest"),
+        format!("-rpccookiefile={}", cookie_path.display()),
+        format!("-rpcport={}", rpc_address.port()),
+        String::from("-rpcclienttimeout=0"),
+    ];
+    let elo_rpc = |args: &[&str]| cli_command(&base_args.each_ref().map(String::as_str), args);
+    let genesis = bitcoind.cli(&["getbestblockhash"]);
+    let genesis = genesis.trim_end();
+    let _ = elo.tip_at(bitcoind.peer, 0, genesis);
+
+    let compare = |args: &[&str]| {
+        let ours = elo_rpc(args);
+        let theirs = bitcoind.rpc(args);
+        assert_eq!(ours.status.code(), theirs.status.code(), "{args:?}");
+        assert_eq!(ours.stdout, theirs.stdout, "{args:?}");
+    };
+    let limit = SYNC_TIMEOUT.as_millis().to_string();
+    let follow = |wait: &[&str], work: &dyn Fn()| {
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| elo_rpc(wait));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(!waiting.is_finished(), "{wait:?} did not wait");
+            work();
+            let ours = waiting.join().unwrap();
+            assert_eq!(ours.stdout, bitcoind.rpc(wait).stdout, "{wait:?}");
+        });
+    };
+    let mine = || {
+        bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
+    };
+    follow(&["waitfornewblock", &limit, genesis], &mine);
+    follow(&["waitforblockheight", "2", &limit], &mine);
+    let old_tip = bitcoind.cli(&["getbestblockhash"]);
+    let old_tip = old_tip.trim_end();
+    follow(&["waitfornewblock", &limit, old_tip], &|| {
+        bitcoind.cli(&["invalidateblock", old_tip]);
+        bitcoind.cli(&["generatetodescriptor", "2", "raw(52)"]);
+    });
+    let tip = bitcoind.cli(&["getbestblockhash"]);
+    let tip = tip.trim_end();
+    for args in [
+        &["waitfornewblock", "50"][..],
+        &["waitfornewblock", "0", old_tip],
+        &["waitforblock", tip],
+        &["waitforblock", old_tip, "50"],
+        &["waitforblockheight", "-1"],
+        &["waitforblockheight", "4", "50"],
+        &["waitfornewblock", "-1"],
+        &["waitfornewblock", "2147483648"],
+        &["waitfornewblock", "0", "00"],
+        &["waitforblock", "00"],
+        &["waitforblockheight", "2147483648"],
+        &["waitforblockheight", "3", "-1"],
+    ] {
+        compare(args);
+    }
+    assert!(elo_rpc(&["stop"]).status.success());
+}
+
 fn tip_hex(bitcoind: &Bitcoind, hash: &str) -> String {
     let hex = bitcoind.cli(&["getblock", hash, "0"]);
     String::from(hex.trim_end())

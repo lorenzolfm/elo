@@ -426,6 +426,10 @@ impl ChainSnapshot {
         self.best_block_hash
     }
 
+    pub(crate) fn connected_work(self) -> crate::pow::Work {
+        self.connected_work
+    }
+
     pub(crate) fn tip_bits(self) -> u32 {
         self.best_block_bits
     }

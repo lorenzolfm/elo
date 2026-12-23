@@ -181,6 +181,14 @@ enum RpcMethod {
     SendRawTransaction,
     TestMempoolAccept,
     EstimateSmartFee,
+    Wait(WaitMethod),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitMethod {
+    NewBlock,
+    Block,
+    BlockHeight,
 }
 
 const BLOCK_HASH_ARG: HelpArg = HelpArg {
@@ -190,6 +198,46 @@ const BLOCK_HASH_ARG: HelpArg = HelpArg {
     requirement: Requirement::Required,
     description: "The block hash as 64 hexadecimal digits",
 };
+
+const WAIT_TIMEOUT_ARG: HelpArg = HelpArg {
+    name: "timeout",
+    aliases: &[],
+    arg_type: "numeric",
+    requirement: Requirement::Optional { default: "0" },
+    description: "How many milliseconds to wait. 0 waits with no time limit.",
+};
+
+const WAIT_FOR_NEW_BLOCK_ARGS: [HelpArg; 2] = [
+    WAIT_TIMEOUT_ARG,
+    HelpArg {
+        name: "current_tip",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Optional {
+            default: "the current best block",
+        },
+        description: "Wait until the best block hash differs from this one",
+    },
+];
+
+const WAIT_FOR_BLOCK_ARGS: [HelpArg; 2] = [BLOCK_HASH_ARG, WAIT_TIMEOUT_ARG];
+
+const WAIT_FOR_BLOCK_HEIGHT_ARGS: [HelpArg; 2] = [
+    HelpArg {
+        name: "height",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Required,
+        description: "Wait until the best chain has at least this height",
+    },
+    WAIT_TIMEOUT_ARG,
+];
+
+const WAIT_RESULT: &str = "\
+{
+  \"hash\": \"hex\",    (string) The hash of the best block
+  \"height\": n       (numeric) The height of the best block
+}";
 
 const GET_BLOCK_ARGS: [HelpArg; 2] = [
     BLOCK_HASH_ARG,
@@ -370,6 +418,9 @@ impl RpcMethod {
         RpcMethod::GetMempoolEntry,
         RpcMethod::GetMempoolInfo,
         RpcMethod::GetRawMempool,
+        RpcMethod::Wait(WaitMethod::Block),
+        RpcMethod::Wait(WaitMethod::BlockHeight),
+        RpcMethod::Wait(WaitMethod::NewBlock),
         RpcMethod::Help,
         RpcMethod::Stop,
         RpcMethod::Uptime,
@@ -399,6 +450,30 @@ impl RpcMethod {
 
     const fn help(self) -> HelpEntry {
         match self {
+            RpcMethod::Wait(WaitMethod::NewBlock) => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "waitfornewblock",
+                synopsis: "waitfornewblock ( timeout \"current_tip\" )",
+                description: "Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch.",
+                args: &WAIT_FOR_NEW_BLOCK_ARGS,
+                result: WAIT_RESULT,
+            },
+            RpcMethod::Wait(WaitMethod::Block) => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "waitforblock",
+                synopsis: "waitforblock \"blockhash\" ( timeout )",
+                description: "Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch.",
+                args: &WAIT_FOR_BLOCK_ARGS,
+                result: WAIT_RESULT,
+            },
+            RpcMethod::Wait(WaitMethod::BlockHeight) => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "waitforblockheight",
+                synopsis: "waitforblockheight height ( timeout )",
+                description: "Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch.",
+                args: &WAIT_FOR_BLOCK_HEIGHT_ARGS,
+                result: WAIT_RESULT,
+            },
             RpcMethod::GetBestBlockHash => HelpEntry {
                 category: HelpCategory::Blockchain,
                 name: "getbestblockhash",
@@ -1067,6 +1142,52 @@ fn parse_batch_item(mut item: crate::json::Value) -> Result<RpcRequest, crate::j
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BestBlock {
+    hash: bitcoin_hashes::sha256d::Hash,
+    height: usize,
+    work: crate::pow::Work,
+}
+
+impl BestBlock {
+    fn of(snapshot: crate::chain::ChainSnapshot) -> BestBlock {
+        BestBlock {
+            hash: snapshot.best_block_hash(),
+            height: snapshot.block_count(),
+            work: snapshot.connected_work(),
+        }
+    }
+
+    fn json(self) -> crate::json::Value {
+        crate::json::Value::Object(vec![
+            (
+                String::from("hash"),
+                crate::json::Value::String(crate::chain::hash_display(self.hash).to_string()),
+            ),
+            (
+                String::from("height"),
+                crate::json::Value::unsigned(usize_to_u64(self.height)),
+            ),
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitCondition {
+    WorkAbove(crate::pow::Work),
+    BlockConnected(bitcoin_hashes::sha256d::Hash),
+    HeightReached(usize),
+}
+
+enum WaitStart<'a> {
+    Met(BestBlock),
+    Waits {
+        permit: tokio::sync::SemaphorePermit<'a>,
+        condition: WaitCondition,
+        deadline: Option<tokio::time::Instant>,
+    },
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     cookie: CookieFile,
@@ -1075,7 +1196,8 @@ pub struct Server {
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
     indexes: crate::index::IndexConfig,
-    stop: std::cell::Cell<bool>,
+    stop: tokio::sync::watch::Sender<bool>,
+    waits: tokio::sync::Semaphore,
     block_reads: std::sync::Arc<tokio::sync::Semaphore>,
     generating: tokio::sync::Mutex<()>,
     submitter: Option<crate::submission::BlockSubmitter>,
@@ -1089,7 +1211,7 @@ impl std::fmt::Debug for Server {
             .field("cookie", &self.cookie.path)
             .field("proxy", &self.proxy)
             .field("indexes", &self.indexes)
-            .field("stop", &self.stop.get())
+            .field("stop", &self.is_stopping())
             .finish()
     }
 }
@@ -1129,7 +1251,8 @@ impl Server {
             stale_tip: Box::new(stale_tip),
             proxy,
             indexes: crate::index::IndexConfig::default(),
-            stop: std::cell::Cell::new(false),
+            stop: tokio::sync::watch::Sender::new(false),
+            waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
             block_reads: block_read_slots(),
             generating: tokio::sync::Mutex::new(()),
             submitter: None,
@@ -1160,6 +1283,22 @@ impl Server {
     pub fn with_indexes(mut self, indexes: crate::index::IndexConfig) -> Self {
         self.indexes = indexes;
         self
+    }
+
+    fn is_stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    fn stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub async fn finish_waits(&self) {
+        const PERMITS: u32 = crate::http::WAITS_MAX as u32;
+        const _: () = assert!(PERMITS as usize == crate::http::WAITS_MAX);
+        self.stop();
+        let finished = self.waits.acquire_many(PERMITS).await;
+        assert!(finished.is_ok());
     }
 
     fn peers(&self) -> Vec<PeerInfo> {
@@ -1225,7 +1364,7 @@ impl Server {
             },
             async |request| self.answer(request).await,
             failed,
-            || self.stop.get(),
+            || self.is_stopping(),
         )
         .await
     }
@@ -1246,10 +1385,10 @@ impl Server {
         constant_time_eq(&decoded, self.cookie.credentials.as_bytes())
     }
 
-    async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Response {
+    async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
         if self.rest && request.target.starts_with(crate::rest::PREFIX) {
             if request.method != "GET" {
-                return crate::http::Response::MethodNotAllowed { allow: "GET" };
+                return crate::http::Response::MethodNotAllowed { allow: "GET" }.into();
             }
             return crate::rest::answer(
                 &self.chain,
@@ -1257,47 +1396,53 @@ impl Server {
                 || self.get_blockchain_info(),
                 request.target,
             )
-            .await;
+            .await
+            .into();
         }
         if request.target != "/" {
-            return crate::http::Response::NotFound;
+            return crate::http::Response::NotFound.into();
         }
         if request.method != "POST" {
-            return crate::http::Response::MethodNotAllowed { allow: "POST" };
+            return crate::http::Response::MethodNotAllowed { allow: "POST" }.into();
         }
         if !self.authorized(request.authorization) {
             return crate::http::Response::Unauthorized {
                 authenticate: WWW_AUTHENTICATE,
-            };
+            }
+            .into();
         }
 
         let Ok(mut value) = crate::json::parse(request.body) else {
             return legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Parse error"),
                 crate::json::Value::Null,
-            );
+            )
+            .into();
         };
 
         if request.body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
-            return crate::http::Response::PayloadTooLarge;
+            return crate::http::Response::PayloadTooLarge.into();
         }
 
         match &mut value {
             crate::json::Value::Object(entries) => {
                 self.handle_singleton(std::mem::take(entries)).await
             }
-            crate::json::Value::Array(items) => self.handle_batch(std::mem::take(items)).await,
+            crate::json::Value::Array(items) => {
+                self.handle_batch(std::mem::take(items)).await.into()
+            }
             _ => legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
                 crate::json::Value::Null,
-            ),
+            )
+            .into(),
         }
     }
 
     async fn handle_singleton(
         &self,
         entries: Vec<(String, crate::json::Value)>,
-    ) -> crate::http::Response {
+    ) -> crate::http::Answer<'_> {
         let request = match parse_rpc_request(entries) {
             Ok(request) => request,
             Err((version, id, error)) => {
@@ -1307,58 +1452,174 @@ impl Server {
                         body: json_line(&reply_error(version, error, id)),
                     },
                     JsonRpcVersion::V1 => legacy_error_response(error, id),
-                };
-            }
-        };
-
-        let (version, id) = match request.reply {
-            ReplyMode::V2Notification => {
-                match self
-                    .dispatch(
-                        &request.method,
-                        request.params,
-                        &self.stop,
-                        ReplyTarget::Omit,
-                    )
-                    .await
-                {
-                    Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
-                        return crate::http::Response::NoContent;
-                    }
-                    Ok(DispatchReply::Encoded(_)) => {
-                        unreachable!("notification never encodes a reply");
-                    }
-                    Err(DispatchError::ResponseTooLarge) => {
-                        unreachable!("notification has no byte limit");
-                    }
                 }
+                .into();
             }
-            ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
-            ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
         };
-        let id_json =
-            crate::json::Encoded::from_value(&id, usize::MAX).expect("unlimited singleton id");
-        let envelope = ReplyEnvelope::singleton(version, id_json);
-        let target = ReplyTarget::Encode {
-            envelope: envelope.clone(),
-            bytes_max: usize::MAX,
-        };
-        match self
-            .dispatch(&request.method, request.params, &self.stop, target)
-            .await
-        {
-            Ok(DispatchReply::Encoded(encoded)) => crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body: encoded.into_string(),
-            },
-            Ok(DispatchReply::Omitted) => {
-                unreachable!("singleton reply cannot be omitted");
+        if let Some(RpcMethod::Wait(method)) = RpcMethod::parse(&request.method) {
+            return self
+                .handle_wait(method, request.params, request.reply)
+                .await;
+        }
+        let stop = std::cell::Cell::new(false);
+        let response = reply_singleton(request.reply, async |target| {
+            self.dispatch(&request.method, request.params, &stop, target)
+                .await
+        })
+        .await;
+        if stop.get() {
+            self.stop();
+        }
+        response.into()
+    }
+
+    async fn handle_wait(
+        &self,
+        method: WaitMethod,
+        params: Params,
+        reply: ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        match self.start_wait(method, params).await {
+            Err(error) => reply_singleton(reply, async |_| Err(error.into()))
+                .await
+                .into(),
+            Ok(WaitStart::Met(best)) => {
+                reply_singleton(reply, async |target| encode_reply(&best.json(), target))
+                    .await
+                    .into()
             }
-            Err(DispatchError::Rpc(error)) => envelope.singleton_error_response(error),
-            Err(DispatchError::ResponseTooLarge) => {
-                unreachable!("singleton response has no byte limit");
+            Ok(WaitStart::Waits {
+                permit,
+                condition,
+                deadline,
+            }) => crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(reply_singleton(reply, async move |target| {
+                    let best = self.wait(condition, deadline).await?;
+                    encode_reply(&best.json(), target)
+                })),
+            }),
+        }
+    }
+
+    async fn start_wait(
+        &self,
+        method: WaitMethod,
+        params: Params,
+    ) -> Result<WaitStart<'_>, RpcError> {
+        let started = tokio::time::Instant::now();
+        let best = self.best_block();
+        let (condition, timeout) = match method {
+            WaitMethod::NewBlock => {
+                let [timeout, current] = take_params(params, &WAIT_FOR_NEW_BLOCK_ARGS)?;
+                let timeout = wait_timeout_param(timeout.as_ref())?;
+                let current = match optional_str_param(current.as_ref())? {
+                    Some(text) => parse_hash_argument("current_tip", text)?,
+                    None => best.hash,
+                };
+                if best.hash != current {
+                    return Ok(WaitStart::Met(best));
+                }
+                (WaitCondition::WorkAbove(best.work), timeout)
+            }
+            WaitMethod::Block => {
+                let [hash, timeout] = take_params(params, &WAIT_FOR_BLOCK_ARGS)?;
+                let hash = require_hash_param(hash.as_ref(), "blockhash")?;
+                let timeout = wait_timeout_param(timeout.as_ref())?;
+                (WaitCondition::BlockConnected(hash), timeout)
+            }
+            WaitMethod::BlockHeight => {
+                let [height, timeout] = take_params(params, &WAIT_FOR_BLOCK_HEIGHT_ARGS)?;
+                let height = height
+                    .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: height"))?;
+                let height = usize::try_from(int_param(&height)?).unwrap_or(0);
+                let timeout = wait_timeout_param(timeout.as_ref())?;
+                (WaitCondition::HeightReached(height), timeout)
+            }
+        };
+        if let Some(best) = self.met(condition, best).await? {
+            return Ok(WaitStart::Met(best));
+        }
+        if self.is_stopping() {
+            return Ok(WaitStart::Met(self.best_block()));
+        }
+        let permit = self.waits.try_acquire().map_err(|_| {
+            RpcError::new(
+                RPC_MISC_ERROR,
+                format!(
+                    "Too many wait requests, at most {} at a time",
+                    crate::http::WAITS_MAX
+                ),
+            )
+        })?;
+        Ok(WaitStart::Waits {
+            permit,
+            condition,
+            deadline: timeout.map(|timeout| started + timeout),
+        })
+    }
+
+    async fn wait(
+        &self,
+        condition: WaitCondition,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<BestBlock, RpcError> {
+        let mut stop = self.stop.subscribe();
+        let interrupt = async {
+            let stopped = stop.wait_for(|stopping| *stopping);
+            match deadline {
+                Some(deadline) => drop(tokio::time::timeout_at(deadline, stopped).await),
+                None => drop(stopped.await),
+            }
+        };
+        match crate::http::unless(self.wait_until_met(condition), interrupt).await {
+            Ok(met) => met,
+            Err(()) => Ok(self.best_block()),
+        }
+    }
+
+    async fn wait_until_met(&self, condition: WaitCondition) -> Result<BestBlock, RpcError> {
+        let mut snapshots = self.chain.watch_receiver();
+        let mut checked = None;
+        loop {
+            let best = BestBlock::of(*snapshots.borrow_and_update());
+            if checked != Some(best) {
+                if let Some(best) = self.met(condition, best).await? {
+                    return Ok(best);
+                }
+                checked = Some(best);
+            }
+            if snapshots.changed().await.is_err() {
+                return Ok(self.best_block());
             }
         }
+    }
+
+    async fn met(
+        &self,
+        condition: WaitCondition,
+        best: BestBlock,
+    ) -> Result<Option<BestBlock>, RpcError> {
+        Ok(match condition {
+            WaitCondition::WorkAbove(work) => (best.work > work).then_some(best),
+            WaitCondition::HeightReached(height) => (best.height >= height).then_some(best),
+            WaitCondition::BlockConnected(hash) if best.hash == hash => Some(best),
+            WaitCondition::BlockConnected(hash) => {
+                let info = self
+                    .chain
+                    .header_info(hash)
+                    .await
+                    .map_err(chain_unavailable)?;
+                let is_connected = info.is_some_and(|info| {
+                    matches!(info.status, crate::chain::HeaderStatus::Connected { .. })
+                });
+                is_connected.then(|| self.best_block())
+            }
+        })
+    }
+
+    fn best_block(&self) -> BestBlock {
+        BestBlock::of(self.chain.snapshot())
     }
 
     async fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
@@ -1391,7 +1652,7 @@ impl Server {
             }
             BatchOutput::NoContent => {
                 if stop.get() {
-                    self.stop.set(true);
+                    self.stop();
                 }
                 return crate::http::Response::NoContent;
             }
@@ -1415,7 +1676,7 @@ impl Server {
         };
         assert!(body.len() <= response_bytes_max);
         if stop.get() {
-            self.stop.set(true);
+            self.stop();
         }
         crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
@@ -1654,6 +1915,13 @@ impl Server {
                 require_no_params(params)?;
                 self.uptime()
             }
+            RpcMethod::Wait(_) => {
+                return Err(RpcError::new(
+                    RPC_INVALID_REQUEST,
+                    format!("{} is not available in a batch", method.help().name),
+                )
+                .into());
+            }
             RpcMethod::Help => self.help(params)?,
             RpcMethod::Stop => {
                 require_no_params(params)?;
@@ -1661,15 +1929,7 @@ impl Server {
                 crate::json::Value::String(String::from(STOP_RESULT))
             }
         };
-        match target {
-            ReplyTarget::Omit => Ok(DispatchReply::Omitted),
-            ReplyTarget::Encode {
-                envelope,
-                bytes_max,
-            } => Ok(DispatchReply::Encoded(
-                envelope.encode_value(&value, bytes_max)?,
-            )),
-        }
+        encode_reply(&value, target)
     }
 
     async fn get_block(
@@ -3790,6 +4050,81 @@ impl From<ResponseTooLarge> for DispatchError {
     }
 }
 
+fn encode_reply(
+    value: &crate::json::Value,
+    target: ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    match target {
+        ReplyTarget::Omit => Ok(DispatchReply::Omitted),
+        ReplyTarget::Encode {
+            envelope,
+            bytes_max,
+        } => Ok(DispatchReply::Encoded(
+            envelope.encode_value(value, bytes_max)?,
+        )),
+    }
+}
+
+async fn reply_singleton(
+    reply: ReplyMode,
+    run: impl AsyncFnOnce(ReplyTarget) -> Result<DispatchReply, DispatchError>,
+) -> crate::http::Response {
+    let (version, id) = match reply {
+        ReplyMode::V2Notification => match run(ReplyTarget::Omit).await {
+            Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
+                return crate::http::Response::NoContent;
+            }
+            Ok(DispatchReply::Encoded(_)) => {
+                unreachable!("notification never encodes a reply");
+            }
+            Err(DispatchError::ResponseTooLarge) => {
+                unreachable!("notification has no byte limit");
+            }
+        },
+        ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
+        ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
+    };
+    let id_json =
+        crate::json::Encoded::from_value(&id, usize::MAX).expect("unlimited singleton id");
+    let envelope = ReplyEnvelope::singleton(version, id_json);
+    let target = ReplyTarget::Encode {
+        envelope: envelope.clone(),
+        bytes_max: usize::MAX,
+    };
+    match run(target).await {
+        Ok(DispatchReply::Encoded(encoded)) => crate::http::Response::Ok {
+            content_type: CONTENT_TYPE_JSON,
+            body: encoded.into_string(),
+        },
+        Ok(DispatchReply::Omitted) => {
+            unreachable!("singleton reply cannot be omitted");
+        }
+        Err(DispatchError::Rpc(error)) => envelope.singleton_error_response(error),
+        Err(DispatchError::ResponseTooLarge) => {
+            unreachable!("singleton response has no byte limit");
+        }
+    }
+}
+
+fn int_param(value: &crate::json::Value) -> Result<i32, RpcError> {
+    let integer = value
+        .as_i64()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not an integer as expected"))?;
+    i32::try_from(integer).map_err(|_| RpcError::new(RPC_MISC_ERROR, "JSON integer out of range"))
+}
+
+fn wait_timeout_param(
+    value: Option<&crate::json::Value>,
+) -> Result<Option<std::time::Duration>, RpcError> {
+    let milliseconds = match value.filter(|value| !value.is_null()) {
+        Some(value) => int_param(value)?,
+        None => 0,
+    };
+    let milliseconds = u64::try_from(milliseconds)
+        .map_err(|_| RpcError::new(RPC_MISC_ERROR, "Negative timeout"))?;
+    Ok((milliseconds > 0).then(|| std::time::Duration::from_millis(milliseconds)))
+}
+
 fn reply_ok_parts(version: JsonRpcVersion) -> (&'static str, &'static str) {
     match version {
         JsonRpcVersion::V2 => (r#"{"jsonrpc":"2.0","result":"#, r#","id":"#),
@@ -4120,7 +4455,8 @@ pub(crate) mod fuzz {
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
                 indexes: crate::index::IndexConfig::default(),
-                stop: std::cell::Cell::new(false),
+                stop: tokio::sync::watch::Sender::new(false),
+                waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
                 block_reads: super::block_read_slots(),
                 generating: tokio::sync::Mutex::new(()),
                 submitter: None,
@@ -4129,6 +4465,7 @@ pub(crate) mod fuzz {
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
             let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
                 .build()
                 .expect("rpc fuzz runtime");
             (owner, server, auth, runtime)
@@ -4264,14 +4601,40 @@ pub(crate) mod fuzz {
         }
     }
 
+    async fn answered(
+        server: &super::Server,
+        request: crate::http::Request<'_>,
+    ) -> crate::http::Response {
+        match server.answer(request).await {
+            crate::http::Answer::Reply(response) => response,
+            crate::http::Answer::Wait(wait) => {
+                assert!(!server.is_stopping());
+                let permits = server.waits.available_permits();
+                assert_eq!(permits, crate::http::WAITS_MAX - 1);
+                server.stop();
+                let response = wait.reply.await;
+                drop(wait.permit);
+                assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
+                assert!(matches!(
+                    response,
+                    crate::http::Response::Ok { .. } | crate::http::Response::NoContent
+                ));
+                response
+            }
+        }
+    }
+
     fn check_rest(target: &str) {
         let response = SERVER.with(|(_owner, server, _auth, runtime)| {
-            runtime.block_on(server.answer(crate::http::Request {
-                method: "GET",
-                target,
-                authorization: None,
-                body: b"",
-            }))
+            runtime.block_on(answered(
+                server,
+                crate::http::Request {
+                    method: "GET",
+                    target,
+                    authorization: None,
+                    body: b"",
+                },
+            ))
         });
         match response {
             crate::http::Response::Content {
@@ -4323,7 +4686,7 @@ pub(crate) mod fuzz {
         }
 
         SERVER.with(|(_owner, server, auth, runtime)| {
-            server.stop.set(false);
+            server.stop.send_replace(false);
             assert!(server.authorized(Some(auth.as_str())));
             assert!(!server.authorized(None));
             if let Ok(text) = std::str::from_utf8(data)
@@ -4338,13 +4701,16 @@ pub(crate) mod fuzz {
                     Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
                 );
             }
-            let response = runtime.block_on(server.answer(crate::http::Request {
-                method: "POST",
-                target: "/",
-                authorization: Some(auth.as_str()),
-                body: data,
-            }));
-            server.stop.set(false);
+            let response = runtime.block_on(answered(
+                server,
+                crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(auth.as_str()),
+                    body: data,
+                },
+            ));
+            server.stop.send_replace(false);
             if let Some(crate::json::Value::Array(items)) = &parsed
                 && items.len() > super::BATCH_REQUESTS_MAX
             {
@@ -4489,6 +4855,27 @@ mod tests {
         )
     }
 
+    fn reply(answer: crate::http::Answer<'_>) -> crate::http::Response {
+        match answer {
+            crate::http::Answer::Reply(response) => response,
+            crate::http::Answer::Wait(_) => panic!("the request waits"),
+        }
+    }
+
+    async fn answered(
+        server: &super::Server,
+        request: crate::http::Request<'_>,
+    ) -> crate::http::Response {
+        reply(server.answer(request).await)
+    }
+
+    async fn singleton(
+        server: &super::Server,
+        entries: Vec<(String, crate::json::Value)>,
+    ) -> crate::http::Response {
+        reply(server.handle_singleton(entries).await)
+    }
+
     fn block_on_answer(
         server: &super::Server,
         request: crate::http::Request<'_>,
@@ -4496,7 +4883,7 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(server.answer(request))
+            .block_on(answered(server, request))
     }
 
     pub(super) fn post(
@@ -4933,10 +5320,225 @@ mod tests {
         assert_eq!(field(info_ahead_obj, "blocks").as_i64(), Some(1));
         assert_eq!(field(info_ahead_obj, "headers").as_i64(), Some(2));
 
-        assert!(!server.stop.get());
+        assert!(!server.is_stopping());
         let stopped = call(r#"{"jsonrpc":"2.0","id":17,"method":"stop","params":[]}"#);
         assert_eq!(field(&stopped, "result").as_str(), Some(super::STOP_RESULT));
-        assert!(server.stop.get());
+        assert!(server.is_stopping());
+    }
+
+    fn wait_call(server: &super::Server, method: &str, params: &str) -> crate::json::Value {
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        ok_json(post(server, Some(&auth), &body))
+    }
+
+    #[test]
+    fn wait_rpcs_answer_at_once_when_met_and_refuse_bad_parameters_and_batches() {
+        let (chain, block) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("wait-params")).unwrap();
+        let tip = crate::chain::hash_display(block.header.hash()).to_string();
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let genesis = crate::chain::hash_display(genesis.hash()).to_string();
+        for (method, params) in [
+            ("waitfornewblock", format!(r#"[0,"{genesis}"]"#)),
+            (
+                "waitfornewblock",
+                format!(r#"{{"current_tip":"{genesis}"}}"#),
+            ),
+            ("waitforblock", format!(r#"["{tip}"]"#)),
+            ("waitforblock", format!(r#"["{genesis}",0]"#)),
+            (
+                "waitforblock",
+                format!(r#"{{"timeout":null,"blockhash":"{tip}"}}"#),
+            ),
+            ("waitforblockheight", String::from("[1]")),
+            ("waitforblockheight", String::from("[0,0]")),
+            ("waitforblockheight", String::from("[-2147483648]")),
+            (
+                "waitforblockheight",
+                String::from(r#"{"timeout":2147483647,"height":1}"#),
+            ),
+        ] {
+            let reply = wait_call(&server, method, &params);
+            let best = field(&reply, "result");
+            assert_eq!(field(best, "hash").as_str(), Some(tip.as_str()));
+            assert_eq!(field(best, "height").as_i64(), Some(1), "{method} {params}");
+        }
+        for (method, params, code, message) in [
+            (
+                "waitfornewblock",
+                "[-1]",
+                super::RPC_MISC_ERROR,
+                "Negative timeout",
+            ),
+            (
+                "waitfornewblock",
+                "[2147483648]",
+                super::RPC_MISC_ERROR,
+                "JSON integer out of range",
+            ),
+            (
+                "waitfornewblock",
+                r#"["1"]"#,
+                super::RPC_TYPE_ERROR,
+                "JSON value is not an integer as expected",
+            ),
+            (
+                "waitfornewblock",
+                r#"[0,"00"]"#,
+                super::RPC_INVALID_PARAMETER,
+                "current_tip must be of length 64 (not 2)",
+            ),
+            (
+                "waitfornewblock",
+                r#"[0,"00",1]"#,
+                super::RPC_MISC_ERROR,
+                "Too many parameters",
+            ),
+            (
+                "waitforblock",
+                "[]",
+                super::RPC_MISC_ERROR,
+                "Missing parameter: blockhash",
+            ),
+            (
+                "waitforblockheight",
+                "[]",
+                super::RPC_MISC_ERROR,
+                "Missing parameter: height",
+            ),
+            (
+                "waitforblockheight",
+                "[1,-1]",
+                super::RPC_MISC_ERROR,
+                "Negative timeout",
+            ),
+            (
+                "waitforblockheight",
+                "[2147483648]",
+                super::RPC_MISC_ERROR,
+                "JSON integer out of range",
+            ),
+        ] {
+            let reply = wait_call(&server, method, params);
+            let error = field(&reply, "error");
+            assert_eq!(field(error, "code").as_i64(), Some(code), "{params}");
+            assert_eq!(field(error, "message").as_str(), Some(message));
+        }
+        assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
+
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"waitforblockheight","params":[0]}]"#;
+        let replies = ok_json(post(&server, Some(&auth), batch));
+        let crate::json::Value::Array(replies) = &replies else {
+            panic!("a batch gets an array");
+        };
+        let error = field(&replies[0], "error");
+        assert_eq!(
+            field(error, "code").as_i64(),
+            Some(super::RPC_INVALID_REQUEST)
+        );
+        assert_eq!(
+            field(error, "message").as_str(),
+            Some("waitforblockheight is not available in a batch")
+        );
+    }
+
+    #[test]
+    fn wait_rpcs_end_on_the_deadline_and_on_the_stop_and_have_a_maximum() {
+        let (chain, block) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("wait-end")).unwrap();
+        let tip = crate::chain::hash_display(block.header.hash()).to_string();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let start = async |method: &str, params: &str| {
+                let body = format!(r#"{{"id":1,"method":"{method}","params":{params}}}"#);
+                server
+                    .answer(crate::http::Request {
+                        method: "POST",
+                        target: "/",
+                        authorization: Some(&auth),
+                        body: body.as_bytes(),
+                    })
+                    .await
+            };
+            let expected = format!(
+                "{{\"result\":{{\"hash\":\"{tip}\",\"height\":1}},\"error\":null,\"id\":1}}\n"
+            );
+            let unknown = "11".repeat(32);
+            let mut waits = Vec::new();
+            for index in 0..crate::http::WAITS_MAX {
+                let answer = match index % 3 {
+                    0 => start("waitfornewblock", "[]").await,
+                    1 => start("waitforblock", &format!(r#"["{unknown}"]"#)).await,
+                    _ => start("waitforblockheight", "[2]").await,
+                };
+                let crate::http::Answer::Wait(wait) = answer else {
+                    panic!("the request {index} waits");
+                };
+                waits.push(wait);
+            }
+            let crate::http::Response::JsonError { body, .. } =
+                reply(start("waitfornewblock", "[]").await)
+            else {
+                panic!("too many wait requests get an error");
+            };
+            assert!(body.contains("\"code\":-1,"), "{body}");
+            assert!(
+                body.contains("Too many wait requests, at most 16 at a time"),
+                "{body}"
+            );
+            assert!(matches!(
+                start("waitforblockheight", "[1]").await,
+                crate::http::Answer::Reply(crate::http::Response::Ok { .. })
+            ));
+
+            drop(waits.pop());
+            let started = std::time::Instant::now();
+            let crate::http::Answer::Wait(wait) = start("waitforblockheight", "[2,50]").await
+            else {
+                panic!("a height above the tip waits");
+            };
+            let crate::http::Response::Ok { body, .. } = wait.reply.await else {
+                panic!("a wait ends with the best block");
+            };
+            assert_eq!(body, expected);
+            assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+            drop(wait.permit);
+
+            let ended = async {
+                for wait in waits {
+                    let crate::http::Response::Ok { body, .. } = wait.reply.await else {
+                        panic!("a wait ends with the best block");
+                    };
+                    assert_eq!(body, expected);
+                    drop(wait.permit);
+                }
+                std::future::pending::<()>().await;
+            };
+            let finished = crate::http::unless(server.finish_waits(), ended);
+            assert_eq!(
+                tokio::time::timeout(std::time::Duration::from_secs(20), finished).await,
+                Ok(Ok(()))
+            );
+            assert!(matches!(
+                start("waitfornewblock", "[]").await,
+                crate::http::Answer::Reply(crate::http::Response::Ok { .. })
+            ));
+        });
     }
 
     #[test]
@@ -5058,7 +5660,7 @@ mod tests {
                 );
             }
         }
-        assert!(!server.stop.get());
+        assert!(!server.is_stopping());
 
         for (params, expected_code) in [
             ("[]", -1),
@@ -5247,7 +5849,7 @@ mod tests {
         assert_eq!(field(&dup_keys, "jsonrpc").as_str(), Some("2.0"));
         assert_eq!(field(&dup_keys, "id").as_i64(), Some(1));
         assert_eq!(field(&dup_keys, "result").as_i64(), Some(1));
-        assert!(!server.stop.get());
+        assert!(!server.is_stopping());
 
         let batch_errors = call(r#"[42,{"jsonrpc":"2.0"}]"#);
         let crate::json::Value::Array(ref items) = batch_errors else {
@@ -6311,7 +6913,10 @@ mod tests {
                 "{}",
                 entry.name
             );
-            if method != super::RpcMethod::Stop {
+            if !matches!(
+                method,
+                super::RpcMethod::Stop | super::RpcMethod::Wait(super::WaitMethod::NewBlock)
+            ) {
                 let probe = call(&format!(
                     r#"{{"jsonrpc":"2.0","id":10,"method":"{}","params":[]}}"#,
                     entry.name
@@ -6852,7 +7457,7 @@ mod tests {
                     ..
                 }
             ));
-            assert!(!server.stop.get());
+            assert!(!server.is_stopping());
 
             let stop_then_overflow = r#"[{"jsonrpc":"2.0","id":1,"method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
             let rolled_back = server
@@ -6865,7 +7470,7 @@ mod tests {
                     ..
                 }
             ));
-            assert!(!server.stop.get());
+            assert!(!server.is_stopping());
 
             let stop_notif_then_overflow = r#"[{"jsonrpc":"2.0","method":"stop"},{"jsonrpc":"2.0","id":2,"method":"getblockcount"}]"#;
             let rolled_back_notif = server
@@ -6878,7 +7483,7 @@ mod tests {
                     ..
                 }
             ));
-            assert!(!server.stop.get());
+            assert!(!server.is_stopping());
 
             let notification = r#"[{"jsonrpc":"2.0","method":"stop"}]"#;
             assert_eq!(
@@ -6887,15 +7492,15 @@ mod tests {
                     .await,
                 crate::http::Response::NoContent
             );
-            assert!(server.stop.get());
-            server.stop.set(false);
+            assert!(server.is_stopping());
+            server.stop.send_replace(false);
             assert!(matches!(
                 server
                     .handle_batch_with_limit(parse_items(stop_then_overflow), 1024)
                     .await,
                 crate::http::Response::Ok { .. }
             ));
-            assert!(server.stop.get());
+            assert!(server.is_stopping());
 
             let preserves_existing_stop = server
                 .handle_batch_with_limit(parse_items(two_items), exact_len - 1)
@@ -6907,7 +7512,7 @@ mod tests {
                     ..
                 }
             ));
-            assert!(server.stop.get());
+            assert!(server.is_stopping());
         });
     }
 
@@ -7507,7 +8112,7 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","id":3,"method":"getrawtransaction","params":["{}",0,"{hash_1}"]}}"#,
                 crate::chain::hash_display(txid)
             );
-            let mut transaction = Box::pin(server.answer(crate::http::Request {
+            let mut transaction = Box::pin(answered(&server, crate::http::Request {
                 method: "POST",
                 target: "/",
                 authorization: Some(&auth),
@@ -8924,12 +9529,15 @@ mod tests {
         rt.block_on(async {
             for body in bodies {
                 gated.arm(false);
-                let mut request = Box::pin(server.answer(crate::http::Request {
-                    method: "POST",
-                    target: "/",
-                    authorization: Some(&auth),
-                    body: body.as_bytes(),
-                }));
+                let mut request = Box::pin(answered(
+                    &server,
+                    crate::http::Request {
+                        method: "POST",
+                        target: "/",
+                        authorization: Some(&auth),
+                        body: body.as_bytes(),
+                    },
+                ));
                 let gate_waiter = gated.clone();
                 let mut blocked =
                     tokio::task::spawn_blocking(move || gate_waiter.wait_in_flight(1));
@@ -8997,8 +9605,7 @@ mod tests {
                         let auth_clone = auth.clone();
                         let server_clone = std::rc::Rc::clone(&server);
                         tasks.push(tokio::task::spawn_local(async move {
-                            server_clone
-                                .answer(crate::http::Request {
+                            answered(&server_clone, crate::http::Request {
                                     method: "POST",
                                     target: "/",
                                     authorization: Some(&auth_clone),
@@ -9018,8 +9625,7 @@ mod tests {
                     let hash_from_owner = handle.block_hash(1).await.unwrap();
                     assert_eq!(hash_from_owner, Some(block_1.header.hash()));
 
-                    let hash_rpc = server
-                        .answer(crate::http::Request {
+                    let hash_rpc = answered(&server, crate::http::Request {
                             method: "POST",
                             target: "/",
                             authorization: Some(&auth),
@@ -9152,8 +9758,7 @@ mod tests {
                     let tx_auth = auth.clone();
                     let tx_server = std::rc::Rc::clone(&server);
                     let tx_task = tokio::task::spawn_local(async move {
-                        tx_server
-                            .answer(crate::http::Request {
+                        answered(&tx_server, crate::http::Request {
                                 method: "POST",
                                 target: "/",
                                 authorization: Some(&tx_auth),
@@ -9203,8 +9808,7 @@ mod tests {
                     let reorg_filter_auth = auth.clone();
                     let reorg_filter_server = std::rc::Rc::clone(&server);
                     let reorg_filter_task = tokio::task::spawn_local(async move {
-                        reorg_filter_server
-                            .answer(crate::http::Request {
+                        answered(&reorg_filter_server, crate::http::Request {
                                 method: "POST",
                                 target: "/",
                                 authorization: Some(&reorg_filter_auth),
@@ -9267,8 +9871,7 @@ mod tests {
                         let corrupt_auth = auth.clone();
                         let corrupt_server = std::rc::Rc::clone(&server);
                         let corrupt_task = tokio::task::spawn_local(async move {
-                            corrupt_server
-                                .answer(crate::http::Request {
+                            answered(&corrupt_server, crate::http::Request {
                                     method: "POST",
                                     target: "/",
                                     authorization: Some(&corrupt_auth),
@@ -9291,8 +9894,7 @@ mod tests {
                         assert!(message.contains("corrupt"), "{message}");
                     }
 
-                    let clean_filter = server
-                        .answer(crate::http::Request {
+                    let clean_filter = answered(&server, crate::http::Request {
                             method: "POST",
                             target: "/",
                             authorization: Some(&auth),
@@ -10027,7 +10629,7 @@ mod tests {
                 r#"{{"jsonrpc":"2.0","id":1,"method":"getblock","params":["{block_hash}",0]}}"#
             );
             let crate::http::Response::Ok { body: v2_hex_body, .. } =
-                server.handle_singleton(parse_object(&v2_hex_req)).await
+                singleton(&server, parse_object(&v2_hex_req)).await
             else {
                 panic!("expected Ok");
             };
@@ -10039,7 +10641,7 @@ mod tests {
             let v1_hex_req =
                 format!(r#"{{"id":"a","method":"getblock","params":["{block_hash}",0]}}"#);
             let crate::http::Response::Ok { body: v1_hex_body, .. } =
-                server.handle_singleton(parse_object(&v1_hex_req)).await
+                singleton(&server, parse_object(&v1_hex_req)).await
             else {
                 panic!("expected Ok");
             };
@@ -10054,7 +10656,7 @@ mod tests {
             );
             let crate::http::Response::Ok {
                 body: v2_json_body, ..
-            } = server.handle_singleton(parse_object(&v2_json_req)).await
+            } = singleton(&server, parse_object(&v2_json_req)).await
             else {
                 panic!("expected Ok");
             };
@@ -10072,7 +10674,7 @@ mod tests {
             );
             let crate::http::Response::Ok {
                 body: tx_hex_body, ..
-            } = server.handle_singleton(parse_object(&tx_hex_req)).await
+            } = singleton(&server, parse_object(&tx_hex_req)).await
             else {
                 panic!("expected Ok");
             };
@@ -10086,7 +10688,7 @@ mod tests {
             );
             let crate::http::Response::Ok {
                 body: tx_json_body, ..
-            } = server.handle_singleton(parse_object(&tx_json_req)).await
+            } = singleton(&server, parse_object(&tx_json_req)).await
             else {
                 panic!("expected Ok");
             };
@@ -10103,7 +10705,7 @@ mod tests {
             let notif_req =
                 format!(r#"{{"jsonrpc":"2.0","method":"getblock","params":["{block_hash}",0]}}"#);
             assert_eq!(
-                server.handle_singleton(parse_object(&notif_req)).await,
+                singleton(&server, parse_object(&notif_req)).await,
                 crate::http::Response::NoContent
             );
 
@@ -10176,7 +10778,7 @@ mod tests {
 
             let v1_err_req = r#"{"id":"err1","method":"unknownmethod"}"#;
             assert_eq!(
-                server.handle_singleton(parse_object(v1_err_req)).await,
+                singleton(&server, parse_object(v1_err_req)).await,
                 crate::http::Response::JsonError {
                     status: crate::http::ErrorStatus::NotFound,
                     body: String::from(
@@ -10186,7 +10788,7 @@ mod tests {
             );
             let v2_err_req = r#"{"jsonrpc":"2.0","id":9,"method":"unknownmethod"}"#;
             assert_eq!(
-                server.handle_singleton(parse_object(v2_err_req)).await,
+                singleton(&server, parse_object(v2_err_req)).await,
                 crate::http::Response::Ok {
                     content_type: super::CONTENT_TYPE_JSON,
                     body: String::from(
@@ -10258,12 +10860,15 @@ mod tests {
         gated.arm(false);
 
         rt.block_on(async {
-            let mut request = Box::pin(server.answer(crate::http::Request {
-                method: "POST",
-                target: "/",
-                authorization: Some(&auth),
-                body: batch_body.as_bytes(),
-            }));
+            let mut request = Box::pin(answered(
+                &server,
+                crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: batch_body.as_bytes(),
+                },
+            ));
 
             let gate_waiter = gated.clone();
             let mut all_in_flight = tokio::task::spawn_blocking(move || {
@@ -10277,7 +10882,7 @@ mod tests {
             .unwrap();
 
             assert_eq!(server.block_reads.available_permits(), 0);
-            assert!(!server.stop.get());
+            assert!(!server.is_stopping());
 
             gated.release();
 
@@ -10348,7 +10953,7 @@ mod tests {
                 Some(super::STOP_RESULT)
             );
 
-            assert!(server.stop.get());
+            assert!(server.is_stopping());
             assert_eq!(
                 server.block_reads.available_permits(),
                 super::BLOCK_READ_CONCURRENCY_MAX
@@ -10470,8 +11075,8 @@ mod tests {
             else {
                 panic!("expected ok response");
             };
-            assert!(server.stop.get());
-            server.stop.set(false);
+            assert!(server.is_stopping());
+            server.stop.send_replace(false);
 
             let overflow = server
                 .handle_batch_with_limit(parse_items(&oversized_json), baseline_body.len() - 1)
@@ -10491,7 +11096,7 @@ mod tests {
                 }
                 other => panic!("expected JsonError, got {other:?}"),
             }
-            assert!(!server.stop.get());
+            assert!(!server.is_stopping());
 
             let all_slots = server
                 .block_reads

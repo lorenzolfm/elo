@@ -139,6 +139,8 @@ Exit codes:
 
 const EXIT_USAGE: u8 = 2;
 
+const RPC_WAITS_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 fn main() -> std::process::ExitCode {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -542,19 +544,6 @@ async fn run_opened(
             None => std::future::pending().await,
         }
     };
-    let rpc_serve = async {
-        match rpc {
-            Some((server, listener)) => {
-                server
-                    .serve(listener, |kind| {
-                        metrics.rpc_failed(kind);
-                        log(&elo::logging::Event::RpcFailure { kind })
-                    })
-                    .await
-            }
-            None => std::future::pending().await,
-        }
-    };
     let index_chain = chain.clone();
     let index_serve = async {
         match &mut index_runner {
@@ -592,14 +581,37 @@ async fn run_opened(
     .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
     .with_submissions(submissions)
     .with_signet_seed_nodes(options.signet_seed_nodes.clone());
-    let done = beside(
-        serve,
-        either(
-            index_serve,
-            either(rpc_serve, signals.unless(node.run(log))),
-        ),
-    )
-    .await;
+    let done = {
+        let (rpc_server, rpc_listener) = rpc.unzip();
+        let mut rpc_serve = std::pin::pin!(async {
+            match rpc_server.as_ref().zip(rpc_listener) {
+                Some((server, listener)) => {
+                    server
+                        .serve(listener, |kind| {
+                            metrics.rpc_failed(kind);
+                            log(&elo::logging::Event::RpcFailure { kind })
+                        })
+                        .await
+                }
+                None => std::future::pending().await,
+            }
+        });
+        let done = beside(
+            serve,
+            either(
+                index_serve,
+                either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+            ),
+        )
+        .await;
+        if let Either::Second(Either::Second(Err(_))) = &done
+            && let Some(server) = &rpc_server
+        {
+            let finish = either(rpc_serve, server.finish_waits());
+            let _ = tokio::time::timeout(RPC_WAITS_FINISH_TIMEOUT, finish).await;
+        }
+        done
+    };
     let mut outcome = match done {
         Either::First(Err(elo::index::RunError::Index(error))) => Err(RunFailure::index(error)),
         Either::First(Err(elo::index::RunError::Stdout(error)))
