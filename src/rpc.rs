@@ -6,6 +6,7 @@ pub use crate::http::Failure;
 use crate::json::hex_lower;
 use crate::serialize::Decode;
 
+pub(crate) mod block_details;
 mod mempool;
 mod peer_control;
 mod utxo;
@@ -256,7 +257,7 @@ const GET_BLOCK_ARGS: [HelpArg; 2] = [
         aliases: &["verbose"],
         arg_type: "numeric or boolean",
         requirement: Requirement::Optional { default: "1" },
-        description: "0 or false for hex-encoded data, 1 or true for a JSON object",
+        description: "0 or false for hex-encoded data, 1 or true for a JSON object with the transaction ids, 2 for a JSON object with each transaction and its fee, 3 to add the output that each input spends",
     },
 ];
 
@@ -504,7 +505,7 @@ impl RpcMethod {
                 category: HelpCategory::Blockchain,
                 name: "getblock",
                 synopsis: "getblock \"blockhash\" ( verbosity )",
-                description: "Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir.",
+                description: "Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir.",
                 args: &GET_BLOCK_ARGS,
                 result: concat!(
                     "\
@@ -531,6 +532,56 @@ For verbosity = 1:
   },
   \"tx\": [                        (json array) Transaction IDs in the block
     \"hex\",                       (string) The transaction id
+    ...
+  ]
+}
+
+For verbosity = 2:
+{
+  ...,                           The same fields as for verbosity = 1, with another tx
+  \"tx\": [                        (json array) Transactions in the block
+    {
+      \"txid\": \"hex\",             (string) The transaction id
+      \"hash\": \"hex\",             (string) The transaction hash (differs from txid for witness transactions)
+      \"version\": n,              (numeric) The version
+      \"size\": n,                 (numeric) The serialized transaction size
+      \"vsize\": n,                (numeric) The virtual transaction size (differs from size for witness transactions)
+      \"weight\": n,               (numeric) The transaction's weight (between vsize*4-3 and vsize*4)
+      \"locktime\": n,             (numeric) The lock time
+      \"vin\": [                   (json array) Transaction inputs
+        ...
+      ],
+      \"vout\": [                  (json array) Transaction outputs
+        ...
+      ],
+      \"fee\": n,                  (numeric, optional) The fee in BTC. Absent for the coinbase transaction
+      \"hex\": \"hex\"               (string) The serialized, hex-encoded transaction
+    },
+    ...
+  ]
+}
+
+For verbosity = 3:
+{
+  ...,                           The same fields as for verbosity = 2, with another vin
+  \"tx\": [
+    {
+      ...,
+      \"vin\": [
+        {
+          ...,
+          \"prevout\": {           (json object, optional) The output that the input spends. Absent for the coinbase transaction
+            \"generated\": true,   (boolean) Whether a coinbase transaction created the output
+            \"height\": n,         (numeric) The height of the block that created the output
+            \"value\": n,          (numeric) The value in BTC
+            \"scriptPubKey\": {    (json object) The script, in the format of vout
+              ...
+            }
+          }
+        },
+        ...
+      ]
+    },
     ...
   ]
 }",
@@ -2004,9 +2055,10 @@ impl Server {
     ) -> Result<DispatchReply, DispatchError> {
         let [hash_value, verbosity_value] = take_params(params, &GET_BLOCK_ARGS)?;
         let hash = require_hash_param(hash_value.as_ref(), "blockhash")?;
-        let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Json)?;
+        let verbosity = parse_block_verbosity(verbosity_value.as_ref())?;
+        let network = self.chain.network();
         self.with_block(hash, move |plan| {
-            execute_get_block(plan, verbosity, &target)
+            execute_get_block(&plan, network, verbosity, &target)
         })
         .await
     }
@@ -2481,7 +2533,7 @@ impl Server {
         let [txid_value, verbosity_value, blockhash_value] =
             take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
         let txid = require_hash_param(txid_value.as_ref(), "txid")?;
-        let verbosity = parse_verbosity(verbosity_value.as_ref(), Verbosity::Hex)?;
+        let verbosity = parse_verbosity(verbosity_value.as_ref())?;
         let blockhash = optional_str_param(blockhash_value.as_ref())?
             .map(parse_display_hash)
             .transpose()?;
@@ -2843,32 +2895,50 @@ enum Verbosity {
     Json,
 }
 
-fn parse_verbosity(
-    value: Option<&crate::json::Value>,
-    default: Verbosity,
-) -> Result<Verbosity, RpcError> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockVerbosity {
+    Summary(Verbosity),
+    Transactions(block_details::TransactionDetails),
+}
+
+fn verbosity_level(value: Option<&crate::json::Value>) -> Result<Option<i64>, RpcError> {
     let Some(value) = value.filter(|value| !value.is_null()) else {
-        return Ok(default);
+        return Ok(None);
     };
     if let Some(flag) = value.as_bool() {
-        return Ok(if flag {
-            Verbosity::Json
-        } else {
-            Verbosity::Hex
-        });
+        return Ok(Some(i64::from(flag)));
     }
-    let Some(level) = value.as_i64() else {
-        return Err(RpcError::new(
+    value.as_i64().map(Some).ok_or_else(|| {
+        RpcError::new(
             RPC_TYPE_ERROR,
             "JSON value is not a boolean or integer as expected",
-        ));
-    };
-    match level {
-        0 => Ok(Verbosity::Hex),
-        1 => Ok(Verbosity::Json),
-        _ => Err(RpcError::new(
+        )
+    })
+}
+
+fn parse_verbosity(value: Option<&crate::json::Value>) -> Result<Verbosity, RpcError> {
+    match verbosity_level(value)? {
+        None | Some(0) => Ok(Verbosity::Hex),
+        Some(1) => Ok(Verbosity::Json),
+        Some(_) => Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             "Verbosity must be 0 or 1",
+        )),
+    }
+}
+
+fn parse_block_verbosity(value: Option<&crate::json::Value>) -> Result<BlockVerbosity, RpcError> {
+    use block_details::TransactionDetails;
+    match verbosity_level(value)? {
+        Some(0) => Ok(BlockVerbosity::Summary(Verbosity::Hex)),
+        None | Some(1) => Ok(BlockVerbosity::Summary(Verbosity::Json)),
+        Some(2) => Ok(BlockVerbosity::Transactions(TransactionDetails::Fee)),
+        Some(3) => Ok(BlockVerbosity::Transactions(
+            TransactionDetails::FeeAndPrevouts,
+        )),
+        Some(_) => Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            "Verbosity must be 0, 1, 2 or 3",
         )),
     }
 }
@@ -3486,13 +3556,53 @@ pub(crate) fn block_fields(
     Ok((fields, transactions.txids))
 }
 
-fn execute_get_block(
-    plan: crate::chain::BlockReadPlan,
-    verbosity: Verbosity,
+fn execute_get_block_details(
+    block: block_details::BlockWithSpent,
+    details: block_details::TransactionDetails,
     target: &ReplyTarget,
 ) -> Result<DispatchReply, DispatchError> {
-    let raw = plan.read_raw().map_err(read_stored_block_error)?;
-    execute_get_block_bytes(&raw, plan.info(), verbosity, target)
+    let ReplyTarget::Encode {
+        envelope,
+        bytes_max,
+    } = target
+    else {
+        return Ok(DispatchReply::Omitted);
+    };
+    let encoded = crate::json::Encoded::streamed_reply(envelope.ok_frame(), *bytes_max, |out| {
+        block.write_to(details, out)
+    })
+    .map_err(|error| match error {
+        block_details::Error::Invalid(message) => {
+            DispatchError::Rpc(RpcError::new(RPC_INTERNAL_ERROR, message))
+        }
+        block_details::Error::ReplyTooLarge => DispatchError::ResponseTooLarge,
+    })?;
+    Ok(DispatchReply::Encoded(encoded))
+}
+
+fn execute_get_block(
+    plan: &crate::chain::BlockReadPlan,
+    network: crate::chainparams::Network,
+    verbosity: BlockVerbosity,
+    target: &ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    match verbosity {
+        BlockVerbosity::Summary(verbosity) => {
+            let raw = plan.read_raw().map_err(read_stored_block_error)?;
+            execute_get_block_bytes(&raw, plan.info(), verbosity, target)
+        }
+        BlockVerbosity::Transactions(details) => {
+            let block = block_details::BlockWithSpent::read(plan, network)
+                .map_err(read_stored_block_error)?
+                .ok_or_else(|| {
+                    RpcError::new(
+                        RPC_MISC_ERROR,
+                        "The outputs that the block spends are too large for verbosity 2 or 3",
+                    )
+                })?;
+            execute_get_block_details(block, details, target)
+        }
+    }
 }
 
 pub(crate) fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
@@ -6620,7 +6730,7 @@ mod tests {
             (format!("[\"{hash_1}\",\"1\"]"), -3),
             (format!("[\"{hash_1}\",1.5]"), -3),
             (format!("[\"{hash_1}\",-1]"), -8),
-            (format!("[\"{hash_1}\",2]"), -8),
+            (format!("[\"{hash_1}\",4]"), -8),
             ("[\"abcd\"]".to_owned(), -8),
             (
                 format!("{{\"blockhash\":\"{hash_1}\",\"verbosity\":0,\"verbose\":false}}"),
@@ -6639,7 +6749,61 @@ mod tests {
             );
         }
 
+        let result = |hash: &str, verbosity: u8| {
+            let reply = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"getblock","params":["{hash}",{verbosity}]}}"#
+            ));
+            let crate::json::Value::Object(fields) = field(&reply, "result") else {
+                panic!("block is not an object");
+            };
+            let ((name, transactions), summary) = fields.split_last().unwrap();
+            assert_eq!(name, "tx");
+            (summary.to_vec(), transactions.clone())
+        };
+        for hash in [&genesis_hash, &hash_1, &hash_2] {
+            let (summary, txids) = result(hash, 1);
+            for verbosity in [2, 3] {
+                let (fields, transactions) = result(hash, verbosity);
+                assert_eq!(fields, summary);
+                let crate::json::Value::Array(transactions) = &transactions else {
+                    panic!("tx is not an array");
+                };
+                assert_eq!(transactions.len(), 1);
+                assert_eq!(
+                    txids,
+                    crate::json::Value::Array(vec![field(&transactions[0], "txid").clone()])
+                );
+                assert!(!has_field(&transactions[0], "fee"));
+                assert!(!has_field(&transactions[0], "blockhash"));
+                let notification = format!(
+                    r#"{{"jsonrpc":"2.0","method":"getblock","params":["{hash}",{verbosity}]}}"#
+                );
+                assert_eq!(
+                    post(&server, Some(&auth), &notification),
+                    crate::http::Response::NoContent
+                );
+            }
+        }
+
         chain.flush();
+        let error_code = |verbosity: u8| {
+            let reply = call(&format!(
+                r#"{{"jsonrpc":"2.0","id":7,"method":"getblock","params":["{hash_1}",{verbosity}]}}"#
+            ));
+            has_field(&reply, "error").then(|| field(field(&reply, "error"), "code").as_i64())
+        };
+        let flip_undo = || {
+            storage
+                .disk()
+                .corrupt_bit(crate::storage::FileId::UndoSegment(0), 0, 0);
+        };
+        flip_undo();
+        assert_eq!(
+            [0, 1, 2, 3].map(error_code),
+            [None, None, Some(Some(-32603)), Some(Some(-32603))]
+        );
+        flip_undo();
+        assert_eq!([2, 3].map(error_code), [None, None]);
         storage
             .disk()
             .corrupt_bit(crate::storage::FileId::BlockSegment(0), 0, 0);
@@ -7037,9 +7201,11 @@ mod tests {
             call(r#"{"jsonrpc":"2.0","id":10,"method":"help","params":["getblock"]}"#);
         let getblock_text = field(&getblock_help, "result").as_str().unwrap();
         assert!(getblock_text.contains(
-            "\n\nArguments:\n1. blockhash (string, required) The block hash as 64 hexadecimal digits\n2. verbosity (numeric or boolean, optional, default=1, alias=verbose) 0 or false for hex-encoded data, 1 or true for a JSON object\n\nResult:\nFor verbosity = 0:\n"
+            "\n\nArguments:\n1. blockhash (string, required) The block hash as 64 hexadecimal digits\n2. verbosity (numeric or boolean, optional, default=1, alias=verbose) 0 or false for hex-encoded data, 1 or true for a JSON object with the transaction ids, 2 for a JSON object with each transaction and its fee, 3 to add the output that each input spends\n\nResult:\nFor verbosity = 0:\n"
         ));
-        assert!(getblock_text.contains("\nFor verbosity = 1:\n"));
+        for verbosity in 1..=3 {
+            assert!(getblock_text.contains(&format!("\nFor verbosity = {verbosity}:\n")));
+        }
         assert!(getblock_text.contains("\"coinbase_tx\""));
         assert!(!getblock_text.contains("or -1"));
 
@@ -7726,35 +7892,34 @@ mod tests {
             Some(expected_hex.as_str())
         );
 
-        let large_batch_body = format!(
-            "[{}]",
-            (1..=32)
+        for verbosity in [0, 2, 3] {
+            let requests: Vec<_> = (1..=32)
                 .map(|id| format!(
-                    r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{block_hash}",0]}}"#
+                    r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{block_hash}",{verbosity}]}}"#
                 ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let oversized = post(&server, Some(&auth), &large_batch_body);
-        match oversized {
-            crate::http::Response::JsonError { status, body } => {
-                assert_eq!(status, crate::http::ErrorStatus::BadRequest);
-                assert!(
-                    body.len() < 256,
-                    "unexpected error body size: {}",
-                    body.len()
-                );
-                let parsed = crate::json::parse(body.as_bytes()).unwrap();
-                assert_eq!(
-                    field(field(&parsed, "error"), "code").as_i64(),
-                    Some(super::RPC_INVALID_REQUEST)
-                );
-                assert_eq!(
-                    field(field(&parsed, "error"), "message").as_str(),
-                    Some("Batch response too large")
-                );
+                .collect();
+            let large_batch_body = format!("[{}]", requests.join(","));
+            let oversized = post(&server, Some(&auth), &large_batch_body);
+            match oversized {
+                crate::http::Response::JsonError { status, body } => {
+                    assert_eq!(status, crate::http::ErrorStatus::BadRequest);
+                    assert!(
+                        body.len() < 256,
+                        "unexpected error body size: {}",
+                        body.len()
+                    );
+                    let parsed = crate::json::parse(body.as_bytes()).unwrap();
+                    assert_eq!(
+                        field(field(&parsed, "error"), "code").as_i64(),
+                        Some(super::RPC_INVALID_REQUEST)
+                    );
+                    assert_eq!(
+                        field(field(&parsed, "error"), "message").as_str(),
+                        Some("Batch response too large")
+                    );
+                }
+                other => panic!("expected JsonError, got {other:?}"),
             }
-            other => panic!("expected JsonError, got {other:?}"),
         }
     }
 
@@ -10609,7 +10774,7 @@ mod tests {
         for (request, expected_digest) in [
             (
                 r#"{"jsonrpc":"2.0","id":15,"method":"help","params":["getblock"]}"#,
-                "6c644ee95098877d307310587f48f826e84b0c046207a2d6c6b67776166161a6",
+                "174107d13f48289c5d4ddd3042ca97b684e76fb67e2e23f9318c63e5cd1b2c6e",
             ),
             (
                 r#"{"jsonrpc":"2.0","id":16,"method":"help","params":["getblockheader"]}"#,

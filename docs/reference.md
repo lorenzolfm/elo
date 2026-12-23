@@ -511,7 +511,7 @@ for argument types, defaults, parameter aliases, and return schemas.
 | Category | Synopsis | Summary |
 | --- | --- | --- |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
-| `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |
+| `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
 | `Blockchain` | `getblockcount` | Returns the height of the most-work fully-validated chain. |
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
@@ -560,6 +560,13 @@ and `synced: false` until it rewinds to an active block.
 the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+`getblock` with verbosity 2 or 3 also reads the undo data of the block, for the fees and for the
+outputs that its inputs spend. The scripts of these outputs can be much larger than the block. If
+the undo data of a block is more than 4 MiB, both get error `-1`, which Bitcoin Core does not do.
+Blocks that spend only standard outputs stay below the limit, and verbosity 0 and 1 always serve
+the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
+`prevout`.
 
 ### Waiting for blocks
 

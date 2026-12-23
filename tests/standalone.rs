@@ -399,7 +399,7 @@ fn submitblock_connects_a_branch_with_more_work_and_refuses_an_invalid_block() {
 }
 
 #[test]
-fn rest_serves_blocks_with_their_spent_outputs_and_is_off_by_default() {
+fn rest_and_getblock_serve_blocks_with_their_spent_outputs_and_rest_is_off_by_default() {
     let datadir = TempDir::new("rest");
     let elo = Elo::start(&datadir, &["--rest"]);
     let first = elo.generate(1, WITNESS_TRUE).remove(0);
@@ -427,6 +427,13 @@ fn rest_serves_blocks_with_their_spent_outputs_and_is_off_by_default() {
     ] {
         assert!(transaction.contains(expected), "{expected}: {transaction}");
     }
+    assert_eq!(
+        elo.result("getblock", &format!(r#"["{hash}",3]"#)),
+        format!(r#"{{"jsonrpc":"2.0","result":{},"id":1}}"#, json.trim_end())
+    );
+    let with_fee = elo.result("getblock", &format!(r#"["{hash}",2]"#));
+    assert!(with_fee.contains("\"fee\":0.00010000,"), "{with_fee}");
+    assert!(!with_fee.contains("\"prevout\":"), "{with_fee}");
     let (head, _) = elo.request("POST", "/rest/chaininfo.json");
     assert!(
         head.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"),
@@ -441,7 +448,7 @@ fn rest_serves_blocks_with_their_spent_outputs_and_is_off_by_default() {
 }
 
 #[test]
-fn rest_serves_block_json_until_the_spent_scripts_are_too_large() {
+fn rest_and_getblock_serve_block_json_until_the_spent_scripts_are_too_large() {
     const FUNDINGS_SERVED: usize = 3;
     const FUNDINGS_REFUSED: usize = 5;
     const OUTPUTS: usize = 90;
@@ -496,6 +503,13 @@ fn rest_serves_block_json_until_the_spent_scripts_are_too_large() {
     ] {
         let (head, _) = elo.request("GET", &format!("/rest/{target}"));
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{target}: {head}");
+    }
+    elo.result("getblock", &format!(r#"["{hash}",1]"#));
+    for verbosity in [2, 3] {
+        assert_eq!(
+            elo.call("getblock", &format!(r#"["{hash}",{verbosity}]"#)),
+            r#"{"jsonrpc":"2.0","error":{"code":-1,"message":"The outputs that the block spends are too large for verbosity 2 or 3"},"id":1}"#
+        );
     }
     elo.stop();
 }
