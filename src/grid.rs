@@ -359,6 +359,15 @@ pub(crate) fn encode_block(
     (buf, pointer)
 }
 
+fn is_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<16>();
+    let words_or = words
+        .iter()
+        .fold(0, |bits, word| bits | u128::from_ne_bytes(*word));
+    let rest_or = rest.iter().fold(0, |bits, byte| bits | byte);
+    words_or == 0 && rest_or == 0
+}
+
 fn verify_block_bytes(
     bytes: &[u8],
     expected_pointer: BlockPointer,
@@ -386,7 +395,7 @@ fn verify_block_bytes(
     if address != expected_pointer.address {
         return Err(GridCorruptReason::BlockAddressMismatch);
     }
-    if !bytes[24..32].iter().all(|&byte| byte == 0) {
+    if !is_zero(&bytes[24..32]) {
         return Err(GridCorruptReason::BlockHeader);
     }
     let stored_checksum = read_array::<DIGEST_SIZE>(&bytes[32..64]);
@@ -401,7 +410,7 @@ fn verify_block_bytes(
         return Err(GridCorruptReason::BlockKindMismatch);
     }
     let payload_end = BLOCK_HEADER_SIZE + (payload_len as usize);
-    if !bytes[payload_end..].iter().all(|&byte| byte == 0) {
+    if !is_zero(&bytes[payload_end..]) {
         return Err(GridCorruptReason::BlockPadding);
     }
     Ok(BlockHeader {
@@ -3845,6 +3854,20 @@ mod tests {
             ),
             Err(super::GridCorruptReason::BlockPadding)
         );
+    }
+
+    #[test]
+    fn is_zero_sees_each_byte() {
+        for length in 0..=40 {
+            let mut bytes = vec![0; length];
+            assert!(super::is_zero(&bytes));
+            assert_eq!(super::is_zero(&vec![0x80; length]), length == 0);
+            for index in 0..length {
+                bytes[index] = 0x80;
+                assert!(!super::is_zero(&bytes), "byte {index} of {length}");
+                bytes[index] = 0;
+            }
+        }
     }
 
     #[test]
