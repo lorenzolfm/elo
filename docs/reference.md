@@ -192,7 +192,9 @@ no or an empty `peer` in `elo.toml`), `elo regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
 warning. The [mining RPCs](#mining) make its blocks. On start, a standalone elo
 drops stored headers above its last connected block, because no peer can send
-those blocks.
+those blocks. A clean stop (`stop`, SIGINT or SIGTERM) saves all blocks. After a
+crash or SIGKILL, a standalone elo loses the blocks since its last flush to disk,
+which can be all blocks that it made since its start.
 
 In automatic mode with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
@@ -500,11 +502,12 @@ elo does not connect it.
 `submitblock` works on all networks. It returns `null` when the block connects, or the reason of
 Bitcoin Core when it does not, such as `duplicate`, `prev-blk-not-found`, `high-hash` or
 `bad-cb-amount`. It returns `inconclusive` for a block that passes its checks but does not have more
-work than the current chain or waits for a block below it, and while the chain is below its
-minimum work. elo keeps up to 288 such
-blocks (at most 32 MiB) in memory and changes to their branch when it gets more work. A restart
-drops them. elo checks the full branch before it changes the chain, so an invalid block leaves the
-chain, the UTXO set and the indexes as they were.
+work than the current chain or waits for a block below it. elo keeps up to 288 such blocks (at most
+32 MiB) in memory and changes to their branch when it gets more work. A restart drops them.
+`submitblock` also returns `inconclusive`, and does not keep the block, while the chain is below its
+minimum work or while blocks from a peer connect. Submit the block again in that case. elo checks the
+full branch before it changes the chain, so an invalid block leaves the chain, the UTXO set and the
+indexes as they were.
 
 ## Build
 

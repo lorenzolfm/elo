@@ -565,6 +565,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
     ) -> Result<Node<'a, G, R>, tokio::sync::TryLockError> {
         let peers_guard = chain.peers.clone().try_lock_owned()?;
         let network = chain.network();
+        if mode.is_standalone() {
+            assert_eq!(network, crate::chainparams::Network::Regtest);
+        }
         let work_min = crate::pow::chain_work_min(network);
         let now_secs = crate::net::clock();
         let now_instant = tokio::time::Instant::now();

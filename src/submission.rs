@@ -366,6 +366,7 @@ pub(crate) fn submit(
     let header = decode_header(raw);
     let hash = header.hash();
     let connected_height = chain.connected_height();
+    let tip_height = chain.snapshot().tip().height();
     if !chain.is_work_min_reached() {
         return Err(Reject::Inconclusive.into());
     }
@@ -414,7 +415,7 @@ pub(crate) fn submit(
     }
 
     chain
-        .commit_branch(fork_height, headers, clock)
+        .commit_branch(fork_height, headers)
         .map_err(|error| match error {
             crate::chain::ExtendError::Storage(error) => SubmitError::Storage(error),
             error => unreachable!("a checked branch does not extend the chain: {error:?}"),
@@ -422,7 +423,7 @@ pub(crate) fn submit(
     let connected = connect(chain, &blocks)?;
     assert_eq!(chain.connected_height(), fork_height + blocks.len());
     Ok(Accepted {
-        fork_height: (fork_height < connected_height).then_some(fork_height),
+        fork_height: (fork_height < tip_height).then_some(fork_height),
         connected,
     })
 }
@@ -1025,13 +1026,13 @@ mod tests {
         let second = block_on(first.header, 2, 0, 0, Vec::new());
         let third = block_on(second.header, 3, 0, 0, Vec::new());
         chain
-            .commit_branch(0, vec![first.header, second.header, third.header], clock())
+            .commit_branch(0, vec![first.header, second.header, third.header])
             .unwrap();
         let mut chain_overpaid = memory_chain();
         let mut pool_overpaid = super::BlockPool::default();
         let overpaid = block_on(first.header, 2, 1, 1, Vec::new());
         chain_overpaid
-            .commit_branch(0, vec![first.header, overpaid.header], clock())
+            .commit_branch(0, vec![first.header, overpaid.header])
             .unwrap();
         assert_eq!(
             reject(submit(&mut chain_overpaid, &mut pool_overpaid, &overpaid)),
@@ -1072,6 +1073,46 @@ mod tests {
         let mut chain = persistent_chain(&storage);
         assert_eq!(chain.snapshot().tip().hash(), second.header.hash());
         assert!(submit(&mut chain, &mut pool, &third).is_ok());
+    }
+
+    #[test]
+    fn a_branch_that_replaces_headers_without_blocks_reports_its_fork() {
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let first = extend(&mut chain, &mut pool, 1).remove(0);
+        let ours = block_on(first.header, 2, 0, 0, Vec::new());
+        chain.commit_branch(1, vec![ours.header]).unwrap();
+        let second = block_on(first.header, 2, 1, 0, Vec::new());
+        let third = block_on(second.header, 3, 1, 0, Vec::new());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &second)),
+            "inconclusive"
+        );
+        let accepted = submit(&mut chain, &mut pool, &third).unwrap();
+        assert_eq!(accepted.connected.len(), 2);
+        assert_eq!(accepted.fork_height, Some(1));
+        assert_eq!(chain.snapshot().tip().hash(), third.header.hash());
+    }
+
+    #[test]
+    fn a_clock_that_steps_back_does_not_refuse_a_pooled_block_again() {
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let ours = extend(&mut chain, &mut pool, 5);
+        let mut first = block_on(ours[3].header, 5, 1, 0, Vec::new());
+        first.header.time = u32::try_from(clock()).unwrap() + 7_200;
+        let first = remined(first);
+        let mut second = block_on(first.header, 6, 1, 0, Vec::new());
+        second.header.time = ours[4].header.time;
+        let second = remined(second);
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &first)),
+            "inconclusive"
+        );
+        let raw = crate::mining::encode_block(&second);
+        let accepted = super::submit(&mut chain, &mut pool, &raw, clock() - 60).unwrap();
+        assert_eq!(accepted.connected.len(), 2);
+        assert_eq!(chain.snapshot().tip().hash(), second.header.hash());
     }
 
     #[test]

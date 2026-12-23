@@ -4474,9 +4474,13 @@ impl ChainInner {
         &mut self,
         fork_height: usize,
         branch: Vec<crate::block::BlockHeader>,
-        clock: u64,
     ) -> Result<(), ExtendError> {
         assert!(self.is_branch_heavier(fork_height, &branch));
+        let clock = branch
+            .iter()
+            .map(|header| u64::from(header.time))
+            .max()
+            .expect("a heavier branch has a header");
         let last_hash = branch.last().map(crate::block::BlockHeader::hash);
         if fork_height == self.below_tip.len() {
             match self.prepare_extend_headers(branch, clock)? {
