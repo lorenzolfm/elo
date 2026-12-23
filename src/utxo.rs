@@ -496,13 +496,14 @@ pub(crate) fn decode_block_disconnect(
             }
         }
     }
-    if expected_spent.len() != spent.len()
-        || !spent
-            .iter()
-            .all(|(outpoint, _)| expected_spent.contains(outpoint))
-    {
+    if expected_spent.len() != spent.len() {
         return None;
     }
+    assert!(
+        spent
+            .iter()
+            .all(|(outpoint, _)| expected_spent.contains(outpoint))
+    );
     Some(DecodedBlockDisconnect {
         block_hash,
         created: created.into_iter().collect(),
@@ -7070,6 +7071,74 @@ mod tests {
             assert_eq!(utxo_bad, single_valid);
             assert_eq!(utxo_bad.encode_tip_undo(), expected_undo);
         }
+    }
+
+    #[test]
+    fn decode_block_disconnect_refuses_a_spend_of_an_output_the_block_does_not_have() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let transaction = |previous_output, outputs: &[&[u8]]| {
+            crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                outputs
+                    .iter()
+                    .map(|script_pubkey| crate::transaction::TxOut {
+                        value: 1_000,
+                        script_pubkey: script_pubkey.to_vec(),
+                    })
+                    .collect(),
+                0,
+            )
+            .unwrap()
+        };
+        let old_output = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([7; 32]),
+            vout: 0,
+        };
+        let parent = transaction(old_output, &[&[0x51], &[0x6a]]);
+        let parent_output = |vout| crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout,
+        };
+        let is_accepted = |vouts: &[u32]| {
+            let children = vouts.iter().enumerate().map(|(index, &vout)| {
+                transaction(parent_output(vout), &vec![[0x51].as_slice(); index + 1])
+            });
+            let coinbase = coinbase_tx(
+                regtest,
+                2,
+                1,
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let block = build_checked_block(
+                regtest,
+                2,
+                genesis.hash(),
+                genesis.time,
+                coinbase,
+                std::iter::once(parent.clone()).chain(children).collect(),
+            );
+            let spent = [(
+                crate::transaction::NonNullOutPoint::new(old_output).unwrap(),
+                coin(3_000, vec![0x51], 1, false),
+            )];
+            let raw_undo = crate::undo::encode_undo(block.position().hash(), &spent, &[]);
+            super::decode_block_disconnect(&block, &raw_undo).is_some()
+        };
+
+        assert!(is_accepted(&[0]));
+        assert!(!is_accepted(&[1]));
+        assert!(!is_accepted(&[2]));
+        assert!(!is_accepted(&[0, 0]));
     }
 
     #[test]

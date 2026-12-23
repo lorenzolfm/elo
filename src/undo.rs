@@ -15,6 +15,8 @@ const COIN_ENCODED_SIZE_MIN: usize = 1 + crate::utxo_forest::OUT_NUM_BYTES + 1 +
 const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(UNDO_RAW_SIZE_MIN as usize == size_of::<u32>() + 32 + 1 + 1);
 const _: () = assert!(COIN_HEIGHT_MAX == 0x7fff_ffff);
+const _: () = assert!(OUTPOINT_SIZE == 36);
+const _: () = assert!(COIN_ENCODED_SIZE_MIN == 8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UndoError {
