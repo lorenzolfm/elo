@@ -92,7 +92,7 @@ Options:
   --signetchallenge <hex>
       Block challenge script of a custom signet, as hex. Signet only.
       A custom challenge changes the P2P magic, turns off the built-in seeds, and
-      moves <path>/signet/ to <path>/signet_<magic>/. Default: the global signet.
+      keeps its state in <path>/signet_<magic>/. Default: the global signet.
   --signetseednode <host[:port]>
       Seed for signet as a public IPv4, [IPv6], .onion address, or hostname with
       optional :port. Repeatable up to 8 times. Replaces the built-in DNS seeds.

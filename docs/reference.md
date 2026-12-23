@@ -235,7 +235,8 @@ work of zero, no DNS seeds and no fixed seeds. Without `--signetseednode`, `--pe
 `bootstrap` warning.
 
 A seed node is a public IP address, an `.onion` address or a name. An address goes
-into the address table, and elo looks up a name as it is, without the `x9.` prefix.
+into the address table. For a name, elo looks up `x9.<name>` first and then the name,
+as for the built-in seeds.
 A name needs DNS, so automatic mode refuses it with `--proxy` or with only
 `--onlynet onion`. For a node on a private or loopback address, use `--peer` or
 `--connect`. On the global signet, the seed nodes replace the built-in DNS seeds, and
