@@ -12765,6 +12765,12 @@ fn reorg_replay_chunk_sectors(remaining_sectors: u64) -> usize {
     sectors
 }
 
+#[derive(Clone, Copy)]
+enum StagedReplayMode {
+    Verify,
+    Copy,
+}
+
 fn verify_reorg_chunk_versioned(
     format_version: FormatVersion,
     network: crate::chainparams::Network,
@@ -12832,47 +12838,34 @@ fn replay_pending_reorg_versioned(
     let buffer_sectors = reorg_replay_chunk_sectors(pending.sector_count);
     let mut chunk = vec![Sector::ZERO; buffer_sectors];
     let mut scratch_headers = Vec::with_capacity(HEADERS_PER_SECTOR);
-    let mut prev_digest = initial_prev_digest;
-    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
-        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
-        let slice = &mut chunk[..chunk_sectors];
-        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
-        let Some(digest) = verify_reorg_chunk_versioned(
-            format_version,
-            network,
-            pending.start_sector + sector_offset,
-            prev_digest,
-            slice,
-            &mut scratch_headers,
-        ) else {
+    for mode in [StagedReplayMode::Verify, StagedReplayMode::Copy] {
+        let mut prev_digest = initial_prev_digest;
+        for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
+            let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
+            let slice = &mut chunk[..chunk_sectors];
+            storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
+            let Some(digest) = verify_reorg_chunk_versioned(
+                format_version,
+                network,
+                pending.start_sector + sector_offset,
+                prev_digest,
+                slice,
+                &mut scratch_headers,
+            ) else {
+                return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+            };
+            prev_digest = digest;
+            if matches!(mode, StagedReplayMode::Copy) {
+                storage.write_sectors(
+                    FileId::Headers,
+                    pending.start_sector + sector_offset,
+                    slice,
+                )?;
+            }
+        }
+        if prev_digest != pending.staging_digest {
             return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-        };
-        prev_digest = digest;
-    }
-    if prev_digest != pending.staging_digest {
-        return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-    }
-
-    let mut copy_prev_digest = initial_prev_digest;
-    for sector_offset in (0..pending.sector_count).step_by(REORG_REPLAY_CHUNK_SECTORS_MAX) {
-        let chunk_sectors = reorg_replay_chunk_sectors(pending.sector_count - sector_offset);
-        let slice = &mut chunk[..chunk_sectors];
-        storage.read_sectors(FileId::Reorg, sector_offset, slice)?;
-        let Some(digest) = verify_reorg_chunk_versioned(
-            format_version,
-            network,
-            pending.start_sector + sector_offset,
-            copy_prev_digest,
-            slice,
-            &mut scratch_headers,
-        ) else {
-            return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
-        };
-        copy_prev_digest = digest;
-        storage.write_sectors(FileId::Headers, pending.start_sector + sector_offset, slice)?;
-    }
-    if copy_prev_digest != pending.staging_digest {
-        return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
+        }
     }
     storage.truncate_sectors(FileId::Headers, active.full_sectors)?;
     storage.sync(FileId::Headers)?;
@@ -12953,15 +12946,9 @@ fn stage_migrated_chained_sectors<T: SectorRow>(
     Ok((new_digests, new_prev_digest))
 }
 
-#[derive(Clone, Copy)]
-enum MigrationStreamMode {
-    Verify,
-    Copy,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn replay_migration_stream<T: SectorRow>(
-    mode: MigrationStreamMode,
+    mode: StagedReplayMode,
     target_version: FormatVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
@@ -12975,12 +12962,12 @@ fn replay_migration_stream<T: SectorRow>(
     assert!(reorg_start_sector.checked_add(sector_count).is_some());
     if sector_count == 0 {
         match mode {
-            MigrationStreamMode::Verify => {
+            StagedReplayMode::Verify => {
                 if expected_last_digest != [0; DIGEST_SIZE] {
                     return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
                 }
             }
-            MigrationStreamMode::Copy => {
+            StagedReplayMode::Copy => {
                 assert_eq!(expected_last_digest, [0; DIGEST_SIZE]);
             }
         }
@@ -13007,14 +12994,14 @@ fn replay_migration_stream<T: SectorRow>(
             };
             prev_digest = digest;
         }
-        if matches!(mode, MigrationStreamMode::Copy) {
+        if matches!(mode, StagedReplayMode::Copy) {
             storage.write_sectors(T::FILE, sector_offset, slice)?;
         }
     }
     if prev_digest != expected_last_digest {
         return Err(OpenError::Corrupt(CorruptReason::ReorgStaging));
     }
-    if matches!(mode, MigrationStreamMode::Copy) {
+    if matches!(mode, StagedReplayMode::Copy) {
         storage.truncate_sectors(T::FILE, sector_count)?;
         storage.sync(T::FILE)?;
     }
@@ -13064,7 +13051,7 @@ fn replay_pending_migration_versioned(
     let mut scratch_block_metas: Vec<BlockMeta> = Vec::with_capacity(BLOCK_METAS_PER_SECTOR);
     let mut scratch_filter_metas: Vec<FilterMeta> = Vec::with_capacity(FILTER_METAS_PER_SECTOR);
 
-    for mode in [MigrationStreamMode::Verify, MigrationStreamMode::Copy] {
+    for mode in [StagedReplayMode::Verify, StagedReplayMode::Copy] {
         replay_migration_stream(
             mode,
             target_version,
@@ -17448,6 +17435,7 @@ mod tests {
             corrupt_err,
             super::OpenError::Corrupt(super::CorruptReason::ReorgStaging)
         );
+        assert!(corrupt_shared.disk().ops().is_empty());
         assert_eq!(
             corrupt_shared.disk().durable_bytes(super::FileId::Headers),
             disk.durable_bytes(super::FileId::Headers)
