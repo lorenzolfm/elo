@@ -37,7 +37,7 @@ struct SpentCoin {
 
 pub(crate) struct BlockWithSpent {
     raw: Vec<u8>,
-    spent: crate::utxo::UndoCoins,
+    spent: crate::undo::UndoCoins,
     info: crate::chain::HeaderInfo,
     network: crate::chainparams::Network,
 }
@@ -261,7 +261,7 @@ mod tests {
     struct Block {
         raw: Vec<u8>,
         info: crate::chain::HeaderInfo,
-        spent: crate::utxo::UndoCoins,
+        spent: crate::undo::UndoCoins,
         first: crate::transaction::Transaction,
         second: crate::transaction::Transaction,
     }
@@ -329,7 +329,7 @@ mod tests {
             Ok(out.into_string())
         }
 
-        fn with_spent(&self, spent: crate::utxo::UndoCoins) -> super::BlockWithSpent {
+        fn with_spent(&self, spent: crate::undo::UndoCoins) -> super::BlockWithSpent {
             super::BlockWithSpent {
                 raw: self.raw.clone(),
                 spent,

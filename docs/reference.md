@@ -136,6 +136,14 @@ process at a time. On start, elo checks every stored header, truncates any torn
 tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
 block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
+The first start after an upgrade can move the datadir to a new storage format, in
+place and without a new sync, and logs `migrate`. The current storage format is 6.
+A datadir of format 5 keeps all its files: elo reads the undo records that are
+there, writes smaller ones for new blocks, and does not make the old records
+smaller. To make them all smaller, sync again into an empty datadir. An older elo
+refuses a datadir of a newer format, so make a copy first if you may have to go
+back.
+
 For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
 JSON-RPC and requires `--datadir`, `--rpc-cookie <path>` or `--rpc-auth`.

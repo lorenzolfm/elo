@@ -5481,17 +5481,17 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from=3 to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
-            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=5 height=")
+            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=6 height=")
                 && line.ends_with(&format!(" blocks={FIXTURE_HEIGHT}"))
             {
                 saw_replay = true;
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from=3 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from=3 to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
@@ -5756,7 +5756,7 @@ fn metrics_bind_failure_follows_migration_and_preserves_anchors() {
     assert_eq!(elo.process.exit_code(), Some(1));
     assert_eq!(
         elo.events("migrate").last().unwrap(),
-        "level=info event=migrate phase=done from=3 to=5 headers=105 blocks=105"
+        "level=info event=migrate phase=done from=3 to=6 headers=105 blocks=105"
     );
     assert!(elo.events("metrics").is_empty());
     assert_eq!(std::fs::read(&anchors).unwrap(), saved);
@@ -5884,8 +5884,8 @@ fn metrics_binds_after_migration_and_serves_immediately() {
         });
     assert!(
         startup.eq([
-            "level=info event=migrate phase=start from=3 to=5 headers=105 blocks=105",
-            "level=info event=migrate phase=done from=3 to=5 headers=105 blocks=105",
+            "level=info event=migrate phase=start from=3 to=6 headers=105 blocks=105",
+            "level=info event=migrate phase=done from=3 to=6 headers=105 blocks=105",
             &listen,
             &rpc,
         ]),
@@ -6079,6 +6079,15 @@ fn connect_multiple_bitcoind_peers_syncs_and_fails_over_on_disconnect() {
 
 #[test]
 fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
+    assert_migrates_without_replay(4);
+}
+
+#[test]
+fn migrates_real_format_5_fixture_on_startup_and_keeps_sync_height() {
+    assert_migrates_without_replay(5);
+}
+
+fn assert_migrates_without_replay(version: u32) {
     const FIXTURE_HEIGHT: u32 = 105;
     const FIXTURE_TIP_HASH: &str =
         "474c3f310d19aee7cb0a90aac3a679aeb7c5e8e8b4d518460bb3eb230f8233b7";
@@ -6088,14 +6097,14 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
     let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("fixtures")
-        .join("format4")
+        .join(format!("format{version}"))
         .join("regtest");
     assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
 
     let bitcoind = Bitcoind::start_with(&["-blockfilterindex=1"]);
     let datadir = TempDir(
         std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-            "elo-migrate-v4-{}-{}",
+            "elo-migrate-v{version}-{}-{}",
             std::process::id(),
             bitcoind.peer.port()
         )),
@@ -6110,7 +6119,10 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
             > 0
     );
     let sb_before = std::fs::read(regtest_dir.join("superblock")).unwrap();
-    assert_eq!(u32::from_le_bytes(sb_before[4..8].try_into().unwrap()), 4);
+    assert_eq!(
+        u32::from_le_bytes(sb_before[4..8].try_into().unwrap()),
+        version
+    );
 
     let datadir_arg = datadir.0.to_str().unwrap();
     let peer = bitcoind.peer.to_string();
@@ -6161,15 +6173,15 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from=4 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from={version} to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
             } else if line.contains("event=migrate phase=replay") {
-                panic!("format 4 migration must not replay blocks, got: {line}");
+                panic!("the migration must not replay blocks, got: {line}");
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from=4 to=5 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from={version} to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
@@ -6216,6 +6228,14 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
             bitcoind.cli(&["submitblock", raw_hex.trim()]);
         }
         assert_eq!(bitcoind.cli(&["getbestblockhash"]).trim(), FIXTURE_TIP_HASH);
+
+        for height in FIXTURE_HEIGHT - 5..=FIXTURE_HEIGHT {
+            let hash = elo_cli(rpc_port, &["getblockhash", &height.to_string()]);
+            for verbosity in ["2", "3"] {
+                let request = ["getblock", hash.trim(), verbosity];
+                assert_eq!(elo_cli(rpc_port, &request), bitcoind.cli(&request));
+            }
+        }
 
         bitcoind.cli(&["generatetodescriptor", "5", "raw(51)"]);
         final_hash = bitcoind.cli(&["getbestblockhash"]).trim().to_string();
@@ -6356,7 +6376,7 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
             .await
             .unwrap()
             .unwrap()
-            .expect("tx2 present in txindex after format 4 migration");
+            .expect("tx2 present in txindex after the migration");
         assert_eq!(stored_tx.block_height(), 104);
         drop(chain);
         owner.shutdown_without_flush().await.unwrap();
@@ -6366,6 +6386,11 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
 #[test]
 fn stdout_failure_preserves_format_4_at_start_and_during_migration() {
     assert_stdout_failure_preserves_format(4);
+}
+
+#[test]
+fn stdout_failure_preserves_format_5_at_start_and_during_migration() {
+    assert_stdout_failure_preserves_format(5);
 }
 
 struct RestReply {

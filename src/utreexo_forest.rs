@@ -1,8 +1,8 @@
-use crate::serialize::{Decode, Encode};
+use crate::serialize::Encode;
 
 pub(crate) const EMPTY_NODE: crate::utreexo::Hash = [0u8; 32];
 
-const COIN_HEIGHT_MAX: u32 = (1u32 << 31) - 1;
+const COIN_HEIGHT_MAX: u32 = crate::undo::COIN_HEIGHT_MAX;
 
 const UTREEXO_TAG_V1: [u8; 64] = [
     0x5b, 0x83, 0x2d, 0xb8, 0xca, 0x26, 0xc2, 0x5b, 0xe1, 0xc5, 0x42, 0xd6, 0xcc, 0xed, 0xdd, 0xa8,
@@ -25,13 +25,9 @@ const PUSHBYTES_32: u8 = 0x20;
 
 const LEAF_PREIMAGE_FIXED_BYTES: usize = 64 + 64 + 32 + 32 + 4 + 4 + 8;
 
-const UNDO_COIN_ENCODED_SIZE_MIN: usize =
-    32 + 4 + 4 + 1 + crate::utxo_forest::OUT_NUM_BYTES + 8 + 1;
-
 const _: () = assert!(COIN_HEIGHT_MAX == (u32::MAX >> 1));
 const _: () = assert!(UTREEXO_TAG_V1.len() * 2 == 128);
 const _: () = assert!(LEAF_PREIMAGE_FIXED_BYTES == 208);
-const _: () = assert!(UNDO_COIN_ENCODED_SIZE_MIN == 55);
 
 pub(crate) fn utreexo_leaf_hash(
     block_hash: bitcoin_hashes::sha256d::Hash,
@@ -132,29 +128,11 @@ pub(crate) enum LiveForestError {
         max: usize,
     },
     HeightOverflow,
-    UndoDecode(crate::serialize::Error),
-    UnknownUndoVersion(u32),
-    UndoBlockHashMismatch,
-    UndoTooManyCoins {
-        count: usize,
-        max: usize,
-    },
-    UndoNullOutPoint,
-    UndoInvalidHeight {
-        coin_height: u32,
-        block_height: u32,
-    },
-    UndoInvalidCoinbaseFlag(u8),
-    UndoInvalidAmount(i64),
-    UndoInvalidScript,
-    UndoUnsortedOrDuplicateOutPoint,
-    UndoTrailingData,
+    Undo(crate::undo::UndoError),
     UndoOverwrittenMismatch(crate::transaction::NonNullOutPoint),
-    UndoExtraSpentCoin,
-    NullInputOutPoint,
+    MissingUndoCoin(crate::transaction::NonNullOutPoint),
     DuplicateInput(crate::transaction::NonNullOutPoint),
     DuplicateCreatedOutPoint(crate::transaction::NonNullOutPoint),
-    MissingUndoCoin(crate::transaction::NonNullOutPoint),
     InvalidOutputAmount(i64),
     ZeroLeafHash,
     MissingLeaf(crate::utreexo::Hash),
@@ -181,39 +159,7 @@ impl std::fmt::Display for LiveForestError {
                 write!(f, "transaction has {count} outputs, more than {max}")
             }
             LiveForestError::HeightOverflow => write!(f, "block height exceeds {COIN_HEIGHT_MAX}"),
-            LiveForestError::UndoDecode(error) => write!(f, "undo decode: {error}"),
-            LiveForestError::UnknownUndoVersion(version) => {
-                write!(f, "unknown undo version {version}")
-            }
-            LiveForestError::UndoBlockHashMismatch => {
-                write!(f, "undo block hash does not match block header")
-            }
-            LiveForestError::UndoTooManyCoins { count, max } => {
-                write!(f, "undo record has {count} coins, more than {max}")
-            }
-            LiveForestError::UndoNullOutPoint => write!(f, "undo record contains a null outpoint"),
-            LiveForestError::UndoInvalidHeight {
-                coin_height,
-                block_height,
-            } => {
-                write!(
-                    f,
-                    "undo coin height {coin_height} is not strictly below block height {block_height}"
-                )
-            }
-            LiveForestError::UndoInvalidCoinbaseFlag(flag) => {
-                write!(f, "undo coin has invalid coinbase flag {flag}")
-            }
-            LiveForestError::UndoInvalidAmount(value) => {
-                write!(f, "undo coin has invalid amount {value}")
-            }
-            LiveForestError::UndoInvalidScript => {
-                write!(f, "undo coin has unspendable or oversized script")
-            }
-            LiveForestError::UndoUnsortedOrDuplicateOutPoint => {
-                write!(f, "undo outpoints must be strictly increasing")
-            }
-            LiveForestError::UndoTrailingData => write!(f, "undo record has trailing bytes"),
+            LiveForestError::Undo(error) => write!(f, "undo: {error}"),
             LiveForestError::UndoOverwrittenMismatch(outpoint) => {
                 write!(
                     f,
@@ -221,11 +167,12 @@ impl std::fmt::Display for LiveForestError {
                     outpoint.outpoint()
                 )
             }
-            LiveForestError::UndoExtraSpentCoin => {
-                write!(f, "undo record has spent coins not referenced by block")
-            }
-            LiveForestError::NullInputOutPoint => {
-                write!(f, "non-coinbase transaction input has null outpoint")
+            LiveForestError::MissingUndoCoin(outpoint) => {
+                write!(
+                    f,
+                    "undo record is missing spent outpoint {:?}",
+                    outpoint.outpoint()
+                )
             }
             LiveForestError::DuplicateInput(outpoint) => {
                 write!(
@@ -238,13 +185,6 @@ impl std::fmt::Display for LiveForestError {
                 write!(
                     f,
                     "block creates outpoint {:?} more than once",
-                    outpoint.outpoint()
-                )
-            }
-            LiveForestError::MissingUndoCoin(outpoint) => {
-                write!(
-                    f,
-                    "undo record is missing spent outpoint {:?}",
                     outpoint.outpoint()
                 )
             }
@@ -267,6 +207,12 @@ impl std::fmt::Display for LiveForestError {
 
 impl std::error::Error for LiveForestError {}
 
+impl From<crate::undo::UndoError> for LiveForestError {
+    fn from(error: crate::undo::UndoError) -> Self {
+        Self::Undo(error)
+    }
+}
+
 impl From<crate::utreexo::Error> for LiveForestError {
     fn from(error: crate::utreexo::Error) -> Self {
         Self::Utreexo(error)
@@ -277,130 +223,6 @@ impl From<crate::utreexo_bridge::BridgeError> for LiveForestError {
     fn from(error: crate::utreexo_bridge::BridgeError) -> Self {
         Self::Bridge(error)
     }
-}
-
-struct DecodedUndoCoin<'a> {
-    outpoint: crate::transaction::NonNullOutPoint,
-    height: std::num::NonZeroU32,
-    is_coinbase: bool,
-    amount: crate::transaction::Amount,
-    script_pubkey: &'a [u8],
-}
-
-struct DecodedUndo<'a> {
-    spent: Vec<DecodedUndoCoin<'a>>,
-    overwritten: Vec<DecodedUndoCoin<'a>>,
-}
-
-fn decode_undo_coin<'a>(
-    input: &mut &'a [u8],
-    block_height: std::num::NonZeroU32,
-) -> Result<DecodedUndoCoin<'a>, LiveForestError> {
-    assert!(block_height.get() <= COIN_HEIGHT_MAX);
-    let raw_outpoint =
-        crate::transaction::OutPoint::decode(input).map_err(LiveForestError::UndoDecode)?;
-    let Some(outpoint) = crate::transaction::NonNullOutPoint::new(raw_outpoint) else {
-        return Err(LiveForestError::UndoNullOutPoint);
-    };
-    let coin_height_raw = u32::decode(input).map_err(LiveForestError::UndoDecode)?;
-    let Some(height) = std::num::NonZeroU32::new(coin_height_raw) else {
-        return Err(LiveForestError::UndoInvalidHeight {
-            coin_height: coin_height_raw,
-            block_height: block_height.get(),
-        });
-    };
-    if height.get() >= block_height.get() {
-        return Err(LiveForestError::UndoInvalidHeight {
-            coin_height: height.get(),
-            block_height: block_height.get(),
-        });
-    }
-    let is_coinbase = match u8::decode(input).map_err(LiveForestError::UndoDecode)? {
-        0 => false,
-        1 => true,
-        other => return Err(LiveForestError::UndoInvalidCoinbaseFlag(other)),
-    };
-    <[u8; crate::utxo_forest::OUT_NUM_BYTES]>::decode(input)
-        .map_err(LiveForestError::UndoDecode)?;
-    let raw_amount = i64::decode(input).map_err(LiveForestError::UndoDecode)?;
-    let amount = crate::transaction::Amount::from_satoshis(raw_amount)
-        .map_err(|_| LiveForestError::UndoInvalidAmount(raw_amount))?;
-    let script_len =
-        crate::serialize::read_compact_size(input).map_err(LiveForestError::UndoDecode)?;
-    if script_len > crate::script::SCRIPT_SIZE_MAX {
-        return Err(LiveForestError::UndoInvalidScript);
-    }
-    let Some((script_pubkey, rest)) = input.split_at_checked(script_len) else {
-        return Err(LiveForestError::UndoDecode(
-            crate::serialize::Error::UnexpectedEnd,
-        ));
-    };
-    *input = rest;
-    if !crate::transaction::is_spendable_script(script_pubkey) {
-        return Err(LiveForestError::UndoInvalidScript);
-    }
-    assert!(height.get() < block_height.get());
-    assert!(crate::transaction::is_spendable_script(script_pubkey));
-    Ok(DecodedUndoCoin {
-        outpoint,
-        height,
-        is_coinbase,
-        amount,
-        script_pubkey,
-    })
-}
-
-fn decode_undo_coin_list<'a>(
-    input: &mut &'a [u8],
-    block_height: std::num::NonZeroU32,
-) -> Result<Vec<DecodedUndoCoin<'a>>, LiveForestError> {
-    assert!(block_height.get() <= COIN_HEIGHT_MAX);
-    let count = crate::serialize::read_compact_size(input).map_err(LiveForestError::UndoDecode)?;
-    if count > crate::transaction::TX_OUTPUTS_COUNT_MAX {
-        return Err(LiveForestError::UndoTooManyCoins {
-            count,
-            max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
-        });
-    }
-    let mut coins = Vec::with_capacity(count.min(input.len() / UNDO_COIN_ENCODED_SIZE_MIN));
-    let mut previous: Option<crate::transaction::NonNullOutPoint> = None;
-    for _ in 0..count {
-        let coin = decode_undo_coin(input, block_height)?;
-        if let Some(prev) = previous
-            && coin.outpoint <= prev
-        {
-            return Err(LiveForestError::UndoUnsortedOrDuplicateOutPoint);
-        }
-        previous = Some(coin.outpoint);
-        coins.push(coin);
-    }
-    assert_eq!(coins.len(), count);
-    Ok(coins)
-}
-
-fn decode_undo<'a>(
-    expected_block_hash: bitcoin_hashes::sha256d::Hash,
-    block_height: std::num::NonZeroU32,
-    undo: &'a [u8],
-) -> Result<DecodedUndo<'a>, LiveForestError> {
-    assert!(block_height.get() <= COIN_HEIGHT_MAX);
-    let mut input = undo;
-    let version = u32::decode(&mut input).map_err(LiveForestError::UndoDecode)?;
-    if version != crate::utxo::UNDO_FORMAT_VERSION {
-        return Err(LiveForestError::UnknownUndoVersion(version));
-    }
-    let block_hash =
-        bitcoin_hashes::sha256d::Hash::decode(&mut input).map_err(LiveForestError::UndoDecode)?;
-    if block_hash != expected_block_hash {
-        return Err(LiveForestError::UndoBlockHashMismatch);
-    }
-    let spent = decode_undo_coin_list(&mut input, block_height)?;
-    let overwritten = decode_undo_coin_list(&mut input, block_height)?;
-    if !input.is_empty() {
-        return Err(LiveForestError::UndoTrailingData);
-    }
-    assert!(input.is_empty());
-    Ok(DecodedUndo { spent, overwritten })
 }
 
 fn expected_nodes_len(num_leaves: u64) -> Result<usize, LiveForestError> {
@@ -1014,17 +836,31 @@ impl LiveForest {
             });
         }
 
-        let decoded_undo = decode_undo(block_hash, next_height, undo)?;
-
-        let mut spent_map = std::collections::HashMap::with_capacity(decoded_undo.spent.len());
-        for (index, coin) in decoded_undo.spent.iter().enumerate() {
-            let inserted = spent_map.insert(coin.outpoint, index);
-            assert_eq!(inserted, None);
+        let total_inputs: usize = transactions.rest.iter().map(|tx| tx.inputs().len()).sum();
+        if total_inputs > crate::transaction::TX_INPUTS_COUNT_MAX {
+            return Err(LiveForestError::TooManyInputs {
+                count: total_inputs,
+                max: crate::transaction::TX_INPUTS_COUNT_MAX,
+            });
         }
+        let total_outputs: usize = std::iter::once(&transactions.first)
+            .chain(&transactions.rest)
+            .map(|tx| tx.outputs().len())
+            .sum();
+        if total_outputs > crate::transaction::TX_OUTPUTS_COUNT_MAX {
+            return Err(LiveForestError::TooManyOutputs {
+                count: total_outputs,
+                max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
+            });
+        }
+
+        let spends = crate::undo::BlockSpends::from_block(next_height, block)?;
+        let decoded_undo = crate::undo::decode_undo(&spends, undo)?;
+
         let mut overwritten_keys =
             std::collections::HashSet::with_capacity(decoded_undo.overwritten.len());
-        for coin in &decoded_undo.overwritten {
-            let inserted = overwritten_keys.insert(coin.outpoint);
+        for &(outpoint, _) in &decoded_undo.overwritten {
+            let inserted = overwritten_keys.insert(outpoint);
             assert!(inserted);
         }
 
@@ -1038,13 +874,6 @@ impl LiveForest {
         )> = Vec::new();
 
         let coinbase = &transactions.first;
-        let mut total_outputs = coinbase.outputs().len();
-        if total_outputs > crate::transaction::TX_OUTPUTS_COUNT_MAX {
-            return Err(LiveForestError::TooManyOutputs {
-                count: total_outputs,
-                max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
-            });
-        }
         let coinbase_txid = coinbase.txid();
         for (vout_usize, output) in coinbase.outputs().iter().enumerate() {
             let amount = crate::transaction::Amount::from_satoshis(output.value)
@@ -1060,38 +889,23 @@ impl LiveForest {
                 created_order.push((outpoint, true, amount, output.script_pubkey.as_slice()));
             }
         }
-        for coin in &decoded_undo.overwritten {
-            if !coinbase_spendable.contains(&coin.outpoint) {
-                return Err(LiveForestError::UndoOverwrittenMismatch(coin.outpoint));
+        for (outpoint, _) in &decoded_undo.overwritten {
+            if !coinbase_spendable.contains(outpoint) {
+                return Err(LiveForestError::UndoOverwrittenMismatch(*outpoint));
             }
         }
 
-        let mut spent_in_block_order: Vec<usize> = Vec::with_capacity(decoded_undo.spent.len());
+        let mut undo_spent = decoded_undo.spent.iter();
         let mut seen_external_spends =
             std::collections::HashSet::with_capacity(decoded_undo.spent.len());
         let mut spent_intra_block = std::collections::HashSet::new();
-        let mut total_inputs: usize = 0;
 
         for transaction in &transactions.rest {
-            total_inputs = total_inputs.saturating_add(transaction.inputs().len());
-            if total_inputs > crate::transaction::TX_INPUTS_COUNT_MAX {
-                return Err(LiveForestError::TooManyInputs {
-                    count: total_inputs,
-                    max: crate::transaction::TX_INPUTS_COUNT_MAX,
-                });
-            }
-            total_outputs = total_outputs.saturating_add(transaction.outputs().len());
-            if total_outputs > crate::transaction::TX_OUTPUTS_COUNT_MAX {
-                return Err(LiveForestError::TooManyOutputs {
-                    count: total_outputs,
-                    max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
-                });
-            }
             for tx_in in transaction.inputs() {
                 let Some(prev_outpoint) =
                     crate::transaction::NonNullOutPoint::new(tx_in.previous_output)
                 else {
-                    return Err(LiveForestError::NullInputOutPoint);
+                    return Err(crate::undo::UndoError::NullOutPoint.into());
                 };
                 if overwritten_keys.contains(&prev_outpoint) {
                     return Err(LiveForestError::UndoOverwrittenMismatch(prev_outpoint));
@@ -1106,10 +920,12 @@ impl LiveForest {
                     if !seen_external_spends.insert(prev_outpoint) {
                         return Err(LiveForestError::DuplicateInput(prev_outpoint));
                     }
-                    let Some(&coin_index) = spent_map.get(&prev_outpoint) else {
+                    if undo_spent
+                        .next()
+                        .is_none_or(|(outpoint, _)| *outpoint != prev_outpoint)
+                    {
                         return Err(LiveForestError::MissingUndoCoin(prev_outpoint));
-                    };
-                    spent_in_block_order.push(coin_index);
+                    }
                 }
             }
             let txid = transaction.txid();
@@ -1126,70 +942,51 @@ impl LiveForest {
                 }
             }
         }
-        if seen_external_spends.len() != decoded_undo.spent.len() {
-            return Err(LiveForestError::UndoExtraSpentCoin);
-        }
+        assert_eq!(undo_spent.len(), 0);
 
         let total_deletes =
-            validate_delete_count(spent_in_block_order.len(), decoded_undo.overwritten.len())?;
+            validate_delete_count(decoded_undo.spent.len(), decoded_undo.overwritten.len())?;
 
         let mut proof_targets = Vec::with_capacity(total_deletes);
         let mut proof_leaf_data = Vec::with_capacity(total_deletes);
         let mut deleted_hashes = std::collections::HashSet::with_capacity(total_deletes);
 
-        for coin_index in spent_in_block_order {
-            let coin = &decoded_undo.spent[coin_index];
-            let creation_block_hash = self.undo_stack
-                [usize::try_from(coin.height.get() - 1).expect("height fits")]
-            .block_hash;
-            let leaf_hash = utreexo_leaf_hash(
-                creation_block_hash,
-                coin.outpoint,
-                coin.height,
-                coin.is_coinbase,
-                coin.amount,
-                coin.script_pubkey,
-            );
-            let Some(pos) = self.leaf_position(&leaf_hash) else {
-                return Err(LiveForestError::MissingLeaf(leaf_hash));
+        let mut delete_coin =
+            |(outpoint, coin): &crate::undo::UndoCoin,
+             duplicate: fn(crate::transaction::NonNullOutPoint) -> LiveForestError|
+             -> Result<(), LiveForestError> {
+                let creation_block_hash = self.undo_stack
+                    [usize::try_from(coin.height().get() - 1).expect("height fits")]
+                .block_hash;
+                let script_pubkey = coin.script_pubkey().as_slice();
+                let leaf_hash = utreexo_leaf_hash(
+                    creation_block_hash,
+                    *outpoint,
+                    coin.height(),
+                    coin.is_coinbase(),
+                    coin.value(),
+                    script_pubkey,
+                );
+                let Some(pos) = self.leaf_position(&leaf_hash) else {
+                    return Err(LiveForestError::MissingLeaf(leaf_hash));
+                };
+                if !deleted_hashes.insert(leaf_hash) {
+                    return Err(duplicate(*outpoint));
+                }
+                proof_targets.push(pos);
+                proof_leaf_data.push(compact_leaf_data(
+                    coin.height(),
+                    coin.is_coinbase(),
+                    coin.value(),
+                    script_pubkey,
+                ));
+                Ok(())
             };
-            if !deleted_hashes.insert(leaf_hash) {
-                return Err(LiveForestError::DuplicateInput(coin.outpoint));
-            }
-            proof_targets.push(pos);
-            proof_leaf_data.push(compact_leaf_data(
-                coin.height,
-                coin.is_coinbase,
-                coin.amount,
-                coin.script_pubkey,
-            ));
+        for coin in &decoded_undo.spent {
+            delete_coin(coin, LiveForestError::DuplicateInput)?;
         }
-
         for coin in &decoded_undo.overwritten {
-            let creation_block_hash = self.undo_stack
-                [usize::try_from(coin.height.get() - 1).expect("height fits")]
-            .block_hash;
-            let leaf_hash = utreexo_leaf_hash(
-                creation_block_hash,
-                coin.outpoint,
-                coin.height,
-                coin.is_coinbase,
-                coin.amount,
-                coin.script_pubkey,
-            );
-            let Some(pos) = self.leaf_position(&leaf_hash) else {
-                return Err(LiveForestError::MissingLeaf(leaf_hash));
-            };
-            if !deleted_hashes.insert(leaf_hash) {
-                return Err(LiveForestError::UndoOverwrittenMismatch(coin.outpoint));
-            }
-            proof_targets.push(pos);
-            proof_leaf_data.push(compact_leaf_data(
-                coin.height,
-                coin.is_coinbase,
-                coin.amount,
-                coin.script_pubkey,
-            ));
+            delete_coin(coin, LiveForestError::UndoOverwrittenMismatch)?;
         }
 
         let mut sorted_delete_positions = proof_targets.clone();
@@ -1355,11 +1152,7 @@ impl LiveForest {
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
-    use crate::serialize::Encode;
-
     const MAX_STEPS: usize = 48;
-
-    const UNDO_COINS_START: usize = size_of::<u32>() + 32;
 
     struct ByteCursor<'a> {
         data: &'a [u8],
@@ -1453,29 +1246,30 @@ pub(crate) mod fuzz {
     }
 
     fn encode_undo_for_block(
+        height: std::num::NonZeroU32,
         block_hash: bitcoin_hashes::sha256d::Hash,
         spent: &[SimCoin],
-        overwritten: &[SimCoin],
     ) -> Vec<u8> {
-        let mut out = Vec::new();
-        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut out);
-        block_hash.encode(&mut out);
-        encode_coin_list(&mut out, spent);
-        encode_coin_list(&mut out, overwritten);
-        out
-    }
-
-    fn encode_coin_list(out: &mut Vec<u8>, coins: &[SimCoin]) {
-        let mut sorted: Vec<&SimCoin> = coins.iter().collect();
-        sorted.sort_unstable_by_key(|coin| coin.outpoint);
-        crate::serialize::write_compact_size(out, sorted.len());
-        for coin in sorted {
-            coin.outpoint.encode(out);
-            coin.height.get().encode(out);
-            u8::from(coin.is_coinbase).encode(out);
-            coin.out_num.to_le_bytes().encode(out);
-            coin.amount.encode(out);
-            crate::serialize::write_string(out, &coin.script_pubkey);
+        let spent: crate::undo::UndoCoins = spent
+            .iter()
+            .map(|coin| {
+                let script_pubkey =
+                    crate::transaction::SpendableScript::new(coin.script_pubkey.clone())
+                        .expect("only spendable outputs are live");
+                let forest_coin = crate::utxo_forest::ForestCoin::new(
+                    coin.amount,
+                    script_pubkey,
+                    coin.height,
+                    coin.is_coinbase,
+                    coin.out_num,
+                );
+                (coin.outpoint, forest_coin)
+            })
+            .collect();
+        if height.get().is_multiple_of(4) {
+            crate::undo::test_support::encode_undo_v2(block_hash, &spent, &[])
+        } else {
+            crate::undo::encode_undo(block_hash, &spent, &[])
         }
     }
 
@@ -1766,7 +1560,7 @@ pub(crate) mod fuzz {
                             rest: rest_txs,
                         }),
                     };
-                    let raw_undo = encode_undo_for_block(block_hash, &spent_coins, &[]);
+                    let raw_undo = encode_undo_for_block(height, block_hash, &spent_coins);
 
                     snapshots.push(SimSnapshot {
                         forest: forest.clone(),
@@ -2012,20 +1806,30 @@ pub(crate) mod fuzz {
             assert!(forest.add_block(block, &raw_undo[..cut]).is_err());
             assert_eq!(*forest, before);
         }
-        let (head, coins) = raw_undo.split_at(UNDO_COINS_START);
-        let spent = coins
-            .strip_suffix(&[0])
-            .expect("the simulated undo has no overwritten coins");
-        if spent != [0] {
-            let refused = forest.add_block(block, &[head, spent, spent].concat());
+        let height = super::validate_next_height(forest.undo_stack.len()).expect("the block fits");
+        let spends = crate::undo::BlockSpends::from_block(height, block)
+            .expect("the simulated block has transactions");
+        assert!(crate::undo::test_support::check_decoded_undo_encodes_back(
+            &spends, raw_undo
+        ));
+        let mut spent = crate::undo::decode_undo(&spends, raw_undo)
+            .expect("the simulated undo decodes")
+            .spent;
+        if !spent.is_empty() {
+            let block_hash = block.header.hash();
+            let refused = forest.add_block(block, &crate::undo::encode_undo(block_hash, &[], &[]));
             assert!(matches!(
                 refused,
-                Err(super::LiveForestError::UndoOverwrittenMismatch(_))
+                Err(super::LiveForestError::Undo(
+                    crate::undo::UndoError::SpentCountMismatch { .. }
+                ))
             ));
-            let refused = forest.add_block(block, &[head, &[0, 0]].concat());
+            let in_block_order = spent.clone();
+            spent.sort_unstable_by_key(|&(outpoint, _)| outpoint);
+            let overwritten = crate::undo::encode_undo(block_hash, &in_block_order, &spent);
             assert!(matches!(
-                refused,
-                Err(super::LiveForestError::MissingUndoCoin(_))
+                forest.add_block(block, &overwritten),
+                Err(super::LiveForestError::UndoOverwrittenMismatch(_))
             ));
             assert_eq!(*forest, before);
         }
@@ -2038,8 +1842,6 @@ pub(crate) mod fuzz {
 
 #[cfg(test)]
 mod tests {
-    use crate::serialize::Encode;
-
     fn hash_with_byte(byte: u8) -> bitcoin_hashes::sha256d::Hash {
         bitcoin_hashes::sha256d::Hash::from_byte_array([byte; 32])
     }
@@ -2158,39 +1960,34 @@ mod tests {
     struct RawUndoCoin {
         outpoint: crate::transaction::NonNullOutPoint,
         height: u32,
-        is_coinbase: u8,
+        is_coinbase: bool,
         out_num: u64,
         value: i64,
         script_pubkey: Vec<u8>,
     }
 
-    fn encode_raw_undo_coins(out: &mut Vec<u8>, coins: &[RawUndoCoin]) {
-        crate::serialize::write_compact_size(out, coins.len());
-        for coin in coins {
-            coin.outpoint.encode(out);
-            coin.height.encode(out);
-            coin.is_coinbase.encode(out);
-            crate::utxo_forest::OutNum::new(coin.out_num)
-                .unwrap()
-                .to_le_bytes()
-                .encode(out);
-            coin.value.encode(out);
-            crate::serialize::write_string(out, &coin.script_pubkey);
-        }
+    fn undo_coins(coins: &[RawUndoCoin]) -> crate::undo::UndoCoins {
+        coins
+            .iter()
+            .map(|coin| {
+                let forest_coin = crate::utxo_forest::ForestCoin::new(
+                    crate::transaction::Amount::from_satoshis(coin.value).unwrap(),
+                    crate::transaction::SpendableScript::new(coin.script_pubkey.clone()).unwrap(),
+                    std::num::NonZeroU32::new(coin.height).unwrap(),
+                    coin.is_coinbase,
+                    crate::utxo_forest::OutNum::new(coin.out_num).unwrap(),
+                );
+                (coin.outpoint, forest_coin)
+            })
+            .collect()
     }
 
     fn encode_raw_undo(
-        version: u32,
         block_hash: bitcoin_hashes::sha256d::Hash,
         spent: &[RawUndoCoin],
         overwritten: &[RawUndoCoin],
     ) -> Vec<u8> {
-        let mut out = Vec::new();
-        version.encode(&mut out);
-        block_hash.encode(&mut out);
-        encode_raw_undo_coins(&mut out, spent);
-        encode_raw_undo_coins(&mut out, overwritten);
-        out
+        crate::undo::encode_undo(block_hash, &undo_coins(spent), &undo_coins(overwritten))
     }
 
     fn sha512_reference(data: &[u8]) -> [u8; 64] {
@@ -2826,7 +2623,7 @@ mod tests {
                 spent_raw.push(RawUndoCoin {
                     outpoint: op,
                     height: ch,
-                    is_coinbase: u8::from(is_cb),
+                    is_coinbase: is_cb,
                     out_num: u64::from(ch),
                     value: val,
                     script_pubkey: spk,
@@ -2840,7 +2637,7 @@ mod tests {
 
             let block = make_block(prev_hash, 1_700_000_000 + h, 0x207f_ffff, h, cb, rest);
             let bh = block.header.hash();
-            let undo = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, bh, &spent_raw, &[]);
+            let undo = encode_raw_undo(bh, &spent_raw, &[]);
             forest.add_block(&block, &undo).unwrap();
             super::fuzz::assert_full_forest_invariants(&forest);
             blocks_and_undos.push((block, undo));
@@ -2871,8 +2668,7 @@ mod tests {
                 Vec::new(),
             );
             let extra_hash = extra_block.header.hash();
-            let extra_undo =
-                encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, extra_hash, &[], &[]);
+            let extra_undo = encode_raw_undo(extra_hash, &[], &[]);
             forest.add_block(&extra_block, &extra_undo).unwrap();
             assert_eq!(forest.undo_block(), Ok(extra_hash));
             assert_eq!(forest.nodes_bytes(), before_single_bytes.as_slice());
@@ -2907,7 +2703,7 @@ mod tests {
                 Vec::new(),
             );
             let bh = block.header.hash();
-            let undo = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, bh, &[], &[]);
+            let undo = encode_raw_undo(bh, &[], &[]);
             forest.add_block(&block, &undo).unwrap();
             blocks_and_undos.push((block, undo));
             fork_prev = bh;
@@ -2944,7 +2740,7 @@ mod tests {
         let op0 = crate::transaction::NonNullOutPoint::from_txid_vout(cb1.txid(), 0);
         let op1 = crate::transaction::NonNullOutPoint::from_txid_vout(cb1.txid(), 1);
         let b1 = make_block(genesis, 100, 0x207f_ffff, 1, cb1, Vec::new());
-        let u1 = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, b1.header.hash(), &[], &[]);
+        let u1 = encode_raw_undo(b1.header.hash(), &[], &[]);
         forest.add_block(&b1, &u1).unwrap();
         let after_b1 = forest.clone();
 
@@ -2965,11 +2761,11 @@ mod tests {
             2,
         );
         let b2 = make_block(b1.header.hash(), 101, 0x207f_ffff, 2, cb2, vec![spend_all]);
-        let mut spent_both = vec![
+        let spent_both = vec![
             RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 1000,
                 script_pubkey: p2wpkh_script(0xaa),
@@ -2977,19 +2773,13 @@ mod tests {
             RawUndoCoin {
                 outpoint: op1,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 1,
                 value: 2000,
                 script_pubkey: p2wpkh_script(0xbb),
             },
         ];
-        spent_both.sort_unstable_by_key(|c| c.outpoint);
-        let u2 = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            b2.header.hash(),
-            &spent_both,
-            &[],
-        );
+        let u2 = encode_raw_undo(b2.header.hash(), &spent_both, &[]);
         forest.add_block(&b2, &u2).unwrap();
         assert_eq!(forest.live_leaves_count(), 0);
         assert_eq!(forest.num_leaves(), 2);
@@ -3034,7 +2824,7 @@ mod tests {
             Vec::new(),
         );
         let h1 = b1.header.hash();
-        let u1 = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, h1, &[], &[]);
+        let u1 = encode_raw_undo(h1, &[], &[]);
         forest.add_block(&b1, &u1).unwrap();
         let leaf1 = super::utreexo_leaf_hash(
             h1,
@@ -3054,12 +2844,12 @@ mod tests {
         let overwritten = vec![RawUndoCoin {
             outpoint: dup_op,
             height: 1,
-            is_coinbase: 1,
+            is_coinbase: true,
             out_num: 0,
             value: 5_000_000_000,
             script_pubkey: p2pkh_script(0x30),
         }];
-        let u2 = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, h2, &[], &overwritten);
+        let u2 = encode_raw_undo(h2, &[], &overwritten);
         let bp2 = forest.add_block(&b2, &u2).unwrap();
         assert_eq!(bp2.verify(&stump, &[leaf1]), Ok(()));
 
@@ -3133,7 +2923,7 @@ mod tests {
                 spent_raw.push(RawUndoCoin {
                     outpoint: op,
                     height: ch,
-                    is_coinbase: u8::from(is_cb),
+                    is_coinbase: is_cb,
                     out_num: u64::from(ch),
                     value: val,
                     script_pubkey: spk,
@@ -3143,7 +2933,7 @@ mod tests {
 
             let block = make_block(prev, 1_700_000_000 + h, 0x207f_ffff, h, cb, rest);
             let bh = block.header.hash();
-            let undo = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, bh, &spent_raw, &[]);
+            let undo = encode_raw_undo(bh, &spent_raw, &[]);
             forest.add_block(&block, &undo).unwrap();
 
             let h_nz = std::num::NonZeroU32::new(h).unwrap();
@@ -3435,7 +3225,7 @@ mod tests {
         let op1 = crate::transaction::NonNullOutPoint::from_txid_vout(cb1.txid(), 1);
         let b1 = make_block(hash_with_byte(0x01), 100, 0x207f_ffff, 1, cb1, Vec::new());
         let h1 = b1.header.hash();
-        let u1 = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, h1, &[], &[]);
+        let u1 = encode_raw_undo(h1, &[], &[]);
         forest.add_block(&b1, &u1).unwrap();
         let snapshot = forest.clone();
 
@@ -3460,12 +3250,7 @@ mod tests {
             cb2.clone(),
             Vec::new(),
         );
-        let wrong_prev_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            wrong_prev.header.hash(),
-            &[],
-            &[],
-        );
+        let wrong_prev_undo = encode_raw_undo(wrong_prev.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&wrong_prev, &wrong_prev_undo),
             Err(super::LiveForestError::PrevBlockMismatch {
@@ -3486,12 +3271,7 @@ mod tests {
             },
             transactions: None,
         };
-        let no_txs_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            no_txs.header.hash(),
-            &[],
-            &[],
-        );
+        let no_txs_undo = encode_raw_undo(no_txs.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&no_txs, &no_txs_undo),
             Err(super::LiveForestError::MissingTransactions)
@@ -3509,178 +3289,34 @@ mod tests {
         let b2 = make_block(h1, 200, 0x207f_ffff, 2, cb2.clone(), vec![spend_op0]);
         let h2 = b2.header.hash();
 
-        let bad_ver = encode_raw_undo(1, h2, &[], &[]);
-        assert_eq!(
-            forest.add_block(&b2, &bad_ver),
-            Err(super::LiveForestError::UnknownUndoVersion(1))
-        );
-        assert_unchanged(&forest);
-
-        let bad_hash = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            hash_with_byte(0xee),
-            &[],
-            &[],
-        );
+        let bad_hash = encode_raw_undo(hash_with_byte(0xee), &[], &[]);
         assert_eq!(
             forest.add_block(&b2, &bad_hash),
-            Err(super::LiveForestError::UndoBlockHashMismatch)
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::BlockHashMismatch
+            ))
         );
         assert_unchanged(&forest);
 
-        let mut trailing = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, h2, &[], &[]);
-        trailing.push(0x00);
-        assert_eq!(
-            forest.add_block(&b2, &trailing),
-            Err(super::LiveForestError::UndoTrailingData)
-        );
-        assert_unchanged(&forest);
-
-        let zero_height = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 0,
-                is_coinbase: 1,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: p2wpkh_script(0x10),
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &zero_height),
-            Err(super::LiveForestError::UndoInvalidHeight {
-                coin_height: 0,
-                block_height: 2,
-            })
-        );
-        assert_unchanged(&forest);
-
-        let same_height = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 2,
-                is_coinbase: 1,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: p2wpkh_script(0x10),
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &same_height),
-            Err(super::LiveForestError::UndoInvalidHeight {
-                coin_height: 2,
-                block_height: 2,
-            })
-        );
-        assert_unchanged(&forest);
-
-        let bad_flag = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 1,
-                is_coinbase: 2,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: p2wpkh_script(0x10),
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &bad_flag),
-            Err(super::LiveForestError::UndoInvalidCoinbaseFlag(2))
-        );
-        assert_unchanged(&forest);
-
-        let bad_amount = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 1,
-                is_coinbase: 1,
-                out_num: 0,
-                value: -1,
-                script_pubkey: p2wpkh_script(0x10),
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &bad_amount),
-            Err(super::LiveForestError::UndoInvalidAmount(-1))
-        );
-        assert_unchanged(&forest);
-
-        let op_return_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 1,
-                is_coinbase: 1,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: vec![crate::script::OP_RETURN, 0x01],
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &op_return_undo),
-            Err(super::LiveForestError::UndoInvalidScript)
-        );
-        assert_unchanged(&forest);
-
-        let unsorted = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[
-                RawUndoCoin {
-                    outpoint: op1,
-                    height: 1,
-                    is_coinbase: 1,
-                    out_num: 1,
-                    value: 4_000_000_000,
-                    script_pubkey: p2wpkh_script(0x11),
-                },
-                RawUndoCoin {
-                    outpoint: op0,
-                    height: 1,
-                    is_coinbase: 1,
-                    out_num: 0,
-                    value: 5_000_000_000,
-                    script_pubkey: p2wpkh_script(0x10),
-                },
-            ],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &unsorted),
-            Err(super::LiveForestError::UndoUnsortedOrDuplicateOutPoint)
-        );
-        assert_unchanged(&forest);
-
-        let missing_undo = encode_raw_undo(crate::utxo::UNDO_FORMAT_VERSION, h2, &[], &[]);
+        let missing_undo = encode_raw_undo(h2, &[], &[]);
         assert_eq!(
             forest.add_block(&b2, &missing_undo),
-            Err(super::LiveForestError::MissingUndoCoin(op0))
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::SpentCountMismatch {
+                    expected: 1,
+                    found: 0,
+                }
+            ))
         );
         assert_unchanged(&forest);
 
         let extra_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             h2,
             &[
                 RawUndoCoin {
                     outpoint: op0,
                     height: 1,
-                    is_coinbase: 1,
+                    is_coinbase: true,
                     out_num: 0,
                     value: 5_000_000_000,
                     script_pubkey: p2wpkh_script(0x10),
@@ -3688,7 +3324,7 @@ mod tests {
                 RawUndoCoin {
                     outpoint: op1,
                     height: 1,
-                    is_coinbase: 1,
+                    is_coinbase: true,
                     out_num: 1,
                     value: 4_000_000_000,
                     script_pubkey: p2wpkh_script(0x11),
@@ -3698,17 +3334,21 @@ mod tests {
         );
         assert_eq!(
             forest.add_block(&b2, &extra_undo),
-            Err(super::LiveForestError::UndoExtraSpentCoin)
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::SpentCountMismatch {
+                    expected: 1,
+                    found: 2,
+                }
+            ))
         );
         assert_unchanged(&forest);
 
         let wrong_leaf_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             h2,
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 4_999_999_999,
                 script_pubkey: p2wpkh_script(0x10),
@@ -3722,12 +3362,11 @@ mod tests {
         assert_unchanged(&forest);
 
         let bad_overwritten = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             h2,
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 5_000_000_000,
                 script_pubkey: p2wpkh_script(0x10),
@@ -3735,7 +3374,7 @@ mod tests {
             &[RawUndoCoin {
                 outpoint: op1,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 1,
                 value: 4_000_000_000,
                 script_pubkey: p2wpkh_script(0x11),
@@ -3756,19 +3395,15 @@ mod tests {
             2,
         );
         let b_dup = make_block(h1, 200, 0x207f_ffff, 3, cb2.clone(), vec![dup_spend_tx]);
-        let u_dup = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            b_dup.header.hash(),
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 1,
-                is_coinbase: 1,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: p2wpkh_script(0x10),
-            }],
-            &[],
-        );
+        let op0_coin = || RawUndoCoin {
+            outpoint: op0,
+            height: 1,
+            is_coinbase: true,
+            out_num: 0,
+            value: 5_000_000_000,
+            script_pubkey: p2wpkh_script(0x10),
+        };
+        let u_dup = encode_raw_undo(b_dup.header.hash(), &[op0_coin(), op0_coin()], &[]);
         assert_eq!(
             forest.add_block(&b_dup, &u_dup),
             Err(super::LiveForestError::DuplicateInput(op0))
@@ -3788,7 +3423,7 @@ mod tests {
         let op0_undo = RawUndoCoin {
             outpoint: op0,
             height: 1,
-            is_coinbase: 1,
+            is_coinbase: true,
             out_num: 0,
             value: 5_000_000_000,
             script_pubkey: p2wpkh_script(0x10),
@@ -3802,7 +3437,6 @@ mod tests {
             vec![non_null_cb.clone()],
         );
         let u_dup_created = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             b_dup_created.header.hash(),
             std::slice::from_ref(&op0_undo),
             &[],
@@ -3831,12 +3465,8 @@ mod tests {
             non_null_cb.clone(),
             vec![spend_non_null_cb, non_null_cb],
         );
-        let u_recreated_after_spend = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            b_recreated_after_spend.header.hash(),
-            &[op0_undo],
-            &[],
-        );
+        let u_recreated_after_spend =
+            encode_raw_undo(b_recreated_after_spend.header.hash(), &[op0_undo], &[]);
         assert_eq!(
             forest.add_block(&b_recreated_after_spend, &u_recreated_after_spend),
             Err(super::LiveForestError::DuplicateCreatedOutPoint(
@@ -3857,15 +3487,12 @@ mod tests {
             2,
         );
         let b_null = make_block(h1, 200, 0x207f_ffff, 4, cb2.clone(), vec![null_in_tx]);
-        let u_null = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            b_null.header.hash(),
-            &[],
-            &[],
-        );
+        let u_null = encode_raw_undo(b_null.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&b_null, &u_null),
-            Err(super::LiveForestError::NullInputOutPoint)
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::NullOutPoint
+            ))
         );
         assert_unchanged(&forest);
 
@@ -3878,78 +3505,20 @@ mod tests {
             2,
         );
         let b_amt = make_block(h1, 200, 0x207f_ffff, 5, bad_cb, Vec::new());
-        let u_amt = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            b_amt.header.hash(),
-            &[],
-            &[],
-        );
+        let u_amt = encode_raw_undo(b_amt.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&b_amt, &u_amt),
             Err(super::LiveForestError::InvalidOutputAmount(-5))
         );
         assert_unchanged(&forest);
 
-        let mut null_op_undo = Vec::new();
-        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut null_op_undo);
-        h2.encode(&mut null_op_undo);
-        crate::serialize::write_compact_size(&mut null_op_undo, 1);
-        crate::transaction::OutPoint {
-            txid: hash_with_byte(0),
-            vout: u32::MAX,
-        }
-        .encode(&mut null_op_undo);
-        1u32.encode(&mut null_op_undo);
-        1u8.encode(&mut null_op_undo);
-        [0u8; crate::utxo_forest::OUT_NUM_BYTES].encode(&mut null_op_undo);
-        1000i64.encode(&mut null_op_undo);
-        crate::serialize::write_string(&mut null_op_undo, &p2wpkh_script(0x10));
-        crate::serialize::write_compact_size(&mut null_op_undo, 0);
-        assert_eq!(
-            forest.add_block(&b2, &null_op_undo),
-            Err(super::LiveForestError::UndoNullOutPoint)
-        );
-        assert_unchanged(&forest);
-
-        let mut too_many_undo = Vec::new();
-        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut too_many_undo);
-        h2.encode(&mut too_many_undo);
-        crate::serialize::write_compact_size(
-            &mut too_many_undo,
-            crate::transaction::TX_OUTPUTS_COUNT_MAX + 1,
-        );
-        assert_eq!(
-            forest.add_block(&b2, &too_many_undo),
-            Err(super::LiveForestError::UndoTooManyCoins {
-                count: crate::transaction::TX_OUTPUTS_COUNT_MAX + 1,
-                max: crate::transaction::TX_OUTPUTS_COUNT_MAX,
-            })
-        );
-        assert_unchanged(&forest);
-
-        let mut exact_max_undo = Vec::new();
-        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut exact_max_undo);
-        h2.encode(&mut exact_max_undo);
-        crate::serialize::write_compact_size(
-            &mut exact_max_undo,
-            crate::transaction::TX_OUTPUTS_COUNT_MAX,
-        );
-        assert_eq!(
-            forest.add_block(&b2, &exact_max_undo),
-            Err(super::LiveForestError::UndoDecode(
-                crate::serialize::Error::UnexpectedEnd
-            ))
-        );
-        assert_unchanged(&forest);
-
         let exact_max_script = vec![0x51; crate::script::SCRIPT_SIZE_MAX];
         let exact_max_script_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             h2,
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 5_000_000_000,
                 script_pubkey: exact_max_script,
@@ -3960,25 +3529,6 @@ mod tests {
             forest.add_block(&b2, &exact_max_script_undo),
             Err(super::LiveForestError::MissingLeaf(_))
         ));
-        assert_unchanged(&forest);
-
-        let over_max_script_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            h2,
-            &[RawUndoCoin {
-                outpoint: op0,
-                height: 1,
-                is_coinbase: 1,
-                out_num: 0,
-                value: 5_000_000_000,
-                script_pubkey: vec![0x51; crate::script::SCRIPT_SIZE_MAX + 2],
-            }],
-            &[],
-        );
-        assert_eq!(
-            forest.add_block(&b2, &over_max_script_undo),
-            Err(super::LiveForestError::UndoInvalidScript)
-        );
         assert_unchanged(&forest);
 
         assert_eq!(
@@ -4032,9 +3582,10 @@ mod tests {
         };
         assert_eq!(
             forest.add_block(&exact_max_txs_block, &[]),
-            Err(super::LiveForestError::UndoDecode(
-                crate::serialize::Error::UnexpectedEnd
-            ))
+            Err(super::LiveForestError::TooManyInputs {
+                count: crate::block::BLOCK_TRANSACTIONS_COUNT_MAX - 1,
+                max: crate::transaction::TX_INPUTS_COUNT_MAX,
+            })
         );
         let over_max_txs_block = crate::block::Block {
             header: exact_max_txs_block.header,
@@ -4066,12 +3617,7 @@ mod tests {
                 rest: Vec::new(),
             }),
         };
-        let exact_cb_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            exact_cb_out_block.header.hash(),
-            &[],
-            &[],
-        );
+        let exact_cb_undo = encode_raw_undo(exact_cb_out_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&exact_cb_out_block, &exact_cb_undo),
             Err(super::LiveForestError::InvalidOutputAmount(-1))
@@ -4090,12 +3636,7 @@ mod tests {
                 rest: Vec::new(),
             }),
         };
-        let over_cb_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            over_cb_out_block.header.hash(),
-            &[],
-            &[],
-        );
+        let over_cb_undo = encode_raw_undo(over_cb_out_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&over_cb_out_block, &over_cb_undo),
             Err(super::LiveForestError::TooManyOutputs {
@@ -4123,15 +3664,12 @@ mod tests {
                 rest: vec![exact_reg_in_tx],
             }),
         };
-        let exact_reg_in_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            exact_reg_in_block.header.hash(),
-            &[],
-            &[],
-        );
+        let exact_reg_in_undo = encode_raw_undo(exact_reg_in_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&exact_reg_in_block, &exact_reg_in_undo),
-            Err(super::LiveForestError::NullInputOutPoint)
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::NullOutPoint
+            ))
         );
         let over_reg_in_tx = make_tx(
             vec![null_outpoint; crate::transaction::TX_INPUTS_COUNT_MAX + 2],
@@ -4148,12 +3686,7 @@ mod tests {
                 rest: vec![over_reg_in_tx],
             }),
         };
-        let over_reg_in_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            over_reg_in_block.header.hash(),
-            &[],
-            &[],
-        );
+        let over_reg_in_undo = encode_raw_undo(over_reg_in_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&over_reg_in_block, &over_reg_in_undo),
             Err(super::LiveForestError::TooManyInputs {
@@ -4180,15 +3713,12 @@ mod tests {
                 rest: vec![exact_reg_out_tx],
             }),
         };
-        let exact_reg_out_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            exact_reg_out_block.header.hash(),
-            &[],
-            &[],
-        );
+        let exact_reg_out_undo = encode_raw_undo(exact_reg_out_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&exact_reg_out_block, &exact_reg_out_undo),
-            Err(super::LiveForestError::NullInputOutPoint)
+            Err(super::LiveForestError::Undo(
+                crate::undo::UndoError::NullOutPoint
+            ))
         );
         let over_reg_out_tx = make_tx(
             vec![null_outpoint],
@@ -4208,12 +3738,7 @@ mod tests {
                 rest: vec![over_reg_out_tx],
             }),
         };
-        let over_reg_out_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            over_reg_out_block.header.hash(),
-            &[],
-            &[],
-        );
+        let over_reg_out_undo = encode_raw_undo(over_reg_out_block.header.hash(), &[], &[]);
         assert_eq!(
             forest.add_block(&over_reg_out_block, &over_reg_out_undo),
             Err(super::LiveForestError::TooManyOutputs {
@@ -4222,8 +3747,7 @@ mod tests {
             })
         );
 
-        let half_in_count = crate::transaction::TX_INPUTS_COUNT_MAX / 2 + 1;
-        let half_in_tx_a = make_tx(
+        let twice_in_tx_a = make_tx(
             vec![op0.outpoint()],
             vec![crate::transaction::TxOut {
                 value: 1,
@@ -4231,39 +3755,30 @@ mod tests {
             }],
             20,
         );
-        let half_in_op =
-            crate::transaction::NonNullOutPoint::from_txid_vout(half_in_tx_a.txid(), 0);
-        let half_in_tx_b = make_tx(
-            vec![half_in_op.outpoint(); half_in_count],
+        let twice_in_op =
+            crate::transaction::NonNullOutPoint::from_txid_vout(twice_in_tx_a.txid(), 0);
+        let twice_in_tx_b = make_tx(
+            vec![twice_in_op.outpoint(); 2],
             vec![crate::transaction::TxOut {
                 value: 1,
                 script_pubkey: vec![crate::script::OP_RETURN],
             }],
             21,
         );
-        let half_in_tx_c = make_tx(
-            vec![null_outpoint; half_in_count],
-            vec![crate::transaction::TxOut {
-                value: 1,
-                script_pubkey: vec![crate::script::OP_RETURN],
-            }],
-            22,
-        );
-        let cum_in_block = make_block(
+        let twice_in_block = make_block(
             h1,
             200,
             0x207f_ffff,
             20,
             cb2.clone(),
-            vec![half_in_tx_a, half_in_tx_b, half_in_tx_c],
+            vec![twice_in_tx_a, twice_in_tx_b],
         );
-        let cum_in_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
-            cum_in_block.header.hash(),
+        let twice_in_undo = encode_raw_undo(
+            twice_in_block.header.hash(),
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 5_000_000_000,
                 script_pubkey: p2wpkh_script(0x10),
@@ -4271,8 +3786,8 @@ mod tests {
             &[],
         );
         assert_eq!(
-            forest.add_block(&cum_in_block, &cum_in_undo),
-            Err(super::LiveForestError::DuplicateInput(half_in_op))
+            forest.add_block(&twice_in_block, &twice_in_undo),
+            Err(super::LiveForestError::DuplicateInput(twice_in_op))
         );
         assert_unchanged(&forest);
 
@@ -4312,12 +3827,11 @@ mod tests {
             vec![tx_spend_op0_for_cum, cum_in_tx_1, cum_in_tx_2],
         );
         let cum_in_over_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             cum_in_over_block.header.hash(),
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 5_000_000_000,
                 script_pubkey: p2wpkh_script(0x10),
@@ -4365,12 +3879,11 @@ mod tests {
             vec![cum_out_tx_1, cum_out_tx_2],
         );
         let cum_out_over_undo = encode_raw_undo(
-            crate::utxo::UNDO_FORMAT_VERSION,
             cum_out_over_block.header.hash(),
             &[RawUndoCoin {
                 outpoint: op0,
                 height: 1,
-                is_coinbase: 1,
+                is_coinbase: true,
                 out_num: 0,
                 value: 5_000_000_000,
                 script_pubkey: p2wpkh_script(0x10),
@@ -4409,23 +3922,8 @@ mod tests {
             super::LiveForestError::TooManyInputs { count: 2, max: 1 },
             super::LiveForestError::TooManyOutputs { count: 2, max: 1 },
             super::LiveForestError::HeightOverflow,
-            super::LiveForestError::UndoDecode(crate::serialize::Error::UnexpectedEnd),
-            super::LiveForestError::UnknownUndoVersion(99),
-            super::LiveForestError::UndoBlockHashMismatch,
-            super::LiveForestError::UndoTooManyCoins { count: 2, max: 1 },
-            super::LiveForestError::UndoNullOutPoint,
-            super::LiveForestError::UndoInvalidHeight {
-                coin_height: 2,
-                block_height: 2,
-            },
-            super::LiveForestError::UndoInvalidCoinbaseFlag(3),
-            super::LiveForestError::UndoInvalidAmount(-1),
-            super::LiveForestError::UndoInvalidScript,
-            super::LiveForestError::UndoUnsortedOrDuplicateOutPoint,
-            super::LiveForestError::UndoTrailingData,
+            super::LiveForestError::Undo(crate::undo::UndoError::TrailingData),
             super::LiveForestError::UndoOverwrittenMismatch(op0),
-            super::LiveForestError::UndoExtraSpentCoin,
-            super::LiveForestError::NullInputOutPoint,
             super::LiveForestError::DuplicateInput(op0),
             super::LiveForestError::DuplicateCreatedOutPoint(op0),
             super::LiveForestError::MissingUndoCoin(op0),
