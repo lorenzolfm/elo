@@ -205,6 +205,7 @@ pub struct Section {
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
+    pub rpc_auth: Option<Spanned<Vec<crate::rpc::RpcAuth>>>,
     pub rest: Option<Spanned<bool>>,
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
@@ -304,8 +305,11 @@ pub enum ConfigErrorKind {
     },
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
-    RpcRequiresDatadirOrCookie,
+    RpcRequiresCredentials,
     RpcCookieRequiresRpc,
+    InvalidRpcAuth,
+    TooManyRpcAuth,
+    RpcAuthRequiresRpc,
     RestRequiresRpc,
     CookieOverwritesConfig(&'static str),
     SignetOnly(&'static str),
@@ -409,8 +413,8 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::RequiresDatadir(key) => {
                 write!(f, "'{key}' requires 'datadir'")
             }
-            ConfigErrorKind::RpcRequiresDatadirOrCookie => {
-                write!(f, "'rpc' requires 'datadir' or 'rpc-cookie'")
+            ConfigErrorKind::RpcRequiresCredentials => {
+                write!(f, "'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'")
             }
             ConfigErrorKind::CookieOverwritesConfig(key) => {
                 write!(
@@ -421,6 +425,17 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::RpcCookieRequiresRpc => {
                 write!(f, "'rpc-cookie' requires 'rpc'")
             }
+            ConfigErrorKind::InvalidRpcAuth => write!(
+                f,
+                "invalid entry for 'rpc-auth' (expected {})",
+                crate::rpc::RPC_AUTH_FORMAT
+            ),
+            ConfigErrorKind::TooManyRpcAuth => write!(
+                f,
+                "expected at most {} entries for 'rpc-auth'",
+                crate::rpc::RPC_AUTH_MAX
+            ),
+            ConfigErrorKind::RpcAuthRequiresRpc => write!(f, "'rpc-auth' requires 'rpc'"),
             ConfigErrorKind::RestRequiresRpc => write!(f, "'rest' requires 'rpc'"),
             ConfigErrorKind::SignetOnly(key) => write!(f, "'{key}' applies only to signet"),
             ConfigErrorKind::InvalidSignetChallenge(error) => {
@@ -529,6 +544,7 @@ enum TomlValue {
     Peers(Vec<Spanned<PeerEndpoint>>),
     OnlyNet(crate::net::AllowedNetworks),
     SeedNodes(Vec<crate::net::SeedNode>),
+    RpcAuth(Vec<crate::rpc::RpcAuth>),
 }
 
 impl Config {
@@ -628,6 +644,19 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::SeedNodes(seeds)
+                } else if key == "rpc-auth" {
+                    let mut users = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if users.len() == crate::rpc::RPC_AUTH_MAX {
+                            return Err(ConfigErrorKind::TooManyRpcAuth);
+                        }
+                        let user = crate::rpc::RpcAuth::parse(&item)
+                            .ok_or(ConfigErrorKind::InvalidRpcAuth)?;
+                        users.push(user);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::RpcAuth(users)
                 } else {
                     let peer_key = match key {
                         "peer" => Some("peer"),
@@ -707,6 +736,10 @@ impl Config {
                 .rpc_cookie
                 .clone()
                 .or_else(|| self.global.rpc_cookie.clone()),
+            rpc_auth: specific
+                .rpc_auth
+                .clone()
+                .or_else(|| self.global.rpc_auth.clone()),
             rest: specific.rest.or(self.global.rest),
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
@@ -943,7 +976,8 @@ fn expect_string_or_integer(
         TomlValue::Bool(_)
         | TomlValue::Peers(_)
         | TomlValue::OnlyNet(_)
-        | TomlValue::SeedNodes(_) => Err(ConfigErrorKind::InvalidType {
+        | TomlValue::SeedNodes(_)
+        | TomlValue::RpcAuth(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
@@ -1011,6 +1045,16 @@ fn expect_seed_nodes(value: TomlValue) -> Result<Vec<crate::net::SeedNode>, Conf
         TomlValue::SeedNodes(seeds) if !seeds.is_empty() => Ok(seeds),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "signetseednode",
+            expected: "non-empty array of strings",
+        }),
+    }
+}
+
+fn expect_rpc_auth(value: TomlValue) -> Result<Vec<crate::rpc::RpcAuth>, ConfigErrorKind> {
+    match value {
+        TomlValue::RpcAuth(users) if !users.is_empty() => Ok(users),
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "rpc-auth",
             expected: "non-empty array of strings",
         }),
     }
@@ -1140,6 +1184,10 @@ fn apply_key(
             let text = expect_path("rpc-cookie", value)?;
             set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
         }
+        "rpc-auth" => {
+            let users = expect_rpc_auth(value)?;
+            set_once(&mut section.rpc_auth, "rpc-auth", users, line)
+        }
         "rest" => {
             let flag = expect_bool("rest", value)?;
             set_once(&mut section.rest, "rest", flag, line)
@@ -1240,6 +1288,7 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
+            rpc_auth,
             rest,
             v1,
             script_threads,
@@ -1278,6 +1327,11 @@ pub(crate) mod fuzz {
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
             assert_path(&rpc_cookie.value);
+        }
+        if let Some(rpc_auth) = rpc_auth {
+            assert!(rpc_auth.line.get() <= line_count);
+            assert!(!rpc_auth.value.is_empty());
+            assert!(rpc_auth.value.len() <= crate::rpc::RPC_AUTH_MAX);
         }
         if let Some(rest) = rest {
             assert!(rest.line.get() <= line_count);
@@ -1367,6 +1421,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.rpc_cookie.as_ref().map(|entry| &entry.value),
             right.rpc_cookie.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.rpc_auth.as_ref().map(|entry| &entry.value),
+            right.rpc_auth.as_ref().map(|entry| &entry.value)
         );
         assert_eq!(
             left.rest.map(|entry| entry.value),
@@ -1517,6 +1575,7 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
+            rpc_auth,
             rest,
             v1,
             script_threads,
@@ -1571,6 +1630,16 @@ pub(crate) mod fuzz {
             out.push_str("rpc-cookie = ");
             push_escaped_string(out, &rpc_cookie.value);
             out.push('\n');
+        }
+        if let Some(rpc_auth) = rpc_auth {
+            out.push_str("rpc-auth = [");
+            for (index, user) in rpc_auth.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &user.to_text());
+            }
+            out.push_str("]\n");
         }
         if let Some(rest) = *rest {
             out.push_str(if rest.value {
@@ -1714,6 +1783,13 @@ pub(crate) mod fuzz {
                             .rpc_cookie
                             .clone()
                             .or_else(|| config.global.rpc_cookie.clone())
+                    );
+                    assert_eq!(
+                        resolved.rpc_auth,
+                        specific
+                            .rpc_auth
+                            .clone()
+                            .or_else(|| config.global.rpc_auth.clone())
                     );
                     assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
@@ -2519,8 +2595,20 @@ connect = [ # comment after open
             "/etc/elo/elo.toml:7: 'txindex' requires 'datadir'"
         );
         assert_eq!(
-            render(8, ConfigErrorKind::RpcRequiresDatadirOrCookie),
-            "/etc/elo/elo.toml:8: 'rpc' requires 'datadir' or 'rpc-cookie'"
+            render(8, ConfigErrorKind::RpcRequiresCredentials),
+            "/etc/elo/elo.toml:8: 'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'"
+        );
+        assert_eq!(
+            render(8, ConfigErrorKind::RpcAuthRequiresRpc),
+            "/etc/elo/elo.toml:8: 'rpc-auth' requires 'rpc'"
+        );
+        assert_eq!(
+            render(8, ConfigErrorKind::InvalidRpcAuth),
+            "/etc/elo/elo.toml:8: invalid entry for 'rpc-auth' (expected <user>:<salt>$<hash>, with the HMAC-SHA256 hash as 64 hex digits)"
+        );
+        assert_eq!(
+            render(8, ConfigErrorKind::TooManyRpcAuth),
+            "/etc/elo/elo.toml:8: expected at most 16 entries for 'rpc-auth'"
         );
         assert_eq!(
             render(9, ConfigErrorKind::RpcCookieRequiresRpc),
@@ -2919,6 +3007,70 @@ onlynet = [\"ipv4\"]
             assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
         }
         assert!(parse(&format!("signetseednode = [{}]", nine[..8].join(","))).is_ok());
+    }
+
+    #[test]
+    fn rpc_auth_takes_up_to_16_valid_entries() {
+        let entry = |name: &str| format!("{name}:salt${}", "0a".repeat(32));
+        let parsed = |name: &str| crate::rpc::RpcAuth::parse(&entry(name)).unwrap();
+        let config = parse(&format!(
+            "rpc-auth = [\"{}\", '{}']\n[main]\nrpc-auth = ['{}']\n",
+            entry("alice"),
+            entry("bob"),
+            entry("carol")
+        ))
+        .unwrap();
+        assert_eq!(
+            config.for_network(Network::Regtest).rpc_auth,
+            Some(Spanned::new(vec![parsed("alice"), parsed("bob")], 1))
+        );
+        assert_eq!(
+            config.for_network(Network::Mainnet).rpc_auth,
+            Some(Spanned::new(vec![parsed("carol")], 3))
+        );
+
+        let list = |count: usize| {
+            let entries: Vec<String> = (0..count)
+                .map(|n| format!("'{}'", entry(&n.to_string())))
+                .collect();
+            format!("rpc-auth = [{}]", entries.join(","))
+        };
+        let full = parse(&list(16)).unwrap().global.rpc_auth.unwrap();
+        assert_eq!(full.value.len(), 16);
+        let not_an_array = || ConfigErrorKind::InvalidType {
+            key: "rpc-auth",
+            expected: "non-empty array of strings",
+        };
+        for (text, line, kind) in [
+            (list(17), 1, ConfigErrorKind::TooManyRpcAuth),
+            ("rpc-auth = []".to_owned(), 1, not_an_array()),
+            (
+                format!("rpc-auth = '{}'", entry("alice")),
+                1,
+                not_an_array(),
+            ),
+            (
+                format!("rpc-auth = [\n'{}',\n'alice:hunter2']", entry("alice")),
+                3,
+                ConfigErrorKind::InvalidRpcAuth,
+            ),
+            (
+                format!("{}\n{}", list(1), list(1)),
+                2,
+                ConfigErrorKind::DuplicateKey("rpc-auth"),
+            ),
+            (
+                format!("rpc = ['{}']", entry("alice")),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc",
+                    expected: "string or integer",
+                },
+            ),
+        ] {
+            let err = parse(&text).unwrap_err();
+            assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
+        }
     }
 
     #[test]

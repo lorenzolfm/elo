@@ -395,11 +395,12 @@ fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), St
                 .to_owned(),
         );
     }
-    if !cli.contains("`--rpc`") || !cli.contains("`--rpc-cookie`") {
-        return Err(
-            "docs/reference.md CLI section does not document --rpc and --rpc-cookie rules"
-                .to_owned(),
-        );
+    for flag in ["`--rpc`", "`--rpc-cookie`", "`--rpc-auth`"] {
+        if !cli.contains(flag) {
+            return Err(format!(
+                "docs/reference.md CLI section does not document the rules of {flag}"
+            ));
+        }
     }
     check_cookie_paths("docs/reference.md CLI section", cli)?;
     check_cookie_paths("elo --help", help)?;
@@ -1322,7 +1323,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_cli_parity(&reference, &main_rs, &swapped).is_err());
 
     let missing_event = reference.replacen(
-        "| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |\n",
+        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |\n",
         "",
         1,
     );
