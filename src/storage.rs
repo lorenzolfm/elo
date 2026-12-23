@@ -6257,24 +6257,6 @@ impl StagedBlocks {
         self.set_cursor_fields(cursor);
         self.assert_invariants();
     }
-
-    #[cfg(test)]
-    fn replace_with_appended_cursor(
-        &mut self,
-        base: BlockCursor,
-        new_cursor: BlockCursor,
-        sealed_blk_bytes: &[u64],
-        sealed_undo_bytes: &[u64],
-    ) {
-        self.assert_invariants();
-        assert!(self.metas.is_empty());
-        assert_eq!(self.cursor.blk_active_segment, base.blk_active_segment);
-        assert_eq!(self.cursor.undo_active_segment, base.undo_active_segment);
-        self.blk_sealed_bytes.extend(sealed_blk_bytes);
-        self.undo_sealed_bytes.extend(sealed_undo_bytes);
-        self.set_cursor_fields(new_cursor);
-        self.assert_invariants();
-    }
 }
 
 #[derive(Debug)]
@@ -9871,186 +9853,19 @@ impl HeaderStore {
         &mut self,
         records: &[BlockRecord<'_>],
     ) -> Result<(), StorageError> {
-        self.ensure_healthy()?;
-        assert!(!records.is_empty());
+        self.validate_stage_blocks_preconditions(records)?;
         assert!(self.staged.metas.is_empty());
         self.staged.assert_invariants();
-        let added = u64::try_from(records.len()).expect("block batch count fits in u64");
-        let new_blocks_height = self
-            .blocks
-            .height
-            .checked_add(added)
-            .expect("blocks height fits in u64");
-        assert!(new_blocks_height < self.header_count);
-        assert!(
-            records
-                .iter()
-                .try_fold(self.blocks.next_out_num, |acc, record| {
-                    acc.checked_add(u64::from(record.out_count))
-                })
-                .is_some_and(|end| end <= crate::utxo_forest::OUT_NUM_COUNT_MAX)
-        );
-        let next_sequence = self.sequence.next()?;
-
-        let mut blk_segment = self.blocks.blk_active_segment;
-        let mut blk_sectors_used = self.blocks.blk_active_sectors;
-        let mut undo_segment = self.blocks.undo_active_segment;
-        let mut undo_sectors_used = self.blocks.undo_active_sectors;
-        let mut next_tx_num = self.blocks.next_tx_num;
-        let mut next_out_num = self.blocks.next_out_num;
-
-        let mut touched_blk_segments = Vec::new();
-        let mut touched_undo_segments = Vec::new();
-        let mut sealed_blk_bytes = Vec::new();
-        let mut sealed_undo_bytes = Vec::new();
-        let mut appended_metas = Vec::with_capacity(records.len());
-
-        for record in records {
-            let blk_len =
-                u32::try_from(record.raw_block.len()).expect("raw block length fits in u32");
-            let undo_len =
-                u32::try_from(record.raw_undo.len()).expect("raw undo length fits in u32");
-            assert!(blk_len >= BLOCK_RAW_SIZE_MIN);
-            assert!(blk_len as usize <= crate::transaction::BLOCK_WEIGHT_MAX);
-            assert!(undo_len >= UNDO_RAW_SIZE_MIN);
-            assert!(undo_len as usize <= UNDO_RAW_SIZE_MAX);
-            assert!(record.tx_count >= 1);
-            assert!(record.tx_count as usize <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
-            assert!(record.out_count >= 1);
-            assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-
-            let blk_sector_count = sectors_for_bytes(blk_len);
-            let sealed_blk_len;
-            (blk_segment, blk_sectors_used, sealed_blk_len) = next_segment_slot_with_sealed_bytes(
-                self.storage.as_ref(),
-                SegmentKind::Block,
-                blk_segment,
-                blk_sectors_used,
-                blk_sector_count,
-                self.segment_sectors_max,
-            )?;
-            if let Some(sealed_len) = sealed_blk_len {
-                sealed_blk_bytes.push(sealed_len);
+        self.sequence.next()?;
+        self.stage_blocks(records)?;
+        let prepared = match self.prepare_staged_blocks_for_commit() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.discard_staged_blocks_to(self.blocks_height());
+                return Err(error);
             }
-            let blk_start = blk_sectors_used;
-            self.storage.write_padded_bytes(
-                FileId::BlockSegment(blk_segment),
-                u64::from(blk_start),
-                record.raw_block,
-            )?;
-            if touched_blk_segments.last() != Some(&blk_segment) {
-                touched_blk_segments.push(blk_segment);
-            }
-            blk_sectors_used = blk_sectors_used
-                .checked_add(blk_sector_count)
-                .expect("block segment sectors fit in u32");
-
-            let undo_sector_count = sectors_for_bytes(undo_len);
-            let sealed_undo_len;
-            (undo_segment, undo_sectors_used, sealed_undo_len) =
-                next_segment_slot_with_sealed_bytes(
-                    self.storage.as_ref(),
-                    SegmentKind::Undo,
-                    undo_segment,
-                    undo_sectors_used,
-                    undo_sector_count,
-                    self.segment_sectors_max,
-                )?;
-            if let Some(sealed_len) = sealed_undo_len {
-                sealed_undo_bytes.push(sealed_len);
-            }
-            let undo_start = undo_sectors_used;
-            self.storage.write_padded_bytes(
-                FileId::UndoSegment(undo_segment),
-                u64::from(undo_start),
-                record.raw_undo,
-            )?;
-            if touched_undo_segments.last() != Some(&undo_segment) {
-                touched_undo_segments.push(undo_segment);
-            }
-            undo_sectors_used = undo_sectors_used
-                .checked_add(undo_sector_count)
-                .expect("undo segment sectors fit in u32");
-
-            appended_metas.push(BlockMeta {
-                blk_segment,
-                blk_sector: blk_start,
-                blk_len,
-                undo_segment,
-                undo_sector: undo_start,
-                undo_len,
-                first_tx_num: next_tx_num,
-                tx_count: record.tx_count,
-                out_count: record.out_count,
-                first_out_num: next_out_num,
-                blk_digest: sha256_bytes(record.raw_block),
-                undo_digest: sha256_bytes(record.raw_undo),
-            });
-            next_tx_num = next_tx_num
-                .checked_add(u64::from(record.tx_count))
-                .expect("transaction count fits in u64");
-            next_out_num = next_out_num
-                .checked_add(u64::from(record.out_count))
-                .expect("output count fits in u64");
-            assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        }
-
-        for segment in touched_blk_segments {
-            self.storage.sync(FileId::BlockSegment(segment))?;
-        }
-        for segment in touched_undo_segments {
-            self.storage.sync(FileId::UndoSegment(segment))?;
-        }
-
-        let flushed_meta = flush_chained_sector_append::<_, BLOCK_METAS_PER_SECTOR>(
-            self.storage.as_mut(),
-            FileId::BlockMeta,
-            self.blocks.meta_full_sectors,
-            self.blocks.meta_last_digest,
-            &self.block_meta_tail,
-            &appended_metas,
-            |sector_index, prev_digest, rows| {
-                encode_chained_rows(self.network, sector_index, prev_digest, rows)
-            },
-        )?;
-
-        let new_blocks = BlockCursor {
-            height: new_blocks_height,
-            blk_active_segment: blk_segment,
-            blk_active_sectors: blk_sectors_used,
-            undo_active_segment: undo_segment,
-            undo_active_sectors: undo_sectors_used,
-            meta_full_sectors: flushed_meta.new_full_sectors,
-            meta_last_digest: flushed_meta.last_digest,
-            next_tx_num,
-            next_out_num,
         };
-
-        let superblock = Superblock {
-            blocks: new_blocks,
-            block_meta_tail: flushed_meta.new_tail.clone(),
-            ..self.clean_superblock(next_sequence)
-        };
-        write_superblock_slot(self.storage.as_mut(), self.network, &superblock)?;
-
-        let prev_blocks = self.blocks;
-        self.sequence = next_sequence;
-        self.blocks = new_blocks;
-        self.block_meta_sector_digests
-            .extend_from_slice(&flushed_meta.new_digests);
-        self.block_meta_tail = flushed_meta.new_tail;
-        self.staged.replace_with_appended_cursor(
-            prev_blocks,
-            new_blocks,
-            &sealed_blk_bytes,
-            &sealed_undo_bytes,
-        );
-        assert_eq!(
-            self.block_meta_sector_digests.len() as u64,
-            self.blocks.meta_full_sectors
-        );
-        self.refresh_cached_size_on_disk();
-        Ok(())
+        self.commit_prepared_blocks_and_utxo(prepared, self.utxo.clone())
     }
 
     fn block_meta_including_staged(
@@ -12875,6 +12690,67 @@ fn next_segment_slot(segment: u32, sectors_used: u32, needed: u32, max_sectors: 
     }
 }
 
+#[derive(Debug)]
+struct SegmentWriter {
+    kind: SegmentKind,
+    active_segment: u32,
+    active_sectors: u32,
+    segment_sectors_max: u32,
+    touched_segments: Vec<u32>,
+    sealed_bytes: Vec<u64>,
+}
+
+impl SegmentWriter {
+    fn new(
+        kind: SegmentKind,
+        active_segment: u32,
+        active_sectors: u32,
+        segment_sectors_max: u32,
+    ) -> SegmentWriter {
+        assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+        SegmentWriter {
+            kind,
+            active_segment,
+            active_sectors,
+            segment_sectors_max,
+            touched_segments: Vec::new(),
+            sealed_bytes: Vec::new(),
+        }
+    }
+
+    fn file_id(&self) -> FileId {
+        self.kind.file_id(self.active_segment)
+    }
+
+    fn write_payload(
+        &mut self,
+        storage: &mut dyn Storage,
+        payload: &[u8],
+        payload_len: u32,
+    ) -> Result<u32, StorageError> {
+        assert_eq!(payload.len(), payload_len as usize);
+        let sector_count = sectors_for_bytes(payload_len);
+        let (segment, start_sector, sealed_len) = next_segment_slot_with_sealed_bytes(
+            storage,
+            self.kind,
+            self.active_segment,
+            self.active_sectors,
+            sector_count,
+            self.segment_sectors_max,
+        )?;
+        self.active_segment = segment;
+        self.sealed_bytes.extend(sealed_len);
+        storage.write_padded_bytes(self.file_id(), u64::from(start_sector), payload)?;
+        if self.touched_segments.last() != Some(&segment) {
+            self.touched_segments.push(segment);
+        }
+        self.active_sectors = start_sector
+            .checked_add(sector_count)
+            .unwrap_or_else(|| panic!("segment sectors fit in u32"));
+        Ok(start_sector)
+    }
+}
+
 fn prepare_stage_blocks(
     snapshot: StageBlocksSnapshot,
     storage: &mut dyn Storage,
@@ -12883,20 +12759,30 @@ fn prepare_stage_blocks(
     assert!(!records.is_empty());
     let StageBlocksSnapshot {
         base,
-        mut cursor,
+        cursor,
         segment_sectors_max,
     } = snapshot;
-    let mut touched_blk_segments = Vec::new();
-    let mut touched_undo_segments = Vec::new();
-    let mut sealed_blk_bytes = Vec::new();
-    let mut sealed_undo_bytes = Vec::new();
+    let mut blk_writer = SegmentWriter::new(
+        SegmentKind::Block,
+        cursor.blk_active_segment,
+        cursor.blk_active_sectors,
+        segment_sectors_max,
+    );
+    let mut undo_writer = SegmentWriter::new(
+        SegmentKind::Undo,
+        cursor.undo_active_segment,
+        cursor.undo_active_sectors,
+        segment_sectors_max,
+    );
+    let mut next_tx_num = cursor.next_tx_num;
+    let mut next_out_num = cursor.next_out_num;
     let mut appended_metas = Vec::with_capacity(records.len());
 
     for record in records {
         let Ok(blk_len) = u32::try_from(record.raw_block.len()) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
             return Err(StorageError::from_io(
-                FileId::BlockSegment(cursor.blk_active_segment),
+                blk_writer.file_id(),
                 Operation::Write,
                 &io,
             ));
@@ -12904,7 +12790,7 @@ fn prepare_stage_blocks(
         let Ok(undo_len) = u32::try_from(record.raw_undo.len()) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
             return Err(StorageError::from_io(
-                FileId::UndoSegment(cursor.undo_active_segment),
+                undo_writer.file_id(),
                 Operation::Write,
                 &io,
             ));
@@ -12918,102 +12804,48 @@ fn prepare_stage_blocks(
         assert!(record.out_count >= 1);
         assert!(record.out_count as usize <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
 
-        let blk_sector_count = sectors_for_bytes(blk_len);
-        let sealed_blk_len;
-        (
-            cursor.blk_active_segment,
-            cursor.blk_active_sectors,
-            sealed_blk_len,
-        ) = next_segment_slot_with_sealed_bytes(
-            storage,
-            SegmentKind::Block,
-            cursor.blk_active_segment,
-            cursor.blk_active_sectors,
-            blk_sector_count,
-            segment_sectors_max,
-        )?;
-        if let Some(sealed_len) = sealed_blk_len {
-            sealed_blk_bytes.push(sealed_len);
-        }
-        let blk_start = cursor.blk_active_sectors;
-        storage.write_padded_bytes(
-            FileId::BlockSegment(cursor.blk_active_segment),
-            u64::from(blk_start),
-            record.raw_block,
-        )?;
-        if touched_blk_segments.last() != Some(&cursor.blk_active_segment) {
-            touched_blk_segments.push(cursor.blk_active_segment);
-        }
-        cursor.blk_active_sectors = cursor
-            .blk_active_sectors
-            .checked_add(blk_sector_count)
-            .unwrap_or_else(|| panic!("block segment sectors fit in u32"));
-
-        let undo_sector_count = sectors_for_bytes(undo_len);
-        let sealed_undo_len;
-        (
-            cursor.undo_active_segment,
-            cursor.undo_active_sectors,
-            sealed_undo_len,
-        ) = next_segment_slot_with_sealed_bytes(
-            storage,
-            SegmentKind::Undo,
-            cursor.undo_active_segment,
-            cursor.undo_active_sectors,
-            undo_sector_count,
-            segment_sectors_max,
-        )?;
-        if let Some(sealed_len) = sealed_undo_len {
-            sealed_undo_bytes.push(sealed_len);
-        }
-        let undo_start = cursor.undo_active_sectors;
-        storage.write_padded_bytes(
-            FileId::UndoSegment(cursor.undo_active_segment),
-            u64::from(undo_start),
-            record.raw_undo,
-        )?;
-        if touched_undo_segments.last() != Some(&cursor.undo_active_segment) {
-            touched_undo_segments.push(cursor.undo_active_segment);
-        }
-        cursor.undo_active_sectors = cursor
-            .undo_active_sectors
-            .checked_add(undo_sector_count)
-            .unwrap_or_else(|| panic!("undo segment sectors fit in u32"));
+        let blk_sector = blk_writer.write_payload(storage, record.raw_block, blk_len)?;
+        let undo_sector = undo_writer.write_payload(storage, record.raw_undo, undo_len)?;
 
         appended_metas.push(BlockMeta {
-            blk_segment: cursor.blk_active_segment,
-            blk_sector: blk_start,
+            blk_segment: blk_writer.active_segment,
+            blk_sector,
             blk_len,
-            undo_segment: cursor.undo_active_segment,
-            undo_sector: undo_start,
+            undo_segment: undo_writer.active_segment,
+            undo_sector,
             undo_len,
-            first_tx_num: cursor.next_tx_num,
+            first_tx_num: next_tx_num,
             tx_count: record.tx_count,
             out_count: record.out_count,
-            first_out_num: cursor.next_out_num,
+            first_out_num: next_out_num,
             blk_digest: sha256_bytes(record.raw_block),
             undo_digest: sha256_bytes(record.raw_undo),
         });
-        cursor.next_tx_num = cursor
-            .next_tx_num
+        next_tx_num = next_tx_num
             .checked_add(u64::from(record.tx_count))
             .unwrap_or_else(|| panic!("transaction count fits in u64"));
-        cursor.next_out_num = cursor
-            .next_out_num
+        next_out_num = next_out_num
             .checked_add(u64::from(record.out_count))
             .unwrap_or_else(|| panic!("output count fits in u64"));
-        assert!(cursor.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
+        assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
     }
 
     assert_eq!(appended_metas.len(), records.len());
     Ok(PreparedStagedBlocks {
         base,
-        cursor,
+        cursor: StagedCursor {
+            blk_active_segment: blk_writer.active_segment,
+            blk_active_sectors: blk_writer.active_sectors,
+            undo_active_segment: undo_writer.active_segment,
+            undo_active_sectors: undo_writer.active_sectors,
+            next_tx_num,
+            next_out_num,
+        },
         appended_metas,
-        touched_blk_segments,
-        touched_undo_segments,
-        sealed_blk_bytes,
-        sealed_undo_bytes,
+        touched_blk_segments: blk_writer.touched_segments,
+        touched_undo_segments: undo_writer.touched_segments,
+        sealed_blk_bytes: blk_writer.sealed_bytes,
+        sealed_undo_bytes: undo_writer.sealed_bytes,
     })
 }
 
