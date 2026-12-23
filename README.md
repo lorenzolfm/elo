@@ -10,11 +10,11 @@ performance second, developer experience third — on top of a **purpose-built s
 inspired by TigerBeetle rather than a generic embedded key-value store.
 
 > **Status:** Active development, not a drop-in replacement for Bitcoin Core. `elo` syncs
-> headers, validates full witness and Taproot blocks into a persistent UTXO set, and serves
-> chain, network, and block submission JSON-RPC, Prometheus metrics, and structured logs
+> headers, validates full witness and Taproot blocks into a persistent UTXO set, relays
+> transactions through a fee-ordered mempool, and serves chain, network, mempool, and
+> submission JSON-RPC, Prometheus metrics, and structured logs
 > across `mainnet`, `testnet4`, `signet`, and `regtest`. `elo regtest` runs without peers and
-> generates its own blocks. Inbound P2P, transaction relay, wallet, and block templates are not
-> built yet.
+> generates its own blocks. Inbound P2P, wallet, and block templates are not built yet.
 
 ## Quickstart
 
@@ -116,6 +116,7 @@ Consensus software earns trust through verification, not promises:
 | --- | --- |
 | **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
 | **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), atomic reorgs |
+| **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates |
 | **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
 | **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, cookie-authenticated JSON-RPC (`POST /`), optional read-only REST (`GET /rest/`) |
 
@@ -133,6 +134,7 @@ parity tests:
 - [Prometheus metrics](docs/reference.md#metrics)
 - [JSON-RPC methods & cookie authentication](docs/reference.md#rpc)
 - [REST interface](docs/reference.md#rest)
+- [Transaction relay & mempool](docs/reference.md#transaction-relay)
 - [Building, CI gates & git hooks](docs/reference.md#build)
 - [Container images & attestations](docs/reference.md#image)
 - [Fuzzing](docs/reference.md#fuzz)
