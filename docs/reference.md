@@ -90,7 +90,7 @@ elo expects `version` first, then allows `wtxidrelay` and `sendaddrv2` until
 `verack`. An unexpected message during the handshake disconnects the peer and
 discourages its IP. elo remembers up to 50,000 discouraged IPs in memory and
 evicts the oldest when it adds a new one. Manual peers are exempt from IP
-discouragement. From the handshake on, elo pings the peer every 2 min.
+discouragement. The [`setban` and `clearbanned` RPCs](#peer-control) can end it. From the handshake on, elo pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
 1 ms for each 10 min from the tip of elo to the local clock. After the header
@@ -520,9 +520,15 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
 | `Mining` | `submitblock "hexdata" ( "dummy" )` | Check a serialized block and connect it when it extends the best chain, or starts a chain with more work. |
+| `Network` | `addnode "node" "command" ( v2transport )` | Adds a manual peer, removes one, or dials a peer once. At most 8 manual peers exist at a time, with those of --peer, --connect and onetry. |
+| `Network` | `clearbanned` | Lifts all bans and forgets all discouraged addresses. |
+| `Network` | `disconnectnode ( "address" nodeid )` | Disconnects a peer at once. Give either its address or its nodeid. |
+| `Network` | `getaddednodeinfo ( "node" )` | Returns the manual peers from addnode, --peer and --connect. A onetry peer is not in the list. |
 | `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
+| `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
+| `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
@@ -562,6 +568,35 @@ At most 16 requests wait at a time, apart from the 8 connections that serve othe
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.
+
+### Peer control
+
+```sh
+bitcoin-cli -datadir=/path/to/datadir addnode 203.0.113.7:8333 add
+bitcoin-cli -datadir=/path/to/datadir setban 203.0.113.0/24 add 3600
+```
+
+`addnode` changes the list of manual peers while elo runs. `add` keeps a peer, `onetry` dials it one
+time, and `remove` takes it off the list but leaves an open connection as it is. `--peer` and
+`--connect` peers are in the same list, so `getaddednodeinfo` shows them and `remove` removes them.
+The list has 8 slots, and a `onetry` peer or a removed peer uses one until its connection ends. With
+no free slot, the reply is error `-34`. `getaddednodeinfo` always shows the port. A standalone
+`elo regtest` also takes peers from `addnode`. Once this list changes, a handshake that fails for the only
+`--connect` peer no longer stops elo.
+
+`disconnectnode` closes the connection before it replies. elo then dials the next peer. It dials a
+manual peer again after 5 s, so use `addnode` with `remove` first to keep it away.
+
+`setban` takes an IPv4 or IPv6 address, a subnet such as `203.0.113.0/24` or
+`203.0.113.0/255.255.255.0`, or an onion address. A ban lasts 24 h unless `bantime` says otherwise.
+It disconnects the peers in the subnet and stops the dials to it, also to manual peers, which
+Bitcoin Core still dials. elo cannot see the address behind a name that a SOCKS5 proxy looks up, so
+such a peer gets no ban. The list holds up to 1,024 bans in memory, and a restart clears it.
+
+`setban` with `remove` also ends the [discouragement](#protocol) of each address in the subnet, and
+`clearbanned` ends all of it. `listbanned` shows only the bans. These errors are different from
+Bitcoin Core: an unknown `command` gives `-8`, a node address that elo cannot read gives `-30`, and
+`onetry` of a banned address gives `-8`.
 
 ### Transactions
 

@@ -371,6 +371,8 @@ pub enum DisconnectReason {
     ConnectOnlyMode,
     FeelerComplete,
     ExtraOutboundEvicted,
+    Requested,
+    Banned,
     InvalidAddr(crate::addr_relay::AddrError),
     Misbehavior(crate::misbehavior::Violation),
 }
@@ -388,6 +390,8 @@ impl std::fmt::Display for DisconnectReason {
             Self::ConnectOnlyMode => f.write_str("connect-only mode rejects automatic peer"),
             Self::FeelerComplete => f.write_str("feeler connection complete"),
             Self::ExtraOutboundEvicted => f.write_str("evicted extra outbound peer"),
+            Self::Requested => f.write_str("disconnect requested over RPC"),
+            Self::Banned => f.write_str("peer address is banned"),
             Self::InvalidAddr(error) => write!(f, "peer: {error}"),
             Self::Misbehavior(violation) => write!(f, "misbehavior: {violation}"),
         }
@@ -617,6 +621,7 @@ pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     stale_tip: StaleTipState,
     addrman: crate::addrman::AddrMan<G>,
     discouraged: crate::misbehavior::Discouraged,
+    bans: crate::ban::BanList,
 }
 
 impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
@@ -663,6 +668,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             stale_tip: StaleTipState::default(),
             addrman,
             discouraged: crate::misbehavior::Discouraged::new(),
+            bans: crate::ban::BanList::default(),
         };
         manager.assert_invariants();
         manager
@@ -857,6 +863,83 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 named_manual_slots, ..
             } => *named_manual_slots,
         }
+    }
+
+    fn manual_peers_mut(&mut self) -> &mut Vec<crate::net::NetSocketAddr> {
+        match &mut self.policy {
+            RuntimePolicy::Automatic { manual_peers, .. } => manual_peers,
+            RuntimePolicy::ConnectOnly { peers, .. } => peers,
+        }
+    }
+
+    fn named_manual_slots_mut(&mut self) -> &mut usize {
+        match &mut self.policy {
+            RuntimePolicy::Automatic {
+                named_manual_slots, ..
+            }
+            | RuntimePolicy::ConnectOnly {
+                named_manual_slots, ..
+            } => named_manual_slots,
+        }
+    }
+
+    pub(crate) fn add_manual_peer(&mut self, addr: Option<crate::net::NetSocketAddr>) {
+        self.assert_invariants();
+        assert!(self.manual_peers().len() + self.named_manual_slots() < MANUAL_PEERS_MAX);
+        match addr.map(canonical_socket) {
+            Some(canonical) => {
+                assert!(!self.is_manual_addr(canonical));
+                self.manual_peers_mut().push(canonical);
+            }
+            None => *self.named_manual_slots_mut() += 1,
+        }
+        self.assert_invariants();
+    }
+
+    pub(crate) fn remove_manual_peer(&mut self, addr: Option<crate::net::NetSocketAddr>) {
+        self.assert_invariants();
+        match addr.map(canonical_socket) {
+            Some(canonical) => {
+                assert!(self.is_manual_addr(canonical));
+                self.manual_peers_mut().retain(|peer| *peer != canonical);
+                self.paused_manual_dials.remove(&canonical);
+                self.pending_dials.retain(|&pending_addr, pending| {
+                    pending_addr != canonical || pending.role != ActiveRole::Manual
+                });
+            }
+            None => {
+                assert!(self.named_manual_slots() > 0);
+                *self.named_manual_slots_mut() -= 1;
+            }
+        }
+        self.assert_invariants();
+    }
+
+    pub(crate) fn ban(
+        &mut self,
+        target: crate::ban::BanTarget,
+        time: crate::ban::BanTime,
+        now_secs: u64,
+    ) -> Result<(), crate::ban::BanError> {
+        self.bans.add(target, time, now_secs)
+    }
+
+    pub(crate) fn unban(&mut self, target: crate::ban::BanTarget, now_secs: u64) -> bool {
+        self.bans.drop_expired(now_secs);
+        let subnet = target.subnet();
+        let was_banned = self.bans.remove(subnet);
+        let was_discouraged = self.discouraged.remove_within(subnet);
+        was_banned || was_discouraged
+    }
+
+    pub(crate) fn clear_bans(&mut self) {
+        self.bans.clear();
+        self.discouraged.clear();
+    }
+
+    pub(crate) fn bans(&mut self, now_secs: u64) -> &crate::ban::BanList {
+        self.bans.drop_expired(now_secs);
+        &self.bans
     }
 
     #[cfg(test)]
@@ -1055,6 +1138,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         let network = crate::addr_relay::AddrNetwork::from_net_addr(canonical.addr());
         self.proxy.is_network_reachable(network)
             && !self.discouraged.contains(canonical.addr())
+            && !self.bans.contains(canonical.addr())
             && !self.is_manual_addr(canonical)
             && !self.is_addr_connected(canonical)
             && !self.pending_dials.contains_key(&canonical)
@@ -1069,7 +1153,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         if !self.proxy.is_network_reachable(network) {
             return false;
         }
-        if self.discouraged.contains(canonical.addr()) {
+        if self.discouraged.contains(canonical.addr()) || self.bans.contains(canonical.addr()) {
             return false;
         }
         if self.is_manual_addr(canonical) {
@@ -1174,6 +1258,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         actions: &mut Vec<PeerAction>,
     ) {
         assert!(!self.peers.contains_key(&peer));
+        self.bans.drop_expired(now_secs);
         let canonical = canonical_socket(addr);
         let Some(_) = crate::net::PeerAddress::from_net_socket(canonical) else {
             actions.push(PeerAction::Disconnect {
@@ -1197,7 +1282,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                     });
                     return;
                 }
-                if !self.discouraged.contains(canonical.addr()) {
+                if !self.discouraged.contains(canonical.addr())
+                    && !self.bans.contains(canonical.addr())
+                {
                     self.addrman.good(canonical, true, now_secs);
                     self.addrman.resolve_collisions(now_secs);
                 }
@@ -1221,6 +1308,14 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         {
             let removed = self.pending_dials.remove(&canonical);
             assert!(removed.is_some());
+        }
+
+        if self.bans.contains(canonical.addr()) {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::Banned,
+            });
+            return;
         }
 
         if self.is_addr_connected(canonical) {
@@ -1333,6 +1428,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         actions: &mut Vec<PeerAction>,
     ) {
         assert!(!self.peers.contains_key(&peer));
+        self.bans.drop_expired(now_secs);
         let canonical = addr.canonical();
         let valid = match &canonical {
             crate::net::RemoteAddr::Socket(sock) => {
@@ -1351,6 +1447,16 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             actions.push(PeerAction::Disconnect {
                 peer,
                 reason: DisconnectReason::UnconfiguredManual,
+            });
+            return;
+        }
+        if canonical
+            .net_socket_addr()
+            .is_some_and(|sock| self.bans.contains(sock.addr()))
+        {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::Banned,
             });
             return;
         }
@@ -1648,6 +1754,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         rng: &mut impl crate::addrman::AddrRng,
         actions: &mut Vec<PeerAction>,
     ) {
+        self.bans.drop_expired(now_secs);
         self.expire_pending_dials(now_secs);
         self.dial_manual_peers(now_secs, actions);
         if self.is_connect_only() {
@@ -1685,6 +1792,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             if self.is_addr_connected(addr)
                 || self.pending_dials.contains_key(&addr)
                 || self.paused_manual_dials.contains(&addr)
+                || self.bans.contains(addr.addr())
             {
                 continue;
             }
@@ -1891,20 +1999,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                         .expect("static manual peer has concrete socket address");
                     assert!(self.is_manual_addr(sock));
                 }
-                ActiveRole::NamedManual => {
-                    assert!(
-                        !active
-                            .addr
-                            .net_socket_addr()
-                            .is_some_and(|sock| self.is_manual_addr(sock))
-                    );
-                }
+                ActiveRole::NamedManual => {}
                 ActiveRole::Automatic(_) => {
-                    let sock = active
-                        .addr
-                        .net_socket_addr()
-                        .expect("automatic peer has concrete socket address");
-                    assert!(!self.is_manual_addr(sock));
+                    assert!(active.addr.net_socket_addr().is_some());
                     assert!(seen_auto_groups.insert(active.group));
                 }
             }
@@ -1917,7 +2014,6 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             if pending_dial.role == ActiveRole::Manual {
                 assert!(self.is_manual_addr(addr));
             } else {
-                assert!(!self.is_manual_addr(addr));
                 assert!(seen_auto_groups.insert(pending_dial.group));
             }
         }
@@ -5357,5 +5453,197 @@ mod tests {
         );
         assert!(actions.is_empty());
         assert_eq!(mgr.select_feeler_addr(now + 1, &mut rng), None);
+    }
+
+    fn ban_target(text: &str) -> crate::ban::BanTarget {
+        crate::ban::BanTarget::parse(text).unwrap()
+    }
+
+    fn ticked(
+        mgr: &mut super::PeerManager<crate::netgroup::NetGroupManager>,
+        rng: &mut TestRng,
+        now_secs: u64,
+    ) -> Vec<super::PeerAction> {
+        let mut actions = Vec::new();
+        mgr.handle(super::PeerEvent::Tick { now_secs }, rng, &mut actions);
+        actions
+    }
+
+    #[test]
+    fn a_banned_address_gets_no_dial_and_no_slot_until_the_ban_ends() {
+        let mut rng = TestRng::new(21);
+        let automatic = v4(1, 1, 1, 1, 8333);
+        let manual = v4(1, 1, 1, 2, 8333);
+        let named = v4(1, 1, 1, 3, 8333);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        seed_addrs(&mut addrman, &[automatic], 1_000, &mut rng);
+        let config = super::PeerManagerConfig::new_with_named_manual(
+            super::PeerPolicy::automatic_with_manual([manual]),
+            1,
+            super::DIAL_TIMEOUT_SECS_DEFAULT,
+        )
+        .unwrap();
+        let mut mgr = super::PeerManager::new(config, addrman);
+        let time = crate::ban::BanTime::Lasts(std::num::NonZeroU64::new(100).unwrap());
+        assert_eq!(mgr.ban(ban_target("1.1.1.0/24"), time, 1_000), Ok(()));
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_099), []);
+        assert_eq!(mgr.select_feeler_addr(1_099, &mut rng), None);
+
+        for (id, role, addr) in [
+            (1, super::PeerRole::OutboundFull, automatic),
+            (2, super::PeerRole::BlockRelayOnly, automatic),
+            (3, super::PeerRole::Manual, manual),
+        ] {
+            let peer = super::PeerId::new(id);
+            let mut actions = Vec::new();
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer,
+                    addr,
+                    role,
+                    now_secs: 1_099,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            let reason = super::DisconnectReason::Banned;
+            assert_eq!(actions, [super::PeerAction::Disconnect { peer, reason }]);
+        }
+        let connect_named = |mgr: &mut super::PeerManager<_>, rng: &mut TestRng, now_secs| {
+            let mut actions = Vec::new();
+            mgr.handle(
+                super::PeerEvent::ConnectedNamedManual {
+                    peer: super::PeerId::new(4),
+                    addr: named.into(),
+                    now_secs,
+                },
+                rng,
+                &mut actions,
+            );
+            actions
+        };
+        let peer = super::PeerId::new(4);
+        assert_eq!(
+            connect_named(&mut mgr, &mut rng, 1_099),
+            [super::PeerAction::Disconnect {
+                peer,
+                reason: super::DisconnectReason::Banned
+            }]
+        );
+        assert_eq!(mgr.slot_counts().total(), 0);
+
+        assert_eq!(
+            connect_named(&mut mgr, &mut rng, 1_100),
+            [super::PeerAction::SendGetAddr { peer }]
+        );
+        assert_eq!(
+            ticked(&mut mgr, &mut rng, 1_100),
+            [
+                super::PeerAction::Dial {
+                    addr: manual,
+                    role: super::PeerRole::Manual
+                },
+                super::PeerAction::Dial {
+                    addr: automatic,
+                    role: super::PeerRole::OutboundFull
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unban_and_clear_also_end_discouragement() {
+        let mut rng = TestRng::new(22);
+        let addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let mut mgr =
+            super::PeerManager::new(super::PeerManagerConfig::default_automatic(), addrman);
+        let time = crate::ban::BanTime::default();
+        let discourage = |mgr: &mut super::PeerManager<_>, addr| {
+            mgr.record_dial_misbehavior(
+                addr,
+                super::PeerRole::OutboundFull,
+                crate::misbehavior::Violation::InvalidBlock,
+            );
+        };
+        let first = v4(1, 1, 1, 1, 8333);
+        let second = v4(2, 2, 2, 2, 8333);
+        discourage(&mut mgr, first);
+        discourage(&mut mgr, second);
+        assert_eq!(mgr.ban(ban_target("1.1.1.1"), time, 1_000), Ok(()));
+        assert_eq!(mgr.ban(ban_target("3.3.3.3"), time, 1_000), Ok(()));
+        assert!(mgr.unban(ban_target("1.1.1.1"), 1_000));
+        assert!(!mgr.unban(ban_target("1.1.1.1"), 1_000));
+        assert!(!mgr.discouraged().contains(first.addr()));
+        assert!(mgr.unban(ban_target("2.2.2.0/24"), 1_000));
+        assert!(!mgr.discouraged().contains(second.addr()));
+        assert!(!mgr.unban(ban_target("3.3.3.3"), 1_000 + 86_400));
+
+        discourage(&mut mgr, first);
+        assert_eq!(mgr.ban(ban_target("3.3.3.3"), time, 1_000), Ok(()));
+        mgr.clear_bans();
+        assert_eq!(mgr.discouraged().len(), 0);
+        assert_eq!(mgr.bans(1_000).list(), []);
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_000), []);
+    }
+
+    #[test]
+    fn a_manual_peer_added_at_an_automatic_peer_is_dialed_after_that_connection() {
+        let mut rng = TestRng::new(23);
+        let addr = v4(1, 1, 1, 1, 8333);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        seed_addrs(&mut addrman, &[addr], 1_000, &mut rng);
+        let mut mgr =
+            super::PeerManager::new(super::PeerManagerConfig::default_automatic(), addrman);
+        let role = super::PeerRole::OutboundFull;
+        let dial = |role| super::PeerAction::Dial { addr, role };
+        let manual = super::PeerRole::Manual;
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_000), [dial(role)]);
+        mgr.add_manual_peer(Some(addr));
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_001), []);
+        mgr.remove_manual_peer(Some(addr));
+        assert_eq!(mgr.pending_dial_count(), 1);
+        let peer = super::PeerId::new(1);
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer,
+                addr,
+                role,
+                now_secs: 1_002,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(actions, [super::PeerAction::SendGetAddr { peer }]);
+        mgr.add_manual_peer(Some(addr));
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_003), []);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::Disconnected {
+                peer,
+                now_secs: 1_004,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(ticked(&mut mgr, &mut rng, 1_005), [dial(manual)]);
+        assert_eq!(mgr.pending_dial_count(), 1);
+        mgr.remove_manual_peer(Some(addr));
+        assert_eq!(mgr.pending_dial_count(), 0);
+        assert!(mgr.manual_peers().is_empty());
+
+        mgr.add_manual_peer(None);
+        assert_eq!(mgr.named_manual_slots(), 1);
+        mgr.remove_manual_peer(None);
+        assert_eq!(mgr.named_manual_slots(), 0);
     }
 }

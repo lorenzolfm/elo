@@ -1330,6 +1330,7 @@ pub(crate) enum LookupError {
     Failed(std::io::Error),
     Timeout { host: String },
     Empty,
+    Banned,
 }
 
 impl std::fmt::Display for LookupError {
@@ -1342,6 +1343,7 @@ impl std::fmt::Display for LookupError {
                 LOOKUP_TIMEOUT.as_secs()
             ),
             LookupError::Empty => write!(f, "the lookup gave no address"),
+            LookupError::Banned => write!(f, "the lookup gave only banned addresses"),
         }
     }
 }
@@ -1609,7 +1611,7 @@ where
     match services.and_then(|answers| seed_order(answers, allowed, discouraged)) {
         Ok(addresses) => Ok(addresses),
         Err(error @ LookupError::Timeout { .. }) => Err(error),
-        Err(LookupError::Failed(_) | LookupError::Empty) => seed_order(
+        Err(LookupError::Failed(_) | LookupError::Empty | LookupError::Banned) => seed_order(
             resolver(seed.0.clone().into_owned(), port).await?,
             allowed,
             discouraged,
@@ -1643,6 +1645,25 @@ enum DialPlan {
         host: Name,
         port: std::num::NonZeroU16,
     },
+}
+
+impl DialPlan {
+    fn without(self, banned: &[crate::ban::Subnet]) -> Result<DialPlan, HandshakeError> {
+        let addresses = match self {
+            DialPlan::Addresses(addresses) => addresses,
+            DialPlan::Socks5Domain { .. } => return Ok(self),
+        };
+        let mut before = addresses.into_vec();
+        before.retain(|address| {
+            !banned
+                .iter()
+                .any(|subnet| subnet.contains(address.net_addr()))
+        });
+        match before.pop() {
+            Some(last) => Ok(DialPlan::Addresses(Addresses { before, last })),
+            None => Err(HandshakeError::Lookup(LookupError::Banned)),
+        }
+    }
 }
 
 async fn resolve_dial_plan(
@@ -2541,7 +2562,7 @@ pub(crate) enum ConnToOwner {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "connection task needs peer metadata, network, transport, proxy config, owner channels, and receive byte budget"
+    reason = "connection task needs peer metadata, network, transport, proxy config, bans, owner channels, and receive byte budget"
 )]
 pub(crate) fn spawn_connection(
     peer_id: crate::peer_manager::PeerId,
@@ -2550,6 +2571,7 @@ pub(crate) fn spawn_connection(
     network: crate::chainparams::Network,
     transport: Transport,
     proxy: ProxyConfig,
+    banned: Vec<crate::ban::Subnet>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
     receive_budget: ReceiveBudget,
 ) -> (
@@ -2564,6 +2586,7 @@ pub(crate) fn spawn_connection(
         network,
         transport,
         proxy,
+        banned,
         to_owner,
         from_owner_rx,
         receive_budget,
@@ -3076,7 +3099,7 @@ async fn next_conn_event(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "connection task owns peer metadata, transport and proxy config, owner channels, and receive byte budget"
+    reason = "connection task owns peer metadata, transport and proxy config, bans, owner channels, and receive byte budget"
 )]
 async fn run_connection(
     peer_id: crate::peer_manager::PeerId,
@@ -3085,11 +3108,15 @@ async fn run_connection(
     network: crate::chainparams::Network,
     transport: Transport,
     proxy: ProxyConfig,
+    banned: Vec<crate::ban::Subnet>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
     mut from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
     receive_budget: ReceiveBudget,
 ) {
-    let plan = match resolve_dial_plan(&destination, proxy, None).await {
+    let plan = match resolve_dial_plan(&destination, proxy, None)
+        .await
+        .and_then(|plan| plan.without(&banned))
+    {
         Ok(plan) => plan,
         Err(error) => {
             let _ = to_owner
@@ -3673,6 +3700,7 @@ mod tests {
             crate::chainparams::Network::Regtest,
             transport,
             super::ProxyConfig::default(),
+            Vec::new(),
             to_owner,
             super::ReceiveBudget::new(),
         );
@@ -5491,6 +5519,7 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 super::Transport::V1Only,
                 super::ProxyConfig::default(),
+                Vec::new(),
                 to_owner_tx,
                 budget.clone(),
             );
@@ -7031,5 +7060,39 @@ mod tests {
             super::NetAddr::decode_tagged(&mut short_tor_cursor),
             Err(super::TaggedDecodeError::TooShort)
         );
+    }
+
+    #[test]
+    fn a_dial_plan_leaves_out_banned_addresses() {
+        let peer = |text: &str| super::PeerAddress::new(text.parse().unwrap()).unwrap();
+        let banned = |text| crate::ban::BanTarget::parse(text).unwrap().subnet();
+        let plan = || {
+            super::DialPlan::Addresses(super::Addresses {
+                before: vec![peer("1.1.1.1:1"), peer("2.2.2.2:1")],
+                last: peer("3.3.3.3:1"),
+            })
+        };
+        let left = |bans: &[crate::ban::Subnet]| match plan().without(bans).unwrap() {
+            super::DialPlan::Addresses(addresses) => addresses.into_vec(),
+            super::DialPlan::Socks5Domain { .. } => panic!("the plan has addresses"),
+        };
+        assert_eq!(left(&[]).len(), 3);
+        assert_eq!(
+            left(&[banned("3.3.3.0/24"), banned("1.1.1.1")]),
+            [peer("2.2.2.2:1")]
+        );
+        assert!(matches!(
+            plan().without(&[banned("0.0.0.0/0")]),
+            Err(super::HandshakeError::Lookup(super::LookupError::Banned))
+        ));
+        let domain = super::DialPlan::Socks5Domain {
+            proxy: "127.0.0.1:9050".parse().unwrap(),
+            host: super::Name::new("name.test").unwrap(),
+            port: std::num::NonZeroU16::MIN,
+        };
+        assert!(matches!(
+            domain.without(&[banned("0.0.0.0/0")]),
+            Ok(super::DialPlan::Socks5Domain { .. })
+        ));
     }
 }
