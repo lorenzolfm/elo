@@ -21,12 +21,12 @@ registry() {
 }
 
 copy() {
-  registry copy --quiet --insecure-policy "$@"
+  registry copy --retry-times 3 --quiet --insecure-policy "$@"
 }
 
 built_from() {
   local commit
-  commit="$(registry inspect --config "$1" \
+  commit="$(registry inspect --retry-times 3 --config "$1" \
     | jq --raw-output '.config.Labels["org.opencontainers.image.revision"]')"
   if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
     echo "$1 does not say which commit it was built from: $commit" >&2
