@@ -124,6 +124,11 @@ pub(crate) struct OutPoint {
 }
 
 impl OutPoint {
+    pub(crate) const NULL: OutPoint = OutPoint {
+        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+        vout: u32::MAX,
+    };
+
     pub(crate) fn is_null(&self) -> bool {
         self.txid.as_byte_array() == &[0; 32] && self.vout == u32::MAX
     }
@@ -402,6 +407,17 @@ pub(crate) struct Witness(WitnessStack);
 impl Witness {
     pub(crate) fn is_empty(&self) -> bool {
         matches!(self.0, WitnessStack::Empty)
+    }
+
+    pub(crate) fn from_reserved_value(value: [u8; 32]) -> Witness {
+        let mut bytes = Vec::with_capacity(1 + value.len());
+        crate::serialize::write_string(&mut bytes, &value);
+        let witness = Witness(WitnessStack::NonEmpty {
+            count: std::num::NonZeroUsize::MIN,
+            bytes,
+        });
+        assert_eq!(witness.reserved_value(), Some(value));
+        witness
     }
 
     pub(crate) fn reserved_value(&self) -> Option<[u8; 32]> {
@@ -1246,7 +1262,6 @@ enum CheckedTransaction {
 }
 
 impl Transaction {
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn new(
         version: u32,
         inputs: Vec<TxIn>,
@@ -1303,7 +1318,6 @@ impl Transaction {
         bitcoin_hashes::sha256d::Hash::from_engine(engine)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
         self.wtxid_if_witness().unwrap_or_else(|| self.txid())
     }
@@ -1402,6 +1416,20 @@ impl Transaction {
         self.inputs_slice()
             .iter()
             .any(|input| !input.witness.is_empty())
+    }
+
+    pub(crate) fn with_coinbase_witness(&self, witness: Witness) -> Option<Transaction> {
+        let input = self.coinbase_input()?;
+        let input = TxIn {
+            witness,
+            ..input.clone()
+        };
+        Transaction::new(
+            self.version,
+            vec![input],
+            self.outputs().to_vec(),
+            self.lock_time,
+        )
     }
 
     pub(crate) fn coinbase_input(&self) -> Option<&TxIn> {

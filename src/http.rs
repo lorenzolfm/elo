@@ -219,6 +219,7 @@ pub(crate) async fn serve_until<E>(
     serve_until_async(
         listener,
         config,
+        |_| config.body_length_max,
         async |request| answer(request),
         failed,
         should_stop,
@@ -229,11 +230,13 @@ pub(crate) async fn serve_until<E>(
 pub(crate) async fn serve_until_async<E>(
     listener: tokio::net::TcpListener,
     config: Config,
+    body_length_max_for: impl Fn(Option<&str>) -> usize,
     answer: impl AsyncFn(Request<'_>) -> Response,
     failed: impl Fn(Failure) -> Result<(), E>,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), E> {
     assert!(!config.exchange_timeout.is_zero());
+    let body_length_max_for = &body_length_max_for;
     let answer = &answer;
     let should_stop = &should_stop;
     let mut exchanges: [Option<ActiveExchange<_>>; EXCHANGES_MAX] = std::array::from_fn(|_| None);
@@ -292,7 +295,14 @@ pub(crate) async fn serve_until_async<E>(
                         exchanges[slot_index] = Some(ActiveExchange {
                             sequence,
                             future: Box::pin(async move {
-                                exchange(&mut stream, config, answer, should_stop).await
+                                exchange(
+                                    &mut stream,
+                                    config,
+                                    body_length_max_for,
+                                    answer,
+                                    should_stop,
+                                )
+                                .await
                             }),
                         });
                         if let Err(error) = poll_exchange(
@@ -341,6 +351,7 @@ pub(crate) async fn serve_until_async<E>(
 async fn exchange(
     stream: &mut tokio::net::TcpStream,
     config: Config,
+    body_length_max_for: &impl Fn(Option<&str>) -> usize,
     answer: &impl AsyncFn(Request<'_>) -> Response,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), ExchangeError> {
@@ -358,6 +369,7 @@ async fn exchange(
             exchange_once_async(
                 stream,
                 config,
+                body_length_max_for,
                 answer,
                 &should_stop,
                 is_last_request,
@@ -383,9 +395,11 @@ async fn exchange(
     unreachable!("last request forces Connection::Close")
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn exchange_once_async(
     stream: &mut tokio::net::TcpStream,
     config: Config,
+    body_length_max_for: &impl Fn(Option<&str>) -> usize,
     answer: &impl AsyncFn(Request<'_>) -> Response,
     should_stop: &impl Fn() -> bool,
     force_close: bool,
@@ -395,10 +409,11 @@ async fn exchange_once_async(
     let (response, requested_connection) = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => {
-                if parsed.content_length > config.body_length_max {
+                let body_length_max = body_length_max_for(parsed.authorization);
+                assert!(body_length_max >= config.body_length_max);
+                if parsed.content_length > body_length_max {
                     (Response::PayloadTooLarge, Connection::Close)
                 } else {
-                    assert!(parsed.content_length <= config.body_length_max);
                     if parsed.expect_continue && parsed.content_length > 0 && pending.is_empty() {
                         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                     }
@@ -797,6 +812,7 @@ mod tests {
         let result = super::exchange(
             &mut server,
             config,
+            &|_| config.body_length_max,
             &async |request| handler(request),
             || false,
         )
@@ -1533,7 +1549,9 @@ mod tests {
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
             let echo_async = async |request: super::Request<'_>| echo(request);
-            let server_task = super::exchange(&mut server, config, &echo_async, || false);
+            let body_length_max = |_: Option<&str>| config.body_length_max;
+            let server_task =
+                super::exchange(&mut server, config, &body_length_max, &echo_async, || false);
             let client_task = async {
                 client
                     .write_all(
@@ -1910,6 +1928,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
+                |_| config.body_length_max,
                 async |request| {
                     tokio::task::yield_now().await;
                     if request.target == "/stop" {

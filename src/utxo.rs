@@ -271,8 +271,21 @@ struct BlockUndo {
 
 pub(crate) struct ConnectedBlockUndo {
     pub(crate) connected: ConnectedBlock,
+    pub(crate) fees: crate::transaction::Amount,
     pub(crate) raw_undo: Vec<u8>,
     pub(crate) batch_rollback: BatchBlockRollback,
+}
+
+#[derive(Debug)]
+pub(crate) struct TrialCheckpoint {
+    fork_height: usize,
+    height: usize,
+    best_block: bitcoin_hashes::sha256d::Hash,
+    coins_count: u64,
+    next_out_num: u64,
+    nursery: crate::utxo_forest::Nursery,
+    undo_above_fork: Vec<BlockUndo>,
+    spent_bitset: Option<crate::swiftsync::SpentBitset>,
 }
 
 pub(crate) struct BatchBlockRollback {
@@ -1533,6 +1546,7 @@ impl UtxoSet {
 
         Ok(PreparedBlock {
             position,
+            fees,
             prev_hash,
             transactions_count: block.transactions_count(),
             bip30_repeat,
@@ -1548,6 +1562,7 @@ impl UtxoSet {
     fn apply_prepared_block(&mut self, prepared: PreparedBlock) -> ConnectedBlockUndo {
         let PreparedBlock {
             position,
+            fees,
             prev_hash,
             transactions_count,
             bip30_repeat,
@@ -1690,6 +1705,7 @@ impl UtxoSet {
                 position,
                 transactions_count,
             },
+            fees,
             raw_undo,
             batch_rollback: BatchBlockRollback {
                 prev_hash,
@@ -1698,6 +1714,60 @@ impl UtxoSet {
                 bitset_disconnect,
                 nursery_undo,
             },
+        }
+    }
+
+    pub(crate) fn checkpoint_above(&self, fork_height: usize) -> TrialCheckpoint {
+        assert!(fork_height < self.height);
+        let undo_above_fork = match &self.backend {
+            CoinBackend::NurseryOnly { undo, .. } => {
+                assert_eq!(undo.len(), self.height);
+                undo[fork_height..].to_vec()
+            }
+            CoinBackend::Forest { .. } => Vec::new(),
+        };
+        TrialCheckpoint {
+            fork_height,
+            height: self.height,
+            best_block: self.best_block,
+            coins_count: self.coins_count,
+            next_out_num: self.next_out_num,
+            nursery: self.nursery().clone(),
+            undo_above_fork,
+            spent_bitset: self.spent_bitset().cloned(),
+        }
+    }
+
+    pub(crate) fn restore_checkpoint(&mut self, checkpoint: TrialCheckpoint) {
+        assert_eq!(self.height, checkpoint.fork_height);
+        match &mut self.backend {
+            CoinBackend::NurseryOnly {
+                nursery,
+                undo,
+                spent_bitset,
+            } => {
+                assert_eq!(undo.len(), checkpoint.fork_height);
+                undo.extend(checkpoint.undo_above_fork);
+                assert_eq!(undo.len(), checkpoint.height);
+                *nursery = checkpoint.nursery;
+                *spent_bitset = checkpoint.spent_bitset;
+            }
+            CoinBackend::Forest {
+                forest,
+                spent_bitset,
+            } => {
+                assert!(checkpoint.undo_above_fork.is_empty());
+                *forest.nursery_mut() = checkpoint.nursery;
+                *spent_bitset = checkpoint.spent_bitset;
+            }
+        }
+        self.height = checkpoint.height;
+        self.best_block = checkpoint.best_block;
+        self.coins_count = checkpoint.coins_count;
+        self.next_out_num = checkpoint.next_out_num;
+        if let Some(bitset) = self.spent_bitset() {
+            assert_eq!(bitset.len(), self.next_out_num);
+            assert_eq!(bitset.unspent_count(), self.coins_count);
         }
     }
 
@@ -2043,6 +2113,7 @@ impl<'a> PrefetchedBlock<'a> {
 
 struct PreparedBlock {
     position: crate::chain::BlockPosition,
+    fees: crate::transaction::Amount,
     prev_hash: bitcoin_hashes::sha256d::Hash,
     transactions_count: std::num::NonZeroUsize,
     bip30_repeat: bool,
@@ -2205,7 +2276,7 @@ fn has_unspent_nursery_output(
     })
 }
 
-fn block_subsidy(
+pub(crate) fn block_subsidy(
     network: crate::chainparams::Network,
     height: std::num::NonZeroUsize,
 ) -> crate::transaction::Amount {

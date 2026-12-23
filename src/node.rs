@@ -243,6 +243,7 @@ impl std::fmt::Display for PeerTarget {
 pub enum PeerMode {
     Automatic { manual_peers: Vec<PeerTarget> },
     ConnectOnly { peers: Vec<PeerTarget> },
+    Standalone,
 }
 
 impl PeerMode {
@@ -250,10 +251,19 @@ impl PeerMode {
         matches!(self, PeerMode::ConnectOnly { .. })
     }
 
+    pub fn is_standalone(&self) -> bool {
+        matches!(self, PeerMode::Standalone)
+    }
+
+    pub fn is_automatic(&self) -> bool {
+        matches!(self, PeerMode::Automatic { .. })
+    }
+
     pub fn targets(&self) -> &[PeerTarget] {
         match self {
             PeerMode::Automatic { manual_peers } => manual_peers,
             PeerMode::ConnectOnly { peers } => peers,
+            PeerMode::Standalone => &[],
         }
     }
 
@@ -282,6 +292,7 @@ impl PeerMode {
             PeerMode::ConnectOnly { .. } => {
                 crate::peer_manager::PeerPolicy::connect_only(static_addrs)
             }
+            PeerMode::Standalone => crate::peer_manager::PeerPolicy::Standalone,
         };
         crate::peer_manager::PeerManagerConfig::new_with_named_manual(
             policy,
@@ -524,6 +535,8 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     start_instant: tokio::time::Instant,
     start_unix_secs: u64,
     wall_clock: fn() -> u64,
+    standalone: bool,
+    submissions: Option<crate::submission::BlockSubmissions>,
     _peers_guard: tokio::sync::OwnedMutexGuard<()>,
 }
 
@@ -555,7 +568,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let work_min = crate::pow::chain_work_min(network);
         let now_secs = crate::net::clock();
         let now_instant = tokio::time::Instant::now();
-        let seed = if !mode.is_connect_only()
+        let seed = if mode.is_automatic()
             && (!network.seeds().is_empty() || !network.fixed_seeds().is_empty())
         {
             Some(SeedCoordinator::new(
@@ -622,8 +635,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             start_instant: now_instant,
             start_unix_secs: now_secs,
             wall_clock: crate::net::clock,
+            standalone: mode.is_standalone(),
+            submissions: None,
             _peers_guard: peers_guard,
         })
+    }
+
+    pub fn with_submissions(mut self, submissions: crate::submission::BlockSubmissions) -> Self {
+        assert!(self.submissions.is_none());
+        self.submissions = Some(submissions);
+        self
     }
 
     fn now_secs(&self, now_instant: tokio::time::Instant) -> u64 {
@@ -847,6 +868,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if let Err(message) = self.ensure_decode_pool() {
             return RunStop::Fatal(message);
         }
+        if self.standalone {
+            assert_eq!(self.tip().height(), self.connected_height());
+        }
         match self.drive_dials(&mut on_log) {
             Ok(outcome) => assert_eq!(outcome, DriveDialsOutcome::NoDrop),
             Err(stop) => return stop,
@@ -860,6 +884,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 &mut self.in_flight_addrman_save,
                 &mut self.in_flight_connect,
                 &mut self.decode_pool,
+                &mut self.submissions,
                 next_wake,
             )
             .await;
@@ -882,6 +907,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 OwnerLoopEvent::Inbox(message) => {
                     if let Err(stop) = self.handle_conn_event(*message, &mut on_log).await {
+                        return stop;
+                    }
+                }
+                OwnerLoopEvent::BlockSubmitted(submission) => {
+                    if let Err(stop) = self.handle_submission(submission, &mut on_log).await {
                         return stop;
                     }
                 }
@@ -1111,7 +1141,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             &mut self.rng,
             &mut actions,
         );
-        self.rpc_stale_tip.set(self.peer_manager.is_stale_tip());
+        self.rpc_stale_tip
+            .set(self.peer_manager.is_stale_tip() && !self.standalone);
         if !was_trying_extra && self.peer_manager.is_trying_extra_outbound() {
             on_log(&crate::logging::Event::StaleTip {
                 height: self.tip().height(),
@@ -2107,11 +2138,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.downloader
                     .finish_connect_storage_error(self.synced_connected_height, connected_height);
                 self.synced_connected_height = connected_height;
-                let end = PeerEnd::Run(crate::net::RunError::Storage(error));
-                end.record_metrics(self.metrics);
-                return Err(end
-                    .stop(self.is_exclusive_single_peer())
-                    .expect("storage error stops node"));
+                return Err(self.storage_stop(error));
             }
         }
         if !self.deferred_chain_work.is_empty() {
@@ -2464,13 +2491,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         if let Some(fork_height) = reorg_fork_height {
-            for session in self.connected.values_mut() {
-                match &mut session.sync {
-                    PeerSync::Synced(other_state) => other_state.on_reorg(fork_height),
-                    PeerSync::Syncing(other_state) => other_state.on_reorg(fork_height),
-                    PeerSync::Waiting(_) => {}
-                }
-            }
+            self.rewind_peers_to(fork_height);
         }
 
         match result {
@@ -2722,6 +2743,99 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
     }
 
+    fn storage_stop(&self, error: crate::storage::StorageError) -> RunStop {
+        let end = PeerEnd::Run(crate::net::RunError::Storage(error));
+        end.record_metrics(self.metrics);
+        end.stop(self.is_exclusive_single_peer())
+            .expect("storage error stops node")
+    }
+
+    async fn handle_submission(
+        &mut self,
+        submission: crate::submission::BlockSubmission,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        self.finish_single_in_flight_connect(on_log).await?;
+        if self.in_flight_connect.is_some() {
+            submission.reply(Err(crate::submission::Reject::Inconclusive));
+            return Ok(());
+        }
+        let (raw, reply) = submission.into_parts();
+        let submitted = self
+            .chain
+            .submit_block(raw, crate::net::clock())
+            .await
+            .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?;
+        match submitted {
+            Ok(accepted) => {
+                reply.send(Ok(()));
+                self.finish_accepted_submission(accepted, on_log).await
+            }
+            Err(crate::submission::SubmitError::Reject(reject)) => {
+                reply.send(Err(reject));
+                self.assert_sync_invariants();
+                Ok(())
+            }
+            Err(crate::submission::SubmitError::Storage(error)) => Err(self.storage_stop(error)),
+        }
+    }
+
+    async fn finish_accepted_submission(
+        &mut self,
+        accepted: crate::submission::Accepted,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        assert!(self.in_flight_connect.is_none());
+        assert!(self.deferred_chain_work.is_empty());
+        self.downloader.clear();
+        self.window_positions.clear();
+        self.synced_connected_height = self.connected_height();
+        if let Some(fork_height) = accepted.fork_height {
+            self.rewind_peers_to(fork_height);
+        }
+        let now = tokio::time::Instant::now();
+        let now_secs = self.now_secs(now);
+        self.metrics.submitted(
+            self.aggregate_progress(now.into_std()),
+            accepted.connected.len(),
+        );
+        self.peer_manager.record_tip_update(now_secs);
+        self.rpc_stale_tip.set(false);
+        let tip_height = self.tip().height();
+        for block in &accepted.connected {
+            if self
+                .block_throttle
+                .should_emit(block.height().get(), tip_height, now)
+            {
+                on_log(&crate::logging::Event::Block { peer: None, block })
+                    .map_err(RunStop::Stdout)?;
+            }
+        }
+        let peer_ids: Vec<crate::peer_manager::PeerId> = self.connected.keys().copied().collect();
+        assert!(peer_ids.len() <= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
+        let mut any_dropped = false;
+        for peer_id in peer_ids {
+            any_dropped |= self.tick_peer_once(peer_id, on_log).await? == PeerTickOutcome::Dropped;
+        }
+        any_dropped |= self.schedule_block_downloads(None, on_log).await?;
+        if any_dropped {
+            self.recover_after_peer_drop(on_log).await?;
+        }
+        self.refresh_metrics(now.into_std());
+        self.assert_sync_invariants();
+        Ok(())
+    }
+
+    fn rewind_peers_to(&mut self, fork_height: usize) {
+        for session in self.connected.values_mut() {
+            match &mut session.sync {
+                PeerSync::Synced(state) => state.on_reorg(fork_height),
+                PeerSync::Syncing(state) => state.on_reorg(fork_height),
+                PeerSync::Waiting(_) => {}
+            }
+        }
+    }
+
     fn record_connected_batch(
         &mut self,
         batch: crate::block_download::ConnectedBatch,
@@ -2767,7 +2881,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .should_emit(height, tip_height, now_tokio)
             {
                 on_log(&crate::logging::Event::Block {
-                    peer: peer_address.as_ref(),
+                    peer: Some(peer_address.as_ref()),
                     block: &entry.block,
                 })
                 .map_err(RunStop::Stdout)?;
@@ -3436,7 +3550,12 @@ enum OwnerLoopEvent {
         >,
     ),
     Inbox(Box<crate::net::ConnToOwner>),
+    BlockSubmitted(crate::submission::BlockSubmission),
     Timer,
+}
+
+fn chain_closed_stop() -> RunStop {
+    RunStop::Fatal(crate::net::RunError::ChainClosed.to_string())
 }
 
 fn shuffle_candidates<T>(items: &mut [T], rng: &mut impl crate::addrman::AddrRng) {
@@ -3454,6 +3573,7 @@ async fn next_owner_event(
         tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>,
     >,
     decode_pool: &mut Option<crate::block_decode_pool::BlockDecodePool>,
+    submissions: &mut Option<crate::submission::BlockSubmissions>,
     next_wake: tokio::time::Instant,
 ) -> OwnerLoopEvent {
     let mut recv = std::pin::pin!(inbox.recv());
@@ -3482,6 +3602,16 @@ async fn next_owner_event(
             return std::task::Poll::Ready(OwnerLoopEvent::Inbox(Box::new(
                 message.expect("owner holds inbox_tx"),
             )));
+        }
+        if let Some(submitted) = submissions.as_mut()
+            && let std::task::Poll::Ready(submission) = submitted.poll_next(context)
+        {
+            match submission {
+                Some(submission) => {
+                    return std::task::Poll::Ready(OwnerLoopEvent::BlockSubmitted(submission));
+                }
+                None => *submissions = None,
+            }
         }
         if let std::task::Poll::Ready(()) = sleep.as_mut().poll(context) {
             return std::task::Poll::Ready(OwnerLoopEvent::Timer);
@@ -4169,6 +4299,38 @@ mod tests {
         );
         assert_eq!(mgr_conn.named_manual_slots(), 1);
 
+        let mode_standalone = super::PeerMode::Standalone;
+        assert!(mode_standalone.is_standalone());
+        assert!(!mode_standalone.is_automatic());
+        assert!(!mode_standalone.is_connect_only());
+        assert_eq!(mode_standalone.targets(), &[]);
+        let cfg_standalone = mode_standalone.build_policy(Vec::new()).unwrap();
+        let mut addrman = crate::addrman::AddrMan::new(
+            [0u8; 32],
+            crate::chainparams::Network::Regtest,
+            LoopbackOctetGroup::distinct(),
+        );
+        let mut rng = DetRng(1);
+        assert!(addrman.add(
+            std::net::SocketAddr::from(([1, 2, 3, 4], 18_444)),
+            0b1001,
+            1,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            0,
+            1,
+            &mut rng,
+        ));
+        let mut mgr_standalone = crate::peer_manager::PeerManager::new(cfg_standalone, addrman);
+        let mut actions = Vec::new();
+        for now_secs in [1, 1_000, 1_000_000] {
+            mgr_standalone.handle(
+                crate::peer_manager::PeerEvent::Tick { now_secs },
+                &mut rng,
+                &mut actions,
+            );
+        }
+        assert_eq!(actions, Vec::new());
+
         let shut_anchors = super::ShutdownError::Anchors(std::io::Error::other("disk"));
         let shut_addrman = super::ShutdownError::AddrMan(std::io::Error::other("disk"));
         assert!(format!("{shut_anchors}").starts_with("anchors:"));
@@ -4347,6 +4509,7 @@ mod tests {
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
                     &mut node.decode_pool,
+                    &mut None,
                     wake,
                 )
                 .await;
@@ -4354,6 +4517,7 @@ mod tests {
                     super::OwnerLoopEvent::Inbox(msg) => {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4475,6 +4639,7 @@ mod tests {
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
                     &mut node.decode_pool,
+                    &mut None,
                     wake,
                 )
                 .await;
@@ -4482,6 +4647,7 @@ mod tests {
                     super::OwnerLoopEvent::Inbox(msg) => {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4608,6 +4774,7 @@ mod tests {
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
                     &mut node.decode_pool,
+                    &mut None,
                     wake,
                 )
                 .await;
@@ -4615,6 +4782,7 @@ mod tests {
                     super::OwnerLoopEvent::Inbox(msg) => {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4730,6 +4898,7 @@ mod tests {
                     &mut node2.in_flight_addrman_save,
                     &mut node2.in_flight_connect,
                     &mut node2.decode_pool,
+                    &mut None,
                     wake,
                 )
                 .await;
@@ -4740,6 +4909,7 @@ mod tests {
                         }
                         node2.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node2.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -4833,6 +5003,7 @@ mod tests {
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
                     &mut node.decode_pool,
+                    &mut None,
                     wake,
                 )
                 .await;
@@ -4840,6 +5011,7 @@ mod tests {
                     super::OwnerLoopEvent::Inbox(msg) => {
                         node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -10050,6 +10222,7 @@ mod tests {
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
                     &mut node.decode_pool,
+                    &mut None,
                     next_wake,
                 )
                 .await
@@ -10077,6 +10250,7 @@ mod tests {
                         }
                         node.handle_conn_event(*message, &mut on_log).await.unwrap();
                     }
+                    super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                     super::OwnerLoopEvent::Timer => {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
@@ -10955,6 +11129,7 @@ mod tests {
                 &mut node.in_flight_addrman_save,
                 &mut node.in_flight_connect,
                 &mut node.decode_pool,
+                &mut None,
                 wake,
             )
             .await;
@@ -10962,6 +11137,7 @@ mod tests {
                 super::OwnerLoopEvent::Inbox(msg) => {
                     node.handle_conn_event(*msg, &mut on_log).await.unwrap();
                 }
+                super::OwnerLoopEvent::BlockSubmitted(_) => unreachable!(),
                 super::OwnerLoopEvent::Timer => {
                     node.handle_timers(&mut on_log).await.unwrap();
                 }

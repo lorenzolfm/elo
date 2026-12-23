@@ -4,6 +4,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 pub use crate::http::Failure;
 use crate::json::hex_lower;
+use crate::serialize::Decode;
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -17,7 +18,23 @@ const CONTENT_TYPE_JSON: &str = "application/json";
 
 const BODY_LENGTH_MAX: usize = 64 * 1024;
 
+const BLOCK_BODY_LENGTH_MAX: usize = 2 * crate::transaction::BLOCK_WEIGHT_MAX + 512 * 1024;
+
+const _: () = assert!(BODY_LENGTH_MAX < BLOCK_BODY_LENGTH_MAX);
+const _: () =
+    assert!(BLOCK_BODY_LENGTH_MAX >= 2 * crate::transaction::BLOCK_WEIGHT_MAX + BODY_LENGTH_MAX);
+
 const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const GENERATE_BLOCKS_MAX: usize = 1_000;
+
+const GENERATE_TRIES_DEFAULT: u64 = 1_000_000;
+
+const GENERATE_TRIES_MAX: u64 = 10_000_000;
+
+const _: () = assert!(GENERATE_TRIES_DEFAULT <= GENERATE_TRIES_MAX);
+
+const GENERATE_TRANSACTIONS_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX - 1;
 
 const BATCH_REQUESTS_MAX: usize = 64;
 
@@ -50,6 +67,8 @@ const RPC_MISC_ERROR: i64 = -1;
 const RPC_TYPE_ERROR: i64 = -3;
 const RPC_INVALID_ADDRESS_OR_KEY: i64 = -5;
 const RPC_INVALID_PARAMETER: i64 = -8;
+const RPC_DESERIALIZATION_ERROR: i64 = -22;
+const RPC_VERIFY_ERROR: i64 = -25;
 
 const STOP_RESULT: &str = "elo stopping";
 
@@ -87,6 +106,8 @@ const CLIENT_VERSION: u64 = client_version(
 enum HelpCategory {
     Blockchain,
     Control,
+    Generating,
+    Mining,
     Network,
     Rawtransactions,
 }
@@ -96,6 +117,8 @@ impl HelpCategory {
         match self {
             HelpCategory::Blockchain => "Blockchain",
             HelpCategory::Control => "Control",
+            HelpCategory::Generating => "Generating",
+            HelpCategory::Mining => "Mining",
             HelpCategory::Network => "Network",
             HelpCategory::Rawtransactions => "Rawtransactions",
         }
@@ -142,6 +165,9 @@ enum RpcMethod {
     Help,
     Stop,
     Uptime,
+    GenerateBlock,
+    GenerateToAddress,
+    SubmitBlock,
     GetConnectionCount,
     GetNetworkInfo,
     GetPeerInfo,
@@ -231,6 +257,71 @@ const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
     },
 ];
 
+const GENERATE_BLOCK_ARGS: [HelpArg; 3] = [
+    HelpArg {
+        name: "output",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The regtest address, or raw(hex) for a scriptPubKey, that receives the coinbase",
+    },
+    HelpArg {
+        name: "transactions",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: Requirement::Required,
+        description: "The raw transactions in hex, in block order. Transaction ids are refused: elo has no mempool to look them up in",
+    },
+    HelpArg {
+        name: "submit",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: Requirement::Optional { default: "true" },
+        description: "true to connect the block, false to return it as hex",
+    },
+];
+
+const GENERATE_TO_ADDRESS_ARGS: [HelpArg; 3] = [
+    HelpArg {
+        name: "nblocks",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Required,
+        description: "How many blocks to generate, from 0 through 1000",
+    },
+    HelpArg {
+        name: "address",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The regtest address that receives each coinbase",
+    },
+    HelpArg {
+        name: "maxtries",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: Requirement::Optional { default: "1000000" },
+        description: "How many nonces can fail in total before generation stops, up to 10000000",
+    },
+];
+
+const SUBMIT_BLOCK_ARGS: [HelpArg; 2] = [
+    HelpArg {
+        name: "hexdata",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The serialized block in hex",
+    },
+    HelpArg {
+        name: "dummy",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Optional { default: "ignored" },
+        description: "Ignored, for compatibility with BIP 22",
+    },
+];
+
 const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     name: "command",
     aliases: &[],
@@ -270,6 +361,9 @@ impl RpcMethod {
         RpcMethod::Help,
         RpcMethod::Stop,
         RpcMethod::Uptime,
+        RpcMethod::GenerateBlock,
+        RpcMethod::GenerateToAddress,
+        RpcMethod::SubmitBlock,
         RpcMethod::GetConnectionCount,
         RpcMethod::GetNetworkInfo,
         RpcMethod::GetPeerInfo,
@@ -475,6 +569,38 @@ For verbose = true:
                 description: "Returns the total uptime of the server in seconds.",
                 args: &[],
                 result: "n    (numeric) The number of seconds that the server has been running.",
+            },
+            RpcMethod::GenerateBlock => HelpEntry {
+                category: HelpCategory::Generating,
+                name: "generateblock",
+                synopsis: "generateblock \"output\" [\"rawtx\",...] ( submit )",
+                description: "Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only.",
+                args: &GENERATE_BLOCK_ARGS,
+                result: "\
+{
+  \"hash\": \"hex\",                 (string) The hash of the generated block
+  \"hex\": \"hex\"                   (string, optional) The serialized block in hex, only when submit is false
+}",
+            },
+            RpcMethod::GenerateToAddress => HelpEntry {
+                category: HelpCategory::Generating,
+                name: "generatetoaddress",
+                synopsis: "generatetoaddress nblocks \"address\" ( maxtries )",
+                description: "Mine blocks and connect them, with each coinbase paid to an address. Regtest only.",
+                args: &GENERATE_TO_ADDRESS_ARGS,
+                result: "\
+[                                (json array) The hashes of the generated blocks
+  \"hex\",                         (string) The block hash
+  ...
+]",
+            },
+            RpcMethod::SubmitBlock => HelpEntry {
+                category: HelpCategory::Mining,
+                name: "submitblock",
+                synopsis: "submitblock \"hexdata\" ( \"dummy\" )",
+                description: "Check a serialized block and connect it when it extends the best chain, or starts a chain with more work.",
+                args: &SUBMIT_BLOCK_ARGS,
+                result: "null or \"str\"    (string) null when the block is connected, or the reason why it is not",
             },
             RpcMethod::GetConnectionCount => HelpEntry {
                 category: HelpCategory::Network,
@@ -920,6 +1046,9 @@ pub struct Server {
     indexes: crate::index::IndexConfig,
     stop: std::cell::Cell<bool>,
     block_reads: std::sync::Arc<tokio::sync::Semaphore>,
+    generating: tokio::sync::Mutex<()>,
+    submitter: Option<crate::submission::BlockSubmitter>,
+    standalone: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -970,7 +1099,22 @@ impl Server {
             indexes: crate::index::IndexConfig::default(),
             stop: std::cell::Cell::new(false),
             block_reads: block_read_slots(),
+            generating: tokio::sync::Mutex::new(()),
+            submitter: None,
+            standalone: false,
         })
+    }
+
+    #[must_use]
+    pub fn with_submitter(mut self, submitter: crate::submission::BlockSubmitter) -> Self {
+        self.submitter = Some(submitter);
+        self
+    }
+
+    #[must_use]
+    pub fn with_standalone(mut self, standalone: bool) -> Self {
+        self.standalone = standalone;
+        self
     }
 
     #[must_use]
@@ -992,7 +1136,7 @@ impl Server {
     fn warnings_at(&self, peers: &[PeerInfo], now: std::time::Instant) -> Vec<crate::json::Value> {
         assert!(peers.len() <= PEERS_COUNT_MAX);
         let mut warnings = Vec::new();
-        if peers.is_empty() {
+        if peers.is_empty() && !self.standalone {
             warnings.push(crate::json::Value::String(String::from(
                 "No peers connected",
             )));
@@ -1033,6 +1177,13 @@ impl Server {
         crate::http::serve_until_async(
             listener,
             config,
+            |authorization| {
+                if self.authorized(authorization) {
+                    BLOCK_BODY_LENGTH_MAX
+                } else {
+                    BODY_LENGTH_MAX
+                }
+            },
             async |request| self.answer(request).await,
             failed,
             || self.stop.get(),
@@ -1075,6 +1226,10 @@ impl Server {
                 crate::json::Value::Null,
             );
         };
+
+        if request.body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
+            return crate::http::Response::PayloadTooLarge;
+        }
 
         match &mut value {
             crate::json::Value::Object(entries) => {
@@ -1417,6 +1572,9 @@ impl Server {
                 self.get_difficulty()
             }
             RpcMethod::GetIndexInfo => self.get_index_info(params)?,
+            RpcMethod::GenerateBlock => self.generate_block(params).await?,
+            RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
+            RpcMethod::SubmitBlock => self.submit_block(params).await?,
             RpcMethod::GetNetworkInfo => {
                 require_no_params(params)?;
                 self.get_network_info()
@@ -1524,6 +1682,191 @@ impl Server {
         Ok(crate::json::Value::String(
             crate::chain::hash_display(hash).to_string(),
         ))
+    }
+
+    async fn submit_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hex_value, _] = take_params(params, &SUBMIT_BLOCK_ARGS)?;
+        let Some(hex_value) = hex_value else {
+            return Err(RpcError::new(RPC_MISC_ERROR, "Missing parameter: hexdata"));
+        };
+        let block = run_blocking(move || {
+            let hex = parse_str_param(&hex_value)?;
+            hex_bytes(hex)
+                .and_then(|raw| crate::block::Block::decode_exact(&raw))
+                .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "Block decode failed"))
+        })
+        .await??;
+        let prev_height = self
+            .chain
+            .header_info(block.header.prev)
+            .await
+            .map_err(chain_unavailable)?
+            .map(|info| info.height);
+        let segwit_height = self.chain.network().segwit_height();
+        let has_segwit = prev_height.is_none_or(|prev_height| prev_height + 1 >= segwit_height);
+        let raw = run_blocking(move || {
+            let mut block = block;
+            if has_segwit {
+                crate::mining::fill_witness_reserved_value(&mut block);
+            }
+            crate::mining::encode_block(&block)
+        })
+        .await?;
+        Ok(match self.submit(raw).await? {
+            Ok(()) => crate::json::Value::Null,
+            Err(reject) => crate::json::Value::String(reject.to_string()),
+        })
+    }
+
+    async fn generate_to_address(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        self.require_regtest()?;
+        let [blocks_value, address_value, tries_value] =
+            take_params(params, &GENERATE_TO_ADDRESS_ARGS)?;
+        let blocks_count = blocks_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: nblocks"))
+            .and_then(|value| {
+                bounded_integer_param(&value, "nblocks", usize_to_u64(GENERATE_BLOCKS_MAX))
+            })?;
+        let address = address_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: address"))?;
+        let mut tries = match tries_value.filter(|value| !value.is_null()) {
+            None => GENERATE_TRIES_DEFAULT,
+            Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
+        };
+        let script_pubkey = crate::address::regtest_script_pubkey(parse_str_param(&address)?)
+            .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
+
+        let _generating = self.generating.lock().await;
+        let mut hashes = Vec::new();
+        for _ in 0..blocks_count {
+            let base = self.mining_base().await?;
+            let template = crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
+            let (mined, tries_left) = run_blocking(move || {
+                let mut tries = tries;
+                let mined = template.mine(crate::transaction::Amount::ZERO, &mut tries);
+                (mined, tries)
+            })
+            .await?;
+            tries = tries_left;
+            let Some(block) = mined else {
+                break;
+            };
+            self.submit_generated(&block).await?;
+            hashes.push(crate::json::Value::String(
+                crate::chain::hash_display(block.header.hash()).to_string(),
+            ));
+        }
+        Ok(crate::json::Value::Array(hashes))
+    }
+
+    async fn generate_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        self.require_regtest()?;
+        let [output_value, transactions_value, submit_value] =
+            take_params(params, &GENERATE_BLOCK_ARGS)?;
+        let output = output_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: output"))?;
+        let transactions = transactions_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: transactions"))?;
+        let submit = match submit_value.filter(|value| !value.is_null()) {
+            None => true,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
+            })?,
+        };
+        let script_pubkey = output_script_pubkey(parse_str_param(&output)?).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "Error: Invalid address or descriptor",
+            )
+        })?;
+        let transactions = run_blocking(move || raw_transactions(&transactions)).await??;
+        let has_transactions = !transactions.is_empty();
+
+        let _generating = self.generating.lock().await;
+        let base = self.mining_base().await?;
+        let template = std::sync::Arc::new(crate::mining::Template::new(
+            base,
+            script_pubkey,
+            transactions,
+        ));
+        let mut block = mine_template(&template, crate::transaction::Amount::ZERO).await?;
+        if has_transactions || !submit {
+            let fees = self.block_fees(&block).await?;
+            if fees != crate::transaction::Amount::ZERO {
+                block = mine_template(&template, fees).await?;
+                let checked = self.block_fees(&block).await?;
+                assert_eq!(checked, fees);
+            }
+        }
+        let hash = crate::chain::hash_display(block.header.hash()).to_string();
+        let mut entries = vec![(String::from("hash"), crate::json::Value::String(hash))];
+        if submit {
+            self.submit_generated(&block).await?;
+        } else {
+            entries.push((
+                String::from("hex"),
+                crate::json::Value::String(hex_lower(&crate::mining::encode_block(&block))),
+            ));
+        }
+        Ok(crate::json::Value::Object(entries))
+    }
+
+    fn require_regtest(&self) -> Result<(), RpcError> {
+        if self.chain.network() == crate::chainparams::Network::Regtest {
+            Ok(())
+        } else {
+            Err(RpcError::new(
+                RPC_MISC_ERROR,
+                "Block generation is available on regtest only",
+            ))
+        }
+    }
+
+    async fn mining_base(&self) -> Result<crate::chain::MiningBase, RpcError> {
+        self.chain
+            .mining_base(crate::net::clock())
+            .await
+            .map_err(chain_unavailable)
+    }
+
+    async fn block_fees(
+        &self,
+        block: &crate::block::Block,
+    ) -> Result<crate::transaction::Amount, RpcError> {
+        let raw = crate::mining::encode_block(block);
+        match self
+            .chain
+            .check_block_on_tip(raw, crate::net::clock())
+            .await
+            .map_err(chain_unavailable)?
+        {
+            Ok(fees) => Ok(fees),
+            Err(crate::submission::SubmitError::Reject(reject)) => Err(RpcError::new(
+                RPC_VERIFY_ERROR,
+                format!("TestBlockValidity failed: {reject}"),
+            )),
+            Err(crate::submission::SubmitError::Storage(error)) => Err(RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("Block check failed: {error}"),
+            )),
+        }
+    }
+
+    async fn submit(&self, raw: Vec<u8>) -> Result<crate::submission::SubmitReply, RpcError> {
+        let unavailable = || RpcError::new(RPC_INTERNAL_ERROR, "Block submission is unavailable");
+        let submitter = self.submitter.as_ref().ok_or_else(unavailable)?;
+        submitter.submit(raw).await.ok_or_else(unavailable)
+    }
+
+    async fn submit_generated(&self, block: &crate::block::Block) -> Result<(), RpcError> {
+        self.submit(crate::mining::encode_block(block))
+            .await?
+            .map_err(|reject| {
+                RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    format!("ProcessNewBlock, block not accepted: {reject}"),
+                )
+            })
     }
 
     async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -3378,6 +3721,134 @@ fn parse_hash_argument(name: &str, text: &str) -> Result<bitcoin_hashes::sha256d
     Ok(bitcoin_hashes::sha256d::Hash::from_byte_array(out))
 }
 
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|&[high, low]| Some((hex_nibble(high)? << 4) + hex_nibble(low)?))
+        .collect()
+}
+
+fn output_script_pubkey(output: &str) -> Option<Vec<u8>> {
+    match output
+        .strip_prefix("raw(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        Some(hex) => hex_bytes(hex),
+        None => crate::address::regtest_script_pubkey(output),
+    }
+}
+
+fn raw_transactions(
+    value: &crate::json::Value,
+) -> Result<Vec<crate::transaction::Transaction>, RpcError> {
+    let crate::json::Value::Array(items) = value else {
+        return Err(RpcError::new(
+            RPC_TYPE_ERROR,
+            "JSON value is not an array as expected",
+        ));
+    };
+    if items.len() > GENERATE_TRANSACTIONS_MAX {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("transactions must have at most {GENERATE_TRANSACTIONS_MAX} items"),
+        ));
+    }
+    items
+        .iter()
+        .map(|item| raw_transaction(parse_str_param(item)?))
+        .collect()
+}
+
+fn raw_transaction(text: &str) -> Result<crate::transaction::Transaction, RpcError> {
+    let raw = hex_bytes(text);
+    if raw.as_ref().is_some_and(|raw| raw.len() == 32) {
+        return Err(RpcError::new(
+            RPC_INVALID_ADDRESS_OR_KEY,
+            format!(
+                "Transaction {text} is a transaction id. elo has no mempool: pass the raw transaction in hex."
+            ),
+        ));
+    }
+    raw.as_deref()
+        .and_then(|mut raw| {
+            let transaction = crate::transaction::Transaction::decode(&mut raw).ok()?;
+            (raw.is_empty() && !transaction.inputs().is_empty()).then_some(transaction)
+        })
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_DESERIALIZATION_ERROR,
+                "Transaction decode failed. Make sure the tx has at least one input.",
+            )
+        })
+}
+
+fn bounded_integer_param(
+    value: &crate::json::Value,
+    name: &str,
+    max: u64,
+) -> Result<u64, RpcError> {
+    let integer = value
+        .as_i64()
+        .ok_or_else(|| RpcError::new(RPC_TYPE_ERROR, "JSON value is not an integer as expected"))?;
+    u64::try_from(integer)
+        .ok()
+        .filter(|integer| *integer <= max)
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("{name} must be from 0 through {max}"),
+            )
+        })
+}
+
+fn takes_a_block(request: &crate::json::Value) -> bool {
+    let crate::json::Value::Object(entries) = request else {
+        return false;
+    };
+    entries
+        .iter()
+        .filter(|(key, _)| key == "method")
+        .any(|(_, method)| {
+            matches!(
+                method.as_str().and_then(RpcMethod::parse),
+                Some(RpcMethod::SubmitBlock | RpcMethod::GenerateBlock)
+            )
+        })
+}
+
+async fn mine_template(
+    template: &std::sync::Arc<crate::mining::Template>,
+    fees: crate::transaction::Amount,
+) -> Result<crate::block::Block, RpcError> {
+    let template = std::sync::Arc::clone(template);
+    run_blocking(move || {
+        let mut tries = GENERATE_TRIES_DEFAULT;
+        template.mine(fees, &mut tries)
+    })
+    .await?
+    .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Failed to make block."))
+}
+
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Worker task failed"))
+}
+
+fn chain_unavailable(error: crate::chain_owner::ChainCallError) -> RpcError {
+    match error {
+        crate::chain_owner::ChainCallError::Closed => {
+            RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable")
+        }
+    }
+}
+
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -3488,6 +3959,9 @@ pub(crate) mod fuzz {
                 indexes: crate::index::IndexConfig::default(),
                 stop: std::cell::Cell::new(false),
                 block_reads: super::block_read_slots(),
+                generating: tokio::sync::Mutex::new(()),
+                submitter: None,
+                standalone: true,
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -9757,5 +10231,320 @@ mod tests {
 
             owner.shutdown().await.unwrap();
         });
+    }
+    fn call_error(server: &super::Server, auth: &str, method: &str, params: &str) -> (i64, String) {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        let reply = ok_json(post(server, Some(auth), &body));
+        let error = field(&reply, "error");
+        (
+            field(error, "code").as_i64().unwrap(),
+            String::from(field(error, "message").as_str().unwrap()),
+        )
+    }
+
+    #[test]
+    fn block_generation_is_refused_off_regtest() {
+        for network in [
+            crate::chainparams::Network::Mainnet,
+            crate::chainparams::Network::Testnet4,
+            crate::chainparams::Network::Signet,
+        ] {
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let (submitter, _submissions) = crate::submission::channel();
+            let server = start_server(&chain, temp_cookie("generate-network"))
+                .unwrap()
+                .with_submitter(submitter);
+            let auth = basic_auth(&server);
+            for (method, params) in [
+                (
+                    "generatetoaddress",
+                    r#"[1,"bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"]"#,
+                ),
+                ("generateblock", r#"["raw(51)",[]]"#),
+            ] {
+                assert_eq!(
+                    call_error(&server, &auth, method, params),
+                    (
+                        super::RPC_MISC_ERROR,
+                        String::from("Block generation is available on regtest only")
+                    )
+                );
+            }
+            assert_eq!(chain.handle.snapshot().tip().height(), 0);
+        }
+    }
+
+    #[test]
+    fn mining_parameters_are_checked_before_any_work() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("mining-params")).unwrap();
+        let auth = basic_auth(&server);
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let txid = "11".repeat(32);
+        let no_inputs = "02000000000000000000";
+        let too_many = format!(
+            r#"["raw(51)",[{}]]"#,
+            vec!["\"\""; super::GENERATE_TRANSACTIONS_MAX + 1].join(",")
+        );
+        for (method, params, code, message) in [
+            (
+                "generatetoaddress",
+                String::from("[]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: nblocks",
+            ),
+            (
+                "generatetoaddress",
+                String::from("[1]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: address",
+            ),
+            (
+                "generatetoaddress",
+                format!(r#"["1","{address}"]"#),
+                super::RPC_TYPE_ERROR,
+                "not an integer",
+            ),
+            (
+                "generatetoaddress",
+                format!(r#"[-1,"{address}"]"#),
+                super::RPC_INVALID_PARAMETER,
+                "nblocks must be from 0 through 1000",
+            ),
+            (
+                "generatetoaddress",
+                format!(r#"[1001,"{address}"]"#),
+                super::RPC_INVALID_PARAMETER,
+                "nblocks must be from 0 through 1000",
+            ),
+            (
+                "generatetoaddress",
+                format!(r#"[1,"{address}",10000001]"#),
+                super::RPC_INVALID_PARAMETER,
+                "maxtries must be from 0 through 10000000",
+            ),
+            (
+                "generatetoaddress",
+                String::from(r#"[1,"raw(51)"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Error: Invalid address",
+            ),
+            (
+                "generatetoaddress",
+                String::from(r#"[1,"bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Error: Invalid address",
+            ),
+            (
+                "generateblock",
+                String::from("[]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: output",
+            ),
+            (
+                "generateblock",
+                String::from(r#"["raw(51)"]"#),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: transactions",
+            ),
+            (
+                "generateblock",
+                String::from(r#"["raw(5)",[]]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "Error: Invalid address or descriptor",
+            ),
+            (
+                "generateblock",
+                String::from(r#"["raw(51)",{}]"#),
+                super::RPC_TYPE_ERROR,
+                "not an array",
+            ),
+            (
+                "generateblock",
+                String::from(r#"["raw(51)",[],1]"#),
+                super::RPC_TYPE_ERROR,
+                "not a boolean",
+            ),
+            (
+                "generateblock",
+                format!(r#"["raw(51)",["{txid}"]]"#),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "elo has no mempool",
+            ),
+            (
+                "generateblock",
+                format!(r#"["raw(51)",["{no_inputs}"]]"#),
+                super::RPC_DESERIALIZATION_ERROR,
+                "Transaction decode failed",
+            ),
+            (
+                "generateblock",
+                too_many,
+                super::RPC_INVALID_PARAMETER,
+                "transactions must have at most",
+            ),
+            (
+                "submitblock",
+                String::from("[]"),
+                super::RPC_MISC_ERROR,
+                "Missing parameter: hexdata",
+            ),
+            (
+                "submitblock",
+                String::from("[1]"),
+                super::RPC_TYPE_ERROR,
+                "not",
+            ),
+            (
+                "submitblock",
+                String::from(r#"["0"]"#),
+                super::RPC_DESERIALIZATION_ERROR,
+                "Block decode failed",
+            ),
+            (
+                "submitblock",
+                String::from(r#"["00"]"#),
+                super::RPC_DESERIALIZATION_ERROR,
+                "Block decode failed",
+            ),
+            (
+                "submitblock",
+                format!(r#"["{}00"]"#, crate::fixtures::REGTEST_BLOCK_103),
+                super::RPC_DESERIALIZATION_ERROR,
+                "Block decode failed",
+            ),
+            (
+                "submitblock",
+                format!(r#"["{}"]"#, crate::fixtures::REGTEST_BLOCK_103),
+                super::RPC_INTERNAL_ERROR,
+                "Block submission is unavailable",
+            ),
+        ] {
+            let error = call_error(&server, &auth, method, &params);
+            assert_eq!(error.0, code, "{method} {params}: {error:?}");
+            assert!(error.1.contains(message), "{method} {params}: {error:?}");
+        }
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"generatetoaddress","params":[3,"{address}",0]}}"#
+        );
+        let reply = ok_json(post(&server, Some(&auth), &body));
+        assert_eq!(
+            field(&reply, "result"),
+            &crate::json::Value::Array(Vec::new())
+        );
+        assert_eq!(chain.handle.snapshot().tip().height(), 0);
+    }
+
+    #[test]
+    fn only_a_single_request_that_takes_a_block_may_pass_the_common_body_limit() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("mining-body")).unwrap();
+        let auth = basic_auth(&server);
+        let request = |method: &str, length: usize| {
+            let head = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":[""#);
+            let padding = "0".repeat(length - head.len() - 3);
+            format!(r#"{head}{padding}"]}}"#)
+        };
+        let over = super::BODY_LENGTH_MAX + 1;
+        for method in ["submitblock", "generateblock"] {
+            let body = request(method, over);
+            assert_eq!(body.len(), over);
+            let reply = ok_json(post(&server, Some(&auth), &body));
+            assert!(has_field(&reply, "error"));
+            assert_eq!(
+                post(&server, Some(&auth), &format!("[{body}]")),
+                crate::http::Response::PayloadTooLarge
+            );
+        }
+        for method in ["getblockhash", "generatetoaddress", "unknown"] {
+            assert_eq!(
+                post(&server, Some(&auth), &request(method, over)),
+                crate::http::Response::PayloadTooLarge
+            );
+            let reply = ok_json(post(
+                &server,
+                Some(&auth),
+                &request(method, super::BODY_LENGTH_MAX),
+            ));
+            assert!(has_field(&reply, "error"));
+        }
+    }
+
+    #[test]
+    fn the_server_reads_a_long_body_only_after_a_valid_authorization() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("mining-http")).unwrap();
+        let auth = basic_auth(&server);
+        let status = async |address: std::net::SocketAddr, authorization: &str, length: usize| {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let head = format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let mut reply = [0; 12];
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                stream.read_exact(&mut reply),
+            )
+            .await
+            .map(|read| {
+                read.unwrap();
+                String::from_utf8_lossy(&reply).into_owned()
+            })
+            .ok()
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener =
+                    super::Server::listen(std::net::SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+                let address = listener.local_addr().unwrap();
+                let serve = server.serve(listener, |_| Ok::<(), std::convert::Infallible>(()));
+                let check = async {
+                    let valid = format!("Authorization: {auth}\r\n");
+                    let refused = Some(String::from("HTTP/1.1 413"));
+                    let over = super::BODY_LENGTH_MAX + 1;
+                    let max = super::BLOCK_BODY_LENGTH_MAX;
+                    assert_eq!(status(address, "", over).await, refused);
+                    assert_eq!(
+                        status(address, "Authorization: Basic YTpi\r\n", over).await,
+                        refused
+                    );
+                    assert_eq!(status(address, &valid, max + 1).await, refused);
+                    assert_eq!(status(address, &valid, max).await, None);
+                };
+                let mut serve = std::pin::pin!(serve);
+                let mut check = std::pin::pin!(check);
+                std::future::poll_fn(|context| {
+                    assert!(serve.as_mut().poll(context).is_pending());
+                    check.as_mut().poll(context)
+                })
+                .await;
+            });
+    }
+
+    #[test]
+    fn a_standalone_node_has_no_peer_warning() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(3_600);
+        let server = start_server(&chain, temp_cookie("standalone")).unwrap();
+        assert_eq!(server.warnings_at(&[], now).len(), 1);
+        let server = server.with_standalone(true);
+        assert_eq!(server.warnings_at(&[], now), Vec::new());
+    }
+
+    fn basic_auth(server: &super::Server) -> String {
+        format!(
+            "Basic {}",
+            encode_base64(server.cookie.credentials.as_bytes())
+        )
     }
 }

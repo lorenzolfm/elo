@@ -475,6 +475,25 @@ impl Metrics {
         self.progress.set(progress);
     }
 
+    pub(crate) fn submitted(
+        &self,
+        progress: crate::net_processing::Progress,
+        blocks_connected: usize,
+    ) {
+        let before = self.progress.get();
+        assert_eq!(progress.chain_id(), self.chain_id);
+        assert!(blocks_connected > 0);
+        assert!(progress.tip().work() >= before.tip().work());
+        assert_eq!(
+            before
+                .blocks_connected()
+                .saturating_add(u64::try_from(blocks_connected).expect("usize fits in u64")),
+            progress.blocks_connected()
+        );
+        self.progress.set(progress);
+        self.synced();
+    }
+
     #[cfg(test)]
     pub(crate) fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
         let count = u64::try_from(count).expect("usize fits in u64");
@@ -1497,6 +1516,46 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             ] {
                 assert!(text.contains(&line), "{line}: {text}");
             }
+        }
+    }
+
+    #[test]
+    fn a_submitted_branch_moves_the_tips_and_adds_its_blocks() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let ours = regtest_block(1, genesis, 1, 1);
+        let first = regtest_block(1, genesis, 2, 1);
+        let second = regtest_block(2, first.header, 2, 1);
+        let submit = |block: &crate::block::Block| {
+            chain
+                .block_on(
+                    chain
+                        .handle
+                        .submit_block(crate::mining::encode_block(block), crate::fixtures::CLOCK),
+                )
+                .unwrap()
+        };
+        let progress =
+            || crate::net_processing::Progress::from_snapshot(chain.handle.snapshot(), None);
+        assert_eq!(submit(&ours).unwrap().connected.len(), 1);
+        metrics.submitted(progress(), 1);
+        assert!(submit(&first).is_err());
+        let accepted = submit(&second).unwrap();
+        assert_eq!(
+            (accepted.fork_height, accepted.connected.len()),
+            (Some(0), 2)
+        );
+        metrics.submitted(progress(), 2);
+        let text = metrics.render_for_test();
+        for line in [
+            "elo_header_tip_height 2\n",
+            "elo_header_chain_height 2\n",
+            "elo_block_height 2\n",
+            "elo_blocks_connected_total 3\n",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
         }
     }
 

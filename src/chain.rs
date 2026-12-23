@@ -586,6 +586,15 @@ pub(crate) struct ChainInner {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MiningBase {
+    pub(crate) network: crate::chainparams::Network,
+    pub(crate) height: std::num::NonZeroUsize,
+    pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) time: u32,
+    pub(crate) bits: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tip {
     height: usize,
     hash: bitcoin_hashes::sha256d::Hash,
@@ -848,6 +857,15 @@ pub(crate) enum ChainStep<T> {
 pub(crate) enum ExtendStep {
     Done(Extended),
     Pending(PendingCommitToken<CommittedExtended>, StoreCommit),
+}
+
+struct ConnectedBatch {
+    first: crate::utxo::ConnectedBlock,
+    rest: Vec<crate::utxo::ConnectedBlock>,
+    undos: Vec<Vec<u8>>,
+    rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
+    tx_counts: Vec<std::num::NonZeroU32>,
+    fees: Vec<crate::transaction::Amount>,
 }
 
 #[derive(Debug)]
@@ -4401,18 +4419,247 @@ impl ChainInner {
         self.connect_blocks_indexed_inner(first, rest, true)
     }
 
-    fn connect_blocks_indexed_inner(
+    pub(crate) fn is_work_min_reached(&self) -> bool {
+        self.work >= self.work_min
+    }
+
+    pub(crate) fn height_of(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<usize> {
+        self.header_height(hash)
+    }
+
+    pub(crate) fn check_branch_tip(
+        &self,
+        fork_height: usize,
+        branch: &[crate::block::BlockHeader],
+        clock: u64,
+    ) -> Result<BlockPosition, ExtendError> {
+        assert!(!branch.is_empty());
+        let last_index = branch.len() - 1;
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let (hash, _) = self.check(
+            fork_height,
+            branch,
+            last_index,
+            time_max(clock),
+            &mut work_cache,
+        )?;
+        let ancestors = Ancestors {
+            below_tip: &self.below_tip[..fork_height],
+            tip: self.header_at(fork_height),
+            batch: &branch[..last_index],
+        };
+        Ok(BlockPosition {
+            network: self.network(),
+            height: std::num::NonZeroUsize::MIN.saturating_add(fork_height + last_index),
+            hash,
+            prev_median_time_past: ancestors.median_time_past(),
+        })
+    }
+
+    pub(crate) fn is_branch_heavier(
+        &self,
+        fork_height: usize,
+        branch: &[crate::block::BlockHeader],
+    ) -> bool {
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let work = branch
+            .iter()
+            .fold(self.work_at(fork_height), |work, header| {
+                work.saturating_add(stored_work_cached(&mut work_cache, header))
+            });
+        work > self.work
+    }
+
+    pub(crate) fn commit_branch(
+        &mut self,
+        fork_height: usize,
+        branch: Vec<crate::block::BlockHeader>,
+        clock: u64,
+    ) -> Result<(), ExtendError> {
+        assert!(self.is_branch_heavier(fork_height, &branch));
+        let last_hash = branch.last().map(crate::block::BlockHeader::hash);
+        if fork_height == self.below_tip.len() {
+            match self.prepare_extend_headers(branch, clock)? {
+                ChainStep::Done(()) => {}
+                ChainStep::Pending(token, commit) => {
+                    self.finish_header_commit(token, commit.run())?;
+                }
+            }
+        } else {
+            let start = self.sync_start(fork_height);
+            let step =
+                self.prepare_extend_low_work_branch(start, branch, false, clock, self.work_min)?;
+            match step {
+                ExtendStep::Done(extended) => {
+                    assert!(matches!(extended, Extended::Reorged { .. }));
+                }
+                ExtendStep::Pending(token, commit) => {
+                    let committed = self.finish_header_commit(token, commit.run())?;
+                    assert!(matches!(committed, CommittedExtended::Reorged { .. }));
+                }
+            }
+        }
+        assert_eq!(Some(self.tip.hash()), last_hash);
+        Ok(())
+    }
+
+    pub(crate) fn drop_unconnected_headers(
+        &mut self,
+    ) -> Result<usize, crate::storage::StorageError> {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        let connected_height = self.connected_height();
+        let dropped = self.below_tip.len() - connected_height;
+        if dropped == 0 {
+            return Ok(0);
+        }
+        if let StoreState::Persistent(store) = &self.store {
+            let mut store = lock_header_store(store);
+            let plan = store.prepare_commit(
+                connected_height,
+                &self.below_tip,
+                &self.tip,
+                &[],
+                self.header_at(connected_height).hash(),
+                self.work_at(connected_height),
+            )?;
+            store.execute_commit(plan)?;
+        }
+        self.truncate_headers_to(connected_height);
+        assert_eq!(self.connected_height(), self.below_tip.len());
+        self.publish_snapshot();
+        Ok(dropped)
+    }
+
+    pub(crate) fn mining_base(&self, clock: u64) -> MiningBase {
+        let connected_height = self.connected_height();
+        let prev = self.header_at(connected_height);
+        let ancestors = Ancestors {
+            below_tip: &self.below_tip[..connected_height],
+            tip: prev,
+            batch: &[],
+        };
+        let height = std::num::NonZeroUsize::MIN.saturating_add(connected_height);
+        let time_min = ancestors
+            .median_time_past()
+            .saturating_add(1)
+            .max(crate::pow::timewarp_time_min(self.network(), ancestors));
+        let time = time_min.max(u32::try_from(clock).unwrap_or(u32::MAX));
+        let bits = crate::pow::required_bits(self.network(), ancestors, time)
+            .expect("a valid header is followed by a target");
+        MiningBase {
+            network: self.network(),
+            height,
+            prev_hash: prev.hash(),
+            time,
+            bits,
+        }
+    }
+
+    pub(crate) fn trial_connect(
+        &mut self,
+        fork_height: usize,
+        headers: &[crate::block::BlockHeader],
+        blocks: &[&crate::block::CheckedBlock],
+    ) -> Result<crate::transaction::Amount, ConnectBlocksError> {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert_eq!(headers.len(), blocks.len());
+        let connected_before = self.utxo.height();
+        let tip_before = self.tip();
+        let connected_work_before = self.connected_work;
+        let connected_tx_total_before = self.connected_tx_total;
+        assert!(fork_height <= connected_before);
+        let Some((first, rest)) = blocks.split_first() else {
+            unreachable!("a trial connects at least one block");
+        };
+        let last_hash = headers.last().map(crate::block::BlockHeader::hash);
+        assert_eq!(
+            last_hash,
+            blocks.last().map(|block| block.position().hash())
+        );
+
+        let steps =
+            if fork_height < connected_before && matches!(self.store, StoreState::Persistent(_)) {
+                self.read_disconnect_steps(connected_before, fork_height)
+                    .map_err(ConnectBlocksError::Storage)?
+            } else {
+                Vec::new()
+            };
+        let tx_counts_above = self.connected_tx_counts[fork_height + 1..].to_vec();
+        let checkpoint =
+            (fork_height < connected_before).then(|| self.utxo.checkpoint_above(fork_height));
+        if checkpoint.is_some() {
+            match self.store {
+                StoreState::Persistent(_) => self.apply_staged_disconnects(&steps),
+                StoreState::Memory => self.disconnect_to(fork_height),
+                StoreState::CommitInFlight => unreachable!("storage commit state checked at entry"),
+            }
+        }
+        assert_eq!(self.utxo.height(), fork_height);
+
+        let headers_above = self.swap_headers_above(fork_height, headers);
+        let result = self
+            .connect_batch_in_memory(first, rest, false)
+            .map(|batch| {
+                self.rollback_batch(batch.rollbacks);
+                batch
+                    .fees
+                    .last()
+                    .copied()
+                    .expect("a trial connects its last block")
+            });
+        assert_eq!(self.utxo.height(), fork_height);
+        let headers_trial = self.swap_headers_above(fork_height, &headers_above);
+        assert_eq!(headers_trial, headers);
+
+        if let Some(checkpoint) = checkpoint {
+            self.utxo.restore_checkpoint(checkpoint);
+        }
+        for tx_count in tx_counts_above {
+            self.push_connected_tx_count(tx_count);
+        }
+        self.connected_work = connected_work_before;
+        assert_eq!(self.connected_height(), connected_before);
+        assert_eq!(self.connected_tx_total, connected_tx_total_before);
+        assert_eq!(self.connected_work, self.work_at(connected_before));
+        assert_eq!(self.tip(), tip_before);
+        result
+    }
+
+    fn swap_headers_above(
+        &mut self,
+        fork_height: usize,
+        headers: &[crate::block::BlockHeader],
+    ) -> Vec<crate::block::BlockHeader> {
+        let tip_height = self.below_tip.len();
+        assert!(fork_height <= tip_height);
+        let replaced = if fork_height < tip_height {
+            let above = self.below_tip[fork_height + 1..]
+                .iter()
+                .copied()
+                .chain(std::iter::once(self.tip))
+                .collect();
+            self.truncate_headers_to(fork_height);
+            above
+        } else {
+            Vec::new()
+        };
+        if let Some(last) = headers.last() {
+            let mut work_cache = crate::pow::WorkCache::new(self.network());
+            let work = headers.iter().fold(self.work, |work, header| {
+                work.saturating_add(stored_work_cached(&mut work_cache, header))
+            });
+            self.extend_store(headers, last.hash(), u64::MAX, work, &mut work_cache);
+        }
+        assert_eq!(self.below_tip.len(), fork_height + headers.len());
+        replaced
+    }
+
+    fn connect_batch_in_memory(
         &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
         stop_on_flush: bool,
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
+    ) -> Result<ConnectedBatch, ConnectBlocksError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
         let connected_before = self.utxo.height();
         let has_store = matches!(self.store, StoreState::Persistent(_));
@@ -4424,6 +4671,7 @@ impl ChainInner {
         };
         let mut rollbacks = Vec::with_capacity(total_blocks);
         let mut tx_counts = Vec::with_capacity(total_blocks);
+        let mut fees = Vec::with_capacity(total_blocks);
         let mut first_connected = None;
         let mut rest_connected = Vec::with_capacity(rest.len());
         let (script_result, non_script_error) = {
@@ -4511,6 +4759,7 @@ impl ChainInner {
                     assert_eq!(self.utxo.best_block(), position.hash());
                     self.connected_work = block_chain_work;
                     tx_counts.push(tx_count);
+                    fees.push(outcome.fees);
                     if has_store {
                         undos.push(outcome.raw_undo);
                     }
@@ -4551,27 +4800,67 @@ impl ChainInner {
         if let Some((failed_index, error)) = batch_error {
             self.rollback_batch(rollbacks);
             assert_eq!(self.utxo.height(), connected_before);
-            if let StoreState::Persistent(store) = &self.store {
-                assert_eq!(
-                    self.utxo.next_out_num(),
-                    lock_header_store(store).staged_next_out_num()
-                );
-            }
             return Err(ConnectBlocksError::from_block(failed_index, error));
         }
 
-        let first_connected = first_connected.expect("first block connected");
-        let connected_rest_len = rest_connected.len();
-        let connected_blocks = 1 + connected_rest_len;
+        let first = first_connected.expect("first block connected");
+        let connected_blocks = 1 + rest_connected.len();
         if stop_on_flush {
-            assert!(connected_rest_len <= rest.len());
-            if connected_rest_len < rest.len() {
+            assert!(connected_blocks <= total_blocks);
+            if connected_blocks < total_blocks {
                 assert!(self.utxo.needs_flush());
             }
         } else {
-            assert_eq!(connected_rest_len, rest.len());
+            assert_eq!(connected_blocks, total_blocks);
         }
         assert_eq!(tx_counts.len(), connected_blocks);
+        assert_eq!(fees.len(), connected_blocks);
+        assert_eq!(rollbacks.len(), connected_blocks);
+        Ok(ConnectedBatch {
+            first,
+            rest: rest_connected,
+            undos,
+            rollbacks,
+            tx_counts,
+            fees,
+        })
+    }
+
+    fn connect_blocks_indexed_inner(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+        stop_on_flush: bool,
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        let connected_before = self.utxo.height();
+        let ConnectedBatch {
+            first: first_connected,
+            rest: rest_connected,
+            undos,
+            rollbacks,
+            tx_counts,
+            fees: _,
+        } = match self.connect_batch_in_memory(first, rest, stop_on_flush) {
+            Ok(batch) => batch,
+            Err(error) => {
+                if let StoreState::Persistent(store) = &self.store {
+                    assert_eq!(
+                        self.utxo.next_out_num(),
+                        lock_header_store(store).staged_next_out_num()
+                    );
+                }
+                return Err(error);
+            }
+        };
+        let connected_rest_len = rest_connected.len();
+        let connected_blocks = 1 + connected_rest_len;
         for tx_count in tx_counts {
             self.push_connected_tx_count(tx_count);
         }
