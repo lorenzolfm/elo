@@ -6,7 +6,7 @@ use parity::*;
 type Events = std::collections::BTreeMap<String, (String, std::collections::BTreeSet<String>)>;
 
 fn extract_cli_synopsis(reference: &str) -> Result<String, String> {
-    let cli = reference_section(reference, "CLI");
+    let cli = markdown_section(reference, "CLI");
     let mut in_sh = false;
     for line in cli.lines() {
         let trimmed = line.trim();
@@ -163,18 +163,18 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
     families
 }
 
-fn reference_section<'a>(reference: &'a str, heading: &str) -> &'a str {
+fn markdown_section<'a>(markdown: &'a str, heading: &str) -> &'a str {
     assert!(!heading.is_empty());
     assert!(!heading.contains('\n'));
     let marker = format!("\n## {heading}\n");
-    let start = reference
+    let start = markdown
         .find(&marker)
         .map(|index| index + marker.len())
-        .unwrap_or_else(|| panic!("missing section '## {heading}' in docs/reference.md"));
-    let rest = &reference[start..];
+        .unwrap_or_else(|| panic!("missing section '## {heading}'"));
+    let rest = &markdown[start..];
     assert!(
         rest.find(&marker).is_none(),
-        "duplicate section '## {heading}' in docs/reference.md"
+        "duplicate section '## {heading}'"
     );
     match rest.find("\n## ") {
         Some(end) => &rest[..end],
@@ -352,6 +352,26 @@ fn check_readme_parity(
             return Err(format!("README.md does not mention '{source_path}'"));
         }
     }
+    check_linux_notices(readme, reference, lib_rs)
+}
+
+fn check_linux_notices(readme: &str, reference: &str, lib_rs: &str) -> Result<(), String> {
+    if !builds_only_on_linux(lib_rs) {
+        return Ok(());
+    }
+    for (path, markdown, heading) in [
+        ("README.md", readme, "Quickstart"),
+        ("docs/reference.md", reference, "Build"),
+    ] {
+        let (before_commands, _) = markdown_section(markdown, heading)
+            .split_once("```")
+            .ok_or_else(|| format!("{path} '## {heading}' has no commands"))?;
+        if !before_commands.contains("Linux") {
+            return Err(format!(
+                "{path} '## {heading}' does not mention Linux before its first command"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -373,8 +393,8 @@ fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), St
     }
 
     let mut reference_flags = extract_long_flags(&synopsis);
-    let cli = reference_section(reference, "CLI");
-    let signals = reference_section(reference, "Signals and exit codes");
+    let cli = markdown_section(reference, "CLI");
+    let signals = markdown_section(reference, "Signals and exit codes");
     for meta_flag in ["--help", "--version"] {
         if signals.contains(&format!("`{meta_flag}`")) {
             reference_flags.insert(meta_flag.to_owned());
@@ -453,7 +473,7 @@ fn extract_config_keys(config_rs: &str) -> Result<std::collections::BTreeSet<Str
 fn extract_reference_config_keys(
     reference: &str,
 ) -> Result<std::collections::BTreeSet<String>, String> {
-    let config = reference_section(reference, "Configuration");
+    let config = markdown_section(reference, "Configuration");
     let marker = "Supported TOML keys match the";
     let start = config.find(marker).ok_or_else(|| {
         "docs/reference.md Configuration section missing supported TOML keys list".to_owned()
@@ -534,7 +554,7 @@ fn check_config_parity(
             "docs/reference.md config keys {reference_keys:?} differ from src/config.rs keys {code_keys:?}"
         ));
     }
-    let configuration = reference_section(reference, "Configuration");
+    let configuration = markdown_section(reference, "Configuration");
     for reset in RESET_SETTINGS {
         if !help.contains(reset) {
             return Err(format!("elo --help does not document '{reset}'"));
@@ -648,7 +668,7 @@ fn extract_reference_log_fields(cell: &str) -> std::collections::BTreeSet<String
 }
 
 fn parse_reference_log_table(reference: &str) -> Result<Events, String> {
-    let section = reference_section(reference, "Log");
+    let section = markdown_section(reference, "Log");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
         return Err("missing Log table in docs/reference.md".to_owned());
@@ -881,7 +901,7 @@ fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
 }
 
 fn parse_reference_metrics_table(reference: &str) -> Result<Vec<(String, String)>, String> {
-    let section = reference_section(reference, "Metrics");
+    let section = markdown_section(reference, "Metrics");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
         return Err("missing Metrics table in docs/reference.md".to_owned());
@@ -1079,7 +1099,7 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
 }
 
 fn parse_reference_rpc_table(reference: &str) -> Result<Vec<RpcRow>, String> {
-    let section = reference_section(reference, "RPC");
+    let section = markdown_section(reference, "RPC");
     let rows = parse_table_rows(section);
     if rows.is_empty() {
         return Err("missing RPC table in docs/reference.md".to_owned());
@@ -1122,7 +1142,7 @@ fn parse_reference_rpc_table(reference: &str) -> Result<Vec<RpcRow>, String> {
 }
 
 fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
-    let section = reference_section(reference, "RPC");
+    let section = markdown_section(reference, "RPC");
     for required in [
         "POST /",
         "__cookie__:<hex>",
@@ -1157,6 +1177,28 @@ fn readme_links_and_claims_match_repo() {
     let lib_rs = manifest_file("src/lib.rs");
     let chainparams_rs = manifest_file("src/chainparams.rs");
     check_readme_parity(&readme, &reference, &cargo_toml, &lib_rs, &chainparams_rs).unwrap();
+}
+
+#[test]
+fn linux_notice_checks_detect_drift() {
+    let readme = manifest_file("README.md");
+    let reference = manifest_file("docs/reference.md");
+    let lib_rs = manifest_file("src/lib.rs");
+    check_linux_notices(&readme, &reference, &lib_rs).unwrap();
+
+    let silent_readme = readme.replace("Linux", "a computer");
+    assert!(check_linux_notices(&silent_readme, &reference, &lib_rs).is_err());
+    let silent_reference = reference.replace("Linux", "a computer");
+    assert!(check_linux_notices(&readme, &silent_reference, &lib_rs).is_err());
+
+    let late_notice =
+        silent_reference.replacen("\n## Image\n", "\nThis needs Linux.\n\n## Image\n", 1);
+    assert_ne!(late_notice, silent_reference);
+    assert!(check_linux_notices(&readme, &late_notice, &lib_rs).is_err());
+
+    let portable = lib_rs.replacen("target_os = \"linux\"", "unix", 1);
+    assert_ne!(portable, lib_rs);
+    check_linux_notices(&silent_readme, &silent_reference, &portable).unwrap();
 }
 
 #[test]

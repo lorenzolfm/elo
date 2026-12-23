@@ -419,6 +419,31 @@ fn check_quickstart_and_reference_links(
     Ok(())
 }
 
+fn check_linux_notices(html: &str, lib_rs: &str) -> Result<(), String> {
+    if !builds_only_on_linux(lib_rs) {
+        return Ok(());
+    }
+    if html.contains("for your platform") {
+        return Err("site/index.html offers a build 'for your platform'".to_owned());
+    }
+    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
+    for chunk in install.split("<div class=\"command\">").skip(1) {
+        let (command, _) = chunk.split_once("</div>").ok_or("unclosed .command")?;
+        let (_, code_text) = extract_tag_inner(command, "<code", "</code>")?
+            .split_once('>')
+            .ok_or("unclosed <code> tag")?;
+        let builds = code_text
+            .lines()
+            .any(|line| matches!(line.split_ascii_whitespace().next(), Some("nix" | "cargo")));
+        if builds && !command.contains("Linux") {
+            return Err(format!(
+                "site/index.html does not mention Linux next to the build commands '{code_text}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let pattern = format!("{name}=\"");
     let mut rest = tag;
@@ -766,6 +791,7 @@ fn site_quickstart_and_reference_links_valid() {
     let main_rs = manifest_file("src/main.rs");
     let chainparams_rs = manifest_file("src/chainparams.rs");
     check_quickstart_and_reference_links(&html, &main_rs, &chainparams_rs).unwrap();
+    check_linux_notices(&html, &manifest_file("src/lib.rs")).unwrap();
 }
 
 #[test]
@@ -1002,6 +1028,25 @@ fn site_quickstart_checks_detect_drift() {
         check_quickstart_and_reference_links(&missing_reference, &main_rs, &chainparams_rs)
             .is_err()
     );
+}
+
+#[test]
+fn site_linux_notice_checks_detect_drift() {
+    let html = manifest_file("site/index.html");
+    let lib_rs = manifest_file("src/lib.rs");
+    let silent = html.replace("Linux", "a computer");
+    assert!(check_linux_notices(&silent, &lib_rs).is_err());
+    let cargo = mutated(&silent, "\nnix build\n", "\ncargo build --release\n");
+    assert!(check_linux_notices(&cargo, &lib_rs).is_err());
+    let any_platform = mutated(
+        &html,
+        "</main>",
+        "<p>Run the CI checks for your platform.</p></main>",
+    );
+    assert!(check_linux_notices(&any_platform, &lib_rs).is_err());
+
+    let portable = mutated(&lib_rs, "target_os = \"linux\"", "unix");
+    check_linux_notices(&silent, &portable).unwrap();
 }
 
 #[test]

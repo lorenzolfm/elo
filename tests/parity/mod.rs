@@ -4,6 +4,10 @@ pub(super) fn manifest_file(relative: &str) -> String {
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
+pub(super) fn builds_only_on_linux(lib_rs: &str) -> bool {
+    lib_rs.contains("#[cfg(not(target_os = \"linux\"))]\ncompile_error!(")
+}
+
 pub(super) fn extract_direct_dependencies(cargo_toml: &str) -> std::collections::BTreeSet<String> {
     let mut deps = std::collections::BTreeSet::new();
     let mut in_dependencies = false;
