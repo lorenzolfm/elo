@@ -999,7 +999,7 @@ fn site_fuzz_schedule_checks_detect_drift() {
         "Their saved inputs run again on every pull request.",
         "Their saved inputs run again on every push to main. Every PR runs them too.",
         "Their saved inputs run again on every push to main and in <code>nix flake check</code>.",
-        "Their saved inputs run again on every push to main. On x86_64 Linux, <code>nix flake check</code> also replays the fuzz corpus.",
+        "On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.",
     ] {
         let stale = mutated(&html, claim, to);
         let error = check_fuzz_schedule_parity(&stale, &flake_nix, &ci_toml).unwrap_err();
