@@ -205,10 +205,14 @@ enum ChainCommand {
         height: usize,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::FilterReadPlan>>,
     },
-    UtxoStats {
+    UtxoScan {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reply: tokio::sync::oneshot::Sender<
-            Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>,
+            Result<crate::utxo::UtxoScan, crate::chain::ReadUtxoError>,
         >,
+    },
+    ForestVersion {
+        reply: tokio::sync::oneshot::Sender<Option<crate::utxo_forest::ForestVersion>>,
     },
     TxposHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
@@ -387,6 +391,17 @@ enum ChainCommand {
 
 const INDEX_READ_ATTEMPTS_MAX: usize = 2;
 
+const UTXO_SCAN_ATTEMPTS_MAX: usize = 2;
+
+#[derive(Debug, Default)]
+struct StopOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum IndexReadAttempt<T, E> {
     Settled(Result<T, E>),
@@ -426,6 +441,7 @@ async fn spawn_index_read<T: Send + 'static>(
 pub struct ChainHandle {
     pub(crate) peers: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) indexes: std::sync::Arc<tokio::sync::Mutex<()>>,
+    utxo_scans: std::sync::Arc<tokio::sync::Mutex<()>>,
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
@@ -497,6 +513,7 @@ impl ChainOwner {
             announcements,
             peers: Default::default(),
             indexes: Default::default(),
+            utxo_scans: Default::default(),
         };
         (Self { tx, join }, handle)
     }
@@ -770,11 +787,61 @@ impl ChainHandle {
         .await
     }
 
-    pub async fn utxo_stats(
+    pub(crate) async fn utxo_stats(
         &self,
-    ) -> Result<Result<crate::utxo::UtxoSetStats, crate::storage::StorageError>, ChainCallError>
+        hash: crate::utxo::UtxoSetHash,
+    ) -> Result<Result<crate::utxo::UtxoSetStats, crate::chain::ReadUtxoError>, ChainCallError>
     {
-        self.call(|reply| ChainCommand::UtxoStats { reply }).await
+        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        let slot = std::sync::Arc::new(slot);
+        let stop = StopOnDrop::default();
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            let scan = self
+                .call(|reply| ChainCommand::UtxoScan {
+                    stop: std::sync::Arc::clone(&stop.0),
+                    reply,
+                })
+                .await?;
+            let scan = match scan {
+                Ok(scan) => scan,
+                Err(error) => return Ok(Err(error)),
+            };
+            let version = scan.version();
+            let slot = std::sync::Arc::clone(&slot);
+            let scanned = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                scan.run(hash)
+            })
+            .await;
+            let error = match scanned {
+                Ok(Ok(stats)) => return Ok(Ok(stats)),
+                Ok(Err(error)) => error,
+                Err(_) => return Ok(Err(crate::chain::ReadUtxoError::ScanTaskFailed)),
+            };
+            let current = self
+                .call(|reply| ChainCommand::ForestVersion { reply })
+                .await?;
+            if version == current {
+                return Ok(Err(error.into()));
+            }
+        }
+        Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
+    }
+
+    pub(crate) async fn unspent_output(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        view: crate::mempool_desk::CoinView,
+    ) -> Result<
+        Result<Option<crate::mempool_desk::UnspentOutput>, crate::chain::ReadUtxoError>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Unspent {
+            outpoint,
+            view,
+            reply,
+        })
+        .await
     }
 
     pub async fn txpos_height(&self) -> Result<Option<usize>, ChainCallError> {
@@ -1495,8 +1562,11 @@ fn owner_loop(
             ChainCommand::BlockFilterReadPlan { height, reply } => {
                 let _ = reply.send(inner.filter_read_plan_by_height(height));
             }
-            ChainCommand::UtxoStats { reply } => {
-                let _ = reply.send(inner.utxo_stats());
+            ChainCommand::UtxoScan { stop, reply } => {
+                let _ = reply.send(inner.utxo_scan(&stop));
+            }
+            ChainCommand::ForestVersion { reply } => {
+                let _ = reply.send(inner.forest_version());
             }
             ChainCommand::TxposHeight { reply } => {
                 let height = inner.txpos_height();

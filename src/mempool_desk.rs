@@ -8,6 +8,21 @@ pub(crate) type Tests = Vec<Result<crate::mempool_accept::Tested, crate::mempool
 
 const ANNOUNCEMENTS_MAX: usize = 4_096;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoinView {
+    Chain,
+    ChainAndMempool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnspentOutput {
+    pub(crate) best_block: Hash,
+    pub(crate) confirmations: usize,
+    pub(crate) value: crate::transaction::Amount,
+    pub(crate) script_pubkey: Vec<u8>,
+    pub(crate) is_coinbase: bool,
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -59,6 +74,11 @@ pub(crate) enum MempoolCommand {
     },
     AnnounceUnbroadcast {
         reply: Reply<()>,
+    },
+    Unspent {
+        outpoint: crate::transaction::NonNullOutPoint,
+        view: CoinView,
+        reply: Reply<Result<Option<UnspentOutput>, crate::chain::ReadUtxoError>>,
     },
 }
 
@@ -204,7 +224,56 @@ impl MempoolDesk {
                 }
                 let _ = reply.send(());
             }
+            MempoolCommand::Unspent {
+                outpoint,
+                view,
+                reply,
+            } => {
+                let _ = reply.send(self.unspent(outpoint, view, chain));
+            }
         }
+    }
+
+    fn unspent(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        view: CoinView,
+        chain: &crate::chain::ChainInner,
+    ) -> Result<Option<UnspentOutput>, crate::chain::ReadUtxoError> {
+        let best_height = chain.connected_height();
+        let best_block = chain.header_hash_at(best_height);
+        if view == CoinView::ChainAndMempool {
+            let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
+            if self.mempool.is_spent(outpoint) {
+                return Ok(None);
+            }
+            if let Some(entry) = self.mempool.get(txid) {
+                let outputs = entry.transaction.checked().outputs();
+                let output = usize::try_from(vout)
+                    .ok()
+                    .and_then(|vout| outputs.iter().nth(vout));
+                return Ok(output.map(|output| UnspentOutput {
+                    best_block,
+                    confirmations: 0,
+                    value: output.value(),
+                    script_pubkey: output.script_pubkey().to_vec(),
+                    is_coinbase: false,
+                }));
+            }
+        }
+        let Some(coin) = chain.unspent_coin(outpoint)? else {
+            return Ok(None);
+        };
+        const { assert!(u32::BITS <= usize::BITS) };
+        let coin_height = coin.height().get() as usize;
+        assert!(coin_height <= best_height);
+        Ok(Some(UnspentOutput {
+            best_block,
+            confirmations: best_height - coin_height + 1,
+            value: coin.value(),
+            script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+            is_coinbase: coin.is_coinbase(),
+        }))
     }
 
     fn entries(&mut self) -> Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error> {

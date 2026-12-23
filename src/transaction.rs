@@ -301,6 +301,20 @@ pub(crate) enum CheckedOutput {
 }
 
 impl CheckedOutput {
+    pub(crate) fn value(&self) -> Amount {
+        match self {
+            CheckedOutput::Spendable(output) => output.value(),
+            CheckedOutput::Unspendable(output) => output.value,
+        }
+    }
+
+    pub(crate) fn script_pubkey(&self) -> &[u8] {
+        match self {
+            CheckedOutput::Spendable(output) => output.script_pubkey().as_slice(),
+            CheckedOutput::Unspendable(output) => output.script_pubkey.as_slice(),
+        }
+    }
+
     pub(crate) fn hash_into(&self, engine: &mut impl bitcoin_hashes::HashEngine) {
         match self {
             CheckedOutput::Spendable(output) => {

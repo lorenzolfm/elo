@@ -1430,11 +1430,7 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
     let expected_height = usize::try_from(u64_field(&info, "height")).unwrap();
     assert_eq!(expected_height, 120);
     let expected_bestblock = string_field(&info, "bestblock").to_string();
-    let expected_transactions = u64_field(&info, "transactions");
     let expected_txouts = u64_field(&info, "txouts");
-    let expected_bogosize = u64_field(&info, "bogosize");
-    let expected_hash_serialized_3 = string_field(&info, "hash_serialized_3").to_string();
-    let expected_total_sats = btc_field_to_satoshis(&info, "total_amount");
 
     {
         let mut elo = Elo::start_with(&[
@@ -1442,6 +1438,8 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             datadir_arg,
             "--nursery-bytes",
             "2048",
+            "--rpc",
+            "127.0.0.1:0",
             "--metrics",
             "127.0.0.1:0",
             "--peer",
@@ -1454,6 +1452,7 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             .unwrap()
             .parse()
             .unwrap();
+        let elo_port = rpc_address(&elo).port();
         let _ = elo.tip_at(
             bitcoind.peer,
             u32::try_from(expected_height).unwrap(),
@@ -1488,47 +1487,41 @@ fn sigkill_mid_sync_recovers_and_utxo_set_matches_bitcoind_gettxoutsetinfo() {
             metric_value(&metrics, "elo_utxo_compaction_bytes_total") > 0,
             "{metrics}"
         );
+        for args in [
+            &["gettxoutsetinfo"] as &[&str],
+            &["gettxoutsetinfo", "hash_serialized_3"],
+            &["gettxoutsetinfo", "none"],
+        ] {
+            let output = cli_command(
+                &[
+                    "-regtest",
+                    &format!("-datadir={datadir_arg}"),
+                    &format!("-rpcport={elo_port}"),
+                ],
+                args,
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                without_disk_size(&bitcoind.cli(args)),
+                "{args:?}"
+            );
+        }
         elo.process.signal("TERM");
         assert_eq!(elo.process.exit_code(), Some(0));
     }
+}
 
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let regtest_dir = datadir.0.join("regtest");
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let stats = runtime.block_on(async {
-        let (owner, chain) = elo::chain::ChainOwner::open_with_nursery_bytes(
-            elo::chainparams::Network::Regtest,
-            regtest_dir,
-            now,
-            elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
-            elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-        let stats = chain.utxo_stats().await.unwrap().unwrap();
-        drop(chain);
-        owner.shutdown_without_flush().await.unwrap();
-        stats
-    });
-    assert_eq!(stats.height(), expected_height);
-    assert_eq!(hash_hex(stats.best_block()), expected_bestblock);
-    assert_eq!(stats.transactions(), expected_transactions);
-    assert_eq!(stats.txouts(), expected_txouts);
-    assert_eq!(stats.bogosize(), expected_bogosize);
-    assert_eq!(
-        stats.total_amount(),
-        i64::try_from(expected_total_sats).unwrap()
-    );
-    assert_eq!(
-        hash_hex(stats.hash_serialized_3()),
-        expected_hash_serialized_3
-    );
+fn rpc_address(elo: &Elo) -> std::net::SocketAddr {
+    let event = elo.event("rpc", SYNC_TIMEOUT);
+    let fields = event.strip_prefix("level=info event=rpc address=").unwrap();
+    fields.split_once(' ').unwrap().0.parse().unwrap()
+}
+
+fn without_disk_size(text: &str) -> String {
+    let (fields, _) = text.split_once(",\n  \"disk_size\": ").unwrap();
+    format!("{fields}\n}}\n")
 }
 
 #[test]
@@ -1794,7 +1787,7 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
         )
         .await
         .unwrap();
-        let height = persisted.utxo_stats().await.unwrap().unwrap().height();
+        let height = persisted.snapshot().block_count();
         drop(persisted);
         owner.shutdown_without_flush().await.unwrap();
         height
@@ -5229,27 +5222,6 @@ fn u64_field(object: &str, field: &str) -> u64 {
     rest[..end].parse().unwrap()
 }
 
-fn btc_field_to_satoshis(object: &str, field: &str) -> u64 {
-    let key = format!("\"{field}\": ");
-    let (_, rest) = object.split_once(&key).unwrap();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(rest.len());
-    let token = &rest[..end];
-    match token.split_once('.') {
-        Some((whole, frac)) => {
-            assert!(frac.len() <= 8, "unexpected precision in {token}");
-            let whole_sats = whole.parse::<u64>().unwrap() * 100_000_000;
-            let mut padded = frac.to_string();
-            while padded.len() < 8 {
-                padded.push('0');
-            }
-            whole_sats + padded.parse::<u64>().unwrap()
-        }
-        None => token.parse::<u64>().unwrap() * 100_000_000,
-    }
-}
-
 fn block_event_height(line: &str) -> Option<u32> {
     line.split(' ')
         .find_map(|part| part.strip_prefix("height="))
@@ -5264,14 +5236,6 @@ fn metric_value(metrics: &str, name: &str) -> u64 {
         .unwrap()
         .parse()
         .unwrap()
-}
-
-fn hash_hex(hash: bitcoin_hashes::sha256d::Hash) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in hash.as_byte_array().iter().rev() {
-        std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}")).unwrap();
-    }
-    out
 }
 
 #[test]
@@ -6733,17 +6697,10 @@ impl RelayPair {
             &bitcoind.peer.to_string(),
             "regtest",
         ]);
-        let event = elo.event("rpc", SYNC_TIMEOUT);
-        let address = event
-            .strip_prefix("level=info event=rpc address=")
-            .unwrap()
-            .split_once(' ')
-            .unwrap()
-            .0;
-        let address: std::net::SocketAddr = address.parse().unwrap();
+        let elo_port = rpc_address(&elo).port();
         let pair = Self {
             elo,
-            elo_port: address.port(),
+            elo_port,
             elo_datadir,
             bitcoind,
             coins,
@@ -7001,6 +6958,147 @@ fn transaction_with_the_largest_standard_weight_relays_to_bitcoind() {
     let entry = pair.elo_cli(&["getmempoolentry", txid.trim_end()]);
     let weight = u64_field(&entry, "weight");
     assert!((399_900..=400_000).contains(&weight), "{weight}");
+}
+
+#[test]
+fn utxo_queries_match_bitcoind_on_a_running_node() {
+    const KEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let pair = RelayPair::start(4);
+    let assert_output = |args: &[&str]| {
+        let expected = pair.bitcoind.cli(args);
+        assert_eq!(pair.elo_cli(args), expected, "{args:?}");
+        expected
+    };
+    let assert_set = || {
+        for args in [
+            &["gettxoutsetinfo"] as &[&str],
+            &["gettxoutsetinfo", "none"],
+            &["-named", "gettxoutsetinfo", "hash_type=hash_serialized_3"],
+        ] {
+            let expected = without_disk_size(&pair.bitcoind.cli(args));
+            assert_eq!(pair.elo_cli(args), expected, "{args:?}");
+        }
+    };
+    assert_set();
+
+    let bytes_20 = "ab".repeat(20);
+    let scripts = [
+        format!("76a914{bytes_20}88ac"),
+        format!("a914{bytes_20}87"),
+        format!("0014{bytes_20}"),
+        format!("0020{}", "cd".repeat(32)),
+        format!("5120{KEY}"),
+        format!("2102{KEY}ac"),
+        format!("512102{KEY}51ae"),
+        String::from("51024e73"),
+        String::from("7551"),
+        String::new(),
+        String::from("6a04656c6f21"),
+    ];
+    let coinbase = bytes_to_display_hex(&pair.coins[0].txid_little_endian);
+    let zoo_hex = {
+        let (hex, _) = build_raw_tx(
+            &[pair.coins[0]],
+            &[(1, OutputKind::Spendable(SpendableKind::P2wsh))],
+        );
+        let output = outputs_hex(
+            &[String::from(
+                &WITNESS_OP_TRUE["raw(".len()..WITNESS_OP_TRUE.len() - 1],
+            )],
+            1,
+        );
+        assert_eq!(hex.matches(&output).count(), 1);
+        hex.replace(&output, &outputs_hex(&scripts, 123_456_789))
+    };
+    let decoded = pair.bitcoind.cli(&["decoderawtransaction", &zoo_hex]);
+    let zoo = String::from(string_field(&decoded, "txid"));
+    assert!(assert_output(&["gettxout", &coinbase, "0"]).contains("\"coinbase\": true"));
+    pair.generate_block(&[&zoo_hex]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    for (index, script) in scripts.iter().enumerate() {
+        let output = assert_output(&["gettxout", &zoo, &index.to_string()]);
+        assert_eq!(output.is_empty(), script.starts_with("6a"), "{script}");
+    }
+    assert_eq!(assert_output(&["gettxout", &coinbase, "0"]), "");
+    assert_eq!(assert_output(&["gettxout", &zoo, "11"]), "");
+    assert_eq!(assert_output(&["gettxout", &zoo, "4294967295"]), "");
+    assert_eq!(assert_output(&["gettxout", &"00".repeat(32), "0"]), "");
+    assert_eq!(
+        assert_output(&["gettxout", &"00".repeat(32), "4294967295"]),
+        ""
+    );
+    assert_set();
+
+    let outputs = [
+        (100_000_000, OutputKind::Spendable(SpendableKind::P2wsh)),
+        (0, OutputKind::OpReturn),
+    ];
+    let (parent_hex, parent) = build_raw_tx(&[pair.coins[1]], &outputs);
+    let parent_coin = SpendableCoin {
+        txid_little_endian: parent,
+        vout: 0,
+        value: 100_000_000,
+        kind: SpendableKind::P2wsh,
+    };
+    let parent = bytes_to_display_hex(&parent);
+    let spent = bytes_to_display_hex(&pair.coins[1].txid_little_endian);
+    pair.elo_cli(&["sendrawtransaction", &parent_hex, "0"]);
+    pair.wait_for_txids(&[&parent]);
+    for vout in ["0", "1"] {
+        let output = assert_output(&["gettxout", &parent, vout]);
+        assert!(output.contains("\"confirmations\": 0,"), "{output}");
+    }
+    assert_eq!(assert_output(&["gettxout", &parent, "2"]), "");
+    assert_eq!(assert_output(&["gettxout", &parent, "0", "false"]), "");
+    assert_eq!(assert_output(&["gettxout", &spent, "0"]), "");
+    assert_ne!(assert_output(&["gettxout", &spent, "0", "false"]), "");
+    assert_ne!(
+        assert_output(&[
+            "-named",
+            "gettxout",
+            &format!("txid={spent}"),
+            "n=0",
+            "include_mempool=false",
+        ]),
+        ""
+    );
+    let (child_hex, child, _) = pair.spend(&[parent_coin], 1_000);
+    pair.elo_cli(&["sendrawtransaction", &child_hex]);
+    pair.wait_for_txids(&[&parent, &child]);
+    assert_eq!(assert_output(&["gettxout", &parent, "0"]), "");
+    assert_ne!(assert_output(&["gettxout", &child, "0"]), "");
+    assert_set();
+
+    pair.generate_block(&[&parent, &child]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    assert_eq!(assert_output(&["gettxout", &parent, "1"]), "");
+    assert_ne!(assert_output(&["gettxout", &child, "0"]), "");
+    assert_eq!(assert_output(&["gettxout", &spent, "0", "false"]), "");
+    assert_set();
+
+    for args in [
+        &["gettxout", &parent, "-1"] as &[&str],
+        &["gettxout", &parent, "4294967296"],
+        &["gettxoutsetinfo", "sha256"],
+        &["gettxoutsetinfo", "hash_serialized_3", "5"],
+    ] {
+        pair.assert_same(args);
+    }
+    let error_code = |output: std::process::Output| {
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        String::from(stderr.lines().next().unwrap())
+    };
+    for (args, code) in [
+        (&["gettxout", "00", "0"] as &[&str], "error code: -8"),
+        (&["gettxout", &"zz".repeat(32), "0"], "error code: -8"),
+        (&["gettxout", &parent, "\"0\""], "error code: -3"),
+        (&["gettxout", &parent, "0", "1"], "error code: -3"),
+    ] {
+        assert_eq!(error_code(pair.elo_rpc(args)), code, "{args:?}");
+        assert_eq!(error_code(pair.bitcoind.rpc(args)), code, "{args:?}");
+    }
+    let muhash = pair.elo_rpc(&["gettxoutsetinfo", "muhash"]);
+    assert_eq!(error_code(muhash), "error code: -8");
 }
 
 #[test]

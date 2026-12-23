@@ -164,10 +164,163 @@ pub struct UtxoSetStats {
     txouts: u64,
     bogosize: u64,
     total_amount: i64,
-    hash_serialized_3: bitcoin_hashes::sha256d::Hash,
+    hash_serialized_3: Option<bitcoin_hashes::sha256d::Hash>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UtxoSetHash {
+    None,
+    Serialized3,
+}
+
+#[derive(Debug)]
+struct UtxoSetTally {
+    engine: Option<bitcoin_hashes::sha256d::HashEngine>,
+    prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
+    transactions: u64,
+    txouts: u64,
+    bogosize: u64,
+    total_amount: i64,
+    buf: Vec<u8>,
+}
+
+impl UtxoSetTally {
+    fn new(hash: UtxoSetHash) -> UtxoSetTally {
+        UtxoSetTally {
+            engine: match hash {
+                UtxoSetHash::None => None,
+                UtxoSetHash::Serialized3 => Some(bitcoin_hashes::sha256d::Hash::engine()),
+            },
+            prev_txid: None,
+            transactions: 0,
+            txouts: 0,
+            bogosize: 0,
+            total_amount: 0,
+            buf: Vec::with_capacity(64 + crate::script::SCRIPT_SIZE_MAX),
+        }
+    }
+
+    fn visit(
+        &mut self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        coin: &crate::utxo_forest::ForestCoin,
+    ) {
+        let raw = outpoint.outpoint();
+        if self.prev_txid != Some(raw.txid) {
+            self.prev_txid = Some(raw.txid);
+            self.transactions = self.transactions.saturating_add(1);
+        }
+        self.txouts = self.txouts.saturating_add(1);
+        self.total_amount = self
+            .total_amount
+            .checked_add(coin.value().satoshis())
+            .expect("utxo set total amount fits in i64");
+        let script_len = coin.script_pubkey().as_slice().len();
+        const { assert!(usize::BITS <= u64::BITS) };
+        self.bogosize = self.bogosize.saturating_add(50 + script_len as u64);
+        let coin_height = coin.height().get();
+        assert!(coin_height <= COIN_HEIGHT_MAX);
+        let Some(engine) = &mut self.engine else {
+            return;
+        };
+        self.buf.clear();
+        raw.encode(&mut self.buf);
+        let height_code = (coin_height << 1) + u32::from(coin.is_coinbase());
+        height_code.encode(&mut self.buf);
+        coin.output().encode(&mut self.buf);
+        bitcoin_hashes::HashEngine::input(engine, &self.buf);
+    }
+}
+
+#[derive(Debug)]
+struct StoppableReader {
+    reader: std::sync::Arc<dyn crate::storage::SectorReader>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StoppableReader {
+    fn check(&self) -> Result<(), crate::storage::StorageError> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::storage::StorageError::from_io(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Read,
+                &std::io::ErrorKind::Interrupted.into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::storage::SectorReader for StoppableReader {
+    fn read_sectors(
+        &self,
+        start_sector: u64,
+        out: &mut [crate::storage::Sector],
+    ) -> Result<(), crate::storage::StorageError> {
+        self.check()?;
+        self.reader.read_sectors(start_sector, out)
+    }
+
+    fn read_aligned_bytes(
+        &self,
+        start_sector: u64,
+        out: crate::storage::AlignedReadBuffer<'_>,
+    ) -> Result<(), crate::storage::StorageError> {
+        self.check()?;
+        self.reader.read_aligned_bytes(start_sector, out)
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct UtxoScan {
+    height: usize,
+    best_block: bitcoin_hashes::sha256d::Hash,
+    coins_count: u64,
+    coins: crate::utxo_forest::CoinScan,
+}
+
+impl UtxoScan {
+    pub(crate) fn version(&self) -> Option<crate::utxo_forest::ForestVersion> {
+        self.coins.version()
+    }
+
+    pub(crate) fn run(
+        self,
+        hash: UtxoSetHash,
+    ) -> Result<UtxoSetStats, crate::storage::StorageError> {
+        let mut tally = UtxoSetTally::new(hash);
+        self.coins
+            .for_each_coin(|outpoint, coin| tally.visit(outpoint, coin))
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(UtxoSetStats::new(
+            self.height,
+            self.best_block,
+            self.coins_count,
+            tally,
+        ))
+    }
 }
 
 impl UtxoSetStats {
+    fn new(
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins_count: u64,
+        tally: UtxoSetTally,
+    ) -> UtxoSetStats {
+        assert_eq!(tally.txouts, coins_count);
+        UtxoSetStats {
+            height,
+            best_block,
+            transactions: tally.transactions,
+            txouts: tally.txouts,
+            bogosize: tally.bogosize,
+            total_amount: tally.total_amount,
+            hash_serialized_3: tally.engine.map(bitcoin_hashes::sha256d::Hash::from_engine),
+        }
+    }
+
     pub fn height(&self) -> usize {
         self.height
     }
@@ -192,7 +345,7 @@ impl UtxoSetStats {
         self.total_amount
     }
 
-    pub fn hash_serialized_3(&self) -> bitcoin_hashes::sha256d::Hash {
+    pub fn hash_serialized_3(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
         self.hash_serialized_3
     }
 }
@@ -1194,64 +1347,62 @@ impl UtxoSet {
         self.best_block
     }
 
+    pub(crate) fn scan(
+        &self,
+        reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<UtxoScan, crate::storage::StorageError> {
+        let coins = match &self.backend {
+            CoinBackend::NurseryOnly { nursery, .. } => {
+                crate::utxo_forest::CoinScan::from_nursery_entries(nursery.sorted_entries())
+            }
+            CoinBackend::Forest { forest, .. } => {
+                let reader = reader.map(|reader| {
+                    let stop = std::sync::Arc::clone(stop);
+                    std::sync::Arc::new(StoppableReader { reader, stop })
+                        as std::sync::Arc<dyn crate::storage::SectorReader>
+                });
+                forest
+                    .coin_scan(reader)
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)?
+            }
+        };
+        Ok(UtxoScan {
+            height: self.height,
+            best_block: self.best_block,
+            coins_count: self.coins_count,
+            coins,
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn stats(
         &self,
         storage: Option<&dyn crate::storage::Storage>,
     ) -> Result<UtxoSetStats, crate::storage::StorageError> {
-        let mut engine = bitcoin_hashes::sha256d::Hash::engine();
-        let mut prev_txid: Option<bitcoin_hashes::sha256d::Hash> = None;
-        let mut transactions: u64 = 0;
-        let mut txouts: u64 = 0;
-        let mut bogosize: u64 = 0;
-        let mut total_amount: i64 = 0;
-        let mut buf = Vec::with_capacity(64 + crate::script::SCRIPT_SIZE_MAX);
-        let mut visit = |outpoint: crate::transaction::NonNullOutPoint,
-                         coin: &crate::utxo_forest::ForestCoin| {
-            let raw = outpoint.outpoint();
-            if prev_txid != Some(raw.txid) {
-                prev_txid = Some(raw.txid);
-                transactions = transactions.saturating_add(1);
-            }
-            txouts = txouts.saturating_add(1);
-            total_amount = total_amount
-                .checked_add(coin.value().satoshis())
-                .expect("utxo set total amount fits in i64");
-            let script_len = coin.script_pubkey().as_slice().len();
-            const { assert!(usize::BITS <= u64::BITS) };
-            bogosize = bogosize.saturating_add(50 + script_len as u64);
-            let coin_height = coin.height().get();
-            assert!(coin_height <= COIN_HEIGHT_MAX);
-            buf.clear();
-            raw.encode(&mut buf);
-            let height_code = (coin_height << 1) + u32::from(coin.is_coinbase());
-            height_code.encode(&mut buf);
-            coin.output().encode(&mut buf);
-            bitcoin_hashes::HashEngine::input(&mut engine, &buf);
-        };
+        let mut tally = UtxoSetTally::new(UtxoSetHash::Serialized3);
         match &self.backend {
             CoinBackend::NurseryOnly { nursery, .. } => {
                 for entry in nursery.sorted_entries() {
                     if let crate::utxo_forest::TableValue::Coin(coin) = entry.value() {
-                        visit(entry.outpoint(), coin);
+                        tally.visit(entry.outpoint(), coin);
                     }
                 }
             }
             CoinBackend::Forest { forest, .. } => {
                 forest
-                    .for_each_coin(storage.ok_or_else(missing_storage)?, visit)
+                    .for_each_coin(storage.ok_or_else(missing_storage)?, |outpoint, coin| {
+                        tally.visit(outpoint, coin);
+                    })
                     .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
             }
         }
-        assert_eq!(txouts, self.coins_count);
-        Ok(UtxoSetStats {
-            height: self.height,
-            best_block: self.best_block,
-            transactions,
-            txouts,
-            bogosize,
-            total_amount,
-            hash_serialized_3: bitcoin_hashes::sha256d::Hash::from_engine(engine),
-        })
+        Ok(UtxoSetStats::new(
+            self.height,
+            self.best_block,
+            self.coins_count,
+            tally,
+        ))
     }
 
     #[cfg(any(test, fuzzing))]
@@ -4032,6 +4183,33 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use crate::serialize::Decode;
+
+    #[test]
+    fn a_stoppable_reader_reads_until_the_stop() {
+        use crate::storage::{SectorReader, Storage};
+        let mut sector = crate::storage::Sector::ZERO;
+        sector.as_bytes_mut().fill(7);
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::UtxoGrid;
+        storage.write_sectors(file, 0, &[sector]).unwrap();
+        let reader = super::StoppableReader {
+            reader: storage.sector_reader(file).unwrap(),
+            stop: Default::default(),
+        };
+        let mut out = [crate::storage::Sector::ZERO];
+        reader.read_sectors(0, &mut out).unwrap();
+        assert_eq!(out, [sector]);
+
+        reader
+            .stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut out = [crate::storage::Sector::ZERO];
+        let error = reader.read_sectors(0, &mut out).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(out, [crate::storage::Sector::ZERO]);
+    }
 
     fn nonzero(value: usize) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(value).unwrap()
@@ -7124,7 +7302,7 @@ mod tests {
         expected_bytes.push(0x51);
         assert_eq!(
             stats_1.hash_serialized_3(),
-            bitcoin_hashes::sha256d::Hash::hash(&expected_bytes)
+            Some(bitcoin_hashes::sha256d::Hash::hash(&expected_bytes))
         );
 
         let mut bad_version = undo_1.clone();
