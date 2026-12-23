@@ -48,129 +48,202 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
 const CODE_BLOCKS_MAX: usize = 32;
 const ARIA_LABEL_IDS_MAX: usize = 4;
 
-#[derive(Debug, PartialEq, Eq)]
-struct HeroFacts {
-    direct_deps: usize,
-    unsafe_code: usize,
-    fuzz_targets: usize,
-    networks: usize,
+const NUMBER_WORDS: [&str; 13] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve",
+];
+
+struct Sources {
+    cargo_toml: String,
+    lib_rs: String,
+    fuzz_cargo_toml: String,
+    chainparams_rs: String,
+    p2p_bounds_rs: String,
+    misbehavior_rs: String,
+    logging_rs: String,
+    storage_rs: String,
+    peer_manager_rs: String,
 }
 
-fn parse_hero_facts(html: &str) -> Result<HeroFacts, String> {
-    assert!(!html.is_empty());
-    let dl = extract_tag_inner(
-        html,
-        "<dl class=\"facts\" aria-label=\"Verified repository facts\">",
-        "</dl>",
-    )?;
-    let mut direct_deps = None;
-    let mut unsafe_code = None;
-    let mut fuzz_targets = None;
-    let mut networks = None;
-    for item in dl.split("<div class=\"fact\">").skip(1) {
-        let (fact, _) = item.split_once("</div>").ok_or("unclosed hero fact")?;
-        let label = extract_tag_inner(fact, "<dt>", "</dt>")?.trim();
-        let value = extract_tag_inner(fact, "<dd>", "</dd>")?
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| format!("invalid count for hero fact '{label}'"))?;
-        let slot = match label {
-            "Direct deps" => &mut direct_deps,
-            "Unsafe code" => &mut unsafe_code,
-            "Fuzz targets" => &mut fuzz_targets,
-            "Networks" => &mut networks,
-            other => return Err(format!("unknown hero fact '{other}'")),
-        };
-        if slot.replace(value).is_some() {
-            return Err(format!("duplicate hero fact '{label}'"));
+impl Sources {
+    fn read() -> Self {
+        Self {
+            cargo_toml: manifest_file("Cargo.toml"),
+            lib_rs: manifest_file("src/lib.rs"),
+            fuzz_cargo_toml: manifest_file("fuzz/Cargo.toml"),
+            chainparams_rs: manifest_file("src/chainparams.rs"),
+            p2p_bounds_rs: manifest_file("src/p2p_bounds.rs"),
+            misbehavior_rs: manifest_file("src/misbehavior.rs"),
+            logging_rs: manifest_file("src/logging.rs"),
+            storage_rs: manifest_file("src/storage.rs"),
+            peer_manager_rs: manifest_file("src/peer_manager.rs"),
         }
     }
-    Ok(HeroFacts {
-        direct_deps: direct_deps.ok_or("missing hero fact 'Direct deps'")?,
-        unsafe_code: unsafe_code.ok_or("missing hero fact 'Unsafe code'")?,
-        fuzz_targets: fuzz_targets.ok_or("missing hero fact 'Fuzz targets'")?,
-        networks: networks.ok_or("missing hero fact 'Networks'")?,
+}
+
+fn number_after(source: &str, marker: &str) -> Result<usize, String> {
+    let start = source
+        .find(marker)
+        .ok_or_else(|| format!("missing '{marker}' in source"))?;
+    let rest = source[start + marker.len()..].trim_start();
+    let end = rest
+        .find(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '_' | ' ' | '*'))
+        .unwrap_or(rest.len());
+    rest[..end].split('*').try_fold(1usize, |product, factor| {
+        let factor = factor
+            .trim()
+            .replace('_', "")
+            .parse::<usize>()
+            .map_err(|_| format!("'{marker}' is not followed by a number"))?;
+        product
+            .checked_mul(factor)
+            .ok_or_else(|| format!("'{marker}' overflows"))
     })
 }
 
-fn check_facts_and_claims_parity(
-    html: &str,
-    cargo_toml: &str,
-    lib_rs: &str,
-    fuzz_cargo_toml: &str,
-    chainparams_rs: &str,
-) -> Result<(), String> {
+fn grouped(number: usize) -> String {
+    let digits = number.to_string();
+    let mut text = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            text.push(',');
+        }
+        text.push(digit);
+    }
+    text
+}
+
+fn require(html: &str, phrase: &str) -> Result<(), String> {
+    if html.contains(phrase) {
+        Ok(())
+    } else {
+        Err(format!("site/index.html is missing '{phrase}'"))
+    }
+}
+
+fn check_facts_and_claims_parity(html: &str, sources: &Sources) -> Result<(), String> {
     assert!(!html.is_empty());
-    assert!(!lib_rs.is_empty());
-    let facts = parse_hero_facts(html)?;
-    let deps = extract_direct_dependencies(cargo_toml);
-    let fuzz_count = extract_fuzz_targets(fuzz_cargo_toml).len();
-    let networks = extract_networks(chainparams_rs);
-    if !lib_rs.contains("#![forbid(unsafe_code)]") {
+    let deps = extract_direct_dependencies(&sources.cargo_toml);
+    let listed = extract_tag_inner(html, "<p class=\"crates\">", "</p>")?;
+    let mut crates = std::collections::BTreeSet::new();
+    for entry in listed.split("<code>").skip(1) {
+        let (name, _) = entry.split_once("</code>").ok_or("unclosed crate name")?;
+        if !crates.insert(name.to_owned()) {
+            return Err(format!("site/index.html lists '{name}' twice"));
+        }
+    }
+    if crates != deps {
+        return Err(format!(
+            "site/index.html crates drifted: actual={crates:?}, expected={deps:?}"
+        ));
+    }
+    let count = NUMBER_WORDS
+        .get(deps.len())
+        .ok_or("too many dependencies to write as a word")?;
+    let count = format!("{}{}", count[..1].to_ascii_uppercase(), &count[1..]);
+    require(
+        html,
+        &format!("<h2>{count} dependencies, no unsafe code</h2>"),
+    )?;
+    require(html, &format!("<p>{count} direct crates."))?;
+    if !sources.lib_rs.contains("#![forbid(unsafe_code)]") {
         return Err("src/lib.rs is missing #![forbid(unsafe_code)]".to_owned());
     }
-    if !html.contains("<code>#![forbid(unsafe_code)]</code>") {
-        return Err("site/index.html is missing #![forbid(unsafe_code)]".to_owned());
-    }
 
-    let expected = HeroFacts {
-        direct_deps: deps.len(),
-        unsafe_code: 0,
-        fuzz_targets: fuzz_count,
-        networks: networks.len(),
-    };
-    if facts != expected {
+    let fuzz_count = extract_fuzz_targets(&sources.fuzz_cargo_toml).len();
+    require(html, &format!("<p>{fuzz_count} fuzz targets "))?;
+
+    let listed = extract_tag_inner(html, "Full validation and storage on ", ".")?;
+    let listed: Vec<&str> = listed
+        .split(", ")
+        .flat_map(|part| part.split(" and "))
+        .collect();
+    let networks = extract_networks(&sources.chainparams_rs);
+    if listed.len() != networks.len() || !listed.iter().all(|name| networks.contains(*name)) {
         return Err(format!(
-            "site/index.html hero facts drifted: actual={facts:?}, expected={expected:?}"
+            "site/index.html networks drifted: actual={listed:?}, expected={networks:?}"
         ));
     }
 
-    for dep in &deps {
-        if !html.contains(&format!("<code>{dep}</code>")) {
-            return Err(format!(
-                "site/index.html does not list Cargo.toml direct dependency '{dep}'"
-            ));
-        }
-    }
+    let peers = number_after(&sources.peer_manager_rs, "OUTBOUND_FULL_MAX: usize =")?
+        + number_after(&sources.peer_manager_rs, "BLOCK_RELAY_ONLY_MAX: usize =")?;
+    let peers = NUMBER_WORDS
+        .get(peers)
+        .ok_or("too many peers to write as a word")?;
+    require(
+        html,
+        &format!("By default it talks to {peers} peers at once."),
+    )?;
 
-    for network in &networks {
-        if !html.contains(&format!("<code>{network}</code>")) {
-            return Err(format!(
-                "site/index.html does not list supported network '{network}'"
-            ));
-        }
-    }
+    let sector_kib = number_after(&sources.storage_rs, "SECTOR_SIZE: usize =")? / 1024;
+    require(html, &format!("Checksummed sectors of {sector_kib} KiB,"))?;
 
-    let tigerstyle = extract_tag_inner(html, "<h3>TigerStyle engineering</h3>", "</article>")?;
-    let fuzz_phrase = format!("{fuzz_count} libFuzzer targets");
-    if !tigerstyle.contains(&fuzz_phrase) {
+    let halving = number_after(
+        find_from(
+            &sources.chainparams_rs,
+            "const SUBSIDY_HALVING_INTERVAL_MAINNET",
+        )?,
+        "NonZeroUsize::new(",
+    )?;
+    require(
+        html,
+        &format!("At block {} the reward halves", grouped(halving)),
+    )?;
+    let segwit = number_after(
+        find_block(&sources.chainparams_rs, "fn segwit_height"),
+        "Network::Mainnet =>",
+    )?;
+    require(html, &format!("At {} SegWit arrives", grouped(segwit)))?;
+    let newest = extract_tag_inner(html, "<p class=\"tip\"><span>", "</span>")?
+        .replace(',', "")
+        .parse::<usize>()
+        .map_err(|_| "the newest header is not a number")?;
+    let next = (newest / halving + 1) * halving;
+    require(html, &format!("The next halving is at {}.", grouped(next)))
+}
+
+fn check_limits_parity(html: &str, sources: &Sources) -> Result<(), String> {
+    let mib = 1024 * 1024;
+    let expected = [
+        grouped(number_after(
+            &sources.p2p_bounds_rs,
+            "BLOCK_DOWNLOAD_WINDOW: usize =",
+        )?),
+        grouped(number_after(
+            &sources.p2p_bounds_rs,
+            "BLOCKS_IN_FLIGHT_MAX: usize =",
+        )?),
+        format!(
+            "{} MiB",
+            number_after(
+                &sources.p2p_bounds_rs,
+                "OUT_OF_ORDER_BUFFER_BYTES_MAX: usize =",
+            )? / mib
+        ),
+        grouped(number_after(
+            &sources.misbehavior_rs,
+            "DISCOURAGED_MAX: usize =",
+        )?),
+        format!(
+            "{} KiB",
+            number_after(&sources.logging_rs, "assert!(LINE_LENGTH_MAX <=")? / 1024
+        ),
+    ];
+    let list = extract_tag_inner(html, "<dl class=\"steps\">", "</dl>")?;
+    let mut actual = Vec::new();
+    for entry in list.split("<dt>").skip(1) {
+        let (value, _) = entry.split_once("</dt>").ok_or("unclosed <dt>")?;
+        actual.push(value);
+    }
+    if actual != expected {
         return Err(format!(
-            "site/index.html TigerStyle section is missing '{fuzz_phrase}'"
+            "site/index.html limits drifted: actual={actual:?}, expected={expected:?}"
         ));
     }
-
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for source_path in ["src/sim.rs", "src/grid.rs"] {
-        if !manifest_dir.join(source_path).is_file() {
-            return Err(format!("missing source file '{source_path}'"));
-        }
-        if !html.contains(&format!("<code>{source_path}</code>")) {
-            return Err(format!("site/index.html does not mention '{source_path}'"));
-        }
-    }
-
     Ok(())
 }
 
-fn pipeline_svg(html: &str) -> Result<&str, String> {
-    extract_tag_inner(html, "<svg class=\"pipeline-svg\"", "</svg>")
-}
-
-fn pipeline_description(svg: &str) -> Result<&str, String> {
-    extract_tag_inner(svg, "<desc id=\"pipeline-desc\">", "</desc>")
-}
-
-fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), String> {
+fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!main_rs.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
@@ -180,49 +253,45 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str) -> Result<(), St
         return Err("src/main.rs no longer defaults to Transport::V2FallbackV1".to_owned());
     }
 
-    let svg = pipeline_svg(html)?;
-    if !svg.contains(">P2P v2/v1</text>") {
-        return Err("site/index.html pipeline SVG transport node is not 'P2P v2/v1'".to_owned());
-    }
-    let desc = pipeline_description(svg)?;
-    if !desc.contains("BIP324 v2") || !desc.contains("v1 fallback") {
-        return Err(
-            "site/index.html pipeline SVG <desc> does not describe BIP324 v2 with v1 fallback"
-                .to_owned(),
-        );
-    }
-
-    let opinionated = extract_tag_inner(html, "<h3>Opinionated by design</h3>", "</article>")?;
-    if !opinionated.contains("BIP324 v2") || !opinionated.contains("v1 fallback") {
-        return Err(
-            "site/index.html Opinionated by design card does not describe BIP324 v2 with v1 fallback"
-                .to_owned(),
-        );
-    }
-
-    let working = extract_tag_inner(html, "<h3>Working in the daemon</h3>", "</article>")?;
-    let planned = extract_tag_inner(
-        html,
-        "<h3>Explicitly out of scope for now</h3>",
-        "</article>",
-    )?;
-
-    for feature in ["BIP324 v2", "UTXO Coin Forest", "BIP158", "ASMap"] {
-        if !working.contains(feature) {
+    let built = extract_tag_inner(html, "<h2>What it does</h2>", "</div>")?;
+    let unbuilt = extract_tag_inner(html, "<h2>What it doesn’t do yet</h2>", "</div>")?;
+    require(built, "Encrypted connections")?;
+    let features = [
+        ("Tor", "--onion"),
+        ("block filters", "--blockfilterindex"),
+        ("a transaction index", "--txindex"),
+        ("JSON-RPC", "--rpc"),
+        ("Prometheus metrics", "--metrics"),
+    ];
+    let flags = extract_main_parse_flags(main_rs);
+    for (feature, flag) in features {
+        require(built, feature)?;
+        if !flags.contains(flag) || !help.contains(flag) {
             return Err(format!(
-                "site/index.html Working in the daemon card is missing wired feature '{feature}'"
+                "elo has no '{flag}', but the site lists '{feature}'"
+            ));
+        }
+        if unbuilt.contains(feature) {
+            return Err(format!(
+                "the site lists wired feature '{feature}' as not built"
             ));
         }
     }
-
-    for stale in ["BIP324", "UTXO Coin Forest", "BIP158", "ASMap"] {
-        if planned.contains(stale) {
+    for wired in ["BIP324", "Encrypted", "UTXO Coin Forest", "BIP158", "ASMap"] {
+        if unbuilt.contains(wired) {
             return Err(format!(
-                "site/index.html Not built yet card still lists wired feature '{stale}'"
+                "the site lists wired feature '{wired}' as not built"
             ));
         }
     }
     Ok(())
+}
+
+fn find_from<'a>(source: &'a str, marker: &str) -> Result<&'a str, String> {
+    source
+        .find(marker)
+        .map(|start| &source[start..])
+        .ok_or_else(|| format!("missing '{marker}' in source"))
 }
 
 fn datadir_collides_with_repo_data(path: &str) -> bool {
@@ -259,18 +328,16 @@ fn check_quickstart_and_reference_links(
     let valid_flags = extract_main_parse_flags(main_rs);
     assert!(!valid_flags.is_empty());
     let networks = extract_networks(chainparams_rs);
-    let start_section = extract_tag_inner(
-        html,
-        "<section class=\"section section-alt\" id=\"start\"",
-        "</section>",
-    )?;
+    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
 
     let mut elo_command_count = 0usize;
-    for chunk in start_section.split("<div class=\"code-wrap\"").skip(1) {
-        let (wrap_body, _) = chunk
+    for chunk in install.split("<div class=\"command\">").skip(1) {
+        let (command, _) = chunk
             .split_once("</div>")
-            .ok_or("unclosed .code-wrap in quickstart section")?;
-        let code_text = extract_tag_inner(wrap_body, "<code>", "</code>")?;
+            .ok_or("unclosed .command in quickstart section")?;
+        let (_, code_text) = extract_tag_inner(command, "<code", "</code>")?
+            .split_once('>')
+            .ok_or("unclosed <code> tag in quickstart section")?;
         for line in code_text.lines() {
             let trimmed = line.trim();
             let Some(args) = extract_quickstart_elo_args(trimmed) else {
@@ -465,82 +532,143 @@ fn check_code_blocks_and_links_accessibility(html: &str) -> Result<(), String> {
         }
     }
 
-    let mut copy_labels = std::collections::BTreeSet::new();
+    check_code_blocks(html)?;
+    check_copy_buttons(html)
+}
+
+fn check_code_blocks(html: &str) -> Result<(), String> {
     let mut region_refs = std::collections::BTreeSet::new();
     let mut block_count = 0usize;
-    for chunk in html.split("<div class=\"code-wrap\"").skip(1) {
+    for chunk in html.split("<pre").skip(1) {
         block_count += 1;
-        let open_end = chunk.find('>').ok_or("unclosed .code-wrap opening tag")?;
-        let wrap_tag = &chunk[..open_end];
-        let copy_label = extract_html_attr(wrap_tag, "data-copy-label")
-            .map(str::trim)
-            .filter(|label| !label.is_empty())
-            .ok_or("code-wrap missing non-empty data-copy-label")?;
-        if !copy_labels.insert(copy_label) {
-            return Err(format!("duplicate data-copy-label '{copy_label}'"));
+        let (tag, body) = chunk.split_once('>').ok_or("unclosed <pre> tag")?;
+        if extract_html_attr(tag, "tabindex") != Some("0") {
+            return Err(format!("<pre{tag}> missing tabindex=\"0\""));
         }
-
-        let after_open = &chunk[open_end + 1..];
-        let body_end = after_open
-            .find("</div>")
-            .ok_or("unclosed .code-wrap element")?;
-        let body = &after_open[..body_end];
-        let trimmed_body = body.trim();
-        if !trimmed_body.starts_with("<pre") || !trimmed_body.ends_with("</pre>") {
+        if extract_html_attr(tag, "role") != Some("region") {
+            return Err(format!("<pre{tag}> missing role=\"region\""));
+        }
+        let labelledby = extract_html_attr(tag, "aria-labelledby")
+            .ok_or_else(|| format!("<pre{tag}> missing aria-labelledby"))?;
+        let refs: Vec<&str> = labelledby.split_ascii_whitespace().collect();
+        if refs.is_empty() {
+            return Err(format!("<pre{tag}> has empty aria-labelledby"));
+        }
+        if refs.len() > ARIA_LABEL_IDS_MAX {
             return Err(format!(
-                "code-wrap '{copy_label}' must contain <pre> as its sole direct child"
+                "<pre{tag}> aria-labelledby exceeds bound {ARIA_LABEL_IDS_MAX}"
             ));
         }
-        if body.matches("<pre").count() != 1 {
-            return Err(format!(
-                "code-wrap '{copy_label}' must contain exactly one <pre>"
-            ));
+        if !region_refs.insert(refs) {
+            return Err(format!("<pre> reuses aria-labelledby '{labelledby}'"));
         }
-        let pre_start = body.find("<pre").ok_or("code-wrap missing <pre>")?;
-        let pre_rest = &body[pre_start + 1..];
-        let pre_end = pre_rest.find('>').ok_or("unclosed <pre> tag")?;
-        let pre_tag = &pre_rest[..pre_end];
-        if extract_html_attr(pre_tag, "tabindex") != Some("0") {
-            return Err(format!(
-                "code-wrap '{copy_label}' <pre> missing tabindex=\"0\""
-            ));
+        let (body, _) = body.split_once("</pre>").ok_or("unclosed <pre> element")?;
+        if !body.starts_with("<code") || !body.ends_with("</code>") {
+            return Err(format!("<pre{tag}> must contain only <code>"));
         }
-        if extract_html_attr(pre_tag, "role") != Some("region") {
-            return Err(format!(
-                "code-wrap '{copy_label}' <pre> missing role=\"region\""
-            ));
-        }
-        let labelledby = extract_html_attr(pre_tag, "aria-labelledby")
-            .ok_or_else(|| format!("code-wrap '{copy_label}' <pre> missing aria-labelledby"))?;
-        let normalized_refs: Vec<&str> = labelledby.split_ascii_whitespace().collect();
-        if normalized_refs.is_empty() {
-            return Err(format!(
-                "code-wrap '{copy_label}' <pre> has empty aria-labelledby"
-            ));
-        }
-        if normalized_refs.len() > ARIA_LABEL_IDS_MAX {
-            return Err(format!(
-                "code-wrap '{copy_label}' <pre> aria-labelledby exceeds bound {ARIA_LABEL_IDS_MAX}"
-            ));
-        }
-        if !region_refs.insert(normalized_refs) {
-            return Err(format!(
-                "code-wrap '{copy_label}' <pre> reuses aria-labelledby '{labelledby}'"
-            ));
-        }
-        let code_text = extract_tag_inner(&pre_rest[pre_end + 1..], "<code>", "</code>")?;
+        let (_, code_text) = extract_tag_inner(body, "<code", "</code>")?
+            .split_once('>')
+            .ok_or("unclosed <code> tag")?;
         if code_text.trim().is_empty() {
-            return Err(format!("code-wrap '{copy_label}' has empty <code>"));
+            return Err(format!("<pre{tag}> has empty <code>"));
         }
     }
-
     if block_count == 0 {
-        return Err("site/index.html has no .code-wrap blocks".to_owned());
+        return Err("site/index.html has no <pre> blocks".to_owned());
     }
     if block_count > CODE_BLOCKS_MAX {
         return Err(format!(
-            "site/index.html has {block_count} .code-wrap blocks, exceeding bound {CODE_BLOCKS_MAX}"
+            "site/index.html has {block_count} <pre> blocks, exceeding bound {CODE_BLOCKS_MAX}"
         ));
+    }
+    Ok(())
+}
+
+fn check_copy_buttons(html: &str) -> Result<(), String> {
+    let mut labels = std::collections::BTreeSet::new();
+    for chunk in html.split("<div class=\"command\">").skip(1) {
+        let (command, _) = chunk.split_once("</div>").ok_or("unclosed .command")?;
+        if command.matches("<pre").count() != 1 {
+            return Err("a .command must contain exactly one <pre>".to_owned());
+        }
+        let after_pre = extract_tag_inner(command, "</pre>", "</button>")?;
+        let button = after_pre
+            .trim_start()
+            .strip_prefix("<button")
+            .ok_or("a .command must have its copy button right after its <pre>")?;
+        let (tag, _) = button.split_once('>').ok_or("unclosed <button> tag")?;
+        let (code_tag, _) = extract_tag_inner(command, "<code", "</code>")?
+            .split_once('>')
+            .ok_or("unclosed <code> tag")?;
+        let code_id = extract_html_attr(code_tag, "id").ok_or("a command <code> has no id")?;
+        if extract_html_attr(tag, "data-copy") != Some(code_id) {
+            return Err(format!(
+                "copy button does not copy '{code_id}': <button{tag}>"
+            ));
+        }
+        if extract_html_attr(tag, "type") != Some("button") {
+            return Err(format!(
+                "copy button missing type=\"button\": <button{tag}>"
+            ));
+        }
+        if !tag.split_ascii_whitespace().any(|attr| attr == "hidden") {
+            return Err(format!(
+                "copy button must stay hidden until the script runs: <button{tag}>"
+            ));
+        }
+        let label = extract_html_attr(tag, "aria-label")
+            .map(str::trim)
+            .filter(|label| label.starts_with("Copy "))
+            .ok_or_else(|| format!("copy button has no label: <button{tag}>"))?;
+        if !labels.insert(label) {
+            return Err(format!("duplicate copy button label '{label}'"));
+        }
+    }
+    if labels.is_empty() {
+        return Err("site/index.html has no copy buttons".to_owned());
+    }
+    if labels.len() != html.matches("data-copy=").count() {
+        return Err("site/index.html has a copy button outside a .command".to_owned());
+    }
+    Ok(())
+}
+
+fn check_assets_are_self_hosted(html: &str, css: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!css.is_empty());
+    let mut loaded = Vec::new();
+    for chunk in html.split('<').skip(1) {
+        let (tag, _) = chunk.split_once('>').ok_or("unclosed HTML tag")?;
+        for name in ["src", "srcset", "poster"] {
+            loaded.extend(extract_html_attr(tag, name));
+        }
+        if tag.starts_with("link ") && extract_html_attr(tag, "rel") != Some("canonical") {
+            loaded.push(extract_html_attr(tag, "href").ok_or("<link> without href")?);
+        }
+    }
+    if css.contains("@import") {
+        return Err("site/styles.css imports another stylesheet".to_owned());
+    }
+    for chunk in css.split("url(").skip(1) {
+        let (path, _) = chunk.split_once(')').ok_or("unclosed CSS url()")?;
+        loaded.push(path.trim_matches('"'));
+    }
+    assert!(!loaded.is_empty());
+    for path in loaded {
+        if path.contains(':') || path.starts_with('/') || path.contains("..") {
+            return Err(format!("the site loads '{path}' from outside site/"));
+        }
+    }
+
+    let faces: Vec<&str> = css.split("@font-face").skip(1).collect();
+    if faces.is_empty() {
+        return Err("site/styles.css declares no fonts".to_owned());
+    }
+    for face in faces {
+        let face = find_block(face, "{");
+        if !face.contains("url(\"fonts/") || !face.contains("font-display: swap") {
+            return Err(format!("font is not self-hosted with swap: {face}"));
+        }
     }
     Ok(())
 }
@@ -590,9 +718,10 @@ fn check_code_blocks_wrapping(css: &str) -> Result<(), String> {
     check_css_base_declarations(
         css,
         &[
-            (".code-wrap", "min-width", "0"),
-            (".code-wrap pre", "white-space", "pre-wrap"),
-            (".code-wrap pre", "overflow-wrap", "anywhere"),
+            ("pre", "white-space", "pre-wrap"),
+            ("pre", "overflow-wrap", "anywhere"),
+            (".log", "max-width", "100%"),
+            (".command pre", "max-width", "100%"),
         ],
     )
 }
@@ -601,37 +730,34 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     check_css_base_declarations(
         css,
         &[
-            (".hero h1", "font-size", "clamp(1.75rem, 3.8vw, 3rem)"),
-            (".hero h1", "overflow-wrap", "break-word"),
-            (".btn", "max-width", "100%"),
-            (".btn", "text-align", "center"),
-            (".btn", "overflow-wrap", "anywhere"),
+            ("h2", "font-size", "clamp(33px, min(4.7vw, 8.8vh), 92px)"),
+            ("h2", "overflow-wrap", "break-word"),
+            (".command button", "max-width", "100%"),
+            (".command button", "text-align", "center"),
+            (".command button", "overflow-wrap", "anywhere"),
         ],
     )
+}
+
+fn mutated(source: &str, from: &str, to: &str) -> String {
+    let changed = source.replacen(from, to, 1);
+    assert_ne!(changed, source, "nothing to change for '{from}'");
+    changed
 }
 
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
-    let cargo_toml = manifest_file("Cargo.toml");
-    let lib_rs = manifest_file("src/lib.rs");
-    let fuzz_cargo_toml = manifest_file("fuzz/Cargo.toml");
-    let chainparams_rs = manifest_file("src/chainparams.rs");
-    check_facts_and_claims_parity(
-        &html,
-        &cargo_toml,
-        &lib_rs,
-        &fuzz_cargo_toml,
-        &chainparams_rs,
-    )
-    .unwrap();
+    let sources = Sources::read();
+    check_facts_and_claims_parity(&html, &sources).unwrap();
+    check_limits_parity(&html, &sources).unwrap();
 }
 
 #[test]
 fn site_transport_and_status_match_main() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
-    check_transport_and_status_parity(&html, &main_rs).unwrap();
+    check_transport_and_status_parity(&html, &main_rs, &run_help()).unwrap();
 }
 
 #[test]
@@ -643,107 +769,43 @@ fn site_quickstart_and_reference_links_valid() {
 }
 
 #[test]
-fn site_install_tabs_match_visible_fallback_panels() {
-    let html = manifest_file("site/index.html");
-    let switcher = extract_tag_inner(
-        &html,
-        r#"<div class="install-switcher">"#,
-        r#"<div class="utility-grid">"#,
-    )
-    .unwrap();
-    let tablist = extract_tag_inner(switcher, r#"<div class="install-tabs""#, "</div>").unwrap();
-    let (attributes, buttons) = tablist.split_once('>').unwrap();
-    assert_eq!(extract_html_attr(attributes, "role"), Some("tablist"));
-    assert!(attributes.split_whitespace().any(|attr| attr == "hidden"));
-    let mut tabs = buttons.split("<button ").skip(1);
-    let mut panels = switcher.split(r#"<div class="install-panel""#).skip(1);
-    for method in ["Cargo", "Nix", "Docker (GHCR)"] {
-        let (tab, label) = tabs.next().expect(method).split_once('>').unwrap();
-        let (panel, body) = panels.next().expect(method).split_once('>').unwrap();
-        let panel_id = extract_html_attr(panel, "id").expect(method);
-        assert_eq!(extract_html_attr(tab, "role"), Some("tab"));
-        assert_eq!(extract_html_attr(tab, "aria-controls"), Some(panel_id));
-        assert!(!panel.split_whitespace().any(|attr| attr == "hidden"));
-        assert_eq!(label.split_once("</button>").unwrap().0, method);
-        assert_eq!(
-            extract_tag_inner(body, r#"<h3 class="track-noscript-title">"#, "</h3>").unwrap(),
-            method
-        );
-    }
-    assert!(tabs.next().is_none());
-    assert!(panels.next().is_none());
-}
-
-#[test]
-fn site_config_keys_match_help() {
-    let html = manifest_file("site/index.html");
-    let list = extract_tag_inner(&html, r#"id="config-keys">"#, "</p>").unwrap();
-    let mut keys = extract_help_config_keys(&run_help()).unwrap();
-    for entry in list.split(',') {
-        let key = extract_tag_inner(entry, "<code>", "</code>").unwrap();
-        assert!(keys.remove(key), "unknown or repeated config key {key}");
-    }
-    assert!(keys.is_empty(), "missing config keys {keys:?}");
-    assert!(
-        html.contains("<code>no-asmap = false</code>"),
-        "site/index.html does not document no-asmap = false"
-    );
-    assert!(
-        html.contains("<code>localhost:&lt;port&gt;</code>"),
-        "site/index.html does not document localhost:<port> proxy syntax"
-    );
-}
-
-#[test]
-fn site_config_example_matches_run_commands() {
-    use elo::chainparams::Network;
-
-    let html = manifest_file("site/index.html");
-    let example = extract_tag_inner(
-        &html,
-        r#"aria-labelledby="step-3-heading"><code>"#,
-        "</code>",
-    )
-    .unwrap();
-    let config = elo::config::Config::parse(example, std::path::Path::new("elo.toml")).unwrap();
-    let signet = config.for_network(Network::Signet);
-    let regtest = config.for_network(Network::Regtest);
-    assert!(signet.datadir.is_some());
-    assert!(regtest.datadir.is_some());
-    let metrics = signet.metrics.unwrap().value;
-    let rpc = regtest.rpc.unwrap().value;
-    assert!(metrics.ip().is_loopback());
-    assert!(rpc.ip().is_loopback());
-    assert_ne!(rpc.port(), 18443, "Bitcoin Core regtest RPC port");
-    assert_ne!(rpc.port(), Network::Regtest.default_port().get());
-    let peers = regtest
-        .peers
-        .unwrap()
-        .value
-        .into_mode(Network::Regtest)
-        .unwrap();
-    let peer = format!("127.0.0.1:{}", Network::Regtest.default_port());
-    assert_eq!(
-        peers,
-        elo::node::PeerMode::ConnectOnly {
-            peers: vec![elo::config::peer_target(&peer, Network::Regtest).unwrap()],
-        }
-    );
-    for binary in ["./target/release/elo", "./result/bin/elo"] {
-        let command = format!(r#"{binary} --datadir "$HOME/elo-data""#);
-        assert!(html.contains(&format!(
-            "<code>{command} --metrics {metrics} signet</code>"
-        )));
-        assert!(html.contains(&format!(
-            "<code>{command} --rpc {rpc} --connect {peer} regtest</code>"
-        )));
-    }
-}
-
-#[test]
 fn site_code_blocks_and_links_have_valid_accessibility() {
     let html = manifest_file("site/index.html");
     check_code_blocks_and_links_accessibility(&html).unwrap();
+}
+
+#[test]
+fn site_assets_are_self_hosted() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+    check_assets_are_self_hosted(&html, &css).unwrap();
+    for (from, to) in [
+        (
+            "href=\"styles.css\"",
+            "href=\"https://example.com/styles.css\"",
+        ),
+        ("href=\"fonts/", "href=\"//example.com/fonts/"),
+        ("src=\"app.js\"", "src=\"https://example.com/app.js\""),
+        ("srcset=\"stills/", "srcset=\"https://example.com/stills/"),
+    ] {
+        let external = mutated(&html, from, to);
+        assert!(
+            check_assets_are_self_hosted(&external, &css).is_err(),
+            "{to}"
+        );
+    }
+    for (from, to) in [
+        ("url(\"fonts/", "url(\"https://example.com/fonts/"),
+        ("url(stills/", "url(https://example.com/stills/"),
+        ("font-display: swap;", ""),
+        (":root", "@import \"other.css\"; :root"),
+    ] {
+        let external = mutated(&css, from, to);
+        assert!(
+            check_assets_are_self_hosted(&html, &external).is_err(),
+            "{to}"
+        );
+    }
 }
 
 #[test]
@@ -754,211 +816,182 @@ fn site_code_blocks_wrap_long_lines() {
 
 #[test]
 fn site_code_block_wrapping_detects_drift() {
-    let css = ".card, .code-wrap { min-width: 0; }
-               .code-wrap pre { overflow-wrap: anywhere; white-space: pre-wrap; }";
+    let css = "pre { overflow-wrap: anywhere; white-space: pre-wrap; }
+               .log, .command pre { max-width: 100%; }";
     check_code_blocks_wrapping(css).unwrap();
 
     for declaration in [
-        "min-width: 0;",
         "white-space: pre-wrap;",
         "overflow-wrap: anywhere;",
+        "max-width: 100%;",
     ] {
-        let missing = css.replace(declaration, "");
-        assert_ne!(missing, css);
+        let missing = mutated(css, declaration, "");
         assert!(
             check_code_blocks_wrapping(&missing).is_err(),
             "{declaration}"
         );
     }
 
-    let overridden = css.replace("pre-wrap;", "pre-wrap; white-space: pre;");
+    let overridden = mutated(css, "pre-wrap;", "pre-wrap; white-space: pre;");
     assert!(check_code_blocks_wrapping(&overridden).is_err());
-    let overridden = format!("{css} .code-wrap pre {{ overflow-wrap: normal; }}");
+    let overridden = format!("{css} pre {{ overflow-wrap: normal; }}");
     assert!(check_code_blocks_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_code_blocks_wrapping(&print_only).is_err());
 }
 
 #[test]
-fn site_hero_and_buttons_reflow() {
+fn site_headings_and_buttons_reflow() {
     let css = manifest_file("site/styles.css");
     check_reflow_and_button_wrapping(&css).unwrap();
 }
 
 #[test]
 fn site_reflow_checks_detect_drift() {
-    let css = ".hero h1 { font-size: clamp(1.75rem, 3.8vw, 3rem); overflow-wrap: break-word; }
-               .btn { max-width: 100%; text-align: center; overflow-wrap: anywhere; }";
+    let css = "h2 { font-size: clamp(33px, min(4.7vw, 8.8vh), 92px); overflow-wrap: break-word; }
+               .command button { max-width: 100%; text-align: center; overflow-wrap: anywhere; }";
     check_reflow_and_button_wrapping(css).unwrap();
 
     for declaration in [
-        "font-size: clamp(1.75rem, 3.8vw, 3rem);",
+        "font-size: clamp(33px, min(4.7vw, 8.8vh), 92px);",
         "overflow-wrap: break-word;",
         "max-width: 100%;",
         "text-align: center;",
         "overflow-wrap: anywhere;",
     ] {
-        let missing = css.replace(declaration, "");
-        assert_ne!(missing, css);
+        let missing = mutated(css, declaration, "");
         assert!(
             check_reflow_and_button_wrapping(&missing).is_err(),
             "{declaration}"
         );
     }
 
-    let overridden = format!("{css} .hero h1 {{ overflow-wrap: normal; }}");
+    let overridden = format!("{css} h2 {{ overflow-wrap: normal; }}");
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
-    let overridden = format!("{css} .btn {{ overflow-wrap: normal; }}");
+    let overridden = format!("{css} .command button {{ overflow-wrap: normal; }}");
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
-    let overridden = css.replace("1.75rem", "2.15rem");
+    let overridden = mutated(css, "33px", "46px");
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_reflow_and_button_wrapping(&print_only).is_err());
 }
 
 #[test]
-fn site_drift_checks_detect_stale_claims() {
+fn site_fact_checks_detect_stale_claims() {
     let html = manifest_file("site/index.html");
-    let cargo_toml = manifest_file("Cargo.toml");
-    let lib_rs = manifest_file("src/lib.rs");
-    let fuzz_cargo_toml = manifest_file("fuzz/Cargo.toml");
-    let chainparams_rs = manifest_file("src/chainparams.rs");
-    let main_rs = manifest_file("src/main.rs");
-
-    let fuzz_count = extract_fuzz_targets(&fuzz_cargo_toml).len();
-    let stale_fuzz_fact = html.replacen(
-        &format!("<dt>Fuzz targets</dt>\n              <dd>{fuzz_count}</dd>"),
-        "<dt>Fuzz targets</dt>\n              <dd>0</dd>",
-        1,
-    );
-    assert_ne!(stale_fuzz_fact, html);
-    assert!(
-        check_facts_and_claims_parity(
-            &stale_fuzz_fact,
-            &cargo_toml,
-            &lib_rs,
-            &fuzz_cargo_toml,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
-
-    let stale_fuzz_prose = html.replacen(
-        &format!("{fuzz_count} libFuzzer targets"),
-        "0 libFuzzer targets",
-        1,
-    );
-    assert_ne!(stale_fuzz_prose, html);
-    assert!(
-        check_facts_and_claims_parity(
-            &stale_fuzz_prose,
-            &cargo_toml,
-            &lib_rs,
-            &fuzz_cargo_toml,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
-
-    let duplicate_fact = html.replacen("<dt>Networks</dt>", "<dt>Direct deps</dt>", 1);
-    assert_ne!(duplicate_fact, html);
-    assert!(parse_hero_facts(&duplicate_fact).is_err());
-
-    let extra_fact = html.replacen(
-        "</dl>",
-        "<div class=\"fact\"><dt>Unverified</dt><dd>1</dd></div></dl>",
-        1,
-    );
-    assert_ne!(extra_fact, html);
-    assert!(parse_hero_facts(&extra_fact).is_err());
-
-    let missing_dep = html.replacen("<code>tokio</code>", "<code>runtime</code>", 1);
-    assert_ne!(missing_dep, html);
-    assert!(
-        check_facts_and_claims_parity(
-            &missing_dep,
-            &cargo_toml,
-            &lib_rs,
-            &fuzz_cargo_toml,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
-
-    let missing_network = html.replacen("<code>testnet4</code>", "<code>testnet3</code>", 1);
-    assert_ne!(missing_network, html);
-    assert!(
-        check_facts_and_claims_parity(
-            &missing_network,
-            &cargo_toml,
-            &lib_rs,
-            &fuzz_cargo_toml,
-            &chainparams_rs,
-        )
-        .is_err()
-    );
-
-    let forced_v1 = main_rs.replacen(
-        "elo::net::Transport::V2FallbackV1",
-        "elo::net::Transport::V1Only",
-        1,
-    );
-    assert_ne!(forced_v1, main_rs);
-    assert!(check_transport_and_status_parity(&html, &forced_v1).is_err());
-
-    let default_v1 = main_rs.replacen(
-        "Some(false) | None => elo::net::Transport::V2FallbackV1",
-        "Some(false) => elo::net::Transport::V2FallbackV1, None => elo::net::Transport::V1Only",
-        1,
-    );
-    assert_ne!(default_v1, main_rs);
-    assert!(check_transport_and_status_parity(&html, &default_v1).is_err());
-
-    let stale_transport = html.replacen(">P2P v2/v1</text>", ">P2P v1</text>", 1);
-    assert_ne!(stale_transport, html);
-    assert!(check_transport_and_status_parity(&stale_transport, &main_rs).is_err());
-
-    let stale_planned = html.replacen(
-        "Inbound P2P listener",
-        "Inbound P2P listener, UTXO Coin Forest",
-        1,
-    );
-    assert_ne!(stale_planned, html);
-    assert!(check_transport_and_status_parity(&stale_planned, &main_rs).is_err());
-
-    for colliding_arg in ["--datadir ./data", "--datadir=./data", "--datadir data"] {
-        let colliding_datadir = html.replacen(r#"--datadir "$HOME/elo-data""#, colliding_arg, 1);
-        assert_ne!(colliding_datadir, html);
+    let sources = Sources::read();
+    check_facts_and_claims_parity(&html, &sources).unwrap();
+    let fuzz_count = extract_fuzz_targets(&sources.fuzz_cargo_toml).len();
+    let fuzz_claim = format!("{fuzz_count} fuzz targets");
+    for (from, to) in [
+        (fuzz_claim.as_str(), "0 fuzz targets"),
+        ("<h2>Three dependencies", "<h2>Two dependencies"),
+        ("Three direct crates", "Four direct crates"),
+        ("<code>tokio</code>", "<code>runtime</code>"),
+        ("<code>tokio</code>", ""),
+        (
+            "<code>tokio</code>",
+            "<code>tokio</code> <code>tokio</code>",
+        ),
+        (
+            "<code>tokio</code>",
+            "<code>tokio</code> <code>serde</code>",
+        ),
+        ("mainnet, testnet4,", "mainnet, testnet3,"),
+        ("mainnet, testnet4,", "mainnet,"),
+        ("ten peers", "eight peers"),
+        ("sectors of 4 KiB", "sectors of 8 KiB"),
+        ("At block 210,000", "At block 200,000"),
+        ("At 481,824", "At 481,825"),
+        ("at 1,050,000", "at 1,260,000"),
+    ] {
+        let stale = mutated(&html, from, to);
         assert!(
-            check_quickstart_and_reference_links(&colliding_datadir, &main_rs, &chainparams_rs)
-                .is_err()
+            check_facts_and_claims_parity(&stale, &sources).is_err(),
+            "{to}"
         );
     }
+    for (from, to) in [
+        ("<dt>1,024</dt>", "<dt>1,025</dt>"),
+        ("<dt>16</dt>", "<dt>32</dt>"),
+        ("<dt>64 MiB</dt>", "<dt>64 GiB</dt>"),
+        ("<dt>50,000</dt>", "<dt>5,000</dt>"),
+        ("<dt>16 KiB</dt>", "<dt>8 KiB</dt>"),
+        ("</dl>", "<div><dt>1</dt><dd>unverified</dd></div></dl>"),
+    ] {
+        let stale = mutated(&html, from, to);
+        assert!(check_limits_parity(&stale, &sources).is_err(), "{to}");
+    }
 
-    let bogus_flag = html.replacen("--metrics 127.0.0.1:9332", "--bogus-flag", 1);
-    assert_ne!(bogus_flag, html);
-    assert!(check_quickstart_and_reference_links(&bogus_flag, &main_rs, &chainparams_rs).is_err());
+    let allowed = Sources {
+        lib_rs: mutated(&sources.lib_rs, "forbid(unsafe_code)", "allow(unsafe_code)"),
+        ..Sources::read()
+    };
+    assert!(check_facts_and_claims_parity(&html, &allowed).is_err());
+    let window = Sources {
+        p2p_bounds_rs: mutated(&sources.p2p_bounds_rs, "= 1_024;", "= 2_048;"),
+        ..Sources::read()
+    };
+    assert!(check_limits_parity(&html, &window).is_err());
+}
 
-    let bogus_docker_flag = html.replacen(
-        "ghcr.io/lorenzolfm/elo:main signet",
-        "ghcr.io/lorenzolfm/elo:main --bogus-flag signet",
-        1,
-    );
-    assert_ne!(bogus_docker_flag, html);
-    assert!(
-        check_quickstart_and_reference_links(&bogus_docker_flag, &main_rs, &chainparams_rs)
-            .is_err()
-    );
+#[test]
+fn site_status_checks_detect_stale_claims() {
+    let html = manifest_file("site/index.html");
+    let main_rs = manifest_file("src/main.rs");
+    let help = run_help();
+    for (from, to) in [
+        (
+            "elo::net::Transport::V2FallbackV1",
+            "elo::net::Transport::V1Only",
+        ),
+        (
+            "Some(false) | None => elo::net::Transport::V2FallbackV1",
+            "Some(false) => elo::net::Transport::V2FallbackV1, None => elo::net::Transport::V1Only",
+        ),
+    ] {
+        let stale = mutated(&main_rs, from, to);
+        assert!(check_transport_and_status_parity(&html, &stale, &help).is_err());
+    }
+    let unlisted = help.replace("--txindex", "--other");
+    assert_ne!(unlisted, help);
+    assert!(check_transport_and_status_parity(&html, &main_rs, &unlisted).is_err());
+    for (from, to) in [
+        ("Encrypted connections", "Plain connections"),
+        ("JSON-RPC", "REST"),
+        ("No wallet,", "No wallet, no UTXO Coin Forest,"),
+        ("No wallet,", "No wallet, no Tor,"),
+    ] {
+        let stale = mutated(&html, from, to);
+        assert!(
+            check_transport_and_status_parity(&stale, &main_rs, &help).is_err(),
+            "{to}"
+        );
+    }
+}
 
-    let bogus_network = html.replacen(
-        "--metrics 127.0.0.1:9332 signet",
-        "--metrics 127.0.0.1:9332 testnet3",
-        1,
-    );
-    assert_ne!(bogus_network, html);
-    assert!(
-        check_quickstart_and_reference_links(&bogus_network, &main_rs, &chainparams_rs).is_err()
-    );
+#[test]
+fn site_quickstart_checks_detect_drift() {
+    let html = manifest_file("site/index.html");
+    let main_rs = manifest_file("src/main.rs");
+    let chainparams_rs = manifest_file("src/chainparams.rs");
+    let datadir = "--datadir /tmp/elo-data";
+    for (from, to) in [
+        (datadir, "--datadir ./data"),
+        (datadir, "--datadir=./data"),
+        (datadir, "--datadir data"),
+        (datadir, "--datadir="),
+        (datadir, "--bogus-flag"),
+        ("elo:main signet", "elo:main --bogus-flag signet"),
+        ("elo:main signet", "elo:main testnet3"),
+        ("/tmp/elo-data signet", "/tmp/elo-data testnet3"),
+    ] {
+        let stale = mutated(&html, from, to);
+        assert!(
+            check_quickstart_and_reference_links(&stale, &main_rs, &chainparams_rs).is_err(),
+            "{to}"
+        );
+    }
 
     let missing_reference = html.replace(
         "href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\"",
@@ -969,14 +1002,47 @@ fn site_drift_checks_detect_stale_claims() {
         check_quickstart_and_reference_links(&missing_reference, &main_rs, &chainparams_rs)
             .is_err()
     );
+}
 
-    let duplicate_id = html.replacen("id=\"step-2-heading\"", "id=\"step-1-heading\"", 1);
-    assert_ne!(duplicate_id, html);
-    assert!(check_code_blocks_and_links_accessibility(&duplicate_id).is_err());
-
-    let whitespace_id = html.replacen("id=\"step-2-heading\"", "id=\"step 2 heading\"", 1);
-    assert_ne!(whitespace_id, html);
-    assert!(check_code_blocks_and_links_accessibility(&whitespace_id).is_err());
+#[test]
+fn site_accessibility_checks_detect_drift() {
+    let html = manifest_file("site/index.html");
+    let docker_pre = "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"docker-heading\">";
+    let docker_ref = "aria-labelledby=\"docker-heading\"";
+    for (from, to) in [
+        ("id=\"nix-heading\"", "id=\"docker-heading\""),
+        ("id=\"nix-heading\"", "id=\"nix heading\""),
+        (
+            docker_pre,
+            "<pre role=\"region\" aria-labelledby=\"docker-heading\">",
+        ),
+        (
+            docker_pre,
+            "<pre tabindex=\"0\" aria-labelledby=\"docker-heading\">",
+        ),
+        (docker_pre, "<pre tabindex=\"0\" role=\"region\">"),
+        (docker_ref, "aria-labelledby=\"missing-heading\""),
+        (docker_ref, "aria-labelledby=\"nix-heading\""),
+        (docker_ref, "aria-labelledby=\"\""),
+        (
+            docker_ref,
+            "aria-labelledby=\"docker-heading nix-heading kill-heading restart-heading rebuild-heading\"",
+        ),
+        ("href=\"#install\"", "href=\"#missing-section\""),
+        ("id=\"copy-status\"", "id=\"other-status\""),
+        ("data-copy=\"nix\"", "data-copy=\"docker\""),
+        ("data-copy=\"nix\"", "data-other=\"nix\""),
+        ("Copy the Nix commands", "Copy the Docker command"),
+        ("aria-label=\"Copy the Nix commands\"", ""),
+        (" hidden>Copy", ">Copy"),
+        ("</main>", "<button data-copy=\"nix\">Copy</button></main>"),
+    ] {
+        let stale = mutated(&html, from, to);
+        assert!(
+            check_code_blocks_and_links_accessibility(&stale).is_err(),
+            "{to}"
+        );
+    }
 
     let with_link = |link: &str| html.replacen("</body>", &format!("{link}</body>"), 1);
     for rejected_link in [
@@ -1008,60 +1074,4 @@ fn site_drift_checks_detect_stale_claims() {
             "rejected {accepted_link}"
         );
     }
-
-    let wrapped_pre = html.replacen(
-        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
-        "<span><pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
-        1,
-    );
-    assert_ne!(wrapped_pre, html);
-    assert!(check_code_blocks_and_links_accessibility(&wrapped_pre).is_err());
-
-    let excessive_labelledby = html.replacen(
-        "aria-labelledby=\"step-1-heading\"",
-        "aria-labelledby=\"step-1-heading step-2-heading why-heading database-heading start-heading\"",
-        1,
-    );
-    assert_ne!(excessive_labelledby, html);
-    assert!(check_code_blocks_and_links_accessibility(&excessive_labelledby).is_err());
-
-    let dangling_ref = html.replacen(
-        "aria-labelledby=\"step-1-heading\"",
-        "aria-labelledby=\"missing-heading\"",
-        1,
-    );
-    assert_ne!(dangling_ref, html);
-    assert!(check_code_blocks_and_links_accessibility(&dangling_ref).is_err());
-
-    let dangling_anchor = html.replacen("href=\"#database\"", "href=\"#missing-section\"", 1);
-    assert_ne!(dangling_anchor, html);
-    assert!(check_code_blocks_and_links_accessibility(&dangling_anchor).is_err());
-
-    let missing_live_region = html.replacen("id=\"copy-status\"", "id=\"other-status\"", 1);
-    assert_ne!(missing_live_region, html);
-    assert!(check_code_blocks_and_links_accessibility(&missing_live_region).is_err());
-
-    let duplicate_region_ref = html.replacen(
-        "aria-labelledby=\"step-2-heading step-2-regtest-label\"",
-        "aria-labelledby=\"step-2-heading step-2-signet-label\"",
-        1,
-    );
-    assert_ne!(duplicate_region_ref, html);
-    assert!(check_code_blocks_and_links_accessibility(&duplicate_region_ref).is_err());
-
-    let unfocusable_pre = html.replacen(
-        "<pre tabindex=\"0\" role=\"region\" aria-labelledby=\"step-1-heading\">",
-        "<pre role=\"region\" aria-labelledby=\"step-1-heading\">",
-        1,
-    );
-    assert_ne!(unfocusable_pre, html);
-    assert!(check_code_blocks_and_links_accessibility(&unfocusable_pre).is_err());
-
-    let duplicate_copy_label = html.replacen(
-        "data-copy-label=\"Verify Nix build reproducibility\"",
-        "data-copy-label=\"Run the rootless OCI image (signet)\"",
-        1,
-    );
-    assert_ne!(duplicate_copy_label, html);
-    assert!(check_code_blocks_and_links_accessibility(&duplicate_copy_label).is_err());
 }

@@ -1,385 +1,867 @@
-(() => {
-  "use strict";
+const root = document.documentElement;
+const stillness = matchMedia("(prefers-reduced-motion: reduce)");
+const canvas = document.querySelector(".chain");
+const wordmark = document.querySelector(".hero .wordmark");
+const wordmarkHole = document.querySelector(".hero .wordmark .hole");
+const smallHeight = document.querySelector(".top .height");
+const topBar = document.querySelector(".top");
+const counters = [...document.querySelectorAll(".count")];
+const countsWritten = counters.map((number) => number.textContent);
+const sections = [...document.querySelectorAll("[data-field]")];
 
-  const CODE_BLOCKS_MAX = 32;
-  const ARIA_LABEL_IDS_MAX = 4;
-  const INSTALL_TABS_MAX = 8;
-  const COPY_RESET_DELAY_MS = 1800;
+const WIRE = 1;
+const BEND = 2.18;
+const STRAIGHT = 1.95;
+const PITCH = 2 * (STRAIGHT + BEND - WIRE);
+const RADIANS = Math.PI / 180;
+const CAMERA = 2.1;
+const CHAIN_RISE = 0.33;
+const CAPTION_GAP = 0.005;
+const LOWEST = -1.06;
+const DEPTH = 0;
+const SHADE = 1;
+const KEYLINE = 2;
 
-  const COPY_STATE = Object.freeze({
-    IDLE: "idle",
-    COPYING: "copying",
-    COPIED: "copied",
-    FAILED: "failed",
-  });
+const BAD = 86;
+const TORN = 141;
+const UNBUILT = 214;
+const TIP = 231;
 
-  const COPY_LABEL = Object.freeze({
-    idle: "Copy",
-    copying: "Copy",
-    copied: "Copied",
-    failed: "Failed",
-  });
+const inks = {
+  orange: ["#f7931a", "#0c0c0e", "#1540e8", "#ffffff", "#ffffff"],
+  white: ["#ffffff", "#0c0c0e", "#1540e8", "#c9d4f7", "#ffffff"],
+  blue: ["#1540e8", "#0c0c0e", "#f7931a", "#ffffff", "#ffffff"],
+  black: ["#0c0c0e", "#0c0c0e", "#0c0c0e", "#3b3b43", "#ffffff"],
+};
+const badInk = ["#ffffff", "#0c0c0e", "#f7931a", "#ffd9a8", "#ffffff"];
 
-  const COPY_CONTEXT_PREFIX = Object.freeze({
-    idle: " ",
-    copying: " ",
-    copied: " ",
-    failed: " to copy ",
-  });
+const wide = {
+  start: [
+    { at: 0, hole: 1, r: 0.031, tilt: 74, roll: 10, twist: 28, pull: 0 },
+    { at: 1, hole: 1, r: 0.031, tilt: 74, roll: 10, twist: 70, pull: 5 },
+  ],
+  headers: [
+    { at: 0, x: 0.58, y: 0, r: 0.075, tilt: 8, roll: 14, twist: 60, pull: 11 },
+    { at: 0.5, x: 0.6, y: 0, r: 0.066, tilt: 8, roll: 14, twist: 150, pull: 28 },
+    { at: 1, x: 0.6, y: 0, r: 0.075, tilt: 8, roll: 14, twist: 230, pull: 44 },
+  ],
+  blocks: [
+    { at: 0, x: -0.62, y: 0, r: 0.15, tilt: 14, roll: -14, twist: 300, pull: 52 },
+    { at: 0.5, x: -0.6, y: 0, r: 0.16, tilt: 6, roll: -8, twist: 372, pull: 62 },
+    { at: 1, x: -0.62, y: 0, r: 0.15, tilt: -10, roll: -14, twist: 440, pull: 73 },
+  ],
+  broken: [
+    { at: 0, x: 0.6, y: 0.1, r: 0.084, tilt: 0, roll: 12, twist: 470, pull: 82 },
+    { at: 0.28, x: 0.6, y: 0, r: 0.092, tilt: 0, roll: 12, twist: 490, pull: 86 },
+    { at: 0.7, x: 0.6, y: 0, r: 0.092, tilt: 0, roll: 12, twist: 500, pull: 86.5 },
+    { at: 1, x: 0.6, y: 0, r: 0.084, tilt: 0, roll: 12, twist: 530, pull: 91 },
+  ],
+  limits: [
+    { at: 0, x: 0, y: -0.7, r: 0.088, tilt: 0, roll: 86, twist: 570, pull: 99, under: 1 },
+    { at: 1, x: 0, y: -0.7, r: 0.088, tilt: 0, roll: 94, twist: 700, pull: 126, under: 1 },
+  ],
+  plug: [
+    { at: 0, x: 0.54, y: 0.12, r: 0.064, tilt: 6, roll: 0, twist: 745, pull: 136 },
+    { at: 0.38, x: 0.54, y: 0.12, r: 0.064, tilt: 6, roll: 0, twist: 752, pull: 140 },
+    { at: 0.74, x: 0.54, y: 0.12, r: 0.064, tilt: 6, roll: 0, twist: 756, pull: 140 },
+    { at: 1, x: 0.54, y: 0.12, r: 0.064, tilt: 6, roll: 0, twist: 770, pull: 146 },
+  ],
+  code: [
+    { at: 0, x: 0.62, y: 0, r: 0.048, tilt: 0, roll: 0, twist: 840, pull: 160 },
+    { at: 0.45, x: 0.62, y: 0, r: 0.048, tilt: 0, roll: 0, twist: 860, pull: 172 },
+    { at: 1, x: 0.62, y: 0, r: 0.048, tilt: 0, roll: 0, twist: 890, pull: 188 },
+  ],
+  status: [
+    { at: 0, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 930, pull: 209 },
+    { at: 0.6, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 955, pull: 214.4 },
+    { at: 1, x: 0, y: -0.05, r: 0.06, tilt: 0, roll: 90, twist: 960, pull: 215 },
+  ],
+  install: [
+    { at: 0, x: 0.68, y: 0.05, r: 0.078, tilt: 0, roll: 6, twist: 1025, pull: 230.4 },
+    { at: 1, x: 0.68, y: 0.05, r: 0.078, tilt: 0, roll: 3, twist: 1045, pull: 232.1 },
+  ],
+};
 
-  const COPY_TRANSITIONS = Object.freeze({
-    idle: Object.freeze(["copying"]),
-    copying: Object.freeze(["copied", "failed"]),
-    copied: Object.freeze(["copying", "idle"]),
-    failed: Object.freeze(["copying", "idle"]),
-  });
+const tall = {
+  start: { r: 0.0145, tilt: 70, roll: 24 },
+  headers: { x: 0.1, y: 0.44, r: 0.036, tilt: 0, roll: 74 },
+  blocks: { x: 0, y: 0.5, r: 0.062, tilt: 0, roll: -72 },
+  broken: { x: 0, y: 0.42, r: 0.043, tilt: 0, roll: 70 },
+  limits: { x: 0, y: -0.52, r: 0.05, tilt: 0 },
+  plug: { x: 0.1, y: 0.46, r: 0.043, tilt: 0, roll: 64 },
+  code: { x: 0, y: 0.62, r: 0.022, tilt: 0, roll: 90 },
+  status: { x: 0, y: 0.08, r: 0.042, tilt: 0, roll: 90 },
+  install: { x: -0.24, y: 0.5, r: 0.046, tilt: 0, roll: 66, twist: 1025, pull: 230.7, ride: 1 },
+};
 
-  function assert(condition, message) {
-    if (!condition) {
-      throw new Error(message);
-    }
+const low = {
+  limits: { r: 0.08 },
+  status: { r: 0.048, y: 0.02 },
+};
+
+const lowTall = {
+  headers: { y: 0.62, r: 0.034 },
+  blocks: { y: 0.76, r: 0.054 },
+  broken: { y: 0.72, r: 0.037 },
+  limits: { y: -0.62, r: 0.045 },
+  plug: { y: 0.74, r: 0.036 },
+  status: { y: 0.0, r: 0.028 },
+};
+
+const clamp = (value, low = 0, high = 1) => Math.min(high, Math.max(low, value));
+const ease = (value) => value * value * (3 - 2 * value);
+const ramp = (value, from, to) => ease(clamp((value - from) / (to - from)));
+const mix = (a, b, t) => a + (b - a) * t;
+const grouped = new Intl.NumberFormat("en-US");
+const rgb = (hex) => [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255);
+const palette = (names) => new Float32Array(names.flatMap(rgb));
+const palettes = Object.fromEntries(Object.entries(inks).map(([name, list]) => [name, palette(list)]));
+const badPalette = palette(badInk);
+
+const vertexSource = `#version 300 es
+precision highp float;
+in vec3 position;
+in vec3 normal;
+uniform vec3 uTurn;
+uniform vec4 uFly;
+uniform vec3 uFlyMove;
+uniform mat3 uView;
+uniform vec4 uPlace;
+uniform vec2 uScreen;
+uniform float uSwell;
+out vec3 vChain;
+out vec3 vNormal;
+out vec3 vLocal;
+vec3 spin(vec3 p, vec4 q) { return p + 2.0 * cross(q.xyz, cross(q.xyz, p) + q.w * p); }
+void main() {
+  vec3 p = position + normal * uSwell;
+  vec3 n = normal;
+  vLocal = position;
+  p = spin(p, uFly) + uFlyMove;
+  n = spin(n, uFly);
+  p = vec3(p.x * uTurn.x + p.z * uTurn.y, p.y, p.z * uTurn.x - p.x * uTurn.y);
+  n = vec3(n.x * uTurn.x + n.z * uTurn.y, n.y, n.z * uTurn.x - n.x * uTurn.y);
+  p.y += uTurn.z;
+  vChain = p;
+  vNormal = n;
+  vec3 v = uView * p * uPlace.z;
+  float w = uPlace.w - v.z;
+  vec2 at = uPlace.xy * w + v.xy * uPlace.w;
+  gl_Position = vec4(at.x * 2.0 * uScreen.y / uScreen.x, at.y * 2.0, w - 0.2, w);
+}`;
+
+const fragmentSource = (cut) => `#version 300 es
+${cut ? "#define CUT" : ""}
+precision highp float;
+in vec3 vChain;
+in vec3 vNormal;
+in vec3 vLocal;
+uniform vec3 uLight;
+uniform vec3 uEye;
+uniform float uOffset;
+uniform vec3 uInk[15];
+uniform vec3 uBad[5];
+uniform vec2 uEdges;
+uniform vec3 uGhost;
+uniform float uProof;
+uniform float uUnbuilt;
+uniform float uIsBad;
+uniform float uKey;
+uniform float uShade;
+uniform float uCut;
+uniform vec2 uRange;
+out vec4 color;
+float link(vec3 p) {
+  vec3 q = vec3(p.x, max(abs(p.y) - ${STRAIGHT.toFixed(3)}, 0.0), p.z);
+  return length(vec2(length(q.xy) - ${BEND.toFixed(3)}, q.z)) - ${WIRE.toFixed(3)};
+}
+float chain(vec3 p) {
+  p.y -= uOffset;
+  float span = ${(2 * PITCH).toFixed(4)};
+  float even = clamp(round(p.y / span) * span, uRange.x, uRange.y);
+  float odd = clamp(round((p.y - span * 0.5) / span) * span + span * 0.5, uRange.x, uRange.y);
+  return min(link(vec3(p.x, p.y - even, p.z)), link(vec3(p.z, p.y - odd, -p.x)));
+}
+float sunlit(vec3 p, vec3 n) {
+  float t = 0.12;
+  float lit = 1.0;
+  p += n * 0.05;
+  for (int i = 0; i < 18; i++) {
+    vec3 at = p + uLight * t;
+    if (dot(at.xz, at.xz) > 10.5 && dot(at.xz, uLight.xz) > 0.0) break;
+    float d = chain(at);
+    lit = min(lit, 34.0 * d / t);
+    t += clamp(d, 0.06, 1.2);
+    if (lit < 0.01 || t > 9.0) break;
   }
+  return clamp(lit, 0.0, 1.0);
+}
+float band(float x, float at) {
+  float w = max(fwidth(x), 0.0005) * 0.75;
+  return smoothstep(at - w, at + w, x);
+}
+void main() {
+#ifdef CUT
+  {
+    float jag = 0.34 * abs(fract(vLocal.x * 0.9 + 0.25) - 0.5) * 4.0 - 0.34 + 0.16 * sin(vLocal.z * 5.0 + vLocal.x * 2.0);
+    if ((vLocal.y - jag) * uCut < 0.0) discard;
+  }
+#endif
+  float y = gl_FragCoord.y;
+  int field = y > uEdges.x ? 0 : (y > uEdges.y ? 1 : 2);
+  int at = field * 5;
+  vec3 ground = uInk[at];
+  vec3 dark = uInk[at + 1];
+  vec3 middle = uInk[at + 2];
+  vec3 pale = uInk[at + 3];
+  vec3 bright = uInk[at + 4];
+  if (uIsBad > 0.5) { middle = uBad[2]; pale = uBad[3]; }
+  float ghostly = uGhost[field];
+  float ghost = ghostly > 1.5 ? uUnbuilt : ghostly * step(uProof, y);
+  bool dim = ground.r + ground.g + ground.b < 0.3;
+  if (uKey > 0.5) {
+    color = vec4(ghostly > 1.5 && ghost > 0.5 ? bright : dark, 1.0);
+    return;
+  }
+  vec3 n = normalize(vNormal);
+  if (!gl_FrontFacing) {
+    color = vec4(uIsBad > 0.5 ? bright : middle, 1.0);
+    if (ghost > 0.5) color = vec4(ground, 1.0);
+    return;
+  }
+  float facing = dot(n, uLight);
+  if (ghost > 0.5) {
+    float line = 1.0 - smoothstep(0.7, 1.7, abs(facing - 0.35) / fwidth(facing));
+    color = vec4(mix(ground, ghostly > 1.5 ? bright : dark, line), 1.0);
+    return;
+  }
+  float lit = uShade > 0.5 && facing > 0.0 ? sunlit(vChain, n) : 1.0;
+  float shade = band(lit, 0.5);
+  vec3 c = dark;
+  if (dim) {
+    float edge = dot(n, normalize(uLight * 0.9 - uEye * 0.75));
+    c = mix(c, pale, band(facing, 0.5) * shade);
+    c = mix(c, bright, band(edge, 0.5) * shade);
+    color = vec4(c, 1.0);
+    return;
+  }
+  float back = dot(n, normalize(uEye * 0.25 - uLight));
+  c = mix(c, middle, band(back, 0.8));
+  c = mix(c, middle, band(facing, 0.08) * shade);
+  c = mix(c, pale, band(facing, 0.6) * shade);
+  c = mix(c, bright, band(dot(n, normalize(uLight + uEye)), 0.965) * shade);
+  color = vec4(c, 1.0);
+}`;
 
-  function create_status_announcer(status_element) {
-    assert(status_element !== null, "copy-status element missing");
-    assert(status_element.nodeType === Node.ELEMENT_NODE, "copy-status must be an element");
+const flatVertex = `#version 300 es
+in vec2 corner;
+uniform vec4 uBox;
+uniform float uDepth;
+out vec2 vCorner;
+void main() {
+  vCorner = corner;
+  gl_Position = vec4(mix(uBox.xy, uBox.zw, corner), uDepth, 1.0);
+}`;
 
-    let clear_timer_id = null;
-    let announce_frame_id = null;
+const flatFragment = `#version 300 es
+precision highp float;
+in vec2 vCorner;
+uniform sampler2D uMark;
+uniform vec4 uColor;
+uniform float uMarked;
+out vec4 color;
+void main() {
+  float a = uMarked > 0.5 ? texture(uMark, vec2(vCorner.x, 1.0 - vCorner.y)).a : 1.0;
+  if (a < 0.02) discard;
+  color = vec4(uColor.rgb * a, a);
+}`;
 
-    return function announce(message) {
-      assert(typeof message === "string", "status message must be a string");
-      assert(message.length > 0, "status message must be non-empty");
+const buildLink = () => {
+  const around = 44;
+  const bends = 40;
+  const path = [];
+  for (let i = 0; i <= bends; i++) path.push([Math.PI * (i / bends), STRAIGHT]);
+  for (let i = 0; i <= bends; i++) path.push([Math.PI * (1 + i / bends), -STRAIGHT]);
+  const data = [];
+  const faces = [];
+  path.forEach(([angle, lift]) => {
+    const out = [Math.cos(angle), Math.sin(angle)];
+    for (let j = 0; j < around; j++) {
+      const turn = (2 * Math.PI * j) / around;
+      const n = [out[0] * Math.cos(turn), out[1] * Math.cos(turn), Math.sin(turn)];
+      data.push(out[0] * BEND + n[0] * WIRE, out[1] * BEND + lift + n[1] * WIRE, n[2] * WIRE, ...n);
+    }
+  });
+  path.forEach((_, i) => {
+    const next = (i + 1) % path.length;
+    for (let j = 0; j < around; j++) {
+      const k = (j + 1) % around;
+      const [a, b, c, d] = [i * around + j, next * around + j, next * around + k, i * around + k];
+      faces.push(a, b, c, a, c, d);
+    }
+  });
+  return { data: new Float32Array(data), faces: new Uint16Array(faces) };
+};
 
-      if (announce_frame_id !== null) {
-        window.cancelAnimationFrame(announce_frame_id);
-        announce_frame_id = null;
-      }
-      if (clear_timer_id !== null) {
-        window.clearTimeout(clear_timer_id);
-        clear_timer_id = null;
-      }
+const createForge = (surface) => {
+  const gl = surface.getContext("webgl2", {
+    antialias: true,
+    alpha: false,
+    powerPreference: "high-performance",
+    failIfMajorPerformanceCaveat: true,
+  });
+  if (!gl) return null;
+  const program = (vertex, fragment, attributes) => {
+    const built = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+      gl.attachShader(built, shader);
+    }
+    attributes.forEach((name, at) => gl.bindAttribLocation(built, at, name));
+    gl.linkProgram(built);
+    if (!gl.getProgramParameter(built, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(built));
+    const at = {};
+    const count = gl.getProgramParameter(built, gl.ACTIVE_UNIFORMS);
+    for (let i = 0; i < count; i++) {
+      const name = gl.getActiveUniform(built, i).name.replace("[0]", "");
+      at[name] = gl.getUniformLocation(built, name);
+    }
+    return { built, at };
+  };
+  const steel = program(vertexSource, fragmentSource(false), ["position", "normal"]);
+  const torn = program(vertexSource, fragmentSource(true), ["position", "normal"]);
+  const flat = program(flatVertex, flatFragment, ["corner"]);
+  const mesh = buildLink();
+  const linkArray = gl.createVertexArray();
+  gl.bindVertexArray(linkArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, mesh.data, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.faces, gl.STATIC_DRAW);
+  const flatArray = gl.createVertexArray();
+  gl.bindVertexArray(flatArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+  const mark = gl.createTexture();
+  return { gl, steel, torn, flat, linkArray, flatArray, mark, faces: mesh.faces.length };
+};
 
-      status_element.textContent = "";
-      announce_frame_id = window.requestAnimationFrame(() => {
-        announce_frame_id = null;
-        status_element.textContent = message;
-        clear_timer_id = window.setTimeout(() => {
-          status_element.textContent = "";
-          clear_timer_id = null;
-        }, COPY_RESET_DELAY_MS);
-      });
+const paintMark = (forge, width) => {
+  const { gl } = forge;
+  const box = wordmark.viewBox.baseVal;
+  const sheet = document.createElement("canvas");
+  sheet.width = Math.min(4096, Math.ceil(width));
+  sheet.height = Math.ceil((sheet.width * box.height) / box.width);
+  const pen = sheet.getContext("2d");
+  pen.scale(sheet.width / box.width, sheet.width / box.width);
+  pen.translate(-box.x, -box.y);
+  wordmark.querySelectorAll("path").forEach((path) => {
+    pen.lineWidth = Number(path.getAttribute("stroke-width"));
+    pen.stroke(new Path2D(path.getAttribute("d")));
+  });
+  gl.bindTexture(gl.TEXTURE_2D, forge.mark);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, sheet);
+  gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+};
+
+const viewOf = (tilt, roll, twist) => {
+  const [ct, st, cr, sr] = [Math.cos(tilt), Math.sin(tilt), Math.cos(roll), Math.sin(roll)];
+  const across = [cr, sr, 0];
+  const along = [-sr * ct, cr * ct, -st];
+  const toward = [-sr * st, cr * st, ct];
+  const [c, s] = [Math.cos(twist), Math.sin(twist)];
+  return [...across.map((part, i) => part * c - toward[i] * s), ...along, ...toward.map((part, i) => part * c + across[i] * s)];
+};
+
+const unview = (m, v) => [
+  m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+  m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+  m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+];
+
+const unit = (v) => {
+  const size = Math.hypot(...v);
+  return v.map((part) => part / size);
+};
+
+const light = unit([-0.55, 0.62, 0.62]);
+const rest = [0, 0, 0, 1];
+
+let forge = null;
+let layout = null;
+let here = null;
+let pending = 0;
+let pulled = null;
+let sharpness = 1;
+let fence = null;
+let fencedAt = 0;
+let late = 0;
+let lateFrames = 0;
+
+const LATE_AFTER_MS = 70;
+const LATE_FRAMES_MAX = 12;
+const LATE_WEIGHT_MAX = 4;
+const SHARPNESS_MIN = 0.4;
+
+const noteSection = () => {
+  here = scrollY > 0 ? sections.find((element) => element.getBoundingClientRect().bottom > innerHeight / 2) : null;
+};
+
+const wear = (look) => {
+  root.className = look;
+  if (look === "still") counters.forEach((number, i) => (number.textContent = countsWritten[i]));
+  here?.scrollIntoView({ block: "start", behavior: "instant" });
+};
+
+const goStill = () => {
+  if (!forge) return;
+  forge = null;
+  fence = null;
+  wear("still");
+};
+
+const watchPace = () => {
+  const { gl } = forge;
+  if (!fence) return;
+  const done = gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED;
+  if (!done) {
+    late = Math.min(Math.floor((performance.now() - fencedAt) / LATE_AFTER_MS), LATE_WEIGHT_MAX);
+    return;
+  }
+  gl.deleteSync(fence);
+  fence = null;
+  lateFrames = late ? lateFrames + late : Math.max(0, lateFrames - 1);
+  late = 0;
+  if (lateFrames < LATE_FRAMES_MAX) return;
+  lateFrames = 0;
+  if (sharpness <= SHARPNESS_MIN) {
+    goStill();
+    return;
+  }
+  sharpness = Math.max(SHARPNESS_MIN, sharpness * 0.75);
+  measure();
+};
+
+const markPace = () => {
+  if (fence) return;
+  const { gl } = forge;
+  fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+  gl.flush();
+  fencedAt = performance.now();
+};
+
+const captionEnd = () => {
+  const steps = document.querySelector("#limits .steps");
+  return Math.max(...[...steps.querySelectorAll("dd")].map((line) => steps.offsetTop + line.offsetTop + line.offsetHeight));
+};
+
+const measure = () => {
+  const height = innerHeight;
+  const portrait = innerWidth < height * 0.86 || innerWidth < 760;
+  const scroll = scrollY;
+  const spans = sections.map((element) => {
+    const box = element.getBoundingClientRect();
+    const top = box.top + scroll;
+    return { element, id: element.id, field: element.dataset.field, top, end: top + box.height, length: Math.max(box.height - height, 1) };
+  });
+  const keys = spans.flatMap(({ id, top, length }) =>
+    (wide[id] || []).map((key) => ({ ...key, ...(portrait ? tall[id] : {}), ...(height < 720 ? (portrait ? lowTall : low)[id] : {}), scroll: top + key.at * length })),
+  );
+  const clearance = 1 - 2 * (captionEnd() / height + CHAIN_RISE + CAPTION_GAP);
+  for (const key of keys) if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
+  const rider = keys.at(-1);
+  if (rider.ride) rider.y += (2 * (rider.scroll - keys.at(-2).scroll)) / height;
+  const marks = spans.flatMap(({ element, top, length }) =>
+    (element.dataset.heights || "").split(" ").filter(Boolean).map((pair) => {
+      const [at, value] = pair.split(":").map(Number);
+      return { scroll: top + at * length, value };
+    }),
+  );
+  layout = { width: innerWidth, height, portrait, spans, keys, marks };
+  const density = Math.max(1, Math.min(devicePixelRatio || 1, portrait ? 2.5 : 2) * sharpness);
+  const [w, h] = [Math.round(innerWidth * density), Math.round(canvas.clientHeight * density)];
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    paintMark(forge, wordmark.getBoundingClientRect().width * density);
+  }
+};
+
+const around = (list, scroll) => {
+  let next = list.findIndex((key) => key.scroll > scroll);
+  if (next === -1) next = list.length;
+  const a = list[Math.max(0, next - 1)];
+  const b = list[Math.min(list.length - 1, next)];
+  return [a, b, a === b ? 0 : clamp((scroll - a.scroll) / Math.max(b.scroll - a.scroll, 1))];
+};
+
+const heightAt = (scroll) => {
+  const [a, b, t] = around(layout.marks, scroll);
+  return Math.round(mix(a.value, b.value, t));
+};
+
+const progressOf = (id, scroll) => {
+  const span = layout.spans.find((each) => each.id === id);
+  return clamp((scroll - span.top) / span.length);
+};
+
+const poseAt = (scroll) => {
+  const [a, b, t] = around(layout.keys, scroll);
+  const smooth = a.ride && b.ride ? t : ease(t);
+  const pose = {};
+  let hole = null;
+  if (a.hole || b.hole) {
+    const box = wordmarkHole.getBoundingClientRect();
+    hole = {
+      x: ((box.left + box.width / 2) / layout.width) * 2 - 1,
+      y: 1 - ((box.top + box.height / 2) / layout.height) * 2,
     };
   }
+  const from = a.hole ? { ...a, ...hole } : a;
+  const to = b.hole ? { ...b, ...hole } : b;
+  for (const name of ["x", "y", "r", "tilt", "roll"]) pose[name] = mix(from[name], to[name], smooth);
+  pose.twist = mix(a.twist, b.twist, t);
+  pose.pull = mix(a.pull, b.pull, a.at === 0.28 || b.at === 0.28 ? smooth : t);
+  return pose;
+};
 
-  function copy_label_text(wrap_element) {
-    assert(wrap_element !== null, "code-wrap element missing");
-    const explicit_label = wrap_element.getAttribute("data-copy-label");
-    assert(explicit_label !== null, "code-wrap missing data-copy-label");
-    const trimmed_label = explicit_label.trim();
-    assert(trimmed_label.length > 0, "data-copy-label must be non-empty");
-    return trimmed_label;
-  }
+const drawChain = (pose, state, dx) => {
+  const { gl, steel, torn, linkArray, faces } = forge;
+  const size = pose.r;
+  const twist = pose.twist * RADIANS;
+  const view = viewOf(pose.tilt * RADIANS, pose.roll * RADIANS, twist);
+  const place = [(pose.x * layout.width) / layout.height / 2 + dx, pose.y / 2];
+  const lightChain = unview(view, light);
+  const eyeChain = unview(view, [0, 0, 1]);
 
-  function region_label_text(pre_element) {
-    assert(pre_element !== null, "code-wrap missing pre element");
-    assert(pre_element.getAttribute("tabindex") === "0", "code pre must be keyboard focusable");
-    assert(pre_element.getAttribute("role") === "region", "code pre must have role=region");
-
-    const labelledby = pre_element.getAttribute("aria-labelledby");
-    assert(labelledby !== null, "code pre missing aria-labelledby");
-    const label_ids = labelledby.trim().split(/\s+/).filter((token) => token.length > 0);
-    assert(label_ids.length > 0, "code pre aria-labelledby must be non-empty");
-    assert(label_ids.length <= ARIA_LABEL_IDS_MAX, "code pre aria-labelledby exceeds bound");
-
-    const parts = [];
-    for (let id_index = 0; id_index < label_ids.length; id_index += 1) {
-      const label_id = label_ids[id_index];
-      const target = document.getElementById(label_id);
-      assert(target !== null, `missing aria-labelledby target: ${label_id}`);
-      const target_text = target.textContent.trim();
-      assert(target_text.length > 0, `empty aria-labelledby target: ${label_id}`);
-      parts.push(target_text);
+  const shown = [];
+  const reach = Math.ceil(2.4 / (size * PITCH)) + 2;
+  const center = Math.round(pose.pull);
+  const beyond = pose.tilt > 30 ? 34 : 0;
+  for (let i = center - reach - beyond; i <= center + reach; i++) {
+    let y = (pose.pull - i) * PITCH;
+    let turn = (((i % 2) + 2) % 2) * Math.PI / 2;
+    let late = 0;
+    if (state.breaking && i > BAD) {
+      y += PITCH * state.close;
+      turn += (Math.PI / 2) * state.close;
     }
-
-    const resolved = parts.join(" ");
-    assert(resolved.length > 0, "code pre region label must be non-empty");
-    return resolved;
+    if (i > state.last) continue;
+    if (i > state.last - 1 && state.arrive < 1) late = (1 - state.arrive) * -PITCH * 2.2;
+    y += late;
+    const middle = [view[3] * y * size, view[4] * y * size, view[5] * y * size];
+    const w = CAMERA - middle[2];
+    const span = (STRAIGHT + BEND + WIRE) * size * 1.6;
+    if (w < span + 0.12) continue;
+    const sx = place[0] + (middle[0] * CAMERA) / w;
+    const sy = place[1] + (middle[1] * CAMERA) / w;
+    const far = (span * CAMERA) / (w - span * 0.5);
+    if (Math.abs(sx) > layout.width / layout.height / 2 + far || Math.abs(sy) > 0.5 + far) continue;
+    shown.push({ i, y, turn, w });
   }
+  shown.sort((a, b) => a.w - b.w);
+  const offset = (pose.pull - 2 * Math.round(pose.pull / 2)) * PITCH;
+  const bounds = [-1e4, 1e4];
+  if (state.last < 1e6) bounds[0] = (pose.pull - state.last) * PITCH - offset;
 
-  function copy_with_textarea(text) {
-    assert(typeof text === "string", "clipboard text must be a string");
-    assert(text.length > 0, "clipboard text must be non-empty");
-    assert(document.body !== null, "document body missing");
+  let at = null;
+  const use = (program) => {
+    if (at === program.at) return;
+    at = program.at;
+    gl.useProgram(program.built);
+    gl.uniformMatrix3fv(at.uView, false, view);
+    gl.uniform4f(at.uPlace, place[0], place[1], size, CAMERA);
+    gl.uniform2f(at.uScreen, canvas.width, canvas.height);
+    gl.uniform3fv(at.uInk, state.inks);
+    gl.uniform3fv(at.uBad, badPalette);
+    gl.uniform2f(at.uEdges, state.edges[0], state.edges[1]);
+    gl.uniform3fv(at.uGhost, state.ghosts);
+    gl.uniform1f(at.uProof, state.proof);
+    gl.uniform3fv(at.uLight, lightChain);
+    gl.uniform3fv(at.uEye, eyeChain);
+    gl.uniform2f(at.uRange, bounds[0], bounds[1]);
+    gl.uniform1f(at.uOffset, offset);
+  };
 
-    const active_element = document.activeElement;
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.className = "copy-fallback";
-    textarea.tabIndex = -1;
-    textarea.setAttribute("readonly", "");
+  const drawOne = (item, fly, move, cut, shade, pass) => {
+    use(cut ? torn : steel);
+    gl.uniform1f(at.uKey, pass === SHADE ? 0 : 1);
+    if (cut && pass !== KEYLINE) gl.disable(gl.CULL_FACE);
+    else gl.enable(gl.CULL_FACE);
+    gl.uniform3f(at.uTurn, Math.cos(item.turn), Math.sin(item.turn), item.y);
+    gl.uniform4fv(at.uFly, fly);
+    gl.uniform3fv(at.uFlyMove, move);
+    if (cut) gl.uniform1f(at.uCut, cut);
+    gl.uniform1f(at.uShade, shade);
+    gl.uniform1f(at.uIsBad, state.breaking && item.i === BAD ? 1 : 0);
+    gl.uniform1f(at.uUnbuilt, item.i > UNBUILT ? 1 : 0);
+    gl.uniform1f(at.uSwell, pass === KEYLINE ? ((state.line / layout.height) * (item.w / CAMERA)) / size : 0);
+    gl.drawElements(gl.TRIANGLES, faces, gl.UNSIGNED_SHORT, 0);
+  };
 
-    document.body.appendChild(textarea);
-    let copied = false;
-    try {
-      textarea.focus({ preventScroll: true });
-      textarea.select();
-      textarea.setSelectionRange(0, textarea.value.length);
-      if (typeof document.execCommand === "function") {
-        copied = document.execCommand("copy");
-      }
-    } catch {
-      copied = false;
-    } finally {
-      textarea.remove();
-      if (
-        active_element instanceof HTMLElement &&
-        active_element !== document.body &&
-        active_element.isConnected
-      ) {
-        active_element.focus({ preventScroll: true });
-      }
-    }
-
-    assert(!textarea.isConnected, "temporary copy textarea must be removed");
-    assert(typeof copied === "boolean", "copy result must be a boolean");
-    return copied;
-  }
-
-  async function write_clipboard_text(text) {
-    assert(typeof text === "string", "clipboard text must be a string");
-    assert(text.length > 0, "clipboard text must be non-empty");
-
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      try {
-        await navigator.clipboard.writeText(text);
-        return true;
-      } catch {
-        return copy_with_textarea(text);
-      }
-    }
-
-    return copy_with_textarea(text);
-  }
-
-  function transition_copy_state(controller, next_state) {
-    assert(Object.hasOwn(COPY_LABEL, next_state), "unknown copy state");
-    assert(Object.hasOwn(COPY_CONTEXT_PREFIX, next_state), "unknown copy context state");
-    assert(
-      COPY_TRANSITIONS[controller.state].includes(next_state),
-      `illegal copy state transition: ${controller.state} -> ${next_state}`,
-    );
-    assert(
-      controller.label_span.parentNode === controller.button,
-      "copy label span must belong to copy button",
-    );
-    assert(
-      controller.context_span.parentNode === controller.button,
-      "copy context span must belong to copy button",
-    );
-    assert(
-      !controller.button.hasAttribute("aria-label"),
-      "copy button must derive name from DOM",
-    );
-    assert(typeof controller.copy_label === "string", "copy label must be a string");
-    assert(controller.copy_label.length > 0, "copy label must be non-empty");
-
-    if (controller.reset_timer_id !== null) {
-      window.clearTimeout(controller.reset_timer_id);
-      controller.reset_timer_id = null;
-    }
-
-    controller.state = next_state;
-    controller.label_span.textContent = COPY_LABEL[next_state];
-    controller.context_span.textContent = `${COPY_CONTEXT_PREFIX[next_state]}${controller.copy_label}`;
-    controller.button.setAttribute("aria-busy", String(next_state === COPY_STATE.COPYING));
-
-    if (next_state === COPY_STATE.COPIED || next_state === COPY_STATE.FAILED) {
-      controller.reset_timer_id = window.setTimeout(() => {
-        controller.reset_timer_id = null;
-        transition_copy_state(controller, COPY_STATE.IDLE);
-      }, COPY_RESET_DELAY_MS);
-      assert(controller.reset_timer_id !== null, "timed state must hold a reset timer");
-    } else {
-      assert(controller.reset_timer_id === null, "untimed state must not hold a reset timer");
-    }
-  }
-
-  function attach_copy_button(wrap_element, pre_element, copy_label, announce) {
-    assert(wrap_element !== null, "code-wrap element missing");
-    assert(pre_element !== null, "code-wrap missing pre element");
-    assert(pre_element.parentNode === wrap_element, "code pre must be a direct child of code-wrap");
-    assert(typeof copy_label === "string", "copy label must be a string");
-    assert(copy_label.length > 0, "copy label must be non-empty");
-    assert(typeof announce === "function", "status announcer must be a function");
-    assert(wrap_element.querySelector(".copy-btn") === null, "code-wrap already has a copy button");
-    assert(wrap_element.querySelector(".code-toolbar") === null, "code-wrap already has a toolbar");
-
-    const code_element = pre_element.querySelector("code");
-    assert(code_element !== null, "code-wrap missing code element");
-
-    const command_text = code_element.textContent.trim();
-    assert(command_text.length > 0, "code block text must be non-empty");
-
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "copy-btn";
-    const label_span = document.createElement("span");
-    label_span.textContent = COPY_LABEL[COPY_STATE.IDLE];
-
-    const context_span = document.createElement("span");
-    context_span.className = "sr-only";
-    context_span.textContent = `${COPY_CONTEXT_PREFIX[COPY_STATE.IDLE]}${copy_label}`;
-
-    button.append(label_span, context_span);
-    assert(label_span.parentNode === button, "copy label span must belong to copy button");
-    assert(context_span.parentNode === button, "copy context span must belong to copy button");
-
-    const controller = {
-      button,
-      label_span,
-      context_span,
-      copy_label,
-      state: COPY_STATE.IDLE,
-      reset_timer_id: null,
-    };
-
-    button.addEventListener("click", async () => {
-      if (controller.state === COPY_STATE.COPYING) {
-        return;
-      }
-
-      transition_copy_state(controller, COPY_STATE.COPYING);
-      const copied = await write_clipboard_text(command_text);
-      assert(typeof copied === "boolean", "clipboard write result must be a boolean");
-      if (copied) {
-        transition_copy_state(controller, COPY_STATE.COPIED);
-        announce(`Copied ${copy_label} to clipboard.`);
+  gl.bindVertexArray(linkArray);
+  for (const pass of [DEPTH, SHADE, KEYLINE]) {
+    gl.colorMask(pass !== DEPTH, pass !== DEPTH, pass !== DEPTH, true);
+    gl.cullFace(pass === KEYLINE ? gl.FRONT : gl.BACK);
+    for (const item of shown) {
+      if (state.breaking && item.i === BAD && state.fly > 0) {
+        const t = state.fly;
+        const drop = (side) => ({
+          fly: quaternion([0.35, side * 0.4, side], t * (side > 0 ? 2.1 : 2.6)),
+          move: [side * t * 9 + side * 0.25 * Math.min(1, t * 20), side * t * 3 - t * t * 17, 6 * t],
+        });
+        for (const side of [1, -1]) {
+          const half = drop(side);
+          drawOne(item, half.fly, half.move, side, 0, pass);
+        }
+      } else if (state.torn && item.i === TORN) {
+        const t = state.shed;
+        drawOne(item, quaternion([0.2, 0.3, 1], t * 1.2), [0, -t * t * 26, 0], 1, t > 0 ? 0 : 1, pass);
       } else {
-        transition_copy_state(controller, COPY_STATE.FAILED);
-        announce(`Could not copy ${copy_label} to clipboard.`);
-      }
-    });
-
-    const toolbar = document.createElement("div");
-    toolbar.className = "code-toolbar";
-    toolbar.appendChild(button);
-
-    wrap_element.insertBefore(toolbar, pre_element);
-    assert(toolbar.parentNode === wrap_element, "toolbar must be attached to code-wrap");
-    assert(toolbar.nextElementSibling === pre_element, "toolbar must precede pre element");
-  }
-
-  function init_install_tabs() {
-    const switcher = document.querySelector(".install-switcher");
-    assert(switcher !== null, "install-switcher element missing");
-
-    const tablist = switcher.querySelector('.install-tabs[role="tablist"]');
-    assert(tablist !== null, "install-tabs tablist missing");
-
-    const tabs = tablist.querySelectorAll(':scope > button[role="tab"]');
-    const panels = switcher.querySelectorAll(":scope > .install-panel");
-    assert(tabs.length > 0, "expected at least one install tab");
-    assert(tabs.length <= INSTALL_TABS_MAX, "install tab count exceeds bound");
-    assert(panels.length === tabs.length, "expected one panel per install tab");
-
-    const methods = [];
-    for (let index = 0; index < tabs.length; index += 1) {
-      const tab = tabs[index];
-      const panel = panels[index];
-      assert(tab.id.length > 0, "install tab missing id");
-      assert(panel.id.length > 0, "install panel missing id");
-      assert(document.getElementById(tab.id) === tab, `duplicate install tab id: ${tab.id}`);
-      assert(document.getElementById(panel.id) === panel, `duplicate install panel id: ${panel.id}`);
-      assert(
-        tab.getAttribute("aria-controls") === panel.id,
-        `wrong panel for install tab: ${tab.id}`,
-      );
-      methods.push({ tab, panel });
-    }
-
-    function activate_tab(next_index) {
-      assert(Number.isInteger(next_index), "tab index must be an integer");
-      assert(next_index >= 0, "negative tab index");
-      assert(next_index < methods.length, "tab index out of bounds");
-
-      for (let index = 0; index < methods.length; index += 1) {
-        const { tab, panel } = methods[index];
-        const selected = index === next_index;
-        tab.setAttribute("aria-selected", String(selected));
-        tab.tabIndex = selected ? 0 : -1;
-        panel.hidden = !selected;
+        drawOne(item, rest, [0, 0, 0], 0, state.breaking && state.fly > 0 ? (Math.abs(item.i - BAD) < 3 ? 0 : 1) : 1, pass);
       }
     }
+  }
+};
 
-    for (let index = 0; index < methods.length; index += 1) {
-      const { tab, panel } = methods[index];
-      panel.setAttribute("role", "tabpanel");
-      panel.setAttribute("aria-labelledby", tab.id);
-      panel.tabIndex = 0;
+const quaternion = (axis, angle) => {
+  const [x, y, z] = unit(axis);
+  const s = Math.sin(angle / 2);
+  return [x * s, y * s, z * s, Math.cos(angle / 2)];
+};
 
-      tab.addEventListener("click", () => {
-        activate_tab(index);
-        tab.focus();
-      });
+const drawField = (color, top, bottom) => {
+  const { gl, flat, flatArray } = forge;
+  gl.useProgram(flat.built);
+  gl.bindVertexArray(flatArray);
+  gl.uniform4f(flat.at.uBox, -1, bottom, 1, top);
+  gl.uniform1f(flat.at.uDepth, 0.9999);
+  gl.uniform1f(flat.at.uMarked, 0);
+  gl.uniform4f(flat.at.uColor, color[0], color[1], color[2], 1);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+};
 
-      tab.addEventListener("keydown", (event) => {
-        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
-          return;
-        }
+const drawMark = () => {
+  const box = wordmark.getBoundingClientRect();
+  if (box.bottom < 0) return;
+  const { gl, flat, flatArray } = forge;
+  gl.useProgram(flat.built);
+  gl.bindVertexArray(flatArray);
+  const x = (value) => (value / layout.width) * 2 - 1;
+  const y = (value) => 1 - (value / canvas.clientHeight) * 2;
+  gl.uniform4f(flat.at.uBox, x(box.left), y(box.bottom), x(box.right), y(box.top));
+  gl.uniform1f(flat.at.uDepth, 1 - 0.2 / CAMERA);
+  gl.uniform1f(flat.at.uMarked, 1);
+  const ink = rgb(inks.orange[1]);
+  gl.uniform4f(flat.at.uColor, ink[0], ink[1], ink[2], 1);
+  gl.bindTexture(gl.TEXTURE_2D, forge.mark);
+  gl.disable(gl.CULL_FACE);
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.disable(gl.BLEND);
+};
 
-        let next_index;
-        switch (event.key) {
-          case "ArrowRight":
-            next_index = (index + 1) % methods.length;
-            break;
-          case "ArrowLeft":
-            next_index = (index + methods.length - 1) % methods.length;
-            break;
-          case "Home":
-            next_index = 0;
-            break;
-          case "End":
-            next_index = methods.length - 1;
-            break;
-          default:
-            return;
-        }
-
-        event.preventDefault();
-        activate_tab(next_index);
-        methods[next_index].tab.focus();
+const setSteps = (scroll) => {
+  for (const { element, top, end, length } of layout.spans) {
+    const entering = (top - scroll) / layout.height;
+    const leaving = 1 - (end - scroll) / layout.height;
+    const keep = element.dataset.keep;
+    element.classList.toggle("off", (keep !== "in" && entering > Number(element.dataset.enter ?? 0.26)) || (keep !== "out" && leaving > 0.2));
+    const p = (scroll - top) / length;
+    for (const group of element.querySelectorAll(".steps, .mark")) {
+      const steps = [...group.children];
+      const current = steps.findLastIndex((step) => p >= Number(step.dataset.step));
+      steps.forEach((step, i) => {
+        step.classList.toggle("now", i === Math.max(current, 0));
+        step.classList.toggle("past", i < current);
       });
     }
-
-    activate_tab(0);
-    tablist.hidden = false;
   }
+};
 
-  const announce = create_status_announcer(document.getElementById("copy-status"));
-  const code_blocks = document.querySelectorAll(".code-wrap");
-  assert(code_blocks.length > 0, "expected at least one code-wrap block");
-  assert(code_blocks.length <= CODE_BLOCKS_MAX, "code-wrap block count exceeds bound");
+const draw = () => {
+  pending = 0;
+  if (!forge) return;
+  noteSection();
+  if (!root.classList.contains("live")) return;
+  watchPace();
+  if (!forge) return;
+  const scroll = clamp(scrollY, 0, root.scrollHeight - innerHeight);
+  const { gl } = forge;
+  const height = layout.height;
+  const ratio = canvas.height / canvas.clientHeight;
+  const plug = progressOf("plug", scroll);
+  const dark = plug > 0.4 && plug < 0.7;
+  root.classList.toggle("dark", dark);
 
-  const seen_labels = new Set();
-  const seen_region_labels = new Set();
-  for (let block_index = 0; block_index < code_blocks.length; block_index += 1) {
-    const wrap_element = code_blocks[block_index];
-    const copy_label = copy_label_text(wrap_element);
-    assert(!seen_labels.has(copy_label), `duplicate data-copy-label: ${copy_label}`);
-    seen_labels.add(copy_label);
+  const visible = layout.spans.filter(({ top, end }) => end > scroll && top < scroll + height).slice(0, 3);
+  while (visible.length < 3) visible.push(visible[visible.length - 1]);
+  const fields = visible.map(({ id, field }) => (id === "plug" && dark ? "black" : field));
+  const edge = (span) => canvas.height - (span.end - scroll) * ratio;
+  const inkList = new Float32Array(45);
+  fields.forEach((name, i) => inkList.set(palettes[name], i * 15));
+  const headers = progressOf("headers", scroll);
+  const broken = progressOf("broken", scroll);
 
-    assert(wrap_element.querySelectorAll("pre").length === 1, "code-wrap must contain one pre element");
-    const pre_element = wrap_element.querySelector(":scope > pre");
-    assert(pre_element !== null, "code-wrap missing direct pre element");
-    assert(pre_element.parentNode === wrap_element, "code pre must be a direct child of code-wrap");
+  const pose = poseAt(scroll);
+  const settled = pulled === null || Math.abs(pose.pull - pulled) > 12;
+  pulled = settled ? pose.pull : mix(pulled, pose.pull, 0.32);
+  const moving = Math.abs(pose.pull - pulled) > 0.002;
+  if (!moving) pulled = pose.pull;
+  pose.pull = pulled;
 
-    const region_label = region_label_text(pre_element);
-    assert(!seen_region_labels.has(region_label), `duplicate code region label: ${region_label}`);
-    seen_region_labels.add(region_label);
-
-    attach_copy_button(wrap_element, pre_element, copy_label, announce);
+  const growing = plug > 0 && plug < 1;
+  let last = progressOf("status", scroll) > 0.5 ? TIP : 1e9;
+  let arrive = 1;
+  if (growing) {
+    const written = plug < 0.4 ? 136.5 + (plug / 0.4) * 4.5 : plug < 0.78 ? TORN : TORN + ((plug - 0.78) / 0.22) * 14;
+    last = plug < 0.4 ? Math.min(TORN - 1, Math.floor(written)) : Math.floor(written);
+    arrive = plug < 0.4 && written < TORN ? ramp(written % 1, 0, 0.6) : plug < 0.78 ? 1 : ramp(written % 1, 0, 0.6);
+    if (plug >= 0.74 && plug < 0.78) last = TORN - 1;
   }
+  const state = {
+    inks: inkList,
+    edges: [edge(visible[0]), edge(visible[1])],
+    ghosts: visible.map(({ id }) => (id === "headers" ? 1 : id === "status" ? 2 : 0)),
+    proof: mix(-0.02, 1.02, ramp(headers, 0.52, 0.86)) * canvas.height,
+    line: layout.portrait ? 2.4 : 4,
+    breaking: broken > 0 && scroll < layout.spans.find(({ id }) => id === "plug").top,
+    fly: broken < 0.3 ? 0 : (broken - 0.3) / 0.45,
+    close: ramp(broken, 0.5, 0.64),
+    torn: plug >= 0.4 && plug < 0.74,
+    shed: clamp((plug - 0.68) / 0.06),
+    last,
+    arrive,
+  };
 
-  init_install_tabs();
-})();
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.disable(gl.DEPTH_TEST);
+  gl.disable(gl.CULL_FACE);
+  gl.depthMask(false);
+  const ndc = (value) => clamp((value / canvas.height) * 2 - 1, -1, 1);
+  drawField(palettes[fields[2]], 1, -1);
+  drawField(palettes[fields[1]], 1, ndc(state.edges[1]));
+  drawField(palettes[fields[0]], 1, ndc(state.edges[0]));
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(true);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+
+  const twin = progressOf("code", scroll);
+  const apart = ramp(twin, 0.42, 0.6);
+  if (apart > 0 && scroll < layout.spans.find(({ id }) => id === "status").top + height * 0.05) {
+    const gap = apart * (layout.portrait ? 0 : 0.19);
+    const lift = apart * (layout.portrait ? 0.17 : 0);
+    drawChain({ ...pose, y: pose.y + lift }, state, -gap);
+    drawChain({ ...pose, y: pose.y - lift }, state, gap);
+  } else {
+    drawChain(pose, state, 0);
+  }
+  drawMark();
+  markPace();
+
+  const under = visible[0].end - scroll > 40 ? fields[0] : fields[1];
+  topBar.dataset.over = under;
+  topBar.classList.toggle("gone", layout.spans.at(-1).top < scroll - 60);
+  const count = grouped.format(heightAt(scroll));
+  let shownLarge = false;
+  counters.forEach((number) => {
+    if (number.textContent !== count) number.textContent = count;
+  });
+  for (const { element, top, end } of layout.spans) {
+    if (element.querySelector(".stage .count") && top < scroll + height * 0.6 && end > scroll + height * 0.4) shownLarge = true;
+  }
+  smallHeight.classList.toggle("away", shownLarge);
+  setSteps(scroll);
+  if (moving) request();
+};
+
+const request = () => {
+  if (!pending) pending = requestAnimationFrame(draw);
+};
+
+const fits = () => innerHeight >= 520;
+
+const remeasure = () => {
+  if (!forge) return;
+  const look = fits() ? "live" : "still";
+  if (!root.classList.contains(look)) wear(look);
+  if (look === "still") return;
+  measure();
+  request();
+};
+
+const begin = () => {
+  if (!stillness.matches) {
+    try {
+      forge = createForge(canvas);
+    } catch {
+      forge = null;
+    }
+  }
+  if (!forge) {
+    root.className = "still";
+    return;
+  }
+  addEventListener("error", goStill);
+  remeasure();
+  addEventListener("scroll", request, { passive: true });
+  addEventListener("resize", remeasure);
+  document.fonts.ready.then(remeasure);
+  canvas.addEventListener("webglcontextlost", goStill);
+};
+
+stillness.addEventListener("change", () => location.reload());
+
+document.addEventListener("focusin", ({ target }) => {
+  const step = target.closest(".live .steps > *");
+  if (!step) return;
+  const section = step.closest("section");
+  if (step.classList.contains("now") && !section.classList.contains("off")) return;
+  requestAnimationFrame(() => {
+    const { top, length } = layout.spans.find(({ element }) => element === section);
+    const from = Number(step.dataset.step);
+    const to = Number(step.nextElementSibling?.dataset.step ?? 1);
+    scrollTo({ top: top + (from + (to - from) * 0.4) * length, behavior: "instant" });
+  });
+});
+
+const said = document.querySelector(".said");
+document.querySelectorAll("[data-copy]").forEach((button) => {
+  const code = document.getElementById(button.dataset.copy);
+  const label = button.textContent;
+  let reset = 0;
+  button.hidden = false;
+  button.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(code.textContent.trim());
+      button.textContent = "Copied";
+      said.textContent = "Command copied";
+    } catch {
+      getSelection().selectAllChildren(code);
+      button.textContent = "Selected";
+      said.textContent = "Command selected. Press Control C or Command C to copy it.";
+    }
+    clearTimeout(reset);
+    reset = setTimeout(() => {
+      button.textContent = label;
+      said.textContent = "";
+    }, 2200);
+  });
+});
+
+begin();
