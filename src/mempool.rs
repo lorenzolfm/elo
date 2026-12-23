@@ -581,6 +581,10 @@ impl Mempool {
         self.entry(self.entries.spender(outpoint)?)
     }
 
+    pub(crate) fn is_spent(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
+        self.entries.spender(outpoint.outpoint()).is_some()
+    }
+
     fn entry(&self, id: TxId) -> Option<&Entry> {
         self.entries.by_id.get(&id).map(Box::as_ref)
     }

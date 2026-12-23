@@ -827,6 +827,7 @@ impl TableEntry {
         self.outpoint
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn value(&self) -> &TableValue {
         &self.value
     }
@@ -931,6 +932,7 @@ impl Nursery {
         self.bytes_used
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -2985,7 +2987,7 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
     })
 }
 
-fn read_indexed_table_entries_from_grid<G: GridReader>(
+fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
     grid: &G,
     index_address: crate::grid::BlockAddress,
     index_payload: &[u8],
@@ -3924,7 +3926,7 @@ enum OwnedTableLookup {
     Miss,
 }
 
-fn read_verified_single_block<G: GridReader>(
+fn read_verified_single_block<G: GridBlockReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
     meta: &TableMeta,
@@ -4125,7 +4127,7 @@ fn lookup_table_on_grid<G: GridBlockReader>(
     Ok(lookup)
 }
 
-fn read_table_entries_with_blocks<G: GridReader>(
+fn read_table_entries_with_blocks<G: GridBlockReader>(
     grid: &G,
     meta: &TableMeta,
 ) -> Result<(Vec<TableEntry>, Vec<crate::grid::BlockAddress>), ForestError> {
@@ -5801,7 +5803,7 @@ impl<'a> LevelCursor<'a> {
         }
     }
 
-    fn from_tables<G: GridReader>(
+    fn from_tables<G: GridBlockReader>(
         grid: &G,
         tables: &'a [std::sync::Arc<TableMeta>],
     ) -> Result<LevelCursor<'a>, ForestError> {
@@ -5815,7 +5817,7 @@ impl<'a> LevelCursor<'a> {
         Ok(cursor)
     }
 
-    fn load_next_table<G: GridReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn load_next_table<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
         self.entries.clear();
         self.entry_index = 0;
         let remaining = self.tables.len().saturating_sub(self.table_index);
@@ -5835,7 +5837,7 @@ impl<'a> LevelCursor<'a> {
         self.entries.get(self.entry_index)
     }
 
-    fn advance<G: GridReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn advance<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
         assert!(self.entry_index < self.entries.len());
         self.entry_index += 1;
         if self.entry_index >= self.entries.len() {
@@ -5845,15 +5847,15 @@ impl<'a> LevelCursor<'a> {
     }
 }
 
-fn for_each_coin_from_reader<G: GridReader>(
+fn for_each_coin_from_reader<G: GridBlockReader>(
     grid: &G,
-    nursery: &Nursery,
+    nursery_entries: Vec<TableEntry>,
     manifest: &LevelManifest,
     mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin),
 ) -> Result<(), ForestError> {
     let mut cursors: Vec<LevelCursor<'_>> =
         Vec::with_capacity(1 + manifest.levels[0].len() + (FOREST_LEVELS_COUNT - 1));
-    let mut total_entries: usize = nursery.len();
+    let mut total_entries: usize = nursery_entries.len();
     for level in &manifest.levels {
         for table in level.iter() {
             total_entries = total_entries
@@ -5861,7 +5863,6 @@ fn for_each_coin_from_reader<G: GridReader>(
                 .expect("forest entry count fits in usize");
         }
     }
-    let nursery_entries = nursery.sorted_entries();
     if !nursery_entries.is_empty() {
         cursors.push(LevelCursor::from_entries(nursery_entries));
     }
@@ -5973,6 +5974,58 @@ pub(crate) struct PreparedForestReset {
 impl PreparedForestReset {
     pub(crate) fn grid_checkpoint(&self) -> &crate::grid::GridCheckpoint {
         self.prepared_grid.checkpoint()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ForestVersion(std::sync::Arc<LevelManifest>);
+
+impl PartialEq for ForestVersion {
+    fn eq(&self, other: &ForestVersion) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ForestVersion {}
+
+#[derive(Debug)]
+struct ScannedTables {
+    version: ForestVersion,
+    reader: crate::grid::OwnedGridBlockReader,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct CoinScan {
+    nursery_entries: Vec<TableEntry>,
+    tables: Option<ScannedTables>,
+}
+
+impl CoinScan {
+    pub(crate) fn from_nursery_entries(nursery_entries: Vec<TableEntry>) -> CoinScan {
+        CoinScan {
+            nursery_entries,
+            tables: None,
+        }
+    }
+
+    pub(crate) fn version(&self) -> Option<ForestVersion> {
+        self.tables.as_ref().map(|tables| tables.version.clone())
+    }
+
+    pub(crate) fn for_each_coin(
+        self,
+        mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin),
+    ) -> Result<(), ForestError> {
+        let Some(ScannedTables { version, reader }) = self.tables else {
+            for entry in &self.nursery_entries {
+                if let TableValue::Coin(coin) = &entry.value {
+                    visit(entry.outpoint(), coin);
+                }
+            }
+            return Ok(());
+        };
+        for_each_coin_from_reader(&reader, self.nursery_entries, &version.0, visit)
     }
 }
 
@@ -6947,6 +7000,40 @@ impl ExternalCoinForest {
         Ok(PrefetchedCoins { entries })
     }
 
+    pub(crate) fn coin_scan(
+        &self,
+        reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
+    ) -> Result<CoinScan, ForestError> {
+        if self.grid.needs_recovery() {
+            return Err(ForestError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        let nursery_entries = self.nursery.sorted_entries();
+        if self.manifest.table_count() == 0 {
+            return Ok(CoinScan::from_nursery_entries(nursery_entries));
+        }
+        let reader = reader.ok_or_else(|| {
+            crate::grid::GridError::Io(crate::storage::StorageError::from_io(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Read,
+                &std::io::ErrorKind::Unsupported.into(),
+            ))
+        })?;
+        Ok(CoinScan {
+            nursery_entries,
+            tables: Some(ScannedTables {
+                version: self.version(),
+                reader: self.grid.block_reader_with_sector_reader(reader),
+            }),
+        })
+    }
+
+    pub(crate) fn version(&self) -> ForestVersion {
+        ForestVersion(std::sync::Arc::clone(&self.manifest))
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_each_coin(
         &self,
         storage: &dyn crate::storage::Storage,
@@ -6959,7 +7046,7 @@ impl ExternalCoinForest {
         }
         for_each_coin_from_reader(
             &self.grid.as_reader(storage),
-            &self.nursery,
+            self.nursery.sorted_entries(),
             &self.manifest,
             visit,
         )

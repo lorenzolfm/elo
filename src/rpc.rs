@@ -8,6 +8,7 @@ use crate::serialize::Decode;
 
 mod mempool;
 mod peer_control;
+mod utxo;
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -169,6 +170,8 @@ enum RpcMethod {
     GetMempoolEntry,
     GetMempoolInfo,
     GetRawMempool,
+    GetTxOut,
+    GetTxOutSetInfo,
     Help,
     Stop,
     Uptime,
@@ -425,6 +428,8 @@ impl RpcMethod {
         RpcMethod::GetMempoolEntry,
         RpcMethod::GetMempoolInfo,
         RpcMethod::GetRawMempool,
+        RpcMethod::GetTxOut,
+        RpcMethod::GetTxOutSetInfo,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
         RpcMethod::Wait(WaitMethod::NewBlock),
@@ -645,6 +650,8 @@ For verbose = true:
             RpcMethod::GetMempoolEntry => mempool::GET_MEMPOOL_ENTRY_HELP,
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
+            RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
+            RpcMethod::GetTxOutSetInfo => utxo::GET_TX_OUT_SET_INFO_HELP,
             RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
             RpcMethod::TestMempoolAccept => mempool::TEST_MEMPOOL_ACCEPT_HELP,
             RpcMethod::GetIndexInfo => HelpEntry {
@@ -1489,10 +1496,18 @@ impl Server {
                 .into();
             }
         };
-        if let Some(RpcMethod::Wait(method)) = RpcMethod::parse(&request.method) {
-            return self
-                .handle_wait(method, request.params, request.reply)
-                .await;
+        match RpcMethod::parse(&request.method) {
+            Some(RpcMethod::Wait(method)) => {
+                return self
+                    .handle_wait(method, request.params, request.reply)
+                    .await;
+            }
+            Some(RpcMethod::GetTxOutSetInfo) => {
+                return self
+                    .answer_tx_out_set_info(request.params, request.reply)
+                    .await;
+            }
+            _ => {}
         }
         let stop = std::cell::Cell::new(false);
         let response = reply_singleton(request.reply, async |target| {
@@ -1576,7 +1591,16 @@ impl Server {
         if self.is_stopping() {
             return Ok(WaitStart::Met(self.best_block()));
         }
-        let permit = self.waits.try_acquire().map_err(|_| {
+        let permit = self.wait_permit()?;
+        Ok(WaitStart::Waits {
+            permit,
+            condition,
+            deadline: timeout.map(|timeout| started + timeout),
+        })
+    }
+
+    fn wait_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, RpcError> {
+        self.waits.try_acquire().map_err(|_| {
             RpcError::new(
                 RPC_MISC_ERROR,
                 format!(
@@ -1584,11 +1608,6 @@ impl Server {
                     crate::http::WAITS_MAX
                 ),
             )
-        })?;
-        Ok(WaitStart::Waits {
-            permit,
-            condition,
-            deadline: timeout.map(|timeout| started + timeout),
         })
     }
 
@@ -1922,6 +1941,8 @@ impl Server {
                 self.get_mempool_info().await?
             }
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
+            RpcMethod::GetTxOut => self.get_tx_out(params).await?,
+            RpcMethod::GetTxOutSetInfo => self.get_tx_out_set_info(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
@@ -2871,6 +2892,17 @@ fn optional_str_param(value: Option<&crate::json::Value>) -> Result<Option<&str>
     value
         .filter(|value| !value.is_null())
         .map(parse_str_param)
+        .transpose()
+}
+
+fn optional_bool_param(value: Option<&crate::json::Value>) -> Result<Option<bool>, RpcError> {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
+            })
+        })
         .transpose()
 }
 
@@ -4671,7 +4703,12 @@ pub(crate) mod fuzz {
                 assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
                 assert!(matches!(
                     response,
-                    crate::http::Response::Ok { .. } | crate::http::Response::NoContent
+                    crate::http::Response::Ok { .. }
+                        | crate::http::Response::NoContent
+                        | crate::http::Response::JsonError {
+                            status: crate::http::ErrorStatus::InternalServerError,
+                            ..
+                        }
                 ));
                 response
             }
@@ -4831,7 +4868,7 @@ mod tests {
         ))
     }
 
-    fn chain_with_connected_block() -> (
+    pub(super) fn chain_with_connected_block() -> (
         crate::chain_owner::test_support::TestChain,
         crate::block::Block,
     ) {
@@ -6977,7 +7014,9 @@ mod tests {
             );
             if !matches!(
                 method,
-                super::RpcMethod::Stop | super::RpcMethod::Wait(super::WaitMethod::NewBlock)
+                super::RpcMethod::Stop
+                    | super::RpcMethod::GetTxOutSetInfo
+                    | super::RpcMethod::Wait(super::WaitMethod::NewBlock)
             ) {
                 let probe = call(&format!(
                     r#"{{"jsonrpc":"2.0","id":10,"method":"{}","params":[]}}"#,

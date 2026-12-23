@@ -505,7 +505,7 @@ Request bodies are capped at 1 MiB, so that the largest standard transaction fit
 valid credentials can have a body of up to 9,048,576 bytes, so that a block of maximum
 weight fits in hex. A longer body gets `413`. Batches exceeding 64 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
-[wait request](#waiting-for-blocks) waits. Call `help "<command>"`
+[wait request](#waiting-for-blocks) waits or [`gettxoutsetinfo`](#unspent-outputs) reads. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
 | Category | Synopsis | Summary |
@@ -523,6 +523,8 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Blockchain` | `getmempoolentry "txid"` | Returns the mempool data of one transaction. |
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
+| `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
+| `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |
@@ -576,10 +578,32 @@ A reorganization is also a change of the best block: the reply comes when the ne
 more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
 in the best chain, while Bitcoin Core returns only while that block is the tip.
 
-At most 16 requests wait at a time, apart from the 8 connections that serve other requests. One more
+At most 16 requests wait at a time, `gettxoutsetinfo` requests included, apart from the 8 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.
+
+### Unspent outputs
+
+```sh
+bitcoin-cli -datadir=/path/to/datadir gettxout "<txid>" 0
+bitcoin-cli -datadir=/path/to/datadir -rpcclienttimeout=0 gettxoutsetinfo none
+```
+
+`gettxout` returns `null` for an output that is spent or unknown. By default it also reads the
+mempool: an output that a mempool transaction spends gives `null`, and an output that a mempool
+transaction makes has 0 `confirmations`. Set `include_mempool` to `false` to read only the chain.
+
+`gettxoutsetinfo` reads the full set at one block, while elo continues to connect blocks. The
+`hash_type` is `hash_serialized_3` (the default) or `none`, which is faster. elo has no `muhash` and
+no coinstatsindex, so `muhash` and `hash_or_height` give error `-8`, and `use_index` has no effect.
+The reply has no `disk_size`.
+
+elo makes one scan at a time, and the next request waits for it. A scan uses one of the 16 slots for
+[wait requests](#waiting-for-blocks), has no time limit, and stops when the client closes its side of
+the connection or elo stops. In a batch, the limit of 30 s applies. During the initial sync, elo can
+write over the part of the set that a scan reads. elo then starts the scan again one time, and a second
+failure gives error `-32603`. Send the request again when the sync is complete.
 
 ### Peer control
 

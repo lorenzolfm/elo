@@ -2420,6 +2420,21 @@ mod tests {
             scratch.as_bytes_mut()[..payload.len()].copy_from_slice(&payload);
             Ok(&scratch.as_bytes()[..payload.len()])
         }
+
+        fn read_blocks(
+            &self,
+            pointers: &[crate::grid::BlockPointer],
+            expected_kind: crate::grid::UserBlockKind,
+        ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
+            self.read_batches
+                .borrow_mut()
+                .push((expected_kind, pointers.len()));
+            let mut payloads = Vec::with_capacity(pointers.len());
+            for &pointer in pointers {
+                payloads.push(self.read_block(pointer, expected_kind)?);
+            }
+            Ok(payloads)
+        }
     }
 
     impl GridReader for FakeGrid {
@@ -2438,21 +2453,6 @@ mod tests {
                 .ok_or(crate::grid::GridError::Corrupt(
                     crate::grid::GridCorruptReason::AddressOutOfBounds,
                 ))
-        }
-
-        fn read_blocks(
-            &self,
-            pointers: &[crate::grid::BlockPointer],
-            expected_kind: crate::grid::UserBlockKind,
-        ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
-            self.read_batches
-                .borrow_mut()
-                .push((expected_kind, pointers.len()));
-            let mut payloads = Vec::with_capacity(pointers.len());
-            for &pointer in pointers {
-                payloads.push(self.read_block(pointer, expected_kind)?);
-            }
-            Ok(payloads)
         }
 
         fn free_set(&self) -> &crate::grid::FreeSet {

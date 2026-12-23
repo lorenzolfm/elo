@@ -1,0 +1,548 @@
+const GET_TX_OUT_ARGS: [super::HelpArg; 3] = [
+    super::HelpArg {
+        name: "txid",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The transaction id as 64 hexadecimal digits",
+    },
+    super::HelpArg {
+        name: "n",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Required,
+        description: "The index of the output in the transaction",
+    },
+    super::HelpArg {
+        name: "include_mempool",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: super::Requirement::Optional { default: "true" },
+        description: "true to add the outputs of mempool transactions and hide the outputs that they spend",
+    },
+];
+
+const GET_TX_OUT_SET_INFO_ARGS: [super::HelpArg; 3] = [
+    super::HelpArg {
+        name: "hash_type",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "\"hash_serialized_3\"",
+        },
+        description: "The hash to calculate: \"hash_serialized_3\" or \"none\"",
+    },
+    super::HelpArg {
+        name: "hash_or_height",
+        aliases: &[],
+        arg_type: "string or numeric",
+        requirement: super::Requirement::Optional {
+            default: "the current best block",
+        },
+        description: "Refused: elo has no coinstatsindex to read an earlier block from",
+    },
+    super::HelpArg {
+        name: "use_index",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: super::Requirement::Optional { default: "true" },
+        description: "Has no effect: elo has no coinstatsindex",
+    },
+];
+
+pub(super) const GET_TX_OUT_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "gettxout",
+    synopsis: "gettxout \"txid\" n ( include_mempool )",
+    description: "Returns details about an unspent transaction output, or null when it is spent or unknown.",
+    args: &GET_TX_OUT_ARGS,
+    result: "\
+For a spent or unknown output:
+null
+
+For an unspent output:
+{
+  \"bestblock\": \"hex\",            (string) The hash of the best block
+  \"confirmations\": n,            (numeric) The number of confirmations, 0 for a mempool transaction
+  \"value\": n,                    (numeric) The value in BTC
+  \"scriptPubKey\": {
+    \"asm\": \"str\",                (string) The script in readable form
+    \"desc\": \"str\",               (string) The inferred descriptor
+    \"hex\": \"hex\",                (string) The script in hex
+    \"address\": \"str\",            (string, optional) The address, when the script has one
+    \"type\": \"str\"                (string) The script type, such as pubkeyhash
+  },
+  \"coinbase\": bool               (boolean) Whether a coinbase transaction made the output
+}",
+};
+
+pub(super) const GET_TX_OUT_SET_INFO_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "gettxoutsetinfo",
+    synopsis: "gettxoutsetinfo ( \"hash_type\" hash_or_height use_index )",
+    description: "Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes.",
+    args: &GET_TX_OUT_SET_INFO_ARGS,
+    result: "\
+{
+  \"height\": n,                   (numeric) The height of the block that the statistics describe
+  \"bestblock\": \"hex\",            (string) The hash of that block
+  \"txouts\": n,                   (numeric) The number of unspent outputs
+  \"bogosize\": n,                 (numeric) A size metric that does not depend on the database
+  \"hash_serialized_3\": \"hex\",    (string, optional) The hash of the set, absent when hash_type is none
+  \"total_amount\": n,             (numeric) The sum of the values in BTC
+  \"transactions\": n              (numeric) The number of transactions with unspent outputs
+}",
+};
+
+fn output_index_param(value: Option<&crate::json::Value>) -> Result<u32, super::RpcError> {
+    let index = value
+        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: n"))?
+        .as_i64()
+        .ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not an integer as expected",
+            )
+        })?;
+    u32::try_from(index)
+        .map_err(|_| super::RpcError::new(super::RPC_MISC_ERROR, "JSON integer out of range"))
+}
+
+fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
+    use crate::chain::ReadUtxoError;
+    let message = match error {
+        ReadUtxoError::CommitInFlight => String::from("Storage commit in flight"),
+        ReadUtxoError::ChangedDuringScan => {
+            String::from("The UTXO set on disk changed during the scan. Try again.")
+        }
+        ReadUtxoError::ScanTaskFailed => String::from("Unable to read UTXO set"),
+        ReadUtxoError::Storage(error) => format!("Unable to read UTXO set: {error}"),
+    };
+    super::RpcError::new(super::RPC_INTERNAL_ERROR, message)
+}
+
+fn output_json(
+    output: &crate::mempool_desk::UnspentOutput,
+    network: crate::chainparams::Network,
+) -> crate::json::Value {
+    super::object([
+        (
+            "bestblock",
+            crate::json::Value::String(crate::chain::hash_display(output.best_block).to_string()),
+        ),
+        (
+            "confirmations",
+            crate::json::Value::unsigned(super::usize_to_u64(output.confirmations)),
+        ),
+        (
+            "value",
+            crate::json::Value::btc_amount(output.value.satoshis()),
+        ),
+        (
+            "scriptPubKey",
+            crate::script_text::script_pubkey_json(&output.script_pubkey, network),
+        ),
+        ("coinbase", crate::json::Value::Bool(output.is_coinbase)),
+    ])
+}
+
+fn stats_json(stats: &crate::utxo::UtxoSetStats) -> crate::json::Value {
+    let field = |name: &str, value| (String::from(name), value);
+    let hash_value =
+        |hash| crate::json::Value::String(crate::chain::hash_display(hash).to_string());
+    let mut fields = vec![
+        field(
+            "height",
+            crate::json::Value::unsigned(super::usize_to_u64(stats.height())),
+        ),
+        field("bestblock", hash_value(stats.best_block())),
+        field("txouts", crate::json::Value::unsigned(stats.txouts())),
+        field("bogosize", crate::json::Value::unsigned(stats.bogosize())),
+    ];
+    if let Some(hash) = stats.hash_serialized_3() {
+        fields.push(field("hash_serialized_3", hash_value(hash)));
+    }
+    fields.push(field(
+        "total_amount",
+        crate::json::Value::btc_amount(stats.total_amount()),
+    ));
+    fields.push(field(
+        "transactions",
+        crate::json::Value::unsigned(stats.transactions()),
+    ));
+    crate::json::Value::Object(fields)
+}
+
+fn set_info_params(params: super::Params) -> Result<crate::utxo::UtxoSetHash, super::RpcError> {
+    let [hash_type, hash_or_height, use_index] =
+        super::take_params(params, &GET_TX_OUT_SET_INFO_ARGS)?;
+    let hash = match super::optional_str_param(hash_type.as_ref())? {
+        None | Some("hash_serialized_3") => crate::utxo::UtxoSetHash::Serialized3,
+        Some("none") => crate::utxo::UtxoSetHash::None,
+        Some("muhash") => {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "hash_type muhash is not supported, use hash_serialized_3 or none",
+            ));
+        }
+        Some(other) => {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("'{other}' is not a valid hash_type"),
+            ));
+        }
+    };
+    super::optional_bool_param(use_index.as_ref())?;
+    if hash_or_height.is_some_and(|value| !value.is_null()) {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Querying specific block heights requires coinstatsindex",
+        ));
+    }
+    Ok(hash)
+}
+
+impl super::Server {
+    pub(super) async fn get_tx_out(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid, index, include_mempool] = super::take_params(params, &GET_TX_OUT_ARGS)?;
+        let txid = super::require_hash_param(txid.as_ref(), "txid")?;
+        let vout = output_index_param(index.as_ref())?;
+        let view = if super::optional_bool_param(include_mempool.as_ref())?.unwrap_or(true) {
+            crate::mempool_desk::CoinView::ChainAndMempool
+        } else {
+            crate::mempool_desk::CoinView::Chain
+        };
+        let outpoint = crate::transaction::OutPoint { txid, vout };
+        let Some(outpoint) = crate::transaction::NonNullOutPoint::new(outpoint) else {
+            return Ok(crate::json::Value::Null);
+        };
+        let output = self
+            .chain
+            .unspent_output(outpoint, view)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(read_error)?;
+        Ok(output.map_or(crate::json::Value::Null, |output| {
+            output_json(&output, self.chain.network())
+        }))
+    }
+
+    pub(super) async fn get_tx_out_set_info(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        self.scan_utxo_set(set_info_params(params)?).await
+    }
+
+    async fn scan_utxo_set(
+        &self,
+        hash: crate::utxo::UtxoSetHash,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+        if self.is_stopping() {
+            return Err(shutting_down());
+        }
+        let mut stop = self.stop.subscribe();
+        let stopped = stop.wait_for(|stopping| *stopping);
+        crate::http::unless(self.chain.utxo_stats(hash), stopped)
+            .await
+            .map_err(|_| shutting_down())?
+            .map_err(super::chain_unavailable)?
+            .map(|stats| stats_json(&stats))
+            .map_err(read_error)
+    }
+
+    pub(super) async fn answer_tx_out_set_info(
+        &self,
+        params: super::Params,
+        reply: super::ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        let started = set_info_params(params).and_then(|hash| Ok((hash, self.wait_permit()?)));
+        match started {
+            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
+                .await
+                .into(),
+            Ok((hash, permit)) => crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(super::reply_singleton(reply, async move |target| {
+                    super::encode_reply(&self.scan_utxo_set(hash).await?, target)
+                })),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::mempool::tests::{Rpc, coin, error, hex, output, spend, txid};
+    use super::super::tests::{
+        basic_auth, chain_with_connected_block, field, ok_json, post, start_server, temp_cookie,
+    };
+
+    #[test]
+    fn gettxout_reads_the_chain_and_the_mempool() {
+        let rpc = Rpc::new();
+        let get = |txid: &str, vout: u32, rest: &str| {
+            rpc.result("gettxout", &format!(r#"["{txid}",{vout}{rest}]"#))
+        };
+        let confirmed = crate::chain::hash_display(coin(0).txid).to_string();
+        let on_chain = get(&confirmed, 0, "");
+        assert_ne!(on_chain, "null");
+        assert_eq!(get(&confirmed, 0, ",true"), on_chain);
+        assert_eq!(get(&confirmed, 0, ",false"), on_chain);
+        assert_eq!(get(&confirmed, 0, ",null"), on_chain);
+        assert_eq!(get(&confirmed, u32::MAX, ""), "null");
+        assert_eq!(get(&"00".repeat(32), 0, ""), "null");
+        assert_eq!(get(&"00".repeat(32), u32::MAX, ""), "null");
+
+        let data = crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: vec![0x6a, 1, 7],
+        };
+        let parent = spend(&[coin(0)], vec![output(9_000_000), data]);
+        rpc.result("sendrawtransaction", &format!(r#"["{}",0]"#, hex(&parent)));
+        let parent_txid = txid(&parent);
+        assert_eq!(get(&confirmed, 0, ""), "null");
+        assert_eq!(get(&confirmed, 0, ",false"), on_chain);
+        assert_eq!(get(&parent_txid, 0, ",false"), "null");
+        assert_eq!(get(&parent_txid, 2, ""), "null");
+        let best_block = rpc.result("getbestblockhash", "[]");
+        assert_eq!(
+            get(&parent_txid, 1, ""),
+            format!(
+                r#"{{"bestblock":{best_block},"confirmations":0,"value":0.00000000,"scriptPubKey":{{"asm":"OP_RETURN 7","desc":"raw(6a0107)#4zxeh3wj","hex":"6a0107","type":"nulldata"}},"coinbase":false}}"#
+            )
+        );
+        assert!(get(&parent_txid, 0, "").contains(r#""confirmations":0,"value":0.09000000,"#));
+
+        let child = spend(
+            &[crate::transaction::OutPoint {
+                txid: parent.txid(),
+                vout: 0,
+            }],
+            vec![output(8_000_000)],
+        );
+        rpc.result("sendrawtransaction", &format!(r#"["{}",0]"#, hex(&child)));
+        assert_eq!(get(&parent_txid, 0, ""), "null");
+        assert_ne!(get(&txid(&child), 0, ""), "null");
+    }
+
+    #[test]
+    fn gettxout_describes_a_coinbase_output_and_takes_named_parameters() {
+        let (chain, block) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("gettxout")).unwrap();
+        let coinbase = block.transactions.unwrap().first.txid();
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"gettxout","params":{{"n":0,"txid":"{}","include_mempool":false}}}}"#,
+            crate::chain::hash_display(coinbase)
+        );
+        let reply = ok_json(post(&server, Some(&basic_auth(&server)), &body));
+        assert_eq!(
+            field(&reply, "result").to_json(),
+            format!(
+                r#"{{"bestblock":"{}","confirmations":1,"value":50.00000000,"scriptPubKey":{{"asm":"1","desc":"raw(51)#8lvh9jxk","hex":"51","type":"nonstandard"}},"coinbase":true}}"#,
+                crate::chain::hash_display(block.header.hash())
+            )
+        );
+    }
+
+    #[test]
+    fn utxo_queries_refuse_bad_parameters() {
+        let rpc = Rpc::new();
+        let id = "11".repeat(32);
+        for (params, code, message) in [
+            (String::from("[]"), -1, "Missing parameter: txid"),
+            (format!(r#"["{id}"]"#), -1, "Missing parameter: n"),
+            (
+                String::from(r#"["00",0]"#),
+                -8,
+                "txid must be of length 64 (not 2)",
+            ),
+            (
+                format!(r#"["{id}","0"]"#),
+                -3,
+                "JSON value is not an integer as expected",
+            ),
+            (
+                format!(r#"["{id}",1.5]"#),
+                -3,
+                "JSON value is not an integer as expected",
+            ),
+            (format!(r#"["{id}",-1]"#), -1, "JSON integer out of range"),
+            (
+                format!(r#"["{id}",4294967296]"#),
+                -1,
+                "JSON integer out of range",
+            ),
+            (
+                format!(r#"["{id}",0,1]"#),
+                -3,
+                "JSON value is not a boolean as expected",
+            ),
+            (format!(r#"["{id}",0,true,1]"#), -1, "Too many parameters"),
+        ] {
+            assert_eq!(rpc.error("gettxout", &params), error(code, message));
+        }
+        for (params, code, message) in [
+            (
+                r#"["muhash"]"#,
+                -8,
+                "hash_type muhash is not supported, use hash_serialized_3 or none",
+            ),
+            (r#"["sha256"]"#, -8, "'sha256' is not a valid hash_type"),
+            (
+                r#"["none",5]"#,
+                -8,
+                "Querying specific block heights requires coinstatsindex",
+            ),
+            (
+                r#"["none",null,1]"#,
+                -3,
+                "JSON value is not a boolean as expected",
+            ),
+            (r#"["none",null,true,1]"#, -1, "Too many parameters"),
+        ] {
+            assert_eq!(rpc.error("gettxoutsetinfo", params), error(code, message));
+        }
+    }
+
+    #[test]
+    fn read_errors_are_internal_errors() {
+        use crate::chain::ReadUtxoError;
+        let storage = crate::storage::StorageError::from_io(
+            crate::storage::FileId::UtxoGrid,
+            crate::storage::Operation::Read,
+            &std::io::ErrorKind::InvalidData.into(),
+        );
+        for (error, message) in [
+            (
+                ReadUtxoError::CommitInFlight,
+                String::from("Storage commit in flight"),
+            ),
+            (
+                ReadUtxoError::ChangedDuringScan,
+                String::from("The UTXO set on disk changed during the scan. Try again."),
+            ),
+            (
+                ReadUtxoError::ScanTaskFailed,
+                String::from("Unable to read UTXO set"),
+            ),
+            (
+                ReadUtxoError::Storage(storage),
+                format!("Unable to read UTXO set: {storage}"),
+            ),
+        ] {
+            let error = super::read_error(error);
+            assert_eq!(error.code, super::super::RPC_INTERNAL_ERROR);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn gettxoutsetinfo_waits_for_the_scan_and_ends_at_stop() {
+        let (chain, block) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("gettxoutsetinfo")).unwrap();
+        let auth = basic_auth(&server);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let start = async |body: &str| {
+            let request = crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: body.as_bytes(),
+            };
+            server.answer(request).await
+        };
+        let finish = async |answer| {
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("the scan holds a wait slot");
+            };
+            let response = wait.reply.await;
+            drop(wait.permit);
+            response
+        };
+        let hash = runtime
+            .block_on(
+                chain
+                    .handle
+                    .utxo_stats(crate::utxo::UtxoSetHash::Serialized3),
+            )
+            .unwrap()
+            .unwrap()
+            .hash_serialized_3()
+            .unwrap();
+        let info = |hash_field: &str| {
+            format!(
+                r#"{{"height":1,"bestblock":"{}","txouts":1,"bogosize":51,{hash_field}"total_amount":50.00000000,"transactions":1}}"#,
+                crate::chain::hash_display(block.header.hash())
+            )
+        };
+        let hashed = info(&format!(
+            r#""hash_serialized_3":"{}","#,
+            crate::chain::hash_display(hash)
+        ));
+        let unhashed = info("");
+        let body = |params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","id":1,"method":"gettxoutsetinfo","params":{params}}}"#)
+        };
+        runtime.block_on(async {
+            for (params, expected) in [
+                ("[]", &hashed),
+                (r#"["hash_serialized_3"]"#, &hashed),
+                (r#"["none"]"#, &unhashed),
+                (r#"["none",null,false]"#, &unhashed),
+                (r#"{"hash_type":"none"}"#, &unhashed),
+            ] {
+                let reply = ok_json(finish(start(&body(params)).await).await);
+                assert_eq!(&field(&reply, "result").to_json(), expected, "{params}");
+            }
+            let notification = r#"{"jsonrpc":"2.0","method":"gettxoutsetinfo"}"#;
+            assert!(matches!(
+                finish(start(notification).await).await,
+                crate::http::Response::NoContent
+            ));
+            let crate::http::Answer::Reply(batch) = start(&format!("[{}]", body("[]"))).await
+            else {
+                panic!("a batch never waits");
+            };
+            let batch = ok_json(batch);
+            let crate::json::Value::Array(replies) = &batch else {
+                panic!("a batch gets an array");
+            };
+            assert_eq!(field(&replies[0], "result").to_json(), hashed);
+
+            let scan_slot = chain.handle.utxo_scans.lock().await;
+            let mut waits = Vec::new();
+            for _ in 0..crate::http::WAITS_MAX {
+                let crate::http::Answer::Wait(mut wait) = start(&body("[]")).await else {
+                    panic!("the scan holds a wait slot");
+                };
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(wait.reply.as_mut().poll(&mut context).is_pending());
+                waits.push(wait);
+            }
+            let crate::http::Answer::Reply(refused) = start(&body("[]")).await else {
+                panic!("the wait slots are full");
+            };
+            let refused = field(&ok_json(refused), "error").to_json();
+            assert!(refused.contains("Too many wait requests"), "{refused}");
+
+            server.stop();
+            let assert_refused = async |answer| {
+                let error = field(&ok_json(finish(answer).await), "error").to_json();
+                assert_eq!(error, r#"{"code":-32603,"message":"Shutting down"}"#);
+            };
+            for wait in waits {
+                assert_refused(crate::http::Answer::Wait(wait)).await;
+            }
+            drop(scan_slot);
+            assert_refused(start(&body("[]")).await).await;
+            server.finish_waits().await;
+        });
+    }
+}

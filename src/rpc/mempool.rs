@@ -787,7 +787,7 @@ impl super::Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::{
         basic_auth, field, has_field, ok_json, post, start_server, temp_cookie,
     };
@@ -795,13 +795,13 @@ mod tests {
 
     const COIN_VALUE: i64 = 10_000_000;
 
-    struct Rpc {
+    pub(in crate::rpc) struct Rpc {
         _chain: crate::chain_owner::test_support::TestChain,
-        server: super::super::Server,
+        pub(in crate::rpc) server: super::super::Server,
     }
 
     impl Rpc {
-        fn new() -> Rpc {
+        pub(in crate::rpc) fn new() -> Rpc {
             let chain = crate::chain_owner::test_support::TestChain::from_inner(
                 crate::mempool_accept::support::core_chain(),
             );
@@ -818,13 +818,13 @@ mod tests {
             ok_json(post(&self.server, Some(&basic_auth(&self.server)), &body))
         }
 
-        fn result(&self, method: &str, params: &str) -> String {
+        pub(in crate::rpc) fn result(&self, method: &str, params: &str) -> String {
             let reply = self.reply(method, params);
             assert!(!has_field(&reply, "error"), "{method}: {reply:?}");
             field(&reply, "result").to_json()
         }
 
-        fn error(&self, method: &str, params: &str) -> (i64, String) {
+        pub(in crate::rpc) fn error(&self, method: &str, params: &str) -> (i64, String) {
             let reply = self.reply(method, params);
             let error = field(&reply, "error");
             (
@@ -834,14 +834,14 @@ mod tests {
         }
     }
 
-    fn output(value: i64) -> crate::transaction::TxOut {
+    pub(in crate::rpc) fn output(value: i64) -> crate::transaction::TxOut {
         crate::transaction::TxOut {
             value,
             script_pubkey: witness_script_hash(&[OP_TRUE]),
         }
     }
 
-    fn coin(vout: u32) -> crate::transaction::OutPoint {
+    pub(in crate::rpc) fn coin(vout: u32) -> crate::transaction::OutPoint {
         let (_, hex) = crate::fixtures::mempool_accept::CONFIRMED[0];
         crate::transaction::OutPoint {
             txid: crate::fixtures::transaction(hex).txid(),
@@ -849,7 +849,7 @@ mod tests {
         }
     }
 
-    fn spend(
+    pub(in crate::rpc) fn spend(
         outpoints: &[crate::transaction::OutPoint],
         outputs: Vec<crate::transaction::TxOut>,
     ) -> super::Transaction {
@@ -865,17 +865,17 @@ mod tests {
         super::Transaction::new(2, inputs, outputs, 0).unwrap()
     }
 
-    fn hex(transaction: &super::Transaction) -> String {
+    pub(in crate::rpc) fn hex(transaction: &super::Transaction) -> String {
         let mut bytes = Vec::new();
         crate::serialize::Encode::encode(transaction, &mut bytes);
         crate::json::hex_lower(&bytes)
     }
 
-    fn txid(transaction: &super::Transaction) -> String {
+    pub(in crate::rpc) fn txid(transaction: &super::Transaction) -> String {
         crate::chain::hash_display(transaction.txid()).to_string()
     }
 
-    fn error(code: i64, message: &str) -> (i64, String) {
+    pub(in crate::rpc) fn error(code: i64, message: &str) -> (i64, String) {
         (code, String::from(message))
     }
 

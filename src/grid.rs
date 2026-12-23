@@ -1202,6 +1202,19 @@ impl GridBlockReader for OwnedGridBlockReader {
         )?;
         verified_user_payload(scratch, pointer, expected_kind)
     }
+
+    fn read_blocks(
+        &self,
+        pointers: &[BlockPointer],
+        expected_kind: UserBlockKind,
+    ) -> Result<Vec<Vec<u8>>, GridError> {
+        read_blocks_with(
+            self.block_count_max,
+            pointers,
+            expected_kind,
+            |start, out| self.reader.read_aligned_bytes(start, out),
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1671,9 +1684,7 @@ pub(crate) trait GridBlockReader {
             .read_block_into(pointer, expected_kind, &mut scratch)?
             .to_vec())
     }
-}
 
-pub(crate) trait GridReader: GridBlockReader {
     fn read_blocks(
         &self,
         pointers: &[BlockPointer],
@@ -1685,7 +1696,9 @@ pub(crate) trait GridReader: GridBlockReader {
         }
         Ok(payloads)
     }
+}
 
+pub(crate) trait GridReader: GridBlockReader {
     #[cfg(any(test, fuzzing))]
     fn read_user_block(&self, pointer: BlockPointer)
     -> Result<(UserBlockKind, Vec<u8>), GridError>;
@@ -1726,10 +1739,7 @@ impl<S: crate::storage::Storage> GridBlockReader for Grid<S> {
     ) -> Result<&'a [u8], GridError> {
         Grid::read_block_into(self, pointer, expected_kind, scratch)
     }
-}
 
-#[cfg(any(test, fuzzing))]
-impl<S: crate::storage::Storage> GridReader for Grid<S> {
     fn read_blocks(
         &self,
         pointers: &[BlockPointer],
@@ -1737,7 +1747,10 @@ impl<S: crate::storage::Storage> GridReader for Grid<S> {
     ) -> Result<Vec<Vec<u8>>, GridError> {
         Grid::read_blocks(self, pointers, expected_kind)
     }
+}
 
+#[cfg(any(test, fuzzing))]
+impl<S: crate::storage::Storage> GridReader for Grid<S> {
     fn read_user_block(
         &self,
         pointer: BlockPointer,
@@ -2237,9 +2250,7 @@ macro_rules! impl_external_grid_reader {
                 self.grid
                     .read_block_into(self.storage, pointer, expected_kind, scratch)
             }
-        }
 
-        impl GridReader for $ty {
             fn read_blocks(
                 &self,
                 pointers: &[BlockPointer],
@@ -2247,7 +2258,9 @@ macro_rules! impl_external_grid_reader {
             ) -> Result<Vec<Vec<u8>>, GridError> {
                 self.grid.read_blocks(self.storage, pointers, expected_kind)
             }
+        }
 
+        impl GridReader for $ty {
             #[cfg(any(test, fuzzing))]
             fn read_user_block(
                 &self,

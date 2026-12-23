@@ -173,6 +173,20 @@ impl From<crate::index::IndexError> for ReadIndexError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadUtxoError {
+    CommitInFlight,
+    ChangedDuringScan,
+    ScanTaskFailed,
+    Storage(crate::storage::StorageError),
+}
+
+impl From<crate::storage::StorageError> for ReadUtxoError {
+    fn from(error: crate::storage::StorageError) -> ReadUtxoError {
+        ReadUtxoError::Storage(error)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct IndexedTransaction {
     pub(crate) stored: crate::index::StoredTransaction,
@@ -1024,7 +1038,9 @@ impl Chain {
         self.inner.borrow_mut().flush()
     }
 
-    pub fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
+    pub(crate) fn utxo_stats(
+        &self,
+    ) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
         self.inner.borrow().utxo_stats()
     }
 
@@ -4031,6 +4047,33 @@ impl ChainInner {
         self.utxo.forest_metrics()
     }
 
+    pub(crate) fn utxo_scan(
+        &self,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<crate::utxo::UtxoScan, ReadUtxoError> {
+        if self.is_commit_in_flight() {
+            return Err(ReadUtxoError::CommitInFlight);
+        }
+        Ok(self.utxo.scan(self.store.utxo_grid_reader(), stop)?)
+    }
+
+    pub(crate) fn forest_version(&self) -> Option<crate::utxo_forest::ForestVersion> {
+        self.utxo
+            .forest()
+            .map(crate::utxo_forest::ExternalCoinForest::version)
+    }
+
+    pub(crate) fn unspent_coin(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> Result<Option<crate::utxo_forest::ForestCoin>, ReadUtxoError> {
+        if self.is_commit_in_flight() {
+            return Err(ReadUtxoError::CommitInFlight);
+        }
+        Ok(self.coins(&[outpoint])?.and_then(|mut coins| coins.pop()))
+    }
+
+    #[cfg(test)]
     pub(crate) fn utxo_stats(
         &self,
     ) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
@@ -14124,11 +14167,19 @@ mod tests {
 
     type ReleaseUtxoRead = std::sync::mpsc::SyncSender<()>;
     const UTXO_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const UTXO_READ_ERROR: crate::storage::StorageError = crate::storage::StorageError::Io {
+        file: crate::storage::FileId::UtxoGrid,
+        operation: crate::storage::Operation::Read,
+        kind: std::io::ErrorKind::InvalidData,
+        os_code: None,
+    };
 
     #[derive(Debug, Default)]
     struct BlockingUtxoGate {
         pending: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<ReleaseUtxoRead>>>,
         reader_requests: std::sync::atomic::AtomicUsize,
+        reads: std::sync::atomic::AtomicUsize,
+        fails_next: std::sync::atomic::AtomicBool,
     }
 
     impl BlockingUtxoGate {
@@ -14162,6 +14213,16 @@ mod tests {
             out: &mut [crate::storage::Sector],
         ) -> Result<(), crate::storage::StorageError> {
             self.gate.on_read();
+            self.gate
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self
+                .gate
+                .fails_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(UTXO_READ_ERROR);
+            }
             crate::storage::Storage::read_sectors(
                 &self.inner,
                 crate::storage::FileId::UtxoGrid,
@@ -14547,6 +14608,330 @@ mod tests {
         );
         drop(posix_chain);
         std::fs::remove_dir_all(&posix_dir).unwrap();
+    }
+
+    const SCANNED_SCRIPT_BYTES: usize = 9_000;
+
+    fn scanned_blocks() -> Vec<crate::block::Block> {
+        let mut blocks = Vec::<crate::block::Block>::new();
+        let mut prev = crate::chainparams::Network::Regtest.genesis();
+        for height in 1..=106 {
+            let rest = if height <= 100 {
+                Vec::new()
+            } else {
+                let coinbase = &blocks[height - 101].transactions.as_ref().unwrap().first;
+                let previous_output = crate::transaction::OutPoint {
+                    txid: coinbase.txid(),
+                    vout: 0,
+                };
+                let input = crate::transaction::TxIn {
+                    previous_output,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                };
+                let output = |value, script_pubkey| crate::transaction::TxOut {
+                    value,
+                    script_pubkey,
+                };
+                let outputs = vec![output(700, vec![0x51]), output(5, vec![0x51, 0x52])];
+                vec![crate::transaction::Transaction::new(2, vec![input], outputs, 0).unwrap()]
+            };
+            let script_bytes = if height <= 6 { 1 } else { SCANNED_SCRIPT_BYTES };
+            let block = make_regtest_block(height, prev, 0, vec![0x51; script_bytes], rest);
+            prev = block.header;
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    fn connect_scanned(
+        chain: &mut super::Chain,
+        blocks: &[crate::block::Block],
+        heights: std::ops::RangeInclusive<usize>,
+    ) {
+        for height in heights {
+            let checked = checked_block_in(chain, height, &blocks[height - 1]);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+    }
+
+    fn open_scanned_chain(
+        blocks: &[crate::block::Block],
+        provide_sector_reader: bool,
+    ) -> (super::Chain, std::sync::Arc<BlockingUtxoGate>) {
+        let gate = std::sync::Arc::new(BlockingUtxoGate::default());
+        let storage = BlockingUtxoSectorStorage {
+            inner: crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            ),
+            gate: std::sync::Arc::clone(&gate),
+            provide_sector_reader,
+        };
+        let mut chain = super::Chain::open_with_storage_work_min(
+            crate::chainparams::Network::Regtest,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+            crate::pow::Work::ZERO,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        extend_all(&mut chain, &headers);
+        (chain, gate)
+    }
+
+    fn scan_now(
+        chain: &super::Chain,
+        hash: crate::utxo::UtxoSetHash,
+    ) -> Result<crate::utxo::UtxoSetStats, super::ReadUtxoError> {
+        let scan = chain.inner.borrow().utxo_scan(&Default::default())?;
+        Ok(scan.run(hash)?)
+    }
+
+    #[test]
+    fn utxo_scan_equals_the_stats_with_coins_and_tombstones_in_memory_and_on_disk() {
+        let blocks = scanned_blocks();
+        let (mut chain, _) = open_scanned_chain(&blocks, true);
+        let assert_scan = |chain: &super::Chain| {
+            let expected = chain.utxo_stats().unwrap();
+            let serialized = scan_now(chain, crate::utxo::UtxoSetHash::Serialized3).unwrap();
+            assert_eq!(serialized, expected);
+            let unhashed = scan_now(chain, crate::utxo::UtxoSetHash::None).unwrap();
+            assert_eq!(unhashed.hash_serialized_3(), None);
+            assert_eq!(
+                (unhashed.height(), unhashed.best_block()),
+                (expected.height(), expected.best_block())
+            );
+            assert_eq!(
+                (unhashed.txouts(), unhashed.transactions()),
+                (expected.txouts(), expected.transactions())
+            );
+            assert_eq!(
+                (unhashed.bogosize(), unhashed.total_amount()),
+                (expected.bogosize(), expected.total_amount())
+            );
+        };
+        assert_scan(&chain);
+        connect_scanned(&mut chain, &blocks, 1..=40);
+        assert_scan(&chain);
+        chain.flush().unwrap();
+        assert_scan(&chain);
+        connect_scanned(&mut chain, &blocks, 41..=101);
+        assert_scan(&chain);
+        chain.flush().unwrap();
+        assert_scan(&chain);
+        connect_scanned(&mut chain, &blocks, 102..=106);
+        assert_scan(&chain);
+        chain.flush().unwrap();
+        assert_scan(&chain);
+        let stats = scan_now(&chain, crate::utxo::UtxoSetHash::Serialized3).unwrap();
+        assert_eq!(stats.height(), 106);
+        assert_eq!(stats.best_block(), blocks[105].header.hash());
+        assert_eq!((stats.transactions(), stats.txouts()), (106, 112));
+        assert_eq!(stats.total_amount(), 100 * 5_000_000_000 + 6 * 705);
+        let script_bytes = 100 * SCANNED_SCRIPT_BYTES + 6 * (1 + 2);
+        assert_eq!(stats.bogosize(), 112 * 50 + script_bytes as u64);
+    }
+
+    #[test]
+    fn utxo_reads_fail_without_a_usable_store_and_a_stopped_scan_ends() {
+        let blocks = scanned_blocks();
+        let (mut chain, _) = open_scanned_chain(&blocks, false);
+        connect_scanned(&mut chain, &blocks, 1..=2);
+        let hash = crate::utxo::UtxoSetHash::Serialized3;
+        assert_eq!(scan_now(&chain, hash).unwrap().txouts(), 2);
+        chain.flush().unwrap();
+        let error_kind = |result| match result {
+            Err(super::ReadUtxoError::Storage(error)) => {
+                Some(crate::storage::StorageError::kind(error))
+            }
+            _ => None,
+        };
+        assert_eq!(
+            error_kind(scan_now(&chain, hash)),
+            Some(std::io::ErrorKind::Unsupported)
+        );
+
+        let (mut chain, gate) = open_scanned_chain(&blocks, true);
+        connect_scanned(&mut chain, &blocks, 1..=2);
+        chain.flush().unwrap();
+        let reads = || gate.reads.load(std::sync::atomic::Ordering::SeqCst);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scan = chain.inner.borrow().utxo_scan(&stop).unwrap();
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = reads();
+        assert_eq!(
+            error_kind(scan.run(hash).map_err(super::ReadUtxoError::from)),
+            Some(std::io::ErrorKind::Interrupted)
+        );
+        assert_eq!(reads(), before);
+
+        let coinbase = &blocks[0].transactions.as_ref().unwrap().first;
+        let outpoint = |vout| {
+            let txid = coinbase.txid();
+            crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint { txid, vout })
+                .unwrap()
+        };
+        let mut inner = chain.into_inner();
+        let coin = inner.unspent_coin(outpoint(0)).unwrap().unwrap();
+        assert_eq!(coin.value().satoshis(), 5_000_000_000);
+        assert_eq!(inner.unspent_coin(outpoint(1)), Ok(None));
+
+        let store = std::mem::replace(&mut inner.store, super::StoreState::CommitInFlight);
+        assert_eq!(
+            inner.unspent_coin(outpoint(0)),
+            Err(super::ReadUtxoError::CommitInFlight)
+        );
+        assert_eq!(
+            inner.utxo_scan(&stop).err(),
+            Some(super::ReadUtxoError::CommitInFlight)
+        );
+        inner.store = store;
+
+        inner.utxo.forest_mut().unwrap().mark_needs_recovery();
+        assert!(matches!(
+            inner.utxo_scan(&stop),
+            Err(super::ReadUtxoError::Storage(_))
+        ));
+    }
+
+    async fn utxo_read_entered(
+        entered: &std::sync::mpsc::Receiver<ReleaseUtxoRead>,
+    ) -> ReleaseUtxoRead {
+        let started = std::time::Instant::now();
+        loop {
+            if let Ok(release) = entered.try_recv() {
+                return release;
+            }
+            assert!(
+                started.elapsed() < UTXO_READ_TIMEOUT,
+                "no UTXO read started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+
+    #[test]
+    fn utxo_stats_scan_off_the_chain_thread_and_retry_when_the_disk_changed() {
+        let blocks = scanned_blocks();
+        let (mut chain, gate) = open_scanned_chain(&blocks, true);
+        connect_scanned(&mut chain, &blocks, 1..=100);
+        chain.flush().unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let start = || {
+            let handle = chain.handle.clone();
+            tokio::spawn(async move {
+                handle
+                    .utxo_stats(crate::utxo::UtxoSetHash::Serialized3)
+                    .await
+                    .unwrap()
+            })
+        };
+        let advance = async |height: usize| {
+            let block = std::slice::from_ref(&blocks[height - 1]);
+            chain.handle.connect_range(height, block).await;
+            chain.handle.flush().await.unwrap().unwrap();
+        };
+        let fail_next = || {
+            gate.fails_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let entered = gate.arm();
+            let scan = start();
+            let release = utxo_read_entered(&entered).await;
+            let block = std::slice::from_ref(&blocks[100]);
+            chain.handle.connect_range(101, block).await;
+            release.send(()).unwrap();
+            assert_eq!(scan.await.unwrap().unwrap().height(), 100);
+
+            fail_next();
+            assert_eq!(
+                start().await.unwrap(),
+                Err(super::ReadUtxoError::Storage(UTXO_READ_ERROR))
+            );
+
+            let entered = gate.arm();
+            let scan = start();
+            let release = utxo_read_entered(&entered).await;
+            advance(102).await;
+            fail_next();
+            release.send(()).unwrap();
+            let stats = scan.await.unwrap().unwrap();
+            assert_eq!((stats.height(), stats.txouts()), (102, 104));
+
+            let entered = gate.arm();
+            let scan = start();
+            let first = utxo_read_entered(&entered).await;
+            advance(103).await;
+            let entered = gate.arm();
+            fail_next();
+            first.send(()).unwrap();
+            let second = utxo_read_entered(&entered).await;
+            advance(104).await;
+            fail_next();
+            second.send(()).unwrap();
+            assert_eq!(
+                scan.await.unwrap(),
+                Err(super::ReadUtxoError::ChangedDuringScan)
+            );
+        });
+    }
+
+    #[test]
+    fn utxo_stats_run_one_at_a_time_and_stop_when_the_caller_leaves() {
+        let blocks = scanned_blocks();
+        let (mut chain, gate) = open_scanned_chain(&blocks, true);
+        connect_scanned(&mut chain, &blocks, 1..=50);
+        chain.flush().unwrap();
+        connect_scanned(&mut chain, &blocks, 51..=100);
+        chain.flush().unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let start = || {
+            let handle = chain.handle.clone();
+            tokio::spawn(async move {
+                handle
+                    .utxo_stats(crate::utxo::UtxoSetHash::None)
+                    .await
+                    .unwrap()
+            })
+        };
+        let reads = || gate.reads.load(std::sync::atomic::Ordering::SeqCst);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let before = reads();
+            assert_eq!(start().await.unwrap().unwrap().txouts(), 100);
+            let full_scan_reads = reads() - before;
+            assert!(full_scan_reads > 1);
+
+            let entered = gate.arm();
+            let left = start();
+            let first = utxo_read_entered(&entered).await;
+            let entered = gate.arm();
+            let next = start();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(entered.try_recv().is_err());
+            left.abort();
+            assert!(left.await.unwrap_err().is_cancelled());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(entered.try_recv().is_err());
+
+            let before = reads();
+            first.send(()).unwrap();
+            let second = utxo_read_entered(&entered).await;
+            assert_eq!(reads() - before, 1);
+            second.send(()).unwrap();
+            assert_eq!(next.await.unwrap().unwrap().height(), 100);
+            assert_eq!(reads() - before, 1 + full_scan_reads);
+        });
     }
 
     #[test]
