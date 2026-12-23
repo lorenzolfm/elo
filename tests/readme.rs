@@ -482,6 +482,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-conf",
     "--no-blockfilterindex",
     "--no-txindex",
+    "--no-rest",
     "--no-v1",
     "--embedded-asmap",
 ];

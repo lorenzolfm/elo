@@ -354,14 +354,7 @@ fn encode_undo_bytes(
 
 const COIN_HEIGHT_MAX: u32 = (1u32 << 31) - 1;
 
-fn decode_undo_coins(
-    input: &mut &[u8],
-) -> Option<
-    Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )>,
-> {
+fn decode_undo_coins(input: &mut &[u8]) -> Option<UndoCoins> {
     let count = crate::serialize::read_compact_size(input).ok()?;
     if count > crate::transaction::TX_OUTPUTS_COUNT_MAX {
         return None;
@@ -397,24 +390,41 @@ fn decode_undo_coins(
     Some(coins)
 }
 
-pub(crate) fn decode_block_disconnect(
-    block: &crate::block::CheckedBlock,
+pub(crate) type UndoCoins = Vec<(
+    crate::transaction::NonNullOutPoint,
+    crate::utxo_forest::ForestCoin,
+)>;
+
+pub(crate) struct DecodedUndo {
+    pub(crate) spent: UndoCoins,
+    overwritten: UndoCoins,
+}
+
+pub(crate) fn decode_undo(
+    block_hash: bitcoin_hashes::sha256d::Hash,
     raw_undo: &[u8],
-) -> Option<DecodedBlockDisconnect> {
+) -> Option<DecodedUndo> {
     let mut input = raw_undo;
     let version = u32::decode(&mut input).ok()?;
     if version != UNDO_FORMAT_VERSION {
         return None;
     }
-    let block_hash = bitcoin_hashes::sha256d::Hash::decode(&mut input).ok()?;
-    if block_hash != block.position().hash() {
+    if bitcoin_hashes::sha256d::Hash::decode(&mut input).ok()? != block_hash {
         return None;
     }
     let spent = decode_undo_coins(&mut input)?;
     let overwritten = decode_undo_coins(&mut input)?;
-    if !input.is_empty() {
-        return None;
-    }
+    input
+        .is_empty()
+        .then_some(DecodedUndo { spent, overwritten })
+}
+
+pub(crate) fn decode_block_disconnect(
+    block: &crate::block::CheckedBlock,
+    raw_undo: &[u8],
+) -> Option<DecodedBlockDisconnect> {
+    let block_hash = block.position().hash();
+    let DecodedUndo { spent, overwritten } = decode_undo(block_hash, raw_undo)?;
     let block_height = block.position().height().get();
     if !overwritten.is_empty() && !crate::chainparams::is_bip30_repeat(block.position()) {
         return None;

@@ -6116,3 +6116,344 @@ fn migrates_real_format_4_fixture_on_startup_and_keeps_sync_height() {
 fn stdout_failure_preserves_format_4_at_start_and_during_migration() {
     assert_stdout_failure_preserves_format(4);
 }
+
+struct RestReply {
+    status: String,
+    content_type: String,
+    cache_control: Option<String>,
+    body: Vec<u8>,
+}
+
+fn rest_get(port: u16, target: &str) -> RestReply {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(RPC_TIMEOUT)).unwrap();
+    let request =
+        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    let head_end = reply
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap();
+    let body = reply.split_off(head_end + 4);
+    let head = String::from_utf8(reply).unwrap();
+    let header = |name: &str| {
+        head.lines()
+            .filter_map(|line| line.split_once(": "))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| String::from(value))
+    };
+    let length: usize = header("content-length").unwrap().parse().unwrap();
+    assert_eq!(length, body.len(), "{target}: {head}");
+    RestReply {
+        status: String::from(head.lines().next().unwrap()),
+        content_type: header("content-type").unwrap(),
+        cache_control: header("cache-control"),
+        body,
+    }
+}
+
+fn push_script(script: &str) -> String {
+    let length = script.len() / 2;
+    assert!(length < 0x1_0000);
+    if length < 0xfd {
+        format!("{length:02x}{script}")
+    } else {
+        format!("fd{:02x}{:02x}{script}", length % 256, length / 256)
+    }
+}
+
+fn outputs_hex(scripts: &[String], value: u64) -> String {
+    assert!(scripts.len() < 0xfd);
+    let outputs: String = scripts
+        .iter()
+        .map(|script| format!("{}{}", hex_bytes(&value.to_le_bytes()), push_script(script)))
+        .collect();
+    format!("{:02x}{outputs}", scripts.len())
+}
+
+#[test]
+fn rest_replies_match_bitcoind_for_every_endpoint_format_and_error() {
+    const KEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const KEY_Y: &str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
+    const SIGNATURE: &str = "3006020101020101";
+    let bitcoind = Bitcoind::start_with(&["-rest=1"]);
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let coinbase_txid = |height: &str| {
+        let hash = bitcoind.cli(&["getblockhash", height]);
+        let block = bitcoind.cli(&["getblock", hash.trim_end(), "1"]);
+        reverse_hex(array_string(&block, "tx", 0))
+    };
+    let bytes_20 = "ab".repeat(20);
+    let bytes_32 = "ff".repeat(32);
+    let every_opcode: String = (0x4f..=0xff_u8).map(|byte| format!("{byte:02x}")).collect();
+    let sighash_types = [
+        "01", "02", "03", "81", "82", "83", "00", "04", "80", "84", "ff",
+    ];
+    let mut scripts = vec![String::from("7551"); sighash_types.len() + 4];
+    let spendable = scripts.len();
+    scripts.extend([
+        String::from("0020") + "4ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260",
+        String::new(),
+        format!("2102{KEY}ac"),
+        format!("4104{KEY}{KEY_Y}ac"),
+        format!("4106{KEY}{KEY_Y}ac"),
+        format!("2105{KEY}ac"),
+        format!("76a914{bytes_20}88ac"),
+        format!("76a914{}88ac", "00".repeat(20)),
+        format!("a914{bytes_20}87"),
+        format!("0014{bytes_20}"),
+        format!("0020{bytes_32}"),
+        format!("0015{bytes_20}ab"),
+        format!("5120{KEY}"),
+        format!("5120{bytes_32}"),
+        format!("5220{KEY}"),
+        format!("6028{bytes_20}{bytes_20}"),
+        String::from("51024e73"),
+        String::from("51020102"),
+        format!("512102{KEY}2103{KEY}52ae"),
+        format!("522102{KEY}4104{KEY}{KEY_Y}2102{KEY}53ae"),
+        format!("512102{KEY}4106{KEY}{KEY_Y}52ae"),
+        format!("522102{KEY}51ae"),
+        String::from("6a"),
+        String::from("6a04656c6f21"),
+        String::from("6a0a656c"),
+        String::from("4c05aabb"),
+        String::from("0101010201810200800400000080047fffffff05010203040501800200ff"),
+        format!("4c50{}", "cd".repeat(80)),
+        format!("09{SIGNATURE}01"),
+        every_opcode,
+        "51".repeat(10_001),
+    ]);
+    let funding = format!(
+        "0200000001{}0000000000ffffffff{}00000000",
+        coinbase_txid("1"),
+        outputs_hex(&scripts, 50_000_000)
+    );
+    let decoded = bitcoind.cli(&["decoderawtransaction", &funding]);
+    let funding_txid = reverse_hex(string_field(&decoded, "txid"));
+    let signature_inputs: String = (0_u32..)
+        .zip(sighash_types)
+        .map(|(vout, hash_type)| {
+            format!(
+                "{funding_txid}{}0a09{SIGNATURE}{hash_type}feffffff",
+                hex_bytes(&vout.to_le_bytes())
+            )
+        })
+        .collect();
+    let signatures = format!(
+        "01000000{:02x}{signature_inputs}{}65000000",
+        sighash_types.len(),
+        outputs_hex(&[String::from("51")], 549_999_999)
+    );
+    let mined = bitcoind.cli(&[
+        "generateblock",
+        "raw(51)",
+        &format!("[\"{funding}\",\"{signatures}\"]"),
+    ]);
+    let zoo = String::from(string_field(&mined, "hash"));
+
+    let pushes = ["0151", "4c0151", "4d010051", "5f"];
+    let first_push = u32::try_from(sighash_types.len()).unwrap();
+    let push_inputs: String = (first_push..)
+        .zip(pushes)
+        .map(|(vout, push)| {
+            format!(
+                "{funding_txid}{}{}00000000",
+                hex_bytes(&vout.to_le_bytes()),
+                push_script(push)
+            )
+        })
+        .collect();
+    let witness_vout = u32::try_from(spendable).unwrap();
+    let spends = format!(
+        "ffffffff0001{:02x}{push_inputs}{funding_txid}{}00ffffffff{}{}{}00000000",
+        pushes.len() + 2,
+        hex_bytes(&witness_vout.to_le_bytes()),
+        format_args!("{}0000000000ffffffff", coinbase_txid("2")),
+        outputs_hex(&[String::from("51"), String::from("6a0101")], 1),
+        "00".repeat(pushes.len()) + "01015100"
+    );
+    let mined = bitcoind.cli(&["generateblock", "raw(51)", &format!("[\"{spends}\"]")]);
+    let spending = String::from(string_field(&mined, "hash"));
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-rest-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let elo = Elo::start_with(&[
+        "--datadir",
+        datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--rest",
+        "--connect",
+        &bitcoind.peer.to_string(),
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    let tip_target = "/rest/blockhashbyheight/104.hex";
+    while rest_get(rpc_address.port(), tip_target).body != format!("{spending}\n").as_bytes() {
+        assert!(std::time::Instant::now() < deadline, "elo did not sync");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let compare = |target: &str| {
+        let ours = rest_get(rpc_address.port(), target);
+        let theirs = rest_get(bitcoind.rpc_port, target);
+        assert_eq!(
+            ours.status,
+            theirs.status,
+            "{target}: {}",
+            String::from_utf8_lossy(&ours.body)
+        );
+        assert_eq!(ours.content_type, theirs.content_type, "{target}");
+        assert!(
+            ours.body == theirs.body,
+            "{target}\n ours: {}\nCore: {}",
+            String::from_utf8_lossy(&ours.body),
+            String::from_utf8_lossy(&theirs.body)
+        );
+        let is_raw_block = ours.status == "HTTP/1.1 200 OK"
+            && target.starts_with("/rest/block")
+            && !target.starts_with("/rest/blockhashbyheight/")
+            && ours.content_type != "application/json";
+        let expected = if is_raw_block {
+            "public, immutable, max-age=86400"
+        } else {
+            "no-store"
+        };
+        assert_eq!(ours.cache_control.as_deref(), Some(expected), "{target}");
+        if let Some(theirs) = theirs.cache_control {
+            assert_eq!(theirs, expected, "{target}");
+        }
+        ours
+    };
+
+    let genesis = bitcoind.cli(&["getblockhash", "0"]);
+    let genesis = genesis.trim_end();
+    for hash in [genesis, &zoo, &spending, &zoo.to_uppercase()] {
+        for extension in ["bin", "hex", "json"] {
+            for (path, query) in [
+                ("block/", ""),
+                ("block/notxdetails/", ""),
+                ("blockpart/", "?offset=0&size=80"),
+                ("blockpart/", "?size=5&offset=100"),
+                ("headers/", ""),
+                ("headers/", "?count=1"),
+                ("headers/2000/", ""),
+                ("headers/2/", "?count=1"),
+            ] {
+                let reply = compare(&format!("/rest/{path}{hash}.{extension}{query}"));
+                let is_part_json = path == "blockpart/" && extension == "json";
+                assert_eq!(reply.status.ends_with(" 200 OK"), !is_part_json);
+            }
+        }
+    }
+    let raw = compare(&format!("/rest/block/{zoo}.bin")).body;
+    let hex = bitcoind.cli(&["getblock", &zoo, "0"]);
+    assert_eq!(hex_bytes(&raw), hex.trim_end());
+    let block_size = raw.len();
+    for height in ["0", "1", "104", "0104"] {
+        for extension in ["bin", "hex", "json"] {
+            compare(&format!("/rest/blockhashbyheight/{height}.{extension}"));
+        }
+    }
+
+    let unknown = "00".repeat(31) + "01";
+    let mut failures = vec![
+        String::from("chaininfo.bin"),
+        String::from("chaininfo.hex"),
+        String::from("chaininfo"),
+        String::from("blockhashbyheight/105.json"),
+        String::from("blockhashbyheight/105"),
+        String::from("blockhashbyheight/104"),
+        String::from("blockhashbyheight/104.xml"),
+        String::from("blockhashbyheight/-1.json"),
+        String::from("blockhashbyheight/one.json"),
+        String::from("blockhashbyheight/2147483648.json"),
+        String::from("blockhashbyheight/.json"),
+        String::from("blockhashbyheight/"),
+        format!("headers/1/2/{zoo}.json"),
+        format!("blockpart/{zoo}.bin"),
+        format!("blockpart/{zoo}.bin?offset=0"),
+        format!("blockpart/{zoo}.bin?size=1"),
+        format!("blockpart/{zoo}.bin?offset=-1&size=1"),
+        format!("blockpart/{zoo}.bin?offset=0&size=x"),
+        format!("blockpart/{zoo}.bin?offset=0&size=0"),
+        format!("blockpart/{zoo}.bin?offset=0&size={}", block_size + 1),
+        format!("blockpart/{zoo}.bin?offset={block_size}&size=1"),
+        format!("blockpart/{zoo}.bin?offset={}&size=2", u64::MAX),
+        format!("blockpart/{zoo}?offset=0&size=1"),
+        format!("blockpart/{unknown}.bin?offset=0&size=1"),
+        String::from("blockpart/12.bin?offset=0&size=1"),
+    ];
+    for count in ["0", "2001", "-1", "x", "99999999999999999999"] {
+        failures.push(format!("headers/{count}/{zoo}.json"));
+        failures.push(format!("headers/{zoo}.json?count={count}"));
+    }
+    for path in ["block/", "block/notxdetails/", "headers/"] {
+        for name in [
+            zoo.clone(),
+            format!("{zoo}."),
+            format!("{zoo}.xml"),
+            format!("{zoo}0.json"),
+            format!("{}.json", &zoo[1..]),
+            format!("{}z.json", &zoo[1..]),
+            String::from(".json"),
+        ] {
+            failures.push(format!("{path}{name}"));
+        }
+    }
+    for path in ["block/", "block/notxdetails/"] {
+        failures.push(format!("{path}{unknown}.json"));
+        failures.push(format!("{path}{unknown}"));
+    }
+    for target in &failures {
+        let reply = compare(&format!("/rest/{target}"));
+        assert_eq!(reply.content_type, "text/plain", "{target}");
+        assert!(
+            reply.status.contains(" 400 ") || reply.status.contains(" 404 "),
+            "{target}: {}",
+            reply.status
+        );
+    }
+    for extension in ["bin", "hex", "json"] {
+        compare(&format!("/rest/headers/{unknown}.{extension}"));
+    }
+    compare(&format!(
+        "/rest/blockpart/{zoo}.bin?offset={}&size=1",
+        block_size - 1
+    ));
+
+    let ours = rest_get(rpc_address.port(), "/rest/chaininfo.json");
+    let theirs = rest_get(bitcoind.rpc_port, "/rest/chaininfo.json");
+    assert_eq!(ours.status, theirs.status);
+    assert_eq!(ours.content_type, theirs.content_type);
+    assert_eq!(ours.cache_control.as_deref(), Some("no-store"));
+    let masked = |reply: &RestReply| -> Vec<String> {
+        let text = std::str::from_utf8(&reply.body).unwrap();
+        assert!(text.ends_with("}\n"));
+        text.split(',')
+            .filter(|field| {
+                !field.starts_with("\"size_on_disk\":")
+                    && !field.starts_with("\"verificationprogress\":")
+            })
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(masked(&ours), masked(&theirs));
+}

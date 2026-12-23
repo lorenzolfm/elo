@@ -1,8 +1,12 @@
-const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+pub(crate) const BECH32_CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
-const HRP_REGTEST: &[u8] = b"bcrt";
+const HRP_MAINNET: &str = "bc";
+
+const HRP_TESTNET: &str = "tb";
+
+const HRP_REGTEST: &str = "bcrt";
 
 const BECH32_CHECKSUM_LENGTH: usize = 6;
 
@@ -21,6 +25,10 @@ const BASE58_PAYLOAD_LENGTH: usize = 1 + HASH_LENGTH;
 
 const HASH_LENGTH: usize = 20;
 
+const VERSION_PUBKEY_HASH_MAINNET: u8 = 0;
+
+const VERSION_SCRIPT_HASH_MAINNET: u8 = 5;
+
 const VERSION_PUBKEY_HASH: u8 = 111;
 
 const VERSION_SCRIPT_HASH: u8 = 196;
@@ -38,6 +46,52 @@ pub(crate) fn regtest_script_pubkey(address: &str) -> Option<Vec<u8>> {
     segwit_script_pubkey(address.as_bytes()).or_else(|| base58_script_pubkey(address.as_bytes()))
 }
 
+pub(crate) fn from_script_pubkey(
+    script: &[u8],
+    network: crate::chainparams::Network,
+) -> Option<String> {
+    use crate::chainparams::Network;
+    use crate::script::{
+        OP_1_OFFSET, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, WitnessProgram,
+    };
+    let (hrp, version_pubkey_hash, version_script_hash) = match network {
+        Network::Mainnet => (
+            HRP_MAINNET,
+            VERSION_PUBKEY_HASH_MAINNET,
+            VERSION_SCRIPT_HASH_MAINNET,
+        ),
+        Network::Testnet4 | Network::Signet | Network::CustomSignet(_) => {
+            (HRP_TESTNET, VERSION_PUBKEY_HASH, VERSION_SCRIPT_HASH)
+        }
+        Network::Regtest => (HRP_REGTEST, VERSION_PUBKEY_HASH, VERSION_SCRIPT_HASH),
+    };
+    match script {
+        [
+            OP_DUP,
+            OP_HASH160,
+            20,
+            hash @ ..,
+            OP_EQUALVERIFY,
+            OP_CHECKSIG,
+        ] => Some(base58_address(version_pubkey_hash, hash.try_into().ok()?)),
+        [OP_HASH160, 20, hash @ .., OP_EQUAL] => {
+            Some(base58_address(version_script_hash, hash.try_into().ok()?))
+        }
+        [version, _, program @ ..] => match crate::script::witness_program(script)? {
+            WitnessProgram::WrongLength => None,
+            WitnessProgram::KeyHash(_)
+            | WitnessProgram::ScriptHash(_)
+            | WitnessProgram::Taproot(_)
+            | WitnessProgram::Upgradable => Some(segwit_address(
+                hrp,
+                version.saturating_sub(OP_1_OFFSET),
+                program,
+            )),
+        },
+        _ => None,
+    }
+}
+
 fn segwit_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
     if address.len() > BECH32_LENGTH_MAX {
         return None;
@@ -48,7 +102,9 @@ fn segwit_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let address = address.to_ascii_lowercase();
-    let data = address.strip_prefix(HRP_REGTEST)?.strip_prefix(b"1")?;
+    let data = address
+        .strip_prefix(HRP_REGTEST.as_bytes())?
+        .strip_prefix(b"1")?;
     let values = data
         .iter()
         .map(|byte| {
@@ -63,7 +119,8 @@ fn segwit_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
     } else {
         BECH32M_CONSTANT
     };
-    if bech32_polymod(HRP_REGTEST, &values) != constant || version > WITNESS_VERSION_MAX {
+    if bech32_polymod(HRP_REGTEST.as_bytes(), &values) != constant || version > WITNESS_VERSION_MAX
+    {
         return None;
     }
     let program = bytes_from_base32(program)?;
@@ -174,68 +231,67 @@ fn base58check_payload(address: &[u8]) -> Option<[u8; BASE58_PAYLOAD_LENGTH]> {
     hash.starts_with(checksum).then_some(*payload)
 }
 
-#[cfg(any(test, fuzzing))]
-#[cfg_attr(false, mutants::skip)]
-pub(crate) mod support {
-    fn base32_from_bytes(bytes: &[u8]) -> Vec<u8> {
-        let bit = |index: usize| {
-            bytes
-                .get(index / 8)
-                .map_or(0, |byte| (byte >> (7 - index % 8)) & 1)
-        };
-        (0..(bytes.len() * 8).div_ceil(5))
-            .map(|value| (0..5).fold(0, |sum, offset| (sum << 1) | bit(value * 5 + offset)))
-            .collect()
-    }
+fn base32_from_bytes(bytes: &[u8]) -> Vec<u8> {
+    let bit = |index: usize| {
+        bytes
+            .get(index / 8)
+            .map_or(0, |byte| (byte >> (7 - index % 8)) & 1)
+    };
+    (0..(bytes.len() * 8).div_ceil(5))
+        .map(|value| (0..5).fold(0, |sum, offset| sum * 2 + bit(value * 5 + offset)))
+        .collect()
+}
 
-    pub(crate) fn segwit_address(version: u8, program: &[u8]) -> String {
-        let mut values = vec![version];
-        values.extend(base32_from_bytes(program));
-        let constant = if version == 0 {
-            super::BECH32_CONSTANT
-        } else {
-            super::BECH32M_CONSTANT
-        };
-        values.extend([0; super::BECH32_CHECKSUM_LENGTH]);
-        let checksum = super::bech32_polymod(super::HRP_REGTEST, &values) ^ constant;
-        let body = values.len() - super::BECH32_CHECKSUM_LENGTH;
-        for (index, value) in values[body..].iter_mut().enumerate() {
-            *value = ((checksum >> (5 * (5 - index))) & 0x1f).to_le_bytes()[0];
-        }
-        let symbols = values
-            .iter()
-            .map(|value| char::from(super::BECH32_CHARSET[usize::from(*value)]));
-        "bcrt1".chars().chain(symbols).collect()
+fn segwit_address(hrp: &str, version: u8, program: &[u8]) -> String {
+    let mut values = vec![version];
+    values.extend(base32_from_bytes(program));
+    let constant = if version == 0 {
+        BECH32_CONSTANT
+    } else {
+        BECH32M_CONSTANT
+    };
+    let body = values.len();
+    values.extend([0; BECH32_CHECKSUM_LENGTH]);
+    let checksum = bech32_polymod(hrp.as_bytes(), &values) ^ constant;
+    for (index, value) in values[body..].iter_mut().rev().enumerate() {
+        *value = ((checksum >> (5 * index)) & 0x1f).to_le_bytes()[0];
     }
+    let symbols = values
+        .iter()
+        .map(|value| char::from(BECH32_CHARSET[usize::from(*value)]));
+    hrp.chars()
+        .chain(std::iter::once('1'))
+        .chain(symbols)
+        .collect()
+}
 
-    pub(crate) fn base58_address(version: u8, hash: [u8; 20]) -> String {
-        let mut bytes = vec![version];
-        bytes.extend(hash);
-        let checksum = bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array();
-        bytes.extend(&checksum[..super::BASE58_CHECKSUM_LENGTH]);
-        let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
-        let mut digits: Vec<u8> = Vec::new();
-        for byte in bytes {
-            let mut carry = u32::from(byte);
-            for digit in &mut digits {
-                carry += u32::from(*digit) * 256;
-                *digit = (carry % 58).to_le_bytes()[0];
-                carry /= 58;
-            }
-            while carry > 0 {
-                digits.push((carry % 58).to_le_bytes()[0]);
-                carry /= 58;
-            }
+fn base58_address(version: u8, hash: &[u8; HASH_LENGTH]) -> String {
+    let mut bytes = vec![version];
+    bytes.extend(hash);
+    let checksum = bitcoin_hashes::sha256d::Hash::hash(&bytes).to_byte_array();
+    bytes.extend(&checksum[..BASE58_CHECKSUM_LENGTH]);
+    let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(BASE58_LENGTH_MAX);
+    for byte in bytes {
+        let mut carry = u32::from(byte);
+        for digit in &mut digits {
+            carry += u32::from(*digit) * 256;
+            *digit = (carry % 58).to_le_bytes()[0];
+            carry /= 58;
         }
-        std::iter::repeat_n('1', zeros)
-            .chain(
-                digits
-                    .iter()
-                    .rev()
-                    .map(|digit| char::from(super::BASE58_ALPHABET[usize::from(*digit)])),
-            )
-            .collect()
+        while carry > 0 {
+            digits.push((carry % 58).to_le_bytes()[0]);
+            carry /= 58;
+        }
     }
+    std::iter::repeat_n('1', zeros)
+        .chain(
+            digits
+                .iter()
+                .rev()
+                .map(|digit| char::from(BASE58_ALPHABET[usize::from(*digit)])),
+        )
+        .collect()
 }
 
 #[cfg(fuzzing)]
@@ -252,7 +308,7 @@ pub(crate) mod fuzz {
         };
         if let Some(hash) = rest.first_chunk::<20>() {
             for version in [super::VERSION_PUBKEY_HASH, super::VERSION_SCRIPT_HASH] {
-                let address = super::support::base58_address(version, *hash);
+                let address = super::base58_address(version, hash);
                 let script = super::regtest_script_pubkey(&address);
                 assert_eq!(script.as_deref().map(encoded), Some(address));
             }
@@ -262,7 +318,7 @@ pub(crate) mod fuzz {
             && (super::PROGRAM_LENGTH_MIN..=super::PROGRAM_LENGTH_MAX).contains(&rest.len())
             && (version != 0 || rest.len() == 20 || rest.len() == 32);
         if rest.len() <= 50 {
-            let address = super::support::segwit_address(version, rest);
+            let address = super::segwit_address(super::HRP_REGTEST, version, rest);
             let script = super::regtest_script_pubkey(&address);
             assert_eq!(script.is_some(), is_valid);
             if let Some(script) = script {
@@ -284,13 +340,13 @@ pub(crate) mod fuzz {
     fn encoded(script: &[u8]) -> String {
         match *script {
             [0x76, 0xa9, 20, ref hash @ .., 0x88, 0xac] => {
-                super::support::base58_address(super::VERSION_PUBKEY_HASH, hash.try_into().unwrap())
+                super::base58_address(super::VERSION_PUBKEY_HASH, hash.try_into().unwrap())
             }
             [0xa9, 20, ref hash @ .., 0x87] => {
-                super::support::base58_address(super::VERSION_SCRIPT_HASH, hash.try_into().unwrap())
+                super::base58_address(super::VERSION_SCRIPT_HASH, hash.try_into().unwrap())
             }
             [opcode, _, ref program @ ..] => {
-                super::support::segwit_address(opcode.saturating_sub(0x50), program)
+                super::segwit_address(super::HRP_REGTEST, opcode.saturating_sub(0x50), program)
             }
             _ => panic!("no address encodes {script:?}"),
         }
@@ -335,7 +391,7 @@ mod tests {
     #[test]
     fn each_base58_version_has_its_script_and_others_have_none() {
         for (version, script_length) in [(111, Some(25)), (196, Some(23)), (0, None), (5, None)] {
-            let address = super::support::base58_address(version, [9; 20]);
+            let address = super::base58_address(version, &[9; 20]);
             let script = super::regtest_script_pubkey(&address);
             assert_eq!(
                 script.map(|script| script.len()),
@@ -388,7 +444,7 @@ mod tests {
         ];
         for (version, length, valid) in cases {
             let program = vec![0xa5; length];
-            let address = super::support::segwit_address(version, &program);
+            let address = super::segwit_address(super::HRP_REGTEST, version, &program);
             let script = super::regtest_script_pubkey(&address);
             assert_eq!(script.is_some(), valid, "{version} {length}");
             if let Some(script) = script {
@@ -399,7 +455,7 @@ mod tests {
 
     #[test]
     fn a_checksum_of_the_other_bech32_form_is_refused() {
-        let taproot = super::support::segwit_address(1, &[7; 32]);
+        let taproot = super::segwit_address(super::HRP_REGTEST, 1, &[7; 32]);
         let mut values: Vec<u8> = taproot.as_bytes()[5..]
             .iter()
             .map(|symbol| {
@@ -413,7 +469,7 @@ mod tests {
             *value ^= u8::try_from((difference >> (5 * (5 - index))) & 0x1f).unwrap();
         }
         assert_eq!(
-            super::bech32_polymod(super::HRP_REGTEST, &values),
+            super::bech32_polymod(super::HRP_REGTEST.as_bytes(), &values),
             super::BECH32_CONSTANT
         );
         let address: String = "bcrt1"
@@ -430,7 +486,7 @@ mod tests {
 
     #[test]
     fn nonzero_padding_is_refused() {
-        let address = super::support::segwit_address(1, &[7; 33]);
+        let address = super::segwit_address(super::HRP_REGTEST, 1, &[7; 33]);
         assert!(super::regtest_script_pubkey(&address).is_some());
         let mut values = vec![1];
         values.extend([0; 3]);

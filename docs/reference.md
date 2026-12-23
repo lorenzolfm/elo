@@ -124,7 +124,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -142,6 +142,8 @@ and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
 [custom signet](#custom-signet), `<network>` is `signet_<magic>`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
+`--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
+`--no-rest` turns it off when `rest = true` is set in configuration.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
@@ -254,8 +256,8 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 19 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `v1`,
+Supported TOML keys match the 20 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `rest`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
@@ -559,6 +561,43 @@ work than the current chain or waits for a block below it. elo keeps up to 288 s
 minimum work or while blocks from a peer connect. Submit the block again in that case. elo checks the
 full branch before it changes the chain, so an invalid block leaves the chain, the UTXO set and the
 indexes as they were.
+
+## REST
+
+With `--rest`, elo also answers `GET /rest/...` on the RPC address. The interface is read-only and
+off by default. Without the flag, these paths get `404`. The paths, the status codes, the bodies and
+the errors are those of `bitcoind -rest`.
+
+REST needs no credentials: each client that can connect to the RPC address can read the chain. Keep
+the address on loopback. A web page in a browser on the same computer can also send requests to it.
+
+```sh
+elo --datadir /path/to/datadir --rpc 8332 --rest mainnet
+curl http://127.0.0.1:8332/rest/chaininfo.json
+```
+
+| Path | Reply |
+| --- | --- |
+| `/rest/chaininfo.json` | The object of `getblockchaininfo`. JSON only. |
+| `/rest/blockhashbyheight/<height>.<bin\|hex\|json>` | The hash of the connected block at a height. |
+| `/rest/headers/<hash>.<bin\|hex\|json>?count=<count>` | Up to `count` headers of connected blocks, from `<hash>` up. `count` is 1 to 2,000, 5 by default. An unknown hash gives an empty reply. |
+| `/rest/headers/<count>/<hash>.<bin\|hex\|json>` | The same, with the count in the path. |
+| `/rest/block/<hash>.<bin\|hex\|json>` | A block. The JSON has each transaction with its fee and the outputs that it spends. |
+| `/rest/block/notxdetails/<hash>.<bin\|hex\|json>` | A block. The JSON has only the transaction ids. |
+| `/rest/blockpart/<hash>.<bin\|hex>?offset=<offset>&size=<size>` | `size` bytes of a serialized block, from byte `offset`. |
+
+`.bin` is `application/octet-stream`, `.hex` is `text/plain` and `.json` is `application/json`. A
+binary hash has the byte order of the P2P protocol, the reverse of the order in hex. Errors are
+`text/plain`: `400` for a malformed hash, height, count, offset or size, `404` for a block that elo
+does not have or an unknown format, and `500` for a failed read. Another method gets `405` with
+`Allow: GET`. Blocks other than genesis require `--datadir`.
+
+Raw blocks and block parts have `Cache-Control: public, immutable, max-age=86400`. All other replies
+have `Cache-Control: no-store`, because a new block or a reorganization can change them. This
+includes the JSON of a block, which has its confirmations and the next block.
+
+elo does not have the other REST paths of Bitcoin Core: `tx`, `getutxos`, `mempool`,
+`blockfilter`, `blockfilterheaders`, `spenttxouts` and `deploymentinfo`.
 
 ## Build
 

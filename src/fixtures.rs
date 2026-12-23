@@ -10,6 +10,8 @@ pub(crate) mod script;
 
 pub(crate) mod script_assets;
 
+pub(crate) mod script_text;
+
 pub(crate) mod sighash;
 
 pub(crate) mod taproot;

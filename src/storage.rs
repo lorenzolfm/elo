@@ -957,6 +957,7 @@ pub(crate) type BlockSectorReader = std::sync::Arc<dyn BlockRead>;
 pub(crate) trait BlockRead: std::fmt::Debug + Send + Sync {
     fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError>;
     fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError>;
+    fn read_undo_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError>;
     fn read_block_part(
         &self,
         meta: &BlockMeta,
@@ -976,6 +977,15 @@ impl<T: Storage> BlockRead for T {
             FileId::BlockSegment(meta.blk_segment),
             meta.blk_sector,
             meta.blk_len,
+        )
+    }
+
+    fn read_undo_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        read_payload_sectors(
+            self,
+            FileId::UndoSegment(meta.undo_segment),
+            meta.undo_sector,
+            meta.undo_len,
         )
     }
 
@@ -1188,6 +1198,23 @@ struct PosixBlockSectorReader {
     block_meta: std::fs::File,
 }
 
+impl PosixBlockSectorReader {
+    fn open_segment(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+    ) -> Result<std::fs::File, ReadBlockError> {
+        let path = self.dir.join(kind.dir_name()).join(kind.file_name(segment));
+        open_read_only_file(&path, kind.file_id(segment)).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                ReadBlockError::Corrupt
+            } else {
+                ReadBlockError::Io(error)
+            }
+        })
+    }
+}
+
 impl BlockRead for PosixBlockSectorReader {
     fn read_meta_sector(&self, index: u64, sector: &mut Sector) -> Result<(), StorageError> {
         read_sectors_from_handle(
@@ -1201,19 +1228,21 @@ impl BlockRead for PosixBlockSectorReader {
 
     fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::BlockSegment(meta.blk_segment);
-        let path = self
-            .dir
-            .join(SegmentKind::Block.file_name(meta.blk_segment));
-        let handle = match open_read_only_file(&path, file) {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        };
+        let handle = self.open_segment(SegmentKind::Block, meta.blk_segment)?;
         read_payload_chunks(None, meta.blk_sector, meta.blk_len, |start_sector, out| {
             read_aligned_bytes_from_handle(&handle, file, start_sector, out)
         })
+    }
+
+    fn read_undo_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
+        let file = FileId::UndoSegment(meta.undo_segment);
+        let handle = self.open_segment(SegmentKind::Undo, meta.undo_segment)?;
+        read_payload_chunks(
+            None,
+            meta.undo_sector,
+            meta.undo_len,
+            |start_sector, out| read_aligned_bytes_from_handle(&handle, file, start_sector, out),
+        )
     }
 
     fn read_block_part(
@@ -1223,16 +1252,7 @@ impl BlockRead for PosixBlockSectorReader {
         len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::BlockSegment(meta.blk_segment);
-        let path = self
-            .dir
-            .join(SegmentKind::Block.file_name(meta.blk_segment));
-        let handle = match open_read_only_file(&path, file) {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        };
+        let handle = self.open_segment(SegmentKind::Block, meta.blk_segment)?;
         read_block_part_with(meta, offset, len, |start_sector, sectors| {
             read_sectors_from_handle(&handle, file, start_sector, sectors, None)
         })
@@ -2546,7 +2566,7 @@ impl PosixStorage {
         let block_meta_reader =
             open_read_only_file(&dir.join(FileId::BlockMeta.name()), FileId::BlockMeta)?;
         let block_sector_reader = std::sync::Arc::new(PosixBlockSectorReader {
-            dir: blocks_dir,
+            dir: dir.to_path_buf(),
             block_meta: block_meta_reader,
         });
         let index_sector_reader = std::sync::Arc::new(PosixIndexSectorReader {
@@ -7426,6 +7446,13 @@ impl StoredBlockReadPlan {
         let meta = self.resolve_meta()?;
         let payload = self.reader.read_block_payload(&meta)?;
         verify_payload(payload, meta.blk_digest)
+    }
+
+    pub(crate) fn read_with_undo(&self) -> Result<(Vec<u8>, Vec<u8>), ReadBlockError> {
+        let meta = self.resolve_meta()?;
+        let raw_block = verify_payload(self.reader.read_block_payload(&meta)?, meta.blk_digest)?;
+        let raw_undo = verify_payload(self.reader.read_undo_payload(&meta)?, meta.undo_digest)?;
+        Ok((raw_block, raw_undo))
     }
 
     pub(crate) fn read_part(&self, offset: u32, len: u32) -> Result<Vec<u8>, ReadBlockError> {

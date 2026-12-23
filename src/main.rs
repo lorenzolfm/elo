@@ -53,6 +53,13 @@ Options:
       Missing parent directories are created with owner-only access.
       Default: <datadir>/.cookie on mainnet; <datadir>/<network>/.cookie on
       testnet4, signet, and regtest.
+  --rest
+      Serve read-only chain, header and block data at GET /rest/ on the RPC port,
+      without authentication. Requires --rpc. Default: off.
+      Mutually exclusive with --no-rest.
+  --no-rest
+      Disable the REST interface (overrides config).
+      Mutually exclusive with --rest.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
       Mutually exclusive with --no-v1.
@@ -111,7 +118,7 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, v1, script-threads, asmap, no-asmap, proxy, onion,
+metrics, rpc, rpc-cookie, rest, v1, script-threads, asmap, no-asmap, proxy, onion,
 onlynet, peer, connect, signetchallenge, signetseednode). Set no-asmap = false
 to restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Use a
 single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
@@ -186,6 +193,7 @@ struct StorageOptions {
 struct RpcOptions {
     address: std::net::SocketAddr,
     cookie: std::path::PathBuf,
+    rest: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -502,6 +510,7 @@ async fn run_opened(
                 server
                     .with_indexes(index_config)
                     .with_submitter(submitter)
+                    .with_rest(rpc_options.rest)
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
@@ -864,6 +873,7 @@ enum ParseError {
     },
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
+    RestRequiresRpc,
     RequiresDatadir(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
     SignetOnly(&'static str),
@@ -949,6 +959,7 @@ impl std::fmt::Display for ParseError {
                 write!(f, "'--rpc' requires '--datadir' or '--rpc-cookie'")
             }
             ParseError::RpcCookieRequiresRpc => write!(f, "'--rpc-cookie' requires '--rpc'"),
+            ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
             ParseError::CookieOverwritesConfig(path) => {
                 write!(
@@ -1353,6 +1364,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
+    let mut rest = None;
     let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
@@ -1487,6 +1499,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
+                    }
+                    b"--rest" | b"--no-rest" => {
+                        rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
                     }
                     b"--v1" | b"--no-v1" => {
                         force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
@@ -1692,6 +1707,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
+    let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
     let mut signet_seed_nodes = signet_seed_nodes.map(|seeds| (seeds, OptionSource::Cli));
@@ -1728,6 +1744,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .rpc_cookie
                 .map(|entry| (entry.value.into(), source(entry.line)))
         });
+        rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
         script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
@@ -1827,7 +1844,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     ConfigErrorKind::CookieOverwritesConfig(key),
                 ));
             }
-            Some(RpcOptions { address, cookie })
+            Some(RpcOptions {
+                address,
+                cookie,
+                rest: rest.is_some_and(|(enabled, _)| enabled),
+            })
         }
         (None, Some((_, source))) => {
             return Err(source.error(
@@ -1835,7 +1856,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 ConfigErrorKind::RpcCookieRequiresRpc,
             ));
         }
-        (None, None) => None,
+        (None, None) => {
+            if let Some((true, source)) = rest {
+                return Err(source.error(
+                    ParseError::RestRequiresRpc,
+                    ConfigErrorKind::RestRequiresRpc,
+                ));
+            }
+            None
+        }
     };
     let storage = storage.map(|(storage, _)| storage);
     let (peers, peers_source) = match peer_flag {
@@ -2489,6 +2518,7 @@ mod tests {
             Some(super::RpcOptions {
                 address: localhost(18443),
                 cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+                rest: false,
             })
         );
 
@@ -2499,6 +2529,7 @@ mod tests {
             Some(super::RpcOptions {
                 address: localhost(8332),
                 cookie: std::path::PathBuf::from("/tmp/elo/.cookie"),
+                rest: false,
             })
         );
 
@@ -2517,6 +2548,7 @@ mod tests {
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 18443)),
                 cookie: std::path::PathBuf::from("/tmp/custom.cookie"),
+                rest: false,
             })
         );
 
@@ -2597,6 +2629,58 @@ mod tests {
             parse_options(&["--rpc-cookie"]),
             Err(super::ParseError::MissingValue("--rpc-cookie"))
         );
+    }
+
+    #[test]
+    fn rest_needs_rpc_and_yields_to_no_rest() {
+        let dir = temp_dir("rest");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+        let rest = |args: &[&str]| parse_options(args).map(|options| options.rpc.unwrap().rest);
+        assert_eq!(
+            parse_result(&["--rest", "mainnet"]),
+            Err(super::ParseError::RestRequiresRpc)
+        );
+        assert_eq!(
+            super::ParseError::RestRequiresRpc.to_string(),
+            "'--rest' requires '--rpc'"
+        );
+        assert_eq!(parse_options(&["--no-rest", "mainnet"]).unwrap().rpc, None);
+        let rpc = ["--rpc", "0", "--rpc-cookie", "/tmp/c", "mainnet"];
+        assert_eq!(rest(&[&rpc[..], &["--rest"]].concat()), Ok(true));
+        assert_eq!(rest(&[&rpc[..], &["--no-rest"]].concat()), Ok(false));
+
+        std::fs::write(&conf_path, "\nrest = true\n[testnet4]\nrest = false\n").unwrap();
+        let conf = ["--conf", conf_str];
+        assert_eq!(rest(&[&conf[..], &rpc].concat()), Ok(true));
+        assert_eq!(rest(&[&conf[..], &rpc, &["--no-rest"]].concat()), Ok(false));
+        assert_eq!(
+            rest(&[&conf[..], &rpc[..4], &["testnet4"]].concat()),
+            Ok(false)
+        );
+        assert_eq!(
+            rest(&[&conf[..], &rpc[..4], &["testnet4", "--rest"]].concat()),
+            Ok(true)
+        );
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(2),
+                kind: elo::config::ConfigErrorKind::RestRequiresRpc,
+            }))
+        );
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--rest", "mainnet"]),
+            Err(super::ParseError::RestRequiresRpc)
+        );
+        assert_eq!(
+            parse_options(&["--conf", conf_str, "testnet4"])
+                .unwrap()
+                .rpc,
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2942,6 +3026,7 @@ mod tests {
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+                rest: false,
             })
         );
         assert_eq!(
@@ -3113,6 +3198,7 @@ mod tests {
             },
             super::ParseError::RpcRequiresDatadirOrCookie,
             super::ParseError::RpcCookieRequiresRpc,
+            super::ParseError::RestRequiresRpc,
             super::ParseError::RequiresDatadir("--blockfilterindex"),
         ];
         for error in errors {
@@ -3902,6 +3988,7 @@ no-asmap = false
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 cookie: std::path::PathBuf::from("/run/elo/.cookie"),
+                rest: false,
             })
         );
         assert_eq!(
@@ -4010,6 +4097,7 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8442)),
                 cookie: std::path::PathBuf::from("/from/cli/.cookie"),
+                rest: false,
             })
         );
         assert_eq!(main_opts.transport, elo::net::Transport::V1Only);
@@ -4210,6 +4298,7 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 cookie: std::path::PathBuf::from("/var/lib/elo/.cookie"),
+                rest: false,
             })
         );
 
@@ -4470,6 +4559,7 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 cookie: conf_path.clone(),
+                rest: false,
             })
         );
 
@@ -4487,6 +4577,8 @@ no-asmap = true
             ("--no-conf=true", "--no-conf"),
             ("--no-blockfilterindex=true", "--no-blockfilterindex"),
             ("--no-txindex=true", "--no-txindex"),
+            ("--rest=true", "--rest"),
+            ("--no-rest=true", "--no-rest"),
             ("--no-v1=true", "--no-v1"),
             ("--embedded-asmap=true", "--embedded-asmap"),
         ] {
@@ -4500,6 +4592,8 @@ no-asmap = true
             "--no-conf",
             "--no-blockfilterindex",
             "--no-txindex",
+            "--rest",
+            "--no-rest",
             "--no-v1",
             "--embedded-asmap",
         ] {
@@ -4539,6 +4633,16 @@ no-asmap = true
                 &["--no-txindex", "--txindex", "mainnet"][..],
                 "--txindex",
                 "--no-txindex",
+            ),
+            (
+                &["--rest", "--no-rest", "mainnet"][..],
+                "--rest",
+                "--no-rest",
+            ),
+            (
+                &["--no-rest", "--rest", "mainnet"][..],
+                "--rest",
+                "--no-rest",
             ),
             (&["--v1", "--no-v1", "mainnet"][..], "--v1", "--no-v1"),
             (&["--no-v1", "--v1", "mainnet"][..], "--v1", "--no-v1"),

@@ -184,6 +184,11 @@ enum ChainCommand {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeaderInfo>>,
     },
+    ConnectedHeaders {
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::chain::HeaderInfo>>,
+    },
     BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
@@ -686,6 +691,19 @@ impl ChainHandle {
     ) -> Result<Option<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::HeaderInfo { hash, reply })
             .await
+    }
+
+    pub(crate) async fn connected_headers(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Result<Vec<crate::chain::HeaderInfo>, ChainCallError> {
+        self.call(|reply| ChainCommand::ConnectedHeaders {
+            first,
+            count_max,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn block_read_plan(
@@ -1308,6 +1326,13 @@ fn owner_loop(
             }
             ChainCommand::HeaderInfo { hash, reply } => {
                 let _ = reply.send(inner.header_info(hash));
+            }
+            ChainCommand::ConnectedHeaders {
+                first,
+                count_max,
+                reply,
+            } => {
+                let _ = reply.send(inner.connected_headers(first, count_max));
             }
             ChainCommand::BlockReadPlan { hash, reply } => {
                 let _ = reply.send(inner.block_read_plan(hash));

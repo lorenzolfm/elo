@@ -39,11 +39,41 @@ pub(crate) enum ErrorStatus {
     InternalServerError,
 }
 
+impl ErrorStatus {
+    fn text(self) -> &'static str {
+        match self {
+            ErrorStatus::BadRequest => "400 Bad Request",
+            ErrorStatus::NotFound => "404 Not Found",
+            ErrorStatus::InternalServerError => "500 Internal Server Error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheControl {
+    NoStore,
+    Immutable,
+}
+
+impl CacheControl {
+    fn header(self) -> &'static str {
+        match self {
+            CacheControl::NoStore => "Cache-Control: no-store\r\n",
+            CacheControl::Immutable => "Cache-Control: public, immutable, max-age=86400\r\n",
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Response {
     Ok {
         content_type: &'static str,
         body: String,
+    },
+    Content {
+        content_type: &'static str,
+        cache_control: CacheControl,
+        body: Vec<u8>,
     },
     NoContent,
     BadRequest,
@@ -58,6 +88,10 @@ pub(crate) enum Response {
     RequestHeaderFieldsTooLarge,
     NotImplemented,
     JsonError {
+        status: ErrorStatus,
+        body: String,
+    },
+    TextError {
         status: ErrorStatus,
         body: String,
     },
@@ -670,7 +704,10 @@ fn token_byte(byte: u8) -> bool {
 
 impl Response {
     fn is_error(&self) -> bool {
-        !matches!(self, Response::Ok { .. } | Response::NoContent)
+        !matches!(
+            self,
+            Response::Ok { .. } | Response::Content { .. } | Response::NoContent
+        )
     }
 
     fn connection(&self, requested: Connection, force_close: bool) -> Connection {
@@ -697,6 +734,18 @@ impl Response {
                     "200 OK",
                     format!("Content-Type: {content_type}\r\n"),
                     body.as_bytes(),
+                )
+            }
+            Response::Content {
+                content_type,
+                cache_control,
+                body,
+            } => {
+                assert!(!content_type.contains(['\r', '\n']), "{content_type:?}");
+                (
+                    "200 OK",
+                    format!("Content-Type: {content_type}\r\n{}", cache_control.header()),
+                    body.as_slice(),
                 )
             }
             Response::NoContent => {
@@ -742,18 +791,19 @@ impl Response {
                 String::from("Content-Type: text/plain\r\n"),
                 b"transfer-encoding is not supported\n".as_slice(),
             ),
-            Response::JsonError { status, body } => {
-                let status_text = match status {
-                    ErrorStatus::BadRequest => "400 Bad Request",
-                    ErrorStatus::NotFound => "404 Not Found",
-                    ErrorStatus::InternalServerError => "500 Internal Server Error",
-                };
-                (
-                    status_text,
-                    String::from("Content-Type: application/json\r\n"),
-                    body.as_bytes(),
-                )
-            }
+            Response::JsonError { status, body } => (
+                status.text(),
+                String::from("Content-Type: application/json\r\n"),
+                body.as_bytes(),
+            ),
+            Response::TextError { status, body } => (
+                status.text(),
+                format!(
+                    "Content-Type: text/plain\r\n{}",
+                    CacheControl::NoStore.header()
+                ),
+                body.as_bytes(),
+            ),
         };
         let head = format!(
             "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\n{connection}\r\n",
@@ -1060,6 +1110,38 @@ mod tests {
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\n\
                  Content-Length: 2\r\nConnection: close\r\n\r\n{}",
             ),
+            (
+                super::Response::Content {
+                    content_type: "application/octet-stream",
+                    cache_control: super::CacheControl::Immutable,
+                    body: b"\0\r\n".to_vec(),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Cache-Control: public, immutable, max-age=86400\r\nContent-Length: 3\r\n\r\n\0\r\n",
+            ),
+            (
+                super::Response::Content {
+                    content_type: "text/plain",
+                    cache_control: super::CacheControl::NoStore,
+                    body: b"a".to_vec(),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: no-store\r\nContent-Length: 1\r\n\r\na",
+            ),
+            (
+                super::Response::TextError {
+                    status: super::ErrorStatus::InternalServerError,
+                    body: String::from("a\r\n"),
+                },
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\
+                 Cache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\na\r\n",
+            ),
         ] {
             let connection = response.connection(requested, force_close);
             assert_eq!(
@@ -1081,6 +1163,11 @@ mod tests {
                 super::Response::Ok {
                     content_type: value,
                     body: String::new(),
+                },
+                super::Response::Content {
+                    content_type: value,
+                    cache_control: super::CacheControl::NoStore,
+                    body: Vec::new(),
                 },
                 super::Response::MethodNotAllowed { allow: value },
                 super::Response::Unauthorized {

@@ -46,9 +46,11 @@ mod pow;
 #[cfg(test)]
 mod probes;
 mod protocol;
+mod rest;
 pub mod rpc;
 mod script;
 pub mod script_pool;
+mod script_text;
 pub mod seeds;
 mod serialize;
 mod signet;

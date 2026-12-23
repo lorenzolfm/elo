@@ -5112,8 +5112,28 @@ impl ChainInner {
     }
 
     pub(crate) fn header_info(&self, hash: bitcoin_hashes::sha256d::Hash) -> Option<HeaderInfo> {
-        let height = self.header_height(hash)?;
+        Some(self.header_info_at(self.header_height(hash)?))
+    }
+
+    pub(crate) fn connected_headers(
+        &self,
+        first: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Vec<HeaderInfo> {
+        let Some(start) = self.header_height(first) else {
+            return Vec::new();
+        };
+        let end = (self.connected_height() + 1).min(start.saturating_add(count_max));
+        let headers: Vec<HeaderInfo> = (start..end)
+            .map(|height| self.header_info_at(height))
+            .collect();
+        assert!(headers.len() <= count_max);
+        headers
+    }
+
+    fn header_info_at(&self, height: usize) -> HeaderInfo {
         let header = *self.header_at(height);
+        let hash = header.hash();
         let connected_height = self.connected_height();
         assert_eq!(self.connected_tx_counts.len(), connected_height + 1);
         let status = if height <= connected_height {
@@ -5137,7 +5157,7 @@ impl ChainInner {
         let prev_hash = height
             .checked_sub(1)
             .map(|prev| self.header_at(prev).hash());
-        Some(HeaderInfo {
+        HeaderInfo {
             header,
             hash,
             status,
@@ -5146,7 +5166,7 @@ impl ChainInner {
             target,
             chain_work,
             prev_hash,
-        })
+        }
     }
 
     fn block_read_source_at(&self, height: usize) -> Result<BlockReadSource, ReadStoredBlockError> {
@@ -5301,14 +5321,34 @@ impl BlockReadPlan {
             }
             BlockReadSource::Stored(plan) => {
                 let raw = plan.read().map_err(|_| ReadStoredBlockError::ReadFailed)?;
-                if raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>()
-                    != Some(&self.info.header.to_bytes())
-                {
-                    return Err(ReadStoredBlockError::ReadFailed);
-                }
+                self.check_header(&raw)?;
                 Ok(raw)
             }
         }
+    }
+
+    pub(crate) fn read_raw_and_spent(
+        &self,
+    ) -> Result<(Vec<u8>, crate::utxo::UndoCoins), ReadStoredBlockError> {
+        let BlockReadSource::Stored(plan) = &self.source else {
+            return Ok((self.read_raw()?, Vec::new()));
+        };
+        let (raw, raw_undo) = plan
+            .read_with_undo()
+            .map_err(|_| ReadStoredBlockError::ReadFailed)?;
+        self.check_header(&raw)?;
+        let undo = crate::utxo::decode_undo(self.info.hash, &raw_undo)
+            .ok_or(ReadStoredBlockError::ReadFailed)?;
+        Ok((raw, undo.spent))
+    }
+
+    fn check_header(&self, raw: &[u8]) -> Result<(), ReadStoredBlockError> {
+        if raw.first_chunk::<{ crate::block::BLOCK_HEADER_SIZE }>()
+            != Some(&self.info.header.to_bytes())
+        {
+            return Err(ReadStoredBlockError::ReadFailed);
+        }
+        Ok(())
     }
 }
 
