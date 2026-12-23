@@ -725,7 +725,9 @@ fn split_match_arms(match_body: &str) -> Vec<(&str, &str)> {
         if index < bytes.len() && bytes[index] == b',' {
             index += 1;
         }
-        arms.push((pattern, expr));
+        if !pattern.starts_with("#[cfg(test)]") {
+            arms.push((pattern, expr));
+        }
     }
     arms
 }
@@ -1299,6 +1301,14 @@ fn drift_checks_detect_removed_interfaces() {
     );
     assert_ne!(missing_event, reference);
     assert!(check_log_parity(&missing_event, &logging_rs).is_err());
+
+    let test_only_event = reference.replacen(
+        "| `peer_cache` | `warn` |",
+        "| `proof_failed` | `warn` | `peer` `height` `hash` `reason`: a peer failed a utreexo proof request for that block |\n| `peer_cache` | `warn` |",
+        1,
+    );
+    assert_ne!(test_only_event, reference);
+    assert!(check_log_parity(&test_only_event, &logging_rs).is_err());
 
     let missing_field = reference.replacen(", also `session_id`", "", 1);
     assert_ne!(missing_field, reference);

@@ -117,6 +117,7 @@ const MEMPOOL_REJECTS: Definition = Definition::counter(
     "The transactions that the mempool refused, by reason.",
 );
 
+#[cfg(test)]
 const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
     "elo_utreexo_blocks_waiting_proof",
     "The blocks waiting on a utreexo proof before they can be verified and connected.",
@@ -248,6 +249,7 @@ pub struct Metrics {
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     indexes: crate::index::IndexConfig,
+    #[cfg(test)]
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
     peer_transport: std::cell::Cell<Option<PeerTransport>>,
@@ -403,6 +405,7 @@ impl Metrics {
             snapshot,
             mempool: handle.watch_mempool(),
             indexes,
+            #[cfg(test)]
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
             peer_transport: std::cell::Cell::new(None),
@@ -472,7 +475,8 @@ impl Metrics {
         self.progress.set(progress);
     }
 
-    pub fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
+    #[cfg(test)]
+    pub(crate) fn set_utreexo_blocks_waiting_proof(&self, count: usize) {
         let count = u64::try_from(count).expect("usize fits in u64");
         self.utreexo_blocks_waiting_proof.set(count);
     }
@@ -663,6 +667,7 @@ impl Metrics {
         for (reason, count) in mempool.rejects.by_reason() {
             family.sample_labelled("reason", reason, count);
         }
+        #[cfg(test)]
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
         let indexes = crate::index::IndexName::ALL.map(|name| {
