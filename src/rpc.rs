@@ -1050,6 +1050,7 @@ pub struct Server {
     generating: tokio::sync::Mutex<()>,
     submitter: Option<crate::submission::BlockSubmitter>,
     standalone: bool,
+    rest: bool,
 }
 
 impl std::fmt::Debug for Server {
@@ -1103,6 +1104,7 @@ impl Server {
             generating: tokio::sync::Mutex::new(()),
             submitter: None,
             standalone: false,
+            rest: false,
         })
     }
 
@@ -1115,6 +1117,12 @@ impl Server {
     #[must_use]
     pub fn with_standalone(mut self, standalone: bool) -> Self {
         self.standalone = standalone;
+        self
+    }
+
+    #[must_use]
+    pub fn with_rest(mut self, rest: bool) -> Self {
+        self.rest = rest;
         self
     }
 
@@ -1209,6 +1217,18 @@ impl Server {
     }
 
     async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Response {
+        if self.rest && request.target.starts_with(crate::rest::PREFIX) {
+            if request.method != "GET" {
+                return crate::http::Response::MethodNotAllowed { allow: "GET" };
+            }
+            return crate::rest::answer(
+                &self.chain,
+                &self.block_reads,
+                || self.get_blockchain_info(),
+                request.target,
+            )
+            .await;
+        }
         if request.target != "/" {
             return crate::http::Response::NotFound;
         }
@@ -2569,7 +2589,7 @@ fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
     }
 }
 
-fn script_pubkey_type(script: &[u8]) -> &'static str {
+pub(crate) fn script_pubkey_type(script: &[u8]) -> &'static str {
     use crate::script::{OP_1, OP_16, OP_CHECKMULTISIG, OP_CHECKSIG, OP_RETURN, WitnessProgram};
     match script {
         [OP_RETURN, data @ ..] => {
@@ -2589,7 +2609,7 @@ fn script_pubkey_type(script: &[u8]) -> &'static str {
         [size, key @ .., OP_CHECKSIG] if usize::from(*size) == key.len() && is_pubkey(key) => {
             "pubkey"
         }
-        [body @ .., OP_CHECKMULTISIG] if is_multisig(body) => "multisig",
+        [body @ .., OP_CHECKMULTISIG] if multisig(body).is_some() => "multisig",
         [OP_1, 2, 0x4e, 0x73] => "anchor",
         _ => match crate::script::witness_program(script) {
             Some(WitnessProgram::KeyHash(_)) => "witness_v0_keyhash",
@@ -2619,24 +2639,22 @@ fn multisig_count(script: &mut &[u8]) -> Option<usize> {
     }
 }
 
-fn is_multisig(mut body: &[u8]) -> bool {
-    let Some(required) = multisig_count(&mut body) else {
-        return false;
-    };
+pub(crate) fn multisig(mut body: &[u8]) -> Option<(usize, Vec<&[u8]>)> {
+    let required = multisig_count(&mut body)?;
+    let mut keys = Vec::new();
     for count in 1..=crate::script::MULTISIG_PUBKEYS_COUNT_MAX {
-        let Some((_, key)) = crate::script::next_op(&mut body) else {
-            return false;
-        };
+        let (_, key) = crate::script::next_op(&mut body)?;
         if !is_pubkey(key) {
-            return false;
+            return None;
         }
+        keys.push(key);
         if body.len() <= 2 {
-            return required <= count
-                && multisig_count(&mut body) == Some(count)
-                && body.is_empty();
+            let is_complete =
+                required <= count && multisig_count(&mut body) == Some(count) && body.is_empty();
+            return is_complete.then_some((required, keys));
         }
     }
-    false
+    None
 }
 
 enum TransactionSource {
@@ -2651,18 +2669,55 @@ struct TransactionLocation {
     confirmations: std::num::NonZeroU64,
 }
 
+pub(crate) fn transaction_head_fields(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+) -> Vec<(String, crate::json::Value)> {
+    let tx = hashed.transaction();
+    let size = raw_tx.len();
+    assert_eq!(tx.size_with_witness(), size);
+    let weight = tx.weight();
+    let vsize = weight.div_ceil(crate::transaction::WITNESS_SCALE_FACTOR);
+    vec![
+        (
+            String::from("txid"),
+            crate::json::Value::String(crate::chain::hash_display(hashed.txid()).to_string()),
+        ),
+        (
+            String::from("hash"),
+            crate::json::Value::String(crate::chain::hash_display(hashed.wtxid()).to_string()),
+        ),
+        (
+            String::from("version"),
+            crate::json::Value::unsigned(u64::from(tx.version())),
+        ),
+        (
+            String::from("size"),
+            crate::json::Value::unsigned(usize_to_u64(size)),
+        ),
+        (
+            String::from("vsize"),
+            crate::json::Value::unsigned(usize_to_u64(vsize)),
+        ),
+        (
+            String::from("weight"),
+            crate::json::Value::unsigned(usize_to_u64(weight)),
+        ),
+        (
+            String::from("locktime"),
+            crate::json::Value::unsigned(u64::from(tx.lock_time().to_u32())),
+        ),
+    ]
+}
+
 fn transaction_json(
     hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
     location: TransactionLocation,
 ) -> crate::json::Value {
     let tx = hashed.transaction();
-    let size = raw_tx.len();
-    assert_eq!(tx.size_with_witness(), size);
     assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
     assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-    let weight = tx.weight();
-    let vsize = weight.div_ceil(crate::transaction::WITNESS_SCALE_FACTOR);
     let is_coinbase = tx.coinbase_input().is_some();
 
     let mut vin = Vec::with_capacity(tx.inputs().len());
@@ -2741,35 +2796,8 @@ fn transaction_json(
         confirmations,
     } = location;
     let block_time = u64::from(time);
-    let mut fields = vec![
-        (
-            String::from("txid"),
-            crate::json::Value::String(crate::chain::hash_display(hashed.txid()).to_string()),
-        ),
-        (
-            String::from("hash"),
-            crate::json::Value::String(crate::chain::hash_display(hashed.wtxid()).to_string()),
-        ),
-        (
-            String::from("version"),
-            crate::json::Value::unsigned(u64::from(tx.version())),
-        ),
-        (
-            String::from("size"),
-            crate::json::Value::unsigned(usize_to_u64(size)),
-        ),
-        (
-            String::from("vsize"),
-            crate::json::Value::unsigned(usize_to_u64(vsize)),
-        ),
-        (
-            String::from("weight"),
-            crate::json::Value::unsigned(usize_to_u64(weight)),
-        ),
-        (
-            String::from("locktime"),
-            crate::json::Value::unsigned(u64::from(tx.lock_time().to_u32())),
-        ),
+    let mut fields = transaction_head_fields(hashed, raw_tx);
+    fields.extend([
         (String::from("vin"), crate::json::Value::Array(vin)),
         (String::from("vout"), crate::json::Value::Array(vout)),
         (
@@ -2792,7 +2820,7 @@ fn transaction_json(
             String::from("blocktime"),
             crate::json::Value::unsigned(block_time),
         ),
-    ];
+    ]);
     if matches!(source, TransactionSource::Explicit) {
         fields.push((
             String::from("in_active_chain"),
@@ -2913,25 +2941,8 @@ fn execute_get_block_bytes(
         Verbosity::Json => {}
     }
 
-    let Some(summary) = crate::block::Block::scan_summary(raw) else {
-        return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be decoded").into());
-    };
-    if summary.header.hash() != info.hash {
-        return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data hash mismatch").into());
-    }
-    let Some(transactions) = &summary.transactions else {
-        return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
-    };
-    let Some(coinbase_in) = transactions.first.coinbase_input() else {
-        return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no coinbase input").into());
-    };
-    if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
-        && usize_to_u64(transactions.txids.len()) != u64::from(tx_count.get())
-    {
-        return Err(
-            RpcError::new(RPC_INTERNAL_ERROR, "Block data transaction count mismatch").into(),
-        );
-    }
+    let value =
+        block_json(raw, info).map_err(|message| RpcError::new(RPC_INTERNAL_ERROR, message))?;
     let ReplyTarget::Encode {
         envelope,
         bytes_max,
@@ -2939,6 +2950,57 @@ fn execute_get_block_bytes(
     else {
         return Ok(DispatchReply::Omitted);
     };
+    Ok(DispatchReply::Encoded(
+        envelope.encode_value(&value, *bytes_max)?,
+    ))
+}
+
+pub(crate) fn block_json(
+    raw: &[u8],
+    info: crate::chain::HeaderInfo,
+) -> Result<crate::json::Value, &'static str> {
+    let (mut fields, txids) = block_fields(raw, info)?;
+    fields.push((
+        String::from("tx"),
+        crate::json::Value::reversed_hex_array(
+            txids.len(),
+            txids.iter().map(|txid| txid.to_byte_array()),
+        ),
+    ));
+    Ok(crate::json::Value::Object(fields))
+}
+
+pub(crate) type BlockFields = (
+    Vec<(String, crate::json::Value)>,
+    Vec<bitcoin_hashes::sha256d::Hash>,
+);
+
+pub(crate) fn block_fields(
+    raw: &[u8],
+    info: crate::chain::HeaderInfo,
+) -> Result<BlockFields, &'static str> {
+    let summary =
+        crate::block::Block::scan_summary(raw).ok_or("Block data could not be decoded")?;
+    if summary.header.hash() != info.hash {
+        return Err("Block data hash mismatch");
+    }
+    let sizes = [
+        ("strippedsize", summary.size_without_witness()),
+        ("size", summary.size_with_witness()),
+        ("weight", summary.weight()),
+    ];
+    let transactions = summary
+        .transactions
+        .ok_or("Block data has no transactions")?;
+    let coinbase_in = transactions
+        .first
+        .coinbase_input()
+        .ok_or("Block data has no coinbase input")?;
+    if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
+        && usize_to_u64(transactions.txids.len()) != u64::from(tx_count.get())
+    {
+        return Err("Block data transaction count mismatch");
+    }
 
     let mut coinbase_fields = Vec::with_capacity(5);
     coinbase_fields.push((
@@ -2964,33 +3026,18 @@ fn execute_get_block_bytes(
         ));
     }
 
-    let txids = crate::json::Value::reversed_hex_array(
-        transactions.txids.len(),
-        transactions.txids.iter().map(|txid| txid.to_byte_array()),
-    );
-
     let mut fields = header_fields(info);
-    fields.push((
-        String::from("strippedsize"),
-        crate::json::Value::unsigned(usize_to_u64(summary.size_without_witness())),
-    ));
-    fields.push((
-        String::from("size"),
-        crate::json::Value::unsigned(usize_to_u64(summary.size_with_witness())),
-    ));
-    fields.push((
-        String::from("weight"),
-        crate::json::Value::unsigned(usize_to_u64(summary.weight())),
-    ));
+    for (name, size) in sizes {
+        fields.push((
+            String::from(name),
+            crate::json::Value::unsigned(usize_to_u64(size)),
+        ));
+    }
     fields.push((
         String::from("coinbase_tx"),
         crate::json::Value::Object(coinbase_fields),
     ));
-    fields.push((String::from("tx"), txids));
-    let value = crate::json::Value::Object(fields);
-    Ok(DispatchReply::Encoded(
-        envelope.encode_value(&value, *bytes_max)?,
-    ))
+    Ok((fields, transactions.txids))
 }
 
 fn execute_get_block(
@@ -3002,7 +3049,7 @@ fn execute_get_block(
     execute_get_block_bytes(&raw, plan.info(), verbosity, target)
 }
 
-fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
+pub(crate) fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crate::json::Value)> {
     let (confirmations, tx_count, next_hash) = match info.status {
         crate::chain::HeaderStatus::Connected {
             confirmations,
@@ -3700,6 +3747,10 @@ fn parse_display_hash(text: &str) -> Result<bitcoin_hashes::sha256d::Hash, RpcEr
     parse_hash_argument("blockhash", text)
 }
 
+pub(crate) fn display_hash(text: &str) -> Option<bitcoin_hashes::sha256d::Hash> {
+    parse_display_hash(text).ok()
+}
+
 fn parse_hash_argument(name: &str, text: &str) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
     if text.len() != 64 {
         return Err(RpcError::new(
@@ -3970,6 +4021,7 @@ pub(crate) mod fuzz {
                 generating: tokio::sync::Mutex::new(()),
                 submitter: None,
                 standalone: true,
+                rest: true,
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4108,7 +4160,36 @@ pub(crate) mod fuzz {
         }
     }
 
+    fn check_rest(target: &str) {
+        let response = SERVER.with(|(_owner, server, _auth, runtime)| {
+            runtime.block_on(server.answer(crate::http::Request {
+                method: "GET",
+                target,
+                authorization: None,
+                body: b"",
+            }))
+        });
+        match response {
+            crate::http::Response::Content {
+                content_type: "application/json",
+                body,
+                ..
+            } => check_response_body(std::str::from_utf8(&body).expect("REST JSON is UTF-8")),
+            crate::http::Response::Content { .. } => {}
+            crate::http::Response::TextError { status, body } => {
+                assert_ne!(status, crate::http::ErrorStatus::InternalServerError);
+                assert!(body.ends_with("\r\n"));
+            }
+            other => panic!("unexpected HTTP response for GET {target}: {other:?}"),
+        }
+    }
+
     pub fn rpc(data: &[u8]) {
+        if let Ok(target) = std::str::from_utf8(data)
+            && target.starts_with(crate::rest::PREFIX)
+        {
+            check_rest(target);
+        }
         check_text_decoders(data);
         let parsed = check_json(data);
 
@@ -4476,6 +4557,82 @@ mod tests {
                 r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#,
             ));
             assert_eq!(field(&reply, "result").as_i64(), Some(0));
+        }
+    }
+
+    #[test]
+    fn rest_answers_get_without_credentials_only_when_enabled() {
+        let request = |method, target| crate::http::Request {
+            method,
+            target,
+            authorization: None,
+            body: b"",
+        };
+        let (chain, block_1) = chain_with_connected_block();
+        let hash = crate::chain::hash_display(block_1.header.hash()).to_string();
+        let closed = start_server(&chain, temp_cookie("rest-off")).unwrap();
+        for method in ["GET", "POST"] {
+            assert_eq!(
+                block_on_answer(&closed, request(method, "/rest/chaininfo.json")),
+                crate::http::Response::NotFound
+            );
+        }
+
+        let server = start_server(&chain, temp_cookie("rest-on"))
+            .unwrap()
+            .with_rest(true);
+        assert_eq!(
+            block_on_answer(&server, request("GET", "/rest/chaininfo.json")),
+            crate::http::Response::Content {
+                content_type: "application/json",
+                cache_control: crate::http::CacheControl::NoStore,
+                body: format!("{}\n", server.get_blockchain_info().to_json()).into_bytes(),
+            }
+        );
+        for method in ["POST", "HEAD", "PUT"] {
+            assert_eq!(
+                block_on_answer(&server, request(method, "/rest/chaininfo.json")),
+                crate::http::Response::MethodNotAllowed { allow: "GET" }
+            );
+        }
+        assert_eq!(
+            post(&server, None, "{}"),
+            crate::http::Response::Unauthorized {
+                authenticate: super::WWW_AUTHENTICATE,
+            }
+        );
+        for target in ["/rest", "/rest.json", "/other"] {
+            assert_eq!(
+                block_on_answer(&server, request("GET", target)),
+                crate::http::Response::NotFound
+            );
+        }
+        for (target, message) in [
+            (
+                "/rest/",
+                "REST endpoint not found (available: /rest/chaininfo.json, ",
+            ),
+            (
+                "/rest/chaininfoxyz.json",
+                "REST endpoint not found (available: /rest/chaininfo.json, ",
+            ),
+            (
+                "/rest/chaininfo.xml",
+                "output format not found (available: json)\r\n",
+            ),
+            (
+                &format!("/rest/block/{hash}.bin"),
+                &format!("{hash} not available (no datadir)\r\n"),
+            ),
+        ] {
+            let crate::http::Response::TextError { status, body } =
+                block_on_answer(&server, request("GET", target))
+            else {
+                panic!("{target} is not an error");
+            };
+            assert_eq!(status, crate::http::ErrorStatus::NotFound, "{target}");
+            assert!(body.starts_with(message), "{target}: {body}");
+            assert!(body.ends_with("\r\n"), "{target}: {body}");
         }
     }
 
@@ -9380,7 +9537,7 @@ mod tests {
                 r#""nonce":1,"#,
                 r#""bits":"207fffff","#,
                 r#""target":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","#,
-                r#""difficulty":0.00000000046565423739069247,"#,
+                r#""difficulty":4.656542373906925e-10,"#,
                 r#""chainwork":"0000000000000000000000000000000000000000000000000000000000000000","#,
                 r#""nTx":3,"#,
                 r#""previousblockhash":"4a7b08332755aa5955c301b9b2c3b562cc4fc92d5cb5bca51fd0cdea010a05bf","#,

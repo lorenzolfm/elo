@@ -106,6 +106,21 @@ impl Elo {
         String::from(payload.trim_end())
     }
 
+    fn request(&self, method: &str, target: &str) -> (String, Vec<u8>) {
+        let mut stream = std::net::TcpStream::connect(self.address).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut head = Vec::new();
+        stream.read_to_end(&mut head).unwrap();
+        let end = head.windows(4).position(|bytes| bytes == b"\r\n\r\n");
+        let body = head.split_off(end.unwrap() + 4);
+        (String::from_utf8(head).unwrap(), body)
+    }
+
     fn call(&self, method: &str, params: &str) -> String {
         self.post(&format!(
             r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#
@@ -366,5 +381,107 @@ fn submitblock_connects_a_branch_with_more_work_and_refuses_an_invalid_block() {
     let elo = Elo::start(&datadir, &[]);
     assert_eq!(elo.result("getbestblockhash", "[]"), branch_tip);
     elo.generate(1, ADDRESSES[0].0);
+    elo.stop();
+}
+
+#[test]
+fn rest_serves_blocks_with_their_spent_outputs_and_is_off_by_default() {
+    let datadir = TempDir::new("rest");
+    let elo = Elo::start(&datadir, &["--rest"]);
+    let first = elo.generate(1, WITNESS_TRUE).remove(0);
+    elo.generate(100, ADDRESSES[0].0);
+    let parent = spend(&elo.transaction_id(&first, 0), 4_999_990_000, "51");
+    let mined = elo.result("generateblock", &format!(r#"["raw(51)",["{parent}"]]"#));
+    let hash = text(&mined, "hash");
+    let txid = elo.transaction_id(hash, 1);
+
+    let (head, raw) = elo.request("GET", &format!("/rest/block/{hash}.bin"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(head.contains("\r\nContent-Type: application/octet-stream\r\n"));
+    let hex: String = raw.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, elo.block_hex(hash));
+
+    let (head, json) = elo.request("GET", &format!("/rest/block/{hash}.json"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let json = String::from_utf8(json).unwrap();
+    let (_, transaction) = json.split_once(&format!("{{\"txid\":\"{txid}\"")).unwrap();
+    for expected in [
+        "\"txinwitness\":[\"51\"],\"prevout\":{\"generated\":true,\"height\":1,\"value\":50.00000000,",
+        &format!("\"address\":\"{WITNESS_TRUE}\",\"type\":\"witness_v0_scripthash\""),
+        "\"fee\":0.00010000,",
+        &format!("\"hex\":\"{parent}\"}}]}}\n"),
+    ] {
+        assert!(transaction.contains(expected), "{expected}: {transaction}");
+    }
+    let (head, _) = elo.request("POST", "/rest/chaininfo.json");
+    assert!(
+        head.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"),
+        "{head}"
+    );
+    elo.stop();
+
+    let elo = Elo::start(&datadir, &[]);
+    let (head, _) = elo.request("GET", "/rest/chaininfo.json");
+    assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
+    elo.stop();
+}
+
+#[test]
+fn rest_serves_block_json_until_the_spent_scripts_are_too_large() {
+    const FUNDINGS_SERVED: usize = 3;
+    const FUNDINGS_REFUSED: usize = 5;
+    const OUTPUTS: usize = 90;
+    const OUTPUT_VALUE: u64 = 50_000_000;
+    const _: () = assert!(FUNDINGS_SERVED * OUTPUTS >= 0xfd);
+    let datadir = TempDir::new("rest-limit");
+    let elo = Elo::start(&datadir, &["--rest"]);
+    let first = elo.generate(FUNDINGS_SERVED + FUNDINGS_REFUSED, WITNESS_TRUE);
+    elo.generate(100, ADDRESSES[0].0);
+
+    let script = format!("4d0802{}75", "00".repeat(520)).repeat(19) + "51";
+    let script_length = script.len() / 2;
+    assert!(script_length <= 10_000);
+    let length = reversed(&format!("{script_length:04x}"));
+    let value = reversed(&format!("{OUTPUT_VALUE:016x}"));
+    let outputs = format!("{value}fd{length}{script}").repeat(OUTPUTS);
+    let spend_outputs_of = |hashes: &[String]| {
+        let mut inputs = String::new();
+        for hash in hashes {
+            let coinbase = reversed(&elo.transaction_id(hash, 0));
+            let funding = format!(
+                "02000000000101{coinbase}0000000000ffffffff{OUTPUTS:02x}{outputs}01015100000000"
+            );
+            let mined = elo.result("generateblock", &format!(r#"["raw(51)",["{funding}"]]"#));
+            let txid = reversed(&elo.transaction_id(text(&mined, "hash"), 1));
+            for index in 0..OUTPUTS {
+                inputs.push_str(&format!("{txid}{index:02x}00000000ffffffff"));
+            }
+        }
+        let count = reversed(&format!("{:04x}", hashes.len() * OUTPUTS));
+        let spending = format!("02000000fd{count}{inputs}010000000000000000015100000000");
+        let mined = elo.result("generateblock", &format!(r#"["raw(51)",["{spending}"]]"#));
+        String::from(text(&mined, "hash"))
+    };
+    let (served, refused) = first.split_at(FUNDINGS_SERVED);
+
+    let hash = spend_outputs_of(served);
+    let (head, body) = elo.request("GET", &format!("/rest/block/{hash}.json"));
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(body.len() > FUNDINGS_SERVED * OUTPUTS * script_length);
+
+    let hash = spend_outputs_of(refused);
+    let (head, body) = elo.request("GET", &format!("/rest/block/{hash}.json"));
+    assert!(head.starts_with("HTTP/1.1 500 "), "{head}");
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        format!("The outputs that {hash} spends are too large for JSON\r\n")
+    );
+    for target in [
+        format!("block/{hash}.bin"),
+        format!("block/notxdetails/{hash}.json"),
+    ] {
+        let (head, _) = elo.request("GET", &format!("/rest/{target}"));
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{target}: {head}");
+    }
     elo.stop();
 }

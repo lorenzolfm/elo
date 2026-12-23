@@ -2053,6 +2053,23 @@ fn is_defined_hash_type(hash_type: u8) -> bool {
     )
 }
 
+pub(crate) fn split_sighash_name(signature: &[u8]) -> Option<(&[u8], &'static str)> {
+    let (&hash_type, der) = signature.split_last()?;
+    if !is_valid_der(der) {
+        return None;
+    }
+    let name = match hash_type {
+        SIGHASH_ALL => "ALL",
+        SIGHASH_ALL_ANYONECANPAY => "ALL|ANYONECANPAY",
+        SIGHASH_NONE => "NONE",
+        SIGHASH_NONE_ANYONECANPAY => "NONE|ANYONECANPAY",
+        SIGHASH_SINGLE => "SINGLE",
+        SIGHASH_SINGLE_ANYONECANPAY => "SINGLE|ANYONECANPAY",
+        _ => return None,
+    };
+    Some((der, name))
+}
+
 fn is_compressed_public_key(public_key: &[u8]) -> bool {
     match public_key {
         [0x02 | 0x03, ..] => public_key.len() == PUBLIC_KEY_COMPRESSED_SIZE,

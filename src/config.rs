@@ -205,6 +205,7 @@ pub struct Section {
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
+    pub rest: Option<Spanned<bool>>,
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
@@ -305,6 +306,7 @@ pub enum ConfigErrorKind {
     RequiresDatadir(&'static str),
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
+    RestRequiresRpc,
     CookieOverwritesConfig(&'static str),
     SignetOnly(&'static str),
     InvalidSignetChallenge(crate::chainparams::SignetChallengeError),
@@ -419,6 +421,7 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::RpcCookieRequiresRpc => {
                 write!(f, "'rpc-cookie' requires 'rpc'")
             }
+            ConfigErrorKind::RestRequiresRpc => write!(f, "'rest' requires 'rpc'"),
             ConfigErrorKind::SignetOnly(key) => write!(f, "'{key}' applies only to signet"),
             ConfigErrorKind::InvalidSignetChallenge(error) => {
                 write!(f, "invalid script for 'signetchallenge': {error}")
@@ -704,6 +707,7 @@ impl Config {
                 .rpc_cookie
                 .clone()
                 .or_else(|| self.global.rpc_cookie.clone()),
+            rest: specific.rest.or(self.global.rest),
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
@@ -1136,6 +1140,10 @@ fn apply_key(
             let text = expect_path("rpc-cookie", value)?;
             set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
         }
+        "rest" => {
+            let flag = expect_bool("rest", value)?;
+            set_once(&mut section.rest, "rest", flag, line)
+        }
         "v1" => {
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
@@ -1232,6 +1240,7 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
+            rest,
             v1,
             script_threads,
             asmap,
@@ -1269,6 +1278,9 @@ pub(crate) mod fuzz {
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
             assert_path(&rpc_cookie.value);
+        }
+        if let Some(rest) = rest {
+            assert!(rest.line.get() <= line_count);
         }
         if let Some(v1) = v1 {
             assert!(v1.line.get() <= line_count);
@@ -1355,6 +1367,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.rpc_cookie.as_ref().map(|entry| &entry.value),
             right.rpc_cookie.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.rest.map(|entry| entry.value),
+            right.rest.map(|entry| entry.value)
         );
         assert_eq!(
             left.v1.map(|entry| entry.value),
@@ -1501,6 +1517,7 @@ pub(crate) mod fuzz {
             metrics,
             rpc,
             rpc_cookie,
+            rest,
             v1,
             script_threads,
             asmap,
@@ -1554,6 +1571,13 @@ pub(crate) mod fuzz {
             out.push_str("rpc-cookie = ");
             push_escaped_string(out, &rpc_cookie.value);
             out.push('\n');
+        }
+        if let Some(rest) = *rest {
+            out.push_str(if rest.value {
+                "rest = true\n"
+            } else {
+                "rest = false\n"
+            });
         }
         if let Some(v1) = *v1 {
             out.push_str(if v1.value {
@@ -1691,6 +1715,7 @@ pub(crate) mod fuzz {
                             .clone()
                             .or_else(|| config.global.rpc_cookie.clone())
                     );
+                    assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
                     assert_eq!(
                         resolved.script_threads,
@@ -1847,6 +1872,7 @@ no-asmap = true
 nursery-bytes = 33_554_432
 rpc-cookie = \"/run/elo/signet.cookie\"
 rpc = \"127.0.0.1:38332\"
+rest = true
 
 [regtest]
 no-asmap = false
@@ -1895,6 +1921,7 @@ mempool-bytes = 5_000_000
             main.rpc_cookie,
             Some(Spanned::new("/run/elo/.cookie".to_owned(), 9))
         );
+        assert_eq!(main.rest, None);
         assert_eq!(main.v1, Some(Spanned::new(false, 16)));
         assert_eq!(
             main.script_threads,
@@ -1933,6 +1960,7 @@ mempool-bytes = 5_000_000
             signet.rpc_cookie,
             Some(Spanned::new("/run/elo/signet.cookie".to_owned(), 26))
         );
+        assert_eq!(signet.rest, Some(Spanned::new(true, 28)));
         assert_eq!(
             signet.rpc,
             Some(Spanned::new(
@@ -1942,12 +1970,12 @@ mempool-bytes = 5_000_000
         );
 
         let regtest = config.for_network(Network::Regtest);
-        assert_eq!(regtest.asmap, Some(Spanned::new(AsmapConfig::Embedded, 30)));
+        assert_eq!(regtest.asmap, Some(Spanned::new(AsmapConfig::Embedded, 31)));
         assert_eq!(
             regtest.script_threads,
             Some(Spanned::new(
                 crate::script_pool::ScriptThreads::new(2).unwrap(),
-                31
+                32
             ))
         );
     }
@@ -2497,6 +2525,10 @@ connect = [ # comment after open
         assert_eq!(
             render(9, ConfigErrorKind::RpcCookieRequiresRpc),
             "/etc/elo/elo.toml:9: 'rpc-cookie' requires 'rpc'"
+        );
+        assert_eq!(
+            render(9, ConfigErrorKind::RestRequiresRpc),
+            "/etc/elo/elo.toml:9: 'rest' requires 'rpc'"
         );
         assert_eq!(
             render(
