@@ -1292,6 +1292,8 @@ pub(crate) mod fuzz {
 
     const HEADERS_WRITTEN_COUNT_MAX: usize = super::HEADERS_COUNT_MAX + 1;
 
+    const PERIOD_CHECKS_COUNT_MAX: usize = 8;
+
     pub fn version(data: &[u8]) {
         let mut input = data;
         if let Ok(version) = super::Version::decode(&mut input) {
@@ -1302,6 +1304,39 @@ pub(crate) mod fuzz {
         version_read_all(&written, &[]);
         version_read_all(&written[..written.len() - size_of::<bool>()], &[]);
         version_read_all(&written, data);
+        version_cut_check(&written, data);
+        version_long_user_agent_check(data);
+    }
+
+    fn version_cut_check(written: &[u8], data: &[u8]) {
+        let selector = data
+            .iter()
+            .fold(0_usize, |sum, byte| sum.wrapping_add(usize::from(*byte)));
+        let without_relay = written.len() - size_of::<bool>();
+        let mut input = &written[..selector % without_relay];
+        assert_eq!(
+            super::Version::decode(&mut input),
+            Err(crate::serialize::Error::UnexpectedEnd)
+        );
+    }
+
+    fn version_long_user_agent_check(data: &[u8]) {
+        let excess = 1 + data.first().map_or(0, |byte| usize::from(*byte));
+        let user_agent: Vec<u8> = data
+            .iter()
+            .copied()
+            .chain(std::iter::repeat(0))
+            .take(super::USER_AGENT_LENGTH_MAX + excess)
+            .collect();
+        let error = crate::serialize::Error::StringTooLong {
+            length: user_agent.len(),
+            length_max: super::USER_AGENT_LENGTH_MAX,
+        };
+        let mut written = vec![0; VERSION_BEFORE_USER_AGENT_SIZE];
+        crate::serialize::write_string(&mut written, &user_agent);
+        written.extend([0; VERSION_AFTER_USER_AGENT_SIZE]);
+        assert_eq!(super::Version::decode(&mut written.as_slice()), Err(error));
+        assert_eq!(super::UserAgent::try_from(user_agent), Err(error));
     }
 
     fn version_write(data: &[u8]) -> Vec<u8> {
@@ -1330,6 +1365,21 @@ pub(crate) mod fuzz {
     }
 
     fn version_check(version: &super::Version, taken: &[u8], rest: &[u8]) {
+        assert_eq!(version.version(), version.version);
+        assert_eq!(version.service_bits(), version.services().bits());
+        assert_eq!(version.timestamp(), version.timestamp);
+        assert_eq!(version.start_height(), version.start_height);
+        assert_eq!(version.relay(), version.relay);
+        let user_agent = version.user_agent();
+        assert!(user_agent.as_bytes().len() <= super::USER_AGENT_LENGTH_MAX);
+        assert_eq!(
+            super::UserAgent::try_from(user_agent.as_bytes().to_vec()).as_ref(),
+            Ok(user_agent)
+        );
+        let shown = user_agent.to_string();
+        assert!(shown.len() >= user_agent.as_bytes().len());
+        assert!(shown.bytes().all(|byte| matches!(byte, b' '..=b'~')));
+
         let mut encoded = Vec::new();
         version.encode(&mut encoded);
         let (fields, encoded_relay) = encoded.split_at(encoded.len() - size_of::<bool>());
@@ -1391,11 +1441,21 @@ pub(crate) mod fuzz {
         let headers = headers.into_vec();
         let mut encoded = Vec::new();
         crate::serialize::write_compact_size(&mut encoded, headers.len());
+        let mut below = None;
+        let mut period_checks_left = PERIOD_CHECKS_COUNT_MAX;
         for header in &headers {
             header.encode(&mut encoded);
             crate::serialize::write_compact_size(&mut encoded, 0);
+            if below.replace(header) == Some(header) {
+                continue;
+            }
             crate::pow::fuzz::retarget_check(header);
             crate::pow::fuzz::work_check(header);
+            if period_checks_left > 0 {
+                period_checks_left -= 1;
+                crate::pow::fuzz::permits_bits_change_check(header);
+                crate::chain::fuzz::period_end_bits_check(header);
+            }
             crate::chain::fuzz::timewarp_time_min_check(header);
             let network = crate::chainparams::Network::Regtest;
             if let Some((hash, _)) = crate::pow::proven(header, network) {

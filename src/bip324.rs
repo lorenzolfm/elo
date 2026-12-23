@@ -1233,6 +1233,8 @@ impl Bip324Cipher {
 pub(crate) mod fuzz {
     const PACKETS_MAX: usize = 12;
 
+    const CHUNKED_BYTES_MAX: usize = 5 * super::BLOCK_LEN;
+
     fn take_byte(cursor: &mut &[u8]) -> u8 {
         if let Some((&first, rest)) = cursor.split_first() {
             *cursor = rest;
@@ -1265,12 +1267,17 @@ pub(crate) mod fuzz {
         head
     }
 
+    const KEY_EXCHANGE_ONE_IN: u32 = 16;
+
+    const SESSION_REKEY_ONE_IN: u32 = 64;
+
     pub fn bip324(data: &[u8]) {
         let mut cursor = data;
         let flags = take_byte(&mut cursor);
         let tamper_pos = usize::from(take_byte(&mut cursor));
         let tamper_bit = 1u8 << (take_byte(&mut cursor) & 7);
-        let rekey_raw = u32::from((take_byte(&mut cursor) & 7) + 1);
+        let extra = take_byte(&mut cursor);
+        let rekey_raw = u32::from((extra & 7) + 1);
         let rekey_interval = std::num::NonZeroU32::new(rekey_raw).expect("rekey_raw is in 1..=8");
         let key = take_array::<{ super::KEY_LEN }>(&mut cursor);
         let nonce = super::Nonce96 {
@@ -1444,6 +1451,208 @@ pub(crate) mod fuzz {
             tamper_receiver.decrypt(&bad_payload, aad, &mut bad_contents),
             Err(super::Error::AuthenticationFailed)
         );
+
+        let chunk_size = split_byte + 1;
+        let chunked = &plain[..plain.len().min(CHUNKED_BYTES_MAX)];
+        chunks_check(&key, nonce, chunked, chunk_size);
+        lengths_check(&key, nonce, plain, aad, chunk_size);
+        if crate::serialize::fuzz::is_sampled(data, KEY_EXCHANGE_ONE_IN) {
+            key_exchange_check(&key, network, plain);
+        }
+        if crate::serialize::fuzz::is_sampled(data, SESSION_REKEY_ONE_IN) {
+            session_rekey_check(&key, network, extra & 0x0f);
+        }
+    }
+
+    fn chunks_check(
+        key: &[u8; super::KEY_LEN],
+        nonce: super::Nonce96,
+        plain: &[u8],
+        chunk_size: usize,
+    ) {
+        for counter in [1, u32::MAX] {
+            let mut expected = vec![0; plain.len()];
+            for (index, block) in expected.chunks_mut(super::BLOCK_LEN).enumerate() {
+                let index = u32::try_from(index).expect("the input holds few blocks");
+                let (block_counter, overflow) = counter.overflowing_add(index);
+                let mut cipher = super::ChaCha20::new(key);
+                cipher.seek(
+                    super::Nonce96 {
+                        first: nonce.first.wrapping_add(u32::from(overflow)),
+                        second: nonce.second,
+                    },
+                    block_counter,
+                );
+                cipher.keystream(block);
+            }
+            for (byte, plain_byte) in expected.iter_mut().zip(plain) {
+                *byte ^= *plain_byte;
+            }
+
+            let mut in_place = plain.to_vec();
+            let mut cipher = super::ChaCha20::new(key);
+            cipher.seek(nonce, counter);
+            for chunk in in_place.chunks_mut(chunk_size) {
+                cipher.crypt_in_place(chunk);
+            }
+            assert_eq!(in_place, expected);
+
+            let mut copied = vec![0; plain.len()];
+            cipher.seek(nonce, counter);
+            for (from, to) in plain.chunks(chunk_size).zip(copied.chunks_mut(chunk_size)) {
+                assert_eq!(cipher.crypt(from, to), Ok(()));
+            }
+            assert_eq!(copied, expected);
+
+            let mut keystream = vec![0; plain.len()];
+            cipher.seek(nonce, counter);
+            for chunk in keystream.chunks_mut(chunk_size) {
+                cipher.keystream(chunk);
+            }
+            for (byte, plain_byte) in keystream.iter_mut().zip(plain) {
+                *byte ^= *plain_byte;
+            }
+            assert_eq!(keystream, expected);
+        }
+
+        let mut whole = super::Poly1305::new(key);
+        whole.update(plain);
+        let mut chunked = super::Poly1305::new(key);
+        for chunk in plain.chunks(chunk_size) {
+            chunked.update(chunk);
+        }
+        assert_eq!(chunked.finalize(), whole.finalize());
+    }
+
+    fn mismatch<T>(expected: usize, actual: usize) -> Result<T, super::Error> {
+        Err(super::Error::LengthMismatch { expected, actual })
+    }
+
+    fn lengths_check(
+        key: &[u8; super::KEY_LEN],
+        nonce: super::Nonce96,
+        plain: &[u8],
+        aad: &[u8],
+        excess: usize,
+    ) {
+        let sealed_len = plain.len() + super::TAG_LEN;
+        let mut aead = super::AeadChaCha20Poly1305::new(key);
+        let mut long = vec![0; sealed_len + excess];
+        assert_eq!(
+            aead.encrypt(plain, aad, nonce, &mut long),
+            mismatch(sealed_len, long.len())
+        );
+        assert_eq!(
+            aead.decrypt(&long, aad, nonce, &mut vec![0; plain.len()]),
+            mismatch(sealed_len, long.len())
+        );
+        assert_eq!(
+            super::ChaCha20::new(key).crypt(plain, &mut long),
+            mismatch(plain.len(), long.len())
+        );
+        let short_len = excess % super::TAG_LEN;
+        assert_eq!(
+            aead.decrypt_in_place(&mut vec![0; short_len], aad, nonce),
+            mismatch(super::TAG_LEN, short_len)
+        );
+
+        let mut sender = super::Bip324Cipher::from_shared_secret(
+            key,
+            crate::chainparams::Network::Regtest,
+            super::Role::Initiator,
+        );
+        let (_, mut receiver) = super::Bip324Cipher::from_shared_secret(
+            key,
+            crate::chainparams::Network::Regtest,
+            super::Role::Responder,
+        )
+        .split();
+        let packet_len = plain.len() + super::PACKET_EXPANSION;
+        let mut packet = vec![0; packet_len + excess];
+        let kind = super::PacketKind::Genuine;
+        assert_eq!(
+            sender.encrypt(plain, aad, kind, &mut packet),
+            mismatch(packet_len, packet_len + excess)
+        );
+        packet.truncate(packet_len);
+        assert_eq!(sender.encrypt(plain, aad, kind, &mut packet), Ok(()));
+        let (length, payload) = packet
+            .split_first_chunk::<{ super::LENGTH_LEN }>()
+            .expect("a packet holds a length");
+        assert_eq!(receiver.decrypt_length(length), plain.len());
+        assert_eq!(
+            receiver.decrypt(payload, aad, &mut vec![0; plain.len() + excess]),
+            mismatch(plain.len(), plain.len() + excess)
+        );
+        assert_eq!(
+            receiver.decrypt_in_place(&mut payload[..payload.len() - 1].to_vec(), aad),
+            mismatch(payload.len(), payload.len() - 1)
+        );
+        let mut contents = vec![0; plain.len()];
+        assert_eq!(receiver.decrypt(payload, aad, &mut contents), Ok(kind));
+        assert_eq!(contents, plain);
+    }
+
+    fn key_exchange_check(
+        key: &[u8; super::KEY_LEN],
+        network: crate::chainparams::Network,
+        plain: &[u8],
+    ) {
+        let mut second = *key;
+        for (byte, plain_byte) in second.iter_mut().zip(plain) {
+            *byte ^= *plain_byte;
+        }
+        let key_pair = |secret: [u8; super::KEY_LEN]| {
+            secp256k1::SecretKey::from_secret_bytes(secret)
+                .ok()
+                .map(|secret_key| super::KeyPair::new(secret_key, *key))
+        };
+        let (Some(initiator), Some(responder)) = (key_pair(*key), key_pair(second)) else {
+            return;
+        };
+        let initiator_pubkey = initiator.pubkey();
+        let responder_pubkey = responder.pubkey();
+        assert_eq!(
+            initiator.shared_secret(&responder_pubkey, super::Role::Initiator),
+            responder.shared_secret(&initiator_pubkey, super::Role::Responder)
+        );
+        let initiator = initiator.derive_cipher(&responder_pubkey, network, super::Role::Initiator);
+        let responder = responder.derive_cipher(&initiator_pubkey, network, super::Role::Responder);
+        assert_eq!(initiator.session_id(), responder.session_id());
+        assert_eq!(
+            initiator.send_garbage_terminator(),
+            responder.recv_garbage_terminator()
+        );
+        assert_eq!(
+            initiator.recv_garbage_terminator(),
+            responder.send_garbage_terminator()
+        );
+    }
+
+    fn session_rekey_check(
+        key: &[u8; super::KEY_LEN],
+        network: crate::chainparams::Network,
+        packets_after_rekey: u8,
+    ) {
+        let (mut sender, _) =
+            super::Bip324Cipher::from_shared_secret(key, network, super::Role::Responder).split();
+        let (_, mut receiver) =
+            super::Bip324Cipher::from_shared_secret(key, network, super::Role::Initiator).split();
+        let mut packet = [0; super::PACKET_EXPANSION];
+        for _ in 0..super::REKEY_INTERVAL.get() + u32::from(packets_after_rekey) {
+            assert_eq!(
+                sender.encrypt(&[], &[], super::PacketKind::Decoy, &mut packet),
+                Ok(())
+            );
+            let (length, payload) = packet
+                .split_first_chunk::<{ super::LENGTH_LEN }>()
+                .expect("a packet holds a length");
+            assert_eq!(receiver.decrypt_length(length), 0);
+            assert_eq!(
+                receiver.decrypt(payload, &[], &mut []),
+                Ok(super::PacketKind::Decoy)
+            );
+        }
     }
 }
 

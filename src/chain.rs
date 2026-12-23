@@ -5857,6 +5857,21 @@ pub(crate) mod fuzz {
         }
     }
 
+    pub(crate) fn period_end_bits_check(header: &crate::block::BlockHeader) {
+        let ancestors = super::Ancestors {
+            below_tip: &BELOW_TIP[..2015],
+            tip: header,
+            batch: &[],
+        };
+        for network in [
+            crate::chainparams::Network::Mainnet,
+            crate::chainparams::Network::Testnet4,
+            crate::chainparams::Network::Signet,
+        ] {
+            crate::pow::fuzz::period_end_bits_check(network, ancestors, &BELOW_TIP[0]);
+        }
+    }
+
     pub(crate) fn median_time_past_check(headers: &[crate::block::BlockHeader]) {
         let genesis = crate::chainparams::Network::Regtest.genesis();
         for index in 0..headers.len().min(MEDIAN_CHECK_HEADERS_COUNT_MAX) {
