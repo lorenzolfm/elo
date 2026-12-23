@@ -186,7 +186,7 @@ event=ready headers=336367 elapsed_ms=236</code></pre>
       </article>
       <article data-step="0.76">
         <h2>Then try to break it</h2>
-        <p>26 fuzz targets throw garbage at the parsers, the scripts, the storage and the peer messages. Their saved inputs run again on every push to main.</p>
+        <p>28 fuzz targets throw garbage at the parsers, the scripts, the storage and the peer messages. Their saved inputs run again on every push to main.</p>
       </article>
     </div>
   </div>
@@ -196,11 +196,11 @@ event=ready headers=336367 elapsed_ms=236</code></pre>
   <div class="stage">
     <div class="built">
       <h2>What it does</h2>
-      <p>Full validation and storage on mainnet, testnet4, signet and regtest. Encrypted connections, Tor, block filters, a transaction index, read-only JSON-RPC, Prometheus metrics.</p>
+      <p>Full validation and storage on mainnet, testnet4, signet and regtest. Encrypted connections, Tor, block filters, a transaction index, JSON-RPC, Prometheus metrics.</p>
     </div>
     <div class="unbuilt">
       <h2>What it doesn’t do yet</h2>
-      <p>No wallet, no mining, no transactions that aren’t in a block yet, and no incoming peers. elo is in active development and can’t replace Bitcoin Core today.</p>
+      <p>No wallet, no block templates for miners, no transactions that aren’t in a block yet, and no incoming peers. elo is in active development and can’t replace Bitcoin Core today.</p>
     </div>
   </div>
 </section>

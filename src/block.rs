@@ -124,12 +124,10 @@ impl Transactions {
         std::iter::once(&self.first).chain(&self.rest)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn block_base_size(&self) -> usize {
         transactions_base_size(self.len(), self.iter())
     }
 
-    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         transactions_witness_bytes(self.iter())
     }
@@ -508,7 +506,6 @@ impl Block {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode_exact(raw: &[u8]) -> Option<Block> {
         let mut input = raw;
         let block = Block::decode(&mut input).ok()?;
@@ -595,21 +592,18 @@ impl Block {
         self.transactions.iter().flat_map(Transactions::iter)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn size_without_witness(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(BLOCK_HEADER_SIZE + 1, Transactions::block_base_size)
     }
 
-    #[cfg(any(test, fuzzing))]
     fn witness_bytes(&self) -> usize {
         self.transactions
             .as_ref()
             .map_or(0, Transactions::witness_bytes)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn size_with_witness(&self) -> usize {
         let base = self.size_without_witness();
         let witness = self.witness_bytes();
@@ -874,7 +868,19 @@ fn witness_merkle_root(
     crate::merkle::root(std::iter::once(coinbase_wtxid).chain(wtxids).collect()).hash
 }
 
-fn witness_commitment(coinbase: &crate::transaction::Transaction) -> Option<&[u8; 32]> {
+pub(crate) fn witness_commitment_script(
+    after_coinbase: impl Iterator<Item = bitcoin_hashes::sha256d::Hash>,
+    reserved_value: [u8; 32],
+) -> Vec<u8> {
+    let witness_root = witness_merkle_root(after_coinbase);
+    let committed =
+        bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
+    let mut script = WITNESS_COMMITMENT_HEADER.to_vec();
+    script.extend_from_slice(committed.as_byte_array());
+    script
+}
+
+pub(crate) fn witness_commitment(coinbase: &crate::transaction::Transaction) -> Option<&[u8; 32]> {
     coinbase.outputs().iter().rev().find_map(|output| {
         output
             .script_pubkey

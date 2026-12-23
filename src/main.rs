@@ -12,7 +12,8 @@ A Bitcoin node daemon.
 Arguments:
   <network>
       Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
-      or regtest (18444).
+      or regtest (18444). Regtest without --peer or --connect runs standalone:
+      elo dials no peers and makes blocks from JSON-RPC.
 
 Options:
   --conf <path>
@@ -107,9 +108,10 @@ onlynet, peer, connect). Set no-asmap = false to restore the embedded ASMap
 (the TOML equivalent of --embedded-asmap). Use a single-line or multi-line
 string array for onlynet (non-empty, distinct ipv4, ipv6, or onion values) and
 for peer or connect (up to 8 targets per section). An empty peer array clears
-inherited targets. A connect array must have at least one target. CLI flags
-override the active network section, then global settings, then built-in
-defaults. Each onlynet, peer, or connect setting replaces the inherited list.
+inherited targets; on regtest, elo then runs standalone. A connect array must
+have at least one target. CLI flags override the active network section, then
+global settings, then built-in defaults. Each onlynet, peer, or connect setting
+replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -358,6 +360,13 @@ async fn run_opened(
     started: std::time::Instant,
     open_started: std::time::Instant,
 ) -> Result<Stopped, RunFailure> {
+    if options.peers.is_standalone() {
+        chain
+            .drop_unconnected_headers()
+            .await
+            .map_err(|error| RunFailure::Fatal(format!("chain: {error}")))?
+            .map_err(|error| RunFailure::Storage(format!("chain: {error}")))?;
+    }
     let index_config = match &options.storage {
         Some(storage) => elo::index::IndexConfig {
             blockfilterindex: storage.blockfilterindex,
@@ -456,6 +465,7 @@ async fn run_opened(
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
     let rpc_stale_tip: std::rc::Rc<elo::node::RpcStaleTip> =
         std::rc::Rc::new(std::cell::Cell::new(false));
+    let (submitter, submissions) = elo::submission::channel();
     let rpc = match &options.rpc {
         None => None,
         Some(rpc_options) => {
@@ -476,7 +486,10 @@ async fn run_opened(
                 RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
             })?;
             Some((
-                server.with_indexes(index_config),
+                server
+                    .with_indexes(index_config)
+                    .with_submitter(submitter)
+                    .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
                 &rpc_options.cookie,
@@ -554,7 +567,8 @@ async fn run_opened(
         &rpc_stale_tip,
         addrman_dir,
     )
-    .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?;
+    .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
+    .with_submissions(submissions);
     let done = beside(
         serve,
         either(
@@ -611,7 +625,7 @@ fn anchors_dir(options: &Options) -> Option<std::path::PathBuf> {
         (Some(storage), elo::node::PeerMode::Automatic { .. }) => {
             Some(storage.datadir.join(options.network.dir_name()))
         }
-        (_, elo::node::PeerMode::ConnectOnly { .. })
+        (_, elo::node::PeerMode::ConnectOnly { .. } | elo::node::PeerMode::Standalone)
         | (None, elo::node::PeerMode::Automatic { .. }) => None,
     }
 }
@@ -834,7 +848,6 @@ enum ParseError {
         flag: &'static str,
         limit: usize,
     },
-    MissingRegtestPeer,
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
     RequiresDatadir(&'static str),
@@ -913,12 +926,6 @@ impl std::fmt::Display for ParseError {
             ParseError::TooManyPeers { flag, limit } => {
                 write!(f, "too many '{flag}' arguments (maximum {limit})")
             }
-            ParseError::MissingRegtestPeer => {
-                write!(
-                    f,
-                    "regtest has no DNS seeds and requires '--peer' or '--connect'"
-                )
-            }
             ParseError::RpcRequiresDatadirOrCookie => {
                 write!(f, "'--rpc' requires '--datadir' or '--rpc-cookie'")
             }
@@ -953,7 +960,7 @@ fn needs_onion_bootstrap_warning(
     anchors: &[elo::net::PeerAddress],
     reachable_addrs: usize,
 ) -> bool {
-    !peers.is_connect_only()
+    peers.is_automatic()
         && !proxy.onlynet.allows_clearnet()
         && peers.targets().is_empty()
         && !anchors
@@ -1696,22 +1703,16 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     .value
                     .into_mode(network)
                     .map_err(|err| ParseError::Config(config.error(err.line, err.value)))?;
-                if mode.targets().is_empty() && network == elo::chainparams::Network::Regtest {
-                    return Err(ParseError::Config(
-                        config.error(entry.line, ConfigErrorKind::MissingRegtestPeer),
-                    ));
-                }
                 (mode, OptionSource::Config(config, entry.line))
             } else {
-                if network == elo::chainparams::Network::Regtest {
-                    return Err(ParseError::MissingRegtestPeer);
-                }
-                (
+                let mode = if network == elo::chainparams::Network::Regtest {
+                    elo::node::PeerMode::Standalone
+                } else {
                     elo::node::PeerMode::Automatic {
                         manual_peers: Vec::new(),
-                    },
-                    OptionSource::Cli,
-                )
+                    }
+                };
+                (mode, OptionSource::Cli)
             }
         }
     };
@@ -2276,11 +2277,14 @@ mod tests {
     }
 
     #[test]
-    fn positional_peer_is_rejected_and_regtest_needs_peer_or_connect() {
+    fn positional_peer_is_rejected_and_regtest_runs_standalone() {
         assert_eq!(parse(&[]), Err(super::ParseError::MissingNetwork));
         assert_eq!(
             parse(&["regtest"]),
-            Err(super::ParseError::MissingRegtestPeer)
+            Ok((
+                elo::chainparams::Network::Regtest,
+                elo::node::PeerMode::Standalone
+            ))
         );
         assert_eq!(
             parse(&["testnet3"]),
@@ -2941,7 +2945,6 @@ mod tests {
                 flag: "--peer",
                 limit: 8,
             },
-            super::ParseError::MissingRegtestPeer,
             super::ParseError::RpcRequiresDatadirOrCookie,
             super::ParseError::RpcCookieRequiresRpc,
             super::ParseError::RequiresDatadir("--blockfilterindex"),
@@ -4474,12 +4477,8 @@ peer = []
         )
         .unwrap();
         assert_eq!(
-            parse_result(&["--conf", conf_str, "regtest"]),
-            Err(super::ParseError::Config(elo::config::ConfigError {
-                path: conf_path.clone(),
-                line: Some(4),
-                kind: elo::config::ConfigErrorKind::MissingRegtestPeer,
-            }))
+            parse_options(&["--conf", conf_str, "regtest"]).map(|options| options.peers),
+            Ok(elo::node::PeerMode::Standalone)
         );
 
         let autoload_dir = temp_dir("regtest-autoload");

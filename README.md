@@ -11,9 +11,10 @@ inspired by TigerBeetle rather than a generic embedded key-value store.
 
 > **Status:** Active development, not a drop-in replacement for Bitcoin Core. `elo` syncs
 > headers, validates full witness and Taproot blocks into a persistent UTXO set, and serves
-> read-only chain and network JSON-RPC (plus `stop`), Prometheus metrics, and structured logs
-> across `mainnet`, `testnet4`, `signet`, and `regtest`. Inbound P2P, mempool, wallet, and
-> mining are not built yet.
+> chain, network, and block submission JSON-RPC, Prometheus metrics, and structured logs
+> across `mainnet`, `testnet4`, `signet`, and `regtest`. `elo regtest` runs without peers and
+> generates its own blocks. Inbound P2P, transaction relay, wallet, and block templates are not
+> built yet.
 
 ## Quickstart
 

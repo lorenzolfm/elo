@@ -185,8 +185,16 @@ connection, looking up `x9.<seed>` first (nodes serving blocks and witness
 data) and falling back to `<seed>`, taking at most 32 routable addresses into
 the table. A lookup that times out ends that seed query at once. If all DNS
 seeds fail or yield no dialable peer, elo falls back to the network's fixed
-seed addresses. Regtest has no seeds, so `elo regtest` needs `--peer` or
-`--connect` (or `peer` or `connect` in `elo.toml`).
+seed addresses.
+
+Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
+no or an empty `peer` in `elo.toml`), `elo regtest` runs standalone: it dials no
+peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
+warning. The [mining RPCs](#mining) make its blocks. On start, a standalone elo
+drops stored headers above its last connected block, because no peer can send
+those blocks. A clean stop (`stop`, SIGINT or SIGTERM) saves all blocks. After a
+crash or SIGKILL, a standalone elo loses the blocks since its last flush to disk,
+which can be all blocks that it made since its start.
 
 In automatic mode with `--datadir`, a clean stop (a signal or the `stop` RPC) writes
 the addresses of the connected block-relay-only peers (up to 2) to
@@ -233,7 +241,8 @@ section, including inactive sections. Omitted ports use the network default,
 so a global list can contain a duplicate on one network and be valid on another.
 The active network's list replaces the global list. CLI `--peer` or `--connect`
 replaces the entire configured list and selects the corresponding mode.
-`peer = []` clears inherited targets and restores automatic discovery.
+`peer = []` clears inherited targets and restores automatic discovery, or
+standalone mode on regtest.
 `connect` requires at least one target and disables automatic discovery.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
@@ -285,7 +294,7 @@ level=info event=stop signal=SIGTERM
 | `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
-| `block` | `info` | `peer` `height` `hash` `transactions`: a requested block passed all checks and connected to the UTXO set, at most one line each 5 s while behind the header tip and every block at the tip |
+| `block` | `info` | `peer` `height` `hash` `transactions`: a block passed all checks and connected to the UTXO set (no `peer` for a block from RPC), at most one line each 5 s while behind the header tip and every block at the tip |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
@@ -429,7 +438,9 @@ every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSO
 return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
 (`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
 
-Request bodies are capped at 64 KiB. Batches exceeding 64 requests or 16 MiB of serialized replies
+Request bodies are capped at 64 KiB. Only a single `submitblock` or `generateblock` request with
+valid credentials can have a body of up to 8.5 MiB (8,524,288 bytes), so that a block of maximum
+weight fits in hex. A longer body gets `413`. Batches exceeding 64 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
@@ -448,6 +459,9 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
 | `Control` | `stop` | Request a graceful shutdown of elo. |
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
+| `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
+| `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
+| `Mining` | `submitblock "hexdata" ( "dummy" )` | Check a serialized block and connect it when it extends the best chain, or starts a chain with more work. |
 | `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
@@ -461,6 +475,39 @@ and `synced: false` until it rewinds to an active block.
 `getrawtransaction` excludes the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+### Mining
+
+```sh
+elo --datadir /tmp/elo-regtest --rpc 18445 --txindex regtest
+bitcoin-cli -regtest -datadir=/tmp/elo-regtest -rpcport=18445 \
+  generatetoaddress 101 bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080
+```
+
+`generatetoaddress` and `generateblock` work on regtest only. Other networks return error `-1`
+and make no block. Both take a regtest address: P2WPKH, P2WSH, P2TR (`bcrt1...`), P2PKH (`m` or
+`n`) or P2SH (`2`). `generateblock` also takes `raw(<hex>)` with a script, but no other descriptor
+and no descriptor checksum.
+
+`generatetoaddress` makes up to 1,000 blocks in one call and tries up to `maxtries` nonces in
+total (1,000,000 by default, at most 10,000,000). When the tries run out, it returns the hashes of
+the blocks it made.
+
+`generateblock` takes raw transactions in hex, in block order. elo has no wallet and no RPC access
+to its mempool, so a transaction id returns error `-5`. The coinbase takes the subsidy and the
+fees, and commits to the witnesses when a transaction has one. A block that fails a check returns
+error `-25` and changes nothing. With `submit` set to `false`, the reply has the block in `hex` and
+elo does not connect it.
+
+`submitblock` works on all networks. It returns `null` when the block connects, or the reason of
+Bitcoin Core when it does not, such as `duplicate`, `prev-blk-not-found`, `high-hash` or
+`bad-cb-amount`. It returns `inconclusive` for a block that passes its checks but does not have more
+work than the current chain or waits for a block below it. elo keeps up to 288 such blocks (at most
+32 MiB) in memory and changes to their branch when it gets more work. A restart drops them.
+`submitblock` also returns `inconclusive`, and does not keep the block, while the chain is below its
+minimum work or while blocks from a peer connect. Submit the block again in that case. elo checks the
+full branch before it changes the chain, so an invalid block leaves the chain, the UTXO set and the
+indexes as they were.
 
 ## Build
 

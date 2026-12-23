@@ -261,6 +261,27 @@ enum ChainCommand {
         work_min: crate::pow::Work,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    DropUnconnectedHeaders {
+        reply: tokio::sync::oneshot::Sender<Result<usize, crate::storage::StorageError>>,
+    },
+    MiningBase {
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<crate::chain::MiningBase>,
+    },
+    CheckBlockOnTip {
+        raw: Vec<u8>,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::transaction::Amount, crate::submission::SubmitError>,
+        >,
+    },
+    SubmitBlock {
+        raw: Vec<u8>,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::submission::Accepted, crate::submission::SubmitError>,
+        >,
+    },
     AcceptTransaction {
         transaction: Box<crate::transaction::Transaction>,
         clock: u64,
@@ -937,6 +958,41 @@ impl ChainHandle {
             .await
     }
 
+    pub async fn drop_unconnected_headers(
+        &self,
+    ) -> Result<Result<usize, crate::storage::StorageError>, ChainCallError> {
+        self.call(|reply| ChainCommand::DropUnconnectedHeaders { reply })
+            .await
+    }
+
+    pub(crate) async fn mining_base(
+        &self,
+        clock: u64,
+    ) -> Result<crate::chain::MiningBase, ChainCallError> {
+        self.call(|reply| ChainCommand::MiningBase { clock, reply })
+            .await
+    }
+
+    pub(crate) async fn check_block_on_tip(
+        &self,
+        raw: Vec<u8>,
+        clock: u64,
+    ) -> Result<Result<crate::transaction::Amount, crate::submission::SubmitError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::CheckBlockOnTip { raw, clock, reply })
+            .await
+    }
+
+    pub(crate) async fn submit_block(
+        &self,
+        raw: Vec<u8>,
+        clock: u64,
+    ) -> Result<Result<crate::submission::Accepted, crate::submission::SubmitError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::SubmitBlock { raw, clock, reply })
+            .await
+    }
+
     #[cfg_attr(
         not(test),
         expect(
@@ -1240,6 +1296,7 @@ fn owner_loop(
     let mut connect_pause_gate: Option<crate::block_decode_pool::DecodePauseGate> = None;
     #[cfg(test)]
     let never_stopped = std::sync::atomic::AtomicBool::new(false);
+    let mut block_pool = crate::submission::BlockPool::default();
 
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
@@ -1337,6 +1394,20 @@ fn owner_loop(
                     }
                     Err(error) => Err(error),
                 };
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::DropUnconnectedHeaders { reply } => {
+                let _ = reply.send(inner.drop_unconnected_headers());
+            }
+            ChainCommand::MiningBase { clock, reply } => {
+                let _ = reply.send(inner.mining_base(clock));
+            }
+            ChainCommand::CheckBlockOnTip { raw, clock, reply } => {
+                let _ = reply.send(crate::submission::check_on_tip(&mut inner, &raw, clock));
+            }
+            ChainCommand::SubmitBlock { raw, clock, reply } => {
+                let result = crate::submission::submit(&mut inner, &mut block_pool, &raw, clock);
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }

@@ -260,7 +260,7 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> R
         ("Tor", "--onion"),
         ("block filters", "--blockfilterindex"),
         ("a transaction index", "--txindex"),
-        ("read-only JSON-RPC", "--rpc"),
+        ("JSON-RPC", "--rpc"),
         ("Prometheus metrics", "--metrics"),
     ];
     let flags = extract_main_parse_flags(main_rs);
@@ -958,7 +958,7 @@ fn site_status_checks_detect_stale_claims() {
     assert!(check_transport_and_status_parity(&html, &main_rs, &unlisted).is_err());
     for (from, to) in [
         ("Encrypted connections", "Plain connections"),
-        ("read-only JSON-RPC", "JSON-RPC"),
+        ("JSON-RPC", "REST"),
         ("No wallet,", "No wallet, no UTXO Coin Forest,"),
         ("No wallet,", "No wallet, no Tor,"),
     ] {

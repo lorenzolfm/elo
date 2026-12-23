@@ -1,0 +1,370 @@
+mod rpc_auth;
+
+use std::io::{BufRead, Read, Write};
+
+const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+const ADDRESSES: [(&str, &str); 4] = [
+    (
+        "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        "0014751e76e8199196d454941c45d1b3a323f1433bd6",
+    ),
+    (
+        "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6",
+        "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    ),
+    (
+        "mfWxJ45yp2SFn7UciZyNpvDKrzbhyfKrY8",
+        "76a914000000000000000000000000000000000000000088ac",
+    ),
+    (
+        "2MsFDzHRUAMpjHxKyoEHU3aMCMsVtMqs1PV",
+        "a914000000000000000000000000000000000000000087",
+    ),
+];
+
+const WITNESS_TRUE: &str = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-standalone-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        TempDir(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Elo {
+    process: std::process::Child,
+    address: std::net::SocketAddr,
+    cookie: std::path::PathBuf,
+    log: std::sync::mpsc::Receiver<Vec<String>>,
+}
+
+impl Drop for Elo {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Elo {
+    fn start(datadir: &TempDir, args: &[&str]) -> Elo {
+        let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(&datadir.0)
+            .args(["--rpc", "127.0.0.1:0", "--metrics", "127.0.0.1:0"])
+            .args(args)
+            .arg("regtest")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = std::io::BufReader::new(process.stdout.take().unwrap());
+        let (address_tx, address_rx) = std::sync::mpsc::channel();
+        let (log_tx, log) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for line in stdout.lines().map_while(Result::ok) {
+                if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+                    let _ = address_tx.send(String::from(rest.split(' ').next().unwrap()));
+                }
+                lines.push(line);
+            }
+            let _ = log_tx.send(lines);
+        });
+        Elo {
+            process,
+            address: address_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+            cookie: datadir.0.join("regtest").join(".cookie"),
+            log,
+        }
+    }
+
+    fn post(&self, body: &str) -> String {
+        let auth = rpc_auth::base64_encode(&std::fs::read(&self.cookie).unwrap());
+        let mut stream = std::net::TcpStream::connect(self.address).unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        write!(
+            stream,
+            "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        let (head, payload) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        String::from(payload.trim_end())
+    }
+
+    fn call(&self, method: &str, params: &str) -> String {
+        self.post(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#
+        ))
+    }
+
+    fn result(&self, method: &str, params: &str) -> String {
+        let reply = self.call(method, params);
+        assert!(reply.contains("\"result\":"), "{method} {params}: {reply}");
+        reply
+    }
+
+    fn generate(&self, count: usize, address: &str) -> Vec<String> {
+        let reply = self.result("generatetoaddress", &format!(r#"[{count},"{address}"]"#));
+        let hashes: Vec<String> = reply
+            .split('"')
+            .filter(|part| part.len() == 64)
+            .map(String::from)
+            .collect();
+        assert_eq!(hashes.len(), count, "{reply}");
+        hashes
+    }
+
+    fn transaction_id(&self, hash: &str, index: usize) -> String {
+        let block = self.result("getblock", &format!(r#"["{hash}",1]"#));
+        let (_, transactions) = block.split_once("\"tx\":[").unwrap();
+        String::from(transactions.split('"').nth(1 + 2 * index).unwrap())
+    }
+
+    fn block_hex(&self, hash: &str) -> String {
+        String::from(text(
+            &self.result("getblock", &format!(r#"["{hash}",0]"#)),
+            "result",
+        ))
+    }
+
+    fn stopped(mut self) -> Vec<String> {
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(0));
+                return self.log.recv_timeout(TIMEOUT).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("elo did not stop");
+    }
+
+    fn stop(self) -> Vec<String> {
+        self.result("stop", "[]");
+        self.stopped()
+    }
+
+    fn terminate(self) -> Vec<String> {
+        let status = std::process::Command::new("kill")
+            .args(["-s", "TERM"])
+            .arg(self.process.id().to_string())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        self.stopped()
+    }
+}
+
+fn text<'a>(object: &'a str, field: &str) -> &'a str {
+    let marker = format!("\"{field}\":\"");
+    let (_, rest) = object
+        .split_once(&marker)
+        .unwrap_or_else(|| panic!("no {field} in {object}"));
+    rest.split('"').next().unwrap()
+}
+
+fn assert_dialed_nothing(log: &[String]) {
+    for line in log {
+        for event in ["seed", "dial", "end", "bootstrap", "peer_cache", "panic"] {
+            assert!(!line.contains(&format!("event={event} ")), "{line}");
+        }
+    }
+}
+
+fn reversed(hex: &str) -> String {
+    let mut out = String::new();
+    for index in (0..hex.len()).step_by(2).rev() {
+        out.push_str(&hex[index..index + 2]);
+    }
+    out
+}
+
+fn spend(txid: &str, value: u64, witness: &str) -> String {
+    let (marker, items) = if witness.is_empty() {
+        ("", String::new())
+    } else {
+        ("0001", format!("01{:02x}{witness}", witness.len() / 2))
+    };
+    let value = reversed(&format!("{value:016x}"));
+    format!(
+        "02000000{marker}01{}0000000000ffffffff01{value}0151{items}00000000",
+        reversed(txid)
+    )
+}
+
+#[test]
+fn regtest_without_peers_starts_with_no_warning_and_stops_on_rpc_and_on_a_signal() {
+    let datadir = TempDir::new("start");
+    let elo = Elo::start(&datadir, &[]);
+    for method in ["getblockchaininfo", "getnetworkinfo"] {
+        let info = elo.result(method, "[]");
+        assert!(info.contains("\"warnings\":[]"), "{info}");
+    }
+    assert!(elo.result("getpeerinfo", "[]").contains("\"result\":[]"));
+    assert_dialed_nothing(&elo.stop());
+
+    let config = datadir.0.join("elo.toml");
+    std::fs::write(&config, "peer = [\"127.0.0.1:1\"]\n[regtest]\npeer = []\n").unwrap();
+    assert_dialed_nothing(&Elo::start(&datadir, &[]).terminate());
+}
+
+#[test]
+fn generated_blocks_pay_each_address_type_and_persist_over_a_restart() {
+    let datadir = TempDir::new("generate");
+    let elo = Elo::start(&datadir, &["--txindex"]);
+    assert!(
+        elo.result("getblockchaininfo", "[]")
+            .contains("\"initialblockdownload\":true")
+    );
+    let mut last = String::new();
+    for (address, script) in ADDRESSES {
+        last = elo.generate(1, address).remove(0);
+        let block = elo.block_hex(&last);
+        let output = format!("00f2052a01000000{:02x}{script}", script.len() / 2);
+        assert!(block.contains(&output), "{address}: {block}");
+    }
+    let last_txid = elo.transaction_id(&last, 0);
+    let info = elo.result("getblockchaininfo", "[]");
+    assert!(info.contains("\"blocks\":4,\"headers\":4,"), "{info}");
+    assert!(info.contains("\"initialblockdownload\":false"), "{info}");
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with(&format!("level=info event=block height=4 hash={last} "))),
+        "{log:?}"
+    );
+
+    let elo = Elo::start(&datadir, &["--txindex"]);
+    assert_eq!(text(&elo.result("getbestblockhash", "[]"), "result"), last);
+    let next = elo.generate(1, ADDRESSES[0].0).remove(0);
+    let block = elo.result("getblock", &format!(r#"["{next}"]"#));
+    assert_eq!(text(&block, "previousblockhash"), last);
+    let transaction = elo.result("getrawtransaction", &format!(r#"["{last_txid}"]"#));
+    assert!(elo.block_hex(&last).contains(text(&transaction, "result")));
+    elo.terminate();
+}
+
+#[test]
+fn generateblock_confirms_raw_transactions_with_fees_and_a_witness() {
+    let datadir = TempDir::new("block");
+    let elo = Elo::start(&datadir, &["--txindex"]);
+    let first = elo.generate(1, WITNESS_TRUE).remove(0);
+    elo.generate(100, ADDRESSES[0].0);
+    let coinbase = elo.transaction_id(&first, 0);
+
+    let parent = spend(&coinbase, 4_999_990_000, "51");
+    let unsubmitted = elo.result(
+        "generateblock",
+        &format!(r#"["{WITNESS_TRUE}",["{parent}"],false]"#),
+    );
+    let hex = text(&unsubmitted, "hex");
+    assert!(hex.contains("6a24aa21a9ed"), "{hex}");
+    assert!(hex.contains("1019062a01000000220020"), "{hex}");
+    assert!(elo.result("getblockcount", "[]").contains("\"result\":101"));
+
+    let missing = elo.call(
+        "generateblock",
+        &format!(r#"["raw(51)",["{}"]]"#, spend(&"11".repeat(32), 1, "")),
+    );
+    assert!(
+        missing.contains("TestBlockValidity failed: bad-txns-inputs-missingorspent"),
+        "{missing}"
+    );
+    assert!(missing.contains("\"code\":-25"), "{missing}");
+    let id = elo.call("generateblock", &format!(r#"["raw(51)",["{coinbase}"]]"#));
+    assert!(id.contains("\"code\":-5"), "{id}");
+    assert!(id.contains("no mempool"), "{id}");
+
+    let zeros = "00".repeat(32);
+    let stripped = hex
+        .replacen(
+            &format!("02000000000101{zeros}"),
+            &format!("0200000001{zeros}"),
+            1,
+        )
+        .replacen(&format!("0120{zeros}"), "", 1);
+    assert_eq!(stripped.len() + 4 + 68, hex.len());
+    let submitted = elo.result("submitblock", &format!(r#"["{stripped}"]"#));
+    assert!(submitted.contains("\"result\":null"), "{submitted}");
+    let hash = String::from(text(&elo.result("getbestblockhash", "[]"), "result"));
+    assert_eq!(elo.block_hex(&hash), hex);
+    let txid = elo.transaction_id(&hash, 1);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let reply = elo.call("getrawtransaction", &format!(r#"["{txid}"]"#));
+        if reply.contains(&format!("\"result\":\"{parent}\"")) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{reply}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let again = elo.call("generateblock", &format!(r#"["raw(51)",["{parent}"]]"#));
+    assert!(again.contains("bad-txns-BIP30"), "{again}");
+    let child = spend(&txid, 4_999_990_000, "");
+    elo.result("generateblock", &format!(r#"["raw(51)",["{child}"]]"#));
+    assert!(elo.result("getblockcount", "[]").contains("\"result\":103"));
+    elo.stop();
+}
+
+#[test]
+fn submitblock_connects_a_branch_with_more_work_and_refuses_an_invalid_block() {
+    let source_datadir = TempDir::new("source");
+    let source = Elo::start(&source_datadir, &[]);
+    let branch: Vec<String> = source
+        .generate(12, ADDRESSES[1].0)
+        .iter()
+        .map(|hash| source.block_hex(hash))
+        .collect();
+    let branch_tip = source.result("getbestblockhash", "[]");
+    source.stop();
+
+    let datadir = TempDir::new("submit");
+    let elo = Elo::start(&datadir, &[]);
+    let submit = |hex: &str| elo.result("submitblock", &format!(r#"["{hex}"]"#));
+    let ours = elo.generate(11, ADDRESSES[0].0);
+    assert!(submit(&branch[1]).contains("\"result\":\"prev-blk-not-found\""));
+    let mut mutated = branch[0].clone();
+    let last = mutated.len() - 9;
+    let digit = if &mutated[last..=last] == "0" {
+        "1"
+    } else {
+        "0"
+    };
+    mutated.replace_range(last..=last, digit);
+    assert!(submit(&mutated).contains("\"result\":\"bad-txnmrklroot\""));
+    for block in &branch[..11] {
+        assert!(submit(block).contains("\"result\":\"inconclusive\""));
+    }
+    assert!(submit(&branch[0]).contains("\"result\":\"duplicate\""));
+    assert_eq!(
+        text(&elo.result("getbestblockhash", "[]"), "result"),
+        ours[10]
+    );
+    assert!(submit(&branch[11]).contains("\"result\":null"));
+    assert_eq!(elo.result("getbestblockhash", "[]"), branch_tip);
+    assert!(submit(&branch[11]).contains("\"result\":\"duplicate\""));
+    let garbage = elo.call("submitblock", r#"["00"]"#);
+    assert!(garbage.contains("\"code\":-22"), "{garbage}");
+    elo.stop();
+
+    let elo = Elo::start(&datadir, &[]);
+    assert_eq!(elo.result("getbestblockhash", "[]"), branch_tip);
+    elo.generate(1, ADDRESSES[0].0);
+    elo.stop();
+}
