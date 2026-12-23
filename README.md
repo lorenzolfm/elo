@@ -55,8 +55,8 @@ behavior:
   `#![forbid(unsafe_code)]`. Wire framing, Taproot script execution, HTTP, JSON-RPC, and
   disk storage live in-tree so every byte path can be read and audited.
 - **Operational hygiene out of the box:** Loopback-first JSON-RPC with atomic `0600` cookie
-  auth, bounded `logfmt` events on stdout, pull-only Prometheus metrics, and a rootless
-  `--read-only` PID 1 container that exits cleanly on `SIGTERM`/`SIGINT`.
+  or salted `--rpc-auth` authentication, bounded `logfmt` events on stdout, pull-only
+  Prometheus metrics, and a rootless `--read-only` PID 1 container that exits cleanly on `SIGTERM`/`SIGINT`.
 
 ### TigerStyle engineering
 
@@ -118,7 +118,7 @@ Consensus software earns trust through verification, not promises:
 | **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), atomic reorgs |
 | **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates |
 | **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
-| **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, cookie-authenticated JSON-RPC (`POST /`), optional read-only REST (`GET /rest/`) |
+| **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, JSON-RPC with a cookie or `--rpc-auth` users (`POST /`), optional read-only REST (`GET /rest/`) |
 
 ## Reference
 
@@ -132,7 +132,7 @@ parity tests:
 - [Signals & exit codes](docs/reference.md#signals-and-exit-codes)
 - [Structured logfmt events](docs/reference.md#log)
 - [Prometheus metrics](docs/reference.md#metrics)
-- [JSON-RPC methods & cookie authentication](docs/reference.md#rpc)
+- [JSON-RPC methods & authentication](docs/reference.md#rpc)
 - [REST interface](docs/reference.md#rest)
 - [Transaction relay & mempool](docs/reference.md#transaction-relay)
 - [Building, CI gates & git hooks](docs/reference.md#build)

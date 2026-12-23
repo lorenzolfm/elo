@@ -126,7 +126,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -138,12 +138,15 @@ block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
 For `--metrics` and `--rpc`, a port alone or `localhost:<port>` binds
 `127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
-JSON-RPC and requires `--datadir` or `--rpc-cookie <path>`.
+JSON-RPC and requires `--datadir`, `--rpc-cookie <path>` or `--rpc-auth`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
 and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
 [custom signet](#custom-signet), `<network>` is `signet_<magic>`.
 elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
+`--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
+and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
+is also set.
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
 elo verifies every script of every block. `--v1` forces the
@@ -257,9 +260,9 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 20 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`, `rest`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`,
+Supported TOML keys match the 21 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
+`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -294,6 +297,11 @@ standalone mode on regtest.
 up to 8 distinct seeds. Put them under `[signet]`. At top level, they are an error when
 the network is not `signet`. In `[main]`, `[testnet4]` or `[regtest]`, they are always
 an error. CLI `--signetseednode` replaces the entire configured list.
+
+`rpc-auth` takes a non-empty array of up to 16 entries in the format of `--rpc-auth`. The
+active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
+configured list. An error message about an entry does not show the entry, because it can
+hold a password by mistake.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -359,7 +367,7 @@ level=info event=stop signal=SIGTERM
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address` `cookie`: elo serves JSON-RPC there and writes the RPC cookie file to `cookie` |
+| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
@@ -471,12 +479,13 @@ With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `el
 
 With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
 and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
-cookie path in an `rpc` line before it dials. Another path gets `404`, and another method gets
-`405` with `Allow: POST`.
+the path of the cookie file, if any, in an `rpc` line before it dials. Another path gets `404`,
+and another method gets `405` with `Allow: POST`.
 
-Keep RPC on loopback. HTTP Basic sends the cookie credentials over unencrypted HTTP.
-Each `POST /` requires credentials from the cookie file in
-`__cookie__:<hex>` format (32 random bytes from `/dev/urandom` encoded as 64 lowercase hex digits).
+Keep RPC on loopback. HTTP Basic sends the credentials over unencrypted HTTP.
+Each `POST /` requires the credentials of a [user with a password](#users-with-a-password), or
+those from the cookie file in `__cookie__:<hex>` format (32 random bytes from `/dev/urandom`
+encoded as 64 lowercase hex digits).
 Missing or invalid credentials return `401` with `WWW-Authenticate: Basic realm="jsonrpc"`. By
 default, the cookie file is written to `<datadir>/.cookie` on `mainnet` and
 `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`
@@ -492,6 +501,36 @@ curl --config - \
 user = "$(cat /path/to/datadir/.cookie)"
 EOF
 ```
+
+### Users with a password
+
+`--rpc-auth <user>:<salt>$<hash>` accepts a user with a password. elo needs no writable path for
+it, so it works in a read-only container and for a client that cannot read the cookie file. The
+format is that of `rpcauth` in Bitcoin Core: `<hash>` is the HMAC-SHA256 of the password, with the
+text of `<salt>` as the key, in 64 hex digits. The user and the salt are not empty and have no `:`.
+The password can have one. The `share/rpcauth/rpcauth.py` script of Bitcoin Core makes an entry, and
+so do these commands:
+
+```sh
+read -rsp 'Password: ' password
+salt=$(openssl rand -hex 16)
+hash=$(printf %s "$password" | openssl dgst -sha256 -hmac "$salt" -r | cut -d ' ' -f 1)
+echo "alice:$salt\$$hash"
+```
+
+Put the entry in single quotes on the command line, because a shell expands `$`. The flag is
+repeatable up to 16 times. Two entries can have the same user, so that the old and the new password
+both work during a change:
+
+```sh
+elo --rpc 8332 --rpc-auth 'alice:<salt>$<hash>' mainnet
+bitcoin-cli -rpcport=8332 -rpcuser=alice -stdinrpcpass getblockcount
+```
+
+With `--rpc-auth`, elo does not write the default cookie file. To accept the cookie too, add
+`--rpc-cookie <path>`. Every user can call every method.
+
+### Requests
 
 elo accepts JSON-RPC 1.0 (when `jsonrpc` is omitted, `null`, or `"1.0"`) and JSON-RPC 2.0
 (`"jsonrpc": "2.0"`), with either positional array or named object `params`. JSON-RPC 2.0
@@ -838,6 +877,7 @@ cleanly on stop.
 
 The image takes the same arguments as elo and runs as user 65534. It needs a port only for
 `--metrics` or `--rpc`. It needs a writable path only for `--datadir` or the RPC cookie file.
+For JSON-RPC without a writable path, use [`--rpc-auth`](#users-with-a-password).
 
 The published image is `linux/amd64` only. Docker on macOS or Windows runs it in a Linux VM,
 and emulates `amd64` on ARM machines such as Apple silicon, which is slower:
@@ -851,6 +891,12 @@ To build the image on Linux and run it against a local regtest peer:
 ```sh
 nix build .#elo-image && docker load --input result
 docker run --rm --read-only --cap-drop ALL --network host elo:local --connect 127.0.0.1 regtest
+```
+
+To serve JSON-RPC on the loopback address of the host from a read-only container:
+
+```sh
+docker run --rm --read-only --cap-drop ALL --network host elo:local --rpc 8332 --rpc-auth 'alice:<salt>$<hash>' mainnet
 ```
 
 elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has a handler for

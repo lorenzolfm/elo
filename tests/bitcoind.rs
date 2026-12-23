@@ -2277,6 +2277,63 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
 }
 
 #[test]
+fn serves_rpc_to_users_without_a_file_and_refuses_what_bitcoind_refuses() {
+    const PASSWORD: &str = "correct:horse";
+    const RPC_AUTH: &str = "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+
+    let bitcoind = Bitcoind::start_with(&[&format!("-rpcauth={RPC_AUTH}")]);
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-rpc-auth-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--rpc-auth",
+        RPC_AUTH,
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let elo_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(!datadir.0.join("regtest").join(".cookie").exists());
+
+    let run = |port: u16, user: &str, password: &str, command: &str| {
+        cli_command(
+            &[
+                "-regtest",
+                &format!("-rpcport={port}"),
+                &format!("-rpcuser={user}"),
+                &format!("-rpcpassword={password}"),
+            ],
+            &[command],
+        )
+    };
+    for port in [bitcoind.rpc_port, elo_address.port()] {
+        let accepted = run(port, "alice", PASSWORD, "getblockcount");
+        assert_eq!(String::from_utf8_lossy(&accepted.stdout), "0\n", "{port}");
+        for (user, password) in [("alice", "correct"), ("bob", PASSWORD)] {
+            let refused = run(port, user, password, "getblockcount");
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(!refused.status.success(), "{port} {user}:{password}");
+            assert!(stderr.contains("Authorization failed"), "{stderr}");
+        }
+    }
+    let stopped = run(elo_address.port(), "alice", PASSWORD, "stop");
+    assert_eq!(String::from_utf8_lossy(&stopped.stdout), "elo stopping\n");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}
+
+#[test]
 fn rejects_a_bad_signature_that_the_peer_did_not_verify() {
     let secret = secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap();
     let public_key = secp256k1::PublicKey::from_secret_key(&secret).serialize();

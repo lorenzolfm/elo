@@ -6,10 +6,13 @@ pub use crate::http::Failure;
 use crate::json::hex_lower;
 use crate::serialize::Decode;
 
+mod auth;
 pub(crate) mod block_details;
 mod mempool;
 mod peer_control;
 mod utxo;
+
+pub use auth::{AuthConfig, RPC_AUTH_FORMAT, RPC_AUTH_MAX, RpcAuth};
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -1267,7 +1270,7 @@ enum WaitStart<'a> {
 
 pub struct Server {
     chain: crate::chain::ChainHandle,
-    cookie: CookieFile,
+    credentials: auth::Credentials,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stale_tip: Box<dyn Fn() -> bool>,
@@ -1286,7 +1289,11 @@ pub struct Server {
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server")
-            .field("cookie", &self.cookie.path)
+            .field(
+                "cookie",
+                &self.credentials.cookie.as_ref().map(|cookie| &cookie.path),
+            )
+            .field("users", &self.credentials.users)
             .field("proxy", &self.proxy)
             .field("indexes", &self.indexes)
             .field("stop", &self.is_stopping())
@@ -1297,14 +1304,14 @@ impl std::fmt::Debug for Server {
 impl Server {
     pub fn start_with_handle(
         chain: crate::chain::ChainHandle,
-        cookie_path: std::path::PathBuf,
+        auth: impl Into<AuthConfig>,
         started: std::time::Instant,
         peers: impl Fn() -> Vec<PeerInfo> + 'static,
         stale_tip: impl Fn() -> bool + 'static,
     ) -> Result<Server, std::io::Error> {
         Self::start_with_handle_and_proxy(
             chain,
-            cookie_path,
+            auth,
             started,
             peers,
             stale_tip,
@@ -1314,16 +1321,16 @@ impl Server {
 
     pub fn start_with_handle_and_proxy(
         chain: crate::chain::ChainHandle,
-        cookie_path: std::path::PathBuf,
+        auth: impl Into<AuthConfig>,
         started: std::time::Instant,
         peers: impl Fn() -> Vec<PeerInfo> + 'static,
         stale_tip: impl Fn() -> bool + 'static,
         proxy: crate::net::ProxyConfig,
     ) -> Result<Server, std::io::Error> {
-        let cookie = CookieFile::create(cookie_path)?;
+        let credentials = auth::Credentials::create(auth.into())?;
         Ok(Server {
             chain,
-            cookie,
+            credentials,
             started,
             peers: Box::new(peers),
             stale_tip: Box::new(stale_tip),
@@ -1473,7 +1480,7 @@ impl Server {
         let Some(decoded) = decode_base64(encoded.trim_matches([' ', '\t'])) else {
             return false;
         };
-        constant_time_eq(&decoded, self.cookie.credentials.as_bytes())
+        self.credentials.accept(&decoded)
     }
 
     async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
@@ -4625,6 +4632,10 @@ pub(crate) mod fuzz {
     const FUZZ_CREDENTIALS: &str =
         "__cookie__:0000000000000000000000000000000000000000000000000000000000000000";
 
+    const FUZZ_USER_CREDENTIALS: &str = "alice:correct:horse";
+
+    const FUZZ_RPC_AUTH: &str = "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+
     thread_local! {
         static SERVER: (
             crate::chain_owner::ChainOwner,
@@ -4641,9 +4652,12 @@ pub(crate) mod fuzz {
             .expect("rpc fuzz chain owner");
             let server = super::Server {
                 chain: handle,
-                cookie: super::CookieFile {
-                    path: std::path::PathBuf::new(),
-                    credentials: String::from(FUZZ_CREDENTIALS),
+                credentials: super::auth::Credentials {
+                    cookie: Some(super::CookieFile {
+                        path: std::path::PathBuf::new(),
+                        credentials: String::from(FUZZ_CREDENTIALS),
+                    }),
+                    users: vec![super::RpcAuth::parse(FUZZ_RPC_AUTH).expect("fuzz rpc auth")],
                 },
                 started: std::time::Instant::now(),
                 peers: Box::new(Vec::new),
@@ -4790,6 +4804,11 @@ pub(crate) mod fuzz {
             assert_eq!(super::parse_display_hash(&canonical), Ok(hash));
             assert!(text.eq_ignore_ascii_case(&canonical));
         }
+        if let Some(auth) = super::RpcAuth::parse(text) {
+            let canonical = auth.to_text();
+            assert!(text.eq_ignore_ascii_case(&canonical));
+            assert_eq!(super::RpcAuth::parse(&canonical), Some(auth));
+        }
         if let Some(decoded) = super::decode_base64(text) {
             assert!(text.len().is_multiple_of(4));
             assert!(decoded.len() <= (text.len() / 4) * 3);
@@ -4897,9 +4916,12 @@ pub(crate) mod fuzz {
                     .split_once(' ')
                     .expect("authorized header contains Basic scheme");
                 assert!(scheme.eq_ignore_ascii_case("Basic"));
-                assert_eq!(
-                    super::decode_base64(encoded.trim_matches([' ', '\t'])),
-                    Some(FUZZ_CREDENTIALS.as_bytes().to_vec())
+                let decoded = super::decode_base64(encoded.trim_matches([' ', '\t']))
+                    .expect("authorized header contains base64");
+                assert!(
+                    [FUZZ_CREDENTIALS, FUZZ_USER_CREDENTIALS]
+                        .iter()
+                        .any(|credentials| credentials.as_bytes() == decoded)
                 );
             }
             let response = runtime.block_on(answered(
@@ -4938,7 +4960,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn encode_base64(input: &[u8]) -> String {
+    pub(super) fn encode_base64(input: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
@@ -5043,13 +5065,17 @@ mod tests {
         )
     }
 
+    pub(super) fn cookie_credentials(server: &super::Server) -> &str {
+        &server.credentials.cookie.as_ref().unwrap().credentials
+    }
+
     pub(super) fn start_server(
         chain: &crate::chain_owner::test_support::TestChain,
-        path: std::path::PathBuf,
+        auth: impl Into<super::AuthConfig>,
     ) -> Result<super::Server, std::io::Error> {
         super::Server::start_with_handle(
             chain.handle.clone(),
-            path,
+            auth,
             std::time::Instant::now(),
             Vec::new,
             || false,
@@ -5179,7 +5205,7 @@ mod tests {
         {
             let server = start_server(&chain, path.clone()).unwrap();
             let contents = std::fs::read_to_string(&path).unwrap();
-            assert_eq!(contents, server.cookie.credentials);
+            assert_eq!(contents, cookie_credentials(&server));
             let secret = contents.strip_prefix("__cookie__:").unwrap();
             assert_eq!(secret.len(), 64);
             assert!(
@@ -5245,7 +5271,7 @@ mod tests {
         for scheme in ["Basic", "basic", "BASIC"] {
             let good_auth = format!(
                 "{scheme} {}",
-                encode_base64(server.cookie.credentials.as_bytes())
+                encode_base64(cookie_credentials(&server).as_bytes())
             );
             let reply = ok_json(post(
                 &server,
@@ -5339,7 +5365,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -5538,7 +5564,7 @@ mod tests {
     fn wait_call(server: &super::Server, method: &str, params: &str) -> crate::json::Value {
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(server).as_bytes())
         );
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
         ok_json(post(server, Some(&auth), &body))
@@ -5641,7 +5667,7 @@ mod tests {
 
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let batch = r#"[{"jsonrpc":"2.0","id":1,"method":"waitforblockheight","params":[0]}]"#;
         let replies = ok_json(post(&server, Some(&auth), batch));
@@ -5666,7 +5692,7 @@ mod tests {
         let tip = crate::chain::hash_display(block.header.hash()).to_string();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -5758,7 +5784,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
 
         let parse_err = post(&server, Some(&auth), "{not json");
@@ -5845,7 +5871,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -6122,7 +6148,7 @@ mod tests {
             assert!(!tmp_path.exists());
             assert_eq!(
                 std::fs::read_to_string(&path).unwrap(),
-                server.cookie.credentials
+                cookie_credentials(&server)
             );
         }
         assert!(!path.exists());
@@ -6169,7 +6195,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let auth = format!(
                 "Basic {}",
-                encode_base64(server.cookie.credentials.as_bytes())
+                encode_base64(cookie_credentials(&server).as_bytes())
             );
 
             let send = async |body: String| {
@@ -6254,7 +6280,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let auth = format!(
                 "Basic {}",
-                encode_base64(server.cookie.credentials.as_bytes())
+                encode_base64(cookie_credentials(&server).as_bytes())
             );
             let failures = std::cell::RefCell::new(Vec::new());
             {
@@ -6544,7 +6570,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -6820,7 +6846,7 @@ mod tests {
         let mem_server = start_server(&mem_chain, no_datadir_path).unwrap();
         let mem_auth = format!(
             "Basic {}",
-            encode_base64(mem_server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&mem_server).as_bytes())
         );
         let mem_hash = crate::chain::hash_display(mem_block.header.hash()).to_string();
         let mem_genesis = ok_json(post(
@@ -6865,7 +6891,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -6957,7 +6983,7 @@ mod tests {
         assert!(format!("{server:?}").contains("Server"));
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -7544,7 +7570,7 @@ mod tests {
         let server = start_server(&chain, cookie).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -7855,7 +7881,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let block_hash = crate::chain::hash_display(block.header.hash()).to_string();
         let expected_hex = super::hex_lower(&raw);
@@ -7942,7 +7968,7 @@ mod tests {
         .unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -8330,7 +8356,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
 
@@ -8456,7 +8482,7 @@ mod tests {
         let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
         let batch_items: Vec<String> = (0..super::BATCH_REQUESTS_MAX)
@@ -8553,7 +8579,7 @@ mod tests {
         let posix_server = start_server(&posix_chain, temp_cookie("posix-bench")).unwrap();
         let posix_auth = format!(
             "Basic {}",
-            encode_base64(posix_server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&posix_server).as_bytes())
         );
 
         runtime.block_on(async {
@@ -8733,7 +8759,7 @@ mod tests {
             .unwrap();
             let auth = format!(
                 "Basic {}",
-                encode_base64(server.cookie.credentials.as_bytes())
+                encode_base64(cookie_credentials(&server).as_bytes())
             );
             let net_info = ok_json(post(
                 &server,
@@ -8821,7 +8847,7 @@ mod tests {
         .unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
 
         let hex_body = format!(
@@ -9052,7 +9078,7 @@ mod tests {
         let server_off = start_server(&chain, cookie_off).unwrap();
         let auth_off = format!(
             "Basic {}",
-            encode_base64(server_off.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server_off).as_bytes())
         );
         let call_off = |body: &str| ok_json(post(&server_off, Some(&auth_off), body));
 
@@ -9163,7 +9189,7 @@ mod tests {
         .with_indexes(indexes);
         let auth_on = format!(
             "Basic {}",
-            encode_base64(server_on.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server_on).as_bytes())
         );
         let call_on = |body: &str| ok_json(post(&server_on, Some(&auth_on), body));
 
@@ -9750,7 +9776,7 @@ mod tests {
         );
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         IndexedGateFixture {
             gated,
@@ -10680,7 +10706,7 @@ mod tests {
         let server = start_server(&chain, path).unwrap();
         let auth = format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(&server).as_bytes())
         );
         let call = |body: &str| ok_json(post(&server, Some(&auth), body));
 
@@ -11698,7 +11724,7 @@ mod tests {
     pub(super) fn basic_auth(server: &super::Server) -> String {
         format!(
             "Basic {}",
-            encode_base64(server.cookie.credentials.as_bytes())
+            encode_base64(cookie_credentials(server).as_bytes())
         )
     }
 

@@ -47,12 +47,18 @@ Options:
       Serve Prometheus metrics at GET /metrics. Port alone binds 127.0.0.1:<port>.
   --rpc [<ip>:]<port>
       Serve JSON-RPC. Port alone binds 127.0.0.1:<port>.
-      Requires --datadir or --rpc-cookie.
+      Requires --datadir, --rpc-cookie, or --rpc-auth.
   --rpc-cookie <path>
       Path for RPC cookie authentication file. Requires --rpc.
       Missing parent directories are created with owner-only access.
       Default: <datadir>/.cookie on mainnet; <datadir>/<network>/.cookie on
-      testnet4, signet, and regtest.
+      testnet4, signet, and regtest. With --rpc-auth there is no default, and elo
+      writes a cookie file only when this option is set.
+  --rpc-auth <user>:<salt>$<hash>
+      Accept an RPC user with a password, without a file on disk. <hash> is the
+      HMAC-SHA256 of the password with <salt> as the key, in hex, as in the
+      rpcauth option of Bitcoin Core. Quote the value, because a shell expands $.
+      Repeatable up to 16 times. Requires --rpc.
   --rest
       Serve read-only chain, header and block data at GET /rest/ on the RPC port,
       without authentication. Requires --rpc. Default: off.
@@ -118,16 +124,17 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, rest, v1, script-threads, asmap, no-asmap, proxy, onion,
-onlynet, peer, connect, signetchallenge, signetseednode). Set no-asmap = false
-to restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Use a
-single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
-ipv6, or onion values) and for peer or connect (up to 8 targets per section).
+metrics, rpc, rpc-cookie, rpc-auth, rest, v1, script-threads, asmap, no-asmap,
+proxy, onion, onlynet, peer, connect, signetchallenge, signetseednode). Set
+no-asmap = false to restore the embedded ASMap (the TOML equivalent of
+--embedded-asmap). Use a single-line or multi-line string array for onlynet
+(non-empty, distinct ipv4, ipv6, or onion values), for rpc-auth (1 to 16
+entries), and for peer or connect (up to 8 targets per section).
 An empty peer array clears inherited targets; on regtest, elo then runs
 standalone. A connect array must have at least one target. signetchallenge and
 signetseednode (a non-empty string array) go under [signet], or at top level
 when the network is signet. CLI flags override the active network section, then
-global settings, then built-in defaults. Each onlynet, peer, connect, or
+global settings, then built-in defaults. Each rpc-auth, onlynet, peer, connect, or
 signetseednode setting replaces the inherited list.
 
 Exit codes:
@@ -196,7 +203,7 @@ struct StorageOptions {
 #[derive(Debug, PartialEq, Eq)]
 struct RpcOptions {
     address: std::net::SocketAddr,
-    cookie: std::path::PathBuf,
+    auth: elo::rpc::AuthConfig,
     rest: bool,
 }
 
@@ -601,14 +608,17 @@ async fn run_opened(
             let stale_tip_view = std::rc::Rc::clone(&rpc_stale_tip);
             let server = elo::rpc::Server::start_with_handle_and_proxy(
                 chain.clone(),
-                rpc_options.cookie.clone(),
+                rpc_options.auth.clone(),
                 started,
                 move || peer_view.borrow().values().cloned().collect(),
                 move || stale_tip_view.get(),
                 options.proxy,
             )
             .map_err(|error| {
-                RunFailure::Fatal(format!("rpc: {}: {error}", rpc_options.cookie.display()))
+                RunFailure::Fatal(match rpc_options.auth.cookie() {
+                    Some(cookie) => format!("rpc: {}: {error}", cookie.display()),
+                    None => format!("rpc: {error}"),
+                })
             })?;
             Some((
                 server
@@ -619,7 +629,7 @@ async fn run_opened(
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
-                &rpc_options.cookie,
+                rpc_options.auth.cookie(),
             ))
         }
     };
@@ -1026,8 +1036,11 @@ enum ParseError {
         flag: &'static str,
         limit: usize,
     },
-    RpcRequiresDatadirOrCookie,
+    RpcRequiresCredentials,
     RpcCookieRequiresRpc,
+    InvalidRpcAuth,
+    TooManyRpcAuth,
+    RpcAuthRequiresRpc,
     RestRequiresRpc,
     RequiresDatadir(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
@@ -1110,10 +1123,22 @@ impl std::fmt::Display for ParseError {
             ParseError::TooManyPeers { flag, limit } => {
                 write!(f, "too many '{flag}' arguments (maximum {limit})")
             }
-            ParseError::RpcRequiresDatadirOrCookie => {
-                write!(f, "'--rpc' requires '--datadir' or '--rpc-cookie'")
-            }
+            ParseError::RpcRequiresCredentials => write!(
+                f,
+                "'--rpc' requires '--datadir', '--rpc-cookie', or '--rpc-auth'"
+            ),
             ParseError::RpcCookieRequiresRpc => write!(f, "'--rpc-cookie' requires '--rpc'"),
+            ParseError::InvalidRpcAuth => write!(
+                f,
+                "invalid value for '--rpc-auth' (expected {})",
+                elo::rpc::RPC_AUTH_FORMAT
+            ),
+            ParseError::TooManyRpcAuth => write!(
+                f,
+                "too many '--rpc-auth' arguments (maximum {})",
+                elo::rpc::RPC_AUTH_MAX
+            ),
+            ParseError::RpcAuthRequiresRpc => write!(f, "'--rpc-auth' requires '--rpc'"),
             ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
             ParseError::CookieOverwritesConfig(path) => {
@@ -1505,6 +1530,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
+    let mut rpc_auth: Option<Vec<elo::rpc::RpcAuth>> = None;
     let mut rest = None;
     let mut force_v1 = None;
     let mut script_threads = None;
@@ -1640,6 +1666,18 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
+                    }
+                    b"--rpc-auth" => {
+                        let value = take_value("--rpc-auth", inline, args, &mut index)?;
+                        let users = rpc_auth.get_or_insert_default();
+                        if users.len() == elo::rpc::RPC_AUTH_MAX {
+                            return Err(ParseError::TooManyRpcAuth);
+                        }
+                        let user = value
+                            .to_str()
+                            .and_then(elo::rpc::RpcAuth::parse)
+                            .ok_or(ParseError::InvalidRpcAuth)?;
+                        users.push(user);
                     }
                     b"--rest" | b"--no-rest" => {
                         rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
@@ -1848,6 +1886,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
+    let mut rpc_auth = rpc_auth.map(|users| (users, OptionSource::Cli));
     let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
@@ -1884,6 +1923,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             section
                 .rpc_cookie
                 .map(|entry| (entry.value.into(), source(entry.line)))
+        });
+        rpc_auth = rpc_auth.or_else(|| {
+            section
+                .rpc_auth
+                .map(|entry| (entry.value, source(entry.line)))
         });
         rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
@@ -1964,40 +2008,52 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         None
     };
-    let rpc = match (rpc_address, rpc_cookie) {
-        (Some((address, rpc_source)), cookie) => {
-            let (cookie, source, key) = if let Some((path, source)) = cookie {
-                (path, source, "rpc-cookie")
-            } else {
-                let Some((storage, source)) = &storage else {
-                    return Err(rpc_source.error(
-                        ParseError::RpcRequiresDatadirOrCookie,
-                        ConfigErrorKind::RpcRequiresDatadirOrCookie,
-                    ));
-                };
-                (network.cookie_path(&storage.datadir), *source, "datadir")
+    let rpc = match (rpc_address, rpc_cookie, rpc_auth) {
+        (Some((address, rpc_source)), cookie, users) => {
+            let cookie = match (cookie, &users, &storage) {
+                (Some((path, source)), _, _) => Some((path, source, "rpc-cookie")),
+                (None, None, Some((storage, source))) => {
+                    Some((network.cookie_path(&storage.datadir), *source, "datadir"))
+                }
+                (None, _, _) => None,
             };
             if let Some((config, _)) = &loaded
-                && cookie_overwrites_config(&config.path, &cookie)?
+                && let Some((cookie, source, key)) = &cookie
+                && cookie_overwrites_config(&config.path, cookie)?
             {
                 return Err(source.error(
                     ParseError::CookieOverwritesConfig(config.path.clone()),
                     ConfigErrorKind::CookieOverwritesConfig(key),
                 ));
             }
+            let Some(auth) = elo::rpc::AuthConfig::new(
+                cookie.map(|(path, _, _)| path),
+                users.map_or_else(Vec::new, |(users, _)| users),
+            ) else {
+                return Err(rpc_source.error(
+                    ParseError::RpcRequiresCredentials,
+                    ConfigErrorKind::RpcRequiresCredentials,
+                ));
+            };
             Some(RpcOptions {
                 address,
-                cookie,
+                auth,
                 rest: rest.is_some_and(|(enabled, _)| enabled),
             })
         }
-        (None, Some((_, source))) => {
+        (None, Some((_, source)), _) => {
             return Err(source.error(
                 ParseError::RpcCookieRequiresRpc,
                 ConfigErrorKind::RpcCookieRequiresRpc,
             ));
         }
-        (None, None) => {
+        (None, None, Some((_, source))) => {
+            return Err(source.error(
+                ParseError::RpcAuthRequiresRpc,
+                ConfigErrorKind::RpcAuthRequiresRpc,
+            ));
+        }
+        (None, None, None) => {
             if let Some((true, source)) = rest {
                 return Err(source.error(
                     ParseError::RestRequiresRpc,
@@ -2658,7 +2714,7 @@ mod tests {
             with_datadir.rpc,
             Some(super::RpcOptions {
                 address: localhost(18443),
-                cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+                auth: std::path::PathBuf::from("/tmp/elo/regtest/.cookie").into(),
                 rest: false,
             })
         );
@@ -2669,7 +2725,7 @@ mod tests {
             mainnet_with_datadir.rpc,
             Some(super::RpcOptions {
                 address: localhost(8332),
-                cookie: std::path::PathBuf::from("/tmp/elo/.cookie"),
+                auth: std::path::PathBuf::from("/tmp/elo/.cookie").into(),
                 rest: false,
             })
         );
@@ -2688,14 +2744,14 @@ mod tests {
             with_cookie.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 18443)),
-                cookie: std::path::PathBuf::from("/tmp/custom.cookie"),
+                auth: std::path::PathBuf::from("/tmp/custom.cookie").into(),
                 rest: false,
             })
         );
 
         assert_eq!(
             parse_options(&["--rpc", "18443", "regtest", "--connect", "127.0.0.1"]),
-            Err(super::ParseError::RpcRequiresDatadirOrCookie)
+            Err(super::ParseError::RpcRequiresCredentials)
         );
         assert_eq!(
             parse_options(&[
@@ -2770,6 +2826,103 @@ mod tests {
             parse_options(&["--rpc-cookie"]),
             Err(super::ParseError::MissingValue("--rpc-cookie"))
         );
+    }
+
+    fn rpc_auth_entry(user: &str) -> String {
+        format!("{user}:salt${}", "0a".repeat(32))
+    }
+
+    fn rpc_auth(cookie: Option<&str>, users: &[&str]) -> elo::rpc::AuthConfig {
+        let users = users
+            .iter()
+            .map(|user| elo::rpc::RpcAuth::parse(&rpc_auth_entry(user)).unwrap())
+            .collect();
+        elo::rpc::AuthConfig::new(cookie.map(std::path::PathBuf::from), users).unwrap()
+    }
+
+    #[test]
+    fn rpc_auth_flags_replace_the_default_cookie_and_keep_a_set_cookie() {
+        let [alice, bob] = ["alice", "bob"].map(rpc_auth_entry);
+        let bob_inline = format!("--rpc-auth={bob}");
+        let auth = |args: &[&str]| parse_options(args).map(|options| options.rpc.unwrap().auth);
+        let both = ["--rpc", "0", "--rpc-auth", &alice, &bob_inline, "mainnet"];
+        assert_eq!(auth(&both), Ok(rpc_auth(None, &["alice", "bob"])));
+        assert_eq!(
+            auth(&[&["--datadir", "/tmp/elo"], &both[..]].concat()),
+            Ok(rpc_auth(None, &["alice", "bob"]))
+        );
+        assert_eq!(
+            auth(&[&["--rpc-cookie", "/tmp/c"], &both[..]].concat()),
+            Ok(rpc_auth(Some("/tmp/c"), &["alice", "bob"]))
+        );
+
+        let repeated = |count: usize| {
+            let mut args = vec!["--rpc", "0"];
+            args.extend(std::iter::repeat_n(["--rpc-auth", &alice], count).flatten());
+            args.push("mainnet");
+            auth(&args)
+        };
+        assert_eq!(repeated(16), Ok(rpc_auth(None, &["alice"; 16])));
+        assert_eq!(repeated(17), Err(super::ParseError::TooManyRpcAuth));
+        assert_eq!(
+            super::ParseError::TooManyRpcAuth.to_string(),
+            "too many '--rpc-auth' arguments (maximum 16)"
+        );
+
+        assert_eq!(
+            parse_result(&["--rpc-auth", &alice, "mainnet"]),
+            Err(super::ParseError::RpcAuthRequiresRpc)
+        );
+        assert_eq!(
+            super::ParseError::RpcAuthRequiresRpc.to_string(),
+            "'--rpc-auth' requires '--rpc'"
+        );
+        assert_eq!(
+            parse_result(&["--rpc-auth"]),
+            Err(super::ParseError::MissingValue("--rpc-auth"))
+        );
+        assert_eq!(
+            parse_result(&["--rpc", "0", "--rpc-auth", "alice:hunter2", "mainnet"]),
+            Err(super::ParseError::InvalidRpcAuth)
+        );
+        assert_eq!(
+            super::ParseError::InvalidRpcAuth.to_string(),
+            "invalid value for '--rpc-auth' (expected <user>:<salt>$<hash>, with the HMAC-SHA256 hash as 64 hex digits)"
+        );
+        assert_eq!(
+            super::ParseError::RpcRequiresCredentials.to_string(),
+            "'--rpc' requires '--datadir', '--rpc-cookie', or '--rpc-auth'"
+        );
+    }
+
+    #[test]
+    fn rpc_auth_from_the_configuration_yields_to_the_flags() {
+        let dir = temp_dir("rpc-auth");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+        let [alice, bob] = ["alice", "bob"].map(rpc_auth_entry);
+        let auth = |args: &[&str]| parse_options(args).map(|options| options.rpc.unwrap().auth);
+
+        std::fs::write(&conf_path, format!("rpc = 0\nrpc-auth = ['{alice}']\n")).unwrap();
+        assert_eq!(
+            auth(&["--datadir", dir.to_str().unwrap(), "mainnet"]),
+            Ok(rpc_auth(None, &["alice"]))
+        );
+        assert_eq!(
+            auth(&["--conf", conf_str, "--rpc-auth", &bob, "mainnet"]),
+            Ok(rpc_auth(None, &["bob"]))
+        );
+
+        std::fs::write(&conf_path, format!("\nrpc-auth = ['{alice}']\n")).unwrap();
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(2),
+                kind: elo::config::ConfigErrorKind::RpcAuthRequiresRpc,
+            }))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -3166,7 +3319,7 @@ mod tests {
             rpc_localhost.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
-                cookie: std::path::PathBuf::from("/tmp/elo/regtest/.cookie"),
+                auth: std::path::PathBuf::from("/tmp/elo/regtest/.cookie").into(),
                 rest: false,
             })
         );
@@ -3337,7 +3490,7 @@ mod tests {
                 flag: "--peer",
                 limit: 8,
             },
-            super::ParseError::RpcRequiresDatadirOrCookie,
+            super::ParseError::RpcRequiresCredentials,
             super::ParseError::RpcCookieRequiresRpc,
             super::ParseError::RestRequiresRpc,
             super::ParseError::RequiresDatadir("--blockfilterindex"),
@@ -4232,7 +4385,7 @@ no-asmap = false
             main_opts.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
-                cookie: std::path::PathBuf::from("/run/elo/.cookie"),
+                auth: std::path::PathBuf::from("/run/elo/.cookie").into(),
                 rest: false,
             })
         );
@@ -4341,7 +4494,7 @@ no-asmap = true
             main_opts.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8442)),
-                cookie: std::path::PathBuf::from("/from/cli/.cookie"),
+                auth: std::path::PathBuf::from("/from/cli/.cookie").into(),
                 rest: false,
             })
         );
@@ -4534,7 +4687,7 @@ no-asmap = true
         std::fs::write(&conf_path, "rpc = 8332\n").unwrap();
         assert_eq!(
             parse_result(&["--conf", conf_str, "mainnet"]),
-            config_err(1, elo::config::ConfigErrorKind::RpcRequiresDatadirOrCookie)
+            config_err(1, elo::config::ConfigErrorKind::RpcRequiresCredentials)
         );
         let merged_rpc =
             parse_options(&["--conf", conf_str, "--datadir", "/var/lib/elo", "mainnet"]).unwrap();
@@ -4542,7 +4695,7 @@ no-asmap = true
             merged_rpc.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
-                cookie: std::path::PathBuf::from("/var/lib/elo/.cookie"),
+                auth: std::path::PathBuf::from("/var/lib/elo/.cookie").into(),
                 rest: false,
             })
         );
@@ -4803,7 +4956,7 @@ no-asmap = true
             rpc_opts.rpc,
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
-                cookie: conf_path.clone(),
+                auth: conf_path.clone().into(),
                 rest: false,
             })
         );
@@ -5252,7 +5405,7 @@ peer = [
         assert_eq!(options.network.dir_name(), "signet_a5df2dcb");
         let directory = std::path::Path::new("/tmp/elo-custom/signet_a5df2dcb");
         assert_eq!(
-            options.rpc.as_ref().unwrap().cookie,
+            options.rpc.as_ref().unwrap().auth.cookie().unwrap(),
             directory.join(".cookie")
         );
         assert_eq!(super::addrman_dir(&options).as_deref(), Some(directory));

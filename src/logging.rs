@@ -160,7 +160,7 @@ pub enum Event<'a> {
     },
     Rpc {
         address: std::net::SocketAddr,
-        cookie: &'a std::path::Path,
+        cookie: Option<&'a std::path::Path>,
     },
     RpcExposed {
         address: std::net::SocketAddr,
@@ -430,7 +430,9 @@ impl Event<'_> {
             Event::Metrics { address } => line.field("address", address),
             Event::Rpc { address, cookie } => {
                 line.field("address", address);
-                line.field("cookie", cookie.display());
+                if let Some(cookie) = cookie {
+                    line.field("cookie", cookie.display());
+                }
             }
             Event::RpcExposed { address } => {
                 line.field("address", address);
@@ -966,16 +968,23 @@ mod tests {
             (
                 super::Event::Rpc {
                     address: PEER,
-                    cookie: std::path::Path::new("/var/lib/elo/regtest/.cookie"),
+                    cookie: Some(std::path::Path::new("/var/lib/elo/regtest/.cookie")),
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie",
             ),
             (
                 super::Event::Rpc {
                     address: PEER,
-                    cookie: std::path::Path::new("/var/lib/my elo/.cookie"),
+                    cookie: Some(std::path::Path::new("/var/lib/my elo/.cookie")),
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
+            ),
+            (
+                super::Event::Rpc {
+                    address: PEER,
+                    cookie: None,
+                },
+                "level=info event=rpc address=127.0.0.1:18444",
             ),
             (
                 super::Event::RpcExposed {
