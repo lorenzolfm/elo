@@ -366,6 +366,7 @@ mod tests {
             ),
         ] {
             let json = block.write(details, usize::MAX).unwrap();
+            assert_eq!(crate::json::parse(json.as_bytes()).unwrap().to_json(), json);
             for expected in [
                 format!(r#""vin":[{}],"#, vin(stored, stored_prevout)),
                 format!(
