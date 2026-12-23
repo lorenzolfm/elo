@@ -73,7 +73,7 @@ impl std::fmt::Display for UndoError {
             UndoError::InvalidHeight { coin, block } => {
                 write!(
                     f,
-                    "undo coin height {coin} is not between 1 and the block height {block}"
+                    "undo coin height {coin} is not above zero and below the block height {block}"
                 )
             }
             UndoError::InvalidCoinbaseFlag(flag) => {

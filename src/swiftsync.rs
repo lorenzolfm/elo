@@ -57,7 +57,7 @@ const SNAPSHOT_HEADER_SIZE: usize = 51;
 const SNAPSHOT_COINS_COUNT_MAX: u64 = u32::MAX as u64;
 
 #[cfg(any(test, fuzzing))]
-const COIN_HEIGHT_MAX: u32 = u32::MAX >> 1;
+const COIN_HEIGHT_MAX: u32 = crate::undo::COIN_HEIGHT_MAX;
 
 #[cfg(any(test, fuzzing))]
 const _: () = assert!(
