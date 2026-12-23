@@ -6,6 +6,7 @@ const wordmarkHole = document.querySelector(".hero .wordmark .hole");
 const smallHeight = document.querySelector(".top .height");
 const topBar = document.querySelector(".top");
 const counters = [...document.querySelectorAll(".count")];
+const countsWritten = counters.map((number) => number.textContent);
 const sections = [...document.querySelectorAll("[data-field]")];
 
 const WIRE = 1;
@@ -401,6 +402,7 @@ const rest = [0, 0, 0, 1];
 
 let forge = null;
 let layout = null;
+let here = null;
 let pending = 0;
 let pulled = null;
 let sharpness = 1;
@@ -414,12 +416,21 @@ const LATE_FRAMES_MAX = 12;
 const LATE_WEIGHT_MAX = 4;
 const SHARPNESS_MIN = 0.4;
 
+const noteSection = () => {
+  here = scrollY > 0 ? sections.find((element) => element.getBoundingClientRect().bottom > innerHeight / 2) : null;
+};
+
+const wear = (look) => {
+  root.className = look;
+  if (look === "still") counters.forEach((number, i) => (number.textContent = countsWritten[i]));
+  here?.scrollIntoView({ block: "start", behavior: "instant" });
+};
+
 const goStill = () => {
-  const here = layout.spans.find(({ end }) => end > scrollY + innerHeight / 2);
+  if (!forge) return;
   forge = null;
   fence = null;
-  root.className = "still";
-  if (scrollY > 0) here?.element.scrollIntoView({ block: "start", behavior: "instant" });
+  wear("still");
 };
 
 const watchPace = () => {
@@ -657,6 +668,7 @@ const drawMark = () => {
   const ink = rgb(inks.orange[1]);
   gl.uniform4f(flat.at.uColor, ink[0], ink[1], ink[2], 1);
   gl.bindTexture(gl.TEXTURE_2D, forge.mark);
+  gl.disable(gl.CULL_FACE);
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
@@ -683,7 +695,9 @@ const setSteps = (scroll) => {
 
 const draw = () => {
   pending = 0;
-  if (!forge || !root.classList.contains("live")) return;
+  if (!forge) return;
+  noteSection();
+  if (!root.classList.contains("live")) return;
   watchPace();
   if (!forge) return;
   const scroll = clamp(scrollY, 0, root.scrollHeight - innerHeight);
@@ -784,9 +798,9 @@ const fits = () => innerHeight >= 520;
 
 const remeasure = () => {
   if (!forge) return;
-  root.classList.toggle("live", fits());
-  root.classList.toggle("still", !fits());
-  if (!fits()) return;
+  const look = fits() ? "live" : "still";
+  if (!root.classList.contains(look)) wear(look);
+  if (look === "still") return;
   measure();
   request();
 };
@@ -803,6 +817,7 @@ const begin = () => {
     root.className = "still";
     return;
   }
+  addEventListener("error", goStill);
   remeasure();
   addEventListener("scroll", request, { passive: true });
   addEventListener("resize", remeasure);
@@ -829,6 +844,7 @@ const said = document.querySelector(".said");
 document.querySelectorAll("[data-copy]").forEach((button) => {
   const code = document.getElementById(button.dataset.copy);
   const label = button.textContent;
+  let reset = 0;
   button.hidden = false;
   button.addEventListener("click", async () => {
     try {
@@ -840,7 +856,8 @@ document.querySelectorAll("[data-copy]").forEach((button) => {
       button.textContent = "Selected";
       said.textContent = "Command selected. Press Control C or Command C to copy it.";
     }
-    setTimeout(() => {
+    clearTimeout(reset);
+    reset = setTimeout(() => {
       button.textContent = label;
       said.textContent = "";
     }, 2200);

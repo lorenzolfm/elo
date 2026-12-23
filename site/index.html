@@ -21,6 +21,7 @@
 <a class="skip" href="#install">Skip to the install commands</a>
 <canvas class="chain" aria-hidden="true"></canvas>
 <script>
+addEventListener("error", () => { document.documentElement.className = "still"; });
 {
   const moves = !matchMedia("(prefers-reduced-motion: reduce)").matches && innerHeight >= 520;
   const options = {
@@ -159,7 +160,7 @@ event=sync phase=redownload height=206000</code></pre>
       </article>
       <article data-step="0.7">
         <h2 id="restart-heading">It drops the torn end and goes on</h2>
-        <p>These are real lines, from elo killed in the middle of a signet sync and started again.</p>
+        <p>These are real lines, shortened, from elo killed in the middle of a signet sync and started again.</p>
         <pre class="log" tabindex="0" role="region" aria-labelledby="restart-heading"><code>event=start version=0.1.0 network=signet
 event=ready headers=336367 elapsed_ms=236</code></pre>
       </article>
