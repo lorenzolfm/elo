@@ -369,7 +369,7 @@ level=info event=stop signal=SIGTERM
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
-| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `evicted`) |
+| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout`, `evicted` or `busy`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
@@ -439,7 +439,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
 | `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
-| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `evicted` for newer connections before the answer |
+| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, `evicted` for an idle connection that elo closed for a newer one, or `busy` for a connection that got `503` |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for 8 newer connections before the answer |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received
@@ -545,10 +545,18 @@ return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP st
 
 Request bodies are capped at 1 MiB, so that the largest standard transaction fits in hex. Only a single `submitblock` or `generateblock` request with
 valid credentials can have a body of up to 9,048,576 bytes, so that a block of maximum
-weight fits in hex. A longer body gets `413`. Batches exceeding 64 requests or 16 MiB of serialized replies
+weight fits in hex. A longer body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
+`Transfer-Encoding: chunked`. A chunked body has at most 65,536 chunks, chunk size lines of at most 256 bytes
+and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
+with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 64 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
 [wait request](#waiting-for-blocks) waits or [`gettxoutsetinfo`](#unspent-outputs) reads. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
+
+elo serves at most 32 RPC connections at a time, apart from the
+[wait requests](#waiting-for-blocks). At the limit, a new connection takes the place of the oldest idle
+one, which has its last reply and has sent no other request. When no connection is idle, the new one gets
+`503 Service Unavailable`, and the requests in progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
@@ -627,7 +635,7 @@ A reorganization is also a change of the best block: the reply comes when the ne
 more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
 in the best chain, while Bitcoin Core returns only while that block is the tip.
 
-At most 16 requests wait at a time, `gettxoutsetinfo` requests included, apart from the 8 connections that serve other requests. One more
+At most 16 requests wait at a time, `gettxoutsetinfo` requests included, apart from the 32 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.

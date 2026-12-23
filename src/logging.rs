@@ -1023,6 +1023,12 @@ mod tests {
                 "level=warn event=rpc_failure kind=evicted",
             ),
             (
+                super::Event::RpcFailure {
+                    kind: crate::rpc::Failure::Busy,
+                },
+                "level=warn event=rpc_failure kind=busy",
+            ),
+            (
                 super::Event::Index {
                     name: "blockfilter",
                     height: 7,

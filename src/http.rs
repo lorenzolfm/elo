@@ -8,11 +8,23 @@ pub(crate) const EXCHANGES_MAX: usize = 8;
 
 pub(crate) const WAITS_MAX: usize = 16;
 
-const SLOTS_MAX: usize = EXCHANGES_MAX + WAITS_MAX;
-
 const DRAIN_LENGTH: usize = 1024;
 
 const DRAIN_READS_MAX: usize = 64;
+
+const REFUSALS_MAX: usize = 8;
+
+const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+const REFUSAL_READS_MAX: usize = 16 * 1024;
+
+pub(crate) const REFUSAL_LENGTH_MAX: usize = REFUSAL_READS_MAX * DRAIN_LENGTH;
+
+const CHUNK_LINE_LENGTH_MAX: usize = 256;
+
+const CHUNKS_COUNT_MAX: usize = 64 * 1024;
+
+const TRAILERS_LENGTH_MAX: usize = 4 * 1024;
 
 pub(crate) const CONNECTION_REQUESTS_MAX: usize = 128;
 
@@ -22,18 +34,35 @@ pub(crate) const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::f
 
 const HEAD_END: &[u8] = b"\r\n\r\n";
 
+const LINE_END: &[u8] = b"\r\n";
+
 const _: () = assert!(EXCHANGES_MAX > 0);
 const _: () = assert!(WAITS_MAX > 0);
 const _: () = assert!(DRAIN_LENGTH > 0);
 const _: () = assert!(DRAIN_READS_MAX > 0);
-const _: () = assert!(SLOTS_MAX - WAITS_MAX == EXCHANGES_MAX);
+const _: () = assert!(REFUSALS_MAX > 0);
+const _: () = assert!(!REFUSAL_TIMEOUT.is_zero());
+const _: () = assert!(REFUSAL_READS_MAX > 0);
+const _: () = assert!(CHUNK_LINE_LENGTH_MAX > LINE_END.len());
+const _: () = assert!(CHUNK_LINE_LENGTH_MAX < HEAD_LENGTH_MAX);
+const _: () = assert!(CHUNKS_COUNT_MAX > 0);
+const _: () = assert!(TRAILERS_LENGTH_MAX > LINE_END.len());
+const _: () = assert!(TRAILERS_LENGTH_MAX < HEAD_LENGTH_MAX);
 const _: () = assert!(HEAD_LENGTH_MAX > HEAD_END.len());
 const _: () = assert!(CONNECTION_REQUESTS_MAX > 0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverflowPolicy {
+    EvictOldest,
+    RejectBusy,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
     pub(crate) body_length_max: usize,
     pub(crate) exchange_timeout: std::time::Duration,
+    pub(crate) exchanges_max: usize,
+    pub(crate) overflow_policy: OverflowPolicy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +128,7 @@ pub(crate) enum Response {
     PayloadTooLarge,
     RequestHeaderFieldsTooLarge,
     NotImplemented,
+    ServiceUnavailable,
     JsonError {
         status: ErrorStatus,
         body: String,
@@ -131,6 +161,7 @@ pub enum Failure {
     Io,
     Timeout,
     Evicted,
+    Busy,
 }
 
 impl Failure {
@@ -140,6 +171,7 @@ impl Failure {
             Failure::Io => "io",
             Failure::Timeout => "timeout",
             Failure::Evicted => "evicted",
+            Failure::Busy => "busy",
         }
     }
 }
@@ -155,6 +187,8 @@ enum HeadError {
 enum BodyError {
     Io(std::io::Error),
     Closed,
+    Malformed,
+    TooLarge,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,11 +199,17 @@ enum Connection {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    ContentLength(usize),
+    Chunked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParsedHead<'a> {
     method: &'a str,
     target: &'a str,
     authorization: Option<&'a str>,
-    content_length: usize,
+    framing: BodyFraming,
     connection: Connection,
     expect_continue: bool,
 }
@@ -185,6 +225,7 @@ enum HeadParseError {
 enum ExchangePhase {
     Idle,
     Active,
+    Waits,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,12 +248,26 @@ enum StopReply {
 
 struct ActiveExchange<F> {
     sequence: u64,
-    waits: std::rc::Rc<std::cell::Cell<bool>>,
+    phase: std::rc::Rc<std::cell::Cell<ExchangePhase>>,
     future: std::pin::Pin<Box<F>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admission {
+    Free { slot_index: usize },
+    Evict { slot_index: usize },
+    Refuse { refusal_index: usize },
 }
 
 pub(crate) fn listen(
     address: std::net::SocketAddr,
+) -> Result<tokio::net::TcpListener, std::io::Error> {
+    listen_with_backlog(address, LISTEN_BACKLOG)
+}
+
+pub(crate) fn listen_with_backlog(
+    address: std::net::SocketAddr,
+    backlog: u32,
 ) -> Result<tokio::net::TcpListener, std::io::Error> {
     let socket = match address {
         std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
@@ -220,7 +275,7 @@ pub(crate) fn listen(
     };
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
-    socket.listen(LISTEN_BACKLOG)
+    socket.listen(backlog)
 }
 
 pub(crate) async fn serve(
@@ -231,6 +286,8 @@ pub(crate) async fn serve(
     let config = Config {
         body_length_max: 0,
         exchange_timeout: EXCHANGE_TIMEOUT,
+        exchanges_max: EXCHANGES_MAX,
+        overflow_policy: OverflowPolicy::EvictOldest,
     };
     let result = serve_until(
         listener,
@@ -316,14 +373,66 @@ pub(crate) async fn unless<T, I>(
     .await
 }
 
-fn waits_count<F>(exchanges: &[Option<ActiveExchange<F>>; SLOTS_MAX]) -> usize {
+fn waits_count<F>(exchanges: &[Option<ActiveExchange<F>>]) -> usize {
     let count = exchanges
         .iter()
         .flatten()
-        .filter(|active| active.waits.get())
+        .filter(|active| active.phase.get() == ExchangePhase::Waits)
         .count();
     assert!(count <= WAITS_MAX);
     count
+}
+
+fn admission<F, R>(
+    exchanges: &[Option<ActiveExchange<F>>],
+    refusals: &[Option<R>; REFUSALS_MAX],
+    config: Config,
+) -> Option<Admission> {
+    assert_eq!(exchanges.len(), config.exchanges_max + WAITS_MAX);
+    let active_count = exchanges.iter().flatten().count() - waits_count(exchanges);
+    assert!(active_count <= config.exchanges_max);
+    if active_count < config.exchanges_max {
+        let Some(slot_index) = exchanges.iter().position(Option::is_none) else {
+            unreachable!("fewer connections than slots");
+        };
+        return Some(Admission::Free { slot_index });
+    }
+    let oldest_evictable = exchanges
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
+        .filter(|(_, active)| match active.phase.get() {
+            ExchangePhase::Idle => true,
+            ExchangePhase::Active => config.overflow_policy == OverflowPolicy::EvictOldest,
+            ExchangePhase::Waits => false,
+        })
+        .min_by_key(|(_, active)| active.sequence);
+    if let Some((slot_index, _)) = oldest_evictable {
+        return Some(Admission::Evict { slot_index });
+    }
+    assert_eq!(config.overflow_policy, OverflowPolicy::RejectBusy);
+    let refusal_index = refusals.iter().position(Option::is_none)?;
+    Some(Admission::Refuse { refusal_index })
+}
+
+fn poll_refusal<R: Future>(
+    slot: &mut Option<std::pin::Pin<Box<R>>>,
+    context: &mut std::task::Context<'_>,
+) {
+    if let Some(refusal) = slot
+        && refusal.as_mut().poll(context).is_ready()
+    {
+        *slot = None;
+    }
+}
+
+async fn refuse(mut stream: tokio::net::TcpStream) {
+    let refusal = async {
+        let response = Response::ServiceUnavailable;
+        write_response(&mut stream, &response, Connection::Close).await?;
+        read_until_closed(&mut stream, REFUSAL_READS_MAX).await
+    };
+    drop(tokio::time::timeout(REFUSAL_TIMEOUT, refusal).await);
 }
 
 pub(crate) async fn serve_until_async<'a, E>(
@@ -335,10 +444,14 @@ pub(crate) async fn serve_until_async<'a, E>(
     should_stop: impl Fn() -> bool,
 ) -> Result<(), E> {
     assert!(!config.exchange_timeout.is_zero());
+    assert!(config.exchanges_max > 0);
     let body_length_max_for = &body_length_max_for;
     let answer = &answer;
     let should_stop = &should_stop;
-    let mut exchanges: [Option<ActiveExchange<_>>; SLOTS_MAX] = std::array::from_fn(|_| None);
+    let mut exchanges: Vec<Option<ActiveExchange<_>>> = std::iter::repeat_with(|| None)
+        .take(config.exchanges_max + WAITS_MAX)
+        .collect();
+    let mut refusals: [Option<std::pin::Pin<Box<_>>>; REFUSALS_MAX] = std::array::from_fn(|_| None);
     let mut next_sequence: u64 = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
     let mut accept_waits = false;
@@ -351,10 +464,13 @@ pub(crate) async fn serve_until_async<'a, E>(
                 return std::task::Poll::Ready(Err(error));
             }
         }
+        for slot in &mut refusals {
+            poll_refusal(slot, context);
+        }
 
         if !should_stop() {
             let mut hit_accept_limit = true;
-            for _ in 0..EXCHANGES_MAX {
+            for _ in 0..config.exchanges_max {
                 if accept_waits {
                     if accept_wait.as_mut().poll(context).is_pending() {
                         hit_accept_limit = false;
@@ -362,40 +478,38 @@ pub(crate) async fn serve_until_async<'a, E>(
                     }
                     accept_waits = false;
                 }
+                let Some(admission) = admission(&exchanges, &refusals, config) else {
+                    hit_accept_limit = false;
+                    break;
+                };
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, _))) => {
-                        let active_count =
-                            exchanges.iter().flatten().count() - waits_count(&exchanges);
-                        assert!(active_count <= EXCHANGES_MAX);
-                        let oldest_active = exchanges
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, slot)| Some((index, slot.as_ref()?)))
-                            .filter(|(_, active)| !active.waits.get())
-                            .min_by_key(|(_, active)| active.sequence)
-                            .map(|(index, _)| index);
-                        let slot_index = match oldest_active {
-                            Some(index) if active_count == EXCHANGES_MAX => {
+                        let slot_index = match admission {
+                            Admission::Free { slot_index } => slot_index,
+                            Admission::Evict { slot_index } => {
                                 if let Err(error) = failed(Failure::Evicted) {
                                     return std::task::Poll::Ready(Err(error));
                                 }
-                                index
+                                slot_index
                             }
-                            _ => {
-                                let Some(index) = exchanges.iter().position(Option::is_none) else {
-                                    unreachable!("fewer connections than slots");
-                                };
-                                index
+                            Admission::Refuse { refusal_index } => {
+                                if let Err(error) = failed(Failure::Busy) {
+                                    return std::task::Poll::Ready(Err(error));
+                                }
+                                let slot = &mut refusals[refusal_index];
+                                *slot = Some(Box::pin(refuse(stream)));
+                                poll_refusal(slot, context);
+                                continue;
                             }
                         };
                         let sequence = next_sequence;
                         next_sequence = next_sequence
                             .checked_add(1)
                             .expect("exchange sequence overflow");
-                        let waits = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let phase = std::rc::Rc::new(std::cell::Cell::new(ExchangePhase::Active));
                         exchanges[slot_index] = Some(ActiveExchange {
                             sequence,
-                            waits: std::rc::Rc::clone(&waits),
+                            phase: std::rc::Rc::clone(&phase),
                             future: Box::pin(async move {
                                 exchange(
                                     &mut stream,
@@ -403,7 +517,7 @@ pub(crate) async fn serve_until_async<'a, E>(
                                     body_length_max_for,
                                     answer,
                                     should_stop,
-                                    &waits,
+                                    &phase,
                                 )
                                 .await
                             }),
@@ -459,16 +573,16 @@ async fn exchange<'a>(
     body_length_max_for: &impl Fn(Option<&str>) -> usize,
     answer: &impl AsyncFn(Request<'_>) -> Answer<'a>,
     should_stop: impl Fn() -> bool,
-    waits: &std::cell::Cell<bool>,
+    phase: &std::cell::Cell<ExchangePhase>,
 ) -> Result<(), ExchangeError> {
     assert!(!config.exchange_timeout.is_zero());
     let mut pending = Vec::new();
     for request_index in 0..CONNECTION_REQUESTS_MAX {
-        let mut phase = if request_index == 0 {
+        phase.set(if request_index == 0 {
             ExchangePhase::Active
         } else {
             ExchangePhase::Idle
-        };
+        });
         let is_last_request = request_index + 1 == CONNECTION_REQUESTS_MAX;
         let step = tokio::time::timeout(
             config.exchange_timeout,
@@ -480,7 +594,7 @@ async fn exchange<'a>(
                 &should_stop,
                 is_last_request,
                 &mut pending,
-                &mut phase,
+                phase,
             ),
         )
         .await;
@@ -490,14 +604,15 @@ async fn exchange<'a>(
             }
             Ok(Ok(Exchanged::Replied(Connection::Close))) => return Ok(()),
             Ok(Ok(Exchanged::Waits(wait))) => {
-                waits.set(true);
+                phase.set(ExchangePhase::Waits);
                 return finish_wait(stream, config, wait).await;
             }
             Ok(Err(_)) => return Err(ExchangeError::Io),
             Err(_) => {
-                return match phase {
+                return match phase.get() {
                     ExchangePhase::Idle => Ok(()),
                     ExchangePhase::Active => Err(ExchangeError::Timeout),
+                    ExchangePhase::Waits => unreachable!("a wait has no exchange timeout"),
                 };
             }
         }
@@ -514,7 +629,7 @@ async fn finish_wait(
         permit: _permit,
         reply,
     } = wait;
-    let response = match unless(reply, read_until_closed(stream)).await {
+    let response = match unless(reply, read_until_closed(stream, DRAIN_READS_MAX)).await {
         Ok(response) => response,
         Err(Ok(())) => return Ok(()),
         Err(Err(_)) => return Err(ExchangeError::Io),
@@ -533,9 +648,10 @@ async fn finish_wait(
 
 async fn read_until_closed(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    reads_max: usize,
 ) -> Result<(), std::io::Error> {
     let mut discarded = [0; DRAIN_LENGTH];
-    for _ in 0..DRAIN_READS_MAX {
+    for _ in 0..reads_max {
         if stream.read(&mut discarded).await? == 0 {
             return Ok(());
         }
@@ -552,37 +668,46 @@ async fn exchange_once_async<'a>(
     should_stop: &impl Fn() -> bool,
     force_close: bool,
     pending: &mut Vec<u8>,
-    phase: &mut ExchangePhase,
+    phase: &std::cell::Cell<ExchangePhase>,
 ) -> Result<Exchanged<'a>, std::io::Error> {
     let (response, requested_connection) = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => {
                 let body_length_max = body_length_max_for(parsed.authorization);
                 assert!(body_length_max >= config.body_length_max);
-                if parsed.content_length > body_length_max {
-                    (Response::PayloadTooLarge, Connection::Close)
-                } else {
-                    if parsed.expect_continue && parsed.content_length > 0 && pending.is_empty() {
-                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                let has_body = match parsed.framing {
+                    BodyFraming::ContentLength(length) => length > 0 && length <= body_length_max,
+                    BodyFraming::Chunked => true,
+                };
+                if parsed.expect_continue && has_body && pending.is_empty() {
+                    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                }
+                let body = match parsed.framing {
+                    BodyFraming::ContentLength(length) if length > body_length_max => {
+                        Err(BodyError::TooLarge)
                     }
-                    match read_body(stream, pending, parsed.content_length).await {
-                        Ok(body) => {
-                            let request = Request {
-                                method: parsed.method,
-                                target: parsed.target,
-                                authorization: parsed.authorization,
-                                body: &body,
-                            };
-                            match answer(request).await {
-                                Answer::Reply(response) => (response, parsed.connection),
-                                Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
-                            }
-                        }
-                        Err(BodyError::Closed) => {
-                            return Ok(Exchanged::Replied(Connection::Close));
-                        }
-                        Err(BodyError::Io(error)) => return Err(error),
+                    BodyFraming::ContentLength(length) => read_body(stream, pending, length).await,
+                    BodyFraming::Chunked => {
+                        read_chunked_body(stream, pending, body_length_max).await
                     }
+                };
+                match body {
+                    Ok(body) => {
+                        let request = Request {
+                            method: parsed.method,
+                            target: parsed.target,
+                            authorization: parsed.authorization,
+                            body: &body,
+                        };
+                        match answer(request).await {
+                            Answer::Reply(response) => (response, parsed.connection),
+                            Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
+                        }
+                    }
+                    Err(BodyError::Malformed) => (Response::BadRequest, Connection::Close),
+                    Err(BodyError::TooLarge) => (Response::PayloadTooLarge, Connection::Close),
+                    Err(BodyError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
+                    Err(BodyError::Io(error)) => return Err(error),
                 }
             }
             Err(HeadParseError::BadRequest) => (Response::BadRequest, Connection::Close),
@@ -629,13 +754,13 @@ async fn write_response(
 async fn read_head(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
     pending: &mut Vec<u8>,
-    phase: &mut ExchangePhase,
+    phase: &std::cell::Cell<ExchangePhase>,
 ) -> Result<Vec<u8>, HeadError> {
     assert!(pending.len() <= HEAD_LENGTH_MAX);
     let mut buffer = vec![0; HEAD_LENGTH_MAX];
     let mut filled: usize = 0;
     if !pending.is_empty() {
-        *phase = ExchangePhase::Active;
+        phase.set(ExchangePhase::Active);
         let copied = pending.len();
         buffer[..copied].copy_from_slice(pending);
         filled = copied;
@@ -663,7 +788,7 @@ async fn read_head(
         if read == 0 {
             return Err(HeadError::Closed);
         }
-        *phase = ExchangePhase::Active;
+        phase.set(ExchangePhase::Active);
         let search_start = filled.saturating_sub(HEAD_END.len());
         filled += read;
         assert!(filled <= HEAD_LENGTH_MAX);
@@ -711,6 +836,142 @@ async fn read_body(
     Ok(body)
 }
 
+struct ChunkReader<'a, S> {
+    stream: &'a mut S,
+    pending: &'a mut Vec<u8>,
+    consumed: usize,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> ChunkReader<'_, S> {
+    fn unread(&self) -> &[u8] {
+        &self.pending[self.consumed..]
+    }
+
+    fn discard_consumed(&mut self) {
+        self.pending.drain(..self.consumed);
+        self.consumed = 0;
+    }
+
+    async fn fill(&mut self) -> Result<(), BodyError> {
+        self.discard_consumed();
+        let filled = self.pending.len();
+        assert!(filled < HEAD_LENGTH_MAX);
+        self.pending.resize(HEAD_LENGTH_MAX, 0);
+        let read = self
+            .stream
+            .read(&mut self.pending[filled..])
+            .await
+            .map_err(BodyError::Io)?;
+        self.pending.truncate(filled + read);
+        if read == 0 {
+            return Err(BodyError::Closed);
+        }
+        Ok(())
+    }
+
+    async fn line(&mut self, length_max: usize) -> Result<&str, BodyError> {
+        assert!(length_max < HEAD_LENGTH_MAX);
+        let mut searched: usize = 0;
+        let line_length = loop {
+            let unread = self.unread();
+            let window = &unread[..unread.len().min(length_max)];
+            let search_start = searched.saturating_sub(1);
+            let found = window[search_start..]
+                .windows(LINE_END.len())
+                .position(|bytes| bytes == LINE_END);
+            if let Some(position) = found {
+                break search_start + position;
+            }
+            searched = window.len();
+            if searched == length_max {
+                return Err(BodyError::Malformed);
+            }
+            self.fill().await?;
+        };
+        let line_start = self.consumed;
+        self.consumed += line_length + LINE_END.len();
+        let line = &self.pending[line_start..line_start + line_length];
+        if !line.iter().copied().all(value_byte) {
+            return Err(BodyError::Malformed);
+        }
+        std::str::from_utf8(line).map_err(|_| BodyError::Malformed)
+    }
+
+    async fn append(&mut self, body: &mut Vec<u8>, length: usize) -> Result<(), BodyError> {
+        let end = body.len() + length;
+        loop {
+            let unread = self.unread();
+            let copied = unread.len().min(end - body.len());
+            body.extend_from_slice(&unread[..copied]);
+            self.consumed += copied;
+            if body.len() == end {
+                return Ok(());
+            }
+            self.fill().await?;
+        }
+    }
+}
+
+async fn read_chunked_body(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    pending: &mut Vec<u8>,
+    body_length_max: usize,
+) -> Result<Vec<u8>, BodyError> {
+    assert!(pending.len() < HEAD_LENGTH_MAX);
+    let mut reader = ChunkReader {
+        stream,
+        pending,
+        consumed: 0,
+    };
+    let mut body = Vec::new();
+    let mut chunks_count: usize = 0;
+    loop {
+        let length = parse_chunk_length(reader.line(CHUNK_LINE_LENGTH_MAX).await?)?;
+        if length == 0 {
+            break;
+        }
+        if length > body_length_max - body.len() || chunks_count == CHUNKS_COUNT_MAX {
+            return Err(BodyError::TooLarge);
+        }
+        chunks_count += 1;
+        reader.append(&mut body, length).await?;
+        assert!(body.len() <= body_length_max);
+        let chunk_end = reader.line(LINE_END.len()).await?;
+        assert!(chunk_end.is_empty());
+    }
+    let mut trailers_length_left = TRAILERS_LENGTH_MAX;
+    loop {
+        let line = reader.line(trailers_length_left).await?;
+        if line.is_empty() {
+            break;
+        }
+        if parse_header(line).is_none() {
+            return Err(BodyError::Malformed);
+        }
+        trailers_length_left -= line.len() + LINE_END.len();
+    }
+    reader.discard_consumed();
+    assert!(pending.len() < HEAD_LENGTH_MAX);
+    Ok(body)
+}
+
+fn parse_chunk_length(line: &str) -> Result<usize, BodyError> {
+    let digits = line
+        .split_once(';')
+        .map_or(line, |(digits, _)| digits.trim_end_matches([' ', '\t']));
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(BodyError::Malformed);
+    }
+    usize::from_str_radix(digits, 16).map_err(|_| BodyError::TooLarge)
+}
+
+fn parse_header(line: &str) -> Option<(&str, &str)> {
+    let (name, raw_value) = line.split_once(':')?;
+    let value = raw_value.trim_matches([' ', '\t']);
+    (!name.is_empty() && name.bytes().all(token_byte) && value.bytes().all(value_byte))
+        .then_some((name, value))
+}
+
 fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     assert!(head.ends_with(HEAD_END));
     assert!(head.len() <= HEAD_LENGTH_MAX);
@@ -738,7 +999,8 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
     };
 
     let mut authorization = None;
-    let mut content_length = None;
+    let mut content_length: Option<&str> = None;
+    let mut transfer_encoding: Option<&str> = None;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     let mut expect_continue = false;
@@ -750,19 +1012,7 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
         let headers_text =
             std::str::from_utf8(headers_bytes).map_err(|_| HeadParseError::BadRequest)?;
         for header_line in headers_text.split("\r\n") {
-            let Some((name, raw_value)) = header_line.split_once(':') else {
-                return Err(HeadParseError::BadRequest);
-            };
-            if name.is_empty() || !name.bytes().all(token_byte) {
-                return Err(HeadParseError::BadRequest);
-            }
-            let value = raw_value.trim_matches([' ', '\t']);
-            if !value
-                .bytes()
-                .all(|byte| byte == b'\t' || (0x20..0x7f).contains(&byte))
-            {
-                return Err(HeadParseError::BadRequest);
-            }
+            let (name, value) = parse_header(header_line).ok_or(HeadParseError::BadRequest)?;
             if name.eq_ignore_ascii_case("authorization") {
                 if authorization.is_some() {
                     return Err(HeadParseError::BadRequest);
@@ -775,10 +1025,12 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
                 {
                     return Err(HeadParseError::BadRequest);
                 }
-                let parsed: usize = value.parse().map_err(|_| HeadParseError::PayloadTooLarge)?;
-                content_length = Some(parsed);
+                content_length = Some(value);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(HeadParseError::NotImplemented);
+                if transfer_encoding.is_some() || !is_http11 {
+                    return Err(HeadParseError::BadRequest);
+                }
+                transfer_encoding = Some(value);
             } else if name.eq_ignore_ascii_case("connection") {
                 for token in value.split(',') {
                     let token = token.trim_matches([' ', '\t']);
@@ -796,6 +1048,18 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
         }
     }
 
+    let framing = match (content_length, transfer_encoding) {
+        (Some(_), Some(_)) => return Err(HeadParseError::BadRequest),
+        (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => BodyFraming::Chunked,
+        (None, Some(_)) => return Err(HeadParseError::NotImplemented),
+        (Some(length), None) => BodyFraming::ContentLength(
+            length
+                .parse()
+                .map_err(|_| HeadParseError::PayloadTooLarge)?,
+        ),
+        (None, None) => BodyFraming::ContentLength(0),
+    };
+
     let connection = if connection_close {
         Connection::Close
     } else if is_http11 {
@@ -810,10 +1074,14 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
         method,
         target,
         authorization,
-        content_length: content_length.unwrap_or(0),
+        framing,
         connection,
         expect_continue: is_http11 && expect_continue,
     })
+}
+
+fn value_byte(byte: u8) -> bool {
+    byte == b'\t' || (0x20..0x7f).contains(&byte)
 }
 
 fn token_byte(byte: u8) -> bool {
@@ -909,6 +1177,11 @@ impl Response {
                 String::from("Content-Type: text/plain\r\n"),
                 b"transfer-encoding is not supported\n".as_slice(),
             ),
+            Response::ServiceUnavailable => (
+                "503 Service Unavailable",
+                String::from("Content-Type: text/plain\r\n"),
+                b"too many connections\n".as_slice(),
+            ),
             Response::JsonError { status, body } => (
                 status.text(),
                 String::from("Content-Type: application/json\r\n"),
@@ -963,6 +1236,8 @@ mod tests {
         super::Config {
             body_length_max: 0,
             exchange_timeout: super::EXCHANGE_TIMEOUT,
+            exchanges_max: super::EXCHANGES_MAX,
+            overflow_policy: super::OverflowPolicy::EvictOldest,
         }
     }
 
@@ -983,7 +1258,7 @@ mod tests {
             &|_| config.body_length_max,
             &async |request| super::Answer::Reply(handler(request)),
             || false,
-            &std::cell::Cell::new(false),
+            &std::cell::Cell::new(super::ExchangePhase::Active),
         )
         .await;
         result.unwrap();
@@ -1037,7 +1312,7 @@ mod tests {
                 method: "POST",
                 target: "/",
                 authorization: Some("Basic abc="),
-                content_length: 12,
+                framing: super::BodyFraming::ContentLength(12),
                 connection: super::Connection::KeepAlive,
                 expect_continue: true,
             })
@@ -1087,16 +1362,225 @@ mod tests {
             );
         }
 
-        assert_eq!(
-            super::parse_head(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
-            Err(super::HeadParseError::NotImplemented)
-        );
-
         let huge = b"POST / HTTP/1.1\r\nContent-Length: 999999999999999999999999999999\r\n\r\n";
         assert_eq!(
             super::parse_head(huge),
             Err(super::HeadParseError::PayloadTooLarge)
         );
+    }
+
+    #[test]
+    fn framing_is_one_content_length_or_one_chunked_coding() {
+        use super::BodyFraming::{Chunked, ContentLength};
+        use super::HeadParseError::{BadRequest, NotImplemented};
+        for (version, headers, expected) in [
+            ("1.1", "", Ok(ContentLength(0))),
+            ("1.1", "Content-Length: 7\r\n", Ok(ContentLength(7))),
+            ("1.1", "Transfer-Encoding: chunked\r\n", Ok(Chunked)),
+            ("1.1", "transfer-encoding:\tCHUNKED \r\n", Ok(Chunked)),
+            ("1.1", "Transfer-Encoding: gzip\r\n", Err(NotImplemented)),
+            (
+                "1.1",
+                "Transfer-Encoding: gzip, chunked\r\n",
+                Err(NotImplemented),
+            ),
+            ("1.1", "Transfer-Encoding: \r\n", Err(NotImplemented)),
+            ("1.0", "Transfer-Encoding: chunked\r\n", Err(BadRequest)),
+            (
+                "1.1",
+                "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+                Err(BadRequest),
+            ),
+            (
+                "1.1",
+                "Transfer-Encoding: chunked\r\nContent-Length: 7\r\n",
+                Err(BadRequest),
+            ),
+            (
+                "1.1",
+                "Content-Length: 99999999999999999999999\r\nTransfer-Encoding: gzip\r\n",
+                Err(BadRequest),
+            ),
+        ] {
+            let head = format!("POST / HTTP/{version}\r\n{headers}\r\n");
+            let framing = super::parse_head(head.as_bytes()).map(|parsed| parsed.framing);
+            assert_eq!(framing, expected, "{head:?}");
+        }
+    }
+
+    async fn chunked_body(
+        sent: &[u8],
+        split: usize,
+        body_length_max: usize,
+    ) -> (Result<Vec<u8>, super::BodyError>, Vec<u8>) {
+        let (pending, rest) = sent.split_at(split);
+        let mut pending = pending.to_vec();
+        let (first, second) = rest.split_at(rest.len() / 2);
+        let mut stream = AsyncReadExt::chain(first, second);
+        let body = super::read_chunked_body(&mut stream, &mut pending, body_length_max).await;
+        stream.read_to_end(&mut pending).await.unwrap();
+        (body, pending)
+    }
+
+    #[test]
+    fn chunks_join_into_the_body_and_leave_the_next_request() {
+        block_on(async {
+            for (chunks, expected) in [
+                ("0\r\n\r\n", ""),
+                ("5\r\nhello\r\n0\r\n\r\n", "hello"),
+                ("2\r\nhe\r\n003\r\nllo\r\n000\r\n\r\n", "hello"),
+                (
+                    "A\r\n0123456789\r\na\r\n0123456789\r\n0\r\n\r\n",
+                    "01234567890123456789",
+                ),
+                ("4\r\n\r\n\r\n\r\n0\r\n\r\n", "\r\n\r\n"),
+                ("5;a=b\r\nhello\r\n0;c=\"d;e\"\r\n\r\n", "hello"),
+                ("5 \t; a\r\nhello\r\n0\r\n\r\n", "hello"),
+                ("5\r\nhello\r\n0\r\nA: b\r\nC:\r\n\r\n", "hello"),
+            ] {
+                let sent = format!("{chunks}GET /next");
+                for split in 0..=sent.len() {
+                    let (body, left) = chunked_body(sent.as_bytes(), split, 20).await;
+                    assert_eq!(body.unwrap(), expected.as_bytes(), "{sent:?} {split}");
+                    assert_eq!(left, b"GET /next", "{sent:?} {split}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_chunks_are_refused_at_each_split() {
+        block_on(async {
+            for sent in [
+                "\r\nhello\r\n0\r\n\r\n",
+                ";a\r\nhello\r\n0\r\n\r\n",
+                "+5\r\nhello\r\n0\r\n\r\n",
+                "-5\r\nhello\r\n0\r\n\r\n",
+                " 5\r\nhello\r\n0\r\n\r\n",
+                "5 \r\nhello\r\n0\r\n\r\n",
+                "0x5\r\nhello\r\n0\r\n\r\n",
+                "5;a\nb\r\nhello\r\n0\r\n\r\n",
+                "5\nhello\r\n0\r\n\r\n",
+                "5\r\nhello0\r\n\r\n",
+                "5\r\nhello!\r\n0\r\n\r\n",
+                "5\r\nhello\r\r\n0\r\n\r\n",
+                "0\r\nno colon\r\n\r\n",
+                "0\r\n: value\r\n\r\n",
+                "0\r\nA: b\x01\r\n\r\n",
+            ] {
+                for split in 0..=sent.len() {
+                    let (body, _) = chunked_body(sent.as_bytes(), split, 20).await;
+                    assert!(
+                        matches!(body, Err(super::BodyError::Malformed)),
+                        "{sent:?} {split}: {body:?}"
+                    );
+                }
+            }
+
+            let whole = "5\r\nhello\r\n0\r\nA: b\r\n\r\n";
+            for length in 0..whole.len() {
+                let (body, _) = chunked_body(&whole.as_bytes()[..length], 0, 20).await;
+                assert!(
+                    matches!(body, Err(super::BodyError::Closed)),
+                    "{length}: {body:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn chunked_body_has_a_bound_on_its_length_its_lines_its_chunks_and_its_trailers() {
+        assert_eq!(super::CHUNK_LINE_LENGTH_MAX, 256);
+        assert_eq!(super::CHUNKS_COUNT_MAX, 65_536);
+        assert_eq!(super::TRAILERS_LENGTH_MAX, 4_096);
+        block_on(async {
+            let is_ok = |body: &Result<Vec<u8>, super::BodyError>| body.is_ok();
+            let is_too_large = |body: &Result<Vec<u8>, super::BodyError>| {
+                matches!(body, Err(super::BodyError::TooLarge))
+            };
+            let is_malformed = |body: &Result<Vec<u8>, super::BodyError>| {
+                matches!(body, Err(super::BodyError::Malformed))
+            };
+            let extension =
+                |length: usize| format!("1;{}\r\na\r\n0\r\n\r\n", "e".repeat(length - 4));
+            let trailers = |length: usize| format!("0\r\nA:{}\r\n\r\n", "b".repeat(length - 6));
+            let chunks = |count: usize| format!("{}0\r\n\r\n", "1\r\na\r\n".repeat(count));
+            for (sent, expected) in [
+                (
+                    String::from("8\r\n12345678\r\n0\r\n\r\n"),
+                    &is_ok as &dyn Fn(&_) -> bool,
+                ),
+                (String::from("9\r\n"), &is_too_large),
+                (String::from("5\r\n12345\r\n3\r\n678\r\n0\r\n\r\n"), &is_ok),
+                (String::from("5\r\n12345\r\n4\r\n"), &is_too_large),
+                (String::from("ffffffffffffffff\r\n"), &is_too_large),
+                (String::from("10000000000000000\r\n"), &is_too_large),
+                (extension(super::CHUNK_LINE_LENGTH_MAX), &is_ok),
+                (extension(super::CHUNK_LINE_LENGTH_MAX + 1), &is_malformed),
+                (trailers(super::TRAILERS_LENGTH_MAX), &is_ok),
+                (trailers(super::TRAILERS_LENGTH_MAX + 1), &is_malformed),
+                (format!("0\r\n{}", "A: b\r\n".repeat(1024)), &is_malformed),
+            ] {
+                let (body, _) = chunked_body(sent.as_bytes(), 0, 8).await;
+                assert!(expected(&body), "{sent:?}: {body:?}");
+            }
+            for (count, expected) in [
+                (super::CHUNKS_COUNT_MAX, &is_ok as &dyn Fn(&_) -> bool),
+                (super::CHUNKS_COUNT_MAX + 1, &is_too_large),
+            ] {
+                let (body, _) = chunked_body(chunks(count).as_bytes(), 0, usize::MAX).await;
+                assert!(expected(&body), "{count}");
+            }
+        });
+    }
+
+    #[test]
+    fn exchange_answers_a_chunked_body_and_keeps_the_connection() {
+        let config = super::Config {
+            body_length_max: 8,
+            ..default_config()
+        };
+        let echo = |request: super::Request<'_>| super::Response::Ok {
+            content_type: "text/plain",
+            body: String::from_utf8_lossy(request.body).into_owned(),
+        };
+        let chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n";
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let two = format!(
+                "{chunked}\r\n5\r\nhello\r\n0\r\n\r\n\
+                 {chunked}Connection: close\r\n\r\n3\r\nbye\r\n0\r\nA: b\r\n\r\n"
+            );
+            assert_eq!(
+                exchange_with(&listener, config, echo, two.as_bytes()).await,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello\
+                 HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\
+                 Connection: close\r\n\r\nbye"
+            );
+            for (body, expected) in [
+                (
+                    "9\r\n123456789\r\n0\r\n\r\n",
+                    "HTTP/1.1 413 Payload Too Large\r\n",
+                ),
+                ("x\r\n", "HTTP/1.1 400 Bad Request\r\n"),
+            ] {
+                let sent = format!("{chunked}\r\n{body}");
+                let received = exchange_with(&listener, config, echo, sent.as_bytes()).await;
+                assert!(received.starts_with(expected), "{received}");
+                assert!(received.contains("Connection: close\r\n"), "{received}");
+            }
+            let truncated = format!("{chunked}\r\n5\r\nhel");
+            let received = exchange_with(&listener, config, echo, truncated.as_bytes()).await;
+            assert_eq!(received, "");
+
+            let expects = format!("{chunked}Expect: 100-continue\r\nConnection: close\r\n\r\n");
+            let received = exchange_with(&listener, config, echo, expects.as_bytes()).await;
+            assert_eq!(received, "HTTP/1.1 100 Continue\r\n\r\n");
+            let with_body = format!("{expects}2\r\nhi\r\n0\r\n\r\n");
+            let received = exchange_with(&listener, config, echo, with_body.as_bytes()).await;
+            assert!(received.starts_with("HTTP/1.1 200 OK\r\n"), "{received}");
+            assert!(received.ends_with("\r\n\r\nhi"), "{received}");
+        });
     }
 
     #[test]
@@ -1198,6 +1682,13 @@ mod tests {
                 false,
                 "HTTP/1.1 501 Not Implemented\r\nContent-Type: text/plain\r\n\
                  Content-Length: 35\r\nConnection: close\r\n\r\ntransfer-encoding is not supported\n",
+            ),
+            (
+                super::Response::ServiceUnavailable,
+                super::Connection::KeepAlive,
+                false,
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\n\
+                 Content-Length: 21\r\nConnection: close\r\n\r\ntoo many connections\n",
             ),
             (
                 super::Response::JsonError {
@@ -1333,7 +1824,7 @@ mod tests {
                 (long.as_bytes(), String::from(headers_too_large)),
                 (b"GET /metrics\r\n\r\n", String::from(bad)),
                 (
-                    b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
                     String::from(not_implemented),
                 ),
                 (b"GET /metrics HTTP/1.1\r\n", String::new()),
@@ -1350,6 +1841,7 @@ mod tests {
         let config = super::Config {
             body_length_max: 8,
             exchange_timeout: super::EXCHANGE_TIMEOUT,
+            ..default_config()
         };
         let echo = |request: super::Request<'_>| super::Response::Ok {
             content_type: "text/plain",
@@ -1437,6 +1929,136 @@ mod tests {
         })
     }
 
+    fn served_busy<F: Future>(
+        exchanges_max: usize,
+        clients: impl FnOnce(std::net::SocketAddr) -> F,
+    ) -> (F::Output, Vec<super::Failure>) {
+        let config = super::Config {
+            body_length_max: 0,
+            exchange_timeout: std::time::Duration::from_secs(20),
+            exchanges_max,
+            overflow_policy: super::OverflowPolicy::RejectBusy,
+        };
+        block_on(async {
+            let listener = super::listen_with_backlog("127.0.0.1:0".parse().unwrap(), 32).unwrap();
+            let address = listener.local_addr().unwrap();
+            let failures = std::cell::RefCell::new(Vec::new());
+            let serve = super::serve_until(
+                listener,
+                config,
+                answer,
+                |failure| -> Result<(), std::convert::Infallible> {
+                    failures.borrow_mut().push(failure);
+                    Ok(())
+                },
+                || false,
+            );
+            let output = match super::unless(clients(address), serve).await {
+                Ok(output) => output,
+                Err(_) => panic!("the server stopped"),
+            };
+            (output, failures.take())
+        })
+    }
+
+    async fn assert_open(client: &mut tokio::net::TcpStream) {
+        let wait = std::time::Duration::from_millis(50);
+        let read = tokio::time::timeout(wait, client.read(&mut [0; 1])).await;
+        assert!(read.is_err(), "{read:?}");
+    }
+
+    async fn assert_refused(client: &mut tokio::net::TcpStream) {
+        let mut received = String::new();
+        client.read_to_string(&mut received).await.unwrap();
+        assert!(
+            received.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "{received}"
+        );
+        assert!(
+            received.ends_with("\r\n\r\ntoo many connections\n"),
+            "{received}"
+        );
+    }
+
+    #[test]
+    fn busy_server_refuses_a_new_connection_and_answers_the_ones_it_has() {
+        let ((), failures) = served_busy(2, async |address| {
+            let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut refused = connect_and_send(address, "/refused").await;
+            for _ in 0..64 {
+                refused.write_all(&[b'a'; 16 * 1024]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            assert_refused(&mut refused).await;
+            assert_open(&mut first).await;
+            assert_open(&mut second).await;
+
+            first
+                .write_all(b"GET /first HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(reply_line(&mut first).await.ends_with("\r\n\r\nGET /first"));
+            drop(second);
+            assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
+            assert_open(&mut first).await;
+        });
+        assert_eq!(failures, [super::Failure::Busy]);
+    }
+
+    #[test]
+    fn busy_server_closes_the_oldest_idle_connection_before_it_refuses_one() {
+        let ((), failures) = served_busy(3, async |address| {
+            let mut silent = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut idle = Vec::new();
+            for _ in 0..2 {
+                let mut client = connect_and_send(address, "/idle").await;
+                assert!(reply_line(&mut client).await.ends_with("\r\n\r\nGET /idle"));
+                idle.push(client);
+            }
+            let mut third = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert_eq!(reply_line(&mut idle[0]).await, "");
+            assert_open(&mut idle[1]).await;
+            idle[1].write_all(b"GET /started ").await.unwrap();
+            assert_open(&mut idle[1]).await;
+
+            let mut refused = tokio::net::TcpStream::connect(address).await.unwrap();
+            assert_refused(&mut refused).await;
+            for client in [&mut silent, &mut idle[1], &mut third] {
+                assert_open(client).await;
+            }
+        });
+        assert_eq!(failures, [super::Failure::Evicted, super::Failure::Busy]);
+    }
+
+    #[test]
+    fn full_refusals_hold_new_connections_until_a_refusal_or_an_exchange_ends() {
+        for exchange_ends in [false, true] {
+            let ((), failures) = served_busy(1, async |address| {
+                let start = std::time::Instant::now();
+                let active = tokio::net::TcpStream::connect(address).await.unwrap();
+                let mut refused = Vec::new();
+                for _ in 0..super::REFUSALS_MAX {
+                    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                    assert_refused(&mut client).await;
+                    refused.push(client);
+                }
+                let mut held = connect_and_send(address, "/held").await;
+                assert_open(&mut held).await;
+                if exchange_ends {
+                    drop(active);
+                    assert!(reply_line(&mut held).await.ends_with("\r\n\r\nGET /held"));
+                    assert!(start.elapsed() < super::REFUSAL_TIMEOUT);
+                } else {
+                    assert_refused(&mut held).await;
+                    assert!(start.elapsed() >= super::REFUSAL_TIMEOUT);
+                }
+            });
+            let refused_count = super::REFUSALS_MAX + usize::from(!exchange_ends);
+            assert_eq!(failures, vec![super::Failure::Busy; refused_count]);
+        }
+    }
+
     async fn scrape(address: std::net::SocketAddr) -> String {
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client
@@ -1478,6 +2100,7 @@ mod tests {
             let config = super::Config {
                 body_length_max: 64,
                 exchange_timeout: super::EXCHANGE_TIMEOUT,
+                ..default_config()
             };
             let serve = super::serve_until(
                 listener,
@@ -1544,6 +2167,7 @@ mod tests {
             let config = super::Config {
                 body_length_max: 64,
                 exchange_timeout: std::time::Duration::from_secs(5),
+                ..default_config()
             };
             let serve = super::serve_until(
                 listener,
@@ -1654,13 +2278,13 @@ mod tests {
                 let (first, second) = head.split_at(head.len() - split);
                 let mut reader = AsyncReadExt::chain(first, second);
                 let mut pending = Vec::new();
-                let mut phase = super::ExchangePhase::Idle;
-                let read = super::read_head(&mut reader, &mut pending, &mut phase)
+                let phase = std::cell::Cell::new(super::ExchangePhase::Idle);
+                let read = super::read_head(&mut reader, &mut pending, &phase)
                     .await
                     .unwrap();
                 assert_eq!(read, head, "{split}");
                 assert!(pending.is_empty(), "{split}");
-                assert_eq!(phase, super::ExchangePhase::Active, "{split}");
+                assert_eq!(phase.get(), super::ExchangePhase::Active, "{split}");
             }
         });
     }
@@ -1670,37 +2294,37 @@ mod tests {
         block_on(async {
             let mut empty = &b""[..];
             let mut pending = b"GET /a HTTP/1.1\r\n\r\nGET /b HTTP/1.1\r\n\r\n".to_vec();
-            let mut phase = super::ExchangePhase::Idle;
-            let first = super::read_head(&mut empty, &mut pending, &mut phase)
+            let phase = std::cell::Cell::new(super::ExchangePhase::Idle);
+            let first = super::read_head(&mut empty, &mut pending, &phase)
                 .await
                 .unwrap();
             assert_eq!(first, b"GET /a HTTP/1.1\r\n\r\n");
             assert_eq!(pending, b"GET /b HTTP/1.1\r\n\r\n");
-            assert_eq!(phase, super::ExchangePhase::Active);
+            assert_eq!(phase.get(), super::ExchangePhase::Active);
 
-            phase = super::ExchangePhase::Idle;
-            let second = super::read_head(&mut empty, &mut pending, &mut phase)
+            phase.set(super::ExchangePhase::Idle);
+            let second = super::read_head(&mut empty, &mut pending, &phase)
                 .await
                 .unwrap();
             assert_eq!(second, b"GET /b HTTP/1.1\r\n\r\n");
             assert!(pending.is_empty());
-            assert_eq!(phase, super::ExchangePhase::Active);
+            assert_eq!(phase.get(), super::ExchangePhase::Active);
 
             let mut rest = &b"HTTP/1.1\r\n\r\ntail"[..];
             let mut partial = b"GET /part ".to_vec();
-            phase = super::ExchangePhase::Idle;
-            let combined = super::read_head(&mut rest, &mut partial, &mut phase)
+            phase.set(super::ExchangePhase::Idle);
+            let combined = super::read_head(&mut rest, &mut partial, &phase)
                 .await
                 .unwrap();
             assert_eq!(combined, b"GET /part HTTP/1.1\r\n\r\n");
             assert_eq!(partial, b"tail");
-            assert_eq!(phase, super::ExchangePhase::Active);
+            assert_eq!(phase.get(), super::ExchangePhase::Active);
 
             let mut oversized = vec![b'a'; super::HEAD_LENGTH_MAX];
-            phase = super::ExchangePhase::Idle;
-            let too_long = super::read_head(&mut empty, &mut oversized, &mut phase).await;
+            phase.set(super::ExchangePhase::Idle);
+            let too_long = super::read_head(&mut empty, &mut oversized, &phase).await;
             assert!(matches!(too_long, Err(super::HeadError::TooLong)));
-            assert_eq!(phase, super::ExchangePhase::Active);
+            assert_eq!(phase.get(), super::ExchangePhase::Active);
         });
     }
 
@@ -1743,6 +2367,7 @@ mod tests {
         let config = super::Config {
             body_length_max: 8,
             exchange_timeout: super::EXCHANGE_TIMEOUT,
+            ..default_config()
         };
         let echo = |request: super::Request<'_>| super::Response::Ok {
             content_type: "text/plain",
@@ -1756,7 +2381,7 @@ mod tests {
             let (mut server, _) = listener.accept().await.unwrap();
             let echo_async =
                 async |request: super::Request<'_>| super::Answer::Reply(echo(request));
-            let waits = std::cell::Cell::new(false);
+            let phase = std::cell::Cell::new(super::ExchangePhase::Active);
             let body_length_max = |_: Option<&str>| config.body_length_max;
             let server_task = super::exchange(
                 &mut server,
@@ -1764,7 +2389,7 @@ mod tests {
                 &body_length_max,
                 &echo_async,
                 || false,
-                &waits,
+                &phase,
             );
             let client_task = async {
                 client
@@ -1873,6 +2498,7 @@ mod tests {
         let config = super::Config {
             body_length_max: 64,
             exchange_timeout: std::time::Duration::from_millis(150),
+            ..default_config()
         };
         block_on(async {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -2030,6 +2656,7 @@ mod tests {
         let config = super::Config {
             body_length_max: 64,
             exchange_timeout: std::time::Duration::from_millis(80),
+            ..default_config()
         };
         block_on(async {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -2148,9 +2775,15 @@ mod tests {
     fn a_wait_discards_a_bounded_number_of_reads_from_its_client() {
         block_on(async {
             let below = vec![0; (super::DRAIN_READS_MAX - 1) * super::DRAIN_LENGTH];
-            assert!(super::read_until_closed(&mut &below[..]).await.is_ok());
+            assert!(
+                super::read_until_closed(&mut &below[..], super::DRAIN_READS_MAX)
+                    .await
+                    .is_ok()
+            );
             let mut flood = tokio::io::repeat(0);
-            let error = super::read_until_closed(&mut flood).await.unwrap_err();
+            let error = super::read_until_closed(&mut flood, super::DRAIN_READS_MAX)
+                .await
+                .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
         });
     }
@@ -2163,6 +2796,7 @@ mod tests {
             let config = super::Config {
                 body_length_max: 0,
                 exchange_timeout: std::time::Duration::from_millis(200),
+                ..default_config()
             };
             let permits = tokio::sync::Semaphore::new(super::WAITS_MAX);
             let stop = tokio::sync::watch::Sender::new(false);
@@ -2265,6 +2899,7 @@ mod tests {
             let config = super::Config {
                 body_length_max: 64,
                 exchange_timeout: super::EXCHANGE_TIMEOUT,
+                ..default_config()
             };
             let serve = super::serve_until_async(
                 listener,
