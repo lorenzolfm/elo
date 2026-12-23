@@ -307,8 +307,16 @@ listener addresses, file paths, and outbound peers.
 SIGTERM and SIGINT (Ctrl-C) stop elo at any step, also in the wait before a
 dial. It logs the signal and exits with 0. The `stop` RPC also stops elo,
 logging `reason=rpc`, and exits with 0. Both first answer the RPC requests that
-[wait for a block](#waiting-for-blocks). elo exits with 1 on a fault of
-this host: its async runtime or its signal handlers do not start, it cannot
+[wait for a block](#waiting-for-blocks).
+
+elo logs a `stopping` line as soon as the signal or the RPC arrives, and one more at
+each new phase of the stop: `index_drain`, `utxo_flush` and `peer_cache`. A signal
+before elo is ready has one phase, `startup`. The `stop` line comes last, when all
+data is on disk. A flush to a slow disk can take a while, so wait for that line and do
+not send SIGKILL. A signal during the stop does not force an exit: elo finishes the
+stop and logs the signal with the current phase, at most one line each second.
+
+elo exits with 1 on a fault of this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
@@ -330,6 +338,7 @@ level=info event=dial destination=127.0.0.1:18444 role=manual
 level=info event=version peer=127.0.0.1:18444 version=70016 services=0000000000000c09 user_agent=/Satoshi:31.1.0/ start_height=0 relay=true role=manual transport=v1
 level=info event=tip peer=127.0.0.1:18444 height=0 hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 work=0000000000000000000000000000000000000000000000000000000000000002
 level=warn event=end destination=127.0.0.1:18444 reason="the peer closed the connection" wait_ms=5000
+level=info event=stopping signal=SIGTERM phase=utxo_flush
 level=info event=stop signal=SIGTERM
 ```
 
@@ -356,6 +365,7 @@ level=info event=stop signal=SIGTERM
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat` and `addrman.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -365,9 +375,9 @@ alerts that match on them. `src/logging.rs` holds all of them. A value with a sp
 a control character is in quotes, with escapes. A value is at most 260 bytes, so a line is at most
 16 KiB, whatever the peer sends. When a write to stdout fails, elo writes the `exit` line to stderr
 only, because the write that failed can leave part of its line on stdout. When the write of a
-`stop`, `exit` or `panic` line fails, elo writes that line to stderr, and the exit code stays. When
-stdout is closed before elo starts, Rust opens `/dev/null` in its place, so each line is lost and
-no write fails. Only the exit code then tells why elo ended.
+`stopping`, `stop`, `exit` or `panic` line fails, elo writes that line to stderr, continues the
+stop, and the exit code stays. When stdout is closed before elo starts, Rust opens `/dev/null` in
+its place, so each line is lost and no write fails. Only the exit code then tells why elo ended.
 
 ## Metrics
 

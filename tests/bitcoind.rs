@@ -364,7 +364,7 @@ fn stdout_error_after_the_handshake_exits_with_1() {
 }
 
 #[test]
-fn stdout_error_at_a_signal_writes_the_stop_line_to_stderr_and_exits_with_0() {
+fn stdout_error_at_a_signal_writes_the_stop_lines_to_stderr_and_exits_with_0() {
     let bitcoind = Bitcoind::start();
     let (reader, writer) = std::io::pipe().unwrap();
     let mut elo = Process(
@@ -397,10 +397,12 @@ fn stdout_error_at_a_signal_writes_the_stop_line_to_stderr_and_exits_with_0() {
 
     elo.signal("TERM");
 
-    assert_eq!(
-        stderr.recv_timeout(END_TIMEOUT).as_deref(),
-        Ok("level=info event=stop signal=SIGTERM")
-    );
+    for expected in [
+        "level=info event=stopping signal=SIGTERM phase=utxo_flush",
+        "level=info event=stop signal=SIGTERM",
+    ] {
+        assert_eq!(stderr.recv_timeout(END_TIMEOUT).as_deref(), Ok(expected));
+    }
     assert_eq!(elo.exit_code(), Some(0));
     assert_eq!(
         stderr.recv_timeout(END_TIMEOUT),
@@ -5794,6 +5796,10 @@ fn signal_during_anchor_loading_stops_before_metrics_bind() {
     elo.process.signal("TERM");
     drop(pipe);
 
+    assert_eq!(
+        elo.event("stopping", END_TIMEOUT),
+        "level=info event=stopping signal=SIGTERM phase=startup"
+    );
     assert_eq!(
         elo.event("stop", END_TIMEOUT),
         "level=info event=stop signal=SIGTERM"

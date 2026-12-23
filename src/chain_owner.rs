@@ -1786,6 +1786,8 @@ fn owner_loop(
                 } else {
                     Ok(())
                 };
+                drop(desk);
+                drop(inner);
                 let _ = reply.send(result);
                 break;
             }

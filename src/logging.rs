@@ -72,6 +72,31 @@ pub enum PeerCacheWarning<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub enum StopTrigger<'a> {
+    Signal(&'a dyn std::fmt::Display),
+    Rpc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopPhase {
+    Startup,
+    IndexDrain,
+    UtxoFlush,
+    PeerCache,
+}
+
+impl StopPhase {
+    const fn name(self) -> &'static str {
+        match self {
+            StopPhase::Startup => "startup",
+            StopPhase::IndexDrain => "index_drain",
+            StopPhase::UtxoFlush => "utxo_flush",
+            StopPhase::PeerCache => "peer_cache",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub enum Event<'a> {
     Start {
         version: &'a str,
@@ -161,6 +186,10 @@ pub enum Event<'a> {
         reason: &'a dyn std::fmt::Display,
         wait: std::time::Duration,
     },
+    Stopping {
+        trigger: StopTrigger<'a>,
+        phase: StopPhase,
+    },
 }
 
 pub enum Last<'a> {
@@ -176,9 +205,27 @@ fn write_line(out: &mut impl std::io::Write, line: &str) -> Result<(), std::io::
     out.flush()
 }
 
+fn write_line_or_fallback(
+    stdout: &mut impl std::io::Write,
+    stderr: &mut impl std::io::Write,
+    line: &str,
+) {
+    if write_line(stdout, line).is_err() {
+        let _ = write_line(stderr, line);
+    }
+}
+
 impl Event<'_> {
     pub fn write(&self, out: &mut impl std::io::Write) -> Result<(), std::io::Error> {
         write_line(out, &self.line())
+    }
+
+    pub fn write_or_fallback(
+        &self,
+        stdout: &mut impl std::io::Write,
+        stderr: &mut impl std::io::Write,
+    ) {
+        write_line_or_fallback(stdout, stderr, &self.line());
     }
 
     fn name(&self) -> &'static str {
@@ -206,6 +253,7 @@ impl Event<'_> {
             Event::ProofFailed { .. } => "proof_failed",
             Event::PeerCache(_) => "peer_cache",
             Event::End { .. } => "end",
+            Event::Stopping { .. } => "stopping",
         }
     }
 
@@ -223,7 +271,8 @@ impl Event<'_> {
             | Event::Metrics { .. }
             | Event::Rpc { .. }
             | Event::Index { .. }
-            | Event::Migrate(_) => Level::Info,
+            | Event::Migrate(_)
+            | Event::Stopping { .. } => Level::Info,
             Event::Bootstrap(_)
             | Event::V2Fallback { .. }
             | Event::Stall { .. }
@@ -473,6 +522,13 @@ impl Event<'_> {
                 line.field("reason", reason);
                 line.field("wait_ms", wait.as_millis());
             }
+            Event::Stopping { trigger, phase } => {
+                match trigger {
+                    StopTrigger::Signal(signal) => line.field("signal", signal),
+                    StopTrigger::Rpc => line.field("reason", "rpc"),
+                }
+                line.field("phase", phase.name());
+            }
         }
         line.end()
     }
@@ -481,12 +537,13 @@ impl Event<'_> {
 impl Last<'_> {
     pub fn write(&self, stdout: &mut impl std::io::Write, stderr: &mut impl std::io::Write) {
         let line = self.line();
-        let to_stdout = match self {
-            Last::Exit { .. } | Last::Stop { .. } | Last::StopRpc | Last::Panic { .. } => true,
-            Last::Stdout { .. } => false,
-        };
-        if !to_stdout || write_line(stdout, &line).is_err() {
-            let _ = write_line(stderr, &line);
+        match self {
+            Last::Exit { .. } | Last::Stop { .. } | Last::StopRpc | Last::Panic { .. } => {
+                write_line_or_fallback(stdout, stderr, &line);
+            }
+            Last::Stdout { .. } => {
+                let _ = write_line(stderr, &line);
+            }
         }
     }
 
@@ -984,6 +1041,34 @@ mod tests {
                 "level=warn event=end destination=127.0.0.1:18444 \
                  reason=\"the peer closed the connection\" wait_ms=5000",
             ),
+            (
+                super::Event::Stopping {
+                    trigger: super::StopTrigger::Signal(&"SIGINT"),
+                    phase: super::StopPhase::Startup,
+                },
+                "level=info event=stopping signal=SIGINT phase=startup",
+            ),
+            (
+                super::Event::Stopping {
+                    trigger: super::StopTrigger::Signal(&"SIGTERM"),
+                    phase: super::StopPhase::IndexDrain,
+                },
+                "level=info event=stopping signal=SIGTERM phase=index_drain",
+            ),
+            (
+                super::Event::Stopping {
+                    trigger: super::StopTrigger::Rpc,
+                    phase: super::StopPhase::UtxoFlush,
+                },
+                "level=info event=stopping reason=rpc phase=utxo_flush",
+            ),
+            (
+                super::Event::Stopping {
+                    trigger: super::StopTrigger::Rpc,
+                    phase: super::StopPhase::PeerCache,
+                },
+                "level=info event=stopping reason=rpc phase=peer_cache",
+            ),
         ] {
             assert_eq!(line(event), format!("{expected}\n"));
         }
@@ -1085,6 +1170,24 @@ mod tests {
     fn a_failed_write_is_an_error() {
         let event = super::Event::Metrics { address: PEER };
         assert!(event.write(&mut Full).is_err());
+    }
+
+    #[test]
+    fn a_stopping_line_goes_to_stderr_only_when_stdout_fails() {
+        let expected = b"level=info event=stopping signal=SIGINT phase=utxo_flush\n";
+        let event = super::Event::Stopping {
+            trigger: super::StopTrigger::Signal(&"SIGINT"),
+            phase: super::StopPhase::UtxoFlush,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        event.write_or_fallback(&mut stdout, &mut stderr);
+        assert_eq!(stdout, expected);
+        assert_eq!(stderr, b"");
+
+        event.write_or_fallback(&mut Full, &mut stderr);
+        assert_eq!(stderr, expected);
+        event.write_or_fallback(&mut Full, &mut Full);
     }
 
     #[test]
