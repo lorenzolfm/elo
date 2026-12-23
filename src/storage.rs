@@ -156,35 +156,31 @@ pub(crate) const FORMAT_VERSION: u32 = 6;
 const SECTOR_FORMAT_VERSION: u32 = LEGACY_V5_FORMAT_VERSION;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LegacyFormatVersion {
+pub(crate) enum LegacySectorVersion {
     V3,
     V4,
-    V5,
 }
 
-impl LegacyFormatVersion {
+impl LegacySectorVersion {
     pub(crate) const fn as_u32(self) -> u32 {
         match self {
-            LegacyFormatVersion::V3 => LEGACY_V3_FORMAT_VERSION,
-            LegacyFormatVersion::V4 => LEGACY_V4_FORMAT_VERSION,
-            LegacyFormatVersion::V5 => LEGACY_V5_FORMAT_VERSION,
+            LegacySectorVersion::V3 => LEGACY_V3_FORMAT_VERSION,
+            LegacySectorVersion::V4 => LEGACY_V4_FORMAT_VERSION,
         }
     }
 
-    const fn from_u32(raw: u32) -> Option<LegacyFormatVersion> {
+    const fn from_u32(raw: u32) -> Option<LegacySectorVersion> {
         match raw {
-            LEGACY_V3_FORMAT_VERSION => Some(LegacyFormatVersion::V3),
-            LEGACY_V4_FORMAT_VERSION => Some(LegacyFormatVersion::V4),
-            LEGACY_V5_FORMAT_VERSION => Some(LegacyFormatVersion::V5),
+            LEGACY_V3_FORMAT_VERSION => Some(LegacySectorVersion::V3),
+            LEGACY_V4_FORMAT_VERSION => Some(LegacySectorVersion::V4),
             _ => None,
         }
     }
 
     const fn as_format_version(self) -> FormatVersion {
         match self {
-            LegacyFormatVersion::V3 => FormatVersion::V3,
-            LegacyFormatVersion::V4 => FormatVersion::V4,
-            LegacyFormatVersion::V5 => FormatVersion::V5,
+            LegacySectorVersion::V3 => FormatVersion::V3,
+            LegacySectorVersion::V4 => FormatVersion::V4,
         }
     }
 }
@@ -4155,7 +4151,7 @@ enum SuperblockState {
     Pending(PendingReorg),
     PendingMigration {
         sequence: PendingSuperblockSequence,
-        from: LegacyFormatVersion,
+        from: LegacySectorVersion,
     },
 }
 
@@ -4587,13 +4583,10 @@ fn encode_superblock_common(
             let encoded_from = match format_version {
                 FormatVersion::V3 => unreachable!("v3 cannot encode PendingMigration"),
                 FormatVersion::V4 => {
-                    assert_eq!(from, LegacyFormatVersion::V3);
+                    assert_eq!(from, LegacySectorVersion::V3);
                     0
                 }
-                FormatVersion::V5 | FormatVersion::V6 => {
-                    assert!(from.as_format_version().sector_version() < SECTOR_FORMAT_VERSION);
-                    u64::from(from.as_u32())
-                }
+                FormatVersion::V5 | FormatVersion::V6 => u64::from(from.as_u32()),
             };
             (
                 SUPERBLOCK_FLAG_PENDING_MIGRATION,
@@ -5304,15 +5297,13 @@ fn decode_superblock_inner(
                     if reorg_start_sector != 0 {
                         return DecodedSuperblock::Corrupt;
                     }
-                    LegacyFormatVersion::V3
+                    LegacySectorVersion::V3
                 }
                 FormatVersion::V5 | FormatVersion::V6 => {
                     let Ok(raw_from) = u32::try_from(reorg_start_sector) else {
                         return DecodedSuperblock::Corrupt;
                     };
-                    let Some(from) = LegacyFormatVersion::from_u32(raw_from).filter(|from| {
-                        from.as_format_version().sector_version() < SECTOR_FORMAT_VERSION
-                    }) else {
+                    let Some(from) = LegacySectorVersion::from_u32(raw_from) else {
                         return DecodedSuperblock::Corrupt;
                     };
                     from
@@ -5415,7 +5406,7 @@ fn decode_superblock_inner(
         txpos_dir_tail_sector,
         txpos_data_tail_sector,
         txid_meta_tail_sector,
-    ] = index_tail_sectors.expect("checked V5 tail sectors present");
+    ] = index_tail_sectors.expect("checked index tail sectors present");
 
     let txpos_height_count = u64::from_le_bytes(read_array(
         &meta.0[SUPERBLOCK_TXPOS_OFFSET..SUPERBLOCK_TXPOS_OFFSET + 8],
@@ -7889,7 +7880,7 @@ impl LegacyV3Store {
             }
         };
         finish_migration_to_v6(
-            LegacyFormatVersion::V3,
+            LegacySectorVersion::V3,
             self.storage,
             self.network,
             self.active,
@@ -7924,7 +7915,7 @@ impl LegacyV4Store {
     pub(crate) fn finish_migration(self) -> Result<HeaderStore, OpenError> {
         assert!(matches!(self.active.state, SuperblockState::Clean { .. }));
         finish_migration_to_v6(
-            LegacyFormatVersion::V4,
+            LegacySectorVersion::V4,
             self.storage,
             self.network,
             self.active,
@@ -7963,7 +7954,7 @@ enum MigrationBlocks {
 }
 
 fn finish_migration_to_v6(
-    source_version: LegacyFormatVersion,
+    source_version: LegacySectorVersion,
     mut storage: Box<dyn Storage>,
     network: crate::chainparams::Network,
     active: Superblock,
@@ -7977,15 +7968,15 @@ fn finish_migration_to_v6(
     let active_sequence = active.sequence();
     let (mut new_blocks, new_block_meta_tail, new_utxo, reset_blocks) = match blocks_plan {
         MigrationBlocks::Preserve => {
-            assert_eq!(source_version, LegacyFormatVersion::V4);
+            assert_eq!(source_version, LegacySectorVersion::V4);
             (active.blocks, active.block_meta_tail, active.utxo, false)
         }
         MigrationBlocks::KeepWithUtxo(utxo) => {
-            assert_eq!(source_version, LegacyFormatVersion::V3);
+            assert_eq!(source_version, LegacySectorVersion::V3);
             (active.blocks, active.block_meta_tail, utxo, false)
         }
         MigrationBlocks::Reset => {
-            assert_eq!(source_version, LegacyFormatVersion::V3);
+            assert_eq!(source_version, LegacySectorVersion::V3);
             (BlockCursor::EMPTY, Vec::new(), UtxoCheckpoint::EMPTY, true)
         }
     };
@@ -8198,7 +8189,7 @@ pub(crate) enum OpenedStore {
     Ready {
         store: Box<HeaderStore>,
         loaded: LoadedHeaders,
-        recovered_migration: Option<LegacyFormatVersion>,
+        recovered_migration: Option<LegacySectorVersion>,
     },
     LegacyV3 {
         store: Box<LegacyV3Store>,
@@ -13117,7 +13108,7 @@ fn replay_pending_reorg_versioned(
 }
 
 fn stage_migrated_chained_sectors<T: SectorRow>(
-    source_version: LegacyFormatVersion,
+    source_version: LegacySectorVersion,
     storage: &mut dyn Storage,
     network: crate::chainparams::Network,
     sector_count: u64,
@@ -13252,7 +13243,7 @@ fn replay_pending_migration_versioned(
     network: crate::chainparams::Network,
     active: &mut Superblock,
     pending_sequence: PendingSuperblockSequence,
-    from: LegacyFormatVersion,
+    from: LegacySectorVersion,
 ) -> Result<(), OpenError> {
     let target_version = target.as_format_version();
     assert!(from.as_u32() < target_version.as_u32());
@@ -14167,7 +14158,7 @@ pub(crate) mod test_support {
     }
 
     fn rewrite_chained_file_v5_to_legacy<T: super::RowCodec + Copy>(
-        target: super::LegacyFormatVersion,
+        target: super::LegacySectorVersion,
         disk: &mut SimDisk,
         file: super::FileId,
         layout: super::ChainedSectorLayout<T>,
@@ -14212,11 +14203,11 @@ pub(crate) mod test_support {
     }
 
     fn downgrade_sim_disk_to_legacy(
-        target: super::LegacyFormatVersion,
+        target: super::LegacySectorVersion,
         disk: &mut SimDisk,
         network: crate::chainparams::Network,
     ) {
-        if target == super::LegacyFormatVersion::V3 {
+        if target == super::LegacySectorVersion::V3 {
             disk.durable_bytes_mut(super::FileId::UtxoGrid).clear();
         }
         disk.durable_bytes_mut(super::FileId::TxposMeta).clear();
@@ -14269,7 +14260,7 @@ pub(crate) mod test_support {
                 continue;
             };
             assert!(matches!(sb.state, super::SuperblockState::Clean { .. }));
-            if target == super::LegacyFormatVersion::V3 {
+            if target == super::LegacySectorVersion::V3 {
                 sb.utxo = super::UtxoCheckpoint::EMPTY;
             }
             sb.txpos = super::TxposCursor::Empty;
@@ -14300,14 +14291,11 @@ pub(crate) mod test_support {
                 }
             };
             let encoded = match target {
-                super::LegacyFormatVersion::V3 => {
+                super::LegacySectorVersion::V3 => {
                     super::encode_legacy_v3_superblock(network, copy_index as u32, &sb)
                 }
-                super::LegacyFormatVersion::V4 => {
+                super::LegacySectorVersion::V4 => {
                     super::encode_legacy_v4_superblock(network, copy_index as u32, &sb)
-                }
-                super::LegacyFormatVersion::V5 => {
-                    panic!("format 5 has the sectors of the current format")
                 }
             };
             let legacy_start = copy_index * legacy_copy_bytes;
@@ -14325,14 +14313,14 @@ pub(crate) mod test_support {
         disk: &mut SimDisk,
         network: crate::chainparams::Network,
     ) {
-        downgrade_sim_disk_to_legacy(super::LegacyFormatVersion::V3, disk, network);
+        downgrade_sim_disk_to_legacy(super::LegacySectorVersion::V3, disk, network);
     }
 
     pub(crate) fn downgrade_sim_disk_to_v4(
         disk: &mut SimDisk,
         network: crate::chainparams::Network,
     ) {
-        downgrade_sim_disk_to_legacy(super::LegacyFormatVersion::V4, disk, network);
+        downgrade_sim_disk_to_legacy(super::LegacySectorVersion::V4, disk, network);
     }
 
     fn superblock_copy_sectors(disk: &SimDisk, copy_index: u32) -> Option<[super::Sector; 8]> {
@@ -21389,7 +21377,7 @@ mod tests {
         let pending_mig_sb = super::Superblock {
             state: super::SuperblockState::PendingMigration {
                 sequence: super::PendingSuperblockSequence::new(9).unwrap(),
-                from: super::LegacyFormatVersion::V3,
+                from: super::LegacySectorVersion::V3,
             },
             header_count: headers.len() as u64,
             full_sectors: 1,
@@ -21867,7 +21855,7 @@ mod tests {
         let pm_sb = super::Superblock {
             state: super::SuperblockState::PendingMigration {
                 sequence: super::PendingSuperblockSequence::new(4).unwrap(),
-                from: super::LegacyFormatVersion::V3,
+                from: super::LegacySectorVersion::V3,
             },
             header_count: alt_headers.len() as u64,
             full_sectors: 1,
@@ -21940,7 +21928,7 @@ mod tests {
                 recovered_migration,
                 ..
             } => {
-                assert_eq!(recovered_migration, Some(super::LegacyFormatVersion::V3));
+                assert_eq!(recovered_migration, Some(super::LegacySectorVersion::V3));
                 assert_eq!(reloaded.headers, alt_headers);
             }
             super::OpenedStore::LegacyV3 { .. }
@@ -22796,20 +22784,22 @@ mod tests {
     fn previous_format_version_has_migration_path() {
         const { assert!(super::FORMAT_VERSION > super::LEGACY_V3_FORMAT_VERSION) };
         for raw in super::LEGACY_V3_FORMAT_VERSION..super::FORMAT_VERSION {
-            let legacy = super::LegacyFormatVersion::from_u32(raw).unwrap_or_else(|| {
+            let legacy = super::FormatVersion::from_u32(raw).unwrap_or_else(|| {
                 panic!(
                     "FORMAT_VERSION ({}) has no legacy migration support for format version {raw}",
                     super::FORMAT_VERSION
                 )
             });
+            assert_eq!(legacy.as_u32(), raw);
             assert_eq!(
-                super::FormatVersion::from_u32(raw),
-                Some(legacy.as_format_version())
+                super::LegacySectorVersion::from_u32(raw)
+                    .map(super::LegacySectorVersion::as_format_version),
+                (legacy.sector_version() < super::SECTOR_FORMAT_VERSION).then_some(legacy)
             );
         }
 
         let prev_version = super::FORMAT_VERSION - 1;
-        let prev_legacy = super::LegacyFormatVersion::from_u32(prev_version).unwrap_or_else(|| {
+        let prev_legacy = super::FormatVersion::from_u32(prev_version).unwrap_or_else(|| {
             panic!(
                 "FORMAT_VERSION ({}) has no migration for previous format version {prev_version}",
                 super::FORMAT_VERSION
@@ -22836,15 +22826,16 @@ mod tests {
         drop(store);
         let mut disk = shared.disk().reboot();
         match prev_legacy {
-            super::LegacyFormatVersion::V3 => {
+            super::FormatVersion::V3 => {
                 super::test_support::downgrade_sim_disk_to_v3(&mut disk, network);
             }
-            super::LegacyFormatVersion::V4 => {
+            super::FormatVersion::V4 => {
                 super::test_support::downgrade_sim_disk_to_v4(&mut disk, network);
             }
-            super::LegacyFormatVersion::V5 => {
+            super::FormatVersion::V5 => {
                 super::test_support::downgrade_sim_disk_to_v5(&mut disk, network);
             }
+            super::FormatVersion::V6 => panic!("the current format is not a previous format"),
         }
 
         let migrate_shared = super::test_support::SharedSimStorage::new(disk);
@@ -22860,19 +22851,19 @@ mod tests {
                     panic!("format version {prev_version} must migrate instead of opening as Ready")
                 }
                 super::OpenedStore::LegacyV3 { store, loaded } => {
-                    assert_eq!(prev_legacy, super::LegacyFormatVersion::V3);
+                    assert_eq!(prev_legacy, super::FormatVersion::V3);
                     assert_eq!(loaded.headers, headers);
                     store
                         .finish_migration(super::V3MigrationOutcome::ResetBlocks)
                         .unwrap()
                 }
                 super::OpenedStore::LegacyV4 { store, loaded } => {
-                    assert_eq!(prev_legacy, super::LegacyFormatVersion::V4);
+                    assert_eq!(prev_legacy, super::FormatVersion::V4);
                     assert_eq!(loaded.headers, headers);
                     store.finish_migration().unwrap()
                 }
                 super::OpenedStore::LegacyV5 { store, loaded } => {
-                    assert_eq!(prev_legacy, super::LegacyFormatVersion::V5);
+                    assert_eq!(prev_legacy, super::FormatVersion::V5);
                     assert_eq!(loaded.headers, headers);
                     store.finish_migration().unwrap()
                 }
@@ -23030,7 +23021,7 @@ mod tests {
         let mut pending_mig_v4 = base_v4.clone();
         pending_mig_v4.state = super::SuperblockState::PendingMigration {
             sequence: super::PendingSuperblockSequence::new(8).unwrap(),
-            from: super::LegacyFormatVersion::V3,
+            from: super::LegacySectorVersion::V3,
         };
         let encoded_pm_v4 = super::encode_legacy_v4_superblock(network, 0, &pending_mig_v4);
         assert_eq!(&encoded_pm_v4[0].0[176..184], &0u64.to_le_bytes());
@@ -23050,7 +23041,7 @@ mod tests {
         let mut pending_mig_v5 = base_v4;
         pending_mig_v5.state = super::SuperblockState::PendingMigration {
             sequence: super::PendingSuperblockSequence::new(10).unwrap(),
-            from: super::LegacyFormatVersion::V4,
+            from: super::LegacySectorVersion::V4,
         };
         let encoded_pm_v5 = super::encode_superblock(network, 0, &pending_mig_v5);
         assert_eq!(
@@ -23177,10 +23168,10 @@ mod tests {
                             loaded: reloaded,
                             recovered_migration,
                         } => {
-                            if recovered_migration == Some(super::LegacyFormatVersion::V4) {
+                            if recovered_migration == Some(super::LegacySectorVersion::V4) {
                                 saw_recover_v4 = true;
                             }
-                            assert_ne!(recovered_migration, Some(super::LegacyFormatVersion::V3));
+                            assert_ne!(recovered_migration, Some(super::LegacySectorVersion::V3));
                             assert_eq!(reloaded.headers, expected_headers);
                             *store
                         }
@@ -23807,7 +23798,7 @@ mod tests {
         let pm_v4_sb = super::Superblock {
             state: super::SuperblockState::PendingMigration {
                 sequence: super::PendingSuperblockSequence::new(4).unwrap(),
-                from: super::LegacyFormatVersion::V3,
+                from: super::LegacySectorVersion::V3,
             },
             header_count: alt_headers.len() as u64,
             full_sectors: 1,
