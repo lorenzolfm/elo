@@ -4,9 +4,10 @@ const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghij
 
 const HRP_REGTEST: &[u8] = b"bcrt";
 
-const BECH32_LENGTH_MAX: usize = 90;
-
 const BECH32_CHECKSUM_LENGTH: usize = 6;
+
+const BECH32_LENGTH_MAX: usize =
+    HRP_REGTEST.len() + 2 + (PROGRAM_LENGTH_MAX * 8).div_ceil(5) + BECH32_CHECKSUM_LENGTH;
 
 const BECH32_CONSTANT: u32 = 1;
 
@@ -31,7 +32,7 @@ const PROGRAM_LENGTH_MIN: usize = 2;
 const PROGRAM_LENGTH_MAX: usize = 40;
 
 const _: () = assert!(BASE58_PAYLOAD_LENGTH + BASE58_CHECKSUM_LENGTH == 25);
-const _: () = assert!(HRP_REGTEST.len() + 1 + BECH32_CHECKSUM_LENGTH < BECH32_LENGTH_MAX);
+const _: () = assert!(BECH32_LENGTH_MAX == 76);
 
 pub(crate) fn regtest_script_pubkey(address: &str) -> Option<Vec<u8>> {
     segwit_script_pubkey(address.as_bytes()).or_else(|| base58_script_pubkey(address.as_bytes()))
@@ -92,7 +93,7 @@ fn bech32_polymod(hrp: &[u8], data: &[u8]) -> u32 {
         .fold(1, |checksum, value| {
             assert!(value < 32);
             let top = checksum >> 25;
-            let shifted = ((checksum & 0x01ff_ffff) << 5) ^ u32::from(value);
+            let shifted = ((checksum & 0x01ff_ffff) << 5) + u32::from(value);
             [
                 0x3b6a_57b2,
                 0x2650_8e6d,
@@ -113,7 +114,7 @@ fn bytes_from_base32(values: &[u8]) -> Option<Vec<u8>> {
     let mut bits: u32 = 0;
     for &value in values {
         assert!(value < 32);
-        accumulator = (accumulator << 5) | u32::from(value);
+        accumulator = (accumulator << 5) + u32::from(value);
         bits += 5;
         if bits >= 8 {
             bits -= 8;
@@ -147,7 +148,7 @@ fn base58_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn base58check_payload(address: &[u8]) -> Option<[u8; BASE58_PAYLOAD_LENGTH]> {
-    if address.is_empty() || address.len() > BASE58_LENGTH_MAX {
+    if address.len() > BASE58_LENGTH_MAX {
         return None;
     }
     let mut decoded = [0_u8; BASE58_PAYLOAD_LENGTH + BASE58_CHECKSUM_LENGTH];
@@ -437,5 +438,7 @@ mod tests {
         assert_eq!(super::bytes_from_base32(&values[1..]), None);
         assert_eq!(super::bytes_from_base32(&[0; 4]), Some(vec![0; 2]));
         assert_eq!(super::bytes_from_base32(&[0; 3]), None);
+        assert_eq!(super::bytes_from_base32(&[0; 9]), None);
+        assert_eq!(super::regtest_script_pubkey(""), None);
     }
 }

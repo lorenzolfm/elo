@@ -1075,6 +1075,23 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_below_the_minimum_work_takes_no_block() {
+        let mut work_min = [0; 32];
+        work_min[31] = 100;
+        let mut chain =
+            crate::chain::Chain::with_work_min(NETWORK, crate::pow::Work::from_be_bytes(work_min))
+                .into_inner();
+        let mut pool = super::BlockPool::default();
+        let block = block_on(NETWORK.genesis(), 1, 0, 0, Vec::new());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &block)),
+            "inconclusive"
+        );
+        assert_eq!(chain.connected_height(), 0);
+        assert!(pool.blocks.is_empty());
+    }
+
+    #[test]
     fn the_pool_evicts_its_oldest_blocks() {
         let mut chain = memory_chain();
         let mut pool = super::BlockPool::default();
@@ -1084,6 +1101,9 @@ mod tests {
         assert!(pool.get(blocks[2].header.hash()).is_some());
         let bytes: usize = pool.blocks.iter().map(|block| block.buffered_bytes()).sum();
         assert_eq!(pool.bytes, bytes);
+        pool.remove(blocks[2].header.hash());
+        let bytes: usize = pool.blocks.iter().map(|block| block.buffered_bytes()).sum();
+        assert_eq!(pool.bytes, bytes);
         for block in &blocks {
             pool.remove(block.header.hash());
         }
@@ -1091,6 +1111,30 @@ mod tests {
 
         let deep = block_on(NETWORK.genesis(), 1, 1, 0, Vec::new());
         assert_eq!(reject(submit(&mut chain, &mut pool, &deep)), "inconclusive");
+    }
+
+    #[test]
+    fn the_pool_evicts_blocks_over_its_byte_bound() {
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let genesis = NETWORK.genesis();
+        for tag in 0..40 {
+            let base = crate::chain::MiningBase {
+                network: NETWORK,
+                height: std::num::NonZeroUsize::MIN,
+                prev_hash: genesis.hash(),
+                time: genesis.time + 1 + tag,
+                bits: genesis.bits,
+            };
+            let block = crate::mining::Template::new(base, vec![0x51; 990_000], Vec::new())
+                .mine(super::support::sats(0), &mut 10_000)
+                .unwrap();
+            let result = submit(&mut chain, &mut pool, &block);
+            assert_eq!(result.is_ok(), tag == 0);
+        }
+        assert!(pool.blocks.len() < 40);
+        assert!(pool.bytes <= super::POOL_BYTES_MAX);
+        assert!(pool.bytes + 1_000_000 > super::POOL_BYTES_MAX);
     }
 
     #[test]

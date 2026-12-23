@@ -286,13 +286,24 @@ fn generateblock_confirms_raw_transactions_with_fees_and_a_witness() {
         missing.contains("TestBlockValidity failed: bad-txns-inputs-missingorspent"),
         "{missing}"
     );
+    assert!(missing.contains("\"code\":-25"), "{missing}");
     let id = elo.call("generateblock", &format!(r#"["raw(51)",["{coinbase}"]]"#));
     assert!(id.contains("\"code\":-5"), "{id}");
     assert!(id.contains("no mempool"), "{id}");
 
-    let mined = elo.result("generateblock", &format!(r#"["raw(51)",["{parent}"]]"#));
-    let hash = String::from(text(&mined, "hash"));
-    assert_eq!(text(&elo.result("getbestblockhash", "[]"), "result"), hash);
+    let zeros = "00".repeat(32);
+    let stripped = hex
+        .replacen(
+            &format!("02000000000101{zeros}"),
+            &format!("0200000001{zeros}"),
+            1,
+        )
+        .replacen(&format!("0120{zeros}"), "", 1);
+    assert_eq!(stripped.len() + 4 + 68, hex.len());
+    let submitted = elo.result("submitblock", &format!(r#"["{stripped}"]"#));
+    assert!(submitted.contains("\"result\":null"), "{submitted}");
+    let hash = String::from(text(&elo.result("getbestblockhash", "[]"), "result"));
+    assert_eq!(elo.block_hex(&hash), hex);
     let txid = elo.transaction_id(&hash, 1);
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {

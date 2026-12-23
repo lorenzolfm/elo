@@ -10283,6 +10283,10 @@ mod tests {
         let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
         let txid = "11".repeat(32);
         let no_inputs = "02000000000000000000";
+        let most = format!(
+            r#"["raw(51)",[{}]]"#,
+            vec!["\"\""; super::GENERATE_TRANSACTIONS_MAX].join(",")
+        );
         let too_many = format!(
             r#"["raw(51)",[{}]]"#,
             vec!["\"\""; super::GENERATE_TRANSACTIONS_MAX + 1].join(",")
@@ -10375,6 +10379,12 @@ mod tests {
             (
                 "generateblock",
                 format!(r#"["raw(51)",["{no_inputs}"]]"#),
+                super::RPC_DESERIALIZATION_ERROR,
+                "Transaction decode failed",
+            ),
+            (
+                "generateblock",
+                most,
                 super::RPC_DESERIALIZATION_ERROR,
                 "Transaction decode failed",
             ),
