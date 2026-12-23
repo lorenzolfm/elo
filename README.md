@@ -104,11 +104,12 @@ Consensus software earns trust through verification, not promises:
 - **Signed build provenance:** GitHub attests the fuzz, mutation and static site images.
   Earlier `elo` images published by GitHub Actions retain their attestations. New `elo` images
   published by garimpo have no build provenance attestation.
-- **Continuous fuzzing & mutation testing:** Every PR replays committed corpora across the
-  libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC,
-  TOML config, cluster linearization, transaction graph, mempool, mempool acceptance, and the
-  simulator), backed by dedicated `elo-fuzz` and `elo-mutants` images for continuous fuzzing and
-  `cargo-mutants` runs.
+- **Continuous fuzzing & mutation testing:** Every push to `main` builds `elo-fuzz-image` and
+  `elo-mutants-image`. The fuzz image build runs the `elo-fuzz` gate, which replays the committed
+  corpora across the libFuzzer target suite (framing, BIP324, scripts, blocks, UTXO forest,
+  storage, grid, RPC, TOML config, cluster linearization, transaction graph, mempool, mempool
+  acceptance, and the simulator). The nightly runs use both images for continuous fuzzing and
+  `cargo-mutants`.
 
 ## Architecture at a glance
 

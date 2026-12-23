@@ -375,6 +375,36 @@ fn check_linux_notices(readme: &str, reference: &str, lib_rs: &str) -> Result<()
     Ok(())
 }
 
+fn check_fuzz_schedule_parity(readme: &str, ci_toml: &str) -> Result<(), String> {
+    for image in ["elo-fuzz-image", "elo-mutants-image"] {
+        check_image_builds_only_on_main(ci_toml, image).map_err(|error| {
+            format!("README.md says that pushes to main build '{image}', but {error}")
+        })?;
+    }
+    let (_, bullet) = readme
+        .split_once("- **Continuous fuzzing & mutation testing:**")
+        .ok_or("README.md has no fuzzing bullet")?;
+    let bullet = bullet.split("\n\n").next().unwrap_or("");
+    let bullet = bullet.split("\n- ").next().unwrap_or("");
+    let bullet: Vec<&str> = bullet.split_ascii_whitespace().collect();
+    let bullet = bullet.join(" ");
+    for claim in [
+        "Every push to `main` builds `elo-fuzz-image` and `elo-mutants-image`.",
+        "The fuzz image build runs the `elo-fuzz` gate, which replays the committed corpora",
+    ] {
+        if !bullet.contains(claim) {
+            return Err(format!("README.md fuzzing bullet is missing '{claim}'"));
+        }
+    }
+    if mentions_pull_request_checks(&bullet) {
+        return Err(
+            "README.md says that pull requests run the fuzz corpora, but only pushes to main do"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), String> {
     let synopsis = extract_cli_synopsis(reference)?;
     let positionals = help_positionals(help);
@@ -1200,6 +1230,68 @@ fn linux_notice_checks_detect_drift() {
     let portable = lib_rs.replacen("target_os = \"linux\"", "unix", 1);
     assert_ne!(portable, lib_rs);
     check_linux_notices(&silent_readme, &silent_reference, &portable).unwrap();
+}
+
+#[test]
+fn readme_fuzz_schedule_matches_ci() {
+    let readme = manifest_file("README.md");
+    let ci_toml = manifest_file("ci.toml");
+    check_fuzz_schedule_parity(&readme, &ci_toml).unwrap();
+}
+
+#[test]
+fn fuzz_schedule_checks_detect_drift() {
+    let readme = manifest_file("README.md");
+    let ci_toml = manifest_file("ci.toml");
+    for (from, to) in [
+        ("Every push to `main` builds", "Every PR builds"),
+        ("and\n  `elo-mutants-image`.", "."),
+        (
+            "The nightly runs use",
+            "Every PR replays them too. The nightly runs use",
+        ),
+        (
+            "The nightly runs use",
+            "Pull requests and the nightly runs use",
+        ),
+        (
+            "The nightly runs use",
+            "`nix flake check` and the nightly runs use",
+        ),
+        (
+            "gate, which replays the committed",
+            "gate, which builds the committed",
+        ),
+    ] {
+        let stale = mutated(&readme, from, to);
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
+        assert!(error.contains("README.md"), "{to}: {error}");
+    }
+
+    let fuzz = "fuzz runs use this image.\"\nwhen.event = [\"push\"]";
+    let fuzz_on_main = format!("{fuzz}\nwhen.branch = [\"main\"]");
+    let mutants = "mutation runs use this image.\"\nwhen.event = [\"push\"]";
+    let with_pull_requests = |step: &str| mutated(step, "\"push\"", "\"push\", \"pull_request\"");
+    let fuzz_step = "[[steps]]\nname = \"elo-fuzz-image\"";
+    let pull_request_gate = "[[steps]]\nname = \"fuzz\"\nwhen.event = [\"pull_request\"]\ncommand = [\"nix\", \"build\", \".#elo-fuzz\"]\n";
+    for (from, to) in [
+        (fuzz, with_pull_requests(fuzz)),
+        (mutants, with_pull_requests(mutants)),
+        (&fuzz_on_main, fuzz.to_owned()),
+        (
+            &fuzz_on_main,
+            format!("{fuzz_on_main}\nwhen.paths = [\"src/**\"]"),
+        ),
+        (".#elo-fuzz-image", ".#elo-image".to_owned()),
+        (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
+    ] {
+        let stale = mutated(&ci_toml, from, &to);
+        let error = check_fuzz_schedule_parity(&readme, &stale).unwrap_err();
+        assert!(
+            error.contains("README.md") && error.contains("ci.toml"),
+            "{to}: {error}"
+        );
+    }
 }
 
 #[test]

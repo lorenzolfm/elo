@@ -202,6 +202,21 @@ fn check_facts_and_claims_parity(html: &str, sources: &Sources) -> Result<(), St
     require(html, &format!("The next halving is at {}.", grouped(next)))
 }
 
+fn check_fuzz_schedule_parity(html: &str, ci_toml: &str) -> Result<(), String> {
+    check_image_builds_only_on_main(ci_toml, "elo-fuzz-image").map_err(|error| {
+        format!("site/index.html says that the fuzz inputs run on pushes to main, but {error}")
+    })?;
+    let card = extract_tag_inner(html, "<h2>Then try to break it</h2>", "</article>")?;
+    require(card, "Their saved inputs run again on every push to main.")?;
+    if mentions_pull_request_checks(card) {
+        return Err(
+            "site/index.html says that pull requests run the fuzz inputs, but only pushes to main do"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 fn check_limits_parity(html: &str, sources: &Sources) -> Result<(), String> {
     let mib = 1024 * 1024;
     let expected = [
@@ -774,18 +789,19 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     )
 }
 
-fn mutated(source: &str, from: &str, to: &str) -> String {
-    let changed = source.replacen(from, to, 1);
-    assert_ne!(changed, source, "nothing to change for '{from}'");
-    changed
-}
-
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
     let sources = Sources::read();
     check_facts_and_claims_parity(&html, &sources).unwrap();
     check_limits_parity(&html, &sources).unwrap();
+}
+
+#[test]
+fn site_fuzz_schedule_matches_ci() {
+    let html = manifest_file("site/index.html");
+    let ci_toml = manifest_file("ci.toml");
+    check_fuzz_schedule_parity(&html, &ci_toml).unwrap();
 }
 
 #[test]
@@ -969,6 +985,41 @@ fn site_fact_checks_detect_stale_claims() {
         ..Sources::read()
     };
     assert!(check_limits_parity(&html, &window).is_err());
+}
+
+#[test]
+fn site_fuzz_schedule_checks_detect_drift() {
+    let html = manifest_file("site/index.html");
+    let ci_toml = manifest_file("ci.toml");
+    let claim = "Their saved inputs run again on every push to main.";
+    for to in [
+        "",
+        "Their saved inputs run again on every pull request.",
+        "Their saved inputs run again on every push to main. Every PR runs them too.",
+        "Their saved inputs run again on every push to main and in <code>nix flake check</code>.",
+        "On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.",
+    ] {
+        let stale = mutated(&html, claim, to);
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
+        assert!(error.contains("site/index.html"), "{error}");
+    }
+
+    for job in [
+        "elo-fuzz",
+        "elo-fuzz-image",
+        "packages.x86_64-linux.elo-fuzz",
+    ] {
+        let gated = mutated(
+            &ci_toml,
+            "\nneeds = [",
+            &format!("\nneeds = [\n  \"{job}\","),
+        );
+        let error = check_fuzz_schedule_parity(&html, &gated).unwrap_err();
+        assert!(
+            error.contains("site/index.html") && error.contains("every pull request"),
+            "{job}: {error}"
+        );
+    }
 }
 
 #[test]

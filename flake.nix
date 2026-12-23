@@ -1209,6 +1209,7 @@
             ./Cargo.lock
             ./build.rs
             ./README.md
+            ./ci.toml
             ./docs/reference.md
             ./src
             ./tests
