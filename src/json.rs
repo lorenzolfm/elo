@@ -37,9 +37,17 @@ impl Encoded {
         value: &Value,
         bytes_max: usize,
     ) -> Result<Self, std::fmt::Error> {
+        Self::streamed_reply(frame, bytes_max, |out| value.write_to(out))
+    }
+
+    pub(crate) fn streamed_reply<E: From<std::fmt::Error>>(
+        frame: ReplyFrame<'_>,
+        bytes_max: usize,
+        write_body: impl FnOnce(&mut Writer) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let mut out = Writer::new(bytes_max);
         out.write_str(frame.prefix)?;
-        value.write_to(&mut out)?;
+        write_body(&mut out)?;
         out.write_str(frame.middle)?;
         out.write_str(frame.id_json)?;
         out.write_str(frame.suffix)?;

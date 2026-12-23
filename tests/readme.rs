@@ -1354,7 +1354,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_rpc_parity(&wrong_summary, &live_rpc).is_err());
 
     let missing_rpc = reference.replacen(
-        "| `Blockchain` | `getblock \"blockhash\" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object (verbosity 1). Blocks other than genesis require --datadir. |\n",
+        "| `Blockchain` | `getblock \"blockhash\" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |\n",
         "",
         1,
     );

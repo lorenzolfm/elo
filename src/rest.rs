@@ -7,8 +7,6 @@ const HEADERS_COUNT_MAX: usize = 2_000;
 
 const HEADERS_COUNT_DEFAULT: &str = "5";
 
-const BLOCK_DETAILS_UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
-
 const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 
 const CONTENT_TYPE_HEX: &str = "text/plain";
@@ -334,14 +332,21 @@ async fn block(
             }
             (Format::Json, TransactionsView::Details) => {
                 let (raw, spent) = plan
-                    .read_raw_and_spent(BLOCK_DETAILS_UNDO_LENGTH_MAX)
+                    .read_raw_and_spent(crate::rpc::block_details::UNDO_LENGTH_MAX)
                     .map_err(read_failure)?
                     .ok_or_else(|| {
                         Failure::internal(format!(
                             "The outputs that {name} spends are too large for JSON"
                         ))
                     })?;
-                block_details_json(&raw, spent, plan.info(), network)
+                let block = crate::rpc::block_details::BlockWithSpent {
+                    raw: &raw,
+                    spent,
+                    info: plan.info(),
+                    network,
+                };
+                block
+                    .into_json(crate::rpc::block_details::TransactionDetails::FeeAndPrevouts)
                     .map(json_response)
                     .map_err(Failure::internal)
             }
@@ -389,158 +394,6 @@ fn read_failure(error: crate::chain::ReadStoredBlockError, name: &str) -> Failur
         }
         ReadStoredBlockError::ReadFailed => Failure::internal(format!("I/O error reading {name}")),
     }
-}
-
-struct SpentCoin {
-    generated: bool,
-    height: u64,
-    value: i64,
-    script_pubkey: Vec<u8>,
-}
-
-fn block_details_json(
-    raw: &[u8],
-    spent: crate::utxo::UndoCoins,
-    info: crate::chain::HeaderInfo,
-    network: crate::chainparams::Network,
-) -> Result<String, &'static str> {
-    let (fields, txids) = crate::rpc::block_fields(raw, info)?;
-    let height = u64::try_from(info.height).expect("a height fits in u64");
-    let mut coins: std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin> = spent
-        .into_iter()
-        .map(|(outpoint, coin)| {
-            let coin = SpentCoin {
-                generated: coin.is_coinbase(),
-                height: u64::from(coin.height().get()),
-                value: coin.value().satoshis(),
-                script_pubkey: coin.script_pubkey().as_slice().to_vec(),
-            };
-            (outpoint.outpoint(), coin)
-        })
-        .collect();
-    let mut json = Value::Object(fields).to_json();
-    let closing = json.pop();
-    assert_eq!(closing, Some('}'));
-    json.push_str(",\"tx\":[");
-    let mut input = &raw[crate::block::BLOCK_HEADER_SIZE..];
-    let count = crate::serialize::read_compact_size(&mut input).expect("a scanned block decodes");
-    assert_eq!(count, txids.len());
-    for (index, txid) in txids.into_iter().enumerate() {
-        let start = input;
-        let transaction =
-            <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut input)
-                .expect("a scanned transaction decodes");
-        let raw_transaction = &start[..start.len() - input.len()];
-        let hashed = crate::transaction::HashedTransaction::new(transaction);
-        assert_eq!(hashed.txid(), txid);
-        if index > 0 {
-            json.push(',');
-        }
-        let value = transaction_details(&hashed, raw_transaction, &mut coins, network)?;
-        json.push_str(&value.to_json());
-        for (vout, output) in (0_u32..).zip(hashed.transaction().outputs()) {
-            coins.insert(
-                crate::transaction::OutPoint { txid, vout },
-                SpentCoin {
-                    generated: index == 0,
-                    height,
-                    value: output.value,
-                    script_pubkey: output.script_pubkey.clone(),
-                },
-            );
-        }
-    }
-    assert!(input.is_empty());
-    json.push_str("]}");
-    Ok(json)
-}
-
-fn transaction_details(
-    hashed: &crate::transaction::HashedTransaction,
-    raw: &[u8],
-    coins: &mut std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin>,
-    network: crate::chainparams::Network,
-) -> Result<Value, &'static str> {
-    let transaction = hashed.transaction();
-    let is_coinbase = transaction.coinbase_input().is_some();
-    let mut fee = -transaction
-        .outputs()
-        .iter()
-        .map(|output| output.value)
-        .sum::<i64>();
-    let mut vin = Vec::with_capacity(transaction.inputs().len());
-    for input in transaction.inputs() {
-        let mut fields = if is_coinbase {
-            vec![field(
-                "coinbase",
-                Value::String(hex_lower(&input.script_sig)),
-            )]
-        } else {
-            let previous = input.previous_output;
-            vec![
-                field(
-                    "txid",
-                    Value::String(crate::chain::hash_display(previous.txid).to_string()),
-                ),
-                field("vout", Value::unsigned(u64::from(previous.vout))),
-                field(
-                    "scriptSig",
-                    crate::script_text::script_sig_json(&input.script_sig),
-                ),
-            ]
-        };
-        if !input.witness.is_empty() {
-            fields.push(field(
-                "txinwitness",
-                Value::hex_array(input.witness.items()),
-            ));
-        }
-        if !is_coinbase {
-            let coin = coins
-                .remove(&input.previous_output)
-                .ok_or("Undo data does not have a spent output")?;
-            fee += coin.value;
-            fields.push(field(
-                "prevout",
-                Value::Object(vec![
-                    field("generated", Value::Bool(coin.generated)),
-                    field("height", Value::unsigned(coin.height)),
-                    field("value", Value::btc_amount(coin.value)),
-                    field(
-                        "scriptPubKey",
-                        crate::script_text::script_pubkey_json(&coin.script_pubkey, network),
-                    ),
-                ]),
-            ));
-        }
-        fields.push(field(
-            "sequence",
-            Value::unsigned(u64::from(input.sequence)),
-        ));
-        vin.push(Value::Object(fields));
-    }
-    let vout = (0_u32..)
-        .zip(transaction.outputs())
-        .map(|(index, output)| {
-            Value::Object(vec![
-                field("value", Value::btc_amount(output.value)),
-                field("n", Value::unsigned(u64::from(index))),
-                field(
-                    "scriptPubKey",
-                    crate::script_text::script_pubkey_json(&output.script_pubkey, network),
-                ),
-            ])
-        })
-        .collect();
-    let mut fields = crate::rpc::transaction_head_fields(hashed, raw);
-    fields.push(field("vin", Value::Array(vin)));
-    fields.push(field("vout", Value::Array(vout)));
-    if !is_coinbase {
-        assert!(fee >= 0);
-        fields.push(field("fee", Value::btc_amount(fee)));
-    }
-    fields.push(field("hex", Value::String(hex_lower(raw))));
-    Ok(Value::Object(fields))
 }
 
 fn field(name: &str, value: Value) -> (String, Value) {

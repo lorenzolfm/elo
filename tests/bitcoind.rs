@@ -6369,7 +6369,7 @@ fn outputs_hex(scripts: &[String], value: u64) -> String {
 }
 
 #[test]
-fn rest_replies_match_bitcoind_for_every_endpoint_format_and_error() {
+fn rest_and_getblock_replies_match_bitcoind_for_every_endpoint_format_and_error() {
     const KEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
     const KEY_Y: &str = "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8";
     const SIGNATURE: &str = "3006020101020101";
@@ -6558,6 +6558,22 @@ fn rest_replies_match_bitcoind_for_every_endpoint_format_and_error() {
         }
     }
     let raw = compare(&format!("/rest/block/{zoo}.bin")).body;
+    for hash in [genesis, &zoo, &spending] {
+        for verbosity in ["1", "2", "3"] {
+            let command = ["getblock", hash, verbosity];
+            let output = cli_command(
+                &[
+                    "-regtest",
+                    &format!("-datadir={}", datadir.0.display()),
+                    &format!("-rpcport={}", rpc_address.port()),
+                ],
+                &command,
+            );
+            assert!(output.status.success(), "{command:?}: {output:?}");
+            let ours = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(ours, bitcoind.cli(&command), "{command:?}");
+        }
+    }
     let hex = bitcoind.cli(&["getblock", &zoo, "0"]);
     assert_eq!(hex_bytes(&raw), hex.trim_end());
     let block_size = raw.len();
