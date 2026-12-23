@@ -117,3 +117,74 @@ pub(super) fn run_help() -> String {
     );
     String::from_utf8(output.stdout).expect("UTF-8 --help output")
 }
+
+pub(super) fn mutated(source: &str, from: &str, to: &str) -> String {
+    let changed = source.replacen(from, to, 1);
+    assert_ne!(changed, source, "nothing to change for '{from}'");
+    changed
+}
+
+fn flake_set_has(flake_nix: &str, set: &str, output: &str) -> bool {
+    let marker = format!(" {set} =");
+    let attributes = find_block(flake_nix, &marker);
+    let (_, binding) = flake_nix.split_once(&marker).expect("find_block found it");
+    let (before, after) = binding.split_once(attributes).expect("the block is in it");
+    let after = after.split(';').next().unwrap_or("");
+    let merged = ["prGates", "batchPackages"]
+        .into_iter()
+        .filter(|other| before.contains(other) || after.contains(other))
+        .any(|other| flake_set_has(flake_nix, other, output));
+    merged
+        || attributes.split(';').any(|statement| {
+            let mut tokens = statement.split_ascii_whitespace();
+            match tokens.next() {
+                Some("inherit") => tokens.any(|token| token == output),
+                first => first == Some(output) && tokens.next() == Some("="),
+            }
+        })
+}
+
+pub(super) fn check_image_builds_only_on_main(
+    flake_nix: &str,
+    ci_toml: &str,
+    image: &str,
+) -> Result<(), String> {
+    let gate = image.strip_suffix("-image").expect("an image output");
+    if !flake_set_has(flake_nix, "batchPackages", image) {
+        return Err(format!("batchPackages in flake.nix has no '{image}'"));
+    }
+    let mut image_steps = 0usize;
+    for output in [gate, image] {
+        if flake_set_has(flake_nix, "checks", output) {
+            return Err(format!(
+                "checks in flake.nix has '{output}', so every pull request builds it"
+            ));
+        }
+        let installable = format!("\".#{output}\"");
+        for step in ci_toml.split("[[steps]]").skip(1) {
+            if !step.contains(&installable) {
+                continue;
+            }
+            for trigger in ["when.event = [\"push\"]", "when.branch = [\"main\"]"] {
+                if !step.lines().any(|line| line.trim() == trigger) {
+                    return Err(format!(
+                        "the ci.toml step that builds '{output}' does not have '{trigger}'"
+                    ));
+                }
+            }
+            image_steps += usize::from(output == image);
+        }
+    }
+    if image_steps == 0 {
+        return Err(format!("no step in ci.toml builds '{image}'"));
+    }
+    Ok(())
+}
+
+pub(super) fn mentions_pull_request_checks(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("pull request")
+        || text.contains("flake check")
+        || text
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "PR" | "PRs"))
+}

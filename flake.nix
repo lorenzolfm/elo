@@ -69,6 +69,7 @@
             || pkgs.lib.hasSuffix "/site/styles.css" path
             || (type == "directory" && baseNameOf path == "fuzz")
             || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path
+            || pkgs.lib.hasSuffix "/flake.nix" path
             || pkgs.lib.hasSuffix "/tests/fixtures" path
             || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
@@ -1209,7 +1210,9 @@
             ./Cargo.lock
             ./build.rs
             ./README.md
+            ./ci.toml
             ./docs/reference.md
+            ./flake.nix
             ./src
             ./tests
             ./data/ip_asn.dat
