@@ -6463,6 +6463,27 @@ struct TxIndexMetaView<'a> {
     buffered: &'a [TxIndexHeightMeta],
 }
 
+struct TxIndexBatchBlock {
+    block_hash: [u8; 32],
+    entry_count: usize,
+}
+
+enum TxIndexAppendPlan {
+    Buffer {
+        current_height_count: u64,
+        new_height_count: u64,
+        batch_entries: usize,
+    },
+    Flush {
+        total_entries: usize,
+    },
+}
+
+enum BufferedTruncation {
+    Done,
+    BelowBuffer,
+}
+
 struct FlushedChainedSectors<T> {
     new_full_sectors: u64,
     last_digest: [u8; DIGEST_SIZE],
@@ -6583,7 +6604,10 @@ struct RewoundTxIndexMeta {
 }
 
 mod tx_index_buffer {
-    use super::TxIndexHeightMeta;
+    use super::{
+        ReadBlockError, TXID_WRITE_BUFFER_KEYS_DEFAULT, TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT,
+        TxIndexHeightMeta,
+    };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) struct TxIndexWriteBufferBudget(std::num::NonZeroUsize);
@@ -6605,88 +6629,99 @@ mod tx_index_buffer {
         }
     }
 
-    #[cfg_attr(false, mutants::skip)]
-    pub(super) fn assert_tx_index_buffer_invariants(
-        metas: &[TxIndexHeightMeta],
-        payload_len: usize,
-        budget: TxIndexWriteBufferBudget,
-        persisted_tx_count: u64,
-    ) {
-        assert_eq!(metas.is_empty(), payload_len == 0);
-        assert!(metas.len() <= payload_len);
-        let _ = budget.get();
-        if let Some(last) = metas.last() {
-            assert!(last.end_tx_num > persisted_tx_count);
-            assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
-            assert_eq!(
-                last.end_tx_num - persisted_tx_count,
-                u64::try_from(payload_len).expect("buffered tx index entry count fits in u64")
-            );
+    pub(super) struct KeptPayload {
+        end_tx_num: u64,
+        len: usize,
+    }
+
+    pub(super) trait TxIndexPayload: Default {
+        const BUDGET_DEFAULT: TxIndexWriteBufferBudget;
+
+        fn len(&self) -> usize;
+
+        fn is_empty(&self) -> bool;
+
+        fn truncate_to(&mut self, kept: &KeptPayload);
+
+        fn clear(&mut self) {
+            *self = Self::default();
         }
     }
 
-    pub(super) struct KeptPayload {
-        pub(super) end_tx_num: u64,
-        pub(super) len: usize,
+    impl TxIndexPayload for Vec<crate::txindex::TxPos> {
+        const BUDGET_DEFAULT: TxIndexWriteBufferBudget =
+            TxIndexWriteBufferBudget::new(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT);
+
+        fn len(&self) -> usize {
+            self.len()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.is_empty()
+        }
+
+        fn truncate_to(&mut self, kept: &KeptPayload) {
+            self.truncate(kept.len);
+        }
     }
 
-    pub(super) fn truncate_tx_index_buffer_metas(
-        metas: &mut Vec<TxIndexHeightMeta>,
-        keep_metas: usize,
-        persisted_tx_count: u64,
-    ) -> KeptPayload {
-        assert!(keep_metas >= 1);
-        assert!(keep_metas < metas.len());
-        metas.truncate(keep_metas);
-        let end_tx_num = metas[keep_metas - 1].end_tx_num;
-        assert!(end_tx_num > persisted_tx_count);
-        let len = usize::try_from(end_tx_num - persisted_tx_count)
-            .expect("kept buffered tx index entry count fits in usize");
-        KeptPayload { end_tx_num, len }
-    }
-}
+    impl TxIndexPayload for std::collections::BTreeSet<crate::txindex::TxidKey> {
+        const BUDGET_DEFAULT: TxIndexWriteBufferBudget =
+            TxIndexWriteBufferBudget::new(TXID_WRITE_BUFFER_KEYS_DEFAULT);
 
-mod txpos_buffer {
-    use super::{
-        TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT, TxIndexHeightMeta,
-        tx_index_buffer::{
-            TxIndexWriteBufferBudget, assert_tx_index_buffer_invariants,
-            truncate_tx_index_buffer_metas,
-        },
-    };
+        fn len(&self) -> usize {
+            self.len()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.is_empty()
+        }
+
+        fn truncate_to(&mut self, kept: &KeptPayload) {
+            self.retain(|key| key.tx_num().get() < kept.end_tx_num);
+        }
+    }
 
     #[derive(Clone, Debug)]
-    pub(super) struct TxposWriteBuffer {
+    pub(super) struct TxIndexWriteBuffer<P> {
         metas: Vec<TxIndexHeightMeta>,
-        positions: Vec<crate::txindex::TxPos>,
-        entries_budget: TxIndexWriteBufferBudget,
+        payload: P,
+        budget: TxIndexWriteBufferBudget,
     }
 
-    impl Default for TxposWriteBuffer {
-        fn default() -> TxposWriteBuffer {
-            TxposWriteBuffer {
+    pub(super) type TxposWriteBuffer = TxIndexWriteBuffer<Vec<crate::txindex::TxPos>>;
+    pub(super) type TxidWriteBuffer =
+        TxIndexWriteBuffer<std::collections::BTreeSet<crate::txindex::TxidKey>>;
+
+    impl<P: TxIndexPayload> Default for TxIndexWriteBuffer<P> {
+        fn default() -> TxIndexWriteBuffer<P> {
+            TxIndexWriteBuffer {
                 metas: Vec::new(),
-                positions: Vec::new(),
-                entries_budget: const {
-                    TxIndexWriteBufferBudget::new(TXPOS_WRITE_BUFFER_ENTRIES_DEFAULT)
-                },
+                payload: P::default(),
+                budget: P::BUDGET_DEFAULT,
             }
         }
     }
 
-    impl TxposWriteBuffer {
+    impl<P: TxIndexPayload> TxIndexWriteBuffer<P> {
         #[cfg_attr(false, mutants::skip)]
         pub(super) fn assert_invariants(&self, persisted_tx_count: u64) {
-            assert_tx_index_buffer_invariants(
-                &self.metas,
-                self.positions.len(),
-                self.entries_budget,
-                persisted_tx_count,
-            );
+            let payload_len = self.payload.len();
+            assert_eq!(self.metas.is_empty(), payload_len == 0);
+            assert!(self.metas.len() <= payload_len);
+            let _ = self.budget.get();
+            if let Some(last) = self.metas.last() {
+                assert!(last.end_tx_num > persisted_tx_count);
+                assert!(last.end_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
+                assert_eq!(
+                    last.end_tx_num - persisted_tx_count,
+                    u64::try_from(payload_len).expect("buffered tx index entry count fits in u64")
+                );
+            }
         }
 
         pub(super) fn is_empty(&self) -> bool {
-            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
+            assert_eq!(self.metas.is_empty(), self.payload.is_empty());
             self.metas.is_empty()
         }
 
@@ -6694,21 +6729,21 @@ mod txpos_buffer {
             self.metas.len()
         }
 
-        pub(super) fn positions_len(&self) -> usize {
-            self.positions.len()
+        pub(super) fn payload_len(&self) -> usize {
+            self.payload.len()
         }
 
-        pub(super) fn entries_budget(&self) -> usize {
-            self.entries_budget.get()
+        pub(super) fn budget(&self) -> usize {
+            self.budget.get()
         }
 
         #[cfg(test)]
-        pub(super) fn set_entries_budget(&mut self, budget: TxIndexWriteBufferBudget) {
-            self.entries_budget = budget;
+        pub(super) fn set_budget(&mut self, budget: TxIndexWriteBufferBudget) {
+            self.budget = budget;
         }
 
         pub(super) fn last_meta(&self) -> Option<TxIndexHeightMeta> {
-            assert_eq!(self.metas.is_empty(), self.positions.is_empty());
+            assert_eq!(self.metas.is_empty(), self.payload.is_empty());
             self.metas.last().copied()
         }
 
@@ -6721,35 +6756,6 @@ mod txpos_buffer {
             &self.metas
         }
 
-        pub(super) fn position(&self, index: usize) -> crate::txindex::TxPos {
-            assert!(index < self.positions.len());
-            self.positions[index]
-        }
-
-        pub(super) fn positions(&self) -> &[crate::txindex::TxPos] {
-            &self.positions
-        }
-
-        pub(super) fn reserve(&mut self, blocks: usize, positions: usize) {
-            assert!(positions >= blocks);
-            self.metas.reserve(blocks);
-            self.positions.reserve(positions);
-        }
-
-        pub(super) fn push_block(
-            &mut self,
-            record: &super::TxposBlockRecord<'_>,
-            expected_height: u64,
-            start_tx_num: u64,
-        ) -> u64 {
-            assert!(self.metas.len() < self.metas.capacity());
-            assert!(record.positions.len() <= self.positions.capacity() - self.positions.len());
-            let meta = record.height_meta(expected_height, start_tx_num);
-            self.positions.extend_from_slice(record.positions);
-            self.metas.push(meta);
-            meta.end_tx_num
-        }
-
         pub(super) fn truncate_to(&mut self, keep_metas: usize, persisted_tx_count: u64) {
             self.assert_invariants(persisted_tx_count);
             assert!(keep_metas <= self.metas.len());
@@ -6760,92 +6766,61 @@ mod txpos_buffer {
                 self.clear();
                 return;
             }
-            let kept =
-                truncate_tx_index_buffer_metas(&mut self.metas, keep_metas, persisted_tx_count);
-            assert!(kept.len < self.positions.len());
-            self.positions.truncate(kept.len);
-            assert_eq!(self.positions.len(), kept.len);
+            self.metas.truncate(keep_metas);
+            let end_tx_num = self.metas[keep_metas - 1].end_tx_num;
+            assert!(end_tx_num > persisted_tx_count);
+            let kept = KeptPayload {
+                end_tx_num,
+                len: usize::try_from(end_tx_num - persisted_tx_count)
+                    .expect("kept buffered tx index entry count fits in usize"),
+            };
+            assert!(kept.len < self.payload.len());
+            self.payload.truncate_to(&kept);
+            assert_eq!(self.payload.len(), kept.len);
             self.assert_invariants(persisted_tx_count);
         }
 
         pub(super) fn clear(&mut self) {
             self.metas = Vec::new();
-            self.positions = Vec::new();
+            self.payload.clear();
             assert!(self.is_empty());
         }
     }
-}
 
-mod txid_buffer {
-    use super::{
-        ReadBlockError, TXID_WRITE_BUFFER_KEYS_DEFAULT, TxIndexHeightMeta,
-        tx_index_buffer::{
-            TxIndexWriteBufferBudget, assert_tx_index_buffer_invariants,
-            truncate_tx_index_buffer_metas,
-        },
-    };
+    impl TxposWriteBuffer {
+        pub(super) fn position(&self, index: usize) -> crate::txindex::TxPos {
+            assert!(index < self.payload.len());
+            self.payload[index]
+        }
 
-    #[derive(Clone, Debug)]
-    pub(super) struct TxidWriteBuffer {
-        metas: Vec<TxIndexHeightMeta>,
-        keys: std::collections::BTreeSet<crate::txindex::TxidKey>,
-        keys_budget: TxIndexWriteBufferBudget,
-    }
+        pub(super) fn positions(&self) -> &[crate::txindex::TxPos] {
+            &self.payload
+        }
 
-    impl Default for TxidWriteBuffer {
-        fn default() -> TxidWriteBuffer {
-            TxidWriteBuffer {
-                metas: Vec::new(),
-                keys: std::collections::BTreeSet::new(),
-                keys_budget: const { TxIndexWriteBufferBudget::new(TXID_WRITE_BUFFER_KEYS_DEFAULT) },
-            }
+        pub(super) fn reserve(&mut self, blocks: usize, positions: usize) {
+            assert!(positions >= blocks);
+            self.metas.reserve(blocks);
+            self.payload.reserve(positions);
+        }
+
+        pub(super) fn push_block(
+            &mut self,
+            record: &super::TxposBlockRecord<'_>,
+            expected_height: u64,
+            start_tx_num: u64,
+        ) -> u64 {
+            assert!(self.metas.len() < self.metas.capacity());
+            assert!(record.positions.len() <= self.payload.capacity() - self.payload.len());
+            let meta = record.height_meta(expected_height, start_tx_num);
+            self.payload.extend_from_slice(record.positions);
+            self.metas.push(meta);
+            meta.end_tx_num
         }
     }
 
     impl TxidWriteBuffer {
-        #[cfg_attr(false, mutants::skip)]
-        pub(super) fn assert_invariants(&self, persisted_tx_count: u64) {
-            assert_tx_index_buffer_invariants(
-                &self.metas,
-                self.keys.len(),
-                self.keys_budget,
-                persisted_tx_count,
-            );
-        }
-
-        pub(super) fn is_empty(&self) -> bool {
-            assert_eq!(self.metas.is_empty(), self.keys.is_empty());
-            self.metas.is_empty()
-        }
-
-        pub(super) fn metas_len(&self) -> usize {
-            self.metas.len()
-        }
-
-        pub(super) fn keys_len(&self) -> usize {
-            self.keys.len()
-        }
-
-        pub(super) fn keys_budget(&self) -> usize {
-            self.keys_budget.get()
-        }
-
-        #[cfg(test)]
-        pub(super) fn set_keys_budget(&mut self, budget: TxIndexWriteBufferBudget) {
-            self.keys_budget = budget;
-        }
-
-        pub(super) fn last_meta(&self) -> Option<TxIndexHeightMeta> {
-            assert_eq!(self.metas.is_empty(), self.keys.is_empty());
-            self.metas.last().copied()
-        }
-
-        pub(super) fn metas(&self) -> &[TxIndexHeightMeta] {
-            &self.metas
-        }
-
         pub(super) fn sorted_keys(&self) -> impl ExactSizeIterator<Item = crate::txindex::TxidKey> {
-            self.keys.iter().copied()
+            self.payload.iter().copied()
         }
 
         pub(super) fn reserve_metas(&mut self, additional: usize) {
@@ -6862,7 +6837,7 @@ mod txid_buffer {
             let mut tx_count = start_tx_num;
             for &key in keys {
                 assert_eq!(key.tx_num().get(), tx_count);
-                let inserted = self.keys.insert(key);
+                let inserted = self.payload.insert(key);
                 assert!(inserted);
                 tx_count = tx_count.checked_add(1).expect("txid tx count fits in u64");
                 assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
@@ -6881,7 +6856,7 @@ mod txid_buffer {
         ) -> Result<(), ReadBlockError> {
             let low = crate::txindex::TxidKey::prefix_min(prefix);
             let high = crate::txindex::TxidKey::prefix_max(prefix);
-            for &key in self.keys.range(low..=high) {
+            for &key in self.payload.range(low..=high) {
                 assert_eq!(key.prefix(), prefix);
                 if candidates.len() >= crate::txindex::TXID_PREFIX_CANDIDATES_MAX {
                     return Err(ReadBlockError::Corrupt);
@@ -6890,36 +6865,11 @@ mod txid_buffer {
             }
             Ok(())
         }
-
-        pub(super) fn truncate_to(&mut self, keep_metas: usize, persisted_tx_count: u64) {
-            self.assert_invariants(persisted_tx_count);
-            assert!(keep_metas <= self.metas.len());
-            if keep_metas == self.metas.len() {
-                return;
-            }
-            if keep_metas == 0 {
-                self.clear();
-                return;
-            }
-            let kept =
-                truncate_tx_index_buffer_metas(&mut self.metas, keep_metas, persisted_tx_count);
-            assert!(kept.len < self.keys.len());
-            self.keys.retain(|key| key.tx_num().get() < kept.end_tx_num);
-            assert_eq!(self.keys.len(), kept.len);
-            self.assert_invariants(persisted_tx_count);
-        }
-
-        pub(super) fn clear(&mut self) {
-            self.metas = Vec::new();
-            self.keys = std::collections::BTreeSet::new();
-            assert!(self.is_empty());
-        }
     }
 }
 
 use filter_buffer::{BufferedFilter, FilterWriteBuffer};
-use txid_buffer::TxidWriteBuffer;
-use txpos_buffer::TxposWriteBuffer;
+use tx_index_buffer::{TxidWriteBuffer, TxposWriteBuffer};
 
 pub(crate) struct FilterFlushSnapshot {
     network: crate::chainparams::Network,
@@ -10738,7 +10688,7 @@ impl HeaderStore {
     #[cfg(test)]
     pub(crate) fn set_txpos_buffer_entries_budget(&mut self, budget: usize) {
         self.txpos_buffer
-            .set_entries_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
+            .set_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
     }
 
     pub(crate) fn txpos_buffer_is_empty(&self) -> bool {
@@ -10889,6 +10839,92 @@ impl HeaderStore {
         Ok(metas[slot])
     }
 
+    fn tx_index_count(&self, file: TxIndexMetaFile) -> usize {
+        match file {
+            TxIndexMetaFile::Txpos => self.txpos_count(),
+            TxIndexMetaFile::Txid => self.txid_count(),
+        }
+    }
+
+    fn plan_tx_index_append(
+        &self,
+        file: TxIndexMetaFile,
+        mut blocks: impl ExactSizeIterator<Item = TxIndexBatchBlock> + Clone,
+    ) -> TxIndexAppendPlan {
+        assert_ne!(blocks.len(), 0);
+        let current_height_count = self.tx_index_count(file) as u64;
+        let added_heights = u64::try_from(blocks.len()).expect("tx index batch fits in u64");
+        let new_height_count = current_height_count
+            .checked_add(added_heights)
+            .expect("tx index height count fits in u64");
+        assert!(new_height_count <= HEADER_COUNT_MAX);
+        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
+        if current_height_count == 0 {
+            let genesis = blocks.clone().next().expect("tx index batch is not empty");
+            assert_eq!(
+                genesis.block_hash,
+                *self.network.genesis().hash().as_byte_array()
+            );
+            assert_eq!(genesis.entry_count, 1);
+        }
+
+        let batch_entries = blocks
+            .try_fold(0usize, |total, block| total.checked_add(block.entry_count))
+            .expect("tx index batch entry count fits in usize");
+        let (buffered_entries, budget) = match file {
+            TxIndexMetaFile::Txpos => (self.txpos_buffer.payload_len(), self.txpos_buffer.budget()),
+            TxIndexMetaFile::Txid => (self.txid_buffer.payload_len(), self.txid_buffer.budget()),
+        };
+        let total_entries = buffered_entries
+            .checked_add(batch_entries)
+            .expect("total buffered tx index entries fit in usize");
+        if total_entries < budget {
+            TxIndexAppendPlan::Buffer {
+                current_height_count,
+                new_height_count,
+                batch_entries,
+            }
+        } else {
+            TxIndexAppendPlan::Flush { total_entries }
+        }
+    }
+
+    fn truncate_buffered_tx_index(
+        &mut self,
+        file: TxIndexMetaFile,
+        target_count: usize,
+    ) -> Result<BufferedTruncation, StorageError> {
+        self.ensure_healthy()?;
+        match file {
+            TxIndexMetaFile::Txpos => self.txpos_buffer.assert_invariants(self.txpos.tx_count()),
+            TxIndexMetaFile::Txid => self.txid_buffer.assert_invariants(self.txid.tx_count()),
+        }
+        let count = self.tx_index_count(file);
+        assert!(target_count <= count);
+        if target_count == count {
+            return Ok(BufferedTruncation::Done);
+        }
+        let persisted_count = match file {
+            TxIndexMetaFile::Txpos => self.persisted_txpos_count(),
+            TxIndexMetaFile::Txid => self.persisted_txid_count(),
+        };
+        if target_count < persisted_count {
+            return Ok(BufferedTruncation::BelowBuffer);
+        }
+        let keep_buffered = target_count - persisted_count;
+        match file {
+            TxIndexMetaFile::Txpos => self
+                .txpos_buffer
+                .truncate_to(keep_buffered, self.txpos.tx_count()),
+            TxIndexMetaFile::Txid => self
+                .txid_buffer
+                .truncate_to(keep_buffered, self.txid.tx_count()),
+        }
+        self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
+        assert_eq!(self.tx_index_count(file), target_count);
+        Ok(BufferedTruncation::Done)
+    }
+
     fn rewind_tx_index_meta(
         &self,
         file: TxIndexMetaFile,
@@ -11007,7 +11043,7 @@ impl HeaderStore {
         if self.txpos_buffer.is_empty() {
             return Ok(None);
         }
-        self.txpos_flush_snapshot(&[], self.txpos_buffer.positions_len())
+        self.txpos_flush_snapshot(&[], self.txpos_buffer.payload_len())
             .map(Some)
     }
 
@@ -11249,55 +11285,41 @@ impl HeaderStore {
     ) -> Result<TxposAppendPhase, StorageError> {
         self.ensure_healthy()?;
         self.txpos_buffer.assert_invariants(self.txpos.tx_count());
-        assert!(!records.is_empty());
-        let current_height_count = self.txpos_count() as u64;
-        let added_heights = u64::try_from(records.len()).expect("txpos batch fits in u64");
-        let new_height_count = current_height_count
-            .checked_add(added_heights)
-            .expect("txpos height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
-        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
-        if current_height_count == 0 {
-            assert_eq!(
-                records[0].block_hash,
-                *self.network.genesis().hash().as_byte_array()
-            );
-            assert_eq!(records[0].positions.len(), 1);
-        }
-
-        let batch_positions: usize = records
-            .iter()
-            .try_fold(0usize, |acc, record| {
-                acc.checked_add(record.positions.len())
-            })
-            .expect("txpos batch entry count fits in usize");
-        let total_buffered_positions = self
-            .txpos_buffer
-            .positions_len()
-            .checked_add(batch_positions)
-            .expect("total buffered txpos entries fit in usize");
-
-        if total_buffered_positions < self.txpos_buffer.entries_budget() {
-            let mut tx_count = self.txpos_tx_count();
-            self.txpos_buffer.reserve(records.len(), batch_positions);
-            for (record_index, record) in records.iter().enumerate() {
-                let expected_height = current_height_count
-                    .checked_add(u64::try_from(record_index).expect("record index fits in u64"))
-                    .expect("txpos block height fits in u64");
-                tx_count = self
-                    .txpos_buffer
-                    .push_block(record, expected_height, tx_count);
+        let plan = self.plan_tx_index_append(
+            TxIndexMetaFile::Txpos,
+            records.iter().map(|record| TxIndexBatchBlock {
+                block_hash: record.block_hash,
+                entry_count: record.positions.len(),
+            }),
+        );
+        match plan {
+            TxIndexAppendPlan::Buffer {
+                current_height_count,
+                new_height_count,
+                batch_entries,
+            } => {
+                let mut tx_count = self.txpos_tx_count();
+                self.txpos_buffer.reserve(records.len(), batch_entries);
+                for (record_index, record) in records.iter().enumerate() {
+                    let expected_height = current_height_count
+                        .checked_add(u64::try_from(record_index).expect("record index fits in u64"))
+                        .expect("txpos block height fits in u64");
+                    tx_count = self
+                        .txpos_buffer
+                        .push_block(record, expected_height, tx_count);
+                }
+                self.txpos_buffer.assert_invariants(self.txpos.tx_count());
+                assert!(self.txpos_buffer.payload_len() < self.txpos_buffer.budget());
+                let expected_count =
+                    usize::try_from(new_height_count).expect("txpos height count fits in usize");
+                assert_eq!(self.txpos_count(), expected_count);
+                Ok(TxposAppendPhase::Buffered)
             }
-            self.txpos_buffer.assert_invariants(self.txpos.tx_count());
-            assert!(self.txpos_buffer.positions_len() < self.txpos_buffer.entries_budget());
-            let expected_count =
-                usize::try_from(new_height_count).expect("txpos height count fits in usize");
-            assert_eq!(self.txpos_count(), expected_count);
-            return Ok(TxposAppendPhase::Buffered);
+            TxIndexAppendPlan::Flush { total_entries } => {
+                let snapshot = self.txpos_flush_snapshot(records, total_entries)?;
+                Ok(TxposAppendPhase::NeedsFlush(Box::new(snapshot)))
+            }
         }
-
-        let snapshot = self.txpos_flush_snapshot(records, total_buffered_positions)?;
-        Ok(TxposAppendPhase::NeedsFlush(Box::new(snapshot)))
     }
 
     #[cfg(test)]
@@ -11315,20 +11337,9 @@ impl HeaderStore {
     }
 
     pub(crate) fn truncate_txpos_to(&mut self, target_count: usize) -> Result<(), StorageError> {
-        self.ensure_healthy()?;
-        self.txpos_buffer.assert_invariants(self.txpos.tx_count());
-        assert!(target_count <= self.txpos_count());
-        if target_count == self.txpos_count() {
-            return Ok(());
-        }
-        let persisted_count = self.persisted_txpos_count();
-        if target_count >= persisted_count {
-            let keep_buffered = target_count - persisted_count;
-            self.txpos_buffer
-                .truncate_to(keep_buffered, self.txpos.tx_count());
-            self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
-            assert_eq!(self.txpos_count(), target_count);
-            return Ok(());
+        match self.truncate_buffered_tx_index(TxIndexMetaFile::Txpos, target_count)? {
+            BufferedTruncation::Done => return Ok(()),
+            BufferedTruncation::BelowBuffer => {}
         }
         let next_sequence = self.sequence.next()?;
         let old_txpos = self.txpos;
@@ -11631,7 +11642,7 @@ impl HeaderStore {
     #[cfg(test)]
     pub(crate) fn set_txid_buffer_keys_budget(&mut self, budget: usize) {
         self.txid_buffer
-            .set_keys_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
+            .set_budget(tx_index_buffer::TxIndexWriteBufferBudget::new(budget));
     }
 
     pub(crate) fn txid_buffer_is_empty(&self) -> bool {
@@ -11770,7 +11781,7 @@ impl HeaderStore {
         if self.txid_buffer.is_empty() {
             return Ok(None);
         }
-        self.txid_flush_snapshot(&[], self.txid_buffer.keys_len())
+        self.txid_flush_snapshot(&[], self.txid_buffer.payload_len())
             .map(Some)
     }
 
@@ -11940,50 +11951,36 @@ impl HeaderStore {
             self.txid_lsm.is_some(),
             matches!(self.txid, TxidCursor::Populated(_))
         );
-        assert!(!records.is_empty());
-        let current_height_count = self.txid_count() as u64;
-        let added_heights = u64::try_from(records.len()).expect("txid batch fits in u64");
-        let new_height_count = current_height_count
-            .checked_add(added_heights)
-            .expect("txid height count fits in u64");
-        assert!(new_height_count <= HEADER_COUNT_MAX);
-        assert!(new_height_count <= (self.staged_blocks_height() as u64) + 1);
-        if current_height_count == 0 {
-            assert_eq!(
-                records[0].block_hash,
-                *self.network.genesis().hash().as_byte_array()
-            );
-            assert_eq!(records[0].keys.len(), 1);
-        }
-
-        let batch_keys: usize = records
-            .iter()
-            .try_fold(0usize, |acc, record| acc.checked_add(record.keys.len()))
-            .expect("txid batch key count fits in usize");
-        let total_buffered_keys = self
-            .txid_buffer
-            .keys_len()
-            .checked_add(batch_keys)
-            .expect("total buffered txid keys fit in usize");
-
-        if total_buffered_keys < self.txid_buffer.keys_budget() {
-            let mut tx_count = self.txid_tx_count();
-            self.txid_buffer.reserve_metas(records.len());
-            for record in records {
-                tx_count = self
-                    .txid_buffer
-                    .push_block(record.block_hash, record.keys, tx_count);
+        let plan = self.plan_tx_index_append(
+            TxIndexMetaFile::Txid,
+            records.iter().map(|record| TxIndexBatchBlock {
+                block_hash: record.block_hash,
+                entry_count: record.keys.len(),
+            }),
+        );
+        match plan {
+            TxIndexAppendPlan::Buffer {
+                new_height_count, ..
+            } => {
+                let mut tx_count = self.txid_tx_count();
+                self.txid_buffer.reserve_metas(records.len());
+                for record in records {
+                    tx_count =
+                        self.txid_buffer
+                            .push_block(record.block_hash, record.keys, tx_count);
+                }
+                self.txid_buffer.assert_invariants(self.txid.tx_count());
+                assert!(self.txid_buffer.payload_len() < self.txid_buffer.budget());
+                let expected_count =
+                    usize::try_from(new_height_count).expect("txid height count fits in usize");
+                assert_eq!(self.txid_count(), expected_count);
+                Ok(TxidAppendPhase::Buffered)
             }
-            self.txid_buffer.assert_invariants(self.txid.tx_count());
-            assert!(self.txid_buffer.keys_len() < self.txid_buffer.keys_budget());
-            let expected_count =
-                usize::try_from(new_height_count).expect("txid height count fits in usize");
-            assert_eq!(self.txid_count(), expected_count);
-            return Ok(TxidAppendPhase::Buffered);
+            TxIndexAppendPlan::Flush { total_entries } => {
+                let snapshot = self.txid_flush_snapshot(records, total_entries)?;
+                Ok(TxidAppendPhase::NeedsFlush(Box::new(snapshot)))
+            }
         }
-
-        let snapshot = self.txid_flush_snapshot(records, total_buffered_keys)?;
-        Ok(TxidAppendPhase::NeedsFlush(Box::new(snapshot)))
     }
 
     #[cfg(test)]
@@ -12001,22 +11998,10 @@ impl HeaderStore {
     }
 
     pub(crate) fn truncate_txid_to(&mut self, target_count: usize) -> Result<(), StorageError> {
-        self.ensure_healthy()?;
-        self.txid_buffer.assert_invariants(self.txid.tx_count());
-        assert!(target_count <= self.txid_count());
-        if target_count == self.txid_count() {
-            return Ok(());
+        match self.truncate_buffered_tx_index(TxIndexMetaFile::Txid, target_count)? {
+            BufferedTruncation::Done => return Ok(()),
+            BufferedTruncation::BelowBuffer => {}
         }
-        let persisted_count = self.persisted_txid_count();
-        if target_count >= persisted_count {
-            let keep_buffered = target_count - persisted_count;
-            self.txid_buffer
-                .truncate_to(keep_buffered, self.txid.tx_count());
-            self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
-            assert_eq!(self.txid_count(), target_count);
-            return Ok(());
-        }
-
         let next_sequence = self.sequence.next()?;
         let old_meta_full_sectors = self.txid.meta_full_sectors();
 
