@@ -14397,7 +14397,8 @@ pub(crate) mod fuzz {
         crate::chainparams::Network::Mainnet
         | crate::chainparams::Network::Testnet4
         | crate::chainparams::Network::Signet
-        | crate::chainparams::Network::Regtest => {}
+        | crate::chainparams::Network::Regtest
+        | crate::chainparams::Network::CustomSignet(_) => {}
     };
 
     fn u32_to_usize(value: u32) -> usize {
@@ -15299,6 +15300,23 @@ mod tests {
                 found: network.magic(),
             }
         );
+
+        let signet = crate::chainparams::Network::Signet;
+        let custom_signet = crate::fixtures::mutinynet();
+        for (written, read) in [(signet, custom_signet), (custom_signet, signet)] {
+            let (store, _, shared) =
+                open_sim(super::test_support::SimDisk::new(), written).unwrap();
+            drop(store);
+            let disk = shared.disk().reboot();
+            assert!(open_sim(disk.clone(), written).is_ok());
+            assert_eq!(
+                open_sim(disk, read).unwrap_err(),
+                super::OpenError::WrongNetwork {
+                    expected: read,
+                    found: written.magic(),
+                }
+            );
+        }
 
         let mut misdirected_sb = clean.clone();
         misdirected_sb.copy_sector(super::FileId::Superblock, 0, super::SUPERBLOCK_COPY_SECTORS);

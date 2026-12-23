@@ -521,4 +521,16 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_custom_signet_does_not_read_the_anchors_of_signet() {
+        let custom = crate::fixtures::mutinynet();
+        let signet = crate::chainparams::Network::Signet;
+        let addresses = [v4(1, 38333)];
+        let written = super::encode(custom, &addresses);
+        assert_eq!(written[8..12], [0xa5, 0xdf, 0x2d, 0xcb]);
+        assert_eq!(super::decode(custom, &written), Ok(peers(&addresses)));
+        assert!(super::decode(signet, &written).is_err());
+        assert!(super::decode(custom, &super::encode(signet, &addresses)).is_err());
+    }
 }

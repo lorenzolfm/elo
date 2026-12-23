@@ -51,6 +51,7 @@ mod script;
 pub mod script_pool;
 pub mod seeds;
 mod serialize;
+mod signet;
 #[cfg(any(test, fuzzing))]
 mod sim;
 mod storage;

@@ -4123,6 +4123,9 @@ pub(crate) mod fuzz {
             crate::chainparams::Network::Signet => {
                 (crate::pow::chain_work_min(network), 0xb46_3ea0_a4b8)
             }
+            crate::chainparams::Network::CustomSignet(_) => {
+                unreachable!("scripts choose built-in networks")
+            }
             crate::chainparams::Network::Regtest => {
                 let step_count = byte / 4;
                 let Some(header_work) = crate::pow::work(SCRIPT_HEADER_BITS, network) else {
@@ -5840,7 +5843,8 @@ pub(crate) mod fuzz {
                 crate::chainparams::Network::Mainnet | crate::chainparams::Network::Testnet4 => {
                     0x1_0001_0001
                 }
-                crate::chainparams::Network::Signet => 0x49_d414,
+                crate::chainparams::Network::Signet
+                | crate::chainparams::Network::CustomSignet(_) => 0x49_d414,
                 crate::chainparams::Network::Regtest => 2,
             };
             const { assert!(usize::BITS <= 64) };

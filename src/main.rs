@@ -89,6 +89,14 @@ Options:
       Connect only to the specified peer as IPv4, [IPv6], or hostname with optional :port.
       Repeatable up to 8 times. Disables automatic outbound connections, seeds, and anchors.
       Mutually exclusive with --peer.
+  --signetchallenge <hex>
+      Block challenge script of a custom signet, as hex. Signet only.
+      A custom challenge changes the P2P magic, turns off the built-in seeds, and
+      moves <path>/signet/ to <path>/signet_<magic>/. Default: the global signet.
+  --signetseednode <host[:port]>
+      Seed for signet as a public IPv4, [IPv6], .onion address, or hostname with
+      optional :port. Repeatable up to 8 times. Replaces the built-in DNS seeds.
+      Signet only. Use --peer for a node on a private address.
   -h, --help
       Print this help message and exit.
   -V, --version
@@ -104,14 +112,16 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
 metrics, rpc, rpc-cookie, v1, script-threads, asmap, no-asmap, proxy, onion,
-onlynet, peer, connect). Set no-asmap = false to restore the embedded ASMap
-(the TOML equivalent of --embedded-asmap). Use a single-line or multi-line
-string array for onlynet (non-empty, distinct ipv4, ipv6, or onion values) and
-for peer or connect (up to 8 targets per section). An empty peer array clears
-inherited targets; on regtest, elo then runs standalone. A connect array must
-have at least one target. CLI flags override the active network section, then
-global settings, then built-in defaults. Each onlynet, peer, or connect setting
-replaces the inherited list.
+onlynet, peer, connect, signetchallenge, signetseednode). Set no-asmap = false
+to restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Use a
+single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
+ipv6, or onion values) and for peer or connect (up to 8 targets per section).
+An empty peer array clears inherited targets; on regtest, elo then runs
+standalone. A connect array must have at least one target. signetchallenge and
+signetseednode (a non-empty string array) go under [signet], or at top level
+when the network is signet. CLI flags override the active network section, then
+global settings, then built-in defaults. Each onlynet, peer, connect, or
+signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -194,6 +204,7 @@ struct ConfigFile {
 #[derive(Debug, PartialEq, Eq)]
 struct Options {
     network: elo::chainparams::Network,
+    signet_seed_nodes: Vec<elo::net::SeedNode>,
     peers: elo::node::PeerMode,
     transport: elo::net::Transport,
     storage: Option<StorageOptions>,
@@ -426,7 +437,9 @@ async fn run_opened(
             .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?,
         None => Default::default(),
     };
-    let no_bootstrap_peers = needs_onion_bootstrap_warning(
+    let bootstrap_warning = bootstrap_warning(
+        options.network,
+        &options.signet_seed_nodes,
         &options.peers,
         options.proxy,
         &anchors,
@@ -458,8 +471,8 @@ async fn run_opened(
         ))
         .map_err(RunFailure::Stdout)?;
     }
-    if no_bootstrap_peers {
-        log(&elo::logging::Event::Bootstrap).map_err(RunFailure::Stdout)?;
+    if let Some(warning) = bootstrap_warning {
+        log(&elo::logging::Event::Bootstrap(warning)).map_err(RunFailure::Stdout)?;
     }
     let rpc_peers: std::rc::Rc<elo::node::RpcPeers> =
         std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::new()));
@@ -568,7 +581,8 @@ async fn run_opened(
         addrman_dir,
     )
     .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
-    .with_submissions(submissions);
+    .with_submissions(submissions)
+    .with_signet_seed_nodes(options.signet_seed_nodes.clone());
     let done = beside(
         serve,
         either(
@@ -852,6 +866,11 @@ enum ParseError {
     RpcCookieRequiresRpc,
     RequiresDatadir(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
+    SignetOnly(&'static str),
+    InvalidSignetChallenge(elo::chainparams::SignetChallengeError),
+    InvalidSeedNode(String),
+    TooManySeedNodes,
+    SeedNodeNeedsDns(String),
     Config(elo::config::ConfigError),
     ConfigIo {
         path: std::path::PathBuf,
@@ -938,6 +957,23 @@ impl std::fmt::Display for ParseError {
                     path.display()
                 )
             }
+            ParseError::SignetOnly(flag) => write!(f, "'{flag}' applies only to signet"),
+            ParseError::InvalidSignetChallenge(error) => {
+                write!(f, "invalid script for '--signetchallenge': {error}")
+            }
+            ParseError::InvalidSeedNode(value) => write!(
+                f,
+                "invalid seed node '{value}' for '--signetseednode' (expected a public IPv4, [IPv6], .onion address, or hostname with optional :port)"
+            ),
+            ParseError::TooManySeedNodes => write!(
+                f,
+                "too many '--signetseednode' arguments (maximum {})",
+                elo::seeds::SIGNET_SEED_NODES_MAX
+            ),
+            ParseError::SeedNodeNeedsDns(value) => write!(
+                f,
+                "seed node '{value}' for '--signetseednode' needs a DNS lookup, which '--proxy' and '--onlynet onion' disable"
+            ),
             ParseError::Config(error) => write!(f, "{error}"),
             ParseError::ConfigIo { path, message } => {
                 write!(f, "config: {}: {message}", path.display())
@@ -954,19 +990,57 @@ fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Even
     }
 }
 
-fn needs_onion_bootstrap_warning(
+fn bootstrap_warning(
+    network: elo::chainparams::Network,
+    seeds: &[elo::net::SeedNode],
     peers: &elo::node::PeerMode,
     proxy: elo::net::ProxyConfig,
     anchors: &[elo::net::PeerAddress],
     reachable_addrs: usize,
-) -> bool {
-    peers.is_automatic()
-        && !proxy.onlynet.allows_clearnet()
-        && peers.targets().is_empty()
-        && !anchors
+) -> Option<elo::logging::BootstrapWarning> {
+    let has_first_peer = !peers.targets().is_empty()
+        || !seeds.is_empty()
+        || anchors
             .iter()
             .any(|anchor| proxy.allows_net_addr(anchor.net_addr()))
-        && reachable_addrs == 0
+        || reachable_addrs > 0;
+    if !peers.is_automatic() || has_first_peer {
+        None
+    } else if !proxy.onlynet.allows_clearnet() {
+        Some(elo::logging::BootstrapWarning::Onion)
+    } else if matches!(network, elo::chainparams::Network::CustomSignet(_)) {
+        Some(elo::logging::BootstrapWarning::CustomSignet)
+    } else {
+        None
+    }
+}
+
+fn validate_seed_proxy_compatibility(
+    seeds: &[elo::net::SeedNode],
+    proxy: elo::net::ProxyConfig,
+    source: OptionSource,
+    onlynet_source: OptionSource,
+) -> Result<(), ParseError> {
+    if let Some(seed) = seeds
+        .iter()
+        .find(|seed| seed.needs_dns() && !proxy.allows_dns_seeds())
+    {
+        return Err(source.error(
+            ParseError::SeedNodeNeedsDns(seed.to_string()),
+            elo::config::ConfigErrorKind::SeedNodeNeedsDns(seed.to_string()),
+        ));
+    }
+    let targets: Vec<_> = seeds
+        .iter()
+        .filter_map(elo::net::SeedNode::peer_target)
+        .collect();
+    validate_targets_proxy_compatibility(
+        ("--signetseednode", "signetseednode"),
+        &targets,
+        proxy,
+        source,
+        onlynet_source,
+    )
 }
 
 fn validate_peer_proxy_compatibility(
@@ -975,14 +1049,24 @@ fn validate_peer_proxy_compatibility(
     source: OptionSource,
     onlynet_source: OptionSource,
 ) -> Result<(), ParseError> {
-    use elo::config::ConfigErrorKind;
-
-    let (flag, key) = if peers.is_connect_only() {
+    let names = if peers.is_connect_only() {
         ("--connect", "connect")
     } else {
         ("--peer", "peer")
     };
-    for target in peers.targets() {
+    validate_targets_proxy_compatibility(names, peers.targets(), proxy, source, onlynet_source)
+}
+
+fn validate_targets_proxy_compatibility(
+    (flag, key): (&'static str, &'static str),
+    targets: &[elo::node::PeerTarget],
+    proxy: elo::net::ProxyConfig,
+    source: OptionSource,
+    onlynet_source: OptionSource,
+) -> Result<(), ParseError> {
+    use elo::config::ConfigErrorKind;
+
+    for target in targets {
         let (allowed, is_onion) = match target {
             elo::node::PeerTarget::Address(address) => {
                 let addr = address.net_addr();
@@ -1153,6 +1237,34 @@ fn parse_script_threads(
     elo::script_pool::ScriptThreads::new(count).ok_or_else(invalid)
 }
 
+fn parse_signet_challenge(
+    value: &std::ffi::OsStr,
+) -> Result<elo::chainparams::SignetConfig, ParseError> {
+    value
+        .to_str()
+        .ok_or(elo::chainparams::SignetChallengeError::Hex)
+        .and_then(elo::chainparams::SignetConfig::from_hex)
+        .map_err(ParseError::InvalidSignetChallenge)
+}
+
+fn parse_signet_seed_node(
+    value: &std::ffi::OsStr,
+    seeds: &mut Vec<elo::net::SeedNode>,
+) -> Result<(), ParseError> {
+    let text = value.to_string_lossy().into_owned();
+    let Some(seed) = value.to_str().and_then(elo::config::signet_seed_node) else {
+        return Err(ParseError::InvalidSeedNode(text));
+    };
+    if seeds.contains(&seed) {
+        return Err(ParseError::DuplicatePeer {
+            flag: "--signetseednode",
+            value: text,
+        });
+    }
+    seeds.push(seed);
+    Ok(())
+}
+
 enum ConfOption {
     File(std::path::PathBuf),
     Disabled,
@@ -1248,6 +1360,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut onion = None;
     let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
+    let mut signet_challenge = None;
+    let mut signet_seed_nodes: Option<Vec<elo::net::SeedNode>> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
     let mut index = 0;
@@ -1507,6 +1621,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
+                    b"--signetchallenge" => {
+                        if signet_challenge.is_some() {
+                            return Err(ParseError::DuplicateFlag("--signetchallenge"));
+                        }
+                        let value = take_value("--signetchallenge", inline, args, &mut index)?;
+                        signet_challenge = Some(parse_signet_challenge(value)?);
+                    }
+                    b"--signetseednode" => {
+                        let value = take_value("--signetseednode", inline, args, &mut index)?;
+                        let seeds = signet_seed_nodes.get_or_insert_default();
+                        if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
+                            return Err(ParseError::TooManySeedNodes);
+                        }
+                        parse_signet_seed_node(value, seeds)?;
+                    }
                     _ => {
                         return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
                     }
@@ -1564,6 +1693,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
+    let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
+    let mut signet_seed_nodes = signet_seed_nodes.map(|seeds| (seeds, OptionSource::Cli));
     let mut config_peers = None;
     if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
@@ -1614,7 +1745,32 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         config_peers = section.peers.map(|entry| (config, entry));
+        signet_challenge = signet_challenge.or_else(|| {
+            section
+                .signet
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        signet_seed_nodes = signet_seed_nodes.or_else(|| {
+            section
+                .signet_seed_nodes
+                .map(|entry| (entry.value, source(entry.line)))
+        });
     }
+    if network != elo::chainparams::Network::Signet {
+        if let Some((_, source)) = signet_challenge {
+            return Err(source.error(
+                ParseError::SignetOnly("--signetchallenge"),
+                ConfigErrorKind::SignetOnly("signetchallenge"),
+            ));
+        }
+        if let Some((_, source)) = signet_seed_nodes {
+            return Err(source.error(
+                ParseError::SignetOnly("--signetseednode"),
+                ConfigErrorKind::SignetOnly("signetseednode"),
+            ));
+        }
+    }
+    let network = signet_challenge.map_or(network, |(signet, _)| signet.into_network());
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
@@ -1724,6 +1880,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         onlynet,
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
+    let signet_seed_nodes = match signet_seed_nodes {
+        Some((seeds, source)) => {
+            if peers.is_automatic() {
+                validate_seed_proxy_compatibility(&seeds, proxy_config, source, onlynet_source)?;
+            }
+            seeds
+        }
+        None => Vec::new(),
+    };
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.error(
             ParseError::NoReachableNetwork,
@@ -1741,6 +1906,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let asmap = asmap.unwrap_or(AsmapOption::Embedded);
     Ok(CliAction::Run(Box::new(Options {
         network,
+        signet_seed_nodes,
         peers,
         transport,
         storage,
@@ -3498,54 +3664,89 @@ mod tests {
         let v4_anchor =
             elo::net::PeerAddress::new(std::net::SocketAddr::from(([198, 51, 100, 1], 8333)))
                 .unwrap();
-        assert!(super::needs_onion_bootstrap_warning(
-            &auto_empty,
-            onion_proxy,
-            &[],
-            0
-        ));
-        assert!(super::needs_onion_bootstrap_warning(
-            &auto_empty,
-            onion_proxy,
-            &[v4_anchor],
-            0
-        ));
-        assert!(!super::needs_onion_bootstrap_warning(
-            &auto_empty,
-            onion_proxy,
-            &[tor_anchor],
-            0
-        ));
-        assert!(!super::needs_onion_bootstrap_warning(
-            &auto_empty,
-            onion_proxy,
-            &[],
-            1
-        ));
-        assert!(!super::needs_onion_bootstrap_warning(
-            &auto_empty,
-            elo::net::ProxyConfig::default(),
-            &[],
-            0
-        ));
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_empty,
+                onion_proxy,
+                &[],
+                0
+            ),
+            Some(elo::logging::BootstrapWarning::Onion)
+        );
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_empty,
+                onion_proxy,
+                &[v4_anchor],
+                0
+            ),
+            Some(elo::logging::BootstrapWarning::Onion)
+        );
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_empty,
+                onion_proxy,
+                &[tor_anchor],
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_empty,
+                onion_proxy,
+                &[],
+                1
+            ),
+            None
+        );
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_empty,
+                elo::net::ProxyConfig::default(),
+                &[],
+                0
+            ),
+            None
+        );
         let auto_with_manual = elo::node::PeerMode::Automatic {
             manual_peers: vec![elo::node::PeerTarget::Address(tor_anchor)],
         };
-        assert!(!super::needs_onion_bootstrap_warning(
-            &auto_with_manual,
-            onion_proxy,
-            &[],
-            0
-        ));
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &auto_with_manual,
+                onion_proxy,
+                &[],
+                0
+            ),
+            None
+        );
         let connect_only = elo::node::PeerMode::ConnectOnly {
             peers: vec![elo::node::PeerTarget::Address(tor_anchor)],
         };
-        assert!(!super::needs_onion_bootstrap_warning(
-            &connect_only,
-            onion_proxy,
-            &[],
-            0
-        ));
+        assert_eq!(
+            super::bootstrap_warning(
+                elo::chainparams::Network::Mainnet,
+                &[],
+                &connect_only,
+                onion_proxy,
+                &[],
+                0
+            ),
+            None
+        );
     }
 
     #[test]
@@ -4678,5 +4879,209 @@ peer = [
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const CUSTOM_CHALLENGE: &str =
+        "512102f7561d208dd9ae99bf497273e16f389bdbd6c4742ddb8e6b216e64fa2928ad8f51ae";
+    const DEFAULT_CHALLENGE: &str = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae";
+
+    #[test]
+    fn signet_flags_select_the_network_seeds_and_directories() {
+        let options = parse_options(&[
+            "signet",
+            "--datadir",
+            "/tmp/elo-custom",
+            "--rpc",
+            "38332",
+            "--signetchallenge",
+            CUSTOM_CHALLENGE,
+            "--signetseednode=45.79.52.207",
+            "--signetseednode",
+            "seed.example.org:39000",
+        ])
+        .unwrap();
+        assert_eq!(options.network.dir_name(), "signet_a5df2dcb");
+        let directory = std::path::Path::new("/tmp/elo-custom/signet_a5df2dcb");
+        assert_eq!(
+            options.rpc.as_ref().unwrap().cookie,
+            directory.join(".cookie")
+        );
+        assert_eq!(super::addrman_dir(&options).as_deref(), Some(directory));
+        assert_eq!(super::anchors_dir(&options).as_deref(), Some(directory));
+        let seeds: Vec<String> = options
+            .signet_seed_nodes
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(seeds, ["45.79.52.207:38333", "seed.example.org:39000"]);
+
+        let default = parse_options(&["signet", "--signetchallenge", DEFAULT_CHALLENGE]).unwrap();
+        assert_eq!(default.network, elo::chainparams::Network::Signet);
+        assert_eq!(default, parse_options(&["signet"]).unwrap());
+    }
+
+    #[test]
+    fn signet_flags_with_bad_values_or_another_network_are_usage_errors() {
+        use elo::chainparams::SignetChallengeError;
+
+        for network in ["mainnet", "testnet4", "regtest"] {
+            for (flag, value) in [
+                ("--signetchallenge", CUSTOM_CHALLENGE),
+                ("--signetseednode", "45.79.52.207"),
+            ] {
+                let error = parse_result(&[network, flag, value]).unwrap_err();
+                assert_eq!(error, super::ParseError::SignetOnly(flag));
+                assert_eq!(
+                    error.to_string(),
+                    format!("'{flag}' applies only to signet")
+                );
+            }
+        }
+        for (args, error) in [
+            (
+                &["--signetchallenge", "xx"][..],
+                super::ParseError::InvalidSignetChallenge(SignetChallengeError::Hex),
+            ),
+            (
+                &["--signetchallenge="],
+                super::ParseError::InvalidSignetChallenge(SignetChallengeError::Empty),
+            ),
+            (
+                &["--signetchallenge", "51", "--signetchallenge", "51"],
+                super::ParseError::DuplicateFlag("--signetchallenge"),
+            ),
+            (
+                &["--signetseednode", "10.0.0.1"],
+                super::ParseError::InvalidSeedNode("10.0.0.1".to_owned()),
+            ),
+            (
+                &[
+                    "--signetseednode",
+                    "45.79.52.207",
+                    "--signetseednode",
+                    "45.79.52.207:38333",
+                ],
+                super::ParseError::DuplicatePeer {
+                    flag: "--signetseednode",
+                    value: "45.79.52.207:38333".to_owned(),
+                },
+            ),
+            (
+                &[
+                    "--signetseednode",
+                    "seed.example.org",
+                    "--proxy",
+                    "127.0.0.1:9050",
+                ],
+                super::ParseError::SeedNodeNeedsDns("seed.example.org:38333".to_owned()),
+            ),
+            (
+                &["--signetseednode", "45.79.52.207", "--onlynet", "ipv6"],
+                super::ParseError::PeerNetworkDisabled {
+                    flag: "--signetseednode",
+                    peer: "45.79.52.207:38333".to_owned(),
+                    onlynet: "--onlynet",
+                },
+            ),
+        ] {
+            let args = [&["signet"], args].concat();
+            assert_eq!(parse_result(&args), Err(error), "{args:?}");
+        }
+        let with_address = [
+            "signet",
+            "--signetseednode",
+            "45.79.52.207",
+            "--proxy",
+            "127.0.0.1:9050",
+        ];
+        assert!(parse_options(&with_address).is_ok());
+        let unused = [
+            "signet",
+            "--signetseednode",
+            "seed.example.org",
+            "--proxy",
+            "127.0.0.1:9050",
+            "--connect",
+            "127.0.0.1",
+        ];
+        assert!(parse_options(&unused).is_ok());
+
+        let eight: Vec<String> = (1..=8)
+            .map(|n| format!("--signetseednode=45.79.52.{n}"))
+            .collect();
+        let mut args: Vec<&str> = eight.iter().map(String::as_str).collect();
+        args.push("signet");
+        assert_eq!(parse_options(&args).unwrap().signet_seed_nodes.len(), 8);
+        args.push("--signetseednode=45.79.52.9");
+        assert_eq!(
+            parse_result(&args),
+            Err(super::ParseError::TooManySeedNodes)
+        );
+    }
+
+    #[test]
+    fn signet_config_yields_to_flags_and_fails_on_another_network() {
+        let dir = temp_dir("signet-config");
+        let path = dir.join("elo.toml");
+        std::fs::write(
+            &path,
+            format!("signetchallenge = '{CUSTOM_CHALLENGE}'\nsignetseednode = ['45.79.52.207']\n"),
+        )
+        .unwrap();
+        let conf = path.to_str().unwrap();
+        let from_config = parse_options(&["--conf", conf, "signet"]).unwrap();
+        assert_eq!(from_config.network.dir_name(), "signet_a5df2dcb");
+        assert_eq!(from_config.signet_seed_nodes.len(), 1);
+        let from_flags = parse_options(&[
+            "--conf",
+            conf,
+            "signet",
+            "--signetchallenge",
+            DEFAULT_CHALLENGE,
+            "--signetseednode",
+            "45.79.52.208",
+        ])
+        .unwrap();
+        assert_eq!(from_flags.network, elo::chainparams::Network::Signet);
+        assert_eq!(
+            from_flags.signet_seed_nodes[0].to_string(),
+            "45.79.52.208:38333"
+        );
+        for (network, args) in [("mainnet", &[][..]), ("regtest", &["--peer", "127.0.0.1"])] {
+            let args = [&["--conf", conf, network], args].concat();
+            assert_eq!(
+                parse_result(&args),
+                Err(super::ParseError::Config(elo::config::ConfigError {
+                    path: path.clone(),
+                    line: Some(1),
+                    kind: elo::config::ConfigErrorKind::SignetOnly("signetchallenge"),
+                }))
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_custom_signet_without_a_first_peer_gives_a_bootstrap_warning() {
+        let warning = |args: &[&str]| {
+            let options =
+                parse_options(&[&["signet", "--signetchallenge", CUSTOM_CHALLENGE], args].concat())
+                    .unwrap();
+            super::bootstrap_warning(
+                options.network,
+                &options.signet_seed_nodes,
+                &options.peers,
+                options.proxy,
+                &[],
+                0,
+            )
+        };
+        assert_eq!(
+            warning(&[]),
+            Some(elo::logging::BootstrapWarning::CustomSignet)
+        );
+        assert_eq!(warning(&["--signetseednode", "45.79.52.207"]), None);
+        assert_eq!(warning(&["--peer", "127.0.0.1"]), None);
+        assert_eq!(warning(&["--connect", "127.0.0.1"]), None);
     }
 }

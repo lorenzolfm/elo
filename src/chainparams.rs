@@ -4,9 +4,105 @@ pub enum Network {
     Testnet4,
     Signet,
     Regtest,
+    CustomSignet(&'static SignetConfig),
 }
 
 pub(crate) const MAGIC_SIZE: usize = 4;
+
+const MAGIC_SIGNET: [u8; MAGIC_SIZE] = [0x0a, 0x03, 0xcf, 0x40];
+
+pub(crate) const SIGNET_CHALLENGE_DEFAULT: [u8; 71] = [
+    0x51, 0x21, 0x03, 0xad, 0x5e, 0x0e, 0xda, 0xd1, 0x8c, 0xb1, 0xf0, 0xfc, 0x0d, 0x28, 0xa3, 0xd4,
+    0xf1, 0xf3, 0xe4, 0x45, 0x64, 0x03, 0x37, 0x48, 0x9a, 0xbb, 0x10, 0x40, 0x4f, 0x2d, 0x1e, 0x08,
+    0x6b, 0xe4, 0x30, 0x21, 0x03, 0x59, 0xef, 0x50, 0x21, 0x96, 0x4f, 0xe2, 0x2d, 0x6f, 0x8e, 0x05,
+    0xb2, 0x46, 0x3c, 0x95, 0x40, 0xce, 0x96, 0x88, 0x3f, 0xe3, 0xb2, 0x78, 0x76, 0x0f, 0x04, 0x8f,
+    0x51, 0x89, 0xf2, 0xe6, 0xc4, 0x52, 0xae,
+];
+
+const _: () = assert!(SIGNET_CHALLENGE_DEFAULT.len() <= crate::script::SCRIPT_SIZE_MAX);
+
+pub const SIGNET_CHALLENGE_SIZE_MAX: usize = crate::script::SCRIPT_SIZE_MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignetChallengeError {
+    Hex,
+    Empty,
+    TooLong,
+    Unspendable,
+}
+
+impl std::fmt::Display for SignetChallengeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SignetChallengeError::Hex => write!(f, "expected an even number of hex digits"),
+            SignetChallengeError::Empty => write!(f, "the script is empty"),
+            SignetChallengeError::TooLong => write!(
+                f,
+                "the script is longer than {SIGNET_CHALLENGE_SIZE_MAX} bytes"
+            ),
+            SignetChallengeError::Unspendable => {
+                write!(
+                    f,
+                    "the script starts with OP_RETURN, so no block can solve it"
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignetConfig {
+    challenge: crate::transaction::SpendableScript,
+    magic: [u8; MAGIC_SIZE],
+    dir_name: String,
+}
+
+impl SignetConfig {
+    pub fn from_hex(text: &str) -> Result<SignetConfig, SignetChallengeError> {
+        if text.is_empty() {
+            return Err(SignetChallengeError::Empty);
+        }
+        if text.len() > 2 * SIGNET_CHALLENGE_SIZE_MAX {
+            return Err(SignetChallengeError::TooLong);
+        }
+        let challenge = crate::rpc::hex_bytes(text).ok_or(SignetChallengeError::Hex)?;
+        assert!(!challenge.is_empty());
+        assert!(challenge.len() <= SIGNET_CHALLENGE_SIZE_MAX);
+        let magic = signet_magic(&challenge);
+        let challenge = crate::transaction::SpendableScript::new(challenge)
+            .map_err(|_| SignetChallengeError::Unspendable)?;
+        let dir_name = format!("signet_{:08x}", u32::from_be_bytes(magic));
+        Ok(SignetConfig {
+            challenge,
+            magic,
+            dir_name,
+        })
+    }
+
+    pub(crate) fn challenge(&self) -> &crate::transaction::SpendableScript {
+        &self.challenge
+    }
+
+    fn is_custom(&self) -> bool {
+        self.challenge.as_slice() != SIGNET_CHALLENGE_DEFAULT
+    }
+
+    pub fn into_network(self) -> Network {
+        if self.is_custom() {
+            Network::CustomSignet(Box::leak(Box::new(self)))
+        } else {
+            assert_eq!(self.magic, MAGIC_SIGNET);
+            Network::Signet
+        }
+    }
+}
+
+fn signet_magic(challenge: &[u8]) -> [u8; MAGIC_SIZE] {
+    let mut serialized = Vec::new();
+    crate::serialize::write_string(&mut serialized, challenge);
+    let [b0, b1, b2, b3, ..] = bitcoin_hashes::sha256d::Hash::hash(&serialized).to_byte_array();
+    [b0, b1, b2, b3]
+}
 
 const GENESIS_MERKLE_ROOT: [u8; 32] = [
     0x3b, 0xa3, 0xed, 0xfd, 0x7a, 0x7b, 0x12, 0xb2, 0x7a, 0xc7, 0x2c, 0x3e, 0x67, 0x76, 0x8f, 0x61,
@@ -99,6 +195,12 @@ const CHAIN_TX_DATA_REGTEST: ChainTxData = ChainTxData {
     time: 0,
     tx_count: 0,
     tx_rate: 0.001,
+};
+
+const CHAIN_TX_DATA_CUSTOM_SIGNET: ChainTxData = ChainTxData {
+    time: 0,
+    tx_count: 0,
+    tx_rate: 0.0,
 };
 
 const ZERO_HASH: [u8; 32] = [0; 32];
@@ -411,6 +513,7 @@ impl Network {
             Network::Testnet4 => "testnet4",
             Network::Signet => "signet",
             Network::Regtest => "regtest",
+            Network::CustomSignet(config) => config.dir_name.as_str(),
         }
     }
 
@@ -418,7 +521,7 @@ impl Network {
         match self {
             Network::Mainnet => "main",
             Network::Testnet4 => "testnet4",
-            Network::Signet => "signet",
+            Network::Signet | Network::CustomSignet(_) => "signet",
             Network::Regtest => "regtest",
         }
     }
@@ -426,7 +529,7 @@ impl Network {
     pub fn cookie_path(self, datadir: &std::path::Path) -> std::path::PathBuf {
         match self {
             Network::Mainnet => datadir.join(".cookie"),
-            Network::Testnet4 | Network::Signet | Network::Regtest => {
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
                 datadir.join(self.dir_name()).join(".cookie")
             }
         }
@@ -436,8 +539,20 @@ impl Network {
         match self {
             Network::Mainnet => [0xf9, 0xbe, 0xb4, 0xd9],
             Network::Testnet4 => [0x1c, 0x16, 0x3f, 0x28],
-            Network::Signet => [0x0a, 0x03, 0xcf, 0x40],
+            Network::Signet => MAGIC_SIGNET,
             Network::Regtest => [0xfa, 0xbf, 0xb5, 0xda],
+            Network::CustomSignet(config) => config.magic,
+        }
+    }
+
+    pub(crate) fn signet_challenge(self) -> Option<crate::transaction::SpendableScript> {
+        match self {
+            Network::Mainnet | Network::Testnet4 | Network::Regtest => None,
+            Network::Signet => Some(
+                crate::transaction::SpendableScript::from_slice(&SIGNET_CHALLENGE_DEFAULT)
+                    .expect("the default challenge is spendable"),
+            ),
+            Network::CustomSignet(config) => Some(config.challenge().clone()),
         }
     }
 
@@ -445,7 +560,7 @@ impl Network {
         match magic {
             [0xf9, 0xbe, 0xb4, 0xd9] => Some(Network::Mainnet),
             [0x1c, 0x16, 0x3f, 0x28] => Some(Network::Testnet4),
-            [0x0a, 0x03, 0xcf, 0x40] => Some(Network::Signet),
+            MAGIC_SIGNET => Some(Network::Signet),
             [0xfa, 0xbf, 0xb5, 0xda] => Some(Network::Regtest),
             _ => None,
         }
@@ -455,7 +570,7 @@ impl Network {
         match self {
             Network::Mainnet => PORT_MAINNET,
             Network::Testnet4 => PORT_TESTNET4,
-            Network::Signet => PORT_SIGNET,
+            Network::Signet | Network::CustomSignet(_) => PORT_SIGNET,
             Network::Regtest => PORT_REGTEST,
         }
     }
@@ -465,7 +580,7 @@ impl Network {
             Network::Mainnet => &SEEDS_MAINNET,
             Network::Testnet4 => &SEEDS_TESTNET4,
             Network::Signet => &SEEDS_SIGNET,
-            Network::Regtest => &[],
+            Network::Regtest | Network::CustomSignet(_) => &[],
         }
     }
 
@@ -474,14 +589,14 @@ impl Network {
             Network::Mainnet => &FIXED_SEEDS_MAINNET,
             Network::Testnet4 => &FIXED_SEEDS_TESTNET4,
             Network::Signet => &FIXED_SEEDS_SIGNET,
-            Network::Regtest => &[],
+            Network::Regtest | Network::CustomSignet(_) => &[],
         }
     }
 
     pub(crate) const fn pow_limit(self) -> [u8; 32] {
         match self {
             Network::Mainnet | Network::Testnet4 => POW_LIMIT,
-            Network::Signet => POW_LIMIT_SIGNET,
+            Network::Signet | Network::CustomSignet(_) => POW_LIMIT_SIGNET,
             Network::Regtest => POW_LIMIT_REGTEST,
         }
     }
@@ -491,7 +606,7 @@ impl Network {
             Network::Mainnet => CHAIN_WORK_MIN_MAINNET,
             Network::Testnet4 => CHAIN_WORK_MIN_TESTNET4,
             Network::Signet => CHAIN_WORK_MIN_SIGNET,
-            Network::Regtest => [0; 32],
+            Network::Regtest | Network::CustomSignet(_) => [0; 32],
         }
     }
 
@@ -501,6 +616,7 @@ impl Network {
             Network::Testnet4 => CHAIN_TX_DATA_TESTNET4,
             Network::Signet => CHAIN_TX_DATA_SIGNET,
             Network::Regtest => CHAIN_TX_DATA_REGTEST,
+            Network::CustomSignet(_) => CHAIN_TX_DATA_CUSTOM_SIGNET,
         }
     }
 
@@ -508,7 +624,7 @@ impl Network {
         match self {
             Network::Mainnet => 641,
             Network::Testnet4 => 606,
-            Network::Signet => 620,
+            Network::Signet | Network::CustomSignet(_) => 620,
             Network::Regtest => 275,
         }
     }
@@ -517,7 +633,7 @@ impl Network {
         match self {
             Network::Mainnet => 15_218,
             Network::Testnet4 => 16_092,
-            Network::Signet => 15_724,
+            Network::Signet | Network::CustomSignet(_) => 15_724,
             Network::Regtest => 7_017,
         }
     }
@@ -525,7 +641,9 @@ impl Network {
     pub(crate) const fn bip34_height(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet => BIP34_HEIGHT_MAINNET,
-            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                std::num::NonZeroUsize::MIN
+            }
         }
     }
 
@@ -540,7 +658,7 @@ impl Network {
                     && height < BIP34_IMPLIES_BIP30_LIMIT
                     && *ancestor_hash(BIP34_HEIGHT_MAINNET).as_byte_array() == BIP34_HASH_MAINNET
             }
-            Network::Testnet4 | Network::Signet | Network::Regtest => {
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
                 assert_eq!(self.bip34_height(), std::num::NonZeroUsize::MIN);
                 true
             }
@@ -550,21 +668,27 @@ impl Network {
     pub(crate) const fn bip66_height(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet => BIP66_HEIGHT_MAINNET,
-            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                std::num::NonZeroUsize::MIN
+            }
         }
     }
 
     pub(crate) const fn bip65_height(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet => BIP65_HEIGHT_MAINNET,
-            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                std::num::NonZeroUsize::MIN
+            }
         }
     }
 
     pub(crate) const fn csv_height(self) -> std::num::NonZeroUsize {
         match self {
             Network::Mainnet => CSV_HEIGHT_MAINNET,
-            Network::Testnet4 | Network::Signet | Network::Regtest => std::num::NonZeroUsize::MIN,
+            Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                std::num::NonZeroUsize::MIN
+            }
         }
     }
 
@@ -583,14 +707,14 @@ impl Network {
     pub(crate) const fn segwit_height(self) -> usize {
         match self {
             Network::Mainnet => 481_824,
-            Network::Testnet4 | Network::Signet => 1,
+            Network::Testnet4 | Network::Signet | Network::CustomSignet(_) => 1,
             Network::Regtest => 0,
         }
     }
 
     pub(crate) const fn subsidy_halving_interval(self) -> std::num::NonZeroUsize {
         match self {
-            Network::Mainnet | Network::Testnet4 | Network::Signet => {
+            Network::Mainnet | Network::Testnet4 | Network::Signet | Network::CustomSignet(_) => {
                 SUBSIDY_HALVING_INTERVAL_MAINNET
             }
             Network::Regtest => SUBSIDY_HALVING_INTERVAL_REGTEST,
@@ -599,7 +723,9 @@ impl Network {
 
     pub(crate) const fn genesis_output_script(self) -> &'static [u8] {
         match self {
-            Network::Mainnet | Network::Signet | Network::Regtest => &GENESIS_OUTPUT_SCRIPT,
+            Network::Mainnet | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                &GENESIS_OUTPUT_SCRIPT
+            }
             Network::Testnet4 => &GENESIS_OUTPUT_SCRIPT_TESTNET4,
         }
     }
@@ -623,7 +749,7 @@ impl Network {
                 bits: 0x1d00ffff,
                 nonce: 393743547,
             },
-            Network::Signet => crate::block::BlockHeader {
+            Network::Signet | Network::CustomSignet(_) => crate::block::BlockHeader {
                 version: 1,
                 prev,
                 merkle_root: GENESIS_MERKLE_ROOT,
@@ -647,7 +773,9 @@ impl Network {
 
         let header = self.genesis();
         let script_sig = match self {
-            Network::Mainnet | Network::Signet | Network::Regtest => GENESIS_SCRIPT_SIG,
+            Network::Mainnet | Network::Signet | Network::Regtest | Network::CustomSignet(_) => {
+                GENESIS_SCRIPT_SIG
+            }
             Network::Testnet4 => GENESIS_SCRIPT_SIG_TESTNET4,
         };
         let mut raw = Vec::new();
@@ -692,7 +820,7 @@ pub(crate) fn is_bip30_repeat(position: crate::chain::BlockPosition) -> bool {
             BIP30_REPEAT_91880_HEIGHT => *hash.as_byte_array() == BIP30_REPEAT_91880_HASH,
             _ => false,
         },
-        Network::Testnet4 | Network::Signet | Network::Regtest => false,
+        Network::Testnet4 | Network::Signet | Network::Regtest | Network::CustomSignet(_) => false,
     };
     if is_repeat {
         assert_eq!(network, Network::Mainnet);
@@ -716,9 +844,14 @@ pub(crate) fn script_flags(position: crate::chain::BlockPosition) -> crate::scri
         {
             crate::script::Redeem::P2shAndWitness
         }
-        (Network::Mainnet | Network::Testnet4 | Network::Signet | Network::Regtest, _) => {
-            crate::script::Redeem::P2shWitnessAndTaproot
-        }
+        (
+            Network::Mainnet
+            | Network::Testnet4
+            | Network::Signet
+            | Network::Regtest
+            | Network::CustomSignet(_),
+            _,
+        ) => crate::script::Redeem::P2shWitnessAndTaproot,
     };
     script_flags_at(network, height, redeem)
 }
@@ -761,16 +894,108 @@ mod tests {
     }
 
     #[test]
-    fn signet_magic_is_the_hash_of_the_default_challenge() {
-        let challenge = crate::fixtures::hex(concat!(
-            "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be4",
-            "30210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae",
-        ));
-        let mut serialized = Vec::new();
-        crate::serialize::write_string(&mut serialized, &challenge);
-        let hash = bitcoin_hashes::sha256d::Hash::hash(&serialized).to_byte_array();
+    fn signet_magic_is_the_hash_of_the_challenge() {
+        assert_eq!(
+            super::signet_magic(&super::SIGNET_CHALLENGE_DEFAULT),
+            [0x0a, 0x03, 0xcf, 0x40]
+        );
+        assert_eq!(super::Network::Signet.magic(), [0x0a, 0x03, 0xcf, 0x40]);
+        assert_eq!(
+            crate::fixtures::mutinynet().magic(),
+            [0xa5, 0xdf, 0x2d, 0xcb]
+        );
+    }
 
-        assert_eq!(super::Network::Signet.magic(), *hash.first_chunk().unwrap());
+    #[test]
+    fn the_default_challenge_is_the_built_in_signet() {
+        let challenge = crate::json::hex_lower(&super::SIGNET_CHALLENGE_DEFAULT);
+        for text in [challenge.clone(), challenge.to_uppercase()] {
+            let network = super::SignetConfig::from_hex(&text).unwrap().into_network();
+            assert_eq!(network, super::Network::Signet);
+        }
+        assert_eq!(
+            super::Network::Signet
+                .signet_challenge()
+                .unwrap()
+                .as_slice(),
+            super::SIGNET_CHALLENGE_DEFAULT
+        );
+    }
+
+    #[test]
+    fn a_custom_signet_keeps_the_signet_rules_without_the_built_in_peers_and_checkpoints() {
+        let custom = crate::fixtures::mutinynet();
+        let signet = super::Network::Signet;
+        assert_ne!(custom, signet);
+        assert_eq!(custom, crate::fixtures::mutinynet());
+        assert_ne!(
+            custom,
+            super::SignetConfig::from_hex("51").unwrap().into_network()
+        );
+        assert_eq!(
+            custom.signet_challenge().unwrap().as_slice(),
+            crate::fixtures::hex(crate::fixtures::MUTINYNET_CHALLENGE)
+        );
+        assert_eq!(custom.dir_name(), "signet_a5df2dcb");
+        assert_eq!(
+            custom.cookie_path(std::path::Path::new("/tmp/elo-data")),
+            std::path::Path::new("/tmp/elo-data/signet_a5df2dcb/.cookie")
+        );
+        assert!(custom.seeds().is_empty());
+        assert!(custom.fixed_seeds().is_empty());
+        assert_eq!(custom.chain_work_min(), [0; 32]);
+        assert_eq!(
+            custom.chain_tx_data(),
+            super::ChainTxData {
+                time: 0,
+                tx_count: 0,
+                tx_rate: 0.0,
+            }
+        );
+        assert_eq!(super::Network::from_magic(custom.magic()), None);
+
+        assert_eq!(custom.rpc_chain_name(), signet.rpc_chain_name());
+        assert_eq!(custom.default_port(), signet.default_port());
+        assert_eq!(custom.pow_limit(), signet.pow_limit());
+        assert_eq!(custom.commitment_period(), signet.commitment_period());
+        assert_eq!(
+            custom.redownload_buffer_size(),
+            signet.redownload_buffer_size()
+        );
+        assert_eq!(custom.bip34_height(), signet.bip34_height());
+        assert_eq!(custom.segwit_height(), signet.segwit_height());
+        assert_eq!(
+            custom.subsidy_halving_interval(),
+            signet.subsidy_halving_interval()
+        );
+        assert_eq!(custom.genesis_block_bytes(), signet.genesis_block_bytes());
+        for network in [
+            super::Network::Mainnet,
+            super::Network::Testnet4,
+            super::Network::Regtest,
+        ] {
+            assert_eq!(network.signet_challenge(), None, "{network:?}");
+        }
+    }
+
+    #[test]
+    fn signet_challenge_hex_is_a_spendable_script_of_bounded_size() {
+        use super::SignetChallengeError;
+
+        let longest = "51".repeat(super::SIGNET_CHALLENGE_SIZE_MAX);
+        assert!(super::SignetConfig::from_hex(&longest).is_ok());
+        let too_long = format!("{longest}51");
+        for (text, error) in [
+            ("", SignetChallengeError::Empty),
+            ("5", SignetChallengeError::Hex),
+            ("0x51", SignetChallengeError::Hex),
+            ("51 ", SignetChallengeError::Hex),
+            ("5g", SignetChallengeError::Hex),
+            ("6a51", SignetChallengeError::Unspendable),
+            (too_long.as_str(), SignetChallengeError::TooLong),
+        ] {
+            assert_eq!(super::SignetConfig::from_hex(text), Err(error));
+        }
     }
 
     #[test]

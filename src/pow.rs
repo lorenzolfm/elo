@@ -314,7 +314,9 @@ pub(crate) fn required_bits(
             assert_eq!(last.bits, to_bits(limit));
             Some(last.bits)
         }
-        crate::chainparams::Network::Mainnet | crate::chainparams::Network::Signet => {
+        crate::chainparams::Network::Mainnet
+        | crate::chainparams::Network::Signet
+        | crate::chainparams::Network::CustomSignet(_) => {
             if period_ends {
                 let first = ancestors.at(height_above - PERIOD_HEADERS_COUNT);
                 retargeted_bits(last.bits, first.time, last.time, limit)
@@ -343,7 +345,8 @@ pub(crate) fn timewarp_time_min(
     match network {
         crate::chainparams::Network::Mainnet
         | crate::chainparams::Network::Signet
-        | crate::chainparams::Network::Regtest => 0,
+        | crate::chainparams::Network::Regtest
+        | crate::chainparams::Network::CustomSignet(_) => 0,
         crate::chainparams::Network::Testnet4 => {
             if ancestors
                 .height_above()
@@ -369,7 +372,9 @@ pub(crate) fn permits_bits_change(
 ) -> bool {
     match network {
         crate::chainparams::Network::Testnet4 | crate::chainparams::Network::Regtest => true,
-        crate::chainparams::Network::Mainnet | crate::chainparams::Network::Signet => {
+        crate::chainparams::Network::Mainnet
+        | crate::chainparams::Network::Signet
+        | crate::chainparams::Network::CustomSignet(_) => {
             if !height.is_multiple_of(PERIOD_HEADERS_COUNT) {
                 return bits == bits_below;
             }
@@ -592,7 +597,9 @@ pub(crate) mod fuzz {
         let limit = network.pow_limit();
         let bits_below = match network {
             crate::chainparams::Network::Testnet4 => first.bits,
-            crate::chainparams::Network::Mainnet | crate::chainparams::Network::Signet => last.bits,
+            crate::chainparams::Network::Mainnet
+            | crate::chainparams::Network::Signet
+            | crate::chainparams::Network::CustomSignet(_) => last.bits,
             crate::chainparams::Network::Regtest => return,
         };
         let required = super::required_bits(network, ancestors, last.nonce);
@@ -632,7 +639,9 @@ pub(crate) mod fuzz {
                             break;
                         }
                     }
-                    crate::chainparams::Network::Mainnet | crate::chainparams::Network::Signet => {
+                    crate::chainparams::Network::Mainnet
+                    | crate::chainparams::Network::Signet
+                    | crate::chainparams::Network::CustomSignet(_) => {
                         assert_eq!(required, Some(last_bits));
                     }
                     crate::chainparams::Network::Testnet4 => {

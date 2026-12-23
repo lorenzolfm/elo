@@ -112,6 +112,16 @@ impl std::fmt::Display for PeerEndpoint {
     }
 }
 
+pub fn signet_seed_node(text: &str) -> Option<crate::net::SeedNode> {
+    let network = crate::chainparams::Network::Signet;
+    match PeerEndpoint::parse(text)?.into_target(network) {
+        crate::node::PeerTarget::Address(address) => crate::net::SeedNode::from_address(address),
+        crate::node::PeerTarget::Name { name, port } => {
+            crate::net::SeedNode::from_name(&name, port)
+        }
+    }
+}
+
 pub fn peer_target(
     text: &str,
     network: crate::chainparams::Network,
@@ -202,6 +212,34 @@ pub struct Section {
     pub onion: Option<Spanned<std::net::SocketAddr>>,
     pub onlynet: Option<Spanned<crate::net::AllowedNetworks>>,
     pub peers: Option<Spanned<PeerConfig>>,
+    pub signet: Option<Spanned<crate::chainparams::SignetConfig>>,
+    pub signet_seed_nodes: Option<Spanned<Vec<crate::net::SeedNode>>>,
+}
+
+impl Section {
+    fn check_signet_keys(
+        &self,
+        network: crate::chainparams::Network,
+    ) -> Result<(), Spanned<ConfigErrorKind>> {
+        if network == crate::chainparams::Network::Signet {
+            return Ok(());
+        }
+        let challenge = self
+            .signet
+            .as_ref()
+            .map(|entry| (entry.line, "signetchallenge"));
+        let seed_nodes = self
+            .signet_seed_nodes
+            .as_ref()
+            .map(|entry| (entry.line, "signetseednode"));
+        match challenge.into_iter().chain(seed_nodes).min() {
+            None => Ok(()),
+            Some((line, key)) => Err(Spanned {
+                line,
+                value: ConfigErrorKind::SignetOnly(key),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -268,6 +306,11 @@ pub enum ConfigErrorKind {
     RpcRequiresDatadirOrCookie,
     RpcCookieRequiresRpc,
     CookieOverwritesConfig(&'static str),
+    SignetOnly(&'static str),
+    InvalidSignetChallenge(crate::chainparams::SignetChallengeError),
+    InvalidSeedNode(String),
+    TooManySeedNodes,
+    SeedNodeNeedsDns(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,6 +419,24 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::RpcCookieRequiresRpc => {
                 write!(f, "'rpc-cookie' requires 'rpc'")
             }
+            ConfigErrorKind::SignetOnly(key) => write!(f, "'{key}' applies only to signet"),
+            ConfigErrorKind::InvalidSignetChallenge(error) => {
+                write!(f, "invalid script for 'signetchallenge': {error}")
+            }
+            ConfigErrorKind::InvalidSeedNode(value) => write!(
+                f,
+                "invalid seed node '{}' for 'signetseednode' (expected a public IPv4, [IPv6], .onion address, or hostname with optional :port)",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::TooManySeedNodes => write!(
+                f,
+                "expected at most {} seed nodes for 'signetseednode'",
+                crate::seeds::SIGNET_SEED_NODES_MAX
+            ),
+            ConfigErrorKind::SeedNodeNeedsDns(value) => write!(
+                f,
+                "seed node '{value}' for 'signetseednode' needs a DNS lookup, which 'proxy' and an 'onlynet' of only 'onion' disable"
+            ),
         }
     }
 }
@@ -464,6 +525,7 @@ enum TomlValue {
     Integer(String),
     Peers(Vec<Spanned<PeerEndpoint>>),
     OnlyNet(crate::net::AllowedNetworks),
+    SeedNodes(Vec<crate::net::SeedNode>),
 }
 
 impl Config {
@@ -543,6 +605,26 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::OnlyNet(allowed)
+                } else if key == "signetseednode" {
+                    let mut seeds = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if seeds.len() == crate::seeds::SIGNET_SEED_NODES_MAX {
+                            return Err(ConfigErrorKind::TooManySeedNodes);
+                        }
+                        let Some(seed) = signet_seed_node(&item) else {
+                            return Err(ConfigErrorKind::InvalidSeedNode(item));
+                        };
+                        if seeds.contains(&seed) {
+                            return Err(ConfigErrorKind::DuplicatePeer {
+                                key: "signetseednode",
+                                value: item,
+                            });
+                        }
+                        seeds.push(seed);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::SeedNodes(seeds)
                 } else {
                     let peer_key = match key {
                         "peer" => Some("peer"),
@@ -586,6 +668,11 @@ impl Config {
                     .check_duplicates(network)
                     .map_err(|err| config.error(err.line, err.value))?;
             }
+            if let Some(network) = network {
+                section
+                    .check_signet_keys(network)
+                    .map_err(|err| config.error(err.line, err.value))?;
+            }
         }
         Ok(config)
     }
@@ -599,7 +686,7 @@ impl Config {
         let specific = match network {
             Network::Mainnet => &self.main,
             Network::Testnet4 => &self.testnet4,
-            Network::Signet => &self.signet,
+            Network::Signet | Network::CustomSignet(_) => &self.signet,
             Network::Regtest => &self.regtest,
         };
         Section {
@@ -624,6 +711,14 @@ impl Config {
             onion: specific.onion.or(self.global.onion),
             onlynet: specific.onlynet.or(self.global.onlynet),
             peers: specific.peers.clone().or_else(|| self.global.peers.clone()),
+            signet: specific
+                .signet
+                .clone()
+                .or_else(|| self.global.signet.clone()),
+            signet_seed_nodes: specific
+                .signet_seed_nodes
+                .clone()
+                .or_else(|| self.global.signet_seed_nodes.clone()),
         }
     }
 }
@@ -841,12 +936,13 @@ fn expect_string_or_integer(
 ) -> Result<String, ConfigErrorKind> {
     match value {
         TomlValue::String(text) | TomlValue::Integer(text) => Ok(text),
-        TomlValue::Bool(_) | TomlValue::Peers(_) | TomlValue::OnlyNet(_) => {
-            Err(ConfigErrorKind::InvalidType {
-                key,
-                expected: "string or integer",
-            })
-        }
+        TomlValue::Bool(_)
+        | TomlValue::Peers(_)
+        | TomlValue::OnlyNet(_)
+        | TomlValue::SeedNodes(_) => Err(ConfigErrorKind::InvalidType {
+            key,
+            expected: "string or integer",
+        }),
     }
 }
 
@@ -904,6 +1000,16 @@ fn set_peers(
     assert!(entries.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
     section.peers = Some(Spanned::new(PeerConfig { kind, entries }, line));
     Ok(())
+}
+
+fn expect_seed_nodes(value: TomlValue) -> Result<Vec<crate::net::SeedNode>, ConfigErrorKind> {
+    match value {
+        TomlValue::SeedNodes(seeds) if !seeds.is_empty() => Ok(seeds),
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "signetseednode",
+            expected: "non-empty array of strings",
+        }),
+    }
 }
 
 pub fn onlynet_entry<'a>(
@@ -1089,6 +1195,21 @@ fn apply_key(
         "onlynet" => set_onlynet(section, value, line),
         "peer" => set_peers(section, PeerKind::Peer, value, line),
         "connect" => set_peers(section, PeerKind::Connect, value, line),
+        "signetchallenge" => {
+            let text = expect_string("signetchallenge", value)?;
+            let signet = crate::chainparams::SignetConfig::from_hex(&text)
+                .map_err(ConfigErrorKind::InvalidSignetChallenge)?;
+            set_once(&mut section.signet, "signetchallenge", signet, line)
+        }
+        "signetseednode" => {
+            let seeds = expect_seed_nodes(value)?;
+            set_once(
+                &mut section.signet_seed_nodes,
+                "signetseednode",
+                seeds,
+                line,
+            )
+        }
         _ => Err(ConfigErrorKind::UnknownKey(key.to_owned())),
     }
 }
@@ -1118,6 +1239,8 @@ pub(crate) mod fuzz {
             onion,
             onlynet,
             peers,
+            signet,
+            signet_seed_nodes,
         } = section;
         if let Some(datadir) = datadir {
             assert!(datadir.line.get() <= line_count);
@@ -1186,6 +1309,17 @@ pub(crate) mod fuzz {
                 assert!(entry.line.get() <= line_count);
                 assert!(!entry.value.to_string().contains('\0'));
             }
+        }
+        if let Some(signet) = signet {
+            assert!(signet.line.get() <= line_count);
+            let challenge = signet.value.challenge().as_slice();
+            assert!(!challenge.is_empty());
+            assert!(challenge.len() <= crate::chainparams::SIGNET_CHALLENGE_SIZE_MAX);
+        }
+        if let Some(seeds) = signet_seed_nodes {
+            assert!(seeds.line.get() <= line_count);
+            assert!(!seeds.value.is_empty());
+            assert!(seeds.value.len() <= crate::seeds::SIGNET_SEED_NODES_MAX);
         }
     }
 
@@ -1260,6 +1394,14 @@ pub(crate) mod fuzz {
             })
         };
         assert_eq!(values(left), values(right));
+        assert_eq!(
+            left.signet.as_ref().map(|entry| &entry.value),
+            right.signet.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.signet_seed_nodes.as_ref().map(|entry| &entry.value),
+            right.signet_seed_nodes.as_ref().map(|entry| &entry.value)
+        );
     }
 
     fn assert_configs_equal_values(left: &super::Config, right: &super::Config) {
@@ -1343,7 +1485,7 @@ pub(crate) mod fuzz {
             let name = match network {
                 Network::Mainnet => "main",
                 Network::Testnet4 => "testnet4",
-                Network::Signet => "signet",
+                Network::Signet | Network::CustomSignet(_) => "signet",
                 Network::Regtest => "regtest",
             };
             out.push('[');
@@ -1366,6 +1508,8 @@ pub(crate) mod fuzz {
             onion,
             onlynet,
             peers,
+            signet,
+            signet_seed_nodes,
         } = section;
         if let Some(datadir) = datadir {
             out.push_str("datadir = ");
@@ -1448,6 +1592,24 @@ pub(crate) mod fuzz {
         }
         if let Some(peers) = peers {
             push_string_array(out, &peers.value);
+        }
+        if let Some(signet) = signet {
+            out.push_str("signetchallenge = ");
+            push_escaped_string(
+                out,
+                &crate::json::hex_lower(signet.value.challenge().as_slice()),
+            );
+            out.push('\n');
+        }
+        if let Some(seeds) = signet_seed_nodes {
+            out.push_str("signetseednode = [");
+            for (index, seed) in seeds.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &seed.to_string());
+            }
+            out.push_str("]\n");
         }
         assert!(out.is_empty() || out.ends_with('\n'));
     }
@@ -1550,6 +1712,20 @@ pub(crate) mod fuzz {
                             .peers
                             .clone()
                             .or_else(|| config.global.peers.clone())
+                    );
+                    assert_eq!(
+                        resolved.signet,
+                        specific
+                            .signet
+                            .clone()
+                            .or_else(|| config.global.signet.clone())
+                    );
+                    assert_eq!(
+                        resolved.signet_seed_nodes,
+                        specific
+                            .signet_seed_nodes
+                            .clone()
+                            .or_else(|| config.global.signet_seed_nodes.clone())
                     );
                 }
                 let canonical = serialize_canonical(&config);
@@ -2599,5 +2775,148 @@ onlynet = [\"ipv4\"]
         super::fuzz::config_toml(
             b"proxy = \"localhost:9050\"\nonion = \"[::1]:9150\"\nonlynet = [\"ipv4\", \"onion\"]\n[main]\nproxy = \"127.0.0.1:9051\"\nonlynet = [\"onion\"]\n",
         );
+    }
+
+    #[test]
+    fn signet_keys_parse_in_the_signet_section_and_at_top_level() {
+        let challenge = crate::fixtures::MUTINYNET_CHALLENGE;
+        let keys = format!(
+            "signetchallenge = \"{challenge}\"\nsignetseednode = ['45.79.52.207', 'seed.example.org:39000']\n"
+        );
+        let seeds = vec![
+            super::signet_seed_node("45.79.52.207:38333").unwrap(),
+            super::signet_seed_node("seed.example.org:39000").unwrap(),
+        ];
+        for text in [keys.clone(), format!("[signet]\n{keys}")] {
+            let section = parse(&text).unwrap().for_network(Network::Signet);
+            assert_eq!(
+                section.signet.unwrap().value.into_network(),
+                crate::fixtures::mutinynet()
+            );
+            assert_eq!(section.signet_seed_nodes.unwrap().value, seeds);
+        }
+        let overridden = parse(&format!(
+            "{keys}[signet]\nsignetchallenge = '51'\nsignetseednode = ['45.79.52.208']\n"
+        ))
+        .unwrap();
+        for network in [Network::Signet, crate::fixtures::mutinynet()] {
+            let section = overridden.for_network(network);
+            assert_eq!(section.signet.unwrap().line.get(), 4);
+            assert_eq!(section.signet_seed_nodes.unwrap().line.get(), 5);
+        }
+    }
+
+    #[test]
+    fn signet_keys_are_refused_in_other_sections_and_with_bad_values() {
+        use crate::chainparams::SignetChallengeError;
+
+        for section in ["main", "testnet4", "regtest"] {
+            for (key, value) in [
+                ("signetchallenge", "'51'"),
+                ("signetseednode", "['45.79.52.207']"),
+            ] {
+                let err = parse(&format!("[{section}]\n{key} = {value}\n")).unwrap_err();
+                assert_eq!(err.line, Some(2));
+                assert_eq!(err.kind, ConfigErrorKind::SignetOnly(key));
+                assert_eq!(
+                    err.to_string(),
+                    format!("elo.toml:2: '{key}' applies only to signet")
+                );
+            }
+        }
+        let err =
+            parse("[main]\nsignetseednode = ['45.79.52.207']\nsignetchallenge = '51'").unwrap_err();
+        assert_eq!(err.kind, ConfigErrorKind::SignetOnly("signetseednode"));
+
+        let nine: Vec<String> = (1..=9).map(|n| format!("'45.79.52.{n}'")).collect();
+        for (text, line, kind) in [
+            (
+                "signetchallenge = '5'".to_owned(),
+                1,
+                ConfigErrorKind::InvalidSignetChallenge(SignetChallengeError::Hex),
+            ),
+            (
+                "signetchallenge = 51".to_owned(),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "signetchallenge",
+                    expected: "string",
+                },
+            ),
+            (
+                "signetchallenge = '51'\nsignetchallenge = '51'".to_owned(),
+                2,
+                ConfigErrorKind::DuplicateKey("signetchallenge"),
+            ),
+            (
+                "signetseednode = []".to_owned(),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "signetseednode",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                "signetseednode = '45.79.52.207'".to_owned(),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "signetseednode",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                "signetseednode = [\n'45.79.52.207',\n'10.0.0.1']".to_owned(),
+                3,
+                ConfigErrorKind::InvalidSeedNode("10.0.0.1".to_owned()),
+            ),
+            (
+                "signetseednode = ['45.79.52.207', '45.79.52.207:38333']".to_owned(),
+                1,
+                ConfigErrorKind::DuplicatePeer {
+                    key: "signetseednode",
+                    value: "45.79.52.207:38333".to_owned(),
+                },
+            ),
+            (
+                format!("signetseednode = [{}]", nine.join(",")),
+                1,
+                ConfigErrorKind::TooManySeedNodes,
+            ),
+        ] {
+            let err = parse(&text).unwrap_err();
+            assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
+        }
+        assert!(parse(&format!("signetseednode = [{}]", nine[..8].join(","))).is_ok());
+    }
+
+    #[test]
+    fn a_signet_seed_node_is_public_and_shows_as_it_parses() {
+        let onion = crate::net::encode_tor_v3_host(&[0x33; crate::net::TORV3_PUBKEY_LEN]);
+        let onion_shown = format!("{onion}:38333");
+        for (text, shown, needs_dns) in [
+            ("45.79.52.207", "45.79.52.207:38333", false),
+            (
+                "[2606:4700:4700::1111]:39000",
+                "[2606:4700:4700::1111]:39000",
+                false,
+            ),
+            (onion.as_str(), onion_shown.as_str(), false),
+            ("seed.example.org", "seed.example.org:38333", true),
+        ] {
+            let seed = super::signet_seed_node(text).unwrap();
+            assert_eq!(seed.to_string(), shown);
+            assert_eq!(seed.needs_dns(), needs_dns, "{text}");
+            assert_eq!(super::signet_seed_node(shown), Some(seed));
+        }
+        for text in [
+            "",
+            "127.0.0.1",
+            "192.168.1.1:38333",
+            "[::1]",
+            "45.79.52.207:0",
+            "short.onion",
+        ] {
+            assert_eq!(super::signet_seed_node(text), None, "{text}");
+        }
     }
 }
