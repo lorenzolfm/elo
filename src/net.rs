@@ -3234,6 +3234,221 @@ pub(crate) mod fuzz {
         };
         assert_eq!(message.msg_type(), crate::protocol::VERACK);
         assert_eq!(message.payload(), payload);
+
+        polled_check(stream, *sizes_count, sizes, &whole);
+        written_frames_check(stream, *sizes_count, sizes);
+    }
+
+    const WRITTEN_FRAMES_COUNT_MAX: usize = 8;
+
+    const MAGIC_SIZE: usize = crate::chainparams::MAGIC_SIZE;
+
+    const LENGTH_START: usize = MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE;
+
+    const CHECKSUM_START: usize = LENGTH_START + size_of::<u32>();
+
+    fn take_byte(cursor: &mut &[u8]) -> u8 {
+        if let Some((&first, rest)) = cursor.split_first() {
+            *cursor = rest;
+            first
+        } else {
+            0
+        }
+    }
+
+    fn written_frames_check(script: &[u8], selector: u8, sizes: &[u8]) {
+        let mut cursor = script;
+        let fault = take_byte(&mut cursor);
+        let fault_index = usize::from(take_byte(&mut cursor));
+        let fault_byte = take_byte(&mut cursor);
+        let mut framing = crate::transport::PeerFraming::v1(NETWORK);
+        assert_eq!(framing.session_id(), None);
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut messages = Vec::new();
+        while !cursor.is_empty() && frames.len() < WRITTEN_FRAMES_COUNT_MAX {
+            let known = crate::protocol::MESSAGE_TYPES;
+            let (msg_type, _) = known[usize::from(take_byte(&mut cursor)) % known.len()];
+            let length = usize::from(take_byte(&mut cursor)).min(cursor.len());
+            let (payload, rest) = cursor.split_at(length);
+            cursor = rest;
+            let frame = framing.encode(msg_type, payload);
+            assert_eq!(frame, crate::transport::encode(NETWORK, msg_type, payload));
+            let written = frame_read(&frame, std::iter::empty());
+            assert_eq!(written.end, FrameEnd::BytesEnded);
+            let [message] = written.messages.as_slice() else {
+                panic!("one frame gives {} messages", written.messages.len());
+            };
+            assert_eq!(message.msg_type(), msg_type);
+            assert_eq!(message.payload(), payload);
+            assert_eq!(message.wire_length(), frame.len());
+            messages.push(message.clone());
+            frames.push(frame);
+        }
+        if frames.is_empty() {
+            return;
+        }
+
+        let changed_index = fault_index % frames.len();
+        let after_count: usize = frames[changed_index + 1..].iter().map(Vec::len).sum();
+        let changed = &mut frames[changed_index];
+        let payload_count = changed.len() - crate::transport::MESSAGE_HEADER_SIZE;
+        let refused = match fault % 8 {
+            0 => {
+                changed[usize::from(fault_byte) % MAGIC_SIZE] ^= 1 << (fault_byte >> 5);
+                let found = *changed.first_chunk().expect("a frame holds a magic");
+                Some((
+                    crate::transport::Error::WrongMagic {
+                        expected: NETWORK,
+                        found,
+                    },
+                    payload_count,
+                ))
+            }
+            1 => {
+                let networks = [
+                    crate::chainparams::Network::Mainnet,
+                    crate::chainparams::Network::Testnet4,
+                    crate::chainparams::Network::Signet,
+                ];
+                let found = networks[usize::from(fault_byte) % networks.len()].magic();
+                changed[..MAGIC_SIZE].copy_from_slice(&found);
+                Some((
+                    crate::transport::Error::WrongMagic {
+                        expected: NETWORK,
+                        found,
+                    },
+                    payload_count,
+                ))
+            }
+            2 => {
+                changed[MAGIC_SIZE] = fault_byte | 0x80;
+                let found = *changed[MAGIC_SIZE..]
+                    .first_chunk()
+                    .expect("a frame holds a message type");
+                Some((
+                    crate::transport::Error::InvalidMessageType(found),
+                    payload_count,
+                ))
+            }
+            3 => {
+                let length = crate::transport::PAYLOAD_LENGTH_MAX + 1 + u32::from(fault_byte);
+                changed[LENGTH_START..CHECKSUM_START].copy_from_slice(&length.to_le_bytes());
+                Some((crate::transport::Error::TooLarge(length), payload_count))
+            }
+            4 => {
+                changed[CHECKSUM_START + usize::from(fault_byte % 4)] ^= 1 << (fault_byte >> 5);
+                Some((crate::transport::Error::BadChecksum, 0))
+            }
+            5 if payload_count > 0 => {
+                let position = changed.len() - 1 - usize::from(fault_byte) % payload_count;
+                changed[position] ^= 1 << (fault_byte >> 5);
+                Some((crate::transport::Error::BadChecksum, 0))
+            }
+            _ => None,
+        };
+        let mut stream = frames.concat();
+        let expected = if let Some((error, unread_in_frame)) = refused {
+            assert!(!error.to_string().is_empty());
+            messages.truncate(changed_index);
+            FrameRead {
+                messages,
+                end: FrameEnd::Refused {
+                    error,
+                    unread_count: unread_in_frame + after_count,
+                },
+            }
+        } else {
+            if fault % 8 == 6 {
+                stream.truncate(stream.len() - usize::from(fault_byte).min(stream.len()));
+                let mut end = 0;
+                let whole_count = frames
+                    .iter()
+                    .take_while(|frame| {
+                        end += frame.len();
+                        end <= stream.len()
+                    })
+                    .count();
+                messages.truncate(whole_count);
+            }
+            FrameRead {
+                messages,
+                end: FrameEnd::BytesEnded,
+            }
+        };
+        let read_sizes = sizes
+            .iter()
+            .map(|size_byte| std::num::NonZeroUsize::MIN.saturating_add(usize::from(*size_byte)));
+        assert_eq!(frame_read(&stream, read_sizes), expected);
+        polled_check(&stream, selector, sizes, &expected);
+    }
+
+    struct Chunks<'a> {
+        unread: &'a [u8],
+        sizes: std::iter::Copied<std::slice::Iter<'a, u8>>,
+        is_ready: bool,
+    }
+
+    impl tokio::io::AsyncRead for Chunks<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.is_ready {
+                self.is_ready = true;
+                return std::task::Poll::Pending;
+            }
+            self.is_ready = false;
+            let size = self
+                .sizes
+                .next()
+                .map_or(usize::MAX, |size| 1 + usize::from(size));
+            let count = size.min(self.unread.len()).min(buf.remaining());
+            let (read, unread) = self.unread.split_at(count);
+            buf.put_slice(read);
+            self.unread = unread;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    fn polled_check(stream: &[u8], selector: u8, sizes: &[u8], expected: &FrameRead) {
+        let max_steps = 1 + usize::from(selector % 4);
+        let mut framing = crate::transport::PeerFraming::v1(NETWORK);
+        let mut chunks = Chunks {
+            unread: stream,
+            sizes: sizes.iter().copied(),
+            is_ready: false,
+        };
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut messages = Vec::new();
+        let error = loop {
+            match framing.poll_read_message(&mut chunks, &mut cx, max_steps) {
+                std::task::Poll::Pending => {}
+                std::task::Poll::Ready(Ok(message)) => messages.push(message),
+                std::task::Poll::Ready(Err(error)) => break error,
+            }
+        };
+        assert_eq!(messages, expected.messages);
+        let read_count: usize = messages.iter().map(|message| message.wire_length()).sum();
+        match (error, &expected.end) {
+            (crate::transport::ReadError::Closed, FrameEnd::BytesEnded) => {
+                assert_eq!(read_count, stream.len());
+            }
+            (crate::transport::ReadError::Truncated, FrameEnd::BytesEnded) => {
+                assert!(read_count < stream.len());
+            }
+            (
+                crate::transport::ReadError::Transport(polled),
+                FrameEnd::Refused {
+                    error,
+                    unread_count,
+                },
+            ) => {
+                assert_eq!(polled, *error);
+                assert_eq!(chunks.unread.len(), *unread_count);
+            }
+            (polled, end) => panic!("the poll gave {polled:?}, and the read gave {end:?}"),
+        }
     }
 
     fn frame_read(

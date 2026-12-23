@@ -503,13 +503,6 @@ pub(crate) fn merge_sorted_pos_values<T>(
     Ok(merged)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to utreexo client in follow-up slices of #123"
-    )
-)]
 pub(crate) fn expected_proof_hashes(
     num_leaves: u64,
     sorted_targets: &[u64],
@@ -947,13 +940,6 @@ pub(crate) struct ForestUndo {
     slot_changes: Vec<SlotChange>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "wired to bridge consumer in follow-up slices of #123"
-    )
-)]
 impl ForestUndo {
     pub(crate) fn prev_num_leaves(&self) -> u64 {
         self.prev_num_leaves
@@ -4730,7 +4716,248 @@ pub(crate) mod fuzz {
         }
     }
 
+    const FOREST_MARKER: u8 = 0xff;
+
+    const FOREST_STEPS_MAX: usize = 24;
+
+    const FOREST_LEAVES_COUNT_MAX: u64 = 128;
+
+    struct Accumulators {
+        forest: super::Forest,
+        stump: super::Stump,
+        live: std::collections::BTreeSet<super::Hash>,
+        leaves_count: u64,
+    }
+
+    struct Step {
+        undo: super::ForestUndo,
+        stump: super::Stump,
+        live: std::collections::BTreeSet<super::Hash>,
+    }
+
+    fn take_byte(cursor: &mut &[u8]) -> u8 {
+        if let Some((&first, rest)) = cursor.split_first() {
+            *cursor = rest;
+            first
+        } else {
+            0
+        }
+    }
+
+    impl Accumulators {
+        fn new() -> Accumulators {
+            Accumulators {
+                forest: super::Forest::new(),
+                stump: super::Stump::new(),
+                live: std::collections::BTreeSet::new(),
+                leaves_count: 0,
+            }
+        }
+
+        fn check(&self) {
+            assert_eq!(self.forest.stump(), self.stump);
+            let leaves = self.forest.live_leaves();
+            let hashes: std::collections::BTreeSet<super::Hash> =
+                leaves.iter().map(|&(_, hash)| hash).collect();
+            assert_eq!(hashes.len(), leaves.len());
+            assert_eq!(hashes, self.live);
+            let mut roots = self.stump.roots().to_vec();
+            assert_eq!(
+                super::Stump::from_parts(roots.clone(), self.stump.num_leaves()),
+                Ok(self.stump.clone())
+            );
+            roots.push(None);
+            assert_eq!(
+                super::Stump::from_parts(roots.clone(), self.stump.num_leaves()),
+                Err(super::Error::InvalidStump {
+                    roots: roots.len(),
+                    expected: roots.len() - 1,
+                })
+            );
+        }
+
+        fn take_targets(&self, cursor: &mut &[u8]) -> Vec<(u64, super::Hash)> {
+            let leaves = self.forest.live_leaves();
+            let count = usize::from(take_byte(cursor) % 8);
+            let mut targets: Vec<(u64, super::Hash)> = Vec::new();
+            for _ in 0..count.min(leaves.len()) {
+                targets.push(leaves[usize::from(take_byte(cursor)) % leaves.len()]);
+            }
+            targets.sort_unstable();
+            targets.dedup();
+            targets
+        }
+
+        fn modify(&mut self, cursor: &mut &[u8]) -> Step {
+            let targets = self.take_targets(cursor);
+            let adds: Vec<super::Hash> = (0..take_byte(cursor) % 16)
+                .map(|_| {
+                    self.leaves_count += 1;
+                    super::sha512_256(&self.leaves_count.to_le_bytes())
+                })
+                .collect();
+            let (positions, hashes): (Vec<u64>, Vec<super::Hash>) = targets.iter().copied().unzip();
+            let proof = self.prove(&positions, &hashes);
+            let step_stump = self.stump.clone();
+            let step_live = self.live.clone();
+            let undo = self
+                .forest
+                .modify(&adds, &positions)
+                .expect("live leaves can be deleted");
+            assert_eq!(self.stump.modify(&adds, &hashes, &proof), Ok(()));
+            for hash in &hashes {
+                assert!(self.live.remove(hash));
+            }
+            self.live.extend(adds);
+            assert_eq!(undo.prev_num_leaves(), step_stump.num_leaves());
+            assert_eq!(undo.post_num_leaves(), self.stump.num_leaves());
+            let encoded = super::encode_forest_undo(&undo).expect("a small undo encodes");
+            assert_eq!(super::decode_forest_undo(&encoded).as_ref(), Ok(&undo));
+            Step {
+                undo,
+                stump: step_stump,
+                live: step_live,
+            }
+        }
+
+        fn prove(&self, positions: &[u64], hashes: &[super::Hash]) -> super::Proof {
+            let proof = self
+                .forest
+                .prove(positions)
+                .expect("live leaves have a proof");
+            assert_eq!(self.stump.verify(&proof, hashes), Ok(()));
+            assert_eq!(
+                super::expected_proof_hashes(self.stump.num_leaves(), positions),
+                Ok(proof.hashes().len())
+            );
+            assert_eq!(
+                super::Proof::from_bytes(&proof.to_bytes()),
+                Ok(proof.clone())
+            );
+            proof
+        }
+
+        fn rollback(&mut self, step: Step) {
+            assert_eq!(self.forest.rollback(&step.undo), Ok(()));
+            self.stump = step.stump;
+            self.live = step.live;
+        }
+
+        fn refuse_other_undo(&self, undo: &super::ForestUndo) {
+            if undo.post_roots != self.stump.roots() {
+                let mut forest = self.forest.clone();
+                assert_eq!(forest.rollback(undo), Err(super::Error::UndoMismatch));
+                assert_eq!(forest, self.forest);
+            }
+        }
+
+        fn refuse_changed_proof(&self, cursor: &mut &[u8]) {
+            let (mut positions, mut hashes): (Vec<u64>, Vec<super::Hash>) =
+                self.take_targets(cursor).into_iter().unzip();
+            if positions.is_empty() {
+                return;
+            }
+            let proof = self.prove(&positions, &hashes);
+            let mut proof_hashes = proof.hashes().to_vec();
+            let change = take_byte(cursor);
+            let pick = usize::from(take_byte(cursor));
+            let bit = 1_u8 << (pick % 8);
+            match change % 6 {
+                0 => {
+                    let index = pick % hashes.len();
+                    hashes[index][pick % 32] ^= bit;
+                }
+                1 if !proof_hashes.is_empty() => {
+                    let index = pick % proof_hashes.len();
+                    proof_hashes[index][pick % 32] ^= bit;
+                }
+                2 if !proof_hashes.is_empty() => {
+                    proof_hashes.remove(pick % proof_hashes.len());
+                }
+                3 => {
+                    proof_hashes.insert(pick % (proof_hashes.len() + 1), [bit; 32]);
+                }
+                4 => {
+                    let index = pick % positions.len();
+                    positions[index] ^= u64::from(bit);
+                }
+                _ => {
+                    hashes.pop();
+                }
+            }
+            let Ok(changed) = super::Proof::new(positions, proof_hashes) else {
+                return;
+            };
+            let refused = self.stump.verify(&changed, &hashes);
+            assert!(refused.is_err());
+            let mut stump = self.stump.clone();
+            assert_eq!(stump.modify(&[], &hashes, &changed), refused);
+            assert_eq!(stump, self.stump);
+        }
+
+        fn check_position(&self, position: u64) {
+            assert!(self.forest.prove(&[position, position]).is_err());
+            let proof = self.forest.prove(&[position]);
+            match self.forest.leaf_at(position) {
+                Some(hash) => {
+                    let proof = proof.expect("a live leaf has a proof");
+                    assert_eq!(self.stump.verify(&proof, &[hash]), Ok(()));
+                }
+                None => {
+                    assert!(proof.is_err());
+                    let mut forest = self.forest.clone();
+                    assert!(forest.delete(&[position]).is_err());
+                    assert_eq!(forest, self.forest);
+                }
+            }
+        }
+    }
+
+    fn check_forest_steps(mut cursor: &[u8]) {
+        assert_eq!(
+            super::sha512_256(cursor),
+            bitcoin_hashes::sha512_256::Hash::hash(cursor).to_byte_array()
+        );
+        let mut accumulators = Accumulators::new();
+        let mut steps: Vec<Step> = Vec::new();
+        for _ in 0..FOREST_STEPS_MAX {
+            if cursor.is_empty() {
+                break;
+            }
+            match take_byte(&mut cursor) % 8 {
+                0..=2 if accumulators.leaves_count < FOREST_LEAVES_COUNT_MAX => {
+                    let step = accumulators.modify(&mut cursor);
+                    steps.push(step);
+                    accumulators.check();
+                }
+                3 => {
+                    if let Some(step) = steps.pop() {
+                        accumulators.rollback(step);
+                        accumulators.check();
+                    }
+                }
+                4 => {
+                    let pick = usize::from(take_byte(&mut cursor));
+                    if let Some(step) = steps.get(pick % steps.len().max(1)) {
+                        accumulators.refuse_other_undo(&step.undo);
+                    }
+                }
+                5 => accumulators.check_position(u64::from(take_byte(&mut cursor)) * 2),
+                6 => accumulators.check_position(u64::from(take_byte(&mut cursor)) * 2 + 1),
+                _ => accumulators.refuse_changed_proof(&mut cursor),
+            }
+        }
+        while let Some(step) = steps.pop() {
+            accumulators.rollback(step);
+        }
+        accumulators.check();
+        assert_eq!(accumulators.forest, super::Forest::new());
+    }
+
     pub fn utreexo(data: &[u8]) {
+        if let Some((&FOREST_MARKER, steps)) = data.split_first() {
+            check_forest_steps(steps);
+        }
         check_proof(data);
         check_ttl_record(data);
         check_grid_records(data);

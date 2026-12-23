@@ -269,6 +269,13 @@ pub(crate) fn read_limited_string(input: &mut &[u8], length_max: usize) -> Resul
 pub(crate) mod fuzz {
     const _: () = assert!(super::COMPACT_SIZE_MAX == 0x0200_0000);
 
+    pub(crate) fn is_sampled(data: &[u8], one_in: u32) -> bool {
+        let hash = data.iter().fold(0x811c_9dc5_u32, |hash, byte| {
+            (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
+        });
+        (hash ^ (hash >> 16)).is_multiple_of(one_in)
+    }
+
     pub fn compact_size(data: &[u8]) {
         let mut input = data;
         if let Ok(value) = super::read_compact_size(&mut input) {
@@ -287,6 +294,101 @@ pub(crate) mod fuzz {
         let mut input = written.as_slice();
         assert_eq!(super::read_compact_size(&mut input), Ok(value));
         assert!(input.is_empty());
+
+        compact_u64_check(data);
+        strings_check(data);
+    }
+
+    fn compact_u64_check(data: &[u8]) {
+        let mut input = data;
+        let read = super::read_compact_u64(&mut input);
+        let mut narrow_input = data;
+        let narrow = super::read_compact_size(&mut narrow_input);
+        match read {
+            Ok(value) => {
+                let mut written = Vec::new();
+                super::write_compact_u64(&mut written, value);
+                assert_eq!(written, data[..data.len() - input.len()]);
+                assert_eq!(narrow_input, input);
+                if value <= u64::from(super::COMPACT_SIZE_MAX) {
+                    assert_eq!(narrow.map(|narrow| narrow as u64), Ok(value));
+                } else {
+                    assert_eq!(narrow, Err(super::Error::CompactSizeTooLarge(value)));
+                }
+            }
+            Err(error) => assert_eq!(narrow, Err(error.into())),
+        }
+
+        let mut value_bytes = [0; size_of::<u64>()];
+        for (value_byte, byte) in value_bytes.iter_mut().zip(data) {
+            *value_byte = *byte;
+        }
+        let value = u64::from_le_bytes(value_bytes);
+        let mut written = Vec::new();
+        super::write_compact_u64(&mut written, value);
+        for cut in 0..written.len() {
+            assert_eq!(
+                super::read_compact_u64(&mut &written[..cut]),
+                Err(super::CompactSizeReadError::UnexpectedEnd)
+            );
+        }
+        let mut input = written.as_slice();
+        assert_eq!(super::read_compact_u64(&mut input), Ok(value));
+        assert!(input.is_empty());
+    }
+
+    fn strings_check(data: &[u8]) {
+        let length_max = data.last().map_or(0, |byte| usize::from(*byte) * 2);
+        let mut limited_input = data;
+        let mut whole_input = data;
+        let limited = super::read_limited_string(&mut limited_input, length_max);
+        match (limited, super::read_bytes(&mut whole_input)) {
+            (Ok(limited), Ok(whole)) => {
+                assert!(limited.len() <= length_max);
+                assert_eq!(limited, whole);
+                assert_eq!(limited_input, whole_input);
+            }
+            (
+                Err(super::Error::StringTooLong {
+                    length,
+                    length_max: limit,
+                }),
+                whole,
+            ) => {
+                assert_eq!(limit, length_max);
+                assert!(length > length_max);
+                match whole {
+                    Ok(whole) => assert_eq!(whole.len(), length),
+                    Err(error) => assert_eq!(error, super::Error::UnexpectedEnd),
+                }
+            }
+            (Err(limited), Err(whole)) => assert_eq!(limited, whole),
+            (limited, whole) => {
+                panic!("the limited read gave {limited:?}, and the whole read gave {whole:?}")
+            }
+        }
+
+        let mut written = Vec::new();
+        super::write_string(&mut written, data);
+        let mut input = written.as_slice();
+        assert_eq!(super::read_bytes(&mut input), Ok(data));
+        assert!(input.is_empty());
+        let limited = super::read_limited_string(&mut written.as_slice(), length_max);
+        if data.len() <= length_max {
+            assert_eq!(limited.as_deref(), Ok(data));
+        } else {
+            assert_eq!(
+                limited,
+                Err(super::Error::StringTooLong {
+                    length: data.len(),
+                    length_max,
+                })
+            );
+        }
+        assert_eq!(
+            super::read_bytes(&mut &written[..written.len() - 1]),
+            Err(super::Error::UnexpectedEnd)
+        );
     }
 }
 

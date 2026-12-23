@@ -359,6 +359,15 @@ pub(crate) fn encode_block(
     (buf, pointer)
 }
 
+fn is_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<16>();
+    let words_or = words
+        .iter()
+        .fold(0, |bits, word| bits | u128::from_ne_bytes(*word));
+    let rest_or = rest.iter().fold(0, |bits, byte| bits | byte);
+    words_or == 0 && rest_or == 0
+}
+
 fn verify_block_bytes(
     bytes: &[u8],
     expected_pointer: BlockPointer,
@@ -386,7 +395,7 @@ fn verify_block_bytes(
     if address != expected_pointer.address {
         return Err(GridCorruptReason::BlockAddressMismatch);
     }
-    if !bytes[24..32].iter().all(|&byte| byte == 0) {
+    if !is_zero(&bytes[24..32]) {
         return Err(GridCorruptReason::BlockHeader);
     }
     let stored_checksum = read_array::<DIGEST_SIZE>(&bytes[32..64]);
@@ -401,7 +410,7 @@ fn verify_block_bytes(
         return Err(GridCorruptReason::BlockKindMismatch);
     }
     let payload_end = BLOCK_HEADER_SIZE + (payload_len as usize);
-    if !bytes[payload_end..].iter().all(|&byte| byte == 0) {
+    if !is_zero(&bytes[payload_end..]) {
         return Err(GridCorruptReason::BlockPadding);
     }
     Ok(BlockHeader {
@@ -2443,18 +2452,50 @@ pub(crate) mod sim {
     struct SimFile {
         durable: Vec<u8>,
         pending: Vec<PendingOp>,
+        overlay: Option<Vec<u8>>,
     }
 
     impl SimFile {
-        fn materialized(&self) -> Vec<u8> {
-            let mut bytes = self.durable.clone();
-            for op in &self.pending {
-                apply_pending_op(&mut bytes, op);
+        fn from_durable(durable: Vec<u8>) -> SimFile {
+            SimFile {
+                durable,
+                pending: Vec::new(),
+                overlay: None,
             }
-            bytes
+        }
+
+        fn visible(&mut self) -> &[u8] {
+            if self.pending.is_empty() {
+                assert!(self.overlay.is_none());
+                return &self.durable;
+            }
+            self.overlay.get_or_insert_with(|| {
+                let mut bytes = self.durable.clone();
+                for op in &self.pending {
+                    apply_pending_op(&mut bytes, op);
+                }
+                bytes
+            })
+        }
+
+        fn push(&mut self, op: PendingOp) {
+            if let Some(overlay) = &mut self.overlay {
+                apply_pending_op(overlay, &op);
+            }
+            self.pending.push(op);
+        }
+
+        fn durable_mut(&mut self) -> &mut Vec<u8> {
+            self.overlay = None;
+            &mut self.durable
         }
 
         fn sync(&mut self) {
+            if let Some(overlay) = self.overlay.take() {
+                self.durable = overlay;
+                self.pending.clear();
+                return;
+            }
             for op in self.pending.drain(..) {
                 apply_pending_op(&mut self.durable, &op);
             }
@@ -2585,13 +2626,7 @@ pub(crate) mod sim {
             let state = self.lock_state();
             let mut files = std::collections::BTreeMap::new();
             for (&key, file) in &state.files {
-                files.insert(
-                    key,
-                    SimFile {
-                        durable: file.durable.clone(),
-                        pending: Vec::new(),
-                    },
-                );
+                files.insert(key, SimFile::from_durable(file.durable.clone()));
             }
             SimStorage {
                 #[cfg(test)]
@@ -2636,13 +2671,7 @@ pub(crate) mod sim {
                         }
                     }
                 }
-                files.insert(
-                    key,
-                    SimFile {
-                        durable,
-                        pending: Vec::new(),
-                    },
-                );
+                files.insert(key, SimFile::from_durable(durable));
             }
             SimStorage {
                 #[cfg(test)]
@@ -2700,12 +2729,10 @@ pub(crate) mod sim {
             self.lock_state().fail_at = None;
         }
 
-        #[cfg(test)]
         pub(crate) fn set_phantom_next_write(&self) {
             self.lock_state().phantom_next_write = true;
         }
 
-        #[cfg(test)]
         pub(crate) fn set_misdirect_next_write(&self, target_sector: u64) {
             self.lock_state().misdirect_next_write = Some(target_sector);
         }
@@ -2717,7 +2744,7 @@ pub(crate) mod sim {
             bit: u8,
         ) {
             let mut state = self.lock_state();
-            let bytes = &mut state.file_mut(file).durable;
+            let bytes = state.file_mut(file).durable_mut();
             assert!(byte_offset < bytes.len());
             bytes[byte_offset] ^= 1 << (bit % 8);
         }
@@ -2741,7 +2768,7 @@ pub(crate) mod sim {
             dst_address: super::BlockAddress,
         ) {
             let mut state = self.lock_state();
-            let bytes = &mut state.file_mut(file).durable;
+            let bytes = state.file_mut(file).durable_mut();
             let src_start =
                 (super::block_start_sector(src_address) as usize) * crate::storage::SECTOR_SIZE;
             let dst_start =
@@ -2755,7 +2782,6 @@ pub(crate) mod sim {
             bytes[dst_start..dst_end].copy_from_slice(&copy);
         }
 
-        #[cfg(test)]
         pub(crate) fn write_raw_durable(
             &self,
             file: crate::storage::FileId,
@@ -2763,7 +2789,7 @@ pub(crate) mod sim {
             raw: &[u8],
         ) {
             let mut state = self.lock_state();
-            let bytes = &mut state.file_mut(file).durable;
+            let bytes = state.file_mut(file).durable_mut();
             let end = byte_offset + raw.len();
             if bytes.len() < end {
                 bytes.resize(end, 0);
@@ -2774,7 +2800,7 @@ pub(crate) mod sim {
         #[cfg(test)]
         pub(crate) fn truncate_durable(&self, file: crate::storage::FileId, byte_len: usize) {
             let mut state = self.lock_state();
-            state.file_mut(file).durable.truncate(byte_len);
+            state.file_mut(file).durable_mut().truncate(byte_len);
         }
 
         #[cfg(test)]
@@ -2796,7 +2822,7 @@ pub(crate) mod sim {
                     {
                         if let RecordedOp::WriteSector { file, sector, data } = op {
                             apply_torn_sector_write(
-                                &mut state.file_mut(*file).durable,
+                                state.file_mut(*file).durable_mut(),
                                 *sector,
                                 data,
                                 limit,
@@ -2807,7 +2833,7 @@ pub(crate) mod sim {
                     match op {
                         RecordedOp::WriteSector { file, sector, data } => {
                             apply_pending_op(
-                                &mut state.file_mut(*file).durable,
+                                state.file_mut(*file).durable_mut(),
                                 &PendingOp::WriteSector {
                                     sector: *sector,
                                     data: data.clone(),
@@ -2817,7 +2843,7 @@ pub(crate) mod sim {
                         RecordedOp::Truncate { file, sector_count } => {
                             let byte_len = (*sector_count as usize) * crate::storage::SECTOR_SIZE;
                             apply_pending_op(
-                                &mut state.file_mut(*file).durable,
+                                state.file_mut(*file).durable_mut(),
                                 &PendingOp::Truncate { byte_len },
                             );
                         }
@@ -3071,14 +3097,9 @@ pub(crate) mod sim {
             assert!(!out.is_empty());
             let mut state = self.lock_state();
             state.maybe_fail(file, crate::storage::Operation::Read)?;
-            let owned;
-            let bytes: &[u8] = match state.file(file) {
+            let bytes: &[u8] = match state.files.get_mut(&file) {
                 None => &[],
-                Some(sim_file) if sim_file.pending.is_empty() => sim_file.durable.as_slice(),
-                Some(sim_file) => {
-                    owned = sim_file.materialized();
-                    owned.as_slice()
-                }
+                Some(sim_file) => sim_file.visible(),
             };
             for (index, sector) in out.iter_mut().enumerate() {
                 let offset = ((start_sector as usize) + index) * crate::storage::SECTOR_SIZE;
@@ -3128,7 +3149,7 @@ pub(crate) mod sim {
                         data: Box::new(*sector),
                     });
                 }
-                state.file_mut(file).pending.push(PendingOp::WriteSector {
+                state.file_mut(file).push(PendingOp::WriteSector {
                     sector: target_sector,
                     data: Box::new(*sector),
                 });
@@ -3162,10 +3183,7 @@ pub(crate) mod sim {
                 state.ops.push(RecordedOp::Truncate { file, sector_count });
             }
             let byte_len = (sector_count as usize) * crate::storage::SECTOR_SIZE;
-            state
-                .file_mut(file)
-                .pending
-                .push(PendingOp::Truncate { byte_len });
+            state.file_mut(file).push(PendingOp::Truncate { byte_len });
             Ok(())
         }
 
@@ -3176,8 +3194,9 @@ pub(crate) mod sim {
             let mut state = self.lock_state();
             state.maybe_fail(file, crate::storage::Operation::Metadata)?;
             let len = state
-                .file(file)
-                .map_or(0, |sim_file| sim_file.materialized().len());
+                .files
+                .get_mut(&file)
+                .map_or(0, |sim_file| sim_file.visible().len());
             Ok(len as u64)
         }
 
@@ -3245,6 +3264,14 @@ pub(crate) mod sim {
         }
 
         pub(crate) fn verify_grid_matches_durable(&self, grid: &super::Grid<SimStorage>) {
+            self.verify_grid_state(grid);
+            for &(kind, pointer, ref payload) in self.durable_blocks.values() {
+                let read = grid.read_block(pointer, kind);
+                assert_eq!(read.as_ref().map(Vec::as_slice), Ok(payload.as_slice()));
+            }
+        }
+
+        pub(crate) fn verify_grid_state(&self, grid: &super::Grid<SimStorage>) {
             assert_eq!(grid.sequence(), self.durable_sequence);
             assert_eq!(grid.user_root(), self.durable_root);
             let expected_allocated =
@@ -3252,11 +3279,9 @@ pub(crate) mod sim {
             assert_eq!(grid.free_set().allocated_count(), expected_allocated);
             assert_eq!(grid.free_set().committed_count(), expected_allocated);
             assert_eq!(grid.free_set().pending_release_count(), 0);
-            for (&address, &(kind, pointer, ref payload)) in &self.durable_blocks {
+            for &address in self.durable_blocks.keys() {
                 assert!(grid.free_set().is_allocated(address));
                 assert!(grid.free_set().is_committed(address));
-                let read = grid.read_block(pointer, kind);
-                assert_eq!(read.as_ref().map(Vec::as_slice), Ok(payload.as_slice()));
             }
         }
     }
@@ -3297,7 +3322,7 @@ pub(crate) mod fuzz {
     pub fn grid(data: &[u8]) {
         let mut cursor = data;
         let capacity = 8 + u64::from(next_byte(&mut cursor) % 24);
-        let file = crate::storage::FileId::Reorg;
+        let file = FILE;
         let storage = super::sim::SimStorage::new();
         let Ok(mut grid) = super::Grid::open(storage, file, capacity) else {
             panic!("fresh grid open must succeed");
@@ -3305,13 +3330,27 @@ pub(crate) mod fuzz {
         let mut model = super::sim::ReferenceModel::new();
         let mut scrubber = super::Scrubber::new(1 + usize::from(next_byte(&mut cursor) % 4));
         let mut faults = Vec::new();
+        let mut fault_steps_left = FAULT_STEPS_COUNT_MAX;
 
         for step in 0..STEPS_MAX {
             if cursor.is_empty() {
                 break;
             }
-            let op = next_byte(&mut cursor) % 10;
-            match op {
+            let op_byte = next_byte(&mut cursor);
+            if op_byte >= FAULT_OP_MIN && fault_steps_left > 0 {
+                fault_steps_left -= 1;
+                match op_byte % 8 {
+                    0..=1 => write_blocks_step(&mut grid, &mut model, &mut cursor),
+                    2 => read_blocks_step(&grid, &model, &mut cursor),
+                    3 => wrong_pointer_step(&grid, &model, &mut cursor),
+                    4 => lost_write_step(&grid, &model, &mut cursor, capacity),
+                    5 => scrub_fault_step(&grid, &model, &mut cursor, capacity),
+                    6 => changed_superblock_step(&grid, &mut cursor, capacity),
+                    _ => changed_free_set_step(&grid, &mut cursor, capacity),
+                }
+                continue;
+            }
+            match op_byte % 10 {
                 0..=2 => {
                     let kind = kind_from_byte(next_byte(&mut cursor));
                     let size_class = next_byte(&mut cursor) % 6;
@@ -3428,10 +3467,14 @@ pub(crate) mod fuzz {
                             model.durable_root = root;
                             model.durable_blocks = next_blocks;
                             model.working_released.clear();
-                            model.verify_grid_matches_durable(&grid);
+                            model.verify_grid_state(&grid);
+                            verify_one_block(&grid, &model, sequence);
                         }
                         Err(super::GridCheckpointError::Io(_)) => {
                             assert!(inject_io);
+                            if grid.needs_recovery() {
+                                needs_recovery_check(&mut grid);
+                            }
                             let crashed = grid.storage().reboot();
                             let Ok(reopened) = super::Grid::open(crashed, file, capacity) else {
                                 panic!("reopen after failed checkpoint must succeed");
@@ -3480,7 +3523,8 @@ pub(crate) mod fuzz {
                     grid.rollback();
                     model.working_blocks = model.durable_blocks.clone();
                     model.working_released.clear();
-                    model.verify_grid_matches_durable(&grid);
+                    model.verify_grid_state(&grid);
+                    verify_one_block(&grid, &model, model.durable_sequence);
                 }
                 _ => {
                     let targets: Vec<super::BlockPointer> = model
@@ -3526,6 +3570,436 @@ pub(crate) mod fuzz {
                     }
                 }
             }
+        }
+
+        for &(kind, pointer, ref payload) in model.working_blocks.values() {
+            if model.durable_blocks.contains_key(&pointer.address) {
+                continue;
+            }
+            assert_eq!(
+                grid.read_block(pointer, kind).as_deref(),
+                Ok(payload.as_slice())
+            );
+        }
+        let Ok(reopened) = super::Grid::open(grid.storage().reboot(), file, capacity) else {
+            panic!("the last reopen must succeed");
+        };
+        model.verify_grid_matches_durable(&reopened);
+    }
+
+    type SimGrid = super::Grid<super::sim::SimStorage>;
+
+    const FAULT_OP_MIN: u8 = 240;
+
+    const FAULT_STEPS_COUNT_MAX: usize = 4;
+
+    const FILE: crate::storage::FileId = crate::storage::FileId::Reorg;
+
+    fn verify_one_block(grid: &SimGrid, model: &super::sim::ReferenceModel, sequence: u64) {
+        let Some(count) = std::num::NonZeroU64::new(model.durable_blocks.len() as u64) else {
+            return;
+        };
+        let pick = usize::try_from(sequence % count).expect("the grid holds at most 31 blocks");
+        let (kind, pointer, payload) = model
+            .durable_blocks
+            .values()
+            .nth(pick)
+            .expect("the pick is below the count");
+        assert_eq!(
+            grid.read_block(*pointer, *kind).as_deref(),
+            Ok(payload.as_slice())
+        );
+    }
+
+    fn needs_recovery_check(grid: &mut SimGrid) {
+        let kind = super::UserBlockKind::Manifest;
+        assert_eq!(
+            grid.write_block(kind, &[]),
+            Err(super::GridWriteError::NeedsRecovery)
+        );
+        assert_eq!(
+            grid.write_blocks(&[(kind, &[])]),
+            Err(super::GridWriteError::NeedsRecovery)
+        );
+        assert_eq!(
+            grid.checkpoint(None),
+            Err(super::GridCheckpointError::NeedsRecovery)
+        );
+    }
+
+    fn write_blocks_step(
+        grid: &mut SimGrid,
+        model: &mut super::sim::ReferenceModel,
+        cursor: &mut &[u8],
+    ) {
+        let kind = kind_from_byte(next_byte(cursor));
+        let count = usize::from(next_byte(cursor) % 12);
+        let payloads: Vec<Vec<u8>> = (0..count)
+            .map(|index| {
+                let length = usize::from(next_byte(cursor));
+                vec![u8::try_from(index).expect("the count is below 12"); length]
+            })
+            .collect();
+        let blocks: Vec<(super::UserBlockKind, &[u8])> = payloads
+            .iter()
+            .map(|payload| (kind, payload.as_slice()))
+            .collect();
+        let fail_byte = next_byte(cursor);
+        let inject_io = fail_byte.is_multiple_of(5);
+        if inject_io {
+            grid.storage()
+                .set_fail_at(usize::from(fail_byte / 5) % 4, std::io::ErrorKind::Other);
+        }
+        let headroom = grid.free_set().chunk_count() as u64;
+        let writable = grid.free_set().available_count().saturating_sub(headroom);
+        let allocated_before = grid.free_set().allocated_count();
+        let result = grid.write_blocks(&blocks);
+        grid.storage().clear_fail();
+        match result {
+            Ok(pointers) => {
+                assert!(count as u64 <= writable);
+                assert_eq!(pointers.len(), count);
+                assert_eq!(
+                    grid.free_set().allocated_count(),
+                    allocated_before + count as u64
+                );
+                assert_eq!(grid.read_blocks(&pointers, kind), Ok(payloads.clone()));
+                for (pointer, payload) in pointers.into_iter().zip(payloads) {
+                    assert!(!model.durable_blocks.contains_key(&pointer.address));
+                    assert!(!model.working_released.contains(&pointer.address));
+                    let replaced = model
+                        .working_blocks
+                        .insert(pointer.address, (kind, pointer, payload));
+                    assert_eq!(replaced, None);
+                }
+            }
+            Err(super::GridWriteError::NoSpace) => assert!(count as u64 > writable),
+            Err(super::GridWriteError::Io(_)) => {
+                assert!(inject_io);
+                assert!(grid.free_set().allocated_count() >= allocated_before);
+                grid.rollback();
+                model.working_blocks = model.durable_blocks.clone();
+                model.working_released.clear();
+                model.verify_grid_state(grid);
+            }
+            Err(super::GridWriteError::NeedsRecovery) => {
+                panic!("grid entered needs_recovery unexpectedly on write");
+            }
+        }
+    }
+
+    fn read_blocks_step(grid: &SimGrid, model: &super::sim::ReferenceModel, cursor: &mut &[u8]) {
+        let kind = kind_from_byte(next_byte(cursor));
+        let blocks: Vec<(super::BlockPointer, &Vec<u8>)> = model
+            .working_blocks
+            .values()
+            .filter(|(block_kind, _, _)| *block_kind == kind)
+            .map(|(_, pointer, payload)| (*pointer, payload))
+            .collect();
+        if blocks.is_empty() {
+            assert_eq!(grid.read_blocks(&[], kind), Ok(Vec::new()));
+            return;
+        }
+        let start = usize::from(next_byte(cursor)) % blocks.len();
+        let step = 1 + usize::from(next_byte(cursor) % 3);
+        let picked: Vec<(super::BlockPointer, &Vec<u8>)> =
+            blocks[start..].iter().copied().step_by(step).collect();
+        let mut pointers: Vec<super::BlockPointer> =
+            picked.iter().map(|&(pointer, _)| pointer).collect();
+        let read = grid
+            .read_blocks(&pointers, kind)
+            .expect("the picked blocks are intact");
+        assert!(read.iter().eq(picked.iter().map(|&(_, payload)| payload)));
+        let (first, payload) = picked[0];
+        assert_eq!(grid.read_user_block(first), Ok((kind, payload.clone())));
+
+        let last = pointers.len() - 1;
+        pointers[last].checksum[0] ^= 1;
+        assert_eq!(
+            grid.read_blocks(&pointers, kind),
+            corrupt(super::GridCorruptReason::BlockChecksumMismatch)
+        );
+    }
+
+    fn corrupt<T>(reason: super::GridCorruptReason) -> Result<T, super::GridError> {
+        Err(super::GridError::Corrupt(reason))
+    }
+
+    fn wrong_pointer_step(grid: &SimGrid, model: &super::sim::ReferenceModel, cursor: &mut &[u8]) {
+        let pick = usize::from(next_byte(cursor)) % model.working_blocks.len().max(1);
+        let other_kind = kind_from_byte(next_byte(cursor));
+        let free_set_pointer = grid.free_set_pointers()[0];
+        assert_eq!(
+            grid.read_user_block(free_set_pointer),
+            corrupt(super::GridCorruptReason::BlockKindMismatch)
+        );
+        let Some(&(kind, pointer, _)) = model.working_blocks.values().nth(pick) else {
+            return;
+        };
+        if other_kind != kind {
+            assert_eq!(
+                grid.read_block(pointer, other_kind),
+                corrupt(super::GridCorruptReason::BlockKindMismatch)
+            );
+        }
+        let bit = next_byte(cursor);
+        let mut wrong_checksum = pointer;
+        wrong_checksum.checksum[usize::from(bit % 32)] ^= 1 << (bit >> 5);
+        assert_eq!(
+            grid.read_block(wrong_checksum, kind),
+            corrupt(super::GridCorruptReason::BlockChecksumMismatch)
+        );
+        let wrong_address = super::BlockPointer {
+            address: free_set_pointer.address,
+            ..pointer
+        };
+        assert_eq!(
+            grid.read_block(wrong_address, kind),
+            corrupt(super::GridCorruptReason::BlockChecksumMismatch)
+        );
+        let outside = super::BlockPointer {
+            address: super::BlockAddress::new(grid.block_count_max + 1 + u64::from(bit))
+                .expect("the address is not zero"),
+            ..pointer
+        };
+        assert_eq!(
+            grid.read_block(outside, kind),
+            corrupt(super::GridCorruptReason::AddressOutOfBounds)
+        );
+    }
+
+    fn probe(grid: &SimGrid, capacity: u64) -> SimGrid {
+        super::Grid::open(grid.storage().reboot(), FILE, capacity)
+            .expect("the durable state is valid")
+    }
+
+    fn lost_write_step(
+        grid: &SimGrid,
+        model: &super::sim::ReferenceModel,
+        cursor: &mut &[u8],
+        capacity: u64,
+    ) {
+        let mut probe = probe(grid, capacity);
+        let kind = kind_from_byte(next_byte(cursor));
+        let pick = usize::from(next_byte(cursor)) % model.durable_blocks.len().max(1);
+        let target = model.durable_blocks.values().nth(pick);
+        match target {
+            Some(&(_, pointer, _)) if next_byte(cursor).is_multiple_of(2) => probe
+                .storage()
+                .set_misdirect_next_write(super::block_start_sector(pointer.address)),
+            _ => probe.storage().set_phantom_next_write(),
+        }
+        assert_eq!(probe.storage().pending_count(FILE), 0);
+        let byte = next_byte(cursor);
+        let lost = match probe.write_block(kind, &[byte, !byte]) {
+            Ok(lost) => lost,
+            Err(error) => {
+                assert_eq!(error, super::GridWriteError::NoSpace);
+                return;
+            }
+        };
+        assert!(matches!(
+            probe.read_block(lost, kind),
+            Err(super::GridError::Corrupt(_))
+        ));
+        if let Some(&(target_kind, pointer, ref payload)) = target {
+            let read = probe.read_block(pointer, target_kind);
+            if probe.storage().pending_count(FILE) == 0 {
+                assert_eq!(read.as_ref(), Ok(payload));
+            } else {
+                assert_eq!(
+                    read,
+                    corrupt(super::GridCorruptReason::BlockAddressMismatch)
+                );
+            }
+        }
+    }
+
+    fn scrub_fault_step(
+        grid: &SimGrid,
+        model: &super::sim::ReferenceModel,
+        cursor: &mut &[u8],
+        capacity: u64,
+    ) {
+        let probe = probe(grid, capacity);
+        let targets: Vec<super::BlockPointer> = model
+            .durable_blocks
+            .values()
+            .map(|&(_, pointer, _)| pointer)
+            .collect();
+        let mut scrubber = super::Scrubber::new(1 + usize::from(next_byte(cursor) % 4));
+        let fault_byte = next_byte(cursor);
+        let blocks: Vec<super::BlockPointer> = probe
+            .free_set_pointers()
+            .iter()
+            .chain(&targets)
+            .copied()
+            .collect();
+        let damaged = blocks[usize::from(fault_byte) % blocks.len()];
+        let fails = fault_byte >= 0xe0;
+        if fails {
+            probe
+                .storage()
+                .set_fail_at(usize::from(fault_byte % 4), std::io::ErrorKind::Other);
+        } else {
+            let byte_in_block = usize::from(next_byte(cursor)) * 257 % super::BLOCK_SIZE;
+            probe
+                .storage()
+                .corrupt_block_bit(FILE, damaged.address, byte_in_block, fault_byte);
+        }
+        let mut faults = Vec::new();
+        let mut checked = 0;
+        let mut found = 0;
+        for _ in 0..blocks.len() {
+            let report = scrubber.step(&probe, &targets, &mut faults);
+            checked += report.blocks_checked;
+            found += report.blocks_corrupt + report.io_errors;
+            if report.completed_tour {
+                break;
+            }
+        }
+        assert_eq!(checked, blocks.len());
+        assert_eq!(found, faults.len());
+        if fails {
+            assert_eq!(
+                faults.len(),
+                blocks.len().saturating_sub(usize::from(fault_byte % 4))
+            );
+            assert!(
+                faults
+                    .iter()
+                    .all(|fault| matches!(fault, super::ScrubFault::Io { .. }))
+            );
+        } else {
+            assert!(matches!(
+                faults.as_slice(),
+                [super::ScrubFault::Corrupt { pointer, .. }] if *pointer == damaged
+            ));
+        }
+    }
+
+    fn superblock_sectors(
+        storage: &super::sim::SimStorage,
+    ) -> [crate::storage::Sector; super::SUPERBLOCK_COPIES_COUNT] {
+        use crate::storage::Storage;
+
+        let mut sectors = [crate::storage::Sector::ZERO; super::SUPERBLOCK_COPIES_COUNT];
+        for (index, sector) in sectors.iter_mut().enumerate() {
+            let start = u64::try_from(index).expect("there are four copies");
+            match storage.read_sectors(FILE, start, std::slice::from_mut(sector)) {
+                Ok(()) => {}
+                Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof),
+            }
+        }
+        sectors
+    }
+
+    fn write_signed_superblock(
+        storage: &super::sim::SimStorage,
+        index: usize,
+        mut sector: crate::storage::Sector,
+    ) {
+        let bytes = sector.as_bytes_mut();
+        let checksum = super::sha256_bytes(&bytes[..super::SUPERBLOCK_BODY_SIZE]);
+        bytes[super::SUPERBLOCK_BODY_SIZE..].copy_from_slice(&checksum);
+        storage.write_raw_durable(FILE, index * crate::storage::SECTOR_SIZE, bytes);
+    }
+
+    fn changed_superblock_step(grid: &SimGrid, cursor: &mut &[u8], capacity: u64) {
+        let storage = grid.storage().reboot();
+        let sectors = superblock_sectors(&storage);
+        let mask = next_byte(cursor);
+        let offset_byte = usize::from(next_byte(cursor));
+        let offset = if mask & 0x80 == 0 {
+            offset_byte % (super::SUPERBLOCK_FIXED_SIZE + super::BLOCK_POINTER_SIZE)
+        } else {
+            offset_byte * 16 % super::SUPERBLOCK_BODY_SIZE
+        };
+        let value = next_byte(cursor);
+        for (index, sector) in sectors.iter().enumerate() {
+            if mask & (1 << index) == 0 {
+                continue;
+            }
+            let mut sector = *sector;
+            sector.as_bytes_mut()[offset] = value;
+            write_signed_superblock(&storage, index, sector);
+        }
+        if mask & 0x70 == 0x70 {
+            assert_eq!(
+                super::Grid::open(storage, FILE, capacity + 1)
+                    .map(|_| ())
+                    .map_err(|error| matches!(error, super::GridError::Corrupt(_))),
+                Err(true)
+            );
+            return;
+        }
+        match super::Grid::open(storage, FILE, capacity) {
+            Ok(opened) => {
+                let free_set = opened.free_set();
+                assert_eq!(free_set.allocated_count(), free_set.committed_count());
+                for pointer in opened.free_set_pointers().iter().chain(&opened.user_root()) {
+                    assert!(free_set.is_allocated(pointer.address));
+                }
+                assert_eq!(
+                    super::Grid::open(opened.storage().reboot(), FILE, capacity)
+                        .expect("an opened grid opens again")
+                        .sequence(),
+                    opened.sequence()
+                );
+            }
+            Err(super::GridError::Corrupt(_)) => assert_ne!(mask & 0x0f, 0),
+            Err(super::GridError::Io(error)) => panic!("the open gave {error}"),
+        }
+    }
+
+    fn changed_free_set_step(grid: &SimGrid, cursor: &mut &[u8], capacity: u64) {
+        let storage = grid.storage().reboot();
+        let opened = super::Grid::open(storage.reboot(), FILE, capacity)
+            .expect("the durable state is valid");
+        let pointer = opened.free_set_pointers()[0];
+        let mut block = super::read_block_sectors(&storage, FILE, capacity, pointer.address)
+            .expect("the free set block is intact");
+        let bytes = block.as_bytes_mut();
+        let payload_length = usize::try_from(u32::from_le_bytes(super::read_array(&bytes[12..16])))
+            .expect("a u32 fits in usize");
+        let selector = next_byte(cursor);
+        let offset_byte = usize::from(next_byte(cursor));
+        let bit = 1 << (selector >> 5);
+        let (offset, reason) = match selector % 4 {
+            0 => (
+                super::BLOCK_HEADER_SIZE + offset_byte % payload_length,
+                Some(super::GridCorruptReason::FreeSet),
+            ),
+            1 => (
+                super::BLOCK_HEADER_SIZE + payload_length + offset_byte * 128,
+                Some(super::GridCorruptReason::BlockPadding),
+            ),
+            2 => (offset_byte % 32, None),
+            _ => (12 + offset_byte % 4, None),
+        };
+        bytes[offset] ^= bit;
+        let checksum = super::compute_block_checksum(bytes);
+        bytes[32..64].copy_from_slice(&checksum);
+        let start = usize::try_from(super::block_start_sector(pointer.address))
+            .expect("the grid is small")
+            * crate::storage::SECTOR_SIZE;
+        storage.write_raw_durable(FILE, start, bytes);
+        let slot = super::superblock_slot_for_sequence(opened.sequence());
+        for (index, sector) in superblock_sectors(&storage).into_iter().enumerate() {
+            if index / super::SUPERBLOCK_MIRRORS_COUNT == slot {
+                let mut sector = sector;
+                sector.as_bytes_mut()[super::SUPERBLOCK_FIXED_SIZE + 8
+                    ..super::SUPERBLOCK_FIXED_SIZE + super::BLOCK_POINTER_SIZE]
+                    .copy_from_slice(&checksum);
+                write_signed_superblock(&storage, index, sector);
+            }
+        }
+        let error = super::Grid::open(storage, FILE, capacity)
+            .map(|_| ())
+            .expect_err("the free set block is changed");
+        match reason {
+            Some(reason) => assert_eq!(error, super::GridError::Corrupt(reason)),
+            None => assert!(matches!(error, super::GridError::Corrupt(_))),
         }
     }
 }
@@ -3845,6 +4319,20 @@ mod tests {
             ),
             Err(super::GridCorruptReason::BlockPadding)
         );
+    }
+
+    #[test]
+    fn is_zero_sees_each_byte() {
+        for length in 0..=40 {
+            let mut bytes = vec![0; length];
+            assert!(super::is_zero(&bytes));
+            assert_eq!(super::is_zero(&vec![0x80; length]), length == 0);
+            for index in 0..length {
+                bytes[index] = 0x80;
+                assert!(!super::is_zero(&bytes), "byte {index} of {length}");
+                bytes[index] = 0;
+            }
+        }
     }
 
     #[test]

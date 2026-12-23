@@ -715,6 +715,114 @@ pub(crate) mod fuzz {
         queries
     }
 
+    fn encode_block(header: &[u8], outputs: &[&[u8]]) -> crate::block::Block {
+        use crate::serialize::{Decode, Encode};
+
+        let mut raw = header.to_vec();
+        raw.resize(crate::block::BLOCK_HEADER_SIZE, 0);
+        let transactions: Vec<&[&[u8]]> = outputs.chunks(3).collect();
+        crate::serialize::write_compact_size(&mut raw, transactions.len());
+        for outputs in transactions {
+            1_i32.encode(&mut raw);
+            crate::serialize::write_compact_size(&mut raw, 1);
+            [0xff; 36].encode(&mut raw);
+            crate::serialize::write_string(&mut raw, &[]);
+            u32::MAX.encode(&mut raw);
+            crate::serialize::write_compact_size(&mut raw, outputs.len());
+            for script in outputs {
+                1_i64.encode(&mut raw);
+                crate::serialize::write_string(&mut raw, script);
+            }
+            0_u32.encode(&mut raw);
+        }
+        let mut input = raw.as_slice();
+        let block = crate::block::Block::decode(&mut input).expect("the written block decodes");
+        assert!(input.is_empty());
+        block
+    }
+
+    fn encode_undo(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        spent: &[&[u8]],
+        overwritten: &[&[u8]],
+    ) -> Vec<u8> {
+        use crate::serialize::Encode;
+
+        let mut undo = Vec::new();
+        crate::utxo::UNDO_FORMAT_VERSION.encode(&mut undo);
+        block_hash.encode(&mut undo);
+        for scripts in [spent, overwritten] {
+            crate::serialize::write_compact_size(&mut undo, scripts.len());
+            for (index, script) in scripts.iter().enumerate() {
+                [1; 32].encode(&mut undo);
+                u32::try_from(index)
+                    .expect("there are at most 32 scripts")
+                    .encode(&mut undo);
+                1_u32.encode(&mut undo);
+                u8::from(index % 2 == 0).encode(&mut undo);
+                [0; crate::utxo_forest::OUT_NUM_BYTES].encode(&mut undo);
+                1_i64.encode(&mut undo);
+                crate::serialize::write_string(&mut undo, script);
+            }
+        }
+        undo
+    }
+
+    fn block_check(header: &[u8], queries: &[&[u8]], split_byte: u8) {
+        let mut rest = queries;
+        let mut take = |count: u8| {
+            let (taken, tail) = rest.split_at(usize::from(count).min(rest.len()));
+            rest = tail;
+            taken
+        };
+        let overwritten = take(split_byte % 4);
+        let spent = take((split_byte / 4) % 8);
+        let outputs = rest;
+        let block = encode_block(header, outputs);
+        let block_hash = block.header.hash();
+        let undo = encode_undo(block_hash, spent, overwritten);
+        let from_undo = super::BasicFilter::from_block_and_undo(&block, &undo);
+        let is_unspendable = |script: &&[u8]| script.first() == Some(&crate::script::OP_RETURN);
+        if spent.iter().chain(overwritten).any(is_unspendable) {
+            assert_eq!(from_undo, Err(super::UndoError::UnspendableScript));
+            return;
+        }
+
+        let expected: std::collections::BTreeSet<&[u8]> = outputs
+            .iter()
+            .filter(|script| !is_unspendable(script))
+            .chain(spent)
+            .filter(|script| !script.is_empty())
+            .copied()
+            .collect();
+        let filter = from_undo.expect("the written undo is valid");
+        assert_eq!(
+            filter,
+            super::BasicFilter::from_elements(block_hash, expected.iter().copied())
+        );
+        assert_eq!(
+            filter,
+            super::BasicFilter::from_block(&block, spent.iter().copied())
+        );
+        assert_eq!(filter.block_hash(), block_hash);
+        assert_eq!(filter.element_count(), expected.len());
+        assert!(expected.iter().all(|script| filter.match_script(script)));
+
+        let mut other_block = undo.clone();
+        other_block[size_of::<u32>()] ^= 1;
+        assert_eq!(
+            super::BasicFilter::from_block_and_undo(&block, &other_block),
+            Err(super::UndoError::BlockHashMismatch)
+        );
+        let cut = usize::from(split_byte) % undo.len();
+        assert_eq!(
+            super::decode_undo_spent_scripts(block_hash, &undo[..cut]),
+            Err(super::UndoError::Decode(
+                crate::serialize::Error::UnexpectedEnd
+            ))
+        );
+    }
+
     pub fn blockfilter(data: &[u8]) {
         let mut hash_bytes = [0u8; 32];
         for (slot, byte) in hash_bytes.iter_mut().zip(data) {
@@ -754,6 +862,12 @@ pub(crate) mod fuzz {
         assert_eq!(
             built.match_any(queries.iter().copied()),
             !queries.is_empty()
+        );
+
+        block_check(
+            &hash_bytes,
+            &queries,
+            filter_bytes.first().copied().unwrap_or(0),
         );
 
         let _ = super::decode_undo_spent_scripts(block_hash, filter_bytes);

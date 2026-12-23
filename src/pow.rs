@@ -516,7 +516,92 @@ pub(crate) mod fuzz {
 
     pub(crate) fn work_check(header: &crate::block::BlockHeader) {
         if let Some(target) = super::Target::from_bits(header.bits, [0xff; 32]) {
-            assert!(super::Work::of(target) >= super::Work::ONE);
+            let work = super::Work::of(target);
+            assert!(work >= super::Work::ONE);
+            assert_eq!(super::Work::MAX.saturating_add(work), super::Work::MAX);
+            for number in [work, super::Work::from_be_bytes(target.0)] {
+                let decimal = number.decimal().to_string();
+                assert!(decimal.len() <= super::Decimal::LENGTH_MAX);
+                assert!(!decimal.starts_with('0'));
+                assert_eq!(from_decimal(&decimal), number);
+            }
+            let difficulty = super::difficulty(header.bits);
+            assert!(difficulty.is_finite());
+            assert!(difficulty > 0.0);
+        }
+    }
+
+    fn from_decimal(decimal: &str) -> super::Work {
+        decimal.bytes().fold(super::Work::ZERO, |number, digit| {
+            assert!(digit.is_ascii_digit());
+            number
+                .shifted_left(3)
+                .saturating_add(number.shifted_left(1))
+                .saturating_add(super::Work {
+                    high: 0,
+                    low: u128::from(digit - b'0'),
+                })
+        })
+    }
+
+    pub(crate) fn permits_bits_change_check(header: &crate::block::BlockHeader) {
+        for network in [
+            crate::chainparams::Network::Mainnet,
+            crate::chainparams::Network::Signet,
+        ] {
+            let limit = network.pow_limit();
+            let Some(below) = super::Target::from_bits(header.bits, limit) else {
+                continue;
+            };
+            let permits =
+                |height, bits| super::permits_bits_change(network, height, header.bits, bits);
+            assert!(permits(2015, header.bits));
+            assert_eq!(permits(2017, header.nonce), header.nonce == header.bits);
+            for bits in [header.nonce, header.bits ^ (header.nonce >> 12)] {
+                let change = super::Target::from_bits(bits, limit);
+                if !permits(2016, bits) {
+                    assert_ne!(bits, header.bits);
+                    continue;
+                }
+                let target = change.expect("a permitted target is a valid target");
+                let below = super::Work::from_be_bytes(below.0);
+                let target = super::Work::from_be_bytes(target.0);
+                assert!(target <= below.shifted_left(2));
+                assert!(target.shifted_left(3) >= below);
+            }
+        }
+        for network in [
+            crate::chainparams::Network::Testnet4,
+            crate::chainparams::Network::Regtest,
+        ] {
+            assert!(super::permits_bits_change(
+                network,
+                2016,
+                header.bits,
+                header.nonce
+            ));
+        }
+    }
+
+    pub(crate) fn period_end_bits_check(
+        network: crate::chainparams::Network,
+        ancestors: crate::chain::Ancestors<'_>,
+        first: &crate::block::BlockHeader,
+    ) {
+        let last = ancestors.last();
+        let limit = network.pow_limit();
+        let bits_below = match network {
+            crate::chainparams::Network::Testnet4 => first.bits,
+            crate::chainparams::Network::Mainnet | crate::chainparams::Network::Signet => last.bits,
+            crate::chainparams::Network::Regtest => return,
+        };
+        let required = super::required_bits(network, ancestors, last.nonce);
+        assert_eq!(
+            required,
+            super::retargeted_bits(bits_below, first.time, last.time, limit)
+        );
+        if let Some(bits) = required {
+            assert!(super::permits_bits_change(network, 2016, bits_below, bits));
         }
     }
 
@@ -530,6 +615,13 @@ pub(crate) mod fuzz {
             let genesis = network.genesis();
             for (index, header) in headers.iter().enumerate() {
                 let batch = &headers[..index];
+                if index + 1 < headers.len()
+                    && let [.., second_below, below] = batch
+                    && second_below == header
+                    && below == header
+                {
+                    continue;
+                }
                 let ancestors = crate::chain::Ancestors::on_tip(&genesis, batch);
                 let required = super::required_bits(network, ancestors, header.time);
                 let last_bits = batch.last().unwrap_or(&genesis).bits;

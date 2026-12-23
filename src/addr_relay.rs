@@ -405,6 +405,8 @@ pub(crate) mod fuzz {
 
     const NETWORK_UNASSIGNED: u8 = 0;
 
+    const ONION_FLAG: u8 = 4;
+
     const CLOCK_START: u64 = u64::MAX / 2;
 
     const KNOWN_LENGTHS: [(u8, usize); 5] = [
@@ -563,26 +565,33 @@ pub(crate) mod fuzz {
             if let Ok(addresses) = &decoded {
                 check_addresses(addresses);
             }
+            check_ignored_count(payload, &decoded);
             session.receive(msg_type, payload, decoded);
         }
 
-        let addresses = written_addresses(data, count);
+        let addresses = written_addresses(data, count, mode & ONION_FLAG != 0);
         check_addresses(&addresses);
         let tail = Tail::new(mode, choice);
 
-        let v1_count = match tail {
+        let v1_addresses: Vec<crate::net::NetSocketAddr> = addresses
+            .iter()
+            .copied()
+            .filter(|address| address.ip().is_some())
+            .collect();
+        let declared_count = |count| match tail {
             Tail::TooMany => crate::p2p_bounds::ADDR_COUNT_MAX + 1 + count,
             Tail::None | Tail::Dropped { .. } | Tail::WrongLength { .. } | Tail::TooLong { .. } => {
                 count
             }
         };
+        let v1_count = declared_count(v1_addresses.len());
         let v1_expected = if v1_count > crate::p2p_bounds::ADDR_COUNT_MAX {
             Err(super::AddrError::TooMany(v1_count))
         } else {
-            Ok(addresses.clone())
+            Ok(v1_addresses.clone())
         };
 
-        let v2_count = v1_count + usize::from(tail.entry().is_some());
+        let v2_count = declared_count(count) + usize::from(tail.entry().is_some());
         let v2_expected = match tail {
             _ if v2_count > crate::p2p_bounds::ADDR_COUNT_MAX => {
                 Err(super::AddrError::TooMany(v2_count))
@@ -610,6 +619,7 @@ pub(crate) mod fuzz {
         ] {
             let decoded = decode(msg_type, &payload);
             assert_eq!(decoded, expected, "{tail:?}");
+            check_ignored_count(&payload, &decoded);
             session.receive(msg_type, &payload, decoded);
         }
 
@@ -629,8 +639,45 @@ pub(crate) mod fuzz {
             let round_tripped =
                 super::decode(format, &mut cursor).expect("encoded payload decodes cleanly");
             assert!(cursor.is_empty());
-            assert_eq!(round_tripped, wire_entries);
+            let expected: Vec<super::WireAddr> = wire_entries
+                .iter()
+                .copied()
+                .filter(|entry| format == super::AddrFormat::V2 || entry.addr.ip().is_some())
+                .collect();
+            assert_eq!(round_tripped, expected);
         }
+
+        if let Some(&entry) = wire_entries.first() {
+            let too_many = crate::p2p_bounds::ADDR_COUNT_MAX + 1 + usize::from(choice);
+            for format in [super::AddrFormat::V1, super::AddrFormat::V2] {
+                assert_eq!(
+                    super::encode(format, &vec![entry; too_many]),
+                    Err(super::AddrError::TooMany(too_many))
+                );
+            }
+        }
+
+        let mut full = super::AddrBucket::getaddr_sent(CLOCK_START);
+        let received = full
+            .receive_payload(
+                super::AddrFormat::V2,
+                &v2_payload(&addresses, count, None),
+                CLOCK_START,
+            )
+            .expect("the written payload is valid");
+        assert_eq!(received.accepted().len(), count);
+        assert_eq!(received.rate_limited(), 0);
+    }
+
+    fn check_ignored_count(
+        payload: &[u8],
+        decoded: &Result<Vec<crate::net::NetSocketAddr>, super::AddrError>,
+    ) {
+        let expected = match decoded {
+            Err(super::AddrError::TooMany(count)) => Err(super::AddrError::TooMany(*count)),
+            _ => Ok(()),
+        };
+        assert_eq!(super::check_ignored_addr_count(payload), expected);
     }
 
     fn decode(
@@ -650,10 +697,15 @@ pub(crate) mod fuzz {
     fn check_addresses(addresses: &[crate::net::NetSocketAddr]) {
         assert!(addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
         for address in addresses {
-            match address.addr() {
-                crate::net::NetAddr::V4(_) | crate::net::NetAddr::TorV3(_) => {}
-                crate::net::NetAddr::V6(ip) => assert_eq!(ip.to_ipv4_mapped(), None, "{address}"),
-            }
+            let network = match address.addr() {
+                crate::net::NetAddr::V4(_) => super::AddrNetwork::Ipv4,
+                crate::net::NetAddr::TorV3(_) => super::AddrNetwork::Onion,
+                crate::net::NetAddr::V6(ip) => {
+                    assert_eq!(ip.to_ipv4_mapped(), None, "{address}");
+                    super::AddrNetwork::Ipv6
+                }
+            };
+            assert_eq!(super::AddrNetwork::from_net_addr(address.addr()), network);
         }
     }
 
@@ -669,7 +721,11 @@ pub(crate) mod fuzz {
             .expect("the encode writes the checksum")
     }
 
-    fn written_addresses(data: &[u8], count: usize) -> Vec<crate::net::NetSocketAddr> {
+    fn written_addresses(
+        data: &[u8],
+        count: usize,
+        with_onion: bool,
+    ) -> Vec<crate::net::NetSocketAddr> {
         let mut bytes = data.iter().copied().cycle();
         (0..count)
             .map(|_| {
@@ -684,6 +740,14 @@ pub(crate) mod fuzz {
                     .split_first_chunk::<16>()
                     .expect("an entry holds an ip");
                 let port = <[u8; 2]>::try_from(port).expect("an entry holds a port");
+                if with_onion && ip[0] % 2 == 1 {
+                    let mut pubkey = [ip[0]; 32];
+                    pubkey[16..].copy_from_slice(ip);
+                    return crate::net::NetSocketAddr::new(
+                        crate::net::NetAddr::TorV3(pubkey),
+                        u16::from_be_bytes(port),
+                    );
+                }
                 let ip = std::net::IpAddr::V6(std::net::Ipv6Addr::from(*ip)).to_canonical();
                 crate::net::NetSocketAddr::from_socket_addr(std::net::SocketAddr::new(
                     ip,

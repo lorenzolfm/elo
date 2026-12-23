@@ -1089,6 +1089,241 @@ pub(crate) mod fuzz {
         assert_eq!(find(target), Ok(Some(encoded.as_slice())));
     }
 
+    const LARGE_BLOCK_ONE_IN: u32 = 256;
+
+    const SIZE_MARKER: u8 = 0xf0;
+
+    const SIGOPS_MARKER: u8 = 0xf1;
+
+    const HEIGHT_RAISE_MAX: usize = 16;
+
+    struct Repaired {
+        position: crate::chain::BlockPosition,
+        block: super::Block,
+        commits: bool,
+    }
+
+    fn repair(block: &super::Block, may_be_large: bool) -> Option<Repaired> {
+        let transactions = block.transactions.as_ref()?;
+        let coinbase = &transactions.first;
+        let input = coinbase.coinbase_input()?;
+        let prev_median_time_past = block.header.time.checked_sub(1)?;
+        let [network_byte, height_byte, commit_byte, extra_byte] =
+            block.header.version.to_le_bytes();
+        let network = NETWORKS[usize::from(network_byte) % NETWORKS.len()];
+        let base_height = [
+            1,
+            network.bip34_height().get(),
+            network.csv_height().get(),
+            network.segwit_height().max(1),
+        ][usize::from(height_byte) % 4];
+        let height = std::num::NonZeroUsize::MIN
+            .saturating_add(base_height - 1 + usize::from(height_byte >> 4) % HEIGHT_RAISE_MAX);
+
+        let mut script_sig = super::encode_bip34_height(height).as_slice().to_vec();
+        script_sig.extend_from_slice(&input.script_sig);
+        script_sig.resize(script_sig.len().clamp(2, 100), 0);
+        let mut outputs = coinbase.outputs().to_vec();
+        match extra_byte {
+            SIGOPS_MARKER if may_be_large => outputs.push(crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![0xae; 980 + usize::from(network_byte >> 2)],
+            }),
+            SIZE_MARKER if may_be_large => outputs.push(crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: vec![
+                    0;
+                    crate::transaction::BLOCK_BASE_SIZE_MAX
+                        - block.size_without_witness().min(1024)
+                        - usize::from(network_byte)
+                ],
+            }),
+            _ => {}
+        }
+        let has_witness = transactions
+            .rest
+            .iter()
+            .any(crate::transaction::Transaction::has_witness);
+        let commits =
+            height.get() >= network.segwit_height() && (has_witness || commit_byte % 2 == 0);
+        let witness = if commits {
+            let reserved_value = [commit_byte; 32];
+            outputs.push(crate::transaction::TxOut {
+                value: 0,
+                script_pubkey: super::witness_commitment_script(
+                    transactions
+                        .rest
+                        .iter()
+                        .map(crate::transaction::Transaction::wtxid),
+                    reserved_value,
+                ),
+            });
+            crate::transaction::Witness::from_reserved_value(reserved_value)
+        } else {
+            crate::transaction::Witness::default()
+        };
+        let first = crate::transaction::Transaction::new(
+            coinbase.version,
+            vec![crate::transaction::TxIn {
+                script_sig,
+                witness,
+                ..input.clone()
+            }],
+            outputs,
+            if commit_byte < 0xe0 {
+                0
+            } else {
+                block.header.nonce
+            },
+        )?;
+        let mut repaired = super::Block {
+            header: block.header,
+            transactions: Some(super::Transactions {
+                first,
+                rest: transactions.rest.clone(),
+            }),
+        };
+        repaired.header.merkle_root = repaired.merkle_root().hash;
+        Some(Repaired {
+            position: crate::chain::BlockPosition::new(
+                network,
+                height,
+                repaired.header.hash(),
+                prev_median_time_past,
+            ),
+            block: repaired,
+            commits,
+        })
+    }
+
+    fn repaired_check(block: &super::Block, may_be_large: bool) {
+        let Some(Repaired {
+            position,
+            block,
+            commits,
+        }) = repair(block, may_be_large)
+        else {
+            return;
+        };
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let matched = super::MatchedHeader::new(position, block.header)
+            .expect("the position has the hash of the header");
+        assert_eq!(matched.position(), position);
+        let mut body = &raw[super::BLOCK_HEADER_SIZE..];
+        let downloaded = matched
+            .decode_body(&mut body)
+            .expect("the encoded body decodes");
+        assert!(body.is_empty());
+        let result = downloaded.check();
+        assert_eq!(
+            result.as_ref().map(|checked| &checked.checked),
+            super::PositionedBlock::new(block.clone(), position.position())
+                .expect("the position has the hash of the header")
+                .check()
+                .as_ref()
+        );
+        let from_raw = super::CheckedBlock::decode_raw(position, &raw);
+        assert_eq!(from_raw.as_ref(), result.as_ref().ok());
+
+        let transactions = block.transactions.as_ref().expect("a repaired coinbase");
+        match &result {
+            Ok(checked) => {
+                assert!(block.size_without_witness() <= crate::transaction::BLOCK_BASE_SIZE_MAX);
+                assert!(block.weight() <= crate::transaction::BLOCK_WEIGHT_MAX);
+                assert_eq!(checked.raw(), raw);
+                assert_eq!(checked.buffered_bytes(), raw.len());
+                assert_eq!(checked.position(), position);
+                assert_eq!(checked.height(), position.height());
+                assert_eq!(checked.header(), block.header);
+                assert_eq!(checked.transactions_count().get(), transactions.len());
+                assert_eq!(checked.rest().len(), transactions.rest.len());
+                assert_eq!(checked.rest_shared().len(), transactions.rest.len());
+                assert_eq!(checked.coinbase().txid(), transactions.first.txid());
+                let outputs_count: usize = transactions
+                    .iter()
+                    .map(|transaction| transaction.outputs().len())
+                    .sum();
+                assert_eq!(checked.outputs_count() as usize, outputs_count);
+            }
+            Err(super::CheckError::Mutated(error)) => {
+                let has_witness = transactions
+                    .iter()
+                    .any(crate::transaction::Transaction::has_witness);
+                match error {
+                    super::MutationError::DuplicateTransactions => {}
+                    super::MutationError::UnexpectedWitness => {
+                        assert!(!commits);
+                        assert!(has_witness);
+                    }
+                    super::MutationError::WitnessReservedValue
+                    | super::MutationError::WitnessMerkleRoot => assert!(!commits),
+                    super::MutationError::MerkleRoot
+                    | super::MutationError::TransactionOf64Bytes => {
+                        panic!("a repaired block gives {error:?}")
+                    }
+                }
+            }
+            Err(super::CheckError::Invalid(error)) => match error {
+                super::BlockError::BaseSizeTooLarge => {
+                    assert!(block.size_without_witness() > crate::transaction::BLOCK_BASE_SIZE_MAX)
+                }
+                super::BlockError::WeightTooLarge => {
+                    assert!(block.weight() > crate::transaction::BLOCK_WEIGHT_MAX);
+                }
+                super::BlockError::Empty
+                | super::BlockError::CoinbaseMissing
+                | super::BlockError::CoinbaseHeight => {
+                    panic!("a repaired block gives {error:?}")
+                }
+                super::BlockError::MultipleCoinbases
+                | super::BlockError::Transaction(_)
+                | super::BlockError::SigOpsTooMany
+                | super::BlockError::NonFinalTransaction => {}
+            },
+        }
+
+        raw.push(0);
+        assert_eq!(super::CheckedBlock::decode_raw(position, &raw), None);
+        let mut other_header = block.header;
+        other_header.nonce ^= 1;
+        assert_eq!(super::MatchedHeader::new(position, other_header), None);
+        if commits && !matches!(result, Err(super::CheckError::Mutated(_))) {
+            changed_commitment_check(position, &block);
+        }
+    }
+
+    fn changed_commitment_check(position: crate::chain::BlockPosition, block: &super::Block) {
+        let transactions = block.transactions.as_ref().expect("a repaired coinbase");
+        for (witness, error) in [
+            (
+                crate::transaction::Witness::default(),
+                super::MutationError::WitnessReservedValue,
+            ),
+            (
+                crate::transaction::Witness::from_reserved_value(
+                    block.header.hash().to_byte_array(),
+                ),
+                super::MutationError::WitnessMerkleRoot,
+            ),
+        ] {
+            let mut changed = block.clone();
+            changed.transactions = Some(super::Transactions {
+                first: transactions
+                    .first
+                    .with_coinbase_witness(witness)
+                    .expect("the first transaction is a coinbase"),
+                rest: transactions.rest.clone(),
+            });
+            assert_eq!(
+                super::PositionedBlock::new(changed, position.position())
+                    .expect("the witness does not change the hash")
+                    .check(),
+                Err(super::CheckError::Mutated(error))
+            );
+        }
+    }
+
     pub fn block(data: &[u8]) {
         assert_raw_scan_matches_decode(data);
         assert_scan_summary_matches_decode_exact(data);
@@ -1115,6 +1350,9 @@ pub(crate) mod fuzz {
                 !transaction.has_witness()
             );
         }
+
+        let may_be_large = crate::serialize::fuzz::is_sampled(data, LARGE_BLOCK_ONE_IN);
+        repaired_check(&block, may_be_large);
 
         let mut rooted = block.clone();
         rooted.header.merkle_root = block.merkle_root().hash;

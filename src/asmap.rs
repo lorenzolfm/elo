@@ -457,10 +457,223 @@ pub(crate) mod fuzz {
         out
     }
 
+    const TRIE_MARKER: u8 = 0xfc;
+
+    const TRIE_BYTES_MAX: usize = 512;
+
+    const FLIPS_COUNT: u8 = 16;
+
+    enum Trie {
+        Return(u32),
+        Default(u32, Box<Trie>),
+        Match {
+            length: u8,
+            bits: u8,
+            then: Box<Trie>,
+        },
+        Jump {
+            zero: Box<Trie>,
+            one: Box<Trie>,
+        },
+    }
+
+    fn take_byte(cursor: &mut &[u8]) -> u8 {
+        if let Some((&first, rest)) = cursor.split_first() {
+            *cursor = rest;
+            first
+        } else {
+            0
+        }
+    }
+
+    impl Trie {
+        fn take(cursor: &mut &[u8], bits_left: u8, prev: super::PrevInstruction) -> Trie {
+            let after_default = prev == super::PrevInstruction::Default;
+            if bits_left == 0 || (cursor.is_empty() && !after_default) {
+                return Trie::Return(Trie::take_asn(cursor));
+            }
+            match take_byte(cursor) % 8 {
+                0 if !after_default => Trie::Return(Trie::take_asn(cursor)),
+                1..=2 if !after_default => {
+                    let asn = Trie::take_asn(cursor);
+                    let then = Trie::take(cursor, bits_left, super::PrevInstruction::Default);
+                    Trie::Default(asn, Box::new(then))
+                }
+                3..=4 => {
+                    let bits_left = bits_left - 1;
+                    let zero = Trie::take(cursor, bits_left, super::PrevInstruction::Jump);
+                    let one = Trie::take(cursor, bits_left, super::PrevInstruction::Jump);
+                    Trie::Jump {
+                        zero: Box::new(zero),
+                        one: Box::new(one),
+                    }
+                }
+                _ => {
+                    let after_incomplete =
+                        prev == super::PrevInstruction::Match { complete: false };
+                    let length = if after_incomplete && bits_left < super::MATCH_BITS_COMPLETE {
+                        return Trie::Return(Trie::take_asn(cursor));
+                    } else if after_incomplete {
+                        super::MATCH_BITS_COMPLETE
+                    } else {
+                        (1 + take_byte(cursor) % super::MATCH_BITS_COMPLETE).min(bits_left)
+                    };
+                    let bits = take_byte(cursor) >> (super::MATCH_BITS_COMPLETE - length);
+                    let prev = super::PrevInstruction::Match {
+                        complete: length == super::MATCH_BITS_COMPLETE,
+                    };
+                    let then = Trie::take(cursor, bits_left - length, prev);
+                    Trie::Match {
+                        length,
+                        bits,
+                        then: Box::new(then),
+                    }
+                }
+            }
+        }
+
+        fn take_asn(cursor: &mut &[u8]) -> u32 {
+            let width = take_byte(cursor) % 25;
+            let bytes = [take_byte(cursor), take_byte(cursor), take_byte(cursor), 0];
+            super::ASN_MIN + (u32::from_le_bytes(bytes) & ((1 << width) - 1))
+        }
+
+        fn write(&self, bits_out: &mut Vec<u8>) {
+            match self {
+                Trie::Return(asn) => {
+                    bits_out.push(0);
+                    write_number(bits_out, *asn, super::ASN_MIN, &super::ASN_BIT_SIZES);
+                }
+                Trie::Default(asn, then) => {
+                    bits_out.extend([1, 1, 1]);
+                    write_number(bits_out, *asn, super::ASN_MIN, &super::ASN_BIT_SIZES);
+                    then.write(bits_out);
+                }
+                Trie::Match { length, bits, then } => {
+                    bits_out.extend([1, 1, 0]);
+                    let pattern = (1_u32 << length) + u32::from(*bits);
+                    write_number(bits_out, pattern, super::MATCH_MIN, &super::MATCH_BIT_SIZES);
+                    then.write(bits_out);
+                }
+                Trie::Jump { zero, one } => {
+                    let mut zero_bits = Vec::new();
+                    zero.write(&mut zero_bits);
+                    let offset = u32::try_from(zero_bits.len()).expect("a small trie");
+                    bits_out.extend([1, 0]);
+                    write_number(bits_out, offset, super::JUMP_MIN, &super::JUMP_BIT_SIZES);
+                    bits_out.extend(zero_bits);
+                    one.write(bits_out);
+                }
+            }
+        }
+
+        fn lookup(&self, ip: &[u8; 16]) -> Option<u32> {
+            let ip_bit = |position: u8| (ip[usize::from(position / 8)] >> (7 - position % 8)) & 1;
+            let mut node = self;
+            let mut position = 0;
+            let mut default_asn = None;
+            loop {
+                match node {
+                    Trie::Return(asn) => return Some(*asn),
+                    Trie::Default(asn, then) => {
+                        default_asn = Some(*asn);
+                        node = then;
+                    }
+                    Trie::Match { length, bits, then } => {
+                        let found = (position..position + length)
+                            .fold(0, |found, position| found * 2 + ip_bit(position));
+                        if found != *bits {
+                            return default_asn;
+                        }
+                        position += length;
+                        node = then;
+                    }
+                    Trie::Jump { zero, one } => {
+                        node = if ip_bit(position) == 0 { zero } else { one };
+                        position += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_number<const N: usize>(
+        bits_out: &mut Vec<u8>,
+        number: u32,
+        minimum: u32,
+        bit_sizes: &[u8; N],
+    ) {
+        let mut rest = number.checked_sub(minimum).expect("a number in range");
+        for (index, &size) in bit_sizes.iter().enumerate() {
+            let is_last = index + 1 == N;
+            if rest < 1 << size {
+                if !is_last {
+                    bits_out.push(0);
+                }
+                bits_out.extend((0..size).rev().map(|bit| u8::from((rest >> bit) & 1 != 0)));
+                return;
+            }
+            assert!(!is_last);
+            bits_out.push(1);
+            rest -= 1 << size;
+        }
+    }
+
+    fn check_trie(data: &[u8]) {
+        let Some((ip, mut cursor)) = data.split_first_chunk::<16>() else {
+            return;
+        };
+        let change = usize::from(u16::from_le_bytes([
+            take_byte(&mut cursor),
+            take_byte(&mut cursor),
+        ]));
+        let mut cursor = &cursor[..cursor.len().min(TRIE_BYTES_MAX)];
+        let trie = Trie::take(
+            &mut cursor,
+            super::IP_BITS_STANDARD,
+            super::PrevInstruction::Jump,
+        );
+        let mut bits = Vec::new();
+        trie.write(&mut bits);
+        let raw = bits_to_le_bytes(&bits);
+        assert!(super::sanity_check(&raw[..change % raw.len()], super::IP_BITS_STANDARD).is_err());
+        assert!(super::sanity_check(&raw[..raw.len() - 1], super::IP_BITS_STANDARD).is_err());
+        let map = super::Asmap::from_bytes(raw.clone()).expect("the written trie is valid");
+        for flip in (0..FLIPS_COUNT).chain([super::IP_BITS_STANDARD]) {
+            let mut ip = *ip;
+            if flip < super::IP_BITS_STANDARD {
+                ip[usize::from(flip / 8)] ^= 0x80 >> (flip % 8);
+            }
+            assert_eq!(
+                map.lookup_ipv6_bytes(&ip).map(std::num::NonZeroU32::get),
+                trie.lookup(&ip)
+            );
+        }
+
+        let mut changed = raw;
+        let index = change % (changed.len() * 8);
+        changed[index / 8] ^= 1 << (index % 8);
+        let interpreted = super::interpret_raw(&changed, ip, super::IP_BITS_STANDARD);
+        if super::sanity_check(&changed, super::IP_BITS_STANDARD).is_ok() {
+            assert!(interpreted.is_ok());
+        }
+    }
+
+    fn check_interpret(raw: &[u8], ip: &[u8], ip_bits: u8) {
+        let interpreted = super::interpret_raw(raw, ip, ip_bits);
+        if super::sanity_check(raw, ip_bits).is_ok() {
+            assert_strict_prefixes_invalid(raw, ip_bits);
+            assert!(interpreted.is_ok());
+        }
+    }
+
     pub fn asmap(data: &[u8]) {
         let Some((&header, rest)) = data.split_first() else {
             return;
         };
+        if header >= TRIE_MARKER {
+            check_trie(rest);
+        }
         match header & 3 {
             0 => {
                 let Some((&ip, raw)) = rest.split_first_chunk::<16>() else {
@@ -546,10 +759,7 @@ pub(crate) mod fuzz {
                     return;
                 }
                 let (ip, raw) = after_bits.split_at(ip_bytes_len);
-                if super::sanity_check(raw, ip_bits).is_ok() {
-                    assert_strict_prefixes_invalid(raw, ip_bits);
-                    assert!(super::interpret_raw(raw, ip, ip_bits).is_ok());
-                }
+                check_interpret(raw, ip, ip_bits);
             }
             _ => {
                 let Some((&bits_byte, after_bits)) = rest.split_first() else {
@@ -562,10 +772,7 @@ pub(crate) mod fuzz {
                 }
                 let (ip, raw_bits) = after_bits.split_at(ip_bytes_len);
                 let asmap = bits_to_le_bytes(raw_bits);
-                if super::sanity_check(&asmap, ip_bits).is_ok() {
-                    assert_strict_prefixes_invalid(&asmap, ip_bits);
-                    assert!(super::interpret_raw(&asmap, ip, ip_bits).is_ok());
-                }
+                check_interpret(&asmap, ip, ip_bits);
             }
         }
     }

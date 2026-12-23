@@ -1359,6 +1359,8 @@ pub(crate) mod fuzz {
 
     const MAX_STEPS: usize = 48;
 
+    const UNDO_COINS_START: usize = size_of::<u32>() + 32;
+
     struct ByteCursor<'a> {
         data: &'a [u8],
         pos: usize,
@@ -1478,6 +1480,10 @@ pub(crate) mod fuzz {
     }
 
     pub(crate) fn assert_full_forest_invariants(forest: &super::LiveForest) {
+        assert_forest_invariants_since(forest, &super::LiveForest::new());
+    }
+
+    fn assert_forest_invariants_since(forest: &super::LiveForest, checked: &super::LiveForest) {
         let num_leaves = forest.num_leaves();
         let expected_len = super::expected_nodes_len(num_leaves).expect("fits");
         assert_eq!(forest.nodes().len(), expected_len);
@@ -1489,6 +1495,10 @@ pub(crate) mod fuzz {
         }
         let rows = crate::utreexo::forest_rows(num_leaves);
         let mut seen_leaves = 0u64;
+        let same_layout =
+            checked.num_leaves() > 0 && crate::utreexo::forest_rows(checked.num_leaves()) == rows;
+        let is_checked =
+            |index: usize| same_layout && forest.nodes().get(index) == checked.nodes().get(index);
         for row in 0..=rows {
             let valid_cols = num_leaves >> row;
             let row_capacity = 1u64 << (rows - row);
@@ -1507,18 +1517,26 @@ pub(crate) mod fuzz {
                 if row == 0 {
                     seen_leaves += 1;
                     assert_eq!(forest.leaf_position(&hash), Some(pos));
-                    assert_eq!(forest.leaf_at(pos), Some(hash));
+                    if !is_checked(idx) {
+                        assert_eq!(forest.leaf_at(pos), Some(hash));
+                    }
                 } else {
                     let left_pos = crate::utreexo::row_col_to_pos(row - 1, col << 1, rows);
                     let right_pos = left_pos + 1;
-                    let left = forest.nodes()[usize::try_from(left_pos).expect("fits")];
-                    let right = forest.nodes()[usize::try_from(right_pos).expect("fits")];
+                    let left_idx = usize::try_from(left_pos).expect("fits");
+                    let right_idx = usize::try_from(right_pos).expect("fits");
+                    let left = forest.nodes()[left_idx];
+                    let right = forest.nodes()[right_idx];
                     assert_eq!(left == super::EMPTY_NODE, right == super::EMPTY_NODE);
+                    let is_checked =
+                        is_checked(idx) && is_checked(left_idx) && is_checked(right_idx);
                     if left == super::EMPTY_NODE {
                         seen_leaves += 1;
                         assert_eq!(forest.leaf_position(&hash), Some(pos));
-                        assert_eq!(forest.leaf_at(pos), Some(hash));
-                    } else {
+                        if !is_checked {
+                            assert_eq!(forest.leaf_at(pos), Some(hash));
+                        }
+                    } else if !is_checked {
                         assert_eq!(hash, crate::utreexo::parent_hash(left, right));
                         assert_eq!(forest.leaf_at(pos), None);
                     }
@@ -1533,6 +1551,7 @@ pub(crate) mod fuzz {
         stump: &crate::utreexo::Stump,
         leaf_hashes: &[crate::utreexo::Hash],
     ) {
+        assert_eq!(block_proof.verify(stump, leaf_hashes), Ok(()));
         let block_hash = block_proof.block_hash();
         let total_hashes = block_proof.proof_hashes().len();
         let total_leaves = block_proof.leaf_data().len();
@@ -1594,7 +1613,6 @@ pub(crate) mod fuzz {
 
         let assembled = assembler.finish().expect("assembled proof");
         assert_eq!(assembled, *block_proof);
-        assert_eq!(assembled.verify(stump, leaf_hashes), Ok(()));
     }
 
     pub fn utreexo_forest(data: &[u8]) {
@@ -1649,15 +1667,17 @@ pub(crate) mod fuzz {
 
                     let mut rest_txs = Vec::new();
                     let mut spent_coins: Vec<SimCoin> = Vec::new();
-                    let mut spent_outpoints: std::collections::BTreeSet<
-                        crate::transaction::NonNullOutPoint,
-                    > = std::collections::BTreeSet::new();
                     let mut intra_available: Vec<crate::transaction::NonNullOutPoint> = Vec::new();
                     let mut intra_spent: std::collections::BTreeSet<
                         crate::transaction::NonNullOutPoint,
                     > = std::collections::BTreeSet::new();
 
                     let tx_count = usize::from(cursor.next_u8().unwrap_or(0) % 4);
+                    let mut avail: Vec<crate::transaction::NonNullOutPoint> = if tx_count > 0 {
+                        utxos.keys().copied().collect()
+                    } else {
+                        Vec::new()
+                    };
                     for _ in 0..tx_count {
                         let mut inputs = Vec::new();
                         let spend_intra =
@@ -1675,11 +1695,6 @@ pub(crate) mod fuzz {
                             });
                         }
 
-                        let avail: Vec<crate::transaction::NonNullOutPoint> = utxos
-                            .keys()
-                            .copied()
-                            .filter(|op| !spent_outpoints.contains(op))
-                            .collect();
                         let ext_count = if avail.is_empty() {
                             0
                         } else {
@@ -1688,18 +1703,8 @@ pub(crate) mod fuzz {
                             want.min(avail.len())
                         };
                         for _ in 0..ext_count {
-                            let current_avail: Vec<crate::transaction::NonNullOutPoint> = utxos
-                                .keys()
-                                .copied()
-                                .filter(|op| !spent_outpoints.contains(op))
-                                .collect();
-                            if current_avail.is_empty() {
-                                break;
-                            }
-                            let idx =
-                                usize::from(cursor.next_u8().unwrap_or(0)) % current_avail.len();
-                            let op = current_avail[idx];
-                            spent_outpoints.insert(op);
+                            let idx = usize::from(cursor.next_u8().unwrap_or(0)) % avail.len();
+                            let op = avail.remove(idx);
                             spent_coins.push(utxos.get(&op).expect("exists").clone());
                             inputs.push(crate::transaction::TxIn {
                                 previous_output: op.outpoint(),
@@ -1777,7 +1782,6 @@ pub(crate) mod fuzz {
 
                     let del_hashes_in_order: Vec<crate::utreexo::Hash> =
                         spent_coins.iter().map(|c| c.leaf_hash).collect();
-                    assert_eq!(block_proof.verify(&pre_stump, &del_hashes_in_order), Ok(()));
                     verify_partial_proof_round_trip(&block_proof, &pre_stump, &del_hashes_in_order);
 
                     let mut del_pairs: Vec<(u64, crate::utreexo::Hash)> = block_proof
@@ -1850,7 +1854,8 @@ pub(crate) mod fuzz {
                         .modify(&adds, &sorted_del_hashes, &proof)
                         .expect("stump modify matches forest");
                     assert_eq!(forest.stump(), stump);
-                    assert_full_forest_invariants(&forest);
+                    let checked = &snapshots.last().expect("a snapshot was pushed").forest;
+                    assert_forest_invariants_since(&forest, checked);
                     chain.push((block, raw_undo));
                 }
                 3 => {
@@ -1858,13 +1863,11 @@ pub(crate) mod fuzz {
                         let (last_block, _) = chain.pop().expect("chain matches snapshots");
                         let undone_hash = forest.undo_block().expect("undo succeeds");
                         assert_eq!(undone_hash, last_block.header.hash());
-                        assert_eq!(forest.nodes_bytes(), snapshot.forest.nodes_bytes());
                         assert_eq!(forest, snapshot.forest);
                         stump = snapshot.stump;
                         utxos = snapshot.utxos;
                         next_out_num = snapshot.next_out_num;
                         assert_eq!(forest.stump(), stump);
-                        assert_full_forest_invariants(&forest);
                     } else {
                         assert_eq!(
                             forest.undo_block(),
@@ -1889,6 +1892,7 @@ pub(crate) mod fuzz {
                     }
                     let chosen_hashes: Vec<crate::utreexo::Hash> =
                         chosen.iter().map(|c| c.leaf_hash).collect();
+                    refuse_other_leaves(&forest, &chosen_hashes);
                     let proof = forest.prove_leaves(&chosen_hashes).expect("prove leaves");
                     let mut sorted_pairs: Vec<(u64, crate::utreexo::Hash)> = chosen_hashes
                         .iter()
@@ -1933,8 +1937,8 @@ pub(crate) mod fuzz {
                 .add_block(block, raw_undo)
                 .expect("fresh replay succeeds");
         }
-        assert_eq!(fresh.nodes_bytes(), forest.nodes_bytes());
         assert_eq!(fresh, forest);
+        assert_full_forest_invariants(&forest);
         assert_eq!(fresh.stump(), stump);
         assert_eq!(forest.undo_depth(), chain.len());
 
@@ -1955,8 +1959,80 @@ pub(crate) mod fuzz {
             };
             assert!(forest.add_block(&dummy_block, data).is_err());
         }
-        assert_eq!(forest.nodes_bytes(), before_malformed.nodes_bytes());
         assert_eq!(forest, before_malformed);
+        if let Some((block, raw_undo)) = chain.last() {
+            changed_undo_check(&mut forest, block, raw_undo, data);
+        }
+    }
+
+    fn refuse_other_leaves(forest: &super::LiveForest, live: &[crate::utreexo::Hash]) {
+        let refused = |other, error: super::LiveForestError| {
+            let mut leaves = live.to_vec();
+            leaves.push(other);
+            assert_eq!(forest.prove_leaves(&leaves), Err(error));
+        };
+        refused(super::EMPTY_NODE, super::LiveForestError::ZeroLeafHash);
+        let missing = [0xa5; 32];
+        refused(missing, super::LiveForestError::MissingLeaf(missing));
+        if let Some(&first) = live.first() {
+            let mut leaves = live.to_vec();
+            leaves.push(first);
+            assert!(forest.prove_leaves(&leaves).is_err());
+        }
+    }
+
+    fn changed_undo_check(
+        forest: &mut super::LiveForest,
+        block: &crate::block::Block,
+        raw_undo: &[u8],
+        data: &[u8],
+    ) {
+        let applied = forest.clone();
+        assert_eq!(forest.undo_block(), Ok(block.header.hash()));
+        let before = forest.clone();
+        let selector = data.rchunks(3).take(2).map(|chunk| {
+            chunk
+                .iter()
+                .fold(0, |sum, byte| sum * 256 + usize::from(*byte))
+        });
+        for selector in selector {
+            let mut changed = raw_undo.to_vec();
+            let position = (selector >> 3) % changed.len();
+            changed[position] ^= 1 << (selector % 8);
+            match forest.add_block(block, &changed) {
+                Ok(_) => {
+                    assert_eq!(forest.nodes(), applied.nodes());
+                    assert_eq!(forest.undo_block(), Ok(block.header.hash()));
+                    assert_eq!(*forest, before);
+                }
+                Err(_) => assert_eq!(*forest, before),
+            }
+        }
+        for cut in [raw_undo.len() / 2, raw_undo.len() - 1] {
+            assert!(forest.add_block(block, &raw_undo[..cut]).is_err());
+            assert_eq!(*forest, before);
+        }
+        let (head, coins) = raw_undo.split_at(UNDO_COINS_START);
+        let spent = coins
+            .strip_suffix(&[0])
+            .expect("the simulated undo has no overwritten coins");
+        if spent != [0] {
+            let refused = forest.add_block(block, &[head, spent, spent].concat());
+            assert!(matches!(
+                refused,
+                Err(super::LiveForestError::UndoOverwrittenMismatch(_))
+            ));
+            let refused = forest.add_block(block, &[head, &[0, 0]].concat());
+            assert!(matches!(
+                refused,
+                Err(super::LiveForestError::MissingUndoCoin(_))
+            ));
+            assert_eq!(*forest, before);
+        }
+        forest
+            .add_block(block, raw_undo)
+            .expect("the block applies again");
+        assert_eq!(*forest, applied);
     }
 }
 
