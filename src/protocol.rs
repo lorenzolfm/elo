@@ -1627,6 +1627,31 @@ mod tests {
     }
 
     #[test]
+    fn tx_entries_read_the_types_that_they_write_and_skip_the_others() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([7; 32]);
+        for (entry_type, entry) in [
+            (1, super::TxEntry::Txid(hash, super::TxEncoding::Stripped)),
+            (
+                0x4000_0001,
+                super::TxEntry::Txid(hash, super::TxEncoding::Witness),
+            ),
+            (5, super::TxEntry::Wtxid(hash)),
+        ] {
+            let payload = crate::fixtures::inv_payload(&[2, entry_type]);
+            let read = super::TxEntries::decode(&mut payload.as_slice()).unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].to_inv().0, entry_type);
+            let mut written = Vec::new();
+            super::Encode::encode(&super::TxEntries::new(vec![entry]), &mut written);
+            assert_eq!(written[1..5], u32::to_le_bytes(entry_type));
+            assert_eq!(
+                super::TxEntries::decode(&mut written.as_slice()).unwrap(),
+                [entry]
+            );
+        }
+    }
+
+    #[test]
     fn get_headers_encodes_to_core_bytes() {
         let get_headers =
             super::GetHeaders::new(vec![crate::chainparams::Network::Regtest.genesis().hash()]);
