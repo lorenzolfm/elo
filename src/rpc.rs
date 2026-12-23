@@ -2895,6 +2895,17 @@ fn optional_str_param(value: Option<&crate::json::Value>) -> Result<Option<&str>
         .transpose()
 }
 
+fn optional_bool_param(value: Option<&crate::json::Value>) -> Result<Option<bool>, RpcError> {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value.as_bool().ok_or_else(|| {
+                RpcError::new(RPC_TYPE_ERROR, "JSON value is not a boolean as expected")
+            })
+        })
+        .transpose()
+}
+
 fn require_hash_param(
     value: Option<&crate::json::Value>,
     name: &str,

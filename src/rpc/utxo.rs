@@ -108,21 +108,6 @@ fn output_index_param(value: Option<&crate::json::Value>) -> Result<u32, super::
         .map_err(|_| super::RpcError::new(super::RPC_MISC_ERROR, "JSON integer out of range"))
 }
 
-fn optional_bool_param(
-    value: Option<&crate::json::Value>,
-    default: bool,
-) -> Result<bool, super::RpcError> {
-    match value.filter(|value| !value.is_null()) {
-        None => Ok(default),
-        Some(value) => value.as_bool().ok_or_else(|| {
-            super::RpcError::new(
-                super::RPC_TYPE_ERROR,
-                "JSON value is not a boolean as expected",
-            )
-        }),
-    }
-}
-
 fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
     use crate::chain::ReadUtxoError;
     let message = match error {
@@ -207,7 +192,7 @@ fn set_info_params(params: super::Params) -> Result<crate::utxo::UtxoSetHash, su
             ));
         }
     };
-    optional_bool_param(use_index.as_ref(), true)?;
+    super::optional_bool_param(use_index.as_ref())?;
     if hash_or_height.is_some_and(|value| !value.is_null()) {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
@@ -225,7 +210,7 @@ impl super::Server {
         let [txid, index, include_mempool] = super::take_params(params, &GET_TX_OUT_ARGS)?;
         let txid = super::require_hash_param(txid.as_ref(), "txid")?;
         let vout = output_index_param(index.as_ref())?;
-        let view = if optional_bool_param(include_mempool.as_ref(), true)? {
+        let view = if super::optional_bool_param(include_mempool.as_ref())?.unwrap_or(true) {
             crate::mempool_desk::CoinView::ChainAndMempool
         } else {
             crate::mempool_desk::CoinView::Chain

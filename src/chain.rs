@@ -1038,7 +1038,9 @@ impl Chain {
         self.inner.borrow_mut().flush()
     }
 
-    pub fn utxo_stats(&self) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
+    pub(crate) fn utxo_stats(
+        &self,
+    ) -> Result<crate::utxo::UtxoSetStats, crate::storage::StorageError> {
         self.inner.borrow().utxo_stats()
     }
 

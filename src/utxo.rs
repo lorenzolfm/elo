@@ -157,7 +157,7 @@ pub(crate) struct UtxoForestMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UtxoSetStats {
+pub(crate) struct UtxoSetStats {
     height: usize,
     best_block: bitcoin_hashes::sha256d::Hash,
     transactions: u64,
@@ -321,31 +321,31 @@ impl UtxoSetStats {
         }
     }
 
-    pub fn height(&self) -> usize {
+    pub(crate) fn height(&self) -> usize {
         self.height
     }
 
-    pub fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
+    pub(crate) fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
         self.best_block
     }
 
-    pub fn transactions(&self) -> u64 {
+    pub(crate) fn transactions(&self) -> u64 {
         self.transactions
     }
 
-    pub fn txouts(&self) -> u64 {
+    pub(crate) fn txouts(&self) -> u64 {
         self.txouts
     }
 
-    pub fn bogosize(&self) -> u64 {
+    pub(crate) fn bogosize(&self) -> u64 {
         self.bogosize
     }
 
-    pub fn total_amount(&self) -> i64 {
+    pub(crate) fn total_amount(&self) -> i64 {
         self.total_amount
     }
 
-    pub fn hash_serialized_3(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
+    pub(crate) fn hash_serialized_3(&self) -> Option<bitcoin_hashes::sha256d::Hash> {
         self.hash_serialized_3
     }
 }

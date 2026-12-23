@@ -170,22 +170,6 @@ pub(super) const CLEAR_BANNED_HELP: super::HelpEntry = super::HelpEntry {
     result: "null",
 };
 
-fn optional_bool_param(
-    value: Option<&crate::json::Value>,
-) -> Result<Option<bool>, super::RpcError> {
-    value
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value.as_bool().ok_or_else(|| {
-                super::RpcError::new(
-                    super::RPC_TYPE_ERROR,
-                    "JSON value is not a boolean as expected",
-                )
-            })
-        })
-        .transpose()
-}
-
 fn optional_integer_param(
     value: Option<&crate::json::Value>,
 ) -> Result<Option<i64>, super::RpcError> {
@@ -350,7 +334,7 @@ impl super::Server {
         let [node_value, command_value, v2_value] = super::take_params(params, &ADD_NODE_ARGS)?;
         let node = super::require_str_param(node_value.as_ref(), "node")?;
         let command = super::require_str_param(command_value.as_ref(), "command")?;
-        let v2 = optional_bool_param(v2_value.as_ref())?;
+        let v2 = super::optional_bool_param(v2_value.as_ref())?;
         let mode = match command {
             "add" => AddNodeMode::Keep,
             "onetry" => AddNodeMode::Once,
@@ -449,7 +433,7 @@ impl super::Server {
         let subnet = super::require_str_param(subnet_value.as_ref(), "subnet")?;
         let command = super::require_str_param(command_value.as_ref(), "command")?;
         let bantime = optional_integer_param(time_value.as_ref())?.unwrap_or(0);
-        let is_absolute = optional_bool_param(absolute_value.as_ref())?.unwrap_or(false);
+        let is_absolute = super::optional_bool_param(absolute_value.as_ref())?.unwrap_or(false);
         let is_add = match command {
             "add" => true,
             "remove" => false,
