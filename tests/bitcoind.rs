@@ -1348,7 +1348,7 @@ fn datadir_persists_headers_and_blocks_across_restart_and_rejects_corrupt_utxo_g
         let exit = corrupt.event("exit", END_TIMEOUT);
         assert!(
             exit.starts_with(&format!(
-                "level=error event=exit reason=\"storage: {}: corrupt store: corrupt utxo grid\"",
+                "level=error event=exit reason=\"storage: {}: corrupt store: unspent transaction output (UTXO) set is damaged; restore from backup or resync in a fresh data directory\"",
                 datadir.0.join("regtest").display()
             )),
             "{exit}"

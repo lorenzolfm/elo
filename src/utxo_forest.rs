@@ -2236,8 +2236,10 @@ impl ForestError {
                 )
             }
             ForestError::GridWrite(crate::grid::GridWriteError::NeedsRecovery)
-            | ForestError::Checkpoint(crate::grid::GridCheckpointError::NeedsRecovery)
-            | ForestError::InvalidConfig
+            | ForestError::Checkpoint(crate::grid::GridCheckpointError::NeedsRecovery) => {
+                crate::storage::StorageError::needs_recovery()
+            }
+            ForestError::InvalidConfig
             | ForestError::TableTooLarge
             | ForestError::ManifestTooLarge => {
                 let io = std::io::Error::other("utxo forest error");
