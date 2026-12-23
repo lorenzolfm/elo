@@ -3790,8 +3790,13 @@ pub(crate) mod fuzz {
             _ => probe.storage().set_phantom_next_write(),
         }
         assert_eq!(probe.storage().pending_count(FILE), 0);
-        let Ok(lost) = probe.write_block(kind, &[next_byte(cursor); 8]) else {
-            return;
+        let byte = next_byte(cursor);
+        let lost = match probe.write_block(kind, &[byte, !byte]) {
+            Ok(lost) => lost,
+            Err(error) => {
+                assert_eq!(error, super::GridWriteError::NoSpace);
+                return;
+            }
         };
         assert!(matches!(
             probe.read_block(lost, kind),

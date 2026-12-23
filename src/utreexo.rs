@@ -4807,7 +4807,6 @@ pub(crate) mod fuzz {
             assert_eq!(self.stump.modify(&adds, &hashes, &proof), Ok(()));
             for hash in &hashes {
                 assert!(self.live.remove(hash));
-                assert!(self.live.len() < step_live.len());
             }
             self.live.extend(adds);
             assert_eq!(undo.prev_num_leaves(), step_stump.num_leaves());

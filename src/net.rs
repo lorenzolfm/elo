@@ -3394,10 +3394,11 @@ pub(crate) mod fuzz {
             _cx: &mut std::task::Context<'_>,
             buf: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<std::io::Result<()>> {
-            self.is_ready = !self.is_ready;
-            if self.is_ready {
+            if !self.is_ready {
+                self.is_ready = true;
                 return std::task::Poll::Pending;
             }
+            self.is_ready = false;
             let size = self
                 .sizes
                 .next()
