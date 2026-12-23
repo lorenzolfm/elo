@@ -4,6 +4,7 @@
 compile_error!("elo supports Linux only");
 
 mod addr_relay;
+mod address;
 pub mod addrman;
 pub mod anchors;
 pub mod asmap;
@@ -31,6 +32,7 @@ mod mempool;
 mod mempool_accept;
 mod merkle;
 pub mod metrics;
+mod mining;
 mod misbehavior;
 pub mod net;
 mod net_processing;
@@ -52,6 +54,7 @@ mod serialize;
 #[cfg(any(test, fuzzing))]
 mod sim;
 mod storage;
+pub mod submission;
 mod swiftsync;
 mod transaction;
 mod transport;
@@ -78,6 +81,7 @@ mod fixtures;
 #[cfg(fuzzing)]
 pub mod fuzz {
     pub use crate::addr_relay::fuzz::addr;
+    pub use crate::address::fuzz::address;
     pub use crate::asmap::fuzz::asmap;
     pub use crate::bip324::fuzz::bip324;
     pub use crate::block::fuzz::block;
@@ -95,6 +99,7 @@ pub mod fuzz {
     pub use crate::serialize::fuzz::compact_size;
     pub use crate::sim::fuzz::simulator;
     pub use crate::storage::fuzz::storage;
+    pub use crate::submission::fuzz::submission;
     pub use crate::swiftsync::fuzz::swiftsync;
     pub use crate::transport::fuzz::v2_frame;
     pub use crate::txgraph::fuzz::txgraph;

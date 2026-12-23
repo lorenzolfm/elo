@@ -155,6 +155,11 @@ impl PeerConfig {
             .collect::<Vec<_>>();
         assert!(peers.len() <= crate::peer_manager::MANUAL_PEERS_MAX);
         Ok(match self.kind {
+            PeerKind::Peer
+                if peers.is_empty() && network == crate::chainparams::Network::Regtest =>
+            {
+                crate::node::PeerMode::Standalone
+            }
             PeerKind::Peer => crate::node::PeerMode::Automatic {
                 manual_peers: peers,
             },
@@ -244,7 +249,6 @@ pub enum ConfigErrorKind {
         value: String,
     },
     TooManyPeers(&'static str),
-    MissingRegtestPeer,
     NoReachableNetwork,
     PeerNetworkDisabled {
         key: &'static str,
@@ -337,10 +341,6 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "expected at most {} peers for '{key}'",
                 crate::peer_manager::MANUAL_PEERS_MAX
-            ),
-            ConfigErrorKind::MissingRegtestPeer => write!(
-                f,
-                "regtest has no DNS seeds and requires at least one target in 'peer' or 'connect'"
             ),
             ConfigErrorKind::NoReachableNetwork => {
                 write!(f, "'onlynet' with only 'onion' requires 'proxy' or 'onion'")

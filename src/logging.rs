@@ -101,7 +101,7 @@ pub enum Event<'a> {
         tip: &'a crate::chain::Tip,
     },
     Block {
-        peer: crate::net::RemoteAddrRef<'a>,
+        peer: Option<crate::net::RemoteAddrRef<'a>>,
         block: &'a crate::utxo::ConnectedBlock,
     },
     Stall {
@@ -340,7 +340,9 @@ impl Event<'_> {
                 line.field("work", tip.work());
             }
             Event::Block { peer, block } => {
-                line.field("peer", peer);
+                if let Some(peer) = peer {
+                    line.field("peer", peer);
+                }
                 line.field("height", block.height());
                 line.field("hash", block.hash_display());
                 line.field("transactions", block.transactions_count());
@@ -877,7 +879,7 @@ mod tests {
             ),
             (
                 super::Event::Block {
-                    peer: PEER.into(),
+                    peer: Some(PEER.into()),
                     block: &block,
                 },
                 block_expected.as_str(),

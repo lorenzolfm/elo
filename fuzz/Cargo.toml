@@ -193,4 +193,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "address"
+path = "fuzz_targets/address.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "submission"
+path = "fuzz_targets/submission.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

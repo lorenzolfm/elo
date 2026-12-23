@@ -121,6 +121,7 @@ pub enum PeerPolicy {
     ConnectOnly {
         peers: Vec<crate::net::NetSocketAddr>,
     },
+    Standalone,
 }
 
 impl PeerPolicy {
@@ -332,6 +333,13 @@ impl PeerManagerConfig {
                 )?;
                 ValidatedPolicy::ConnectOnly {
                     peers,
+                    named_manual_slots,
+                }
+            }
+            PeerPolicy::Standalone => {
+                assert_eq!(named_manual_slots, 0);
+                ValidatedPolicy::ConnectOnly {
+                    peers: Vec::new(),
                     named_manual_slots,
                 }
             }
@@ -631,7 +639,6 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 named_manual_slots,
             } => {
                 let total = peers.len() + named_manual_slots;
-                assert!(total > 0);
                 assert!(total <= MANUAL_PEERS_MAX);
                 RuntimePolicy::ConnectOnly {
                     peers,
@@ -1476,6 +1483,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             assert!(peer_updated >= now_secs);
             active.last_block_at_secs = Some(peer_updated);
         }
+        self.record_tip_update(now_secs);
+    }
+
+    pub(crate) fn record_tip_update(&mut self, now_secs: u64) {
         let tip_updated = self
             .stale_tip
             .staleness

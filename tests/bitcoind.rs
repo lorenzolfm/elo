@@ -1801,6 +1801,168 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
 }
 
 #[test]
+fn blocks_that_elo_generates_match_bitcoind_and_submitblock_gives_its_reasons() {
+    let bitcoind = Bitcoind::start();
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-mining-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+    let elo = Elo::start_with(&[
+        "--datadir",
+        datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--connect",
+        &bitcoind.peer.to_string(),
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let rpc_address: std::net::SocketAddr = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let base_args = [
+        String::from("-regtest"),
+        format!("-datadir={}", datadir.0.display()),
+        format!("-rpcport={}", rpc_address.port()),
+    ];
+    let elo_rpc = |args: &[&str]| cli_command(&base_args.each_ref().map(String::as_str), args);
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let submit = |hex: &str| {
+        let ours = elo_cli(&["submitblock", hex]);
+        assert_eq!(bitcoind.cli(&["submitblock", hex]), ours);
+        String::from(ours.trim_end())
+    };
+    let best = || {
+        let best = elo_cli(&["getbestblockhash"]);
+        assert_eq!(best, bitcoind.cli(&["getbestblockhash"]));
+        String::from(best.trim_end())
+    };
+
+    let genesis = bitcoind.cli(&["getbestblockhash"]);
+    let _ = elo.tip_at(bitcoind.peer, 0, genesis.trim_end());
+
+    let witness_true = "bcrt1qft5p2uhsdcdc3l2ua4ap5qqfg4pjaqlp250x7us7a8qqhrxrxfsqseac85";
+    let generated = elo_cli(&["generatetoaddress", "101", witness_true]);
+    let generated: Vec<&str> = generated
+        .split('"')
+        .filter(|part| part.len() == 64)
+        .collect();
+    assert_eq!(generated.len(), 101);
+    for hash in &generated {
+        let hex = elo_cli(&["getblock", hash, "0"]);
+        assert_eq!(bitcoind.cli(&["submitblock", hex.trim_end()]), "");
+    }
+    assert_eq!(best(), generated[100]);
+
+    let coinbase = bitcoind.cli(&["getblock", generated[0], "1"]);
+    let coinbase = array_strings(&coinbase, "tx").remove(0);
+    let spend = format!(
+        "02000000000101{}0000000000ffffffff01f0ca052a01000000015101015100000000",
+        reverse_hex(coinbase)
+    );
+    for transactions in [format!("[\"{spend}\"]"), String::from("[]")] {
+        let mined = elo_cli(&["generateblock", witness_true, &transactions]);
+        let hash = string_field(&mined, "hash");
+        let hex = elo_cli(&["getblock", hash, "0"]);
+        assert_eq!(bitcoind.cli(&["submitblock", hex.trim_end()]), "");
+        assert_eq!(best(), hash);
+    }
+
+    let tip = best();
+    let info = bitcoind.cli(&["getblockheader", &tip]);
+    let time = u32::try_from(u64_field(&info, "time")).unwrap();
+    let prev = display_hex_to_bytes(&tip);
+    let subsidy = regtest_subsidy(104);
+    let block = |prev: [u8; 32], time: u32, coinbase: Vec<u8>| {
+        let merkle_root = bitcoin_hashes::sha256d::Hash::hash(&coinbase).to_byte_array();
+        let (header, _) = mine_regtest_header(prev, merkle_root, time);
+        format!("{}01{}", hex_bytes(&header), hex_bytes(&coinbase))
+    };
+    let coinbase_of = |height: usize, value: u64| encode_coinbase_tx(height, value, &[0x51]);
+    let good = block(prev, time + 1, coinbase_of(104, subsidy));
+    let mut mutated = good.clone();
+    mutated.replace_range(mutated.len() - 1.., "1");
+    let greedy = block(prev, time + 1, coinbase_of(104, subsidy + 1));
+    for (hex, reason) in [
+        (tip_hex(&bitcoind, &tip), "duplicate"),
+        (
+            block([7; 32], time + 1, coinbase_of(104, subsidy)),
+            "prev-blk-not-found",
+        ),
+        (block(prev, 1, coinbase_of(104, subsidy)), "time-too-old"),
+        (
+            block(prev, time + 100_000, coinbase_of(104, subsidy)),
+            "time-too-new",
+        ),
+        (mutated, "bad-txnmrklroot"),
+        (
+            block(prev, time + 2, coinbase_of(105, subsidy)),
+            "bad-cb-height",
+        ),
+        (greedy, "bad-cb-amount"),
+    ] {
+        assert_eq!(submit(&hex), reason);
+        assert_eq!(best(), tip);
+    }
+    assert_eq!(submit(&good), "");
+    assert_ne!(best(), tip);
+    let sibling = block(prev, time + 3, coinbase_of(104, subsidy - 1));
+    assert_eq!(submit(&sibling), "inconclusive");
+    let header: Vec<u8> = (0..160)
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&sibling[index..index + 2], 16).unwrap())
+        .collect();
+    let sibling_hash = bitcoin_hashes::sha256d::Hash::hash(&header).to_byte_array();
+    let child = block(
+        sibling_hash,
+        time + 4,
+        coinbase_of(105, regtest_subsidy(105)),
+    );
+    assert_eq!(submit(&child), "");
+    assert_eq!(best(), elo_cli(&["getblockhash", "105"]).trim_end());
+
+    let garbage = elo_rpc(&["submitblock", "00"]);
+    let expected = bitcoind.rpc(&["submitblock", "00"]);
+    assert_eq!(garbage.status.code(), expected.status.code());
+    assert_eq!(garbage.stderr, expected.stderr);
+
+    elo_cli(&["generatetoaddress", "2", witness_true]);
+    bitcoind.cli(&["generatetodescriptor", "4", "raw(51)"]);
+    let mined = bitcoind.cli(&["getbestblockhash"]);
+    let _ = elo.tip_at(bitcoind.peer, 109, mined.trim_end());
+    let deadline = std::time::Instant::now() + SYNC_TIMEOUT;
+    while elo_cli(&["getbestblockhash"]) != mined {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let next = elo_cli(&["generatetoaddress", "1", witness_true]);
+    let next = next.split('"').nth(1).unwrap();
+    let hex = elo_cli(&["getblock", next, "0"]);
+    assert_eq!(bitcoind.cli(&["submitblock", hex.trim_end()]), "");
+    assert_eq!(best(), next);
+    let ends = elo.events("end");
+    assert!(ends.is_empty(), "elo ended the connection: {ends:?}");
+    elo_cli(&["stop"]);
+}
+
+fn tip_hex(bitcoind: &Bitcoind, hash: &str) -> String {
+    let hex = bitcoind.cli(&["getblock", hash, "0"]);
+    String::from(hex.trim_end())
+}
+
+#[test]
 fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
     let bitcoind = Bitcoind::start();
     bitcoind.cli(&["generatetodescriptor", "2", "raw(51)"]);
