@@ -1603,7 +1603,6 @@ impl Server {
         Ok(match condition {
             WaitCondition::WorkAbove(work) => (best.work > work).then_some(best),
             WaitCondition::HeightReached(height) => (best.height >= height).then_some(best),
-            WaitCondition::BlockConnected(hash) if best.hash == hash => Some(best),
             WaitCondition::BlockConnected(hash) => {
                 let info = self
                     .chain
