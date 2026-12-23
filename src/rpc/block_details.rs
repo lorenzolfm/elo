@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::json::{Value, hex_lower};
 
-pub(crate) const UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
+const UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TransactionDetails {
@@ -35,14 +35,27 @@ struct SpentCoin {
     script_pubkey: Vec<u8>,
 }
 
-pub(crate) struct BlockWithSpent<'a> {
-    pub(crate) raw: &'a [u8],
-    pub(crate) spent: crate::utxo::UndoCoins,
-    pub(crate) info: crate::chain::HeaderInfo,
-    pub(crate) network: crate::chainparams::Network,
+pub(crate) struct BlockWithSpent {
+    raw: Vec<u8>,
+    spent: crate::utxo::UndoCoins,
+    info: crate::chain::HeaderInfo,
+    network: crate::chainparams::Network,
 }
 
-impl BlockWithSpent<'_> {
+impl BlockWithSpent {
+    pub(crate) fn read(
+        plan: &crate::chain::BlockReadPlan,
+        network: crate::chainparams::Network,
+    ) -> Result<Option<Self>, crate::chain::ReadStoredBlockError> {
+        let stored = plan.read_raw_and_spent(UNDO_LENGTH_MAX)?;
+        Ok(stored.map(|(raw, spent)| Self {
+            raw,
+            spent,
+            info: plan.info(),
+            network,
+        }))
+    }
+
     pub(crate) fn into_json(self, details: TransactionDetails) -> Result<String, &'static str> {
         let mut out = crate::json::Writer::new(usize::MAX);
         match self.write_to(details, &mut out) {
@@ -63,7 +76,7 @@ impl BlockWithSpent<'_> {
             info,
             network,
         } = self;
-        let (fields, txids) = super::block_fields(raw, info)?;
+        let (fields, txids) = super::block_fields(&raw, info)?;
         let height = super::usize_to_u64(info.height);
         let mut coins: std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin> = spent
             .into_iter()
@@ -316,9 +329,9 @@ mod tests {
             Ok(out.into_string())
         }
 
-        fn with_spent(&self, spent: crate::utxo::UndoCoins) -> super::BlockWithSpent<'_> {
+        fn with_spent(&self, spent: crate::utxo::UndoCoins) -> super::BlockWithSpent {
             super::BlockWithSpent {
-                raw: &self.raw,
+                raw: self.raw.clone(),
                 spent,
                 info: self.info,
                 network: NETWORK,

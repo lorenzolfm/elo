@@ -3557,7 +3557,7 @@ pub(crate) fn block_fields(
 }
 
 fn execute_get_block_details(
-    block: block_details::BlockWithSpent<'_>,
+    block: block_details::BlockWithSpent,
     details: block_details::TransactionDetails,
     target: &ReplyTarget,
 ) -> Result<DispatchReply, DispatchError> {
@@ -3592,8 +3592,7 @@ fn execute_get_block(
             execute_get_block_bytes(&raw, plan.info(), verbosity, target)
         }
         BlockVerbosity::Transactions(details) => {
-            let (raw, spent) = plan
-                .read_raw_and_spent(block_details::UNDO_LENGTH_MAX)
+            let block = block_details::BlockWithSpent::read(plan, network)
                 .map_err(read_stored_block_error)?
                 .ok_or_else(|| {
                     RpcError::new(
@@ -3601,12 +3600,6 @@ fn execute_get_block(
                         "The outputs that the block spends are too large for verbosity 2 or 3",
                     )
                 })?;
-            let block = block_details::BlockWithSpent {
-                raw: &raw,
-                spent,
-                info: plan.info(),
-                network,
-            };
             execute_get_block_details(block, details, target)
         }
     }
@@ -7900,15 +7893,12 @@ mod tests {
         );
 
         for verbosity in [0, 2, 3] {
-            let large_batch_body = format!(
-            "[{}]",
-            (1..=32)
+            let requests: Vec<_> = (1..=32)
                 .map(|id| format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{block_hash}",{verbosity}]}}"#
                 ))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
+                .collect();
+            let large_batch_body = format!("[{}]", requests.join(","));
             let oversized = post(&server, Some(&auth), &large_batch_body);
             match oversized {
                 crate::http::Response::JsonError { status, body } => {

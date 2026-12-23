@@ -331,20 +331,13 @@ async fn block(
                     .map_err(Failure::internal)
             }
             (Format::Json, TransactionsView::Details) => {
-                let (raw, spent) = plan
-                    .read_raw_and_spent(crate::rpc::block_details::UNDO_LENGTH_MAX)
+                let block = crate::rpc::block_details::BlockWithSpent::read(plan, network)
                     .map_err(read_failure)?
                     .ok_or_else(|| {
                         Failure::internal(format!(
                             "The outputs that {name} spends are too large for JSON"
                         ))
                     })?;
-                let block = crate::rpc::block_details::BlockWithSpent {
-                    raw: &raw,
-                    spent,
-                    info: plan.info(),
-                    network,
-                };
                 block
                     .into_json(crate::rpc::block_details::TransactionDetails::FeeAndPrevouts)
                     .map(json_response)
