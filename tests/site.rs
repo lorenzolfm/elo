@@ -202,8 +202,8 @@ fn check_facts_and_claims_parity(html: &str, sources: &Sources) -> Result<(), St
     require(html, &format!("The next halving is at {}.", grouped(next)))
 }
 
-fn check_fuzz_schedule_parity(html: &str, flake_nix: &str, ci_toml: &str) -> Result<(), String> {
-    check_image_builds_only_on_main(flake_nix, ci_toml, "elo-fuzz-image").map_err(|error| {
+fn check_fuzz_schedule_parity(html: &str, ci_toml: &str) -> Result<(), String> {
+    check_image_builds_only_on_main(ci_toml, "elo-fuzz-image").map_err(|error| {
         format!("site/index.html says that the fuzz inputs run on pushes to main, but {error}")
     })?;
     let card = extract_tag_inner(html, "<h2>Then try to break it</h2>", "</article>")?;
@@ -800,9 +800,8 @@ fn site_facts_and_claims_match_repo() {
 #[test]
 fn site_fuzz_schedule_matches_ci() {
     let html = manifest_file("site/index.html");
-    let flake_nix = manifest_file("flake.nix");
     let ci_toml = manifest_file("ci.toml");
-    check_fuzz_schedule_parity(&html, &flake_nix, &ci_toml).unwrap();
+    check_fuzz_schedule_parity(&html, &ci_toml).unwrap();
 }
 
 #[test]
@@ -991,7 +990,6 @@ fn site_fact_checks_detect_stale_claims() {
 #[test]
 fn site_fuzz_schedule_checks_detect_drift() {
     let html = manifest_file("site/index.html");
-    let flake_nix = manifest_file("flake.nix");
     let ci_toml = manifest_file("ci.toml");
     let claim = "Their saved inputs run again on every push to main.";
     for to in [
@@ -1002,42 +1000,24 @@ fn site_fuzz_schedule_checks_detect_drift() {
         "On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.",
     ] {
         let stale = mutated(&html, claim, to);
-        let error = check_fuzz_schedule_parity(&stale, &flake_nix, &ci_toml).unwrap_err();
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
         assert!(error.contains("site/index.html"), "{error}");
     }
 
-    let smoke = "            elo-image-smoke = ";
-    let site = "            elo-site = pkgs.callPackage ./ci/site.nix {};\n          }";
-    for (from, to) in [
-        (smoke, format!("            inherit elo-fuzz;\n{smoke}")),
-        (
-            smoke,
-            format!("            inherit elo-fuzz-image;\n{smoke}"),
-        ),
-        (site, format!("{site}\n          // batchPackages")),
-        (
-            "checks =\n          prGates",
-            "checks =\n          prGates\n          // batchPackages".to_owned(),
-        ),
-        (
-            "inherit elo elo-image;",
-            "inherit elo elo-image elo-fuzz;".to_owned(),
-        ),
-        (
-            "          elo-fmt = ",
-            "          elo-fuzz = craneLib.mkCargoDerivation {};\n\n          elo-fmt = "
-                .to_owned(),
-        ),
-        (
-            "inherit elo-fuzz elo-fuzz-image elo-mutants-image;",
-            "inherit elo-fuzz elo-mutants-image;".to_owned(),
-        ),
+    for job in [
+        "elo-fuzz",
+        "elo-fuzz-image",
+        "packages.x86_64-linux.elo-fuzz",
     ] {
-        let moved = mutated(&flake_nix, from, &to);
-        let error = check_fuzz_schedule_parity(&html, &moved, &ci_toml).unwrap_err();
+        let gated = mutated(
+            &ci_toml,
+            "\nneeds = [",
+            &format!("\nneeds = [\n  \"{job}\","),
+        );
+        let error = check_fuzz_schedule_parity(&html, &gated).unwrap_err();
         assert!(
-            error.contains("site/index.html") && error.contains("flake.nix"),
-            "{to}: {error}"
+            error.contains("site/index.html") && error.contains("every pull request"),
+            "{job}: {error}"
         );
     }
 }

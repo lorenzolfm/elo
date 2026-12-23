@@ -375,9 +375,9 @@ fn check_linux_notices(readme: &str, reference: &str, lib_rs: &str) -> Result<()
     Ok(())
 }
 
-fn check_fuzz_schedule_parity(readme: &str, flake_nix: &str, ci_toml: &str) -> Result<(), String> {
+fn check_fuzz_schedule_parity(readme: &str, ci_toml: &str) -> Result<(), String> {
     for image in ["elo-fuzz-image", "elo-mutants-image"] {
-        check_image_builds_only_on_main(flake_nix, ci_toml, image).map_err(|error| {
+        check_image_builds_only_on_main(ci_toml, image).map_err(|error| {
             format!("README.md says that pushes to main build '{image}', but {error}")
         })?;
     }
@@ -1235,15 +1235,13 @@ fn linux_notice_checks_detect_drift() {
 #[test]
 fn readme_fuzz_schedule_matches_ci() {
     let readme = manifest_file("README.md");
-    let flake_nix = manifest_file("flake.nix");
     let ci_toml = manifest_file("ci.toml");
-    check_fuzz_schedule_parity(&readme, &flake_nix, &ci_toml).unwrap();
+    check_fuzz_schedule_parity(&readme, &ci_toml).unwrap();
 }
 
 #[test]
 fn fuzz_schedule_checks_detect_drift() {
     let readme = manifest_file("README.md");
-    let flake_nix = manifest_file("flake.nix");
     let ci_toml = manifest_file("ci.toml");
     for (from, to) in [
         ("Every push to `main` builds", "Every PR builds"),
@@ -1266,35 +1264,32 @@ fn fuzz_schedule_checks_detect_drift() {
         ),
     ] {
         let stale = mutated(&readme, from, to);
-        let error = check_fuzz_schedule_parity(&stale, &flake_nix, &ci_toml).unwrap_err();
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
         assert!(error.contains("README.md"), "{to}: {error}");
     }
 
-    let (deploy, images) = ci_toml
-        .split_once("name = \"elo-fuzz-image\"")
-        .expect("a fuzz image step");
-    let (fuzz, mutants) = images
-        .split_once("name = \"elo-mutants-image\"")
-        .expect("a mutants image step");
-    let event = "when.event = [\"push\"]";
-    let branch = "when.branch = [\"main\"]\n";
-    let with_pull_requests = "when.event = [\"push\", \"pull_request\"]";
+    let fuzz = "fuzz runs use this image.\"\nwhen.event = [\"push\"]";
+    let fuzz_on_main = format!("{fuzz}\nwhen.branch = [\"main\"]");
+    let mutants = "mutation runs use this image.\"\nwhen.event = [\"push\"]";
+    let with_pull_requests = |step: &str| mutated(step, "\"push\"", "\"push\", \"pull_request\"");
+    let fuzz_step = "[[steps]]\nname = \"elo-fuzz-image\"";
     let pull_request_gate = "[[steps]]\nname = \"fuzz\"\nwhen.event = [\"pull_request\"]\ncommand = [\"nix\", \"build\", \".#elo-fuzz\"]\n";
-    let joined = |fuzz: &str, mutants: &str| {
-        format!("{deploy}name = \"elo-fuzz-image\"{fuzz}name = \"elo-mutants-image\"{mutants}")
-    };
-    assert_eq!(joined(fuzz, mutants), ci_toml);
-    for stale in [
-        joined(&mutated(fuzz, event, with_pull_requests), mutants),
-        joined(&mutated(fuzz, branch, ""), mutants),
-        joined(&mutated(fuzz, ".#elo-fuzz-image", ".#elo-image"), mutants),
-        joined(fuzz, &mutated(mutants, event, with_pull_requests)),
-        format!("{ci_toml}\n{pull_request_gate}"),
+    for (from, to) in [
+        (fuzz, with_pull_requests(fuzz)),
+        (mutants, with_pull_requests(mutants)),
+        (&fuzz_on_main, fuzz.to_owned()),
+        (
+            &fuzz_on_main,
+            format!("{fuzz_on_main}\nwhen.paths = [\"src/**\"]"),
+        ),
+        (".#elo-fuzz-image", ".#elo-image".to_owned()),
+        (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
     ] {
-        let error = check_fuzz_schedule_parity(&readme, &flake_nix, &stale).unwrap_err();
+        let stale = mutated(&ci_toml, from, &to);
+        let error = check_fuzz_schedule_parity(&readme, &stale).unwrap_err();
         assert!(
             error.contains("README.md") && error.contains("ci.toml"),
-            "{error}"
+            "{to}: {error}"
         );
     }
 }

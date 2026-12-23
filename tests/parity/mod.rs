@@ -124,56 +124,51 @@ pub(super) fn mutated(source: &str, from: &str, to: &str) -> String {
     changed
 }
 
-fn flake_set_has(flake_nix: &str, set: &str, output: &str) -> bool {
-    let marker = format!(" {set} =");
-    let attributes = find_block(flake_nix, &marker);
-    let (_, binding) = flake_nix.split_once(&marker).expect("find_block found it");
-    let (before, after) = binding.split_once(attributes).expect("the block is in it");
-    let after = after.split(';').next().unwrap_or("");
-    let merged = ["prGates", "batchPackages"]
-        .into_iter()
-        .filter(|other| before.contains(other) || after.contains(other))
-        .any(|other| flake_set_has(flake_nix, other, output));
-    merged
-        || attributes.split(';').any(|statement| {
-            let mut tokens = statement.split_ascii_whitespace();
-            match tokens.next() {
-                Some("inherit") => tokens.any(|token| token == output),
-                first => first == Some(output) && tokens.next() == Some("="),
-            }
-        })
+fn pull_request_jobs(ci_toml: &str) -> std::collections::BTreeSet<&str> {
+    let (_, deploy) = ci_toml
+        .split_once("name = \"deploy\"")
+        .expect("a deploy step in ci.toml");
+    let (_, needs) = deploy
+        .split_once("\nneeds = [")
+        .expect("'needs' in the deploy step");
+    let (needs, _) = needs.split_once(']').expect("a closed 'needs' list");
+    let jobs: std::collections::BTreeSet<&str> = needs
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(|job| job.rsplit('.').next().unwrap_or(job))
+        .collect();
+    assert!(jobs.contains("elo-test"), "no 'elo-test' in {jobs:?}");
+    jobs
 }
 
-pub(super) fn check_image_builds_only_on_main(
-    flake_nix: &str,
-    ci_toml: &str,
-    image: &str,
-) -> Result<(), String> {
+pub(super) fn check_image_builds_only_on_main(ci_toml: &str, image: &str) -> Result<(), String> {
     let gate = image.strip_suffix("-image").expect("an image output");
-    if !flake_set_has(flake_nix, "batchPackages", image) {
-        return Err(format!("batchPackages in flake.nix has no '{image}'"));
-    }
-    let mut image_steps = 0usize;
+    let jobs = pull_request_jobs(ci_toml);
     for output in [gate, image] {
-        if flake_set_has(flake_nix, "checks", output) {
+        if jobs.contains(output) {
             return Err(format!(
-                "checks in flake.nix has '{output}', so every pull request builds it"
+                "the deploy step in ci.toml needs '{output}', so every pull request builds it"
             ));
         }
-        let installable = format!("\".#{output}\"");
-        for step in ci_toml.split("[[steps]]").skip(1) {
-            if !step.contains(&installable) {
-                continue;
-            }
-            for trigger in ["when.event = [\"push\"]", "when.branch = [\"main\"]"] {
-                if !step.lines().any(|line| line.trim() == trigger) {
-                    return Err(format!(
-                        "the ci.toml step that builds '{output}' does not have '{trigger}'"
-                    ));
-                }
-            }
-            image_steps += usize::from(output == image);
+    }
+    let installable = format!("\".#{image}\"");
+    let mut image_steps = 0usize;
+    for step in ci_toml.split("[[steps]]").skip(1) {
+        if !step.contains(gate) {
+            continue;
         }
+        let conditions: Vec<&str> = step
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("when"))
+            .collect();
+        if conditions != ["when.event = [\"push\"]", "when.branch = [\"main\"]"] {
+            return Err(format!(
+                "a ci.toml step with '{gate}' must run on each push to main only, not on {conditions:?}"
+            ));
+        }
+        image_steps += usize::from(step.contains(&installable));
     }
     if image_steps == 0 {
         return Err(format!("no step in ci.toml builds '{image}'"));
