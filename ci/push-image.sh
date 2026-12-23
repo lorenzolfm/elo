@@ -22,11 +22,17 @@ login() {
   docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GHCR_TOKEN"
 }
 
-[[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+if [[ ! $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]; then
+  echo "GITHUB_SHA is not a commit: $GITHUB_SHA" >&2
+  exit 1
+fi
 retry login
 head="$(git ls-remote --exit-code origin refs/heads/main)"
 head_sha="${head%%[[:space:]]*}"
-[[ $head_sha =~ ^[0-9a-f]{40}$ ]]
+if [[ ! $head_sha =~ ^[0-9a-f]{40}$ ]]; then
+  echo "the tip of main is not a commit: $head" >&2
+  exit 1
+fi
 tags=("sha-$GITHUB_SHA")
 if test "$head_sha" = "$GITHUB_SHA"; then
   tags+=("main")
@@ -37,5 +43,8 @@ for tag in "${tags[@]}"; do
 done
 digest="$(retry docker buildx imagetools inspect "$repository:sha-$GITHUB_SHA" \
   --format '{{.Manifest.Digest}}')"
-[[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  echo "$repository:sha-$GITHUB_SHA gave no digest: $digest" >&2
+  exit 1
+fi
 echo "digest=$digest" >> "$GITHUB_OUTPUT"
