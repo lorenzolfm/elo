@@ -2,7 +2,7 @@ const STANDARD_TX_VERSION_MIN: u32 = 1;
 
 const STANDARD_TX_VERSION_MAX: u32 = 3;
 
-const STANDARD_TX_WEIGHT_MAX: usize = 400_000;
+pub(crate) const STANDARD_TX_WEIGHT_MAX: usize = 400_000;
 
 const STANDARD_TX_NON_WITNESS_SIZE_MIN: usize = 65;
 
@@ -14,12 +14,12 @@ const MULTISIG_KEYS_MAX: u8 = 20;
 
 const SMALL_NUMBER_MAX: u8 = crate::script::OP_16 - crate::script::OP_1_OFFSET;
 
-const OP_RETURN_RELAY_MAX: usize =
+pub(crate) const OP_RETURN_RELAY_MAX: usize =
     STANDARD_TX_WEIGHT_MAX / crate::transaction::WITNESS_SCALE_FACTOR;
 
 pub(crate) const INCREMENTAL_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
-const MIN_RELAY_FEE_SAT_PER_KVB: u64 = 100;
+pub(crate) const MIN_RELAY_FEE_SAT_PER_KVB: u64 = 100;
 
 pub(crate) const VBYTES_PER_KVB: u64 = 1_000;
 

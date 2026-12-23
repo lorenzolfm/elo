@@ -99,7 +99,8 @@ the peer shows no tip with the work of the tip of elo for 20 min, elo sends a
 `getheaders` from the parent of its tip. It drops the peer if the peer then
 shows no such tip within 2 min. A tip at genesis never starts this timer. It
 also drops a peer that sends `wtxidrelay` or `sendaddrv2` after the handshake.
-elo sends `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
+elo ignores a `sendtxrcncl` (BIP330) before the `verack` of a peer.
+elo sends `wtxidrelay` and `sendaddrv2` before its `verack`, and `getaddr` after the `verack` of
 the peer, but not to an anchor. It reads `addr` and `addrv2` and keeps IPv4,
 IPv6, and Tor v3 addresses. It ignores the addresses from an anchor. It disconnects and
 discourages a peer that sends more than 1000 addresses in one message. It accepts 1 address each 10 s
@@ -149,8 +150,7 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
-Peers and RPC do not send transactions to the mempool yet, so for now the mempool is
-always empty.
+A restart empties the mempool. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
@@ -393,7 +393,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_transactions` | gauge | The unconfirmed transactions in the mempool |
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
-| `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, or `replaced` for a replacement. The descendants of a transaction leave with it and count too |
+| `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, `replaced` for a replacement, `conflict` for a transaction in a block that spends the same output, or `reorg` for a transaction that the new chain makes invalid. The descendants of a transaction leave with it and count too |
 | `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted |
 | `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
@@ -413,7 +413,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `notfound`, `feefilter`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
@@ -488,8 +488,8 @@ every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSO
 return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
 (`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
 
-Request bodies are capped at 64 KiB. Only a single `submitblock` or `generateblock` request with
-valid credentials can have a body of up to 8.5 MiB (8,524,288 bytes), so that a block of maximum
+Request bodies are capped at 1 MiB, so that the largest standard transaction fits in hex. Only a single `submitblock` or `generateblock` request with
+valid credentials can have a body of up to 9,048,576 bytes, so that a block of maximum
 weight fits in hex. A longer body gets `413`. Batches exceeding 64 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
@@ -506,6 +506,9 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
+| `Blockchain` | `getmempoolentry "txid"` | Returns the mempool data of one transaction. |
+| `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
+| `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Control` | `help ( "command" )` | List all commands, or get help for a specified command. |
 | `Control` | `stop` | Request a graceful shutdown of elo. |
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
@@ -515,7 +518,10 @@ for argument types, defaults, parameter aliases, and return schemas.
 | `Network` | `getconnectioncount` | Returns the number of connections to other nodes. |
 | `Network` | `getnetworkinfo` | Returns an object containing various state info regarding P2P networking. |
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
-| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw confirmed transaction data as hex (verbosity 0) or a JSON object (verbosity 1). Requires --txindex or blockhash. |
+| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
+| `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
+| `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
 
 On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks
 do not have this field.
@@ -525,9 +531,27 @@ enabled indexes. The transaction index reports the lower of its `txpos` and `txi
 During a reorganization, an index whose tip has left the active chain reports height 0
 and `synced: false` until it rewinds to an active block.
 
-`getrawtransaction` excludes the genesis coinbase. With a block hash, it searches the
+`getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
+the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+### Transactions
+
+`sendrawtransaction` returns the transaction id, also when the transaction is already in the
+mempool. It refuses a fee rate above `maxfeerate` (0.10 BTC/kvB by default, 0 for no limit) and an
+unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. A rule of
+the mempool gives error `-26` with the reason of Bitcoin Core, such as `min relay fee not met`, but
+without the numbers that Bitcoin Core adds to it. A transaction with a spent or unknown input gives
+error `-25`, and a confirmed one gives `-27`.
+
+`testmempoolaccept` takes up to 25 transactions, parents first. It gives `allowed`, `txid`, `wtxid`,
+`vsize` and `fees`, or a `reject-reason`, and never changes the mempool. After the first refusal,
+the later results have only their ids.
+
+`getrawmempool` has no `mempool_sequence` parameter. `estimatesmartfee` learns from the blocks that
+confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
+enough of them, and again after each restart.
 
 ### Mining
 
@@ -546,8 +570,8 @@ and no descriptor checksum.
 total (1,000,000 by default, at most 10,000,000). When the tries run out, it returns the hashes of
 the blocks it made.
 
-`generateblock` takes raw transactions in hex, in block order. elo has no wallet and no RPC access
-to its mempool, so a transaction id returns error `-5`. The coinbase takes the subsidy and the
+`generateblock` takes raw transactions in hex or the ids of mempool transactions, in block order.
+An id that is not in the mempool returns error `-5`. The coinbase takes the subsidy and the
 fees, and commits to the witnesses when a transaction has one. A block that fails a check returns
 error `-25` and changes nothing. With `submit` set to `false`, the reply has the block in `hex` and
 elo does not connect it.
@@ -603,6 +627,45 @@ includes the JSON of a block, which has its confirmations and the next block.
 
 elo does not have the other REST paths of Bitcoin Core: `tx`, `getutxos`, `mempool`,
 `blockfilter`, `blockfilterheaders`, `spenttxouts` and `deploymentinfo`.
+
+## Transaction relay
+
+elo keeps valid standard transactions in its mempool, with the policy of Bitcoin Core 31.1. It
+exchanges them with the full outbound and manual peers that ask for relay in their `version`. The
+2 block-relay-only connections and the feelers carry no transactions.
+
+elo names a transaction by its `wtxid` when the peer also sent `wtxidrelay` (BIP339), or else by its
+`txid`. It asks for an announced transaction with `getdata`, from one peer at a time. When that peer
+sends `notfound` or does not answer in 60 s, elo asks another peer that announced it. It ignores a
+transaction that it did not ask for. Until elo has the recent blocks, it asks for no transaction.
+
+elo announces each accepted transaction to each peer that does not know it, in batches at random
+intervals of 2 s on average, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
+too. A transaction from `sendrawtransaction` that no peer asked for is announced again every
+12 min.
+
+These limits are fixed at compile time:
+
+| Limit | Value |
+| --- | --- |
+| Transactions asked from one peer and not received | 100 |
+| Announced transactions remembered for one peer | 5,000 |
+| Transactions that wait for an announcement to one peer | 5,000 |
+| Transactions asked by one peer that wait for a reply | 5,000 |
+| Transactions with unknown parents (orphans), in total | 100, at most 4,000,000 weight units |
+| Orphans from one peer | 25 |
+
+A transaction can replace the mempool transactions that spend the same outputs. It must pay more
+than all of them and their descendants, plus the incremental relay fee for its own size, touch at
+most 100 clusters, and make the fee rate diagram of the mempool strictly better. No opt-in signal is
+necessary.
+
+When a block connects, elo removes its transactions from the mempool, and each transaction that
+conflicts with them. After a reorganization, it puts the transactions of the old branch back when
+they are still valid. elo cannot put back the transactions of a block that it connected before the
+last restart.
+
+elo does not relay packages (BIP331), and does not write the mempool to disk.
 
 ## Build
 

@@ -1,0 +1,1274 @@
+const RPC_VERIFY_REJECTED: i64 = -26;
+
+const RPC_VERIFY_ALREADY_IN_UTXO_SET: i64 = -27;
+
+const FEE_RATE_SAT_PER_KVB_MAX_DEFAULT: i64 = crate::transaction::COIN / 10;
+
+const AMOUNT_DECIMALS: i64 = 8;
+
+const AMOUNT_DIGITS_MAX: usize = 18;
+
+const PACKAGE_COUNT_MAX: usize = 25;
+
+const PACKAGE_WEIGHT_MAX: usize = 404_000;
+
+const OPCODE_MAX: u8 = 0xb9;
+
+const _: () = assert!(PACKAGE_WEIGHT_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
+
+type Hash = crate::mempool::Hash;
+
+type Transaction = crate::transaction::Transaction;
+
+const MAX_FEE_RATE_ARG: super::HelpArg = super::HelpArg {
+    name: "maxfeerate",
+    aliases: &[],
+    arg_type: "numeric or string",
+    requirement: super::Requirement::Optional { default: "0.10" },
+    description: "Reject transactions with a fee rate above this value in BTC/kvB. 0 accepts any fee rate",
+};
+
+const ESTIMATE_SMART_FEE_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "conf_target",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Required,
+        description: "The confirmation target in blocks, from 1 through 1008",
+    },
+    super::HelpArg {
+        name: "estimate_mode",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "\"economical\"",
+        },
+        description: "The fee estimate mode: \"unset\", \"economical\" or \"conservative\"",
+    },
+];
+
+const GET_MEMPOOL_ENTRY_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "txid",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Required,
+    description: "The transaction id as 64 hexadecimal digits. It must be in the mempool",
+}];
+
+const GET_RAW_MEMPOOL_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "verbose",
+    aliases: &[],
+    arg_type: "boolean",
+    requirement: super::Requirement::Optional { default: "false" },
+    description: "true for a JSON object with each entry, false for an array of transaction ids",
+}];
+
+const SEND_RAW_TRANSACTION_ARGS: [super::HelpArg; 3] = [
+    super::HelpArg {
+        name: "hexstring",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The raw transaction in hex",
+    },
+    MAX_FEE_RATE_ARG,
+    super::HelpArg {
+        name: "maxburnamount",
+        aliases: &[],
+        arg_type: "numeric or string",
+        requirement: super::Requirement::Optional { default: "0.00" },
+        description: "Reject transactions with an unspendable output above this value in BTC",
+    },
+];
+
+const TEST_MEMPOOL_ACCEPT_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "rawtxs",
+        aliases: &[],
+        arg_type: "json array",
+        requirement: super::Requirement::Required,
+        description: "The raw transactions in hex, from 1 through 25, with each parent before its children",
+    },
+    MAX_FEE_RATE_ARG,
+];
+
+macro_rules! entry_help_fields {
+    () => {
+        "\"vsize\": n,                     (numeric) The virtual transaction size
+  \"weight\": n,                    (numeric) The transaction weight
+  \"time\": n,                      (numeric) When the transaction entered the mempool, in UNIX epoch seconds
+  \"height\": n,                    (numeric) The block height when the transaction entered the mempool
+  \"descendantcount\": n,           (numeric) The number of in-mempool descendants, including this one
+  \"descendantsize\": n,            (numeric) The virtual size of in-mempool descendants, including this one
+  \"ancestorcount\": n,             (numeric) The number of in-mempool ancestors, including this one
+  \"ancestorsize\": n,              (numeric) The virtual size of in-mempool ancestors, including this one
+  \"wtxid\": \"hex\",                 (string) The hash of the transaction with its witness
+  \"chunkweight\": n,               (numeric) The weight of this transaction's chunk
+  \"fees\": {
+    \"base\": n,                    (numeric) The transaction fee in BTC
+    \"modified\": n,                (numeric) The same fee: elo has no fee deltas
+    \"ancestor\": n,                (numeric) The fees of in-mempool ancestors, including this one, in BTC
+    \"descendant\": n,              (numeric) The fees of in-mempool descendants, including this one, in BTC
+    \"chunk\": n                    (numeric) The fees of this transaction's chunk in BTC
+  },
+  \"depends\": [ \"hex\", ... ],      (json array) The unconfirmed transactions that this one spends
+  \"spentby\": [ \"hex\", ... ],      (json array) The unconfirmed transactions that spend this one
+  \"bip125-replaceable\": bool,     (boolean) Whether this transaction or an ancestor signals BIP125 replaceability
+  \"unbroadcast\": bool             (boolean) Whether no peer has asked for this local transaction yet"
+    };
+}
+
+pub(super) const ESTIMATE_SMART_FEE_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Util,
+    name: "estimatesmartfee",
+    synopsis: "estimatesmartfee conf_target ( \"estimate_mode\" )",
+    description: "Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started.",
+    args: &ESTIMATE_SMART_FEE_ARGS,
+    result: "\
+{
+  \"feerate\": n,                   (numeric, optional) The estimated fee rate in BTC/kvB
+  \"errors\": [ \"str\", ... ],       (json array, optional) Errors met during the estimate
+  \"blocks\": n                     (numeric) The confirmation target for which the estimate is valid
+}",
+};
+
+pub(super) const GET_MEMPOOL_ENTRY_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempoolentry",
+    synopsis: "getmempoolentry \"txid\"",
+    description: "Returns the mempool data of one transaction.",
+    args: &GET_MEMPOOL_ENTRY_ARGS,
+    result: concat!("{\n  ", entry_help_fields!(), "\n}"),
+};
+
+pub(super) const GET_MEMPOOL_INFO_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempoolinfo",
+    synopsis: "getmempoolinfo",
+    description: "Returns the state of the transaction mempool.",
+    args: &[],
+    result: "\
+{
+  \"loaded\": true,                 (boolean) Always true: the mempool starts empty
+  \"size\": n,                      (numeric) The transaction count
+  \"bytes\": n,                     (numeric) The sum of the virtual transaction sizes
+  \"usage\": n,                     (numeric) The memory in use, in bytes
+  \"total_fee\": n,                 (numeric) The sum of the fees in BTC
+  \"maxmempool\": n,                (numeric) The memory limit, in bytes
+  \"mempoolminfee\": n,             (numeric) The lowest fee rate that the mempool accepts, in BTC/kvB
+  \"minrelaytxfee\": n,             (numeric) The lowest fee rate that the node relays, in BTC/kvB
+  \"incrementalrelayfee\": n,       (numeric) The fee rate step for mempool limiting and replacement, in BTC/kvB
+  \"unbroadcastcount\": n,          (numeric) The number of local transactions that no peer has asked for yet
+  \"fullrbf\": true,                (boolean) Replacement does not need a BIP125 signal
+  \"permitbaremultisig\": true,     (boolean) Bare multisig outputs are standard
+  \"maxdatacarriersize\": n,        (numeric) The most bytes that OP_RETURN outputs can use
+  \"limitclustercount\": n,         (numeric) The most transactions in a cluster
+  \"limitclustersize\": n,          (numeric) The largest cluster, in virtual bytes
+  \"optimal\": bool                 (boolean) Whether the mempool is in a known-optimal order
+}",
+};
+
+pub(super) const GET_RAW_MEMPOOL_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getrawmempool",
+    synopsis: "getrawmempool ( verbose )",
+    description: "Returns the transactions in the mempool, the best fee rate first.",
+    args: &GET_RAW_MEMPOOL_ARGS,
+    result: concat!(
+        "\
+For verbose = false:
+[ \"hex\", ... ]                      (json array) The transaction ids
+
+For verbose = true, one entry for each transaction id:
+{ \"hex\": {
+  ",
+        entry_help_fields!(),
+        "\n}, ... }"
+    ),
+};
+
+pub(super) const SEND_RAW_TRANSACTION_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Rawtransactions,
+    name: "sendrawtransaction",
+    synopsis: "sendrawtransaction \"hexstring\" ( maxfeerate maxburnamount )",
+    description: "Submits a raw transaction to the mempool and announces it to the peers that relay transactions.",
+    args: &SEND_RAW_TRANSACTION_ARGS,
+    result: "\"hex\"    (string) The transaction id",
+};
+
+pub(super) const TEST_MEMPOOL_ACCEPT_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Rawtransactions,
+    name: "testmempoolaccept",
+    synopsis: "testmempoolaccept [\"rawtx\",...] ( maxfeerate )",
+    description: "Returns whether the mempool would accept the raw transactions. The mempool does not change.",
+    args: &TEST_MEMPOOL_ACCEPT_ARGS,
+    result: "\
+[                                 (json array) One result for each transaction, in the same order
+  {
+    \"txid\": \"hex\",                (string) The transaction id
+    \"wtxid\": \"hex\",               (string) The hash of the transaction with its witness
+    \"package-error\": \"str\",       (string, optional) Why the list is not a valid package
+    \"allowed\": bool,              (boolean, optional) Absent when an earlier failure stopped the check
+    \"vsize\": n,                   (numeric, optional) The virtual transaction size
+    \"fees\": {                     (json object, optional) Present when allowed is true
+      \"base\": n,                  (numeric) The transaction fee in BTC
+      \"effective-feerate\": n,     (numeric) The fee rate in BTC/kvB
+      \"effective-includes\": [ \"hex\" ] (json array) The wtxids whose fees and sizes are in effective-feerate
+    },
+    \"reject-reason\": \"str\",       (string, optional) Present when allowed is false
+    \"reject-details\": \"str\"       (string, optional) Present when allowed is false and details exist
+  },
+  ...
+]",
+};
+
+fn hash_value(hash: Hash) -> crate::json::Value {
+    crate::json::Value::String(crate::chain::hash_display(hash).to_string())
+}
+
+fn hashes_value(hashes: impl IntoIterator<Item = Hash>) -> crate::json::Value {
+    crate::json::Value::Array(hashes.into_iter().map(hash_value).collect())
+}
+
+fn sorted_hashes_value(hashes: &[Hash]) -> crate::json::Value {
+    let mut texts: Vec<String> = hashes
+        .iter()
+        .map(|&hash| crate::chain::hash_display(hash).to_string())
+        .collect();
+    texts.sort_unstable();
+    crate::json::Value::Array(texts.into_iter().map(crate::json::Value::String).collect())
+}
+
+fn count_value(count: usize) -> crate::json::Value {
+    crate::json::Value::unsigned(super::usize_to_u64(count))
+}
+
+fn rate_value(sat_per_kvb: u64) -> crate::json::Value {
+    crate::json::Value::btc_amount(i64::try_from(sat_per_kvb).unwrap_or(i64::MAX))
+}
+
+fn object<const N: usize>(entries: [(&str, crate::json::Value); N]) -> crate::json::Value {
+    crate::json::Value::Object(
+        entries
+            .into_iter()
+            .map(|(name, value)| (String::from(name), value))
+            .collect(),
+    )
+}
+
+fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
+    object([
+        ("vsize", count_value(entry.virtual_size)),
+        ("weight", count_value(entry.weight)),
+        ("time", crate::json::Value::unsigned(entry.time)),
+        ("height", count_value(entry.height)),
+        ("descendantcount", count_value(entry.descendants.count)),
+        (
+            "descendantsize",
+            count_value(entry.descendants.virtual_size),
+        ),
+        ("ancestorcount", count_value(entry.ancestors.count)),
+        ("ancestorsize", count_value(entry.ancestors.virtual_size)),
+        ("wtxid", hash_value(entry.wtxid)),
+        (
+            "chunkweight",
+            crate::json::Value::integer(i64::from(entry.chunk.size)),
+        ),
+        (
+            "fees",
+            object([
+                ("base", crate::json::Value::btc_amount(entry.fee_sats)),
+                ("modified", crate::json::Value::btc_amount(entry.fee_sats)),
+                (
+                    "ancestor",
+                    crate::json::Value::btc_amount(entry.ancestors.fee_sats),
+                ),
+                (
+                    "descendant",
+                    crate::json::Value::btc_amount(entry.descendants.fee_sats),
+                ),
+                ("chunk", crate::json::Value::btc_amount(entry.chunk.fee)),
+            ]),
+        ),
+        ("depends", sorted_hashes_value(&entry.depends)),
+        ("spentby", sorted_hashes_value(&entry.spent_by)),
+        (
+            "bip125-replaceable",
+            crate::json::Value::Bool(entry.is_replaceable),
+        ),
+        (
+            "unbroadcast",
+            crate::json::Value::Bool(entry.is_unbroadcast),
+        ),
+    ])
+}
+
+fn info_json(info: crate::mempool::Info) -> crate::json::Value {
+    let cluster_weight = usize::try_from(crate::txgraph::CLUSTER_WEIGHT_MAX).unwrap_or(0);
+    object([
+        ("loaded", crate::json::Value::Bool(true)),
+        ("size", count_value(info.total.count)),
+        ("bytes", count_value(info.total.virtual_size)),
+        ("usage", count_value(info.memory_bytes)),
+        (
+            "total_fee",
+            crate::json::Value::btc_amount(info.total.fee_sats),
+        ),
+        ("maxmempool", count_value(info.memory_bytes_max)),
+        ("mempoolminfee", rate_value(info.min_sat_per_kvb)),
+        (
+            "minrelaytxfee",
+            rate_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+        ),
+        (
+            "incrementalrelayfee",
+            rate_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB),
+        ),
+        ("unbroadcastcount", count_value(info.unbroadcast_count)),
+        ("fullrbf", crate::json::Value::Bool(true)),
+        ("permitbaremultisig", crate::json::Value::Bool(true)),
+        (
+            "maxdatacarriersize",
+            count_value(crate::policy::OP_RETURN_RELAY_MAX),
+        ),
+        (
+            "limitclustercount",
+            count_value(crate::cluster_linearize::CLUSTER_COUNT_MAX),
+        ),
+        (
+            "limitclustersize",
+            count_value(cluster_weight / crate::transaction::WITNESS_SCALE_FACTOR),
+        ),
+        ("optimal", crate::json::Value::Bool(info.is_optimal)),
+    ])
+}
+
+fn parse_amount(text: &str) -> Option<i64> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i64>().ok()?),
+        None => (text, 0),
+    };
+    let (is_negative, magnitude) = match mantissa.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, mantissa),
+    };
+    let (whole, fraction) = magnitude.split_once('.').unwrap_or((magnitude, ""));
+    let is_digits = |digits: &str| digits.bytes().all(|byte| byte.is_ascii_digit());
+    let has_empty_fraction = fraction.is_empty() && magnitude.contains('.');
+    let has_leading_zero = whole.len() > 1 && whole.starts_with('0');
+    if whole.is_empty()
+        || has_empty_fraction
+        || has_leading_zero
+        || !is_digits(whole)
+        || !is_digits(fraction)
+    {
+        return None;
+    }
+    let digits = format!("{whole}{fraction}");
+    let significant = digits.trim_start_matches('0');
+    let trimmed = significant.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    if trimmed.len() > AMOUNT_DIGITS_MAX {
+        return None;
+    }
+    let zeros = i64::try_from(significant.len() - trimmed.len()).ok()?;
+    let fraction_length = i64::try_from(fraction.len()).ok()?;
+    let shift = exponent
+        .checked_add(AMOUNT_DECIMALS)?
+        .checked_add(zeros)?
+        .checked_sub(fraction_length)?;
+    let scale = 10_i64.checked_pow(u32::try_from(shift).ok()?)?;
+    let satoshis = trimmed.parse::<i64>().ok()?.checked_mul(scale)?;
+    Some(if is_negative { -satoshis } else { satoshis })
+}
+
+fn amount_param(value: Option<&crate::json::Value>, default: i64) -> Result<i64, super::RpcError> {
+    let error = |message| super::RpcError::new(super::RPC_TYPE_ERROR, message);
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(default);
+    };
+    let text = match value {
+        crate::json::Value::Number(_) => value.to_json(),
+        crate::json::Value::String(text) => text.clone(),
+        _ => return Err(error("Amount is not a number or string")),
+    };
+    let satoshis = parse_amount(&text).ok_or_else(|| error("Invalid amount"))?;
+    if (0..=crate::transaction::MONEY_MAX).contains(&satoshis) {
+        Ok(satoshis)
+    } else {
+        Err(error("Amount out of range"))
+    }
+}
+
+fn max_fee_rate_param(value: Option<&crate::json::Value>) -> Result<u64, super::RpcError> {
+    let sat_per_kvb = amount_param(value, FEE_RATE_SAT_PER_KVB_MAX_DEFAULT)?;
+    if sat_per_kvb >= crate::transaction::COIN {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Fee rates larger than or equal to 1BTC/kvB are not accepted",
+        ));
+    }
+    Ok(sat_per_kvb.unsigned_abs())
+}
+
+pub(super) fn decode_transaction(text: &str) -> Option<Transaction> {
+    let raw = super::hex_bytes(text)?;
+    let mut input = raw.as_slice();
+    let transaction = <Transaction as crate::serialize::Decode>::decode(&mut input).ok()?;
+    (input.is_empty() && !transaction.inputs().is_empty()).then_some(transaction)
+}
+
+fn has_valid_ops(mut script: &[u8]) -> bool {
+    while !script.is_empty() {
+        match crate::script::next_op(&mut script) {
+            Some((opcode, data))
+                if opcode <= OPCODE_MAX && data.len() <= crate::script::ELEMENT_SIZE_MAX => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn burns_more_than(transaction: &Transaction, satoshis_max: i64) -> bool {
+    transaction.outputs().iter().any(|output| {
+        let script = &output.script_pubkey;
+        let is_burned = !crate::transaction::is_spendable_script(script) || !has_valid_ops(script);
+        is_burned && output.value > satoshis_max
+    })
+}
+
+fn package_error(transactions: &[Transaction], txids: &[Hash]) -> Option<&'static str> {
+    if transactions.len() == 1 {
+        return None;
+    }
+    let weight: usize = transactions.iter().map(Transaction::weight).sum();
+    if weight > PACKAGE_WEIGHT_MAX {
+        return Some("package-too-large");
+    }
+    let mut later: std::collections::HashSet<Hash> = txids.iter().copied().collect();
+    if later.len() != txids.len() {
+        return Some("package-contains-duplicates");
+    }
+    for (transaction, txid) in transactions.iter().zip(txids) {
+        let mut inputs = transaction.inputs().iter();
+        if inputs.any(|input| later.contains(&input.previous_output.txid)) {
+            return Some("package-not-sorted");
+        }
+        later.remove(txid);
+    }
+    let mut spent = std::collections::HashSet::new();
+    for transaction in transactions {
+        let inputs = transaction.inputs().iter();
+        let outpoints: Vec<_> = inputs.map(|input| input.previous_output).collect();
+        if outpoints.iter().any(|outpoint| spent.contains(outpoint)) {
+            return Some("conflict-in-package");
+        }
+        spent.extend(outpoints);
+    }
+    None
+}
+
+fn test_json(
+    test: Result<crate::mempool_accept::Tested, crate::mempool_accept::Reject>,
+    wtxid: Hash,
+    sat_per_kvb_max: u64,
+) -> Vec<(String, crate::json::Value)> {
+    use crate::mempool_accept::{Reject, Rule};
+    let refused = |reason: String| {
+        vec![
+            (String::from("allowed"), crate::json::Value::Bool(false)),
+            (
+                String::from("reject-reason"),
+                crate::json::Value::String(reason),
+            ),
+        ]
+    };
+    let tested = match test {
+        Ok(tested) => tested,
+        Err(Reject::Rule(Rule::MissingInputs)) => {
+            return refused(String::from("missing-inputs"));
+        }
+        Err(reject) => {
+            let mut entries = refused(reject.to_string());
+            entries.push((
+                String::from("reject-details"),
+                crate::json::Value::String(reject.to_string()),
+            ));
+            return entries;
+        }
+    };
+    if crate::mempool_accept::exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
+        return refused(String::from("max-fee-exceeded"));
+    }
+    let fees = object([
+        (
+            "base",
+            crate::json::Value::btc_amount(tested.fee.satoshis()),
+        ),
+        ("effective-feerate", rate_value(tested.sat_per_kvb())),
+        ("effective-includes", hashes_value([wtxid])),
+    ]);
+    vec![
+        (String::from("allowed"), crate::json::Value::Bool(true)),
+        (String::from("vsize"), count_value(tested.virtual_size)),
+        (String::from("fees"), fees),
+    ]
+}
+
+fn mempool_error(error: &crate::mempool::Error) -> super::RpcError {
+    super::RpcError::new(
+        super::RPC_INTERNAL_ERROR,
+        format!("Mempool error: {error:?}"),
+    )
+}
+
+fn accept_error(error: crate::mempool_accept::Error) -> super::RpcError {
+    use crate::mempool_accept::{Error, Reject, Rule};
+    match error {
+        Error::Reject(reject @ Reject::Rule(Rule::MissingInputs)) => {
+            super::RpcError::new(super::RPC_VERIFY_ERROR, reject.to_string())
+        }
+        Error::Reject(reject) => super::RpcError::new(RPC_VERIFY_REJECTED, reject.to_string()),
+        Error::Storage(error) => {
+            super::RpcError::new(super::RPC_INTERNAL_ERROR, format!("Storage error: {error}"))
+        }
+        Error::Mempool(error) => mempool_error(&error),
+    }
+}
+
+fn send_error(error: crate::mempool_accept::SendError) -> super::RpcError {
+    use crate::mempool_accept::SendError;
+    match error {
+        SendError::Accept(error) => accept_error(error),
+        SendError::Confirmed => super::RpcError::new(
+            RPC_VERIFY_ALREADY_IN_UTXO_SET,
+            "Transaction outputs already in utxo set",
+        ),
+        SendError::FeeTooHigh => super::RpcError::new(
+            super::RPC_VERIFY_ERROR,
+            "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+        ),
+    }
+}
+
+fn package_param(value: Option<&crate::json::Value>) -> Result<Vec<Transaction>, super::RpcError> {
+    let value = value
+        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: rawtxs"))?;
+    let crate::json::Value::Array(items) = value else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not an array as expected",
+        ));
+    };
+    if !(1..=PACKAGE_COUNT_MAX).contains(&items.len()) {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Array must contain between 1 and {PACKAGE_COUNT_MAX} transactions."),
+        ));
+    }
+    let decode = |item| {
+        let text = super::parse_str_param(item)?;
+        decode_transaction(text).ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_DESERIALIZATION_ERROR,
+                format!("TX decode failed: {text} Make sure the tx has at least one input."),
+            )
+        })
+    };
+    items.iter().map(decode).collect()
+}
+
+fn estimate_mode_param(
+    value: Option<&crate::json::Value>,
+) -> Result<crate::fee_estimator::Mode, super::RpcError> {
+    use crate::fee_estimator::Mode;
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(Mode::Economical);
+    };
+    match super::parse_str_param(value)?.to_ascii_lowercase().as_str() {
+        "unset" | "economical" => Ok(Mode::Economical),
+        "conservative" => Ok(Mode::Conservative),
+        _ => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\"",
+        )),
+    }
+}
+
+impl super::Server {
+    pub(super) async fn estimate_smart_fee(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [target_value, mode_value] = super::take_params(params, &ESTIMATE_SMART_FEE_ARGS)?;
+        let target = target_value
+            .ok_or_else(|| {
+                super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: conf_target")
+            })?
+            .as_i64()
+            .ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not an integer as expected",
+                )
+            })?;
+        let target_max = crate::fee_estimator::TARGET_MAX;
+        let target = usize::try_from(target)
+            .ok()
+            .filter(|target| (1..=target_max).contains(target))
+            .ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    format!("Invalid conf_target, must be between 1 and {target_max}"),
+                )
+            })?;
+        let mode = estimate_mode_param(mode_value.as_ref())?;
+        let estimate = self
+            .chain
+            .estimate_fee(target, mode, crate::net::clock())
+            .await
+            .map_err(super::chain_unavailable)?;
+        let first = match estimate.sat_per_kvb {
+            Some(rate) => ("feerate", rate_value(rate.get())),
+            None => (
+                "errors",
+                crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                    "Insufficient data or no feerate found",
+                ))]),
+            ),
+        };
+        Ok(object([first, ("blocks", count_value(estimate.target))]))
+    }
+
+    pub(super) async fn get_mempool_info(&self) -> Result<crate::json::Value, super::RpcError> {
+        self.chain
+            .mempool_info(crate::net::clock())
+            .await
+            .map(info_json)
+            .map_err(super::chain_unavailable)
+    }
+
+    pub(super) async fn get_mempool_entry(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid_value] = super::take_params(params, &GET_MEMPOOL_ENTRY_ARGS)?;
+        let txid = super::require_hash_param(txid_value.as_ref(), "txid")?;
+        self.chain
+            .mempool_entry(txid)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))?
+            .map(|entry| entry_json(&entry))
+            .ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_INVALID_ADDRESS_OR_KEY,
+                    "Transaction not in mempool",
+                )
+            })
+    }
+
+    pub(super) async fn get_raw_mempool(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [verbose_value] = super::take_params(params, &GET_RAW_MEMPOOL_ARGS)?;
+        let is_verbose = match verbose_value.filter(|value| !value.is_null()) {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not a boolean as expected",
+                )
+            })?,
+        };
+        if !is_verbose {
+            let txids = self
+                .chain
+                .mempool_txids()
+                .await
+                .map_err(super::chain_unavailable)?
+                .map_err(|error| mempool_error(&error))?;
+            return Ok(hashes_value(txids));
+        }
+        let entries = self
+            .chain
+            .mempool_entries()
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))?;
+        Ok(crate::json::Value::Object(
+            entries
+                .iter()
+                .map(|entry| {
+                    let txid = crate::chain::hash_display(entry.txid).to_string();
+                    (txid, entry_json(entry))
+                })
+                .collect(),
+        ))
+    }
+
+    pub(super) async fn send_raw_transaction(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [hex_value, rate_value, burn_value] =
+            super::take_params(params, &SEND_RAW_TRANSACTION_ARGS)?;
+        let sat_per_kvb_max = max_fee_rate_param(rate_value.as_ref())?;
+        let burn_max = amount_param(burn_value.as_ref(), 0)?;
+        let transaction = super::run_blocking(move || {
+            let text = super::require_str_param(hex_value.as_ref(), "hexstring")?;
+            decode_transaction(text).ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_DESERIALIZATION_ERROR,
+                    "TX decode failed. Make sure the tx has at least one input.",
+                )
+            })
+        })
+        .await??;
+        if burns_more_than(&transaction, burn_max) {
+            return Err(super::RpcError::new(
+                super::RPC_VERIFY_ERROR,
+                "Unspendable output exceeds maximum configured by user (maxburnamount)",
+            ));
+        }
+        let txid = transaction.txid();
+        self.chain
+            .send_transaction(transaction, sat_per_kvb_max, crate::net::clock())
+            .await
+            .map_err(super::chain_unavailable)?
+            .map(|_| hash_value(txid))
+            .map_err(send_error)
+    }
+
+    pub(super) async fn test_mempool_accept(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [transactions_value, rate_value] =
+            super::take_params(params, &TEST_MEMPOOL_ACCEPT_ARGS)?;
+        let sat_per_kvb_max = max_fee_rate_param(rate_value.as_ref())?;
+        let transactions =
+            super::run_blocking(move || package_param(transactions_value.as_ref())).await??;
+        let txids: Vec<Hash> = transactions.iter().map(Transaction::txid).collect();
+        let wtxids: Vec<Hash> = transactions.iter().map(Transaction::wtxid).collect();
+        let package_error = package_error(&transactions, &txids);
+        let tests = match package_error {
+            Some(_) => Vec::new(),
+            None => self
+                .chain
+                .test_transactions(transactions, crate::net::clock())
+                .await
+                .map_err(super::chain_unavailable)?
+                .map_err(accept_error)?,
+        };
+        let mut tests = tests.into_iter();
+        let mut results = Vec::with_capacity(txids.len());
+        for (txid, wtxid) in txids.into_iter().zip(wtxids) {
+            let mut entries = vec![
+                (String::from("txid"), hash_value(txid)),
+                (String::from("wtxid"), hash_value(wtxid)),
+            ];
+            if let Some(error) = package_error {
+                entries.push((
+                    String::from("package-error"),
+                    crate::json::Value::String(String::from(error)),
+                ));
+            }
+            if let Some(test) = tests.next() {
+                let fields = test_json(test, wtxid, sat_per_kvb_max);
+                let is_allowed =
+                    matches!(fields.first(), Some((_, crate::json::Value::Bool(true))));
+                entries.extend(fields);
+                if !is_allowed {
+                    tests = Vec::new().into_iter();
+                }
+            }
+            results.push(crate::json::Value::Object(entries));
+        }
+        Ok(crate::json::Value::Array(results))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        basic_auth, field, has_field, ok_json, post, start_server, temp_cookie,
+    };
+    use crate::mempool_accept::support::{OP_TRUE, witness, witness_script_hash};
+
+    const COIN_VALUE: i64 = 10_000_000;
+
+    struct Rpc {
+        _chain: crate::chain_owner::test_support::TestChain,
+        server: super::super::Server,
+    }
+
+    impl Rpc {
+        fn new() -> Rpc {
+            let chain = crate::chain_owner::test_support::TestChain::from_inner(
+                crate::mempool_accept::support::core_chain(),
+            );
+            let server = start_server(&chain, temp_cookie("mempool")).unwrap();
+            Rpc {
+                _chain: chain,
+                server,
+            }
+        }
+
+        fn reply(&self, method: &str, params: &str) -> crate::json::Value {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+            ok_json(post(&self.server, Some(&basic_auth(&self.server)), &body))
+        }
+
+        fn result(&self, method: &str, params: &str) -> String {
+            let reply = self.reply(method, params);
+            assert!(!has_field(&reply, "error"), "{method}: {reply:?}");
+            field(&reply, "result").to_json()
+        }
+
+        fn error(&self, method: &str, params: &str) -> (i64, String) {
+            let reply = self.reply(method, params);
+            let error = field(&reply, "error");
+            (
+                field(error, "code").as_i64().unwrap(),
+                String::from(field(error, "message").as_str().unwrap()),
+            )
+        }
+    }
+
+    fn output(value: i64) -> crate::transaction::TxOut {
+        crate::transaction::TxOut {
+            value,
+            script_pubkey: witness_script_hash(&[OP_TRUE]),
+        }
+    }
+
+    fn coin(vout: u32) -> crate::transaction::OutPoint {
+        let (_, hex) = crate::fixtures::mempool_accept::CONFIRMED[0];
+        crate::transaction::OutPoint {
+            txid: crate::fixtures::transaction(hex).txid(),
+            vout,
+        }
+    }
+
+    fn spend(
+        outpoints: &[crate::transaction::OutPoint],
+        outputs: Vec<crate::transaction::TxOut>,
+    ) -> super::Transaction {
+        let inputs = outpoints
+            .iter()
+            .map(|&previous_output| crate::transaction::TxIn {
+                previous_output,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            })
+            .collect();
+        super::Transaction::new(2, inputs, outputs, 0).unwrap()
+    }
+
+    fn hex(transaction: &super::Transaction) -> String {
+        let mut bytes = Vec::new();
+        crate::serialize::Encode::encode(transaction, &mut bytes);
+        crate::json::hex_lower(&bytes)
+    }
+
+    fn txid(transaction: &super::Transaction) -> String {
+        crate::chain::hash_display(transaction.txid()).to_string()
+    }
+
+    fn error(code: i64, message: &str) -> (i64, String) {
+        (code, String::from(message))
+    }
+
+    #[test]
+    fn amounts_parse_to_exact_satoshis() {
+        for (text, satoshis) in [
+            ("0", Some(0)),
+            ("0.0", Some(0)),
+            ("0e99999", Some(0)),
+            ("1", Some(100_000_000)),
+            ("0.10", Some(10_000_000)),
+            ("0.00000001", Some(1)),
+            ("0.000000010", Some(1)),
+            ("0.000000001", None),
+            ("1e-8", Some(1)),
+            ("1E-9", None),
+            ("10e-9", Some(1)),
+            ("2.5e1", Some(2_500_000_000)),
+            ("-1", Some(-100_000_000)),
+            ("21000000", Some(2_100_000_000_000_000)),
+            ("92233720368.54775807", None),
+            ("9223372036.85477580", Some(922_337_203_685_477_580)),
+            ("1e11", None),
+            ("1e9223372036854775807", None),
+            ("1e-9223372036854775808", None),
+            ("1e99999999999999999999", None),
+            ("", None),
+            ("-", None),
+            (".5", None),
+            ("5.", None),
+            ("01", None),
+            ("+1", None),
+            ("1.2.3", None),
+            ("1 ", None),
+            ("0x1", None),
+        ] {
+            assert_eq!(super::parse_amount(text), satoshis, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn burned_value_counts_for_scripts_that_no_one_can_spend() {
+        let too_long_push = [&[0x4d, 0x09, 0x02], [0; 521].as_slice()].concat();
+        let longest_push = [&[0x4d, 0x08, 0x02], [0; 520].as_slice()].concat();
+        for (script_pubkey, is_burned) in [
+            (vec![0x6a], true),
+            (vec![0x6a, 1, 7], true),
+            (vec![0xba], true),
+            (vec![0x02, 0x51], true),
+            (too_long_push, true),
+            (longest_push, false),
+            (vec![0xb9], false),
+            (vec![OP_TRUE], false),
+            (Vec::new(), false),
+        ] {
+            let burned = crate::transaction::TxOut {
+                value: 5,
+                script_pubkey,
+            };
+            let transaction = spend(&[coin(0)], vec![output(9), burned]);
+            assert_eq!(super::burns_more_than(&transaction, 4), is_burned);
+            assert!(!super::burns_more_than(&transaction, 5));
+        }
+    }
+
+    #[test]
+    fn package_rules_report_the_first_failure() {
+        let parent = spend(&[coin(0)], vec![output(1_000)]);
+        let child = spend(
+            &[crate::transaction::OutPoint {
+                txid: parent.txid(),
+                vout: 0,
+            }],
+            vec![output(900)],
+        );
+        let rival = spend(&[coin(0)], vec![output(800)]);
+        let large = |vout| spend(&[coin(vout)], vec![output(1); 1_200]);
+        for (transactions, expected) in [
+            (vec![parent.clone()], None),
+            (vec![parent.clone(), child.clone()], None),
+            (
+                vec![child.clone(), parent.clone()],
+                Some("package-not-sorted"),
+            ),
+            (
+                vec![parent.clone(), parent.clone()],
+                Some("package-contains-duplicates"),
+            ),
+            (
+                vec![parent.clone(), child, rival],
+                Some("conflict-in-package"),
+            ),
+            (vec![large(1), large(2)], Some("package-too-large")),
+            (vec![large(1), parent], None),
+        ] {
+            let txids: Vec<_> = transactions.iter().map(super::Transaction::txid).collect();
+            assert_eq!(super::package_error(&transactions, &txids), expected);
+        }
+    }
+
+    #[test]
+    fn parameters_are_checked() {
+        let rpc = Rpc::new();
+        let valid = hex(&spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]));
+        let many = vec!["\"00\""; super::PACKAGE_COUNT_MAX + 1].join(",");
+        let zeros = "0".repeat(64);
+        for (method, params, code, message) in [
+            (
+                "sendrawtransaction",
+                String::from("[]"),
+                -1,
+                "Missing parameter: hexstring",
+            ),
+            (
+                "sendrawtransaction",
+                String::from(r#"["0"]"#),
+                -22,
+                "TX decode failed. Make sure the tx has at least one input.",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}00"]"#),
+                -22,
+                "TX decode failed. Make sure the tx has at least one input.",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}",1]"#),
+                -8,
+                "Fee rates larger than or equal to 1BTC/kvB are not accepted",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}",true]"#),
+                -3,
+                "Amount is not a number or string",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}","x"]"#),
+                -3,
+                "Invalid amount",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}",0,-1]"#),
+                -3,
+                "Amount out of range",
+            ),
+            (
+                "sendrawtransaction",
+                format!(r#"["{valid}",0,21000000.00000001]"#),
+                -3,
+                "Amount out of range",
+            ),
+            (
+                "testmempoolaccept",
+                String::from("[]"),
+                -1,
+                "Missing parameter: rawtxs",
+            ),
+            (
+                "testmempoolaccept",
+                String::from(r#"["00"]"#),
+                -3,
+                "JSON value is not an array as expected",
+            ),
+            (
+                "testmempoolaccept",
+                String::from("[[]]"),
+                -8,
+                "Array must contain between 1 and 25 transactions.",
+            ),
+            (
+                "testmempoolaccept",
+                format!("[[{many}]]"),
+                -8,
+                "Array must contain between 1 and 25 transactions.",
+            ),
+            (
+                "testmempoolaccept",
+                String::from(r#"[["00"]]"#),
+                -22,
+                "TX decode failed: 00 Make sure the tx has at least one input.",
+            ),
+            (
+                "getmempoolentry",
+                format!(r#"["{zeros}"]"#),
+                -5,
+                "Transaction not in mempool",
+            ),
+            (
+                "getrawmempool",
+                String::from("[1]"),
+                -3,
+                "JSON value is not a boolean as expected",
+            ),
+            (
+                "estimatesmartfee",
+                String::from("[]"),
+                -1,
+                "Missing parameter: conf_target",
+            ),
+            (
+                "estimatesmartfee",
+                String::from(r#"["6"]"#),
+                -3,
+                "JSON value is not an integer as expected",
+            ),
+            (
+                "estimatesmartfee",
+                String::from("[0]"),
+                -8,
+                "Invalid conf_target, must be between 1 and 1008",
+            ),
+            (
+                "estimatesmartfee",
+                String::from("[1009]"),
+                -8,
+                "Invalid conf_target, must be between 1 and 1008",
+            ),
+            (
+                "estimatesmartfee",
+                String::from(r#"[6,"fast"]"#),
+                -8,
+                "Invalid estimate_mode parameter, must be one of: \"unset\", \"economical\", \"conservative\"",
+            ),
+        ] {
+            assert_eq!(
+                rpc.error(method, &params),
+                error(code, message),
+                "{method} {params}"
+            );
+        }
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+        assert_eq!(rpc.result("getrawmempool", "[true]"), "{}");
+        for params in ["[1]", "[1008,\"CONSERVATIVE\"]", "[2,null]"] {
+            let estimate = rpc.result("estimatesmartfee", params);
+            assert!(
+                estimate.starts_with(
+                    r#"{"errors":["Insufficient data or no feerate found"],"blocks":"#
+                ),
+                "{estimate}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_leaves_the_mempool_empty_and_a_send_fills_it() {
+        let rpc = Rpc::new();
+        let transaction = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let size = transaction.weight().div_ceil(4);
+        let (raw, id) = (hex(&transaction), txid(&transaction));
+        let wtxid = crate::chain::hash_display(transaction.wtxid()).to_string();
+
+        let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
+        let rate = crate::json::Value::btc_amount(1_000_000 / i64::try_from(size).unwrap());
+        assert_eq!(
+            tests,
+            format!(
+                r#"[{{"txid":"{id}","wtxid":"{wtxid}","allowed":true,"vsize":{size},"fees":{{"base":0.00001000,"effective-feerate":{},"effective-includes":["{wtxid}"]}}}}]"#,
+                rate.to_json()
+            )
+        );
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+
+        let raw_param = format!(r#"["{raw}"]"#);
+        assert_eq!(
+            rpc.result("sendrawtransaction", &raw_param),
+            format!("\"{id}\"")
+        );
+        assert_eq!(
+            rpc.result("sendrawtransaction", &raw_param),
+            format!("\"{id}\"")
+        );
+        assert_eq!(
+            rpc.result("getrawmempool", "[false]"),
+            format!("[\"{id}\"]")
+        );
+        let entry = rpc.result("getmempoolentry", &format!(r#"["{id}"]"#));
+        assert_eq!(
+            rpc.result("getrawmempool", "[true]"),
+            format!("{{\"{id}\":{entry}}}")
+        );
+        assert!(entry.contains(r#""unbroadcast":true"#), "{entry}");
+        assert_eq!(
+            rpc.result("getrawtransaction", &format!(r#"["{id}"]"#)),
+            format!("\"{raw}\"")
+        );
+        let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
+        assert_eq!(
+            tests,
+            format!(
+                r#"[{{"txid":"{id}","wtxid":"{wtxid}","allowed":false,"reject-reason":"txn-already-in-mempool","reject-details":"txn-already-in-mempool"}}]"#
+            )
+        );
+    }
+
+    #[test]
+    fn send_keeps_both_limits_and_names_the_reason_of_a_refusal() {
+        let rpc = Rpc::new();
+        let costly = hex(&spend(&[coin(0)], vec![output(COIN_VALUE / 2)]));
+        let burned = crate::transaction::TxOut {
+            value: 700,
+            script_pubkey: vec![0x6a],
+        };
+        let burn = hex(&spend(
+            &[coin(1)],
+            vec![output(COIN_VALUE - 10_000), burned],
+        ));
+        let free = hex(&spend(&[coin(2)], vec![output(COIN_VALUE)]));
+        let unknown = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([9; 32]),
+            vout: 0,
+        };
+        let orphan = hex(&spend(&[unknown], vec![output(1_000)]));
+        for (params, code, message) in [
+            (
+                format!(r#"["{costly}"]"#),
+                -25,
+                "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+            ),
+            (
+                format!(r#"["{burn}"]"#),
+                -25,
+                "Unspendable output exceeds maximum configured by user (maxburnamount)",
+            ),
+            (
+                format!(r#"["{burn}",0,"0.00000699"]"#),
+                -25,
+                "Unspendable output exceeds maximum configured by user (maxburnamount)",
+            ),
+            (format!(r#"["{free}"]"#), -26, "min relay fee not met"),
+            (
+                format!(r#"["{orphan}"]"#),
+                -25,
+                "bad-txns-inputs-missingorspent",
+            ),
+        ] {
+            assert_eq!(
+                rpc.error("sendrawtransaction", &params),
+                error(code, message)
+            );
+        }
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+        for (raw, reason) in [
+            (&costly, r#""reject-reason":"max-fee-exceeded"}]"#),
+            (&orphan, r#""reject-reason":"missing-inputs"}]"#),
+        ] {
+            let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
+            assert!(tests.ends_with(reason), "{tests}");
+        }
+        rpc.result("sendrawtransaction", &format!(r#"["{costly}",0]"#));
+        rpc.result("sendrawtransaction", &format!(r#"["{burn}",0,0.000007]"#));
+    }
+
+    #[test]
+    fn a_package_test_stops_at_the_first_refusal() {
+        let rpc = Rpc::new();
+        let parent = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let child = |fee| {
+            spend(
+                &[crate::transaction::OutPoint {
+                    txid: parent.txid(),
+                    vout: 0,
+                }],
+                vec![output(COIN_VALUE - 1_000 - fee)],
+            )
+        };
+        let other = spend(&[coin(1)], vec![output(COIN_VALUE - 1_000)]);
+        let test = |transactions: &[&super::Transaction]| {
+            let raws: Vec<String> = transactions
+                .iter()
+                .map(|transaction| format!("\"{}\"", hex(transaction)))
+                .collect();
+            let tests = rpc.result("testmempoolaccept", &format!("[[{}]]", raws.join(",")));
+            let count = |text: &str| tests.matches(text).count();
+            (
+                count(r#""allowed":true"#),
+                count(r#""allowed":false"#),
+                count(r#""package-error":"package-not-sorted""#),
+                count(r#""txid":"#),
+            )
+        };
+        assert_eq!(test(&[&parent, &child(1_000), &other]), (3, 0, 0, 3));
+        assert_eq!(test(&[&parent, &child(0), &other]), (1, 1, 0, 3));
+        assert_eq!(test(&[&child(1_000), &parent]), (0, 0, 2, 2));
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+    }
+}

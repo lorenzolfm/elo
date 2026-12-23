@@ -8,7 +8,13 @@ pub(crate) const LOCATOR_HASHES_COUNT_MAX: usize = 101;
 
 pub(crate) const INV_COUNT_MAX: usize = crate::p2p_bounds::INV_COUNT_MAX;
 
+const INV_TYPE_TX: u32 = 1;
+
 const INV_TYPE_BLOCK: u32 = 2;
+
+const INV_TYPE_WTX: u32 = 5;
+
+const INV_TYPE_WITNESS_TX: u32 = 0x4000_0001;
 
 const INV_TYPE_WITNESS_BLOCK: u32 = 0x4000_0002;
 
@@ -37,6 +43,7 @@ pub(crate) const PROOF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_HASHES_MA
 pub(crate) const LEAF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_TARGETS_MAX.div_ceil(8);
 
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
+const _: () = assert!(INV_TYPE_WITNESS_TX == INV_TYPE_TX | (1 << 30));
 #[cfg(test)]
 const _: () = assert!(INV_TYPE_UTREEXO_BLOCK == INV_TYPE_BLOCK | INV_TYPE_UTREEXO_FLAG);
 #[cfg(test)]
@@ -89,9 +96,12 @@ message_types! {
     ADDR = "addr",
     ADDRV2 = "addrv2",
     GETADDR = "getaddr",
+    TX = "tx",
+    NOTFOUND = "notfound",
+    FEEFILTER = "feefilter",
 }
 
-pub(crate) const NOTFOUND: MessageType = MessageType::from_name("notfound");
+pub(crate) const SENDTXRCNCL: MessageType = MessageType::from_name("sendtxrcncl");
 pub(crate) const UPROOF: MessageType = MessageType::from_name("uproof");
 pub(crate) const GETUPROOF: MessageType = MessageType::from_name("getuproof");
 
@@ -556,6 +566,114 @@ impl std::fmt::Display for InvError {
 }
 
 impl std::error::Error for InvError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum TxHash {
+    Txid(bitcoin_hashes::sha256d::Hash),
+    Wtxid(bitcoin_hashes::sha256d::Hash),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxEncoding {
+    Stripped,
+    Witness,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxEntry {
+    Txid(bitcoin_hashes::sha256d::Hash, TxEncoding),
+    Wtxid(bitcoin_hashes::sha256d::Hash),
+}
+
+impl TxEntry {
+    fn from_inv(entry_type: u32, hash: [u8; 32]) -> Option<TxEntry> {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(hash);
+        Some(match entry_type {
+            INV_TYPE_TX => TxEntry::Txid(hash, TxEncoding::Stripped),
+            INV_TYPE_WITNESS_TX => TxEntry::Txid(hash, TxEncoding::Witness),
+            INV_TYPE_WTX => TxEntry::Wtxid(hash),
+            _ => return None,
+        })
+    }
+
+    fn new(hash: TxHash, txid_encoding: TxEncoding) -> TxEntry {
+        match hash {
+            TxHash::Txid(txid) => TxEntry::Txid(txid, txid_encoding),
+            TxHash::Wtxid(wtxid) => TxEntry::Wtxid(wtxid),
+        }
+    }
+
+    pub(crate) fn hash(self) -> TxHash {
+        match self {
+            TxEntry::Txid(txid, _) => TxHash::Txid(txid),
+            TxEntry::Wtxid(wtxid) => TxHash::Wtxid(wtxid),
+        }
+    }
+
+    pub(crate) fn encoding(self) -> TxEncoding {
+        match self {
+            TxEntry::Txid(_, encoding) => encoding,
+            TxEntry::Wtxid(_) => TxEncoding::Witness,
+        }
+    }
+
+    fn to_inv(self) -> (u32, bitcoin_hashes::sha256d::Hash) {
+        match self {
+            TxEntry::Txid(txid, TxEncoding::Stripped) => (INV_TYPE_TX, txid),
+            TxEntry::Txid(txid, TxEncoding::Witness) => (INV_TYPE_WITNESS_TX, txid),
+            TxEntry::Wtxid(wtxid) => (INV_TYPE_WTX, wtxid),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TxEntries(Vec<TxEntry>);
+
+impl TxEntries {
+    pub(crate) fn new(entries: Vec<TxEntry>) -> TxEntries {
+        assert!(!entries.is_empty());
+        assert!(entries.len() <= INV_COUNT_MAX);
+        TxEntries(entries)
+    }
+
+    pub(crate) fn announce(hashes: impl Iterator<Item = TxHash>) -> TxEntries {
+        let entry = |hash| TxEntry::new(hash, TxEncoding::Stripped);
+        TxEntries::new(hashes.map(entry).collect())
+    }
+
+    pub(crate) fn request(hashes: impl Iterator<Item = TxHash>) -> TxEntries {
+        let entry = |hash| TxEntry::new(hash, TxEncoding::Witness);
+        TxEntries::new(hashes.map(entry).collect())
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Vec<TxEntry>, InvError> {
+        let count = crate::serialize::read_compact_size(input).map_err(InvError::Payload)?;
+        if crate::p2p_bounds::check_inv_count(count).is_err() {
+            return Err(InvError::TooMany(count));
+        }
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            let entry_type = u32::decode(input).map_err(InvError::Payload)?;
+            let hash = <[u8; 32]>::decode(input).map_err(InvError::Payload)?;
+            entries.extend(TxEntry::from_inv(entry_type, hash));
+        }
+        assert!(entries.len() <= count);
+        Ok(entries)
+    }
+}
+
+impl Encode for TxEntries {
+    fn encode(&self, out: &mut Vec<u8>) {
+        crate::serialize::write_compact_size(out, self.0.len());
+        let entries_start = out.len();
+        for entry in &self.0 {
+            let (entry_type, hash) = entry.to_inv();
+            entry_type.encode(out);
+            hash.encode(out);
+        }
+        assert_eq!(out.len() - entries_start, self.0.len() * INV_ENTRY_SIZE);
+    }
+}
 
 #[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1506,6 +1624,31 @@ mod tests {
         crate::serialize::write_string(&mut payload, user_agent);
         payload.extend(start_height_and_relay);
         payload
+    }
+
+    #[test]
+    fn tx_entries_read_the_types_that_they_write_and_skip_the_others() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([7; 32]);
+        for (entry_type, entry) in [
+            (1, super::TxEntry::Txid(hash, super::TxEncoding::Stripped)),
+            (
+                0x4000_0001,
+                super::TxEntry::Txid(hash, super::TxEncoding::Witness),
+            ),
+            (5, super::TxEntry::Wtxid(hash)),
+        ] {
+            let payload = crate::fixtures::inv_payload(&[2, entry_type]);
+            let read = super::TxEntries::decode(&mut payload.as_slice()).unwrap();
+            assert_eq!(read.len(), 1);
+            assert_eq!(read[0].to_inv().0, entry_type);
+            let mut written = Vec::new();
+            super::Encode::encode(&super::TxEntries::new(vec![entry]), &mut written);
+            assert_eq!(written[1..5], u32::to_le_bytes(entry_type));
+            assert_eq!(
+                super::TxEntries::decode(&mut written.as_slice()).unwrap(),
+                [entry]
+            );
+        }
     }
 
     #[test]

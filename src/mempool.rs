@@ -1,4 +1,4 @@
-type Hash = bitcoin_hashes::sha256d::Hash;
+pub(crate) type Hash = bitcoin_hashes::sha256d::Hash;
 type TxId = crate::txgraph::TxId;
 
 pub(crate) const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize =
@@ -7,6 +7,8 @@ pub(crate) const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize =
 const EXPIRY_SECS: u64 = 336 * 60 * 60;
 
 const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
+
+const REPLACED_CLUSTERS_MAX: usize = 100;
 
 const POST_CHANGE_COST: u64 = 5 * crate::txgraph::ACCEPTABLE_COST;
 
@@ -18,6 +20,8 @@ const HALF_ROOTS: [u128; DECAY_STEPS as usize] = half_roots();
 
 const MIN_FEE_RATE_MIN: Rate =
     Rate(((crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB as u128) << RATE_FRACTION_BITS) / 2);
+
+const SEQUENCE_REPLACEABLE_MAX: u32 = u32::MAX - 2;
 
 const TREE_SPREAD: usize = 3;
 
@@ -69,10 +73,6 @@ pub(crate) enum Error {
     Known,
     Conflict,
     ParentRemoved,
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "until replacement in #380")
-    )]
     Unknown,
     Oversized,
     Graph(crate::txgraph::Error),
@@ -143,6 +143,18 @@ impl UnconfirmedTransaction {
         self.wtxid
     }
 
+    pub(crate) fn encoded(&self, encoding: crate::protocol::TxEncoding) -> Vec<u8> {
+        let transaction = self.checked().to_transaction();
+        let mut bytes = Vec::new();
+        match encoding {
+            crate::protocol::TxEncoding::Stripped => transaction.encode_without_witness(&mut bytes),
+            crate::protocol::TxEncoding::Witness => {
+                crate::serialize::Encode::encode(&transaction, &mut bytes);
+            }
+        }
+        bytes
+    }
+
     fn inputs(&self) -> impl Iterator<Item = crate::transaction::OutPoint> {
         self.checked()
             .inputs()
@@ -188,6 +200,17 @@ impl Entry {
         crate::policy::virtual_size(self.transaction.weight, self.sigops_cost)
     }
 
+    pub(crate) fn sat_per_kvb(&self) -> u64 {
+        sat_per_kvb(self.fee, self.virtual_size())
+    }
+
+    fn signals_replacement(&self) -> bool {
+        self.transaction
+            .checked()
+            .inputs()
+            .any(|input| input.sequence() <= SEQUENCE_REPLACEABLE_MAX)
+    }
+
     fn fee_rate(&self) -> crate::cluster_linearize::FeeFrac {
         let weight = crate::policy::adjusted_weight(self.transaction.weight, self.sigops_cost);
         crate::cluster_linearize::FeeFrac::new(
@@ -205,6 +228,28 @@ struct Entries {
     times: std::collections::BTreeSet<(u64, TxId)>,
     spends: std::collections::BTreeMap<crate::transaction::OutPoint, TxId>,
     heap_bytes: usize,
+    total: Total,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Total {
+    pub(crate) count: usize,
+    pub(crate) virtual_size: usize,
+    pub(crate) fee_sats: i64,
+}
+
+impl Total {
+    fn add(&mut self, entry: &Entry) {
+        self.count += 1;
+        self.virtual_size += entry.virtual_size();
+        self.fee_sats = self.fee_sats.saturating_add(entry.fee.satoshis());
+    }
+
+    fn remove(&mut self, entry: &Entry) {
+        self.count -= 1;
+        self.virtual_size -= entry.virtual_size();
+        self.fee_sats = self.fee_sats.saturating_sub(entry.fee.satoshis());
+    }
 }
 
 impl Entries {
@@ -217,10 +262,11 @@ impl Entries {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
         self.heap_bytes += transaction.heap_bytes();
+        self.total.add(&entry);
         assert!(self.by_id.insert(id, entry).is_none());
     }
 
-    fn remove(&mut self, id: TxId) {
+    fn remove(&mut self, id: TxId) -> Box<Entry> {
         let Some(entry) = self.by_id.remove(&id) else {
             unreachable!("{id:?} has no entry");
         };
@@ -232,6 +278,8 @@ impl Entries {
             assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
         self.heap_bytes -= transaction.heap_bytes();
+        self.total.remove(&entry);
+        entry
     }
 
     fn id(&self, txid: Hash) -> Option<TxId> {
@@ -347,10 +395,6 @@ impl MinFee {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "until block connects reach the mempool in #379")
-    )]
     pub(crate) fn block_connected(&mut self, half_life: HalfLife, now: u64) {
         if let MinFee::Held(rate) = *self {
             *self = MinFee::Falling {
@@ -390,6 +434,8 @@ pub(crate) struct Evictions {
     pub(crate) size: u64,
     pub(crate) expiry: u64,
     pub(crate) replaced: u64,
+    pub(crate) conflict: u64,
+    pub(crate) reorg: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,6 +457,8 @@ impl Stats {
             size: 0,
             expiry: 0,
             replaced: 0,
+            conflict: 0,
+            reorg: 0,
         },
         accepts: 0,
         rejects: crate::mempool_accept::Rejects::NONE,
@@ -449,6 +497,55 @@ pub(crate) struct Mempool {
     accepts: u64,
     rejects: crate::mempool_accept::Rejects,
     stats: tokio::sync::watch::Sender<Stats>,
+    estimator: crate::fee_estimator::FeeEstimator,
+    unbroadcast: std::collections::BTreeSet<Hash>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Info {
+    pub(crate) total: Total,
+    pub(crate) memory_bytes: usize,
+    pub(crate) memory_bytes_max: usize,
+    pub(crate) min_sat_per_kvb: u64,
+    pub(crate) unbroadcast_count: usize,
+    pub(crate) is_optimal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryInfo {
+    pub(crate) txid: Hash,
+    pub(crate) wtxid: Hash,
+    pub(crate) virtual_size: usize,
+    pub(crate) weight: usize,
+    pub(crate) time: u64,
+    pub(crate) height: usize,
+    pub(crate) fee_sats: i64,
+    pub(crate) ancestors: Total,
+    pub(crate) descendants: Total,
+    pub(crate) chunk: crate::cluster_linearize::FeeFrac,
+    pub(crate) depends: Vec<Hash>,
+    pub(crate) spent_by: Vec<Hash>,
+    pub(crate) is_replaceable: bool,
+    pub(crate) is_unbroadcast: bool,
+}
+
+pub(crate) fn sat_per_kvb(fee: crate::transaction::Amount, virtual_size: usize) -> u64 {
+    const { assert!(usize::BITS <= u128::BITS) };
+    let fee = u128::try_from(fee.satoshis()).unwrap_or(0);
+    let rate = fee * u128::from(crate::policy::VBYTES_PER_KVB) / virtual_size.max(1) as u128;
+    u64::try_from(rate).unwrap_or(u64::MAX)
+}
+
+fn output_coin(entry: &Entry, vout: u32) -> UnconfirmedCoin {
+    let output = usize::try_from(vout)
+        .ok()
+        .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
+    match output {
+        Some(crate::transaction::CheckedOutput::Spendable(output)) => {
+            UnconfirmedCoin::Found(output.clone())
+        }
+        Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => UnconfirmedCoin::Missing,
+    }
 }
 
 impl Mempool {
@@ -462,6 +559,8 @@ impl Mempool {
             accepts: 0,
             rejects: crate::mempool_accept::Rejects::NONE,
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
+            estimator: crate::fee_estimator::FeeEstimator::new(),
+            unbroadcast: std::collections::BTreeSet::new(),
         }
     }
 
@@ -477,6 +576,7 @@ impl Mempool {
         self.entry(*self.entries.wtxids.get(&wtxid)?)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn spender(&self, outpoint: crate::transaction::OutPoint) -> Option<&Entry> {
         self.entry(self.entries.spender(outpoint)?)
     }
@@ -493,17 +593,7 @@ impl Mempool {
         let Some(entry) = self.get(txid) else {
             return UnconfirmedCoin::NotInMempool;
         };
-        let output = usize::try_from(vout)
-            .ok()
-            .and_then(|vout| entry.transaction.checked().outputs().iter().nth(vout));
-        match output {
-            Some(crate::transaction::CheckedOutput::Spendable(output)) => {
-                UnconfirmedCoin::Found(output.clone())
-            }
-            Some(crate::transaction::CheckedOutput::Unspendable(_)) | None => {
-                UnconfirmedCoin::Missing
-            }
-        }
+        output_coin(entry, vout)
     }
 
     #[cfg(any(test, fuzzing))]
@@ -534,14 +624,194 @@ impl Mempool {
         })
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "until block connects reach the mempool in #379")
-    )]
     pub(crate) fn block_connected(&mut self, now: u64) {
         let half_life = self.half_life();
         self.min_fee.block_connected(half_life, now);
         self.publish();
+    }
+
+    pub(crate) fn connect_block(
+        &mut self,
+        height: usize,
+        transactions: &[crate::transaction::CheckedRegularTransaction],
+        now: u64,
+    ) -> Result<(), Error> {
+        let entries = &self.entries;
+        let confirmed = transactions
+            .iter()
+            .map(crate::transaction::CheckedRegularTransaction::txid)
+            .filter(|&txid| entries.id(txid).is_some());
+        self.estimator.connect_block(height, confirmed);
+        for transaction in transactions {
+            let txid = transaction.txid();
+            if let Some(id) = self.entries.id(txid) {
+                self.evict([id]);
+                continue;
+            }
+            let conflicts: Vec<TxId> = transaction
+                .inputs()
+                .filter_map(|input| self.entries.spender(input.previous_output().outpoint()))
+                .collect();
+            let evicted = self.evict_with_descendants(&conflicts)?;
+            self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
+        }
+        self.graph.do_work(POST_CHANGE_COST)?;
+        self.block_connected(now);
+        Ok(())
+    }
+
+    pub(crate) fn evict_unspendable(&mut self, txids: &[Hash]) -> Result<(), Error> {
+        let ids: Vec<TxId> = txids
+            .iter()
+            .filter_map(|&txid| self.entries.id(txid))
+            .collect();
+        let evicted = self.evict_with_descendants(&ids)?;
+        self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
+        self.publish();
+        Ok(())
+    }
+
+    pub(crate) fn spenders(&self, txid: Hash) -> Vec<Hash> {
+        let spenders: std::collections::BTreeSet<TxId> = self.entries.spenders(txid).collect();
+        self.txids(spenders)
+    }
+
+    fn txids(&self, ids: impl IntoIterator<Item = TxId>) -> Vec<Hash> {
+        ids.into_iter()
+            .filter_map(|id| self.entry(id))
+            .map(|entry| entry.transaction.txid())
+            .collect()
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.by_id.values().map(Box::as_ref)
+    }
+
+    pub(crate) fn set_lock_points(&mut self, txid: Hash, lock_points: LockPoints) {
+        if let Some(id) = self.entries.id(txid)
+            && let Some(entry) = self.entries.by_id.get_mut(&id)
+        {
+            entry.lock_points = lock_points;
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
+        let evicted = self.evict(ids);
+        self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
+        self.publish();
+    }
+
+    pub(crate) fn track_fee(&mut self, txid: Hash) {
+        let Some(entry) = self.get(txid) else {
+            return;
+        };
+        let has_parent = entry
+            .transaction
+            .inputs()
+            .any(|outpoint| self.entries.id(outpoint.txid).is_some());
+        if !has_parent {
+            let (height, sat_per_kvb) = (entry.height, entry.sat_per_kvb());
+            self.estimator.add(txid, height, sat_per_kvb);
+        }
+    }
+
+    pub(crate) fn estimate_fee(
+        &self,
+        target: usize,
+        mode: crate::fee_estimator::Mode,
+        now: u64,
+    ) -> crate::fee_estimator::Estimate {
+        let mut estimate = self.estimator.estimate(target, mode);
+        let rate_min = self
+            .min_fee_rate(now)
+            .max(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB);
+        estimate.sat_per_kvb = estimate
+            .sat_per_kvb
+            .and_then(|rate| std::num::NonZeroU64::new(rate.get().max(rate_min)));
+        estimate
+    }
+
+    pub(crate) fn mark_unbroadcast(&mut self, txid: Hash) {
+        assert!(self.get(txid).is_some());
+        self.unbroadcast.insert(txid);
+    }
+
+    pub(crate) fn mark_broadcast(&mut self, txid: Hash) {
+        self.unbroadcast.remove(&txid);
+    }
+
+    pub(crate) fn unbroadcast(&self) -> impl Iterator<Item = &Entry> {
+        self.unbroadcast.iter().filter_map(|&txid| self.get(txid))
+    }
+
+    pub(crate) fn info(&mut self, now: u64) -> Info {
+        Info {
+            total: self.entries.total,
+            memory_bytes: self.bytes(),
+            memory_bytes_max: self.bytes_max,
+            min_sat_per_kvb: self
+                .min_fee_rate(now)
+                .max(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+            unbroadcast_count: self.unbroadcast.len(),
+            is_optimal: self.graph.do_work(0) == Ok(true),
+        }
+    }
+
+    fn total(&self, ids: &std::collections::BTreeSet<TxId>) -> Total {
+        let mut total = Total::default();
+        for entry in ids.iter().filter_map(|&id| self.entry(id)) {
+            total.add(entry);
+        }
+        total
+    }
+
+    pub(crate) fn describe(&mut self, txid: Hash) -> Result<Option<EntryInfo>, Error> {
+        let Some(id) = self.entries.id(txid) else {
+            return Ok(None);
+        };
+        let main = crate::txgraph::Level::Main;
+        let ancestors = self.graph.ancestors(&[id], main)?;
+        let descendants = self.graph.descendants(&[id], main)?;
+        let chunk = self.graph.main_chunk_fee_rate(id)?;
+        let Some(entry) = self.entry(id) else {
+            return Ok(None);
+        };
+        let depends: std::collections::BTreeSet<TxId> = entry
+            .transaction
+            .inputs()
+            .filter_map(|outpoint| self.entries.id(outpoint.txid))
+            .collect();
+        Ok(Some(EntryInfo {
+            txid,
+            wtxid: entry.transaction.wtxid(),
+            virtual_size: entry.virtual_size(),
+            weight: entry.transaction.weight,
+            time: entry.time,
+            height: entry.height,
+            fee_sats: entry.fee.satoshis(),
+            ancestors: self.total(&ancestors),
+            descendants: self.total(&descendants),
+            chunk,
+            depends: self.txids(depends),
+            spent_by: self.spenders(txid),
+            is_replaceable: ancestors
+                .iter()
+                .filter_map(|&id| self.entry(id))
+                .any(Entry::signals_replacement),
+            is_unbroadcast: self.unbroadcast.contains(&txid),
+        }))
+    }
+
+    pub(crate) fn txids_best_first(&mut self) -> Result<Vec<Hash>, Error> {
+        let mut ids = Vec::with_capacity(self.entries.by_id.len());
+        let mut chunks = self.graph.block_builder()?;
+        while let Some(chunk) = chunks.current() {
+            ids.extend(chunk.txs);
+            chunks.include();
+        }
+        assert_eq!(ids.len(), self.entries.by_id.len());
+        Ok(self.txids(ids))
     }
 
     pub(crate) fn limit(&mut self, now: u64) -> Result<(), Error> {
@@ -572,10 +842,24 @@ impl Mempool {
         let mut evicted = 0;
         for id in ids {
             self.graph.remove_transaction(id);
-            self.entries.remove(id);
+            self.forget(id);
             evicted += 1;
         }
         evicted
+    }
+
+    fn evict_with_descendants(&mut self, ids: &[TxId]) -> Result<u64, Error> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let ids = self.graph.descendants(ids, crate::txgraph::Level::Main)?;
+        Ok(self.evict(ids))
+    }
+
+    fn forget(&mut self, id: TxId) {
+        let txid = self.entries.remove(id).transaction.txid();
+        self.estimator.remove(txid);
+        self.unbroadcast.remove(&txid);
     }
 
     fn bytes(&mut self) -> usize {
@@ -621,6 +905,12 @@ impl Mempool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictTotals {
+    TooManyClusters,
+    Replaced(Total),
+}
+
 #[derive(Debug)]
 pub(crate) struct ChangeSet<'a> {
     pool: &'a mut Mempool,
@@ -633,10 +923,69 @@ impl ChangeSet<'_> {
         id.filter(|id| !self.removed.contains(id))
     }
 
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "until replacement in #380")
-    )]
+    fn entry(&self, txid: Hash) -> Option<&Entry> {
+        match self.added.id(txid) {
+            Some(id) => self.added.by_id.get(&id).map(Box::as_ref),
+            None => self.pool.entry(self.kept(self.pool.entries.id(txid))?),
+        }
+    }
+
+    pub(crate) fn has_txid(&self, txid: Hash) -> bool {
+        self.entry(txid).is_some()
+    }
+
+    pub(crate) fn has_wtxid(&self, wtxid: Hash) -> bool {
+        self.added.wtxids.contains_key(&wtxid)
+            || self
+                .kept(self.pool.entries.wtxids.get(&wtxid).copied())
+                .is_some()
+    }
+
+    pub(crate) fn unconfirmed_coin(
+        &self,
+        outpoint: crate::transaction::NonNullOutPoint,
+    ) -> UnconfirmedCoin {
+        let crate::transaction::OutPoint { txid, vout } = outpoint.outpoint();
+        self.entry(txid)
+            .map_or(UnconfirmedCoin::NotInMempool, |entry| {
+                output_coin(entry, vout)
+            })
+    }
+
+    pub(crate) fn min_fee_rate(&self, now: u64) -> u64 {
+        self.pool.min_fee_rate(now)
+    }
+
+    pub(crate) fn conflicts(&self, transaction: &UnconfirmedTransaction) -> Vec<Hash> {
+        let ids: std::collections::BTreeSet<TxId> = transaction
+            .inputs()
+            .filter_map(|outpoint| self.kept(self.pool.entries.spender(outpoint)))
+            .collect();
+        self.pool.txids(ids)
+    }
+
+    pub(crate) fn conflict_totals(&mut self, conflicts: &[Hash]) -> Result<ConflictTotals, Error> {
+        let main = crate::txgraph::Level::Main;
+        let ids: Vec<TxId> = conflicts
+            .iter()
+            .filter_map(|&txid| self.pool.entries.id(txid))
+            .collect();
+        let clusters = self.pool.graph.distinct_cluster_count(&ids, main)?;
+        if clusters > REPLACED_CLUSTERS_MAX {
+            return Ok(ConflictTotals::TooManyClusters);
+        }
+        let replaced = self.pool.graph.descendants(&ids, main)?;
+        Ok(ConflictTotals::Replaced(self.pool.total(&replaced)))
+    }
+
+    pub(crate) fn improves_diagram(&mut self) -> Result<bool, Error> {
+        let diagrams = self.pool.graph.diagrams()?;
+        Ok(
+            crate::cluster_linearize::compare_chunks(&diagrams.staging, &diagrams.main)
+                == Some(std::cmp::Ordering::Greater),
+        )
+    }
+
     pub(crate) fn remove(&mut self, txid: Hash) -> Result<(), Error> {
         let id = self.pool.entries.id(txid).ok_or(Error::Unknown)?;
         let ids = self
@@ -715,7 +1064,7 @@ impl ChangeSet<'_> {
         self.pool.graph.commit_staging()?;
         let mut replaced = 0;
         for &id in &self.removed {
-            self.pool.entries.remove(id);
+            self.pool.forget(id);
             replaced += 1;
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
@@ -760,6 +1109,12 @@ pub(crate) mod support {
             pool
         }
 
+        #[cfg(test)]
+        pub(crate) fn link(&mut self, parent: Hash, child: Hash) {
+            let [parent, child] = [parent, child].map(|txid| self.entries.id(txid).unwrap());
+            self.graph.add_dependency(parent, child);
+        }
+
         pub(crate) fn assert_consistent(&mut self) {
             let entries = &self.entries;
             let by_id = || entries.by_id.iter().map(|(&id, entry)| (id, entry));
@@ -794,6 +1149,12 @@ pub(crate) mod support {
             assert_eq!(entries.times, times);
             assert_eq!(entries.spends, spends);
             assert_eq!(entries.heap_bytes, heap_bytes);
+            let mut total = super::Total::default();
+            for (_, entry) in by_id() {
+                total.add(entry);
+            }
+            assert_eq!(entries.total, total);
+            assert!(self.unbroadcast.iter().all(|txid| txids.contains_key(txid)));
 
             let main = crate::txgraph::Level::Main;
             assert!(!self.graph.has_staging());

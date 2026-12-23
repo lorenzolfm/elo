@@ -304,7 +304,7 @@ fn generateblock_confirms_raw_transactions_with_fees_and_a_witness() {
     assert!(missing.contains("\"code\":-25"), "{missing}");
     let id = elo.call("generateblock", &format!(r#"["raw(51)",["{coinbase}"]]"#));
     assert!(id.contains("\"code\":-5"), "{id}");
-    assert!(id.contains("no mempool"), "{id}");
+    assert!(id.contains("not in mempool."), "{id}");
 
     let zeros = "00".repeat(32);
     let stripped = hex

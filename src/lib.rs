@@ -16,12 +16,9 @@ mod blockfilter;
 pub mod chain;
 mod chain_owner;
 pub mod chainparams;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "compared by replacement in #380")
-)]
 mod cluster_linearize;
 pub mod config;
+mod fee_estimator;
 mod grid;
 mod headerssync;
 mod http;
@@ -30,6 +27,8 @@ mod json;
 pub mod logging;
 mod mempool;
 mod mempool_accept;
+mod mempool_desk;
+mod mempool_follow;
 mod merkle;
 pub mod metrics;
 mod mining;
@@ -47,6 +46,7 @@ mod pow;
 mod probes;
 mod protocol;
 mod rest;
+mod rolling_set;
 pub mod rpc;
 mod script;
 pub mod script_pool;
@@ -61,10 +61,7 @@ pub mod submission;
 mod swiftsync;
 mod transaction;
 mod transport;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "compared by replacement in #380")
-)]
+mod tx_relay;
 mod txgraph;
 mod txindex;
 #[cfg(any(test, fuzzing))]

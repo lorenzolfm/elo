@@ -678,6 +678,8 @@ impl Metrics {
             ("size", mempool.evictions.size),
             ("expiry", mempool.evictions.expiry),
             ("replaced", mempool.evictions.replaced),
+            ("conflict", mempool.evictions.conflict),
+            ("reorg", mempool.evictions.reorg),
         ] {
             family.sample_labelled("cause", cause, count);
         }
@@ -1065,6 +1067,8 @@ elo_mempool_min_fee_rate 0
 elo_mempool_evictions_total{cause=\"size\"} 0
 elo_mempool_evictions_total{cause=\"expiry\"} 0
 elo_mempool_evictions_total{cause=\"replaced\"} 0
+elo_mempool_evictions_total{cause=\"conflict\"} 0
+elo_mempool_evictions_total{cause=\"reorg\"} 0
 # HELP elo_mempool_accepts_total The transactions that passed all checks and entered the mempool.
 # TYPE elo_mempool_accepts_total counter
 elo_mempool_accepts_total 0
@@ -1102,7 +1106,11 @@ elo_mempool_rejects_total{reason=\"bad-witness-nonstandard\"} 0
 elo_mempool_rejects_total{reason=\"bad-txns-too-many-sigops\"} 0
 elo_mempool_rejects_total{reason=\"mempool min fee not met\"} 0
 elo_mempool_rejects_total{reason=\"min relay fee not met\"} 0
+elo_mempool_rejects_total{reason=\"too many potential replacements\"} 0
+elo_mempool_rejects_total{reason=\"insufficient fee\"} 0
+elo_mempool_rejects_total{reason=\"bad-txns-spends-conflicting-tx\"} 0
 elo_mempool_rejects_total{reason=\"too-large-cluster\"} 0
+elo_mempool_rejects_total{reason=\"replacement-failed\"} 0
 elo_mempool_rejects_total{reason=\"mempool full\"} 0
 elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 0
 elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 0
@@ -1224,7 +1232,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 ",
     ];
 
-    const COMMAND_NAMES: [&str; 16] = [
+    const COMMAND_NAMES: [&str; 19] = [
         "version",
         "verack",
         "ping",
@@ -1240,6 +1248,9 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         "addr",
         "addrv2",
         "getaddr",
+        "tx",
+        "notfound",
+        "feefilter",
         "other",
     ];
 
@@ -1408,7 +1419,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         )
     }
 
-    fn traffic(family: usize, counts: [u64; 16]) -> String {
+    fn traffic(family: usize, counts: [u64; 19]) -> String {
         let name = [
             "elo_peer_received_messages_total",
             "elo_peer_received_bytes_total",
@@ -1440,10 +1451,10 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         let expected = format!(
             "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
-            traffic(0, [0; 16]),
-            traffic(1, [0; 16]),
-            traffic(2, [0; 16]),
-            traffic(3, [0; 16]),
+            traffic(0, [0; 19]),
+            traffic(1, [0; 19]),
+            traffic(2, [0; 19]),
+            traffic(3, [0; 19]),
             rpc_failures(0, 0, 0, 0),
             failures(0, 0, 0, 0)
         );
@@ -1640,14 +1651,14 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     fn text_has_each_message_and_its_bytes_with_the_header_by_its_command_and_other_for_an_unknown_one()
      {
         let metrics = metrics();
-        let none = [0; 16];
+        let none = [0; 19];
         for (step, received, expected) in [
             (
                 (crate::protocol::VERSION, 126),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                     none,
                     none,
                 ],
@@ -1656,18 +1667,18 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 (message_type("sendcmpct"), 33),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 33],
                     none,
                     none,
                 ],
             ),
             (
-                (message_type("feefilter"), 32),
+                (message_type("filteradd"), 32),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65],
                     none,
                     none,
                 ],
@@ -1676,8 +1687,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 (crate::protocol::INV, 61),
                 true,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 65],
                     none,
                     none,
                 ],
@@ -1686,30 +1697,30 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 (crate::protocol::VERSION, 24),
                 false,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
             (
                 (crate::protocol::GETHEADERS, 1053),
                 false,
                 [
-                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
-                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
-                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [126, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
             (
                 (crate::protocol::VERSION, 126),
                 true,
                 [
-                    [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2],
-                    [252, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 65],
-                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+                    [252, 0, 0, 0, 0, 0, 0, 0, 0, 61, 0, 0, 0, 0, 0, 0, 0, 0, 65],
+                    [1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                    [24, 0, 0, 0, 1053, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
                 ],
             ),
         ] {
@@ -2226,6 +2237,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 size: 5,
                 expiry: 6,
                 replaced: 7,
+                conflict: 9,
+                reorg: 10,
             },
             accepts: 8,
             rejects,
@@ -2239,6 +2252,8 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "elo_mempool_evictions_total{cause=\"size\"} 5\n",
             "elo_mempool_evictions_total{cause=\"expiry\"} 6\n",
             "elo_mempool_evictions_total{cause=\"replaced\"} 7\n",
+            "elo_mempool_evictions_total{cause=\"conflict\"} 9\n",
+            "elo_mempool_evictions_total{cause=\"reorg\"} 10\n",
             "elo_mempool_accepts_total 8\n",
             "elo_mempool_rejects_total{reason=\"bad-txns-inputs-missingorspent\"} 2\n",
             "elo_mempool_rejects_total{reason=\"mempool full\"} 1\n",

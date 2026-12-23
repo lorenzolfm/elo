@@ -2497,6 +2497,7 @@ pub(crate) enum ConnToOwner {
         address: RemoteAddr,
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
+        tx_id_kind: crate::tx_relay::IdKind,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
@@ -2693,11 +2694,15 @@ impl PeerSocket {
                 sent.push((crate::protocol::VERSION, len));
                 Ok(())
             }
-            crate::net_processing::HandshakeOutbound::SendAddrV2AndVerack => {
-                let len = self.send(crate::protocol::SENDADDRV2, &[]).await?;
-                sent.push((crate::protocol::SENDADDRV2, len));
-                let len = self.send(crate::protocol::VERACK, &[]).await?;
-                sent.push((crate::protocol::VERACK, len));
+            crate::net_processing::HandshakeOutbound::FeaturesAndVerack => {
+                for msg_type in [
+                    crate::protocol::WTXIDRELAY,
+                    crate::protocol::SENDADDRV2,
+                    crate::protocol::VERACK,
+                ] {
+                    let len = self.send(msg_type, &[]).await?;
+                    sent.push((msg_type, len));
+                }
                 Ok(())
             }
         }
@@ -2728,6 +2733,7 @@ impl PeerSocket {
                 get_data.encode(&mut payload);
                 (crate::protocol::GETDATA, payload)
             }
+            crate::net_processing::PeerOutbound::Relay(outbound) => outbound.payload(),
         };
         let send = self.send(msg_type, &payload);
         match tokio::time::timeout(SEND_TIMEOUT, send).await {
@@ -2935,18 +2941,27 @@ async fn connect_plan_for_task(
 async fn run_connection_handshake(
     target: &DialTarget,
     stream: tokio::net::TcpStream,
+    relay: crate::tx_relay::Relay,
     try_v2: bool,
     proxy: ProxyConfig,
     network: crate::chainparams::Network,
     v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
-) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
+) -> Result<
+    (
+        PeerSocket,
+        crate::protocol::Version,
+        crate::tx_relay::IdKind,
+    ),
+    HandshakeError,
+> {
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
         exchange_handshake(
             target,
             stream,
+            relay,
             try_v2,
             proxy,
             network,
@@ -2966,13 +2981,21 @@ async fn run_connection_handshake(
 async fn exchange_handshake(
     target: &DialTarget,
     stream: tokio::net::TcpStream,
+    relay: crate::tx_relay::Relay,
     try_v2: bool,
     proxy: ProxyConfig,
     network: crate::chainparams::Network,
     v2_fallback: &mut bool,
     sent: &mut Vec<(crate::protocol::MessageType, usize)>,
     received: &mut Vec<(crate::protocol::MessageType, usize)>,
-) -> Result<(PeerSocket, crate::protocol::Version), HandshakeError> {
+) -> Result<
+    (
+        PeerSocket,
+        crate::protocol::Version,
+        crate::tx_relay::IdKind,
+    ),
+    HandshakeError,
+> {
     let address = target.remote_addr();
     let mut socket = if try_v2 {
         match v2_handshake_stream(stream, network).await? {
@@ -2993,7 +3016,7 @@ async fn exchange_handshake(
         PeerSocket::v1(stream, network)
     };
     let (mut machine, outbound) =
-        crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce());
+        crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce(), relay);
     socket
         .send_handshake_outbound(&outbound, sent)
         .await
@@ -3013,8 +3036,12 @@ async fn exchange_handshake(
                     .map_err(HandshakeError::Io)?;
                 machine = next;
             }
-            crate::net_processing::HandshakeMachineStep::Done(theirs, _addr_format) => {
-                return Ok((socket, theirs));
+            crate::net_processing::HandshakeMachineStep::Done {
+                version,
+                addr_format: _addr_format,
+                tx_id_kind,
+            } => {
+                return Ok((socket, version, tx_id_kind));
             }
         }
     }
@@ -3103,6 +3130,7 @@ async fn run_connection(
     let exchanged = run_connection_handshake(
         &target,
         stream,
+        role.relay(),
         try_v2,
         proxy,
         network,
@@ -3123,7 +3151,7 @@ async fn run_connection(
             return;
         }
     }
-    let (mut socket, version) = match exchanged {
+    let (mut socket, version, tx_id_kind) = match exchanged {
         Ok(ready) => ready,
         Err(error) => {
             let _ = to_owner
@@ -3148,6 +3176,7 @@ async fn run_connection(
             address,
             role,
             version,
+            tx_id_kind,
             session_id,
             handshake_sent,
             handshake_received,
@@ -3613,6 +3642,7 @@ mod tests {
         stream
             .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
             .unwrap();
+        read_empty(&mut stream, crate::protocol::WTXIDRELAY);
         read_empty(&mut stream, crate::protocol::SENDADDRV2);
         read_empty(&mut stream, crate::protocol::VERACK);
         stream
@@ -3650,7 +3680,7 @@ mod tests {
     }
 
     #[test]
-    fn their_version_gets_our_sendaddrv2_and_verack() {
+    fn their_version_gets_our_features_and_verack() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
@@ -3662,6 +3692,7 @@ mod tests {
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
                 .unwrap();
+            read_empty(&mut stream, crate::protocol::WTXIDRELAY);
             read_empty(&mut stream, crate::protocol::SENDADDRV2);
             let verack = read_frame(&mut stream);
             stream
@@ -3734,6 +3765,7 @@ mod tests {
             let handshake = super::run_connection_handshake(
                 &target,
                 stream,
+                crate::tx_relay::Relay::Transactions,
                 try_v2,
                 super::ProxyConfig::default(),
                 crate::chainparams::Network::Regtest,
@@ -3870,6 +3902,7 @@ mod tests {
             stream
                 .write_all(&crate::fixtures::hex(crate::fixtures::VERSION_FRAME))
                 .unwrap();
+            read_empty(&mut stream, crate::protocol::WTXIDRELAY);
             read_empty(&mut stream, crate::protocol::SENDADDRV2);
             read_empty(&mut stream, crate::protocol::VERACK);
             let mut frames = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
@@ -4459,7 +4492,11 @@ mod tests {
                 Some(crate::protocol::VERSION),
                 &crate::fixtures::version_payload(),
             );
-            for msg_type in [crate::protocol::SENDADDRV2, crate::protocol::VERACK] {
+            for msg_type in [
+                crate::protocol::WTXIDRELAY,
+                crate::protocol::SENDADDRV2,
+                crate::protocol::VERACK,
+            ] {
                 let message = v2_recv(&mut stream, &mut cipher);
                 assert_eq!(message[0], 0);
                 assert_eq!(&message[1..], msg_type.as_bytes());
@@ -6517,8 +6554,12 @@ mod tests {
             remote_sock
         );
 
-        let (_machine, outbound) =
-            crate::net_processing::HandshakeMachine::begin(domain.clone(), 1_700_000_000, 42);
+        let (_machine, outbound) = crate::net_processing::HandshakeMachine::begin(
+            domain.clone(),
+            1_700_000_000,
+            42,
+            crate::tx_relay::Relay::Transactions,
+        );
         let crate::net_processing::HandshakeOutbound::Version(payload) = outbound else {
             panic!("expected Version outbound");
         };

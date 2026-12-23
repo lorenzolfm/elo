@@ -25,6 +25,30 @@ const _: () = assert!(UNSOLICITED_BLOCK_INTERVAL.as_secs() == 60);
 
 pub(crate) const INV_COUNT_MAX: usize = 50_000;
 
+pub(crate) const TX_REQUESTS_IN_FLIGHT_MAX: usize = 100;
+
+pub(crate) const TX_OFFERS_MAX: usize = 5_000;
+
+pub(crate) const TX_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
+
+pub(crate) const TX_ANNOUNCE_QUEUE_MAX: usize = 5_000;
+
+pub(crate) const TX_ANNOUNCE_COUNT_MAX: usize = 1_000;
+
+pub(crate) const TX_SERVE_QUEUE_MAX: usize = 5_000;
+
+pub(crate) const TX_SERVE_BATCH_MAX: usize = 8;
+
+pub(crate) const TX_KNOWN_MAX: usize = 10_000;
+
+pub(crate) const TX_REJECTS_MAX: usize = 50_000;
+
+pub(crate) const ORPHANS_MAX: usize = 100;
+
+pub(crate) const ORPHANS_PER_PEER_MAX: usize = 25;
+
+pub(crate) const ORPHANS_WEIGHT_MAX: usize = 4_000_000;
+
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
 
 pub(crate) const PEERS_COUNT_MAX: usize = 135;
@@ -90,6 +114,17 @@ const _: () = assert!(3 + ADDR_COUNT_MAX * ADDR_V2_ENTRY_BYTES_MAX <= PAYLOAD_LE
 const _: () = assert!(INV_COUNT_MAX == 50_000);
 const _: () = assert!(INV_COUNT_MAX >= 1);
 const _: () = assert!(3 + INV_COUNT_MAX * INV_ENTRY_BYTES <= PAYLOAD_LENGTH_MAX as usize);
+
+const _: () = assert!(TX_REQUESTS_IN_FLIGHT_MAX >= 1);
+const _: () = assert!(TX_REQUESTS_IN_FLIGHT_MAX <= TX_OFFERS_MAX);
+const _: () = assert!(TX_OFFERS_MAX <= INV_COUNT_MAX);
+const _: () = assert!(TX_ANNOUNCE_COUNT_MAX <= TX_ANNOUNCE_QUEUE_MAX);
+const _: () = assert!(TX_ANNOUNCE_QUEUE_MAX <= TX_KNOWN_MAX);
+const _: () = assert!(TX_ANNOUNCE_COUNT_MAX <= INV_COUNT_MAX);
+const _: () = assert!(TX_SERVE_BATCH_MAX >= 1);
+const _: () = assert!(TX_SERVE_BATCH_MAX < crate::net::PEER_OUTBOX_CAPACITY / 2);
+const _: () = assert!(ORPHANS_PER_PEER_MAX <= ORPHANS_MAX);
+const _: () = assert!(ORPHANS_WEIGHT_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
 
 const _: () = assert!(HEADERS_COUNT_MAX == 2_000);
 const _: () = assert!(HEADERS_COUNT_MAX >= 1);

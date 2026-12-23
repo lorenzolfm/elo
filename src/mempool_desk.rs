@@ -1,0 +1,218 @@
+type Hash = crate::mempool::Hash;
+
+type Reply<T> = tokio::sync::oneshot::Sender<T>;
+
+pub(crate) type Served = Vec<(crate::protocol::TxEntry, Option<Vec<u8>>)>;
+
+pub(crate) type Tests = Vec<Result<crate::mempool_accept::Tested, crate::mempool_accept::Reject>>;
+
+const ANNOUNCEMENTS_MAX: usize = 4_096;
+
+pub(crate) enum MempoolCommand {
+    Accept {
+        transaction: Box<crate::transaction::Transaction>,
+        clock: u64,
+        reply: Reply<Result<(), crate::mempool_accept::Error>>,
+    },
+    Send {
+        transaction: Box<crate::transaction::Transaction>,
+        sat_per_kvb_max: u64,
+        clock: u64,
+        reply: Reply<Result<crate::mempool_accept::Sent, crate::mempool_accept::SendError>>,
+    },
+    Test {
+        transactions: Vec<crate::transaction::Transaction>,
+        clock: u64,
+        reply: Reply<Result<Tests, crate::mempool_accept::Error>>,
+    },
+    Info {
+        clock: u64,
+        reply: Reply<crate::mempool::Info>,
+    },
+    Txids {
+        reply: Reply<Result<Vec<Hash>, crate::mempool::Error>>,
+    },
+    Entry {
+        txid: Hash,
+        reply: Reply<Result<Option<crate::mempool::EntryInfo>, crate::mempool::Error>>,
+    },
+    Entries {
+        reply: Reply<Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error>>,
+    },
+    Raw {
+        txid: Hash,
+        reply: Reply<Option<Vec<u8>>>,
+    },
+    EstimateFee {
+        target: usize,
+        mode: crate::fee_estimator::Mode,
+        clock: u64,
+        reply: Reply<crate::fee_estimator::Estimate>,
+    },
+    FindUnknown {
+        hashes: Vec<crate::protocol::TxHash>,
+        reply: Reply<Vec<crate::protocol::TxHash>>,
+    },
+    Serve {
+        entries: Vec<crate::protocol::TxEntry>,
+        reply: Reply<Served>,
+    },
+    AnnounceUnbroadcast {
+        reply: Reply<()>,
+    },
+}
+
+pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
+    tokio::sync::broadcast::Sender::new(ANNOUNCEMENTS_MAX)
+}
+
+pub(crate) struct MempoolDesk {
+    mempool: crate::mempool::Mempool,
+    follower: crate::mempool_follow::MempoolFollower,
+    announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+}
+
+impl MempoolDesk {
+    pub(crate) fn new(
+        mempool: crate::mempool::Mempool,
+        chain: &mut crate::chain::ChainInner,
+        announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    ) -> MempoolDesk {
+        MempoolDesk {
+            mempool,
+            follower: crate::mempool_follow::MempoolFollower::new(chain),
+            announcements,
+        }
+    }
+
+    pub(crate) fn follow(&mut self, chain: &mut crate::chain::ChainInner, clock: u64) {
+        self.follower.follow(chain, &mut self.mempool, clock);
+    }
+
+    fn announce(&self, txid: Hash) {
+        if let Some(entry) = self.mempool.get(txid) {
+            let _ = self
+                .announcements
+                .send(crate::tx_relay::Announcement::of(entry));
+        }
+    }
+
+    fn find(&self, hash: crate::protocol::TxHash) -> Option<&crate::mempool::Entry> {
+        match hash {
+            crate::protocol::TxHash::Txid(txid) => self.mempool.get(txid),
+            crate::protocol::TxHash::Wtxid(wtxid) => self.mempool.get_by_wtxid(wtxid),
+        }
+    }
+
+    fn is_known(&self, hash: crate::protocol::TxHash) -> bool {
+        let (crate::protocol::TxHash::Txid(id) | crate::protocol::TxHash::Wtxid(id)) = hash;
+        self.find(hash).is_some() || self.follower.is_confirmed(&id)
+    }
+
+    fn serve(
+        &mut self,
+        entry: crate::protocol::TxEntry,
+    ) -> (crate::protocol::TxEntry, Option<Vec<u8>>) {
+        let found = self.find(entry.hash()).map(|found| {
+            let transaction = &found.transaction;
+            (transaction.txid(), transaction.encoded(entry.encoding()))
+        });
+        let Some((txid, bytes)) = found else {
+            return (entry, None);
+        };
+        self.mempool.mark_broadcast(txid);
+        (entry, Some(bytes))
+    }
+
+    pub(crate) fn run(&mut self, command: MempoolCommand, chain: &mut crate::chain::ChainInner) {
+        match command {
+            MempoolCommand::Accept {
+                transaction,
+                clock,
+                reply,
+            } => {
+                let txid = transaction.txid();
+                let result = self.mempool.accept(chain, *transaction, clock);
+                if result.is_ok() {
+                    self.announce(txid);
+                }
+                let _ = reply.send(result);
+            }
+            MempoolCommand::Send {
+                transaction,
+                sat_per_kvb_max,
+                clock,
+                reply,
+            } => {
+                let txid = transaction.txid();
+                let result = self
+                    .mempool
+                    .send(chain, *transaction, sat_per_kvb_max, clock);
+                if result.is_ok() {
+                    self.announce(txid);
+                }
+                let _ = reply.send(result);
+            }
+            MempoolCommand::Test {
+                transactions,
+                clock,
+                reply,
+            } => {
+                let _ = reply.send(self.mempool.test_accept(chain, transactions, clock));
+            }
+            MempoolCommand::Info { clock, reply } => {
+                let _ = reply.send(self.mempool.info(clock));
+            }
+            MempoolCommand::Txids { reply } => {
+                let _ = reply.send(self.mempool.txids_best_first());
+            }
+            MempoolCommand::Entry { txid, reply } => {
+                let _ = reply.send(self.mempool.describe(txid));
+            }
+            MempoolCommand::Entries { reply } => {
+                let _ = reply.send(self.entries());
+            }
+            MempoolCommand::Raw { txid, reply } => {
+                let raw = self.mempool.get(txid).map(|entry| {
+                    entry
+                        .transaction
+                        .encoded(crate::protocol::TxEncoding::Witness)
+                });
+                let _ = reply.send(raw);
+            }
+            MempoolCommand::EstimateFee {
+                target,
+                mode,
+                clock,
+                reply,
+            } => {
+                let _ = reply.send(self.mempool.estimate_fee(target, mode, clock));
+            }
+            MempoolCommand::FindUnknown { mut hashes, reply } => {
+                hashes.retain(|&hash| !self.is_known(hash));
+                let _ = reply.send(hashes);
+            }
+            MempoolCommand::Serve { entries, reply } => {
+                let served = entries.into_iter().map(|entry| self.serve(entry)).collect();
+                let _ = reply.send(served);
+            }
+            MempoolCommand::AnnounceUnbroadcast { reply } => {
+                for entry in self.mempool.unbroadcast() {
+                    let _ = self
+                        .announcements
+                        .send(crate::tx_relay::Announcement::of(entry));
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    fn entries(&mut self) -> Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error> {
+        let txids = self.mempool.txids_best_first()?;
+        let mut entries = Vec::with_capacity(txids.len());
+        for txid in txids {
+            entries.extend(self.mempool.describe(txid)?);
+        }
+        Ok(entries)
+    }
+}

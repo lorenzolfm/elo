@@ -3492,7 +3492,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
     assert_eq!(raw_field(&elo_net, "version"), "100");
     assert_eq!(raw_field(&elo_net, "connections_in"), "0");
     assert_eq!(raw_field(&elo_net, "connections_out"), "1");
-    assert_eq!(raw_field(&elo_net, "localrelay"), "false");
+    assert_eq!(raw_field(&elo_net, "localrelay"), "true");
     assert_eq!(
         string_field(&elo_net, "subversion"),
         string_field(&core_peers, "subver")
@@ -3531,7 +3531,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         string_field(&core_net, "subversion")
     );
     assert_eq!(raw_field(&elo_peers, "inbound"), "false");
-    assert_eq!(raw_field(&elo_peers, "relaytxes"), "false");
+    assert_eq!(raw_field(&elo_peers, "relaytxes"), "true");
     assert_eq!(raw_field(&elo_peers, "synced_headers"), "5");
     assert_eq!(raw_field(&elo_peers, "synced_blocks"), "5");
     assert_eq!(string_field(&elo_peers, "connection_type"), "manual");
@@ -3771,7 +3771,7 @@ fn pong_from(bitcoind: &Bitcoind, elo: &Elo, ends: usize) {
     assert_eq!(all.len(), ends, "elo ended the connection: {all:?}");
 }
 
-const COMMANDS: [&str; 15] = [
+const COMMANDS: [&str; 18] = [
     "version",
     "verack",
     "ping",
@@ -3787,6 +3787,9 @@ const COMMANDS: [&str; 15] = [
     "addr",
     "addrv2",
     "getaddr",
+    "tx",
+    "notfound",
+    "feefilter",
 ];
 
 fn per_message_bytes(bitcoind: &Bitcoind, field: &str) -> Vec<(String, u64)> {
@@ -4447,7 +4450,7 @@ enum OutputKind {
     OpReturn,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct SpendableCoin {
     txid_little_endian: [u8; 32],
     vout: u32,
@@ -6456,4 +6459,444 @@ fn rest_replies_match_bitcoind_for_every_endpoint_format_and_error() {
             .collect()
     };
     assert_eq!(masked(&ours), masked(&theirs));
+}
+
+const WITNESS_OP_TRUE: &str =
+    "raw(00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260)";
+
+struct RelayPair {
+    elo: Elo,
+    elo_port: u16,
+    elo_datadir: TempDir,
+    bitcoind: Bitcoind,
+    coins: Vec<SpendableCoin>,
+}
+
+impl RelayPair {
+    fn start(coins_count: u32) -> Self {
+        let bitcoind = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1", "-txindex=1"]);
+        let blocks_count = (coins_count + 100).to_string();
+        bitcoind.cli(&["generatetodescriptor", &blocks_count, WITNESS_OP_TRUE]);
+        let coins = (1..=coins_count)
+            .map(|height| {
+                let hash = bitcoind.cli(&["getblockhash", &height.to_string()]);
+                let block = bitcoind.cli(&["getblock", hash.trim_end(), "1"]);
+                SpendableCoin {
+                    txid_little_endian: decode_hex_32(&reverse_hex(array_string(&block, "tx", 0))),
+                    vout: 0,
+                    value: regtest_subsidy(u64::from(height)),
+                    kind: SpendableKind::P2wsh,
+                }
+            })
+            .collect();
+        let elo_datadir = TempDir(
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+                "elo-relay-{}-{}",
+                std::process::id(),
+                bitcoind.peer.port()
+            )),
+        );
+        std::fs::create_dir(&elo_datadir.0).unwrap();
+        let elo = Elo::start_with(&[
+            "--datadir",
+            elo_datadir.0.to_str().unwrap(),
+            "--rpc",
+            "127.0.0.1:0",
+            "--peer",
+            &bitcoind.peer.to_string(),
+            "regtest",
+        ]);
+        let event = elo.event("rpc", SYNC_TIMEOUT);
+        let address = event
+            .strip_prefix("level=info event=rpc address=")
+            .unwrap()
+            .split_once(' ')
+            .unwrap()
+            .0;
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        let pair = Self {
+            elo,
+            elo_port: address.port(),
+            elo_datadir,
+            bitcoind,
+            coins,
+        };
+        pair.wait_for_same(&["getbestblockhash"]);
+        pair
+    }
+
+    fn elo_command(&self) -> std::process::Command {
+        let path = std::env::var_os("BITCOIN_CLI").unwrap();
+        let mut command = std::process::Command::new(path);
+        command
+            .arg("-noconf")
+            .arg("-regtest")
+            .arg(format!("-datadir={}", self.elo_datadir.0.display()))
+            .arg(format!("-rpcport={}", self.elo_port));
+        command
+    }
+
+    fn elo_rpc(&self, args: &[&str]) -> std::process::Output {
+        self.elo_command().args(args).output().unwrap()
+    }
+
+    fn elo_cli(&self, args: &[&str]) -> String {
+        let output = self.elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let events = self.elo.events("end");
+        assert!(output.status.success(), "{args:?}: {stderr} {events:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn elo_cli_stdin(&self, method: &str, argument: &str) -> String {
+        let mut child = self
+            .elo_command()
+            .arg("-stdin")
+            .arg(method)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, argument.as_bytes()).unwrap();
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{method}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn assert_same(&self, args: &[&str]) {
+        let expected = self.bitcoind.rpc(args);
+        let actual = self.elo_rpc(args);
+        let stdout = |output: &std::process::Output| {
+            without_local_fields(&String::from_utf8_lossy(&output.stdout))
+        };
+        let stderr = |output: &std::process::Output| {
+            let text = String::from_utf8_lossy(&output.stderr);
+            let lines: Vec<&str> = text.lines().map(without_debug_text).collect();
+            lines.join("\n")
+        };
+        assert_eq!(stdout(&actual), stdout(&expected), "{args:?}");
+        assert_eq!(stderr(&actual), stderr(&expected), "{args:?}");
+        assert_eq!(actual.status.code(), expected.status.code(), "{args:?}");
+    }
+
+    fn wait_for_same(&self, args: &[&str]) {
+        let start = std::time::Instant::now();
+        loop {
+            let expected = self.bitcoind.cli(args);
+            let actual = self.elo_cli(args);
+            if actual == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < SYNC_TIMEOUT,
+                "{args:?}: elo has {actual}, bitcoind has {expected}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn mempool_txids(&self) -> (Vec<String>, Vec<String>) {
+        let sorted = |text: String| {
+            let mut txids: Vec<String> = text
+                .split('"')
+                .filter(|part| part.len() == 64)
+                .map(String::from)
+                .collect();
+            txids.sort_unstable();
+            txids
+        };
+        (
+            sorted(self.elo_cli(&["getrawmempool"])),
+            sorted(self.bitcoind.cli(&["getrawmempool"])),
+        )
+    }
+
+    fn wait_for_mempools(&self, txids: &[&str]) {
+        self.wait_for_txids(txids);
+        for txid in txids {
+            self.assert_same(&["getmempoolentry", txid]);
+        }
+        self.assert_same(&["getmempoolinfo"]);
+    }
+
+    fn wait_for_txids(&self, txids: &[&str]) {
+        let mut expected: Vec<String> = txids.iter().map(ToString::to_string).collect();
+        expected.sort_unstable();
+        let start = std::time::Instant::now();
+        loop {
+            let (elo, bitcoind) = self.mempool_txids();
+            if elo == expected && bitcoind == expected {
+                return;
+            }
+            assert!(
+                start.elapsed() < SYNC_TIMEOUT,
+                "expected {expected:?}, elo has {elo:?}, bitcoind has {bitcoind:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn spend(&self, inputs: &[SpendableCoin], fee: u64) -> (String, String, SpendableCoin) {
+        let total: u64 = inputs.iter().map(|input| input.value).sum();
+        let value = total - fee;
+        let output = (value, OutputKind::Spendable(SpendableKind::P2wsh));
+        let (hex, txid_little_endian) = build_raw_tx(inputs, &[output]);
+        let coin = SpendableCoin {
+            txid_little_endian,
+            vout: 0,
+            value,
+            kind: SpendableKind::P2wsh,
+        };
+        (hex, bytes_to_display_hex(&txid_little_endian), coin)
+    }
+
+    fn generate_block(&self, txs: &[&str]) {
+        let txs: Vec<String> = txs.iter().map(|tx| format!("\"{tx}\"")).collect();
+        let txs = format!("[{}]", txs.join(","));
+        self.bitcoind.cli(&["generateblock", WITNESS_OP_TRUE, &txs]);
+    }
+}
+
+fn without_local_fields(text: &str) -> String {
+    const FIELDS: [&str; 6] = ["time", "usage", "unbroadcast", "asm", "desc", "address"];
+    text.lines()
+        .filter(|line| {
+            !FIELDS
+                .iter()
+                .any(|field| line.trim_start().starts_with(&format!("\"{field}\": ")))
+        })
+        .map(|line| {
+            if line.trim_start().starts_with("\"reject-details\": ") {
+                without_debug_text(line)
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn without_debug_text(line: &str) -> &str {
+    line.split_once(", ")
+        .map_or(line, |(reason, _)| reason)
+        .trim_end_matches('"')
+}
+
+#[test]
+fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
+    let pair = RelayPair::start(4);
+    pair.wait_for_mempools(&[]);
+
+    let (parent_hex, parent, parent_coin) = pair.spend(&[pair.coins[0]], 1_000);
+    pair.bitcoind.cli(&["sendrawtransaction", &parent_hex]);
+    pair.wait_for_mempools(&[&parent]);
+
+    let (child_hex, child, _) = pair.spend(&[parent_coin, pair.coins[1]], 5_000);
+    let args = ["testmempoolaccept", &format!("[\"{child_hex}\"]")];
+    pair.assert_same(&args);
+    assert_eq!(pair.mempool_txids().0, std::slice::from_ref(&parent));
+    assert_eq!(
+        pair.elo_cli(&["sendrawtransaction", &child_hex]).trim_end(),
+        child
+    );
+    pair.wait_for_mempools(&[&parent, &child]);
+    for args in [
+        &["getrawtransaction", &child] as &[&str],
+        &["getrawtransaction", &child, "1"],
+        &["testmempoolaccept", &format!("[\"{child_hex}\"]")],
+        &["getmempoolentry", &"00".repeat(32)],
+        &["sendrawtransaction", "00"],
+        &["sendrawtransaction", &child_hex],
+        &["testmempoolaccept", "[]"],
+        &["testmempoolaccept", "[\"00\"]"],
+        &["estimatesmartfee", "6"],
+        &["estimatesmartfee", "0"],
+        &["estimatesmartfee", "1009"],
+        &["estimatesmartfee", "6", "fast"],
+    ] {
+        pair.assert_same(args);
+    }
+
+    let (costly_hex, costly, _) = pair.spend(&[pair.coins[2]], 100_000_000);
+    let burn = [
+        (100_000_000, OutputKind::OpReturn),
+        (4_899_990_000, OutputKind::Spendable(SpendableKind::P2wsh)),
+    ];
+    let (burn_hex, _) = build_raw_tx(&[pair.coins[3]], &burn);
+    for args in [
+        &["sendrawtransaction", &costly_hex] as &[&str],
+        &["sendrawtransaction", &costly_hex, "0.5"],
+        &["sendrawtransaction", &costly_hex, "2"],
+        &["testmempoolaccept", &format!("[\"{costly_hex}\"]")],
+        &["testmempoolaccept", &format!("[\"{costly_hex}\"]"), "0"],
+        &["sendrawtransaction", &burn_hex],
+        &["sendrawtransaction", &burn_hex, "0.1", "0.99999999"],
+        &["sendrawtransaction", &burn_hex, "0.1", "-1"],
+    ] {
+        pair.assert_same(args);
+    }
+    assert_eq!(pair.mempool_txids().0.len(), 2);
+    pair.elo_cli(&["sendrawtransaction", &costly_hex, "0"]);
+    pair.wait_for_mempools(&[&parent, &child, &costly]);
+
+    let hash = pair.bitcoind.cli(&["getblockhash", "1"]);
+    let output = pair.elo_rpc(&["getrawtransaction", &child, "0", hash.trim_end()]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("No such transaction found in the provided block."),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn transaction_with_the_largest_standard_weight_relays_to_bitcoind() {
+    const OUTPUTS_COUNT: u16 = 2_324;
+    const OUTPUT_VALUE: u64 = 2_000_000;
+    let pair = RelayPair::start(1);
+    let witness_program = &WITNESS_OP_TRUE["raw(".len()..WITNESS_OP_TRUE.len() - 1];
+    let output = format!(
+        "{}22{witness_program}",
+        encode_hex(&OUTPUT_VALUE.to_le_bytes())
+    );
+    let hex = format!(
+        "020000000001\
+         01{}0000000000ffffffff\
+         fd{}{}\
+         01015100000000",
+        encode_hex(&pair.coins[0].txid_little_endian),
+        encode_hex(&OUTPUTS_COUNT.to_le_bytes()),
+        output.repeat(usize::from(OUTPUTS_COUNT))
+    );
+    let txid = pair.elo_cli_stdin("sendrawtransaction", &format!("{hex}\n0"));
+    pair.wait_for_mempools(&[txid.trim_end()]);
+    let entry = pair.elo_cli(&["getmempoolentry", txid.trim_end()]);
+    let weight = u64_field(&entry, "weight");
+    assert!((399_900..=400_000).contains(&weight), "{weight}");
+}
+
+#[test]
+fn replacements_get_the_answers_of_bitcoind() {
+    let pair = RelayPair::start(3);
+    let (first_hex, first, first_coin) = pair.spend(&[pair.coins[0]], 1_000);
+    let (child_hex, child, _) = pair.spend(&[first_coin], 1_000);
+    pair.elo_cli(&["sendrawtransaction", &first_hex]);
+    pair.elo_cli(&["sendrawtransaction", &child_hex]);
+    pair.wait_for_mempools(&[&first, &child]);
+
+    let (same_fees, _, _) = pair.spend(&[pair.coins[0]], 1_500);
+    let (no_relay_fee, _, _) = pair.spend(&[pair.coins[0]], 2_001);
+    let (spends_conflict, _, _) = pair.spend(&[pair.coins[0], first_coin], 9_000);
+    let (accepted_hex, accepted, _) = pair.spend(&[pair.coins[0], pair.coins[1]], 9_000);
+    for hex in [&same_fees, &no_relay_fee, &spends_conflict, &accepted_hex] {
+        pair.assert_same(&["testmempoolaccept", &format!("[\"{hex}\"]")]);
+    }
+    for hex in [&same_fees, &no_relay_fee, &spends_conflict] {
+        pair.assert_same(&["sendrawtransaction", hex]);
+    }
+    pair.wait_for_mempools(&[&first, &child]);
+    pair.elo_cli(&["sendrawtransaction", &accepted_hex]);
+    pair.wait_for_mempools(&[&accepted]);
+
+    let (from_peer_hex, from_peer, _) = pair.spend(&[pair.coins[1], pair.coins[2]], 20_000);
+    pair.bitcoind.cli(&["sendrawtransaction", &from_peer_hex]);
+    pair.wait_for_mempools(&[&from_peer]);
+    pair.assert_same(&["sendrawtransaction", &accepted_hex]);
+}
+
+#[test]
+fn blocks_and_reorgs_change_the_mempool_as_in_bitcoind() {
+    let pair = RelayPair::start(3);
+    let (parent_hex, parent, parent_coin) = pair.spend(&[pair.coins[0]], 1_000);
+    let (child_hex, child, _) = pair.spend(&[parent_coin], 2_000);
+    let (loser_hex, loser, loser_coin) = pair.spend(&[pair.coins[1]], 1_000);
+    let (loser_child_hex, loser_child, _) = pair.spend(&[loser_coin], 1_000);
+    let (other_hex, other, _) = pair.spend(&[pair.coins[2]], 3_000);
+    for hex in [
+        &parent_hex,
+        &child_hex,
+        &loser_hex,
+        &loser_child_hex,
+        &other_hex,
+    ] {
+        pair.elo_cli(&["sendrawtransaction", hex]);
+    }
+    pair.wait_for_mempools(&[&parent, &child, &loser, &loser_child, &other]);
+
+    let (winner_hex, winner, _) = pair.spend(&[pair.coins[1]], 1_500);
+    pair.generate_block(&[&parent, &winner_hex]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    pair.wait_for_mempools(&[&child, &other]);
+    pair.assert_same(&["getmempoolentry", &loser]);
+    pair.assert_same(&["sendrawtransaction", &parent_hex]);
+    pair.assert_same(&["testmempoolaccept", &format!("[\"{parent_hex}\"]")]);
+
+    let tip = pair.bitcoind.cli(&["getbestblockhash"]);
+    pair.bitcoind.cli(&["invalidateblock", tip.trim_end()]);
+    pair.generate_block(&[]);
+    pair.generate_block(&[]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    pair.wait_for_txids(&[&parent, &child, &winner, &other]);
+    pair.assert_same(&["getmempoolinfo"]);
+
+    pair.bitcoind
+        .cli(&["generatetodescriptor", "1", WITNESS_OP_TRUE]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    pair.wait_for_mempools(&[]);
+}
+
+#[test]
+fn fee_estimates_match_bitcoind() {
+    const ROUNDS_COUNT: usize = 24;
+    const FEES: [u64; 4] = [200, 700, 3_000, 12_000];
+    let pair = RelayPair::start(1);
+    let output = OutputKind::Spendable(SpendableKind::P2wsh);
+    let value = 40_000_000;
+    let (fan_hex, txid_little_endian) = build_raw_tx(
+        &[pair.coins[0]],
+        &vec![(value, output); ROUNDS_COUNT * FEES.len()],
+    );
+    pair.generate_block(&[&fan_hex]);
+    pair.wait_for_same(&["getbestblockhash"]);
+
+    for round in 0..ROUNDS_COUNT {
+        let sent: Vec<String> = FEES
+            .iter()
+            .enumerate()
+            .map(|(index, &fee)| {
+                let coin = SpendableCoin {
+                    txid_little_endian,
+                    vout: u32::try_from(round * FEES.len() + index).unwrap(),
+                    value,
+                    kind: SpendableKind::P2wsh,
+                };
+                let (hex, txid, _) = pair.spend(&[coin], fee);
+                pair.bitcoind.cli(&["sendrawtransaction", &hex]);
+                txid
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        while {
+            let (elo, bitcoind) = pair.mempool_txids();
+            elo != bitcoind
+        } {
+            assert!(start.elapsed() < SYNC_TIMEOUT, "round {round}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let skipped = usize::from(round % 3 == 0);
+        let mined: Vec<&str> = sent[skipped..].iter().map(String::as_str).collect();
+        pair.generate_block(&mined);
+        pair.wait_for_same(&["getbestblockhash"]);
+    }
+    pair.bitcoind.cli(&["syncwithvalidationinterfacequeue"]);
+    let mut found = 0;
+    for target in ["1", "2", "3", "6", "12", "25", "144", "1008"] {
+        for mode in ["economical", "conservative", "unset"] {
+            pair.assert_same(&["estimatesmartfee", target, mode]);
+            let estimate = pair.elo_cli(&["estimatesmartfee", target, mode]);
+            found += usize::from(estimate.contains("\"feerate\""));
+        }
+    }
+    assert!(found > 0);
 }

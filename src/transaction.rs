@@ -1579,7 +1579,7 @@ impl Transaction {
         })
     }
 
-    fn encode_without_witness(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_without_witness(&self, out: &mut Vec<u8>) {
         self.version.encode(out);
         match &self.transfers {
             Transfers::Empty => {
@@ -1700,6 +1700,39 @@ impl CheckedCoinbase {
 impl CheckedRegularTransaction {
     pub(crate) fn version(&self) -> u32 {
         self.version
+    }
+
+    pub(crate) fn to_transaction(&self) -> Transaction {
+        let input = |input: &RegularTxIn| TxIn {
+            previous_output: input.previous_output.outpoint(),
+            script_sig: input.script_sig.clone(),
+            sequence: input.sequence,
+            witness: Witness(input.witness.0.clone()),
+        };
+        let output = |output: &CheckedOutput| {
+            let (value, script_pubkey) = match output {
+                CheckedOutput::Spendable(output) => {
+                    (output.value(), output.script_pubkey.as_slice())
+                }
+                CheckedOutput::Unspendable(output) => {
+                    (output.value, output.script_pubkey.0.as_slice())
+                }
+            };
+            TxOut {
+                value: value.satoshis(),
+                script_pubkey: script_pubkey.to_vec(),
+            }
+        };
+        let transaction = Transaction {
+            version: self.version,
+            transfers: Transfers::NonEmpty {
+                inputs: NonEmptyInputs(self.inputs().map(input).collect()),
+                outputs: self.outputs.iter().map(output).collect(),
+            },
+            lock_time: self.lock_time.to_u32(),
+        };
+        assert_eq!(transaction.txid(), self.txid);
+        transaction
     }
 
     pub(crate) fn allocations(&self) -> impl Iterator<Item = usize> {

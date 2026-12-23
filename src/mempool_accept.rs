@@ -57,7 +57,11 @@ rules! {
     SigOpsCostTooHigh = "bad-txns-too-many-sigops",
     BelowMempoolMinFee = "mempool min fee not met",
     BelowMinRelayFee = "min relay fee not met",
+    TooManyReplacements = "too many potential replacements",
+    ReplacementFeeTooLow = "insufficient fee",
+    SpendsConflict = "bad-txns-spends-conflicting-tx",
     ClusterTooLarge = "too-large-cluster",
+    DiagramNotBetter = "replacement-failed",
     MempoolFull = "mempool full",
 }
 
@@ -209,6 +213,10 @@ impl NextBlock {
         }
     }
 
+    fn is_final(self, transaction: &crate::transaction::CheckedRegularTransaction) -> bool {
+        transaction.is_final(self.height.get(), self.prev_median_time_past)
+    }
+
     fn satisfies(self, lock_points: crate::mempool::LockPoints) -> bool {
         self.height.get() >= lock_points.height_min
             && u64::from(self.prev_median_time_past) >= lock_points.median_time_past_min
@@ -303,6 +311,20 @@ fn is_confirmed(
     })
 }
 
+fn has_confirmed_output(
+    chain: &crate::chain::ChainInner,
+    txid: crate::mempool::Hash,
+    outputs_count: usize,
+) -> Result<bool, crate::storage::StorageError> {
+    for (vout, _) in (0..).zip(0..outputs_count) {
+        let outpoint = crate::transaction::NonNullOutPoint::from_txid_vout(txid, vout);
+        if chain.coins(&[outpoint])?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScriptCheckFlags {
     standard: crate::script::ScriptFlags,
@@ -380,6 +402,222 @@ fn check_scripts(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeeFloor {
+    Enforced,
+    Bypassed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replacement {
+    Allowed,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tested {
+    pub(crate) fee: crate::transaction::Amount,
+    pub(crate) virtual_size: usize,
+}
+
+impl Tested {
+    pub(crate) fn sat_per_kvb(self) -> u64 {
+        crate::mempool::sat_per_kvb(self.fee, self.virtual_size)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SendError {
+    Accept(Error),
+    Confirmed,
+    FeeTooHigh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sent {
+    Accepted,
+    AlreadyInMempool,
+}
+
+pub(crate) fn exceeds_fee_rate(
+    fee: crate::transaction::Amount,
+    virtual_size: usize,
+    sat_per_kvb_max: u64,
+) -> bool {
+    let fee_max = crate::policy::fee_at_rate(sat_per_kvb_max, virtual_size);
+    let fee = u64::try_from(fee.satoshis()).unwrap_or(0);
+    fee_max > 0 && fee > fee_max
+}
+
+fn check_unknown(
+    changes: &crate::mempool::ChangeSet<'_>,
+    transaction: &crate::mempool::UnconfirmedTransaction,
+) -> Result<(), Rule> {
+    if changes.has_wtxid(transaction.wtxid()) {
+        return Err(Rule::Known);
+    }
+    if changes.has_txid(transaction.txid()) {
+        return Err(Rule::KnownWithOtherWitness);
+    }
+    Ok(())
+}
+
+fn find_coins(
+    unconfirmed: impl Fn(crate::transaction::NonNullOutPoint) -> crate::mempool::UnconfirmedCoin,
+    chain: &crate::chain::ChainInner,
+    transaction: &crate::transaction::CheckedRegularTransaction,
+) -> Result<Option<Vec<Coin>>, crate::storage::StorageError> {
+    let mut slots = Vec::with_capacity(transaction.inputs_count().get());
+    let mut confirmed_outpoints = Vec::new();
+    for input in transaction.inputs() {
+        let outpoint = input.previous_output();
+        match unconfirmed(outpoint) {
+            crate::mempool::UnconfirmedCoin::Found(output) => slots.push(Some(output)),
+            crate::mempool::UnconfirmedCoin::Missing => return Ok(None),
+            crate::mempool::UnconfirmedCoin::NotInMempool => {
+                slots.push(None);
+                confirmed_outpoints.push(outpoint);
+            }
+        }
+    }
+    assert_eq!(slots.len(), transaction.inputs_count().get());
+    let Some(confirmed) = chain.coins(&confirmed_outpoints)? else {
+        return Ok(None);
+    };
+    assert_eq!(confirmed.len(), confirmed_outpoints.len());
+    let mut confirmed = confirmed.into_iter();
+    let coins = slots
+        .into_iter()
+        .map(|slot| match slot {
+            Some(output) => Coin::Unconfirmed(output),
+            None => Coin::Confirmed(confirmed.next().expect("one coin per confirmed outpoint")),
+        })
+        .collect();
+    assert!(confirmed.next().is_none());
+    Ok(Some(coins))
+}
+
+fn replace_conflicts(
+    changes: &mut crate::mempool::ChangeSet<'_>,
+    conflicts: &[crate::mempool::Hash],
+    tested: Tested,
+) -> Result<(), Error> {
+    let replaced = match changes.conflict_totals(conflicts)? {
+        crate::mempool::ConflictTotals::TooManyClusters => {
+            return Err(Rule::TooManyReplacements.into());
+        }
+        crate::mempool::ConflictTotals::Replaced(replaced) => replaced,
+    };
+    let relay_fee = crate::policy::fee_at_rate(
+        crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB,
+        tested.virtual_size,
+    );
+    let additional = tested.fee.satoshis().saturating_sub(replaced.fee_sats);
+    if u64::try_from(additional).is_ok_and(|additional| additional >= relay_fee) {
+        for &txid in conflicts {
+            changes.remove(txid)?;
+        }
+        return Ok(());
+    }
+    Err(Rule::ReplacementFeeTooLow.into())
+}
+
+fn stage(
+    changes: &mut crate::mempool::ChangeSet<'_>,
+    entry: crate::mempool::Entry,
+    conflicts: &[crate::mempool::Hash],
+    tested: Tested,
+) -> Result<(), Error> {
+    if !conflicts.is_empty() {
+        replace_conflicts(changes, conflicts, tested)?;
+    }
+    changes.add(entry).map_err(|error| match error {
+        crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
+        error => Error::Mempool(error),
+    })?;
+    if changes.is_oversized() {
+        return Err(Rule::ClusterTooLarge.into());
+    }
+    if !conflicts.is_empty() && !changes.improves_diagram()? {
+        return Err(Rule::DiagramNotBetter.into());
+    }
+    Ok(())
+}
+
+fn check_and_stage(
+    changes: &mut crate::mempool::ChangeSet<'_>,
+    chain: &mut crate::chain::ChainInner,
+    transaction: crate::transaction::Transaction,
+    now: u64,
+    fee_floor: FeeFloor,
+    replacement: Replacement,
+) -> Result<Tested, Error> {
+    let standard = crate::policy::check_transaction(&transaction);
+    let transaction =
+        crate::mempool::UnconfirmedTransaction::new(transaction).map_err(Rule::from)?;
+    standard.map_err(Rule::from)?;
+    let next = NextBlock::on(chain);
+    if !next.is_final(transaction.checked()) {
+        return Err(Rule::NonFinal.into());
+    }
+    check_unknown(changes, &transaction)?;
+    let conflicts = changes.conflicts(&transaction);
+    if replacement == Replacement::Refused && !conflicts.is_empty() {
+        return Err(Rule::Conflict.into());
+    }
+
+    let unconfirmed = |outpoint| changes.unconfirmed_coin(outpoint);
+    let Some(coins) = find_coins(unconfirmed, chain, transaction.checked())? else {
+        return Err(if is_confirmed(chain, transaction.checked()) {
+            Rule::Confirmed.into()
+        } else {
+            Rule::MissingInputs.into()
+        });
+    };
+    let resolved = resolve(transaction.checked(), &coins);
+    let lock_points = lock_points(chain, next, &resolved);
+    if !next.satisfies(lock_points) {
+        return Err(Rule::NonFinalSequence.into());
+    }
+    let fee = fee(next, &resolved)?;
+    crate::policy::check_inputs(&resolved, |coin| coin.output()).map_err(Rule::from)?;
+    let sigops_cost = crate::policy::sigops_cost(&resolved, |coin| coin.output());
+    crate::policy::check_sigops_cost(sigops_cost).map_err(Rule::from)?;
+
+    let entry = crate::mempool::Entry {
+        transaction,
+        fee,
+        sigops_cost,
+        time: now,
+        height: next.height.get() - 1,
+        spends_coinbase: coins.iter().any(is_coinbase),
+        lock_points,
+    };
+    let tested = Tested {
+        fee,
+        virtual_size: entry.virtual_size(),
+    };
+    if fee_floor == FeeFloor::Enforced {
+        check_fee(fee, tested.virtual_size, changes.min_fee_rate(now))?;
+    }
+    let transaction = entry.transaction.checked_arc();
+    stage(changes, entry, &conflicts, tested)?;
+    check_scripts(chain, next, &transaction, &coins)?;
+    Ok(tested)
+}
+
+fn resolve<'a>(
+    transaction: &'a crate::transaction::CheckedRegularTransaction,
+    coins: &'a [Coin],
+) -> Resolved<'a> {
+    let mut found = coins.iter();
+    let resolved = transaction
+        .resolve_inputs(|_| found.next())
+        .expect("one coin per transaction input");
+    assert!(found.next().is_none());
+    resolved
+}
+
 impl crate::mempool::Mempool {
     pub(crate) fn accept(
         &mut self,
@@ -387,9 +625,15 @@ impl crate::mempool::Mempool {
         transaction: crate::transaction::Transaction,
         now: u64,
     ) -> Result<(), Error> {
-        let result = self.check_and_add(chain, transaction, now);
+        let txid = transaction.txid();
+        let result = self.check_and_add(chain, transaction, now, FeeFloor::Enforced);
         match result {
-            Ok(()) => self.count_accept(),
+            Ok(()) => {
+                if chain.is_current(now) {
+                    self.track_fee(txid);
+                }
+                self.count_accept();
+            }
             Err(Error::Reject(reject)) => self.count_reject(reject),
             Err(Error::Storage(_) | Error::Mempool(_)) => {}
         }
@@ -401,59 +645,12 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         transaction: crate::transaction::Transaction,
         now: u64,
+        fee_floor: FeeFloor,
     ) -> Result<(), Error> {
-        let standard = crate::policy::check_transaction(&transaction);
-        let transaction =
-            crate::mempool::UnconfirmedTransaction::new(transaction).map_err(Rule::from)?;
-        standard.map_err(Rule::from)?;
-        let next = NextBlock::on(chain);
-        if !transaction
-            .checked()
-            .is_final(next.height.get(), next.prev_median_time_past)
-        {
-            return Err(Rule::NonFinal.into());
-        }
-        self.check_unknown(&transaction)?;
-
-        let Some(coins) = self.coins(chain, transaction.checked())? else {
-            return Err(if is_confirmed(chain, transaction.checked()) {
-                Rule::Confirmed.into()
-            } else {
-                Rule::MissingInputs.into()
-            });
-        };
-        let mut found = coins.iter();
-        let resolved = transaction
-            .checked()
-            .resolve_inputs(|_| found.next())
-            .expect("one coin per transaction input");
-        let lock_points = lock_points(chain, next, &resolved);
-        if !next.satisfies(lock_points) {
-            return Err(Rule::NonFinalSequence.into());
-        }
-        let fee = fee(next, &resolved)?;
-        crate::policy::check_inputs(&resolved, |coin| coin.output()).map_err(Rule::from)?;
-        let sigops_cost = crate::policy::sigops_cost(&resolved, |coin| coin.output());
-        crate::policy::check_sigops_cost(sigops_cost).map_err(Rule::from)?;
-
-        let entry = crate::mempool::Entry {
-            transaction,
-            fee,
-            sigops_cost,
-            time: now,
-            height: next.height.get() - 1,
-            spends_coinbase: coins.iter().any(is_coinbase),
-            lock_points,
-        };
-        check_fee(fee, entry.virtual_size(), self.min_fee_rate(now))?;
-        let txid = entry.transaction.txid();
-        let transaction = entry.transaction.checked_arc();
+        let txid = transaction.txid();
         let mut changes = self.change_set()?;
-        changes.add(entry)?;
-        if changes.is_oversized() {
-            return Err(Rule::ClusterTooLarge.into());
-        }
-        check_scripts(chain, next, &transaction, &coins)?;
+        let allowed = Replacement::Allowed;
+        check_and_stage(&mut changes, chain, transaction, now, fee_floor, allowed)?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
@@ -461,59 +658,153 @@ impl crate::mempool::Mempool {
         Ok(())
     }
 
-    fn check_unknown(
-        &self,
-        transaction: &crate::mempool::UnconfirmedTransaction,
-    ) -> Result<(), Rule> {
-        if self.get_by_wtxid(transaction.wtxid()).is_some() {
-            return Err(Rule::Known);
-        }
-        if self.get(transaction.txid()).is_some() {
-            return Err(Rule::KnownWithOtherWitness);
-        }
-        let is_spent = |input: &crate::transaction::RegularTxIn| {
-            self.spender(input.previous_output().outpoint()).is_some()
+    pub(crate) fn test_accept(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transactions: Vec<crate::transaction::Transaction>,
+        now: u64,
+    ) -> Result<Vec<Result<Tested, Reject>>, Error> {
+        assert!(!transactions.is_empty());
+        let replacement = if transactions.len() == 1 {
+            Replacement::Allowed
+        } else {
+            Replacement::Refused
         };
-        if transaction.checked().inputs().any(is_spent) {
-            return Err(Rule::Conflict);
-        }
-        Ok(())
-    }
-
-    fn coins(
-        &self,
-        chain: &crate::chain::ChainInner,
-        transaction: &crate::transaction::CheckedRegularTransaction,
-    ) -> Result<Option<Vec<Coin>>, crate::storage::StorageError> {
-        let mut slots = Vec::with_capacity(transaction.inputs_count().get());
-        let mut confirmed_outpoints = Vec::new();
-        for input in transaction.inputs() {
-            let outpoint = input.previous_output();
-            match self.unconfirmed_coin(outpoint) {
-                crate::mempool::UnconfirmedCoin::Found(output) => slots.push(Some(output)),
-                crate::mempool::UnconfirmedCoin::Missing => return Ok(None),
-                crate::mempool::UnconfirmedCoin::NotInMempool => {
-                    slots.push(None);
-                    confirmed_outpoints.push(outpoint);
+        let fee_floor = FeeFloor::Enforced;
+        let mut results = Vec::with_capacity(transactions.len());
+        let mut changes = self.change_set()?;
+        for transaction in transactions {
+            let tested = check_and_stage(
+                &mut changes,
+                chain,
+                transaction,
+                now,
+                fee_floor,
+                replacement,
+            );
+            match tested {
+                Ok(tested) => results.push(Ok(tested)),
+                Err(Error::Reject(reject)) => {
+                    results.push(Err(reject));
+                    break;
                 }
+                Err(error) => return Err(error),
             }
         }
-        assert_eq!(slots.len(), transaction.inputs_count().get());
-        let Some(confirmed) = chain.coins(&confirmed_outpoints)? else {
-            return Ok(None);
-        };
-        assert_eq!(confirmed.len(), confirmed_outpoints.len());
-        let mut confirmed = confirmed.into_iter();
-        let coins = slots
-            .into_iter()
-            .map(|slot| match slot {
-                Some(output) => Coin::Unconfirmed(output),
-                None => Coin::Confirmed(confirmed.next().expect("one coin per confirmed outpoint")),
-            })
-            .collect();
-        assert!(confirmed.next().is_none());
-        Ok(Some(coins))
+        Ok(results)
     }
+
+    pub(crate) fn send(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transaction: crate::transaction::Transaction,
+        sat_per_kvb_max: u64,
+        now: u64,
+    ) -> Result<Sent, SendError> {
+        let txid = transaction.txid();
+        let outputs_count = transaction.outputs().len();
+        if self.get(txid).is_some() {
+            return Ok(Sent::AlreadyInMempool);
+        }
+        if sat_per_kvb_max > 0 {
+            let tested = self
+                .test_accept(chain, vec![transaction.clone()], now)
+                .map_err(SendError::Accept)?;
+            if let Some(Ok(Tested { fee, virtual_size })) = tested.first()
+                && exceeds_fee_rate(*fee, *virtual_size, sat_per_kvb_max)
+            {
+                return Err(SendError::FeeTooHigh);
+            }
+        }
+        match self.accept(chain, transaction, now) {
+            Ok(()) => {
+                self.mark_unbroadcast(txid);
+                Ok(Sent::Accepted)
+            }
+            Err(Error::Reject(Reject::Rule(Rule::Confirmed))) => Err(SendError::Confirmed),
+            Err(error @ Error::Reject(Reject::Rule(Rule::MissingInputs))) => {
+                let has_coin = has_confirmed_output(chain, txid, outputs_count)
+                    .map_err(|error| SendError::Accept(error.into()))?;
+                Err(if has_coin {
+                    SendError::Confirmed
+                } else {
+                    SendError::Accept(error)
+                })
+            }
+            Err(error) => Err(SendError::Accept(error)),
+        }
+    }
+
+    pub(crate) fn restore(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        transaction: &crate::transaction::CheckedRegularTransaction,
+        now: u64,
+    ) -> Result<(), Error> {
+        let restored =
+            self.check_and_add(chain, transaction.to_transaction(), now, FeeFloor::Bypassed);
+        match restored {
+            Ok(())
+            | Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => Ok(()),
+            Err(Error::Reject(_)) => {
+                let spenders = self.spenders(transaction.txid());
+                Ok(self.evict_unspendable(&spenders)?)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn drop_invalid_in_next_block(
+        &mut self,
+        chain: &crate::chain::ChainInner,
+        coins_check: CoinsCheck,
+        now: u64,
+    ) -> Result<(), Error> {
+        let next = NextBlock::on(chain);
+        let mut invalid = Vec::new();
+        let mut moved = Vec::new();
+        for entry in self.entries() {
+            let transaction = entry.transaction.checked();
+            if !next.is_final(transaction) {
+                invalid.push(transaction.txid());
+                continue;
+            }
+            let has_moved = entry.lock_points.highest_input.is_some_and(|block| {
+                block.height >= next.height.get()
+                    || chain.header_hash_at(block.height) != block.hash
+            });
+            if !has_moved && !entry.spends_coinbase && coins_check == CoinsCheck::Changed {
+                if !next.satisfies(entry.lock_points) {
+                    invalid.push(transaction.txid());
+                }
+                continue;
+            }
+            let unconfirmed = |outpoint| self.unconfirmed_coin(outpoint);
+            let Some(coins) = find_coins(unconfirmed, chain, transaction)? else {
+                invalid.push(transaction.txid());
+                continue;
+            };
+            let resolved = resolve(transaction, &coins);
+            let lock_points = lock_points(chain, next, &resolved);
+            if !next.satisfies(lock_points) || fee(next, &resolved).is_err() {
+                invalid.push(transaction.txid());
+            } else if lock_points != entry.lock_points {
+                moved.push((transaction.txid(), lock_points));
+            }
+        }
+        for (txid, lock_points) in moved {
+            self.set_lock_points(txid, lock_points);
+        }
+        self.evict_unspendable(&invalid)?;
+        self.limit(now)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CoinsCheck {
+    Changed,
+    All,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -925,7 +1216,62 @@ pub(crate) mod support {
             }
         }
 
-        fn cluster(&self, plan: &Plan) -> (usize, usize) {
+        fn replaced(&self, plan: &Plan) -> Set {
+            let spends = |child: usize, parent: usize| {
+                let inputs = &self.made[child].plan.inputs;
+                inputs
+                    .iter()
+                    .any(|(outpoint, _, _)| outpoint.txid == self.made[parent].txid)
+            };
+            let shares_input = |at: usize| {
+                let inputs = &self.made[at].plan.inputs;
+                inputs
+                    .iter()
+                    .any(|(theirs, _, _)| plan.inputs.iter().any(|(ours, _, _)| ours == theirs))
+            };
+            let mut replaced: Set = self
+                .inside
+                .iter()
+                .copied()
+                .filter(|&at| shares_input(at))
+                .collect();
+            loop {
+                let more: Set = self
+                    .inside
+                    .iter()
+                    .copied()
+                    .filter(|at| !replaced.contains(at))
+                    .filter(|&at| replaced.iter().any(|&parent| spends(at, parent)))
+                    .collect();
+                if more.is_empty() {
+                    return replaced;
+                }
+                replaced.extend(more);
+            }
+        }
+
+        fn has_unconfirmed_parent(&self, plan: &Plan) -> bool {
+            plan.inputs.iter().any(|(outpoint, _, _)| {
+                self.inside
+                    .iter()
+                    .any(|&at| self.made[at].txid == outpoint.txid)
+            })
+        }
+
+        fn is_known_worse(&self, plan: &Plan, replaced: &Set) -> Option<bool> {
+            let mut replaced = replaced.iter();
+            let (Some(&only), None) = (replaced.next(), replaced.next()) else {
+                return None;
+            };
+            let old = &self.made[only].plan;
+            if self.has_unconfirmed_parent(plan) || self.has_unconfirmed_parent(old) {
+                return None;
+            }
+            let rate = |fee: i64, weight: usize| i128::from(fee) * i128::try_from(weight).unwrap();
+            Some(rate(self.fee(plan), old.weight()) < rate(self.fee(old), plan.weight()))
+        }
+
+        fn cluster(&self, plan: &Plan, replaced: &Set) -> (usize, usize) {
             let spends = |child: &Plan, parent: usize| {
                 let txid = self.made[parent].txid;
                 child
@@ -933,7 +1279,7 @@ pub(crate) mod support {
                     .iter()
                     .any(|(outpoint, _, _)| outpoint.txid == txid)
             };
-            let mut todo = self.inside.clone();
+            let mut todo: Set = self.inside.difference(replaced).copied().collect();
             let mut cluster: Vec<usize> = todo
                 .iter()
                 .copied()
@@ -987,13 +1333,7 @@ pub(crate) mod support {
                 });
                 return reasons;
             }
-            if plan
-                .inputs
-                .iter()
-                .any(|&(outpoint, _, _)| self.is_spent(outpoint))
-            {
-                reasons.insert("bip125-replacement-disallowed");
-            }
+            let replaced = self.replaced(plan);
             let found: Option<Vec<(Source, u32)>> = plan
                 .inputs
                 .iter()
@@ -1014,7 +1354,16 @@ pub(crate) mod support {
             };
             let fee = self.fee(plan);
             let sigops_cost = plan.sigops_cost();
-            let (cluster_count, cluster_weight) = self.cluster(plan);
+            let (cluster_count, cluster_weight) = self.cluster(plan, &replaced);
+            let replaced_fees: i64 = replaced
+                .iter()
+                .map(|&at| self.fee(&self.made[at].plan))
+                .sum();
+            let spends_replaced = plan.inputs.iter().any(|(outpoint, _, _)| {
+                replaced
+                    .iter()
+                    .any(|&at| self.made[at].txid == outpoint.txid)
+            });
             let has = |kind: Kind| found.iter().any(|(source, _)| source.kind == kind);
             let has_shape = plan.witness != WitnessShape::Right && has(Kind::WitnessScript);
             let rules = [
@@ -1041,6 +1390,15 @@ pub(crate) mod support {
                     fee < plan.fee_at(self.pool.min_fee_rate(self.now)),
                 ),
                 ("min relay fee not met", fee < plan.fee_at(100)),
+                (
+                    "insufficient fee",
+                    !replaced.is_empty() && fee < replaced_fees + plan.fee_at(100),
+                ),
+                ("bad-txns-spends-conflicting-tx", spends_replaced),
+                (
+                    "replacement-failed",
+                    self.is_known_worse(plan, &replaced) == Some(true),
+                ),
                 (
                     "too-large-cluster",
                     cluster_count > self.cluster_count_max || cluster_weight > 404_000,
@@ -1213,8 +1571,16 @@ pub(crate) mod support {
                     .and_then(|source| source.confirmed)
                     .is_some_and(|(_, is_coinbase)| is_coinbase)
             });
+            let replaced = self.replaced(&made.plan);
+            let replaced_txids: Vec<_> = replaced.iter().map(|&at| self.made[at].txid).collect();
+            let is_known_better = self.is_known_worse(&made.plan, &replaced) == Some(false);
             let stats = self.pool.watch_stats();
             let before = *stats.borrow();
+            let tested =
+                self.pool
+                    .test_accept(&mut self.chain, vec![transaction.clone()], self.now);
+            self.pool.assert_consistent();
+            assert_eq!(*stats.borrow(), before);
             let result = self.pool.accept(&mut self.chain, transaction, self.now);
             self.pool.assert_consistent();
             let after = *stats.borrow();
@@ -1223,6 +1589,18 @@ pub(crate) mod support {
                     assert_eq!(expected, Reasons::new());
                     self.accepts += 1;
                     let entry = self.pool.get(made.txid).unwrap();
+                    let accepted = super::Tested {
+                        fee: entry.fee,
+                        virtual_size: entry.virtual_size(),
+                    };
+                    assert_eq!(tested, Ok(vec![Ok(accepted)]));
+                    let mut gone = replaced_txids.iter();
+                    assert!(gone.all(|&txid| self.pool.get(txid).is_none()));
+                    let replaced_count = u64::try_from(replaced.len()).unwrap();
+                    assert_eq!(
+                        after.evictions.replaced,
+                        before.evictions.replaced + replaced_count
+                    );
                     assert_eq!(entry.transaction.wtxid(), made.wtxid);
                     assert_eq!(entry.fee.satoshis(), fee);
                     assert_eq!(entry.sigops_cost, made.plan.sigops_cost());
@@ -1235,9 +1613,17 @@ pub(crate) mod support {
                     *self.counts.entry(name(reject)).or_default() += 1;
                     let is_full = reject == Reject::Rule(Rule::MempoolFull);
                     if is_full {
+                        assert!(matches!(tested.as_deref(), Ok([Ok(_)])));
+                    } else {
+                        assert_eq!(tested, Ok(vec![Err(reject)]));
+                    }
+                    if is_full {
                         assert_eq!(expected, Reasons::new());
                         assert_ne!(after.evictions, before.evictions);
                         assert!(self.pool.get(made.txid).is_none());
+                    } else if reject == Reject::Rule(Rule::DiagramNotBetter) {
+                        assert!(!replaced.is_empty());
+                        assert!(!is_known_better);
                     } else {
                         assert!(expected.contains(name(reject)), "{reject} {expected:?}");
                     }
@@ -1430,7 +1816,7 @@ mod tests {
 
     const VALUE: i64 = 100_000;
 
-    const OUTCOMES: [&str; 26] = [
+    const OUTCOMES: [&str; 28] = [
         "bad-cb-length",
         "bad-txns-in-belowout",
         "bad-txns-inputs-duplicate",
@@ -1438,11 +1824,12 @@ mod tests {
         "bad-txns-nonstandard-inputs",
         "bad-txns-premature-spend-of-coinbase",
         "bad-txns-prevout-null",
+        "bad-txns-spends-conflicting-tx",
         "bad-txns-too-many-sigops",
         "bad-txns-vout-negative",
         "bad-witness-nonstandard",
-        "bip125-replacement-disallowed",
         "dust",
+        "insufficient fee",
         "mempool full",
         "mempool min fee not met",
         "mempool-script-verify-flag-failed",
@@ -1450,6 +1837,7 @@ mod tests {
         "non-BIP68-final",
         "non-final",
         "ok",
+        "replacement-failed",
         "scriptpubkey",
         "too-large-cluster",
         "tx-size-small",
@@ -1503,8 +1891,10 @@ mod tests {
                 "bad-txns-vin-empty",
                 "bad-txns-oversize",
                 "tx-size",
+                "bip125-replacement-disallowed",
                 "bad-txns-inputvalues-outofrange",
                 "mempool min fee not met",
+                "too many potential replacements",
                 "too-large-cluster",
                 "mempool full",
                 "block-script-verify-flag-failed",

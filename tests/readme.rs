@@ -1122,7 +1122,7 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
         "POST /",
         "__cookie__:<hex>",
         "0600",
-        "64 KiB",
+        "1 MiB",
         "64 requests",
         "30 s",
         "curl ",
