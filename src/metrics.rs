@@ -233,7 +233,7 @@ const ADDRESSES: Definition = Definition::counter(
 
 const METRICS_FAILURES: Definition = Definition::counter(
     "elo_metrics_failures_total",
-    "The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.",
+    "The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place before its answer.",
 );
 
 const RPC_FAILURES: Definition = Definition::counter(
@@ -518,9 +518,6 @@ impl Metrics {
             crate::rpc::Failure::Accept => &self.rpc_accept_failures,
             crate::rpc::Failure::Io => &self.rpc_io_failures,
             crate::rpc::Failure::Timeout => &self.rpc_timeout_failures,
-            crate::rpc::Failure::Evicted => {
-                unreachable!("the RPC server closes only idle connections")
-            }
             crate::rpc::Failure::Busy => &self.rpc_busy_failures,
         };
         failures.set(failures.get().saturating_add(1));
@@ -1208,7 +1205,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 ";
 
     const EXPECTED_FAILURES_HEAD: &str = "\
-# HELP elo_metrics_failures_total The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place.
+# HELP elo_metrics_failures_total The connections to the metrics that failed: an accept error, a read or write error, no answer in time, or a newer connection in its place before its answer.
 # TYPE elo_metrics_failures_total counter
 ";
 

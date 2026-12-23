@@ -156,24 +156,12 @@ impl From<Response> for Answer<'_> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
+pub(crate) enum Failure {
     Accept,
     Io,
     Timeout,
     Evicted,
     Busy,
-}
-
-impl Failure {
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Failure::Accept => "accept",
-            Failure::Io => "io",
-            Failure::Timeout => "timeout",
-            Failure::Evicted => "evicted",
-            Failure::Busy => "busy",
-        }
-    }
 }
 
 #[derive(Debug)]

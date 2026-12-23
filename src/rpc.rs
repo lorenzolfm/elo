@@ -2,7 +2,6 @@ use std::fmt::Write;
 use std::io::{Read, Write as IoWrite};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
-pub use crate::http::Failure;
 use crate::json::hex_lower;
 use crate::serialize::Decode;
 
@@ -1275,6 +1274,37 @@ enum WaitStart<'a> {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Accept,
+    Io,
+    Timeout,
+    Busy,
+}
+
+impl Failure {
+    fn of(failure: crate::http::Failure) -> Failure {
+        match failure {
+            crate::http::Failure::Accept => Failure::Accept,
+            crate::http::Failure::Io => Failure::Io,
+            crate::http::Failure::Timeout => Failure::Timeout,
+            crate::http::Failure::Evicted => {
+                unreachable!("a server that rejects when busy evicts no active connection")
+            }
+            crate::http::Failure::Busy => Failure::Busy,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Failure::Accept => "accept",
+            Failure::Io => "io",
+            Failure::Timeout => "timeout",
+            Failure::Busy => "busy",
+        }
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     credentials: auth::Credentials,
@@ -1470,7 +1500,7 @@ impl Server {
                 }
             },
             async |request| self.answer(request).await,
-            failed,
+            |failure| failed(Failure::of(failure)),
             || self.is_stopping(),
         )
         .await
@@ -6366,7 +6396,6 @@ mod tests {
                 .filter(|failure| **failure == super::Failure::Busy)
                 .count();
             assert_eq!(busy_count, 1, "{recorded:?}");
-            assert!(!recorded.contains(&super::Failure::Evicted), "{recorded:?}");
         });
     }
 
