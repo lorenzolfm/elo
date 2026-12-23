@@ -2234,14 +2234,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             assert!(self.connected.contains_key(&peer_id));
             self.drop_connected_peer(peer_id, &PeerEnd::Disconnect(reason), on_log)?;
         }
-        if !dropped.is_empty() {
-            self.recover_after_peer_drop(on_log).await?;
-        }
-        if self.drive_dials(on_log)? == DriveDialsOutcome::PeerDropped {
-            self.recover_after_peer_drop(on_log).await?;
-        }
-        self.refresh_metrics(tokio::time::Instant::now().into_std());
-        Ok(())
+        self.recover_after_peer_drop(on_log).await
     }
 
     fn add_node(
@@ -14245,6 +14238,38 @@ mod tests {
             let outcome = node.drive_dials(&mut |event| state.log(event)).unwrap();
             assert_eq!(outcome, super::DriveDialsOutcome::NoDrop);
             assert_eq!(state.take_log(), Vec::<String>::new());
+        });
+    }
+
+    #[test]
+    fn a_peer_dialed_by_name_is_found_by_its_name_and_by_its_address() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let mode = super::PeerMode::Standalone;
+            let v1 = crate::net::Transport::V1Only;
+            let (name, address) = ("name.test:1", "127.0.0.1:1");
+            for selected in [name, address] {
+                let state = ControlState::default();
+                let mut node = controlled_node(&chain, &metrics, &state, &mode, v1);
+                let node = &mut node;
+                assert_eq!(add_node(node, &state, address, ONCE, None).await, Ok(()));
+                let (peer_id, _outbox) = connect_dialed(node, address, MANUAL);
+                let session = node.connected.get_mut(&peer_id).unwrap();
+                session.meta.destination = peer_target(name).destination();
+                for other in ["other.test:1", "127.0.0.1:2"] {
+                    let selector = crate::peer_control::PeerSelector::Target(peer_target(other));
+                    assert_eq!(
+                        disconnect(node, &state, selector).await,
+                        Err(crate::peer_control::NotFound)
+                    );
+                }
+                let selector = crate::peer_control::PeerSelector::Target(peer_target(selected));
+                assert_eq!(disconnect(node, &state, selector).await, Ok(()));
+                assert_eq!(node.connected_count(), 0);
+            }
         });
     }
 
