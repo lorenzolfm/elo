@@ -388,7 +388,7 @@ pub(crate) fn decompress_script(input: &mut &[u8]) -> Result<Vec<u8>, Compressio
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub(crate) fn check_varint(data: &[u8]) {

@@ -4665,7 +4665,7 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const FUZZ_CREDENTIALS: &str =

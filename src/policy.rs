@@ -530,7 +530,7 @@ fn is_taproot_witness_standard(items: &[&[u8]]) -> bool {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     use crate::serialize::Decode;
@@ -1962,7 +1962,6 @@ mod tests {
         }
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_corpus_replays_cleanly() {
         let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

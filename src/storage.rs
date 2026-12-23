@@ -14321,7 +14321,7 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     use crate::serialize::Decode;

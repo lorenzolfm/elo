@@ -1336,7 +1336,7 @@ fn apply_key(
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     fn assert_path(text: &str) {
@@ -3039,7 +3039,6 @@ no-onion = true
         }
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_corpus_replays_cleanly() {
         let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3058,7 +3057,6 @@ no-onion = true
         assert!(count > 0);
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_round_trips_proxy_onion_and_onlynet() {
         super::fuzz::config_toml(

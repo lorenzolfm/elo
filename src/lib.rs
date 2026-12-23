@@ -82,7 +82,7 @@ mod utxo_forest;
 #[cfg(test)]
 mod fixtures;
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 pub mod fuzz {
     pub use crate::addr_relay::fuzz::addr;
     pub use crate::address::fuzz::address;

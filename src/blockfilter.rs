@@ -555,7 +555,7 @@ impl FilterHeaderChain {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const QUERIES_MAX: usize = 32;

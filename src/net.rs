@@ -3291,7 +3291,7 @@ async fn run_connection(
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;

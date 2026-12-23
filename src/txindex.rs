@@ -1990,7 +1990,7 @@ impl TxidLsm {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) fn fuzz_codecs(data: &[u8]) {
     if let Ok(keys) = decode_data_block(data) {
