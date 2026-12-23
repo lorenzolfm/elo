@@ -1,4 +1,4 @@
-use crate::serialize::{Decode, Encode};
+use crate::serialize::Encode;
 use crate::utxo_forest::PrefetchSource;
 
 pub(crate) const COINBASE_MATURITY_BLOCKS: usize = 100;
@@ -7,12 +7,7 @@ const BLOCK_SUBSIDY_INITIAL: i64 = 50 * crate::transaction::COIN;
 
 const SUBSIDY_HALVINGS_MAX: u32 = 64;
 
-pub(crate) const UNDO_FORMAT_VERSION: u32 = 2;
-
-pub(crate) const UNDO_RAW_SIZE_MIN: u32 = 38;
-
 const _: () = assert!(usize::BITS >= u32::BITS);
-const _: () = assert!(UNDO_RAW_SIZE_MIN as usize == size_of::<u32>() + 32 + 1 + 1);
 const _: () = assert!(BLOCK_SUBSIDY_INITIAL == 5_000_000_000);
 const _: () = assert!(BLOCK_SUBSIDY_INITIAL <= crate::transaction::MONEY_MAX);
 
@@ -219,7 +214,7 @@ impl UtxoSetTally {
         const { assert!(usize::BITS <= u64::BITS) };
         self.bogosize = self.bogosize.saturating_add(50 + script_len as u64);
         let coin_height = coin.height().get();
-        assert!(coin_height <= COIN_HEIGHT_MAX);
+        assert!(coin_height <= crate::undo::COIN_HEIGHT_MAX);
         let Some(engine) = &mut self.engine else {
             return;
         };
@@ -412,14 +407,8 @@ struct BlockUndo {
     out_range: crate::swiftsync::BlockOutRange,
     nursery_undo: crate::utxo_forest::NurseryBlockUndo,
     created: Vec<crate::transaction::NonNullOutPoint>,
-    spent: Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )>,
-    overwritten: Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )>,
+    spent: crate::undo::UndoCoins,
+    overwritten: crate::undo::UndoCoins,
 }
 
 pub(crate) struct ConnectedBlockUndo {
@@ -453,123 +442,8 @@ pub(crate) struct BatchBlockRollback {
 pub(crate) struct DecodedBlockDisconnect {
     pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) created: Vec<crate::transaction::NonNullOutPoint>,
-    pub(crate) spent: Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )>,
-    pub(crate) overwritten: Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )>,
-}
-
-fn encode_undo_coins(
-    out: &mut Vec<u8>,
-    coins: &[(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )],
-) {
-    let len_before = out.len();
-    assert!(coins.len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
-    crate::serialize::write_compact_size(out, coins.len());
-    for (outpoint, coin) in coins {
-        outpoint.encode(out);
-        coin.height().get().encode(out);
-        u8::from(coin.is_coinbase()).encode(out);
-        coin.out_num().to_le_bytes().encode(out);
-        coin.output().encode(out);
-    }
-    assert!(out.len() > len_before);
-}
-
-fn encode_undo_bytes(
-    block_hash: bitcoin_hashes::sha256d::Hash,
-    spent: &[(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )],
-    overwritten: &[(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )],
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    UNDO_FORMAT_VERSION.encode(&mut out);
-    block_hash.encode(&mut out);
-    encode_undo_coins(&mut out, spent);
-    encode_undo_coins(&mut out, overwritten);
-    assert!(out.len() >= UNDO_RAW_SIZE_MIN as usize);
-    assert_eq!(&out[..4], &UNDO_FORMAT_VERSION.to_le_bytes());
-    assert_eq!(&out[4..36], block_hash.as_byte_array());
-    out
-}
-
-const COIN_HEIGHT_MAX: u32 = (1u32 << 31) - 1;
-
-fn decode_undo_coins(input: &mut &[u8]) -> Option<UndoCoins> {
-    let count = crate::serialize::read_compact_size(input).ok()?;
-    if count > crate::transaction::TX_OUTPUTS_COUNT_MAX {
-        return None;
-    }
-    let mut coins = Vec::with_capacity(count.min(input.len() / 55));
-    for _ in 0..count {
-        let raw_outpoint = crate::transaction::OutPoint::decode(input).ok()?;
-        let outpoint = crate::transaction::NonNullOutPoint::new(raw_outpoint)?;
-        let height_raw = u32::decode(input).ok()?;
-        if height_raw > COIN_HEIGHT_MAX {
-            return None;
-        }
-        let height = std::num::NonZeroU32::new(height_raw)?;
-        let is_coinbase = match u8::decode(input).ok()? {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        let out_num_bytes: [u8; crate::utxo_forest::OUT_NUM_BYTES] = Decode::decode(input).ok()?;
-        let out_num = crate::utxo_forest::OutNum::from_le_bytes(out_num_bytes);
-        let value_raw = i64::decode(input).ok()?;
-        let value = crate::transaction::Amount::from_satoshis(value_raw).ok()?;
-        let script_bytes =
-            crate::serialize::read_limited_string(input, crate::script::SCRIPT_SIZE_MAX).ok()?;
-        let script_pubkey = crate::transaction::SpendableScript::new(script_bytes).ok()?;
-        let output = crate::transaction::SpendableOutput::new(value, script_pubkey);
-        coins.push((
-            outpoint,
-            crate::utxo_forest::ForestCoin::from_output(output, height, is_coinbase, out_num),
-        ));
-    }
-    assert_eq!(coins.len(), count);
-    Some(coins)
-}
-
-pub(crate) type UndoCoins = Vec<(
-    crate::transaction::NonNullOutPoint,
-    crate::utxo_forest::ForestCoin,
-)>;
-
-pub(crate) struct DecodedUndo {
-    pub(crate) spent: UndoCoins,
-    overwritten: UndoCoins,
-}
-
-pub(crate) fn decode_undo(
-    block_hash: bitcoin_hashes::sha256d::Hash,
-    raw_undo: &[u8],
-) -> Option<DecodedUndo> {
-    let mut input = raw_undo;
-    let version = u32::decode(&mut input).ok()?;
-    if version != UNDO_FORMAT_VERSION {
-        return None;
-    }
-    if bitcoin_hashes::sha256d::Hash::decode(&mut input).ok()? != block_hash {
-        return None;
-    }
-    let spent = decode_undo_coins(&mut input)?;
-    let overwritten = decode_undo_coins(&mut input)?;
-    input
-        .is_empty()
-        .then_some(DecodedUndo { spent, overwritten })
+    pub(crate) spent: crate::undo::UndoCoins,
+    pub(crate) overwritten: crate::undo::UndoCoins,
 }
 
 pub(crate) fn decode_block_disconnect(
@@ -577,20 +451,14 @@ pub(crate) fn decode_block_disconnect(
     raw_undo: &[u8],
 ) -> Option<DecodedBlockDisconnect> {
     let block_hash = block.position().hash();
-    let DecodedUndo { spent, overwritten } = decode_undo(block_hash, raw_undo)?;
-    let block_height = block.position().height().get();
+    let spends = crate::undo::BlockSpends::from_checked(block)?;
+    let crate::undo::DecodedUndo { spent, overwritten } =
+        crate::undo::decode_undo(&spends, raw_undo).ok()?;
     if !overwritten.is_empty() && !crate::chainparams::is_bip30_repeat(block.position()) {
         return None;
     }
-    let mut overwritten_keys = std::collections::BTreeSet::new();
-    for (outpoint, coin) in &overwritten {
-        if (coin.height().get() as usize) >= block_height {
-            return None;
-        }
-        if !overwritten_keys.insert(*outpoint) {
-            return None;
-        }
-    }
+    let overwritten_keys: std::collections::BTreeSet<_> =
+        overwritten.iter().map(|&(outpoint, _)| outpoint).collect();
     let mut created = std::collections::BTreeSet::new();
     let mut coinbase_spendable = std::collections::BTreeSet::new();
     let coinbase_txid = block.coinbase().txid();
@@ -628,16 +496,11 @@ pub(crate) fn decode_block_disconnect(
             }
         }
     }
-    let mut spent_keys = std::collections::BTreeSet::new();
-    for (outpoint, coin) in &spent {
-        if (coin.height().get() as usize) >= block_height {
-            return None;
-        }
-        if !spent_keys.insert(*outpoint) {
-            return None;
-        }
-    }
-    if spent_keys != expected_spent {
+    if expected_spent.len() != spent.len()
+        || !spent
+            .iter()
+            .all(|(outpoint, _)| expected_spent.contains(outpoint))
+    {
         return None;
     }
     Some(DecodedBlockDisconnect {
@@ -1220,7 +1083,7 @@ impl UtxoSet {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn coin_out_num(
         &self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -1312,12 +1175,7 @@ impl UtxoSet {
     }
 
     #[cfg(any(test, fuzzing))]
-    fn nursery_live_coins(
-        &self,
-    ) -> Vec<(
-        crate::transaction::NonNullOutPoint,
-        crate::utxo_forest::ForestCoin,
-    )> {
+    fn nursery_live_coins(&self) -> crate::undo::UndoCoins {
         self.nursery()
             .sorted_entries()
             .into_iter()
@@ -1532,7 +1390,7 @@ impl UtxoSet {
         );
         let height_u32 = std::num::NonZeroU32::try_from(height)
             .ok()
-            .filter(|h| h.get() <= COIN_HEIGHT_MAX)
+            .filter(|h| h.get() <= crate::undo::COIN_HEIGHT_MAX)
             .ok_or_else(|| {
                 let io = std::io::Error::from(std::io::ErrorKind::InvalidInput);
                 ConnectError::Storage(crate::storage::StorageError::from_io(
@@ -1618,7 +1476,7 @@ impl UtxoSet {
             .map(|transaction| transaction.inputs_count().get())
             .sum();
         assert!(inputs_count <= crate::transaction::TX_INPUTS_COUNT_MAX);
-        let mut overlay = Overlay::with_capacity(base, outputs_count + inputs_count);
+        let mut overlay = Overlay::with_capacity(base, outputs_count, inputs_count);
         overlay.add_coinbase(
             coinbase_txid,
             coinbase.outputs(),
@@ -1716,8 +1574,8 @@ impl UtxoSet {
             out_count,
             next_out_num,
             outputs_count,
-            inputs_count,
-            changes: overlay.into_changes(),
+            spent: overlay.spent,
+            changes: overlay.changes,
         })
     }
 
@@ -1732,7 +1590,7 @@ impl UtxoSet {
             out_count,
             next_out_num,
             outputs_count,
-            inputs_count,
+            spent,
             changes,
         } = prepared;
         let height = position.height();
@@ -1743,7 +1601,6 @@ impl UtxoSet {
         let coins_count_before = self.coins_count;
         let changes_len = changes.len();
         let mut created_pairs = Vec::with_capacity(changes_len.min(outputs_count));
-        let mut spent = Vec::with_capacity(changes_len.min(inputs_count));
         let mut overwritten = Vec::new();
         let mut overwritten_changes = Vec::new();
         for (outpoint, entry) in changes {
@@ -1751,9 +1608,7 @@ impl UtxoSet {
                 OverlayEntry::Added(coin) => {
                     created_pairs.push((outpoint, coin));
                 }
-                OverlayEntry::Spent(previous) => {
-                    spent.push((outpoint, previous));
-                }
+                OverlayEntry::Spent => {}
                 OverlayEntry::Overwritten {
                     previous,
                     replacement,
@@ -1775,10 +1630,9 @@ impl UtxoSet {
             assert!(overwritten.is_empty());
         }
         created_pairs.sort_unstable_by_key(|(outpoint, _)| *outpoint);
-        spent.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         overwritten_changes.sort_unstable_by_key(|change| change.outpoint);
-        let raw_undo = encode_undo_bytes(block_hash, &spent, &overwritten);
+        let raw_undo = crate::undo::encode_undo(block_hash, &spent, &overwritten);
 
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = created_pairs.len() as u64;
@@ -2069,7 +1923,7 @@ impl UtxoSet {
         let Some(undo) = undo.last() else {
             panic!("cannot encode undo at genesis");
         };
-        encode_undo_bytes(undo.block_hash, &undo.spent, &undo.overwritten)
+        crate::undo::encode_undo(undo.block_hash, &undo.spent, &undo.overwritten)
     }
 
     pub(crate) fn disconnect_tip(&mut self, expected: DisconnectTip) {
@@ -2283,13 +2137,13 @@ struct PreparedBlock {
     out_count: std::num::NonZeroU32,
     next_out_num: u64,
     outputs_count: usize,
-    inputs_count: usize,
+    spent: crate::undo::UndoCoins,
     changes: std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
 }
 
 enum OverlayEntry {
     Added(crate::utxo_forest::ForestCoin),
-    Spent(crate::utxo_forest::ForestCoin),
+    Spent,
     Overwritten {
         previous: crate::utxo_forest::ForestCoin,
         replacement: crate::utxo_forest::ForestCoin,
@@ -2298,20 +2152,23 @@ enum OverlayEntry {
 
 struct Overlay<'a> {
     base: OverlayBase<'a>,
+    spent: crate::undo::UndoCoins,
     changes: std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry>,
 }
 
 impl<'a> Overlay<'a> {
-    fn with_capacity(base: OverlayBase<'a>, capacity: usize) -> Overlay<'a> {
-        assert!(capacity > 0);
-        assert!(
-            capacity
-                <= crate::transaction::TX_OUTPUTS_COUNT_MAX
-                    + crate::transaction::TX_INPUTS_COUNT_MAX
-        );
+    fn with_capacity(
+        base: OverlayBase<'a>,
+        outputs_count: usize,
+        inputs_count: usize,
+    ) -> Overlay<'a> {
+        assert!(outputs_count > 0);
+        assert!(outputs_count <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
+        assert!(inputs_count <= crate::transaction::TX_INPUTS_COUNT_MAX);
         Overlay {
             base,
-            changes: std::collections::HashMap::with_capacity(capacity),
+            spent: Vec::with_capacity(inputs_count),
+            changes: std::collections::HashMap::with_capacity(outputs_count + inputs_count),
         }
     }
 
@@ -2326,7 +2183,7 @@ impl<'a> Overlay<'a> {
                     replacement: coin, ..
                 },
             ) => Some(coin),
-            Some(OverlayEntry::Spent(_)) => None,
+            Some(OverlayEntry::Spent) => None,
             None => self.base.get(outpoint),
         }
     }
@@ -2340,7 +2197,8 @@ impl<'a> Overlay<'a> {
                 let previous = self.base.get(outpoint);
                 assert!(previous.is_some());
                 if let Some(coin) = previous {
-                    entry.insert(OverlayEntry::Spent(coin.clone()));
+                    entry.insert(OverlayEntry::Spent);
+                    self.spent.push((outpoint, coin.clone()));
                 }
             }
         }
@@ -2405,12 +2263,6 @@ impl<'a> Overlay<'a> {
             assert!(previous.is_none());
         }
         Ok(())
-    }
-
-    fn into_changes(
-        self,
-    ) -> std::collections::HashMap<crate::transaction::NonNullOutPoint, OverlayEntry> {
-        self.changes
     }
 }
 
@@ -3385,10 +3237,25 @@ pub(crate) mod fuzz {
                     }
                     assert_eq!(hinted_out_nums, seen_out_nums);
                     let encoded_undo = utxo.encode_tip_undo();
-                    assert_eq!(
-                        &encoded_undo[..4],
-                        &super::UNDO_FORMAT_VERSION.to_le_bytes()
+                    let decoded = super::decode_block_disconnect(&checked_block, &encoded_undo)
+                        .expect("the tip undo decodes");
+                    assert!(
+                        decoded
+                            .spent
+                            .iter()
+                            .all(|&(outpoint, ref coin)| before.coin_out_num(outpoint)
+                                == Some(coin.out_num()))
                     );
+                    let undo_v2 = crate::undo::test_support::encode_undo_v2(
+                        header.hash(),
+                        &decoded.spent,
+                        &decoded.overwritten,
+                    );
+                    let decoded_v2 = super::decode_block_disconnect(&checked_block, &undo_v2)
+                        .expect("the same undo decodes in format 2");
+                    assert_eq!(decoded_v2.created, decoded.created);
+                    assert_eq!(decoded_v2.spent, decoded.spent);
+                    assert_eq!(decoded_v2.overwritten, decoded.overwritten);
                     let mut roundtrip = utxo.clone();
                     roundtrip.disconnect_tip(super::DisconnectTip {
                         block_hash: header.hash(),
@@ -6199,9 +6066,9 @@ mod tests {
                 ],
             ),
             vec![
+                spend(out_c, 150, 150),
                 spend(out_a, 40, 60),
                 spend(out_b, 80, 120),
-                spend(out_c, 150, 150),
             ],
         );
 
@@ -6212,7 +6079,13 @@ mod tests {
         };
         let undo = undo.last().unwrap();
         assert!(undo.created.is_sorted_by(|a, b| a < b));
-        assert!(undo.spent.is_sorted_by(|a, b| a.0 < b.0));
+        assert_eq!(
+            undo.spent
+                .iter()
+                .map(|(outpoint, _)| outpoint.outpoint())
+                .collect::<Vec<_>>(),
+            [out_c, out_a, out_b]
+        );
         for _ in 0..8 {
             let mut other = utxo_at(regtest, 1, genesis.hash(), seed_coins.clone());
             other.connect_block(&block, |_| prev_mtp).unwrap();
@@ -6229,49 +6102,28 @@ mod tests {
         Vec<u8>,
     );
 
-    fn decode_undo_coins(input: &mut &[u8]) -> Vec<DecodedUndoCoin> {
-        let count = crate::serialize::read_compact_size(input).unwrap();
-        let mut coins = Vec::with_capacity(count);
-        for _ in 0..count {
-            let raw_outpoint = crate::transaction::OutPoint::decode(input).unwrap();
-            let outpoint = crate::transaction::NonNullOutPoint::new(raw_outpoint).unwrap();
-            let height = u32::decode(input).unwrap();
-            let is_coinbase = match u8::decode(input).unwrap() {
-                0 => false,
-                1 => true,
-                other => panic!("unexpected coinbase flag {other}"),
-            };
-            let out_num_bytes: [u8; crate::utxo_forest::OUT_NUM_BYTES] =
-                Decode::decode(input).unwrap();
-            let out_num = crate::utxo_forest::OutNum::from_le_bytes(out_num_bytes);
-            let output = crate::transaction::TxOut::decode(input).unwrap();
-            coins.push((
-                outpoint,
-                height,
-                is_coinbase,
-                out_num,
-                output.value,
-                output.script_pubkey,
-            ));
-        }
-        coins
-    }
-
-    fn decode_undo_bytes(
-        bytes: &[u8],
-    ) -> (
-        u32,
-        bitcoin_hashes::sha256d::Hash,
-        Vec<DecodedUndoCoin>,
-        Vec<DecodedUndoCoin>,
-    ) {
-        let mut input = bytes;
-        let version = u32::decode(&mut input).unwrap();
-        let block_hash = bitcoin_hashes::sha256d::Hash::decode(&mut input).unwrap();
-        let spent = decode_undo_coins(&mut input);
-        let overwritten = decode_undo_coins(&mut input);
-        assert!(input.is_empty());
-        (version, block_hash, spent, overwritten)
+    fn decode_tip_undo(
+        block: &crate::block::CheckedBlock,
+        raw_undo: &[u8],
+    ) -> (Vec<DecodedUndoCoin>, Vec<DecodedUndoCoin>) {
+        let spends = crate::undo::BlockSpends::from_checked(block).unwrap();
+        let decoded = crate::undo::decode_undo(&spends, raw_undo).unwrap();
+        let fields = |coins: crate::undo::UndoCoins| {
+            coins
+                .into_iter()
+                .map(|(outpoint, coin)| {
+                    (
+                        outpoint,
+                        coin.height().get(),
+                        coin.is_coinbase(),
+                        coin.out_num(),
+                        coin.value().satoshis(),
+                        coin.script_pubkey().as_slice().to_vec(),
+                    )
+                })
+                .collect()
+        };
+        (fields(decoded.spent), fields(decoded.overwritten))
     }
 
     #[test]
@@ -6326,9 +6178,7 @@ mod tests {
             utxo.coin_out_num(cb1_v2),
             Some(crate::utxo_forest::OutNum::new(2).unwrap())
         );
-        let (ver1, hash1, spent1, over1) = decode_undo_bytes(&utxo.encode_tip_undo());
-        assert_eq!(ver1, super::UNDO_FORMAT_VERSION);
-        assert_eq!(hash1, h1);
+        let (spent1, over1) = decode_tip_undo(&b1, &utxo.encode_tip_undo());
         assert!(spent1.is_empty());
         assert!(over1.is_empty());
 
@@ -6525,25 +6375,15 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(110).unwrap())
         );
 
-        let (ver102, hash102, spent102, over102) = decode_undo_bytes(&utxo.encode_tip_undo());
-        assert_eq!(ver102, super::UNDO_FORMAT_VERSION);
-        assert_eq!(hash102, h102);
+        let (spent102, over102) = decode_tip_undo(&b102, &utxo.encode_tip_undo());
         assert!(over102.is_empty());
-        let mut expected_spent = vec![
+        let expected_spent = vec![
             (
                 cb1_v0,
                 1u32,
                 true,
                 crate::utxo_forest::OutNum::new(0).unwrap(),
                 5_000_000_000i64,
-                vec![0x51],
-            ),
-            (
-                cb1_v2,
-                1u32,
-                true,
-                crate::utxo_forest::OutNum::new(2).unwrap(),
-                0i64,
                 vec![0x51],
             ),
             (
@@ -6554,8 +6394,15 @@ mod tests {
                 2_000_000_000i64,
                 vec![0x51],
             ),
+            (
+                cb1_v2,
+                1u32,
+                true,
+                crate::utxo_forest::OutNum::new(2).unwrap(),
+                0i64,
+                vec![0x51],
+            ),
         ];
-        expected_spent.sort_unstable_by_key(|entry| entry.0);
         assert_eq!(spent102, expected_spent);
 
         utxo.disconnect_tip(super::DisconnectTip {
@@ -6605,7 +6452,6 @@ mod tests {
         let cb102_alt_txid = cb102_alt.txid();
         let b102_alt =
             build_checked_block(regtest, 102, prev_hash, prev_mtp, cb102_alt, vec![reorg_tx]);
-        let h102_alt = b102_alt.header().hash();
         utxo.connect_block(&b102_alt, |_| prev_mtp).unwrap();
 
         assert_eq!(utxo.next_out_num(), 106);
@@ -6635,9 +6481,7 @@ mod tests {
             })),
             Some(crate::utxo_forest::OutNum::new(105).unwrap())
         );
-        let (ver_alt, hash_alt, spent_alt, over_alt) = decode_undo_bytes(&utxo.encode_tip_undo());
-        assert_eq!(ver_alt, super::UNDO_FORMAT_VERSION);
-        assert_eq!(hash_alt, h102_alt);
+        let (spent_alt, over_alt) = decode_tip_undo(&b102_alt, &utxo.encode_tip_undo());
         assert!(over_alt.is_empty());
         assert_eq!(
             spent_alt,
@@ -6719,8 +6563,7 @@ mod tests {
         let tip_undo = utxo.encode_tip_undo();
         let decoded_bip30 = super::decode_block_disconnect(&checked_91842, &tip_undo).unwrap();
         assert!(decoded_bip30.spent.is_empty());
-        assert_eq!(decoded_bip30.overwritten.len(), 1);
-        assert_eq!(decoded_bip30.overwritten[0].0, cb_key);
+        assert_eq!(decoded_bip30.overwritten, [(cb_key, seed_coin)]);
 
         let wrong_height_pos = crate::chain::BlockPosition::new(
             mainnet,
@@ -6747,23 +6590,14 @@ mod tests {
             true,
             old_out_num,
         );
-        let same_height_undo = super::encode_undo_bytes(
+        let same_height_undo = crate::undo::encode_undo(
             block_91842.header.hash(),
             &[],
             &[(cb_key, same_height_coin)],
         );
         assert!(super::decode_block_disconnect(&checked_91842, &same_height_undo).is_none());
 
-        let dup_overwritten_undo = super::encode_undo_bytes(
-            block_91842.header.hash(),
-            &[],
-            &[(cb_key, seed_coin.clone()), (cb_key, seed_coin)],
-        );
-        assert!(super::decode_block_disconnect(&checked_91842, &dup_overwritten_undo).is_none());
-
-        let (version, hash, spent, overwritten) = decode_undo_bytes(&tip_undo);
-        assert_eq!(version, super::UNDO_FORMAT_VERSION);
-        assert_eq!(hash, block_91842.header.hash());
+        let (spent, overwritten) = decode_tip_undo(&checked_91842, &tip_undo);
         assert!(spent.is_empty());
         assert_eq!(
             overwritten,
@@ -7414,76 +7248,12 @@ mod tests {
         assert_eq!(decoded_reg.spent.len(), 1);
         assert!(!decoded_reg.spent[0].1.is_coinbase());
 
-        let mut single_coin_bytes = Vec::new();
-        crate::serialize::Encode::encode(&seed_op, &mut single_coin_bytes);
-        crate::serialize::Encode::encode(&0x7fff_ffff_u32, &mut single_coin_bytes);
-        crate::serialize::Encode::encode(&0u8, &mut single_coin_bytes);
-        crate::serialize::Encode::encode(
-            &crate::utxo_forest::OutNum::new(0).unwrap().to_le_bytes(),
-            &mut single_coin_bytes,
+        let not_a_repeat = crate::undo::encode_undo(
+            b102.position().hash(),
+            &decoded_102.spent,
+            &decoded_102.spent,
         );
-        crate::serialize::Encode::encode(&1i64, &mut single_coin_bytes);
-        crate::serialize::write_compact_size(&mut single_coin_bytes, 0);
-
-        let mut max_height_bytes = Vec::new();
-        crate::serialize::write_compact_size(&mut max_height_bytes, 1);
-        max_height_bytes.extend_from_slice(&single_coin_bytes);
-        let mut slice = max_height_bytes.as_slice();
-        let decoded_max_height = super::decode_undo_coins(&mut slice).unwrap();
-        assert_eq!(decoded_max_height.len(), 1);
-        assert_eq!(decoded_max_height[0].1.height().get(), 0x7fff_ffff);
-
-        for invalid_height in [0x8000_0000_u32, 0x8000_0001_u32] {
-            let mut bad_height_bytes = Vec::new();
-            crate::serialize::write_compact_size(&mut bad_height_bytes, 1);
-            crate::serialize::Encode::encode(&seed_op, &mut bad_height_bytes);
-            crate::serialize::Encode::encode(&invalid_height, &mut bad_height_bytes);
-            crate::serialize::Encode::encode(&0u8, &mut bad_height_bytes);
-            crate::serialize::Encode::encode(
-                &crate::utxo_forest::OutNum::new(0).unwrap().to_le_bytes(),
-                &mut bad_height_bytes,
-            );
-            crate::serialize::Encode::encode(&1i64, &mut bad_height_bytes);
-            crate::serialize::write_compact_size(&mut bad_height_bytes, 0);
-            let mut bad_slice = bad_height_bytes.as_slice();
-            assert!(super::decode_undo_coins(&mut bad_slice).is_none());
-        }
-
-        let max_count = crate::transaction::TX_OUTPUTS_COUNT_MAX;
-        let mut exact_max_coins = Vec::with_capacity(9 + max_count * single_coin_bytes.len());
-        crate::serialize::write_compact_size(&mut exact_max_coins, max_count);
-        let coins_start = exact_max_coins.len();
-        for _ in 0..max_count {
-            exact_max_coins.extend_from_slice(&single_coin_bytes);
-        }
-        let mut exact_slice = exact_max_coins.as_slice();
-        assert_eq!(
-            super::decode_undo_coins(&mut exact_slice).unwrap().len(),
-            max_count
-        );
-
-        let mut over_max_coins = Vec::with_capacity(9 + (max_count + 1) * single_coin_bytes.len());
-        crate::serialize::write_compact_size(&mut over_max_coins, max_count + 1);
-        over_max_coins.extend_from_slice(&exact_max_coins[coins_start..]);
-        over_max_coins.extend_from_slice(&single_coin_bytes);
-        let mut over_slice = over_max_coins.as_slice();
-        assert!(super::decode_undo_coins(&mut over_slice).is_none());
-
-        let mut over_max_undo = super::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
-        over_max_undo.extend_from_slice(b102.position().hash().as_byte_array());
-        crate::serialize::write_compact_size(
-            &mut over_max_undo,
-            crate::transaction::TX_OUTPUTS_COUNT_MAX + 1,
-        );
-        assert!(super::decode_block_disconnect(&b102, &over_max_undo).is_none());
-
-        let mut exact_max_undo = super::UNDO_FORMAT_VERSION.to_le_bytes().to_vec();
-        exact_max_undo.extend_from_slice(b102.position().hash().as_byte_array());
-        crate::serialize::write_compact_size(
-            &mut exact_max_undo,
-            crate::transaction::TX_OUTPUTS_COUNT_MAX,
-        );
-        assert!(super::decode_block_disconnect(&b102, &exact_max_undo).is_none());
+        assert!(super::decode_block_disconnect(&b102, &not_a_repeat).is_none());
 
         let mut forest_storage = crate::storage::test_support::SharedSimStorage::new(
             crate::storage::test_support::SimDisk::new(),

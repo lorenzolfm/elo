@@ -18,6 +18,7 @@ pub mod chain;
 mod chain_owner;
 pub mod chainparams;
 mod cluster_linearize;
+mod coin_compression;
 pub mod config;
 mod fee_estimator;
 mod grid;
@@ -66,6 +67,7 @@ mod transport;
 mod tx_relay;
 mod txgraph;
 mod txindex;
+mod undo;
 #[cfg(any(test, fuzzing))]
 mod utreexo;
 #[cfg(any(test, fuzzing))]

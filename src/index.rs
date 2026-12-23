@@ -91,7 +91,7 @@ pub(crate) enum IndexErrorKind {
     },
     CorruptUndo {
         height: usize,
-        error: crate::blockfilter::UndoError,
+        error: crate::undo::UndoError,
     },
     CorruptFilterMeta {
         height: usize,
@@ -767,14 +767,19 @@ impl IndexBackend for BlockFilterBackend {
         block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let filter =
-            crate::blockfilter::BasicFilter::from_block_and_undo(block.decoded(), block.undo())
-                .map_err(|error| {
-                    IndexError::new(IndexErrorKind::CorruptUndo {
-                        height: block.height.get(),
-                        error,
-                    })
-                })?;
+        let block_height = std::num::NonZeroU32::try_from(block.height)
+            .expect("a stored block height fits in u32");
+        let filter = crate::blockfilter::BasicFilter::from_block_and_undo(
+            block_height,
+            block.decoded(),
+            block.undo(),
+        )
+        .map_err(|error| {
+            IndexError::new(IndexErrorKind::CorruptUndo {
+                height: block.height.get(),
+                error,
+            })
+        })?;
         assert_eq!(filter.block_hash(), block.block_hash);
         Ok(crate::storage::PendingFilter::new(filter, prev_state))
     }
@@ -2929,6 +2934,216 @@ mod tests {
         assert!(!decoded103.match_script(&[0x56]));
     }
 
+    #[test]
+    fn format_2_undo_under_format_3_undo_reads_indexes_and_reorgs_like_format_3_only() {
+        const FORMAT_2_BLOCKS: usize = 103;
+
+        let network = crate::chainparams::Network::Regtest;
+        let output = |value: i64, script: &[u8]| crate::transaction::TxOut {
+            value,
+            script_pubkey: script.to_vec(),
+        };
+        let spend = |previous: &[(bitcoin_hashes::sha256d::Hash, u32)],
+                     outputs: Vec<crate::transaction::TxOut>| {
+            crate::transaction::Transaction::new(
+                1,
+                previous
+                    .iter()
+                    .map(|&(txid, vout)| crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint { txid, vout },
+                        script_sig: Vec::new(),
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    })
+                    .collect(),
+                outputs,
+                0,
+            )
+            .unwrap()
+        };
+        let mut blocks: Vec<crate::block::Block> = Vec::new();
+        let mut coinbases = Vec::new();
+        let extend = |blocks: &mut Vec<crate::block::Block>,
+                      tag: u32,
+                      rest: Vec<crate::transaction::Transaction>| {
+            let height = blocks.len() + 1;
+            let prev = blocks
+                .last()
+                .map_or_else(|| network.genesis(), |block| block.header);
+            let coinbase = make_coinbase(height, tag, vec![output(5_000_000_000, &[0x51])]);
+            let txid = coinbase.txid();
+            blocks.push(mine_block(prev, coinbase, rest));
+            txid
+        };
+        for _ in 1..=101 {
+            coinbases.push(extend(&mut blocks, 0, Vec::new()));
+        }
+        let split = spend(
+            &[(coinbases[1], 0), (coinbases[0], 0)],
+            vec![
+                output(4_000_000_000, &[0x52]),
+                output(5_999_000_000, &[0x53, 0x54]),
+            ],
+        );
+        let split_txid = split.txid();
+        let same_block = spend(&[(split_txid, 0)], vec![output(3_999_000_000, &[0x55])]);
+        let same_block_txid = same_block.txid();
+        extend(&mut blocks, 0, vec![split, same_block]);
+        extend(&mut blocks, 0, Vec::new());
+        assert_eq!(blocks.len(), FORMAT_2_BLOCKS);
+        let across = spend(
+            &[(same_block_txid, 0), (coinbases[2], 0), (split_txid, 1)],
+            vec![output(14_990_000_000, &[0x56]), output(1_000_000, &[0x57])],
+        );
+        let across_txid = across.txid();
+        let after = spend(&[(across_txid, 1)], vec![output(900_000, &[0x58])]);
+        extend(&mut blocks, 0, vec![across, after]);
+        let last = spend(&[(across_txid, 0)], vec![output(14_000_000_000, &[0x51])]);
+        extend(&mut blocks, 0, vec![last]);
+
+        let mut branch = blocks[..101].to_vec();
+        let branch_spend = spend(&[(coinbases[0], 0)], vec![output(4_000_000_000, &[0x59])]);
+        extend(&mut branch, 7, vec![branch_spend]);
+        for _ in 103..=106 {
+            extend(&mut branch, 7, Vec::new());
+        }
+
+        let index_filters = |chain: &crate::chain::Chain| {
+            let mut consumer = chain.with_store(super::BlockFilterConsumer::open).unwrap();
+            for _ in 0..8 {
+                if super::step_consumer(chain, &mut consumer, 64).unwrap()
+                    == super::StepOutcome::Idle
+                {
+                    return;
+                }
+            }
+            panic!("the filter index does not reach the tip");
+        };
+        let assert_same = |chain: &crate::chain::Chain,
+                           reference: &crate::chain::Chain,
+                           blocks: &[crate::block::Block]| {
+            assert_eq!(chain.connected_height(), blocks.len());
+            assert_eq!(chain.utxo_stats().unwrap(), reference.utxo_stats().unwrap());
+            assert_eq!(chain.filter_height(), Some(blocks.len()));
+            for (height, block) in (1..).zip(blocks) {
+                let plan = |chain: &crate::chain::Chain| {
+                    chain.block_read_plan(block.header.hash()).unwrap()
+                };
+                let (plan, reference_plan) = (plan(chain), plan(reference));
+                let stored = plan.read_raw_and_spent(u32::MAX).unwrap().unwrap();
+                assert_eq!(
+                    stored,
+                    reference_plan
+                        .read_raw_and_spent(u32::MAX)
+                        .unwrap()
+                        .unwrap()
+                );
+                for details in [
+                    crate::rpc::block_details::TransactionDetails::Fee,
+                    crate::rpc::block_details::TransactionDetails::FeeAndPrevouts,
+                ] {
+                    let json = |plan: &crate::chain::BlockReadPlan| {
+                        crate::rpc::block_details::BlockWithSpent::read(plan, network)
+                            .unwrap()
+                            .unwrap()
+                            .into_json(details)
+                            .unwrap()
+                    };
+                    let block_json = json(&plan);
+                    assert_eq!(block_json, json(&reference_plan));
+                    assert_eq!(
+                        block_json.contains("\"fee\""),
+                        !block.transactions.as_ref().unwrap().rest.is_empty()
+                    );
+                }
+                assert_eq!(
+                    chain.read_block_filter(height).unwrap().unwrap(),
+                    reference.read_block_filter(height).unwrap().unwrap()
+                );
+            }
+        };
+        let reorg = |chain: &mut crate::chain::Chain| {
+            let headers: Vec<_> = branch[101..].iter().map(|block| block.header).collect();
+            let extended = chain
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&headers),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .unwrap();
+            assert_eq!(
+                extended,
+                Some(crate::chain::Extended::Reorged {
+                    full: false,
+                    fork_height: 101,
+                })
+            );
+            let checked: Vec<_> = (102..)
+                .zip(&branch[101..])
+                .map(|(height, block)| checked_block(chain, height, block))
+                .collect();
+            let (first, rest) = checked.split_first().unwrap();
+            chain
+                .connect_blocks(first, &rest.iter().collect::<Vec<_>>())
+                .unwrap();
+        };
+        let new_disk = crate::storage::test_support::SimDisk::new;
+
+        let (mut reference, _) = open_sim_chain(new_disk());
+        connect_blocks_on_chain(&mut reference, 1, &blocks);
+        index_filters(&reference);
+
+        let (mut old_chain, old_storage) = open_sim_chain(new_disk());
+        connect_blocks_on_chain(&mut old_chain, 1, &blocks[..FORMAT_2_BLOCKS]);
+        old_chain.flush().unwrap();
+        drop(old_chain);
+        let mut old_disk = old_storage.disk().reboot();
+        crate::storage::test_support::rewrite_sim_disk_undo_to_v2(&mut old_disk, network);
+        crate::storage::test_support::downgrade_sim_disk_to_v5(&mut old_disk, network);
+        let undo_versions = |disk: &crate::storage::test_support::SimDisk| -> Vec<u8> {
+            disk.durable_bytes(crate::storage::FileId::UndoSegment(0))
+                .chunks(crate::storage::SECTOR_SIZE)
+                .map(|record| record[0])
+                .collect()
+        };
+        let old_undo = old_disk
+            .durable_bytes(crate::storage::FileId::UndoSegment(0))
+            .to_vec();
+        assert_eq!(undo_versions(&old_disk), [2; FORMAT_2_BLOCKS]);
+
+        let (mut chain, storage) = open_sim_chain(old_disk);
+        assert_eq!(chain.connected_height(), FORMAT_2_BLOCKS);
+        connect_blocks_on_chain(&mut chain, FORMAT_2_BLOCKS + 1, &blocks[FORMAT_2_BLOCKS..]);
+        index_filters(&chain);
+        assert_same(&chain, &reference, &blocks);
+        chain.flush().unwrap();
+        drop(chain);
+
+        let disk = storage.disk().reboot();
+        assert_eq!(
+            undo_versions(&disk),
+            [[2; FORMAT_2_BLOCKS].as_slice(), &[3, 3]].concat()
+        );
+        assert!(
+            disk.durable_bytes(crate::storage::FileId::UndoSegment(0))
+                .starts_with(&old_undo)
+        );
+        let (mut restarted, _) = open_sim_chain(disk);
+        assert_same(&restarted, &reference, &blocks);
+
+        reorg(&mut restarted);
+        reorg(&mut reference);
+        index_filters(&restarted);
+        index_filters(&reference);
+        assert_same(&restarted, &reference, &branch);
+        let (mut branch_only, _) = open_sim_chain(new_disk());
+        connect_blocks_on_chain(&mut branch_only, 1, &branch);
+        assert_eq!(
+            restarted.utxo_stats().unwrap(),
+            branch_only.utxo_stats().unwrap()
+        );
+    }
+
     async fn connect_blocks_on_handle(
         handle: &crate::chain::ChainHandle,
         start_height: usize,
@@ -2989,7 +3204,7 @@ mod tests {
             super::IndexErrorKind::CorruptBlock { height: 1 },
             super::IndexErrorKind::CorruptUndo {
                 height: 2,
-                error: crate::blockfilter::UndoError::BlockHashMismatch,
+                error: crate::undo::UndoError::BlockHashMismatch,
             },
             super::IndexErrorKind::CorruptFilterMeta { height: 3 },
             super::IndexErrorKind::CorruptFilter { height: 4 },
@@ -3131,7 +3346,7 @@ mod tests {
                     work0.saturating_add(work1),
                 )
                 .unwrap();
-            let raw_undo = vec![0u8; crate::utxo::UNDO_RAW_SIZE_MIN as usize];
+            let raw_undo = vec![0u8; crate::undo::UNDO_RAW_SIZE_MIN as usize];
             bad_store
                 .append_blocks(&[crate::storage::BlockRecord {
                     raw_block: &raw_block,

@@ -2002,7 +2002,8 @@ impl ChainInner {
         let loaded = match &opened {
             crate::storage::OpenedStore::Ready { loaded, .. }
             | crate::storage::OpenedStore::LegacyV3 { loaded, .. }
-            | crate::storage::OpenedStore::LegacyV4 { loaded, .. } => loaded,
+            | crate::storage::OpenedStore::LegacyV4 { loaded, .. }
+            | crate::storage::OpenedStore::LegacyV5 { loaded, .. } => loaded,
         };
         let mut chain = ChainInner::from_id_with_nursery_bytes_and_tracking(
             ChainId::next(),
@@ -2090,6 +2091,31 @@ impl ChainInner {
             }
         };
 
+        let mut restore_ready_store =
+            |chain: &mut ChainInner,
+             mut store: crate::storage::HeaderStore,
+             loaded: &crate::storage::LoadedHeaders|
+             -> Result<crate::storage::HeaderStore, crate::storage::OpenError> {
+                let stored_blocks = store.blocks_height();
+                assert!(stored_blocks <= chain.below_tip.len());
+                let forest = open_forest_from_checkpoint(
+                    store.storage(),
+                    store.utxo_checkpoint(),
+                    stored_blocks,
+                )?;
+                restore_ready_utxo_state(
+                    chain,
+                    &mut store,
+                    loaded,
+                    forest,
+                    network,
+                    track_spent_bitset,
+                    &mut work_cache,
+                    forest_open_error,
+                )?;
+                Ok(store)
+            };
+
         let store = match opened {
             crate::storage::OpenedStore::Ready {
                 store,
@@ -2105,25 +2131,30 @@ impl ChainInner {
                     })
                     .map_err(OpenProgressError::Progress)?;
                 }
-                let mut store = *store;
-                let stored_blocks = store.blocks_height();
-                assert!(stored_blocks <= chain.below_tip.len());
-                let forest = open_forest_from_checkpoint(
-                    store.storage(),
-                    store.utxo_checkpoint(),
-                    stored_blocks,
-                )?;
-                restore_ready_utxo_state(
-                    &mut chain,
-                    &mut store,
-                    &loaded,
-                    forest,
-                    network,
-                    track_spent_bitset,
-                    &mut work_cache,
-                    forest_open_error,
-                )?;
-                store
+                restore_ready_store(&mut chain, *store, &loaded)?
+            }
+            crate::storage::OpenedStore::LegacyV5 {
+                store: legacy,
+                loaded,
+            } => {
+                let header_height = chain.below_tip.len();
+                let stored_blocks = legacy.blocks_height();
+                on_migration(crate::storage::MigrationEvent::Start {
+                    from: crate::storage::LEGACY_V5_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: header_height,
+                    blocks: stored_blocks,
+                })
+                .map_err(OpenProgressError::Progress)?;
+                let migrated = legacy.finish_migration()?;
+                on_migration(crate::storage::MigrationEvent::Done {
+                    from: crate::storage::LEGACY_V5_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: header_height,
+                    blocks: stored_blocks,
+                })
+                .map_err(OpenProgressError::Progress)?;
+                restore_ready_store(&mut chain, migrated, &loaded)?
             }
             crate::storage::OpenedStore::LegacyV4 {
                 store: legacy,
@@ -2286,7 +2317,16 @@ impl ChainInner {
                                 ));
                             }
                         };
-                        if outcome.raw_undo != stored_undo {
+                        let same_undo = crate::undo::BlockSpends::from_checked(&checked)
+                            .is_some_and(|spends| {
+                                crate::undo::decode_undo(&spends, &stored_undo).is_ok_and(
+                                    |stored| {
+                                        crate::undo::decode_undo(&spends, &outcome.raw_undo)
+                                            == Ok(stored)
+                                    },
+                                )
+                            });
+                        if !same_undo {
                             return Err(OpenProgressError::Open(
                                 crate::storage::OpenError::Corrupt(
                                     crate::storage::CorruptReason::BlockData,
@@ -5445,7 +5485,7 @@ impl BlockReadPlan {
     pub(crate) fn read_raw_and_spent(
         &self,
         undo_len_max: u32,
-    ) -> Result<Option<(Vec<u8>, crate::utxo::UndoCoins)>, ReadStoredBlockError> {
+    ) -> Result<Option<(Vec<u8>, crate::undo::UndoCoins)>, ReadStoredBlockError> {
         let BlockReadSource::Stored(plan) = &self.source else {
             return Ok(Some((self.read_raw()?, Vec::new())));
         };
@@ -5456,9 +5496,24 @@ impl BlockReadPlan {
             return Ok(None);
         };
         self.check_header(&stored.block)?;
-        let undo = crate::utxo::decode_undo(self.info.hash, &stored.undo)
+        let undo = self
+            .decode_undo(&stored)
             .ok_or(ReadStoredBlockError::ReadFailed)?;
         Ok(Some((stored.block, undo.spent)))
+    }
+
+    fn decode_undo(
+        &self,
+        stored: &crate::storage::RawBlockWithUndo,
+    ) -> Option<crate::undo::DecodedUndo> {
+        let mut input = stored.block.as_slice();
+        let block = <crate::block::Block as crate::serialize::Decode>::decode(&mut input).ok()?;
+        if !input.is_empty() {
+            return None;
+        }
+        let height = std::num::NonZeroU32::new(u32::try_from(self.info.height).ok()?)?;
+        let spends = crate::undo::BlockSpends::from_block(height, &block).ok()?;
+        crate::undo::decode_undo(&spends, &stored.undo).ok()
     }
 
     fn check_header(&self, raw: &[u8]) -> Result<(), ReadStoredBlockError> {
@@ -12007,6 +12062,7 @@ mod tests {
         drop(seed_chain);
 
         let mut v3_disk = seed_shared.disk().reboot();
+        crate::storage::test_support::rewrite_sim_disk_undo_to_v2(&mut v3_disk, network);
         crate::storage::test_support::downgrade_sim_disk_to_v3(&mut v3_disk, network);
 
         let small_budget = std::num::NonZeroUsize::new(2048).unwrap();
@@ -12611,6 +12667,96 @@ mod tests {
     }
 
     #[test]
+    fn migrate_v5_chain_keeps_blocks_and_reports_one_start_and_one_done() {
+        let network = crate::chainparams::Network::Regtest;
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = super::Chain::open_with_storage(
+            network,
+            Box::new(storage.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let block_1 = make_regtest_block(1, network.genesis(), 1, vec![0x51], Vec::new());
+        let block_2 = make_regtest_block(2, block_1.header, 2, vec![0x51], Vec::new());
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&[block_1.header, block_2.header]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let mut raw_block = Vec::new();
+        crate::serialize::Encode::encode(&block_1, &mut raw_block);
+        let position = chain.block_position(std::num::NonZeroUsize::MIN).unwrap();
+        let checked = crate::block::CheckedBlock::decode_raw(position, &raw_block).unwrap();
+        chain.connect_blocks(&checked, &[]).unwrap();
+        chain.flush().unwrap();
+        let expected_utxo_stats = chain.utxo_stats().unwrap();
+        drop(chain);
+
+        let mut v5_disk = storage.disk().reboot();
+        crate::storage::test_support::rewrite_sim_disk_undo_to_v2(&mut v5_disk, network);
+        crate::storage::test_support::downgrade_sim_disk_to_v5(&mut v5_disk, network);
+        let open = |storage: &crate::storage::test_support::SharedSimStorage,
+                    refused: Option<&crate::storage::MigrationEvent>| {
+            let mut events = Vec::new();
+            let opened = super::Chain::open_with_storage_work_min_nursery_and_progress(
+                network,
+                Box::new(storage.clone()),
+                crate::fixtures::CLOCK,
+                crate::pow::chain_work_min(network),
+                std::num::NonZeroUsize::new(2048).unwrap(),
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut |event| {
+                    let result = if refused == Some(&event) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    };
+                    events.push(event);
+                    result
+                },
+            );
+            (opened, events)
+        };
+        let start = crate::storage::MigrationEvent::Start {
+            from: crate::storage::LEGACY_V5_FORMAT_VERSION,
+            to: crate::storage::FORMAT_VERSION,
+            headers: 2,
+            blocks: 1,
+        };
+        let done = crate::storage::MigrationEvent::Done {
+            from: crate::storage::LEGACY_V5_FORMAT_VERSION,
+            to: crate::storage::FORMAT_VERSION,
+            headers: 2,
+            blocks: 1,
+        };
+
+        let storage = crate::storage::test_support::SharedSimStorage::new(v5_disk.clone());
+        let (stopped, _) = open(&storage, Some(&start));
+        assert_eq!(stopped.unwrap_err(), super::OpenProgressError::Progress(()));
+        let superblock = crate::storage::FileId::Superblock;
+        assert_eq!(
+            storage.disk().reboot().durable_bytes(superblock),
+            v5_disk.durable_bytes(superblock)
+        );
+
+        let (migrated, events) = open(&storage, None);
+        let migrated = migrated.unwrap();
+        assert_eq!(events, [start, done]);
+        assert_eq!(migrated.connected_height(), 1);
+        assert_eq!(migrated.tip().hash(), block_2.header.hash());
+        assert_eq!(migrated.utxo_stats().unwrap(), expected_utxo_stats);
+        drop(migrated);
+
+        let reopened = crate::storage::test_support::SharedSimStorage::new(storage.disk().reboot());
+        let (chain, events) = open(&reopened, None);
+        assert_eq!(chain.unwrap().connected_height(), 1);
+        assert!(events.is_empty());
+    }
+
+    #[test]
     fn migrate_v4_chain_keeps_utxos_survives_every_crash_and_continues_syncing() {
         let network = crate::chainparams::Network::Regtest;
         let genesis = network.genesis();
@@ -12781,6 +12927,7 @@ mod tests {
         drop(seed_chain);
 
         let mut v4_disk = seed_shared.disk().reboot();
+        crate::storage::test_support::rewrite_sim_disk_undo_to_v2(&mut v4_disk, network);
         crate::storage::test_support::downgrade_sim_disk_to_v4(&mut v4_disk, network);
         let v4_sb_before = v4_disk
             .durable_bytes(crate::storage::FileId::Superblock)
