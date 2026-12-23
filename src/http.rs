@@ -12,6 +12,8 @@ const SLOTS_MAX: usize = EXCHANGES_MAX + WAITS_MAX;
 
 const DRAIN_LENGTH: usize = 1024;
 
+const DRAIN_READS_MAX: usize = 64;
+
 pub(crate) const CONNECTION_REQUESTS_MAX: usize = 128;
 
 const LISTEN_BACKLOG: u32 = 4;
@@ -23,6 +25,7 @@ const HEAD_END: &[u8] = b"\r\n\r\n";
 const _: () = assert!(EXCHANGES_MAX > 0);
 const _: () = assert!(WAITS_MAX > 0);
 const _: () = assert!(DRAIN_LENGTH > 0);
+const _: () = assert!(DRAIN_READS_MAX > 0);
 const _: () = assert!(SLOTS_MAX - WAITS_MAX == EXCHANGES_MAX);
 const _: () = assert!(HEAD_LENGTH_MAX > HEAD_END.len());
 const _: () = assert!(CONNECTION_REQUESTS_MAX > 0);
@@ -195,6 +198,13 @@ enum Exchanged<'a> {
     Waits(Wait<'a>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReply {
+    Absent,
+    Pending { slot_index: usize },
+    Finished,
+}
+
 struct ActiveExchange<F> {
     sequence: u64,
     waits: std::rc::Rc<std::cell::Cell<bool>>,
@@ -242,8 +252,7 @@ pub(crate) async fn serve(
 fn poll_exchange<F, E>(
     index: usize,
     slot: &mut Option<ActiveExchange<F>>,
-    stop_slot: &mut Option<usize>,
-    stop_finished: &mut bool,
+    stop_reply: &mut StopReply,
     should_stop: &impl Fn() -> bool,
     failed: &impl Fn(Failure) -> Result<(), E>,
     context: &mut std::task::Context<'_>,
@@ -257,15 +266,15 @@ where
     let was_stopped = should_stop();
     let polled = active.future.as_mut().poll(context);
     if !was_stopped && should_stop() {
-        assert!(stop_slot.is_none());
-        *stop_slot = Some(index);
+        assert_eq!(*stop_reply, StopReply::Absent);
+        *stop_reply = StopReply::Pending { slot_index: index };
     }
     let std::task::Poll::Ready(exchanged) = polled else {
         return Ok(());
     };
     *slot = None;
-    if *stop_slot == Some(index) {
-        *stop_finished = true;
+    if *stop_reply == (StopReply::Pending { slot_index: index }) {
+        *stop_reply = StopReply::Finished;
     }
     match exchanged {
         Ok(()) => Ok(()),
@@ -333,19 +342,12 @@ pub(crate) async fn serve_until_async<'a, E>(
     let mut next_sequence: u64 = 0;
     let mut accept_wait = std::pin::pin!(tokio::time::sleep(std::time::Duration::ZERO));
     let mut accept_waits = false;
-    let mut stop_slot: Option<usize> = None;
-    let mut stop_finished = false;
+    let mut stop_reply = StopReply::Absent;
     std::future::poll_fn(|context| {
         for (index, slot) in exchanges.iter_mut().enumerate() {
-            if let Err(error) = poll_exchange(
-                index,
-                slot,
-                &mut stop_slot,
-                &mut stop_finished,
-                should_stop,
-                &failed,
-                context,
-            ) {
+            if let Err(error) =
+                poll_exchange(index, slot, &mut stop_reply, should_stop, &failed, context)
+            {
                 return std::task::Poll::Ready(Err(error));
             }
         }
@@ -409,8 +411,7 @@ pub(crate) async fn serve_until_async<'a, E>(
                         if let Err(error) = poll_exchange(
                             slot_index,
                             &mut exchanges[slot_index],
-                            &mut stop_slot,
-                            &mut stop_finished,
+                            &mut stop_reply,
                             should_stop,
                             &failed,
                             context,
@@ -439,8 +440,12 @@ pub(crate) async fn serve_until_async<'a, E>(
                 context.waker().wake_by_ref();
             }
         }
-        let is_idle = stop_slot.is_none() && should_stop() && exchanges.iter().all(Option::is_none);
-        if is_idle || (stop_finished && waits_count(&exchanges) == 0) {
+        let is_finished = match stop_reply {
+            StopReply::Absent => should_stop() && exchanges.iter().all(Option::is_none),
+            StopReply::Pending { .. } => false,
+            StopReply::Finished => waits_count(&exchanges) == 0,
+        };
+        if is_finished {
             return std::task::Poll::Ready(Ok(()));
         }
         std::task::Poll::Pending
@@ -530,8 +535,12 @@ async fn read_until_closed(
     stream: &mut (impl tokio::io::AsyncRead + Unpin),
 ) -> Result<(), std::io::Error> {
     let mut discarded = [0; DRAIN_LENGTH];
-    while stream.read(&mut discarded).await? > 0 {}
-    Ok(())
+    for _ in 0..DRAIN_READS_MAX {
+        if stream.read(&mut discarded).await? == 0 {
+            return Ok(());
+        }
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2133,6 +2142,17 @@ mod tests {
         let mut received = vec![0; 1024];
         let length = client.read(&mut received).await.unwrap();
         String::from(String::from_utf8_lossy(&received[..length]).trim_end())
+    }
+
+    #[test]
+    fn a_wait_discards_a_bounded_number_of_reads_from_its_client() {
+        block_on(async {
+            let below = vec![0; (super::DRAIN_READS_MAX - 1) * super::DRAIN_LENGTH];
+            assert!(super::read_until_closed(&mut &below[..]).await.is_ok());
+            let mut flood = tokio::io::repeat(0);
+            let error = super::read_until_closed(&mut flood).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        });
     }
 
     #[test]

@@ -560,7 +560,8 @@ in the best chain, while Bitcoin Core returns only while that block is the tip.
 
 At most 16 requests wait at a time, apart from the 8 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
-client closes its side of the connection. A wait method in a batch gets error `-32600`.
+client closes its side of the connection. It also closes the connection when the client keeps sending
+data during the wait. A wait method in a batch gets error `-32600`.
 
 ### Transactions
 
