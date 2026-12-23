@@ -43,12 +43,18 @@ const _: () = assert!(GENERATE_TRIES_DEFAULT <= GENERATE_TRIES_MAX);
 
 const GENERATE_TRANSACTIONS_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX - 1;
 
+const EXCHANGES_MAX: usize = 32;
+
+const LISTEN_BACKLOG: u32 = 32;
+
+const _: () = assert!(LISTEN_BACKLOG as usize == EXCHANGES_MAX);
+
 const BATCH_REQUESTS_MAX: usize = 64;
 
 const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
 
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX > 0);
-const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < crate::http::EXCHANGES_MAX);
+const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < EXCHANGES_MAX);
 
 const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -1438,7 +1444,7 @@ impl Server {
     pub fn listen(
         address: std::net::SocketAddr,
     ) -> Result<tokio::net::TcpListener, std::io::Error> {
-        crate::http::listen(address)
+        crate::http::listen_with_backlog(address, LISTEN_BACKLOG)
     }
 
     pub async fn serve<E>(
@@ -1449,6 +1455,8 @@ impl Server {
         let config = crate::http::Config {
             body_length_max: BODY_LENGTH_MAX,
             exchange_timeout: EXCHANGE_TIMEOUT,
+            exchanges_max: EXCHANGES_MAX,
+            overflow_policy: crate::http::OverflowPolicy::RejectBusy,
         };
         crate::http::serve_until_async(
             listener,
@@ -6293,16 +6301,24 @@ mod tests {
                     reset.set_zero_linger().unwrap();
                     drop(reset);
 
-                    let mut idle = Vec::new();
-                    for _ in 0..crate::http::EXCHANGES_MAX {
-                        idle.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                    let mut clients = Vec::new();
+                    for _ in 0..super::EXCHANGES_MAX {
+                        clients.push(tokio::net::TcpStream::connect(address).await.unwrap());
                     }
+                    let mut refused = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let mut response = String::new();
+                    refused.read_to_string(&mut response).await.unwrap();
+                    assert!(
+                        response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+                        "{response}"
+                    );
 
                     let body = r#"{"jsonrpc":"2.0","id":1,"method":"stop","params":[]}"#;
-                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let mut stream = clients.remove(0);
                     let request = format!(
                         "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                         {:x}\r\n{body}\r\n0\r\n\r\n",
                         body.len()
                     );
                     stream.write_all(request.as_bytes()).await.unwrap();
@@ -6310,7 +6326,7 @@ mod tests {
                     stream.read_to_string(&mut response).await.unwrap();
                     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
                     assert!(response.contains(super::STOP_RESULT), "{response}");
-                    drop(idle);
+                    drop(clients);
                 };
                 let mut serve = std::pin::pin!(serve);
                 let mut client = std::pin::pin!(client);
@@ -6336,10 +6352,12 @@ mod tests {
                 recorded.contains(&super::Failure::Io),
                 "expected Io failure in {recorded:?}"
             );
-            assert!(
-                recorded.contains(&super::Failure::Evicted),
-                "expected Evicted failure in {recorded:?}"
-            );
+            let busy_count = recorded
+                .iter()
+                .filter(|failure| **failure == super::Failure::Busy)
+                .count();
+            assert_eq!(busy_count, 1, "{recorded:?}");
+            assert!(!recorded.contains(&super::Failure::Evicted), "{recorded:?}");
         });
     }
 
