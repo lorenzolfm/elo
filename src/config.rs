@@ -16,6 +16,21 @@ pub enum AsmapConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxySetting {
+    Address(std::net::SocketAddr),
+    Disabled,
+}
+
+impl ProxySetting {
+    pub fn address(self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Disabled => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerKind {
     Peer,
     Connect,
@@ -210,8 +225,8 @@ pub struct Section {
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
-    pub proxy: Option<Spanned<std::net::SocketAddr>>,
-    pub onion: Option<Spanned<std::net::SocketAddr>>,
+    pub proxy: Option<Spanned<ProxySetting>>,
+    pub onion: Option<Spanned<ProxySetting>>,
     pub onlynet: Option<Spanned<crate::net::AllowedNetworks>>,
     pub peers: Option<Spanned<PeerConfig>>,
     pub signet: Option<Spanned<crate::chainparams::SignetConfig>>,
@@ -269,6 +284,7 @@ pub enum ConfigErrorKind {
         key: &'static str,
         expected: &'static str,
     },
+    NegationNotTrue(&'static str),
     EmptyPath(&'static str),
     InvalidAddress {
         key: &'static str,
@@ -357,6 +373,10 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::InvalidType { key, expected } => {
                 write!(f, "expected {expected} for '{key}'")
             }
+            ConfigErrorKind::NegationNotTrue(key) => write!(
+                f,
+                "'{key}' accepts only 'true' (remove the key to keep the inherited setting)"
+            ),
             ConfigErrorKind::EmptyPath(key) => {
                 write!(f, "key '{key}' requires a non-empty path")
             }
@@ -1107,9 +1127,47 @@ pub fn proxy_address(text: &str) -> Option<std::net::SocketAddr> {
 fn expect_proxy_address(
     key: &'static str,
     value: TomlValue,
-) -> Result<std::net::SocketAddr, ConfigErrorKind> {
+) -> Result<ProxySetting, ConfigErrorKind> {
     let value = expect_string(key, value)?;
-    proxy_address(&value).ok_or(ConfigErrorKind::InvalidProxyAddress { key, value })
+    match proxy_address(&value) {
+        Some(address) => Ok(ProxySetting::Address(address)),
+        None => Err(ConfigErrorKind::InvalidProxyAddress { key, value }),
+    }
+}
+
+fn expect_proxy_disabled(
+    key: &'static str,
+    value: TomlValue,
+) -> Result<ProxySetting, ConfigErrorKind> {
+    if expect_bool(key, value)? {
+        Ok(ProxySetting::Disabled)
+    } else {
+        Err(ConfigErrorKind::NegationNotTrue(key))
+    }
+}
+
+fn set_proxy(
+    slot: &mut Option<Spanned<ProxySetting>>,
+    [positive, negative]: [&'static str; 2],
+    setting: ProxySetting,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
+    match (slot.map(|entry| entry.value), setting) {
+        (None, _) => {
+            *slot = Some(Spanned::new(setting, line));
+            Ok(())
+        }
+        (Some(ProxySetting::Address(_)), ProxySetting::Address(_)) => {
+            Err(ConfigErrorKind::DuplicateKey(positive))
+        }
+        (Some(ProxySetting::Disabled), ProxySetting::Disabled) => {
+            Err(ConfigErrorKind::DuplicateKey(negative))
+        }
+        (Some(ProxySetting::Address(_)), ProxySetting::Disabled)
+        | (Some(ProxySetting::Disabled), ProxySetting::Address(_)) => {
+            Err(ConfigErrorKind::ConflictingKeys(positive, negative))
+        }
+    }
 }
 
 fn expect_address(
@@ -1241,12 +1299,20 @@ fn apply_key(
             }
         }
         "proxy" => {
-            let address = expect_proxy_address("proxy", value)?;
-            set_once(&mut section.proxy, "proxy", address, line)
+            let setting = expect_proxy_address("proxy", value)?;
+            set_proxy(&mut section.proxy, ["proxy", "no-proxy"], setting, line)
+        }
+        "no-proxy" => {
+            let setting = expect_proxy_disabled("no-proxy", value)?;
+            set_proxy(&mut section.proxy, ["proxy", "no-proxy"], setting, line)
         }
         "onion" => {
-            let address = expect_proxy_address("onion", value)?;
-            set_once(&mut section.onion, "onion", address, line)
+            let setting = expect_proxy_address("onion", value)?;
+            set_proxy(&mut section.onion, ["onion", "no-onion"], setting, line)
+        }
+        "no-onion" => {
+            let setting = expect_proxy_disabled("no-onion", value)?;
+            set_proxy(&mut section.onion, ["onion", "no-onion"], setting, line)
         }
         "onlynet" => set_onlynet(section, value, line),
         "peer" => set_peers(section, PeerKind::Peer, value, line),
@@ -1276,6 +1342,13 @@ pub(crate) mod fuzz {
     fn assert_path(text: &str) {
         assert!(!text.is_empty());
         assert!(!text.contains('\0'));
+    }
+
+    fn assert_proxy_setting(setting: super::ProxySetting) {
+        if let super::ProxySetting::Address(address) = setting {
+            assert_ne!(address.port(), 0);
+            assert!(!address.ip().to_canonical().is_unspecified());
+        }
     }
 
     fn assert_section_invariants(section: &super::Section, line_count: usize) {
@@ -1351,13 +1424,11 @@ pub(crate) mod fuzz {
         }
         if let Some(proxy) = proxy {
             assert!(proxy.line.get() <= line_count);
-            assert_ne!(proxy.value.port(), 0);
-            assert!(!proxy.value.ip().to_canonical().is_unspecified());
+            assert_proxy_setting(proxy.value);
         }
         if let Some(onion) = onion {
             assert!(onion.line.get() <= line_count);
-            assert_ne!(onion.value.port(), 0);
-            assert!(!onion.value.ip().to_canonical().is_unspecified());
+            assert_proxy_setting(onion.value);
         }
         if let Some(onlynet) = onlynet {
             assert!(onlynet.line.get() <= line_count);
@@ -1512,6 +1583,22 @@ pub(crate) mod fuzz {
         assert!(out.len() >= start_len + 2);
         assert!(out.as_bytes()[start_len] == b'"');
         assert!(out.ends_with('"'));
+    }
+
+    fn push_proxy_setting(out: &mut String, key: &str, setting: super::ProxySetting) {
+        match setting {
+            super::ProxySetting::Address(address) => {
+                out.push_str(key);
+                out.push_str(" = ");
+                push_escaped_string(out, &address.to_string());
+                out.push('\n');
+            }
+            super::ProxySetting::Disabled => {
+                out.push_str("no-");
+                out.push_str(key);
+                out.push_str(" = true\n");
+            }
+        }
     }
 
     fn push_onlynet_array(out: &mut String, onlynet: crate::net::AllowedNetworks) {
@@ -1671,14 +1758,10 @@ pub(crate) mod fuzz {
             None => {}
         }
         if let Some(proxy) = proxy {
-            out.push_str("proxy = ");
-            push_escaped_string(out, &proxy.value.to_string());
-            out.push('\n');
+            push_proxy_setting(out, "proxy", proxy.value);
         }
         if let Some(onion) = onion {
-            out.push_str("onion = ");
-            push_escaped_string(out, &onion.value.to_string());
-            out.push('\n');
+            push_proxy_setting(out, "onion", onion.value);
         }
         if let Some(onlynet) = onlynet {
             push_onlynet_array(out, onlynet.value);
@@ -1898,7 +1981,7 @@ pub(crate) mod fuzz {
 mod tests {
     use super::{
         AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, PeerKind,
-        Spanned,
+        ProxySetting, Spanned,
     };
     use crate::chainparams::Network;
 
@@ -2564,6 +2647,10 @@ connect = [ # comment after open
             "/etc/elo/elo.toml:2: key 'datadir' requires a non-empty path"
         );
         assert_eq!(
+            render(4, ConfigErrorKind::NegationNotTrue("no-proxy")),
+            "/etc/elo/elo.toml:4: 'no-proxy' accepts only 'true' (remove the key to keep the inherited setting)"
+        );
+        assert_eq!(
             render(
                 3,
                 ConfigErrorKind::InvalidAddress {
@@ -2705,14 +2792,14 @@ onlynet = [\"ipv4\"]
         assert_eq!(
             main.proxy,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9051)),
+                ProxySetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 9051))),
                 6
             ))
         );
         assert_eq!(
             main.onion,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9150)),
+                ProxySetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 9150))),
                 2
             ))
         );
@@ -2732,14 +2819,17 @@ onlynet = [\"ipv4\"]
         assert_eq!(
             t4.proxy,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9050)),
+                ProxySetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 9050))),
                 1
             ))
         );
         assert_eq!(
             t4.onion,
             Some(Spanned::new(
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9151)),
+                ProxySetting::Address(std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::LOCALHOST,
+                    9151
+                ))),
                 13
             ))
         );
@@ -2752,7 +2842,7 @@ onlynet = [\"ipv4\"]
         assert_eq!(
             signet.proxy,
             Some(Spanned::new(
-                std::net::SocketAddr::from(([127, 0, 0, 1], 9250)),
+                ProxySetting::Address(std::net::SocketAddr::from(([127, 0, 0, 1], 9250))),
                 17
             ))
         );
@@ -2783,6 +2873,84 @@ onlynet = [\"ipv4\"]
     }
 
     #[test]
+    fn no_proxy_and_no_onion_override_the_global_address() {
+        let config = parse(
+            "\
+proxy = \"127.0.0.1:9050\"
+onion = \"127.0.0.1:9150\"
+[testnet4]
+no-proxy = true
+[signet]
+no-onion = true
+[regtest]
+no-proxy = true
+no-onion = true
+",
+        )
+        .unwrap();
+        let address = |port, line| {
+            let socket = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            Some(Spanned::new(ProxySetting::Address(socket), line))
+        };
+        let disabled = |line| Some(Spanned::new(ProxySetting::Disabled, line));
+        for (network, proxy, onion) in [
+            (Network::Mainnet, address(9050, 1), address(9150, 2)),
+            (Network::Testnet4, disabled(4), address(9150, 2)),
+            (Network::Signet, address(9050, 1), disabled(6)),
+            (Network::Regtest, disabled(8), disabled(9)),
+        ] {
+            let section = config.for_network(network);
+            assert_eq!(section.proxy, proxy, "{network:?}");
+            assert_eq!(section.onion, onion, "{network:?}");
+        }
+
+        let config = parse(
+            "no-proxy = true\nno-onion = true\n[main]\nproxy = \"127.0.0.1:9050\"\nonion = \"127.0.0.1:9150\"\n",
+        )
+        .unwrap();
+        let main = config.for_network(Network::Mainnet);
+        assert_eq!(main.proxy, address(9050, 4));
+        assert_eq!(main.onion, address(9150, 5));
+    }
+
+    #[test]
+    fn rejects_conflicting_repeated_and_false_proxy_negations() {
+        for (key, negation) in [("proxy", "no-proxy"), ("onion", "no-onion")] {
+            let set = format!("{key} = \"127.0.0.1:9050\"\n");
+            let clear = format!("{negation} = true\n");
+            for (text, kind) in [
+                (
+                    format!("{set}{clear}"),
+                    ConfigErrorKind::ConflictingKeys(key, negation),
+                ),
+                (
+                    format!("{clear}{set}"),
+                    ConfigErrorKind::ConflictingKeys(key, negation),
+                ),
+                (
+                    format!("{clear}{clear}"),
+                    ConfigErrorKind::DuplicateKey(negation),
+                ),
+                (
+                    format!("\n{negation} = false\n"),
+                    ConfigErrorKind::NegationNotTrue(negation),
+                ),
+                (
+                    format!("\n{negation} = \"true\"\n"),
+                    ConfigErrorKind::InvalidType {
+                        key: negation,
+                        expected: "boolean",
+                    },
+                ),
+            ] {
+                let err = parse(&text).unwrap_err();
+                assert_eq!(err.line, Some(2), "{text:?}");
+                assert_eq!(err.kind, kind, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_invalid_proxy_onion_and_onlynet_config_values() {
         for key in ["proxy", "onion"] {
             let err = parse(&format!("{key} = 9050\n")).unwrap_err();
@@ -2806,6 +2974,7 @@ onlynet = [\"ipv4\"]
             );
 
             for bad in [
+                "",
                 "9050",
                 "127.0.0.1:0",
                 "localhost:0",
@@ -2893,7 +3062,7 @@ onlynet = [\"ipv4\"]
     #[test]
     fn fuzz_round_trips_proxy_onion_and_onlynet() {
         super::fuzz::config_toml(
-            b"proxy = \"localhost:9050\"\nonion = \"[::1]:9150\"\nonlynet = [\"ipv4\", \"onion\"]\n[main]\nproxy = \"127.0.0.1:9051\"\nonlynet = [\"onion\"]\n",
+            b"proxy = \"localhost:9050\"\nonion = \"[::1]:9150\"\nonlynet = [\"ipv4\", \"onion\"]\n[main]\nproxy = \"127.0.0.1:9051\"\nonlynet = [\"onion\"]\n[regtest]\nno-proxy = true\nno-onion = true\n",
         );
     }
 

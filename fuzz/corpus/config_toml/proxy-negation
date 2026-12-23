@@ -1,0 +1,9 @@
+proxy = "127.0.0.1:9050"
+onion = "127.0.0.1:9150"
+
+[testnet4]
+no-onion = true
+
+[regtest]
+no-proxy = true
+no-onion = true

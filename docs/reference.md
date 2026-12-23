@@ -126,7 +126,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port>] [--onion <ip:port>] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -165,6 +165,9 @@ resolution for peer hostnames and clearnet DNS seeds. `--onion <ip:port>`
 routes Tor v3 (`.onion`) peers through a dedicated SOCKS5 proxy (defaulting to
 `--proxy` if set). Both `--proxy` and `--onion` also accept `localhost:<port>`
 (resolved to `127.0.0.1:<port>` without a DNS lookup).
+`--no-proxy` and `--no-onion` clear a proxy that is set in configuration.
+`--no-proxy` keeps the `onion` proxy, and after `--no-onion`, Tor v3 peers use the
+`proxy` address if set. Clear both to use no proxy at all.
 `--onlynet <ipv4|ipv6|onion>` restricts outbound connections
 to the specified network(s) and may be repeated. `--onlynet onion` without
 clearnet networks requires `--proxy` or `--onion`; because DNS seeds and
@@ -260,9 +263,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 21 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 23 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `onion`, `onlynet`,
+`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`,
+`onion`, `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -279,7 +283,20 @@ ASMap (the TOML equivalent of `--embedded-asmap`) when a global setting specifie
 
 For `proxy` and `onion`, use a quoted `<ip>:<port>` or `localhost:<port>` string
 (`localhost:<port>` resolves to `127.0.0.1:<port>` without a DNS lookup; bare ports,
-port `0`, and unspecified IPs are rejected). `onlynet` takes a non-empty array of
+port `0`, unspecified IPs, and empty strings are rejected). Set `no-proxy = true` or
+`no-onion = true` in a section to clear the global address (the TOML equivalent of
+`--no-proxy` and `--no-onion`). There is no default address to restore, so `false` is an
+error, as is `proxy` with `no-proxy` or `onion` with `no-onion` in the same section. For
+example, use Tor on all networks but regtest:
+
+```toml
+proxy = "127.0.0.1:9050"
+
+[regtest]
+no-proxy = true
+```
+
+`onlynet` takes a non-empty array of
 distinct `ipv4`, `ipv6`, and/or `onion` strings; the active network section's
 `onlynet` replaces the global list, and CLI `--onlynet` replaces the configured set.
 

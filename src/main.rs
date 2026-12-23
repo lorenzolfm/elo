@@ -86,9 +86,18 @@ Options:
   --proxy <ip:port>
       Connect through a SOCKS5 proxy for all outbound connections.
       Also accepts localhost:<port> (127.0.0.1:<port> without DNS).
+      Mutually exclusive with --no-proxy.
+  --no-proxy
+      Clear the configured proxy (overrides config). Keeps the onion proxy, if set.
+      Mutually exclusive with --proxy.
   --onion <ip:port>
       Connect to Tor v3 (.onion) peers through a SOCKS5 proxy.
       Also accepts localhost:<port> (127.0.0.1:<port> without DNS).
+      Default: the --proxy address. Mutually exclusive with --no-onion.
+  --no-onion
+      Clear the configured onion proxy (overrides config).
+      Tor v3 peers then use the --proxy address, if set.
+      Mutually exclusive with --onion.
   --onlynet <ipv4|ipv6|onion>
       Only connect to peers on the specified network. Repeatable.
       Using only 'onion' requires --proxy or --onion, and a fresh node needs
@@ -125,11 +134,13 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
 metrics, rpc, rpc-cookie, rpc-auth, rest, v1, script-threads, asmap, no-asmap,
-proxy, onion, onlynet, peer, connect, signetchallenge, signetseednode). Set
-no-asmap = false to restore the embedded ASMap (the TOML equivalent of
---embedded-asmap). Use a single-line or multi-line string array for onlynet
-(non-empty, distinct ipv4, ipv6, or onion values), for rpc-auth (1 to 16
-entries), and for peer or connect (up to 8 targets per section).
+proxy, no-proxy, onion, no-onion, onlynet, peer, connect, signetchallenge,
+signetseednode). Set no-asmap = false to restore the embedded ASMap (the TOML
+equivalent of --embedded-asmap). Set no-proxy = true or no-onion = true to clear
+an inherited proxy or onion address (false is an error). Use a single-line or
+multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
+values), for rpc-auth (1 to 16 entries), and for peer or connect (up to 8
+targets per section).
 An empty peer array clears inherited targets; on regtest, elo then runs
 standalone. A connect array must have at least one target. signetchallenge and
 signetseednode (a non-empty string array) go under [signet], or at top level
@@ -1373,6 +1384,37 @@ fn parse_proxy_address(
         })
 }
 
+fn parse_proxy_setting(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<elo::config::ProxySetting>,
+    [positive, negative]: [&'static str; 2],
+    args: &[std::ffi::OsString],
+    index: &mut usize,
+) -> Result<elo::config::ProxySetting, ParseError> {
+    use elo::config::ProxySetting;
+
+    if name == negative.as_bytes() {
+        if inline.is_some() {
+            return Err(ParseError::UnexpectedValue(negative));
+        }
+        return match previous {
+            None => Ok(ProxySetting::Disabled),
+            Some(ProxySetting::Disabled) => Err(ParseError::DuplicateFlag(negative)),
+            Some(ProxySetting::Address(_)) => Err(ParseError::ConflictingFlags(positive, negative)),
+        };
+    }
+    assert_eq!(name, positive.as_bytes());
+    match previous {
+        None => {
+            let value = take_value(positive, inline, args, index)?;
+            parse_proxy_address(positive, value).map(ProxySetting::Address)
+        }
+        Some(ProxySetting::Address(_)) => Err(ParseError::DuplicateFlag(positive)),
+        Some(ProxySetting::Disabled) => Err(ParseError::ConflictingFlags(positive, negative)),
+    }
+}
+
 fn parse_onlynet(
     value: &std::ffi::OsStr,
     allowed: &mut Option<elo::net::AllowedNetworks>,
@@ -1518,7 +1560,7 @@ fn cookie_overwrites_config(
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
-    use elo::config::{AsmapConfig, ConfigErrorKind};
+    use elo::config::{AsmapConfig, ConfigErrorKind, ProxySetting};
     use std::os::unix::ffi::OsStrExt;
 
     let mut conf = None;
@@ -1757,19 +1799,25 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
-                    b"--proxy" => {
-                        if proxy.is_some() {
-                            return Err(ParseError::DuplicateFlag("--proxy"));
-                        }
-                        let value = take_value("--proxy", inline, args, &mut index)?;
-                        proxy = Some(parse_proxy_address("--proxy", value)?);
+                    b"--proxy" | b"--no-proxy" => {
+                        proxy = Some(parse_proxy_setting(
+                            name,
+                            inline,
+                            proxy,
+                            ["--proxy", "--no-proxy"],
+                            args,
+                            &mut index,
+                        )?);
                     }
-                    b"--onion" => {
-                        if onion.is_some() {
-                            return Err(ParseError::DuplicateFlag("--onion"));
-                        }
-                        let value = take_value("--onion", inline, args, &mut index)?;
-                        onion = Some(parse_proxy_address("--onion", value)?);
+                    b"--onion" | b"--no-onion" => {
+                        onion = Some(parse_proxy_setting(
+                            name,
+                            inline,
+                            onion,
+                            ["--onion", "--no-onion"],
+                            args,
+                            &mut index,
+                        )?);
                     }
                     b"--onlynet" => {
                         let value = take_value("--onlynet", inline, args, &mut index)?;
@@ -2101,8 +2149,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let (onlynet, onlynet_source) =
         onlynet.unwrap_or((elo::net::AllowedNetworks::ALL, OptionSource::Cli));
     let proxy_config = elo::net::ProxyConfig {
-        proxy,
-        onion,
+        proxy: proxy.and_then(ProxySetting::address),
+        onion: onion.and_then(ProxySetting::address),
         onlynet,
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
@@ -3443,7 +3491,9 @@ mod tests {
             "--no-asmap",
             "--peer",
             "--proxy",
+            "--no-proxy",
             "--onion",
+            "--no-onion",
             "--onlynet",
             "--connect",
             "-h, --help",
@@ -4315,6 +4365,137 @@ connect = [\"127.0.0.1:18444\"]
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn no_proxy_and_no_onion_clear_inherited_addresses() {
+        let dir = temp_dir("proxy-negation");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "\
+proxy = \"127.0.0.1:9050\"
+onion = \"127.0.0.1:9150\"
+v1 = true
+
+[testnet4]
+no-onion = true
+
+[signet]
+proxy = \"127.0.0.1:9250\"
+onion = \"127.0.0.1:9350\"
+
+[regtest]
+no-proxy = true
+no-onion = true
+",
+        )
+        .unwrap();
+        let conf_str = conf_path.to_str().unwrap();
+        let local = |port| Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+
+        for (args, proxy, onion) in [
+            (&["mainnet"][..], local(9050), local(9150)),
+            (&["testnet4"][..], local(9050), None),
+            (&["signet"][..], local(9250), local(9350)),
+            (&["regtest"][..], None, None),
+            (&["--no-proxy", "mainnet"][..], None, local(9150)),
+            (&["--no-onion", "mainnet"][..], local(9050), None),
+            (&["--no-proxy", "--no-onion", "mainnet"][..], None, None),
+            (&["--no-proxy", "signet"][..], None, local(9350)),
+            (&["--no-onion", "signet"][..], local(9250), None),
+            (&["--no-proxy", "regtest"][..], None, None),
+            (
+                &["--proxy", "127.0.0.1:9450", "regtest"][..],
+                local(9450),
+                None,
+            ),
+            (
+                &["--onion", "127.0.0.1:9450", "regtest"][..],
+                None,
+                local(9450),
+            ),
+        ] {
+            let options = parse_options(&[&["--conf", conf_str], args].concat()).unwrap();
+            assert_eq!(
+                options.proxy,
+                elo::net::ProxyConfig {
+                    proxy,
+                    onion,
+                    onlynet: elo::net::AllowedNetworks::ALL,
+                },
+                "{args:?}"
+            );
+            assert_eq!(options.transport, elo::net::Transport::V1Only, "{args:?}");
+        }
+
+        let unset = parse_options(&["--no-proxy", "--no-onion", "mainnet"]).unwrap();
+        assert!(!unset.proxy.is_configured());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_the_proxy_keeps_the_onion_reachability_checks() {
+        use elo::config::{ConfigError, ConfigErrorKind};
+
+        let dir = temp_dir("proxy-negation-onlynet");
+        let conf_path = dir.join("elo.toml");
+        let conf_str = conf_path.to_str().unwrap();
+        let config_err = |line, kind| {
+            Err(super::ParseError::Config(ConfigError {
+                path: conf_path.clone(),
+                line: Some(line),
+                kind,
+            }))
+        };
+
+        std::fs::write(
+            &conf_path,
+            "\
+proxy = \"127.0.0.1:9050\"
+onlynet = [\"onion\"]
+[regtest]
+no-proxy = true
+",
+        )
+        .unwrap();
+        assert!(parse_options(&["--conf", conf_str, "mainnet"]).is_ok());
+        assert!(parse_options(&["--conf", conf_str, "--no-onion", "mainnet"]).is_ok());
+        for args in [
+            &["--conf", conf_str, "regtest"][..],
+            &["--conf", conf_str, "--no-proxy", "mainnet"][..],
+        ] {
+            assert_eq!(
+                parse_options(args),
+                config_err(2, ConfigErrorKind::NoReachableNetwork),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse_options(&["--no-proxy", "--onlynet", "onion", "mainnet"]),
+            Err(super::ParseError::NoReachableNetwork)
+        );
+
+        let tor_host = elo::net::encode_tor_v3_host(&[7u8; elo::net::TORV3_PUBKEY_LEN]);
+        std::fs::write(
+            &conf_path,
+            format!("onion = \"127.0.0.1:9050\"\npeer = [\"{tor_host}\"]\n"),
+        )
+        .unwrap();
+        assert!(parse_options(&["--conf", conf_str, "--no-proxy", "mainnet"]).is_ok());
+        assert_eq!(
+            parse_options(&["--conf", conf_str, "--no-onion", "mainnet"]),
+            config_err(
+                2,
+                ConfigErrorKind::OnionPeerRequiresProxy {
+                    key: "peer",
+                    peer: format!("{tor_host}:8333"),
+                }
+            )
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4979,6 +5160,10 @@ no-asmap = true
             ("--no-rest=true", "--no-rest"),
             ("--no-v1=true", "--no-v1"),
             ("--embedded-asmap=true", "--embedded-asmap"),
+            ("--no-proxy=true", "--no-proxy"),
+            ("--no-proxy=", "--no-proxy"),
+            ("--no-onion=true", "--no-onion"),
+            ("--no-onion=", "--no-onion"),
         ] {
             assert_eq!(
                 parse_result(&[arg, "mainnet"]),
@@ -4994,6 +5179,8 @@ no-asmap = true
             "--no-rest",
             "--no-v1",
             "--embedded-asmap",
+            "--no-proxy",
+            "--no-onion",
         ] {
             assert_eq!(
                 parse_result(&[flag, flag, "mainnet"]),
@@ -5063,6 +5250,26 @@ no-asmap = true
                 &["--embedded-asmap", "--no-asmap", "mainnet"][..],
                 "--no-asmap",
                 "--embedded-asmap",
+            ),
+            (
+                &["--proxy", "127.0.0.1:9050", "--no-proxy", "mainnet"][..],
+                "--proxy",
+                "--no-proxy",
+            ),
+            (
+                &["--no-proxy", "--proxy", "127.0.0.1:9050", "mainnet"][..],
+                "--proxy",
+                "--no-proxy",
+            ),
+            (
+                &["--onion", "127.0.0.1:9050", "--no-onion", "mainnet"][..],
+                "--onion",
+                "--no-onion",
+            ),
+            (
+                &["--no-onion", "--onion", "127.0.0.1:9050", "mainnet"][..],
+                "--onion",
+                "--no-onion",
             ),
         ] {
             assert_eq!(
