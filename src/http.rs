@@ -23,6 +23,7 @@ const HEAD_END: &[u8] = b"\r\n\r\n";
 const _: () = assert!(EXCHANGES_MAX > 0);
 const _: () = assert!(WAITS_MAX > 0);
 const _: () = assert!(DRAIN_LENGTH > 0);
+const _: () = assert!(SLOTS_MAX - WAITS_MAX == EXCHANGES_MAX);
 const _: () = assert!(HEAD_LENGTH_MAX > HEAD_END.len());
 const _: () = assert!(CONNECTION_REQUESTS_MAX > 0);
 
