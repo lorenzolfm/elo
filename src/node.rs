@@ -2139,6 +2139,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let addr = self.manual_targets[idx].static_addr();
         self.manual_targets.remove(idx);
         self.peer_manager.remove_manual_peer(addr);
+        self.assert_manual_slots_match();
+    }
+
+    #[cfg_attr(false, mutants::skip)]
+    fn assert_manual_slots_match(&self) {
         assert_eq!(
             self.manual_targets.len(),
             self.peer_manager.manual_peers().len() + self.peer_manager.named_manual_slots()
@@ -2300,6 +2305,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             return Err(AddNodeError::SlotsFull);
         }
         self.peer_manager.add_manual_peer(addr);
+        self.assert_manual_slots_match();
         self.is_single_connect = false;
         Ok(())
     }

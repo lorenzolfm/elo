@@ -90,7 +90,8 @@ elo expects `version` first, then allows `wtxidrelay` and `sendaddrv2` until
 `verack`. An unexpected message during the handshake disconnects the peer and
 discourages its IP. elo remembers up to 50,000 discouraged IPs in memory and
 evicts the oldest when it adds a new one. Manual peers are exempt from IP
-discouragement. The [`setban` and `clearbanned` RPCs](#peer-control) can end it. From the handshake on, elo pings the peer every 2 min.
+discouragement. The [`setban` and `clearbanned` RPCs](#peer-control) can end it.
+From the handshake on, elo pings the peer every 2 min.
 It drops a peer that does not answer a `ping` within 20 min, or a `getheaders`
 within 2 min. It drops a peer whose header sync does not end within 15 min plus
 1 ms for each 10 min from the tip of elo to the local clock. After the header
