@@ -386,7 +386,7 @@ level=info event=stop signal=SIGTERM
 | `metrics` | `info` | `address`: elo serves its metrics there |
 | `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
-| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout`, `evicted` or `busy`) |
+| `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
@@ -456,19 +456,27 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
 | `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
-| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, `evicted` for an idle connection that elo closed for a newer one, or `busy` for a connection that got `503` |
-| `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for 8 newer connections before the answer |
+| `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
+| `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received
 message counts when elo has all of its frame and the frame is valid, and a sent message counts when
 its write ends. The four counters of the messages have the same `command` values, also for the
 commands that elo does not send. They count each connection, and do not go back to 0 at a reconnect.
-As for the log, the names are an interface, and `src/metrics.rs` holds them. elo accepts each
-connection when it comes and answers at most 8 at the same time, each in at most 1 s. It closes each
-connection after its answer, and also closes a connection when 8 newer connections come before its
-answer, so idle clients cannot hold a scrape. A scrape gets its answer in at most 1 s, unless 8
-newer connections come before its answer. The scrape timeout of Prometheus is 10 s by default. A
-request head is at most 8 KiB. Another path gets 404, and another method gets 405.
+As for the log, the names are an interface, and `src/metrics.rs` holds them.
+
+elo accepts each connection to the metrics when it comes, and serves at most 8 at the same time. An
+HTTP/1.1 connection stays open after its answer for the next request, up to 128 requests, unless the
+client sends `Connection: close`. elo closes it after an error answer, or when it is idle for 1 s. A
+connection is idle when it has its last answer and has sent no other request. A connection that has
+sent nothing yet is not idle.
+
+When 8 connections are open, a new one takes the place of the oldest idle one, and the requests in
+progress continue. When no connection is idle, the new one takes the place of the oldest, which then
+gets no answer and counts as `evicted`. So slow clients cannot hold off a scrape. Each request gets
+its answer in at most 1 s, unless elo closes its connection for a newer one. The scrape timeout of
+Prometheus is 10 s by default. A request head is at most 8 KiB. Another path gets 404, and another
+method gets 405.
 
 The chain height and the heights of the two downloads move with each message from the peer after the
 handshake, so they show the progress of a long sync. On mainnet, a sync from genesis is a low-work
@@ -570,10 +578,15 @@ return HTTP `400`. Each request/response exchange times out after 30 s, except w
 [wait request](#waiting-for-blocks) waits or [`gettxoutsetinfo`](#unspent-outputs) reads. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
+An HTTP/1.1 connection stays open after its reply for the next request, up to 128 requests, unless the
+client sends `Connection: close`. elo closes it after an error status, after a
+[wait request](#waiting-for-blocks), or when it is idle for 30 s.
+
 elo serves at most 32 RPC connections at a time, apart from the
 [wait requests](#waiting-for-blocks). At the limit, a new connection takes the place of the oldest idle
-one, which has its last reply and has sent no other request. When no connection is idle, the new one gets
-`503 Service Unavailable`, and the requests in progress continue. Send the request again later.
+one, which has its last reply and has sent no other request. This is not a failure, so elo does not log or
+count it. When no connection is idle, the new one gets `503 Service Unavailable`, and the requests in
+progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |

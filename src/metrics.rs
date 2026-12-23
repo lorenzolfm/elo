@@ -238,7 +238,7 @@ const METRICS_FAILURES: Definition = Definition::counter(
 
 const RPC_FAILURES: Definition = Definition::counter(
     "elo_rpc_failures_total",
-    "The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, a newer connection in place of an idle one, or too many connections.",
+    "The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or too many connections.",
 );
 
 #[derive(Debug)]
@@ -270,7 +270,6 @@ pub struct Metrics {
     rpc_accept_failures: std::cell::Cell<u64>,
     rpc_io_failures: std::cell::Cell<u64>,
     rpc_timeout_failures: std::cell::Cell<u64>,
-    rpc_evicted_failures: std::cell::Cell<u64>,
     rpc_busy_failures: std::cell::Cell<u64>,
 }
 
@@ -428,7 +427,6 @@ impl Metrics {
             rpc_accept_failures: std::cell::Cell::new(0),
             rpc_io_failures: std::cell::Cell::new(0),
             rpc_timeout_failures: std::cell::Cell::new(0),
-            rpc_evicted_failures: std::cell::Cell::new(0),
             rpc_busy_failures: std::cell::Cell::new(0),
         }
     }
@@ -520,7 +518,9 @@ impl Metrics {
             crate::rpc::Failure::Accept => &self.rpc_accept_failures,
             crate::rpc::Failure::Io => &self.rpc_io_failures,
             crate::rpc::Failure::Timeout => &self.rpc_timeout_failures,
-            crate::rpc::Failure::Evicted => &self.rpc_evicted_failures,
+            crate::rpc::Failure::Evicted => {
+                unreachable!("the RPC server closes only idle connections")
+            }
             crate::rpc::Failure::Busy => &self.rpc_busy_failures,
         };
         failures.set(failures.get().saturating_add(1));
@@ -791,7 +791,6 @@ impl Metrics {
             ("accept", &self.rpc_accept_failures),
             ("io", &self.rpc_io_failures),
             ("timeout", &self.rpc_timeout_failures),
-            ("evicted", &self.rpc_evicted_failures),
             ("busy", &self.rpc_busy_failures),
         ] {
             family.sample_labelled("kind", kind, failures.get());
@@ -1214,7 +1213,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 ";
 
     const EXPECTED_RPC_FAILURES_HEAD: &str = "\
-# HELP elo_rpc_failures_total The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, a newer connection in place of an idle one, or too many connections.
+# HELP elo_rpc_failures_total The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or too many connections.
 # TYPE elo_rpc_failures_total counter
 ";
 
@@ -1415,12 +1414,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         )
     }
 
-    fn rpc_failures(accept: u8, io: u8, timeout: u8, evicted: u8, busy: u8) -> String {
+    fn rpc_failures(accept: u8, io: u8, timeout: u8, busy: u8) -> String {
         format!(
             "elo_rpc_failures_total{{kind=\"accept\"}} {accept}\n\
              elo_rpc_failures_total{{kind=\"io\"}} {io}\n\
              elo_rpc_failures_total{{kind=\"timeout\"}} {timeout}\n\
-             elo_rpc_failures_total{{kind=\"evicted\"}} {evicted}\n\
              elo_rpc_failures_total{{kind=\"busy\"}} {busy}\n"
         )
     }
@@ -1461,7 +1459,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             traffic(1, [0; 19]),
             traffic(2, [0; 19]),
             traffic(3, [0; 19]),
-            rpc_failures(0, 0, 0, 0, 0),
+            rpc_failures(0, 0, 0, 0),
             failures(0, 0, 0, 0)
         );
         assert_eq!(metrics().text(), expected);
@@ -2282,15 +2280,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         metrics.rpc_failed(crate::rpc::Failure::Timeout);
         metrics.rpc_failed(crate::rpc::Failure::Timeout);
         metrics.rpc_failed(crate::rpc::Failure::Timeout);
-        metrics.rpc_failed(crate::rpc::Failure::Evicted);
-        metrics.rpc_failed(crate::rpc::Failure::Evicted);
-        metrics.rpc_failed(crate::rpc::Failure::Evicted);
-        metrics.rpc_failed(crate::rpc::Failure::Evicted);
-        for _ in 0..5 {
+        for _ in 0..4 {
             metrics.rpc_failed(crate::rpc::Failure::Busy);
         }
         let text = metrics.text();
-        assert!(text.contains(&rpc_failures(1, 2, 3, 4, 5)), "{text}");
+        assert!(text.contains(&rpc_failures(1, 2, 3, 4)), "{text}");
     }
 
     #[test]
