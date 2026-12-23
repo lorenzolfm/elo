@@ -1109,6 +1109,12 @@ pub(crate) mod support {
             pool
         }
 
+        #[cfg(test)]
+        pub(crate) fn link(&mut self, parent: Hash, child: Hash) {
+            let [parent, child] = [parent, child].map(|txid| self.entries.id(txid).unwrap());
+            self.graph.add_dependency(parent, child);
+        }
+
         pub(crate) fn assert_consistent(&mut self) {
             let entries = &self.entries;
             let by_id = || entries.by_id.iter().map(|(&id, entry)| (id, entry));

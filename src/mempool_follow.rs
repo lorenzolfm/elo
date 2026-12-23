@@ -111,11 +111,13 @@ impl MempoolFollower {
             None => chain.connected_height(),
         };
         self.disconnect(chain, fork_height);
+        let mut followed = Ok(());
         for block in connected {
-            self.connect(block, mempool, now)?;
+            followed = followed.and(self.connect(block, mempool, now));
         }
         assert_eq!(self.height, chain.connected_height());
         assert_eq!(self.hash, chain.header_hash_at(self.height));
+        followed?;
         let tip_height = crate::chain::ChainAccess::tip(chain).height();
         let is_settled = self
             .reorg
@@ -172,7 +174,7 @@ impl MempoolFollower {
         block: crate::chain::LoggedBlock,
         mempool: &mut crate::mempool::Mempool,
         now: u64,
-    ) -> Result<(), crate::mempool_accept::Error> {
+    ) -> Result<(), crate::mempool::Error> {
         assert_eq!(block.height, self.height + 1);
         for transaction in &*block.transactions {
             let txid = transaction.txid();
@@ -184,7 +186,7 @@ impl MempoolFollower {
                 reorg.unconfirmed.remove(&txid);
             }
         }
-        mempool.connect_block(block.height, &block.transactions, now)?;
+        let connected = mempool.connect_block(block.height, &block.transactions, now);
         self.height = block.height;
         self.hash = block.hash;
         self.history_bytes += block.bytes;
@@ -194,7 +196,7 @@ impl MempoolFollower {
         {
             self.history_bytes -= oldest.bytes;
         }
-        Ok(())
+        connected
     }
 }
 
@@ -409,6 +411,59 @@ mod tests {
         assert!(node.follower.is_confirmed(&mined_again.txid()));
         node.mine(vec![returned.clone(), returned_child]);
         assert!(!node.has(&returned));
+    }
+
+    #[test]
+    fn a_failed_block_update_empties_the_mempool_and_keeps_the_position() {
+        let mut node = Node::new();
+        let mut last_txids = Vec::new();
+        for vout in 0..2 {
+            let mut input = node.coin(vout);
+            let mut value = VALUE;
+            for _ in 0..crate::cluster_linearize::CLUSTER_COUNT_MAX / 2 + 1 {
+                value -= 1_000;
+                let transaction = pay(&[input], &[value]);
+                node.accept(&transaction);
+                input = output(&transaction, u32::MAX);
+            }
+            last_txids.push(input.0.txid);
+        }
+        let loser = pay(&[node.coin(2)], &[VALUE - 1_000]);
+        node.accept(&loser);
+        node.mempool.link(last_txids[0], last_txids[1]);
+        node.mine(vec![pay(&[node.coin(2)], &[VALUE])]);
+        assert_eq!(node.mempool.entries().count(), 0);
+        let next = pay(&[node.coin(3)], &[VALUE - 1_000]);
+        node.accept(&next);
+        node.mine(vec![next.clone()]);
+        assert!(!node.has(&next));
+    }
+
+    #[test]
+    fn a_returned_transaction_with_another_witness_keeps_its_children() {
+        let mut node = Node::new();
+        let parent = pay(&[node.coin(0)], &[VALUE - 1_000]);
+        let child = pay(&[output(&parent, u32::MAX)], &[VALUE - 2_000]);
+        node.accept(&parent);
+        node.accept(&child);
+        let (previous_output, sequence) = node.coin(0);
+        let input = crate::transaction::TxIn {
+            previous_output,
+            script_sig: Vec::new(),
+            sequence,
+            witness: witness(&[vec![1], vec![OP_TRUE]]),
+        };
+        let outputs = plain_outputs(&[VALUE - 1_000]);
+        let returned = Transaction::new(2, vec![input], outputs, 0).unwrap();
+        assert_eq!(returned.txid(), parent.txid());
+        assert_ne!(returned.wtxid(), parent.wtxid());
+        let returned = crate::mempool::UnconfirmedTransaction::new(returned).unwrap();
+        let restored = node
+            .mempool
+            .restore(&mut node.chain, returned.checked(), clock());
+        assert_eq!(restored, Ok(()));
+        assert!(node.has(&parent));
+        assert!(node.has(&child));
     }
 
     #[test]

@@ -744,7 +744,8 @@ impl crate::mempool::Mempool {
         let restored =
             self.check_and_add(chain, transaction.to_transaction(), now, FeeFloor::Bypassed);
         match restored {
-            Ok(()) | Err(Error::Reject(Reject::Rule(Rule::Known))) => Ok(()),
+            Ok(())
+            | Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => Ok(()),
             Err(Error::Reject(_)) => {
                 let spenders = self.spenders(transaction.txid());
                 Ok(self.evict_unspendable(&spenders)?)
