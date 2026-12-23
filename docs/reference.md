@@ -865,8 +865,8 @@ elo does not relay packages (BIP331), and does not write the mempool to disk.
 Nix builds everything. `flake.lock` pins nixpkgs and the other inputs, and
 `rust-toolchain.toml` pins the compiler.
 
-Building needs Linux (`x86_64` or `aarch64`), with Nix or with Cargo. On other systems, run
-the [published image](#image) with Docker.
+Building elo and running its checks need Linux (`x86_64` or `aarch64`), with Nix or with Cargo.
+On other systems, run the [published image](#image) with Docker.
 
 ```sh
 nix build          # the binary, at ./result/bin/elo
