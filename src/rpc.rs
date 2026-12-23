@@ -6782,6 +6782,13 @@ mod tests {
                 );
                 assert!(!has_field(&transactions[0], "fee"));
                 assert!(!has_field(&transactions[0], "blockhash"));
+                let notification = format!(
+                    r#"{{"jsonrpc":"2.0","method":"getblock","params":["{hash}",{verbosity}]}}"#
+                );
+                assert_eq!(
+                    post(&server, Some(&auth), &notification),
+                    crate::http::Response::NoContent
+                );
             }
         }
 
