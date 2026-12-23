@@ -614,7 +614,7 @@ impl SegmentKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum FileId {
+pub enum FileId {
     Directory,
     Lock,
     Superblock,
@@ -715,7 +715,7 @@ impl std::fmt::Display for FileId {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Operation {
+pub enum Operation {
     CreateDir,
     Open,
     Lock,
@@ -727,54 +727,9 @@ pub(crate) enum Operation {
     Remove,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StorageError {
-    file: FileId,
-    operation: Operation,
-    kind: std::io::ErrorKind,
-    os_code: Option<i32>,
-}
-
-impl StorageError {
-    pub(crate) fn from_io(
-        file: FileId,
-        operation: Operation,
-        error: &std::io::Error,
-    ) -> StorageError {
-        StorageError {
-            file,
-            operation,
-            kind: error.kind(),
-            os_code: error.raw_os_error(),
-        }
-    }
-
-    pub(crate) fn kind(self) -> std::io::ErrorKind {
-        self.kind
-    }
-
-    fn superblock_sequence_overflow() -> StorageError {
-        StorageError {
-            file: FileId::Superblock,
-            operation: Operation::Write,
-            kind: std::io::ErrorKind::InvalidData,
-            os_code: None,
-        }
-    }
-
-    fn needs_recovery() -> StorageError {
-        StorageError {
-            file: FileId::Superblock,
-            operation: Operation::Write,
-            kind: std::io::ErrorKind::Other,
-            os_code: None,
-        }
-    }
-}
-
-impl std::fmt::Display for StorageError {
+impl std::fmt::Display for Operation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let operation = match self.operation {
+        f.write_str(match self {
             Operation::CreateDir => "create directory",
             Operation::Open => "open",
             Operation::Lock => "lock",
@@ -784,14 +739,74 @@ impl std::fmt::Display for StorageError {
             Operation::Truncate => "truncate",
             Operation::Metadata => "metadata",
             Operation::Remove => "remove",
-        };
-        match self.os_code {
-            Some(code) => write!(
-                f,
-                "{} {operation}: {} (os error {code})",
-                self.file, self.kind
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    Io {
+        file: FileId,
+        operation: Operation,
+        kind: std::io::ErrorKind,
+        os_code: Option<i32>,
+    },
+    NeedsRecovery,
+    SuperblockSequenceOverflow,
+}
+
+impl StorageError {
+    pub(crate) fn from_io(
+        file: FileId,
+        operation: Operation,
+        error: &std::io::Error,
+    ) -> StorageError {
+        StorageError::Io {
+            file,
+            operation,
+            kind: error.kind(),
+            os_code: error.raw_os_error(),
+        }
+    }
+
+    pub(crate) fn kind(self) -> std::io::ErrorKind {
+        match self {
+            StorageError::Io { kind, .. } => kind,
+            StorageError::NeedsRecovery => std::io::ErrorKind::Other,
+            StorageError::SuperblockSequenceOverflow => std::io::ErrorKind::InvalidData,
+        }
+    }
+
+    fn superblock_sequence_overflow() -> StorageError {
+        StorageError::SuperblockSequenceOverflow
+    }
+
+    pub(crate) fn needs_recovery() -> StorageError {
+        StorageError::NeedsRecovery
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StorageError::Io {
+                file,
+                operation,
+                kind,
+                os_code: Some(code),
+            } => write!(f, "{file} {operation}: {kind} (os error {code})"),
+            StorageError::Io {
+                file,
+                operation,
+                kind,
+                os_code: None,
+            } => write!(f, "{file} {operation}: {kind}"),
+            StorageError::NeedsRecovery => f.write_str(
+                "storage needs recovery after a prior fault; check disk health and restart the node",
             ),
-            None => write!(f, "{} {operation}: {}", self.file, self.kind),
+            StorageError::SuperblockSequenceOverflow => f.write_str(
+                "superblock sequence counter reached its limit; resync in a fresh data directory",
+            ),
         }
     }
 }
@@ -823,43 +838,40 @@ pub enum CorruptReason {
     BlockData,
 }
 
+impl CorruptReason {
+    const fn recovery(self) -> &'static str {
+        match self {
+            CorruptReason::GenesisMismatch => "check network and datadir",
+            _ => "restore from backup or resync in a fresh data directory",
+        }
+    }
+}
+
 impl std::fmt::Display for CorruptReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CorruptReason::Superblock => write!(f, "no valid superblock copy"),
-            CorruptReason::HeaderSector => write!(f, "corrupt header sector"),
-            CorruptReason::HeadersTruncated => write!(f, "headers file is shorter than superblock"),
-            CorruptReason::ReorgStaging => write!(f, "corrupt reorg staging data"),
-            CorruptReason::GenesisMismatch => write!(f, "stored genesis does not match network"),
-            CorruptReason::TipMismatch => write!(f, "stored tip does not match superblock"),
-            CorruptReason::BlockMetaSector => write!(f, "corrupt block metadata sector"),
-            CorruptReason::BlockMetaTruncated => {
-                write!(f, "block metadata file is shorter than superblock")
-            }
-            CorruptReason::FilterMetaSector => write!(f, "corrupt filter metadata sector"),
-            CorruptReason::FilterMetaTruncated => {
-                write!(f, "filter metadata file is shorter than superblock")
-            }
-            CorruptReason::TxposMetaSector => write!(f, "corrupt txpos metadata sector"),
-            CorruptReason::TxposMetaTruncated => {
-                write!(f, "txpos metadata file is shorter than superblock")
-            }
-            CorruptReason::TxposDirSector => write!(f, "corrupt txpos directory sector"),
-            CorruptReason::TxposDirTruncated => {
-                write!(f, "txpos directory file is shorter than superblock")
-            }
-            CorruptReason::TxposDataSector => write!(f, "corrupt txpos data sector"),
-            CorruptReason::TxposDataTruncated => {
-                write!(f, "txpos data file is shorter than superblock")
-            }
-            CorruptReason::TxidMetaSector => write!(f, "corrupt txid metadata sector"),
-            CorruptReason::TxidMetaTruncated => {
-                write!(f, "txid metadata file is shorter than superblock")
-            }
-            CorruptReason::TxidGrid => write!(f, "corrupt txid grid"),
-            CorruptReason::UtxoGrid => write!(f, "corrupt utxo grid"),
-            CorruptReason::BlockData => write!(f, "corrupt stored block or undo data"),
-        }
+        f.write_str(match self {
+            CorruptReason::Superblock => "main storage record is damaged or missing",
+            CorruptReason::HeaderSector => "block headers are damaged",
+            CorruptReason::HeadersTruncated => "block headers are incomplete",
+            CorruptReason::ReorgStaging => "saved chain reorganization is damaged",
+            CorruptReason::GenesisMismatch => "genesis block does not match this network",
+            CorruptReason::TipMismatch => "chain tip does not match the block headers",
+            CorruptReason::BlockMetaSector => "block metadata is damaged",
+            CorruptReason::BlockMetaTruncated => "block metadata is incomplete",
+            CorruptReason::FilterMetaSector => "block filter index is damaged",
+            CorruptReason::FilterMetaTruncated => "block filter index is incomplete",
+            CorruptReason::TxposMetaSector => "transaction position metadata is damaged",
+            CorruptReason::TxposMetaTruncated => "transaction position metadata is incomplete",
+            CorruptReason::TxposDirSector => "transaction position lookup table is damaged",
+            CorruptReason::TxposDirTruncated => "transaction position lookup table is incomplete",
+            CorruptReason::TxposDataSector => "transaction position data is damaged",
+            CorruptReason::TxposDataTruncated => "transaction position data is incomplete",
+            CorruptReason::TxidMetaSector => "transaction ID index metadata is damaged",
+            CorruptReason::TxidMetaTruncated => "transaction ID index metadata is incomplete",
+            CorruptReason::TxidGrid => "transaction ID index is damaged",
+            CorruptReason::UtxoGrid => "unspent transaction output (UTXO) set is damaged",
+            CorruptReason::BlockData => "stored block or undo data is damaged",
+        })
     }
 }
 
@@ -912,9 +924,13 @@ impl std::fmt::Display for OpenError {
         match self {
             OpenError::Io(error) => write!(f, "{error}"),
             OpenError::Locked => write!(f, "data directory is locked by another process"),
+            OpenError::UnsupportedFormatVersion { expected, found } if found > expected => write!(
+                f,
+                "data directory format version {found} is newer than supported version {expected}; upgrade elo"
+            ),
             OpenError::UnsupportedFormatVersion { expected, found } => write!(
                 f,
-                "data directory has format version {found}, expected {expected}"
+                "data directory format version {found} is older than required version {expected}; resync in a fresh data directory"
             ),
             OpenError::WrongNetwork { expected, found } => {
                 match crate::chainparams::Network::from_magic(*found) {
@@ -932,7 +948,9 @@ impl std::fmt::Display for OpenError {
                     ),
                 }
             }
-            OpenError::Corrupt(reason) => write!(f, "corrupt store: {reason}"),
+            OpenError::Corrupt(reason) => {
+                write!(f, "corrupt store: {reason}; {}", reason.recovery())
+            }
             OpenError::InvalidHeader(error) => write!(f, "stored header failed check: {error}"),
         }
     }
@@ -15367,10 +15385,12 @@ mod tests {
         let io_err = open_sim(io_fail_on_sb, network).unwrap_err();
         assert!(matches!(
             io_err,
-            super::OpenError::Io(ref err)
-                if err.file == super::FileId::Superblock
-                    && err.operation == super::Operation::Read
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
+            super::OpenError::Io(super::StorageError::Io {
+                file: super::FileId::Superblock,
+                operation: super::Operation::Read,
+                kind: std::io::ErrorKind::PermissionDenied,
+                ..
+            })
         ));
         assert!(io_err.to_string().contains("superblock read:"), "{io_err}");
 
@@ -15431,7 +15451,7 @@ mod tests {
         assert_eq!(
             old_err.to_string(),
             format!(
-                "data directory has format version 1, expected {}",
+                "data directory format version 1 is older than required version {}; resync in a fresh data directory",
                 super::FORMAT_VERSION
             )
         );
@@ -15448,12 +15468,21 @@ mod tests {
                 }
             }
         }
+        let future_err = open_sim(future_format, network).unwrap_err();
         assert_eq!(
-            open_sim(future_format, network).unwrap_err(),
+            future_err,
             super::OpenError::UnsupportedFormatVersion {
                 expected: super::FORMAT_VERSION,
                 found: super::FORMAT_VERSION + 1,
             }
+        );
+        assert_eq!(
+            future_err.to_string(),
+            format!(
+                "data directory format version {} is newer than supported version {}; upgrade elo",
+                super::FORMAT_VERSION + 1,
+                super::FORMAT_VERSION
+            )
         );
     }
 
@@ -16587,10 +16616,12 @@ mod tests {
         io_err_prior.set_fail_at(9, std::io::ErrorKind::PermissionDenied);
         assert!(matches!(
             open_sim(io_err_prior, network),
-            Err(super::OpenError::Io(err))
-                if err.file == super::FileId::Headers
-                    && err.operation == super::Operation::Read
-                    && err.kind() == std::io::ErrorKind::PermissionDenied
+            Err(super::OpenError::Io(super::StorageError::Io {
+                file: super::FileId::Headers,
+                operation: super::Operation::Read,
+                kind: std::io::ErrorKind::PermissionDenied,
+                ..
+            }))
         ));
 
         let (replayed_store, replayed, after_replay) = open_sim(pending_disk, network).unwrap();
@@ -17607,22 +17638,13 @@ mod tests {
         let before_max = super::SuperblockSequence::new(u64::MAX - 1).unwrap();
         assert_eq!(before_max.next().unwrap(), max_clean);
         let err = before_max.next_pending().unwrap_err();
-        assert_eq!(err.file, super::FileId::Superblock);
-        assert_eq!(err.operation, super::Operation::Write);
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(err.os_code, None);
+        assert_eq!(err, super::StorageError::SuperblockSequenceOverflow);
 
         let err = max_clean.next().unwrap_err();
-        assert_eq!(err.file, super::FileId::Superblock);
-        assert_eq!(err.operation, super::Operation::Write);
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(err.os_code, None);
+        assert_eq!(err, super::StorageError::SuperblockSequenceOverflow);
 
         let err = max_clean.next_pending().unwrap_err();
-        assert_eq!(err.file, super::FileId::Superblock);
-        assert_eq!(err.operation, super::Operation::Write);
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-        assert_eq!(err.os_code, None);
+        assert_eq!(err, super::StorageError::SuperblockSequenceOverflow);
     }
 
     #[test]
@@ -17777,10 +17799,7 @@ mod tests {
         assert_eq!(store.blocks_height(), 35);
 
         let assert_sequence_overflow = |err: super::StorageError| {
-            assert_eq!(err.file, super::FileId::Superblock);
-            assert_eq!(err.operation, super::Operation::Write);
-            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-            assert_eq!(err.os_code, None);
+            assert_eq!(err, super::StorageError::SuperblockSequenceOverflow);
         };
 
         let seq_max = super::SuperblockSequence::new(u64::MAX).unwrap();
@@ -18340,9 +18359,15 @@ mod tests {
         let super::ReadBlockError::Io(error) = read().unwrap_err() else {
             panic!("second chunk read must preserve I/O errors");
         };
-        assert_eq!(error.file, file);
-        assert_eq!(error.operation, super::Operation::Read);
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error,
+            super::StorageError::Io {
+                file,
+                operation: super::Operation::Read,
+                kind: std::io::ErrorKind::PermissionDenied,
+                os_code: None,
+            }
+        );
         assert_eq!(read().unwrap(), payload);
 
         storage
@@ -20955,6 +20980,102 @@ mod tests {
         let headers_err =
             super::StorageError::from_io(super::FileId::Headers, super::Operation::Open, &io_err);
         assert_eq!(headers_err.to_string(), "headers open: entity not found");
+    }
+
+    const CORRUPT_REASONS: [super::CorruptReason; 21] = [
+        super::CorruptReason::Superblock,
+        super::CorruptReason::HeaderSector,
+        super::CorruptReason::HeadersTruncated,
+        super::CorruptReason::ReorgStaging,
+        super::CorruptReason::GenesisMismatch,
+        super::CorruptReason::TipMismatch,
+        super::CorruptReason::BlockMetaSector,
+        super::CorruptReason::BlockMetaTruncated,
+        super::CorruptReason::FilterMetaSector,
+        super::CorruptReason::FilterMetaTruncated,
+        super::CorruptReason::TxposMetaSector,
+        super::CorruptReason::TxposMetaTruncated,
+        super::CorruptReason::TxposDirSector,
+        super::CorruptReason::TxposDirTruncated,
+        super::CorruptReason::TxposDataSector,
+        super::CorruptReason::TxposDataTruncated,
+        super::CorruptReason::TxidMetaSector,
+        super::CorruptReason::TxidMetaTruncated,
+        super::CorruptReason::TxidGrid,
+        super::CorruptReason::UtxoGrid,
+        super::CorruptReason::BlockData,
+    ];
+
+    #[test]
+    fn storage_faults_without_io_tell_the_operator_how_to_recover() {
+        assert_eq!(
+            super::StorageError::needs_recovery().to_string(),
+            "storage needs recovery after a prior fault; check disk health and restart the node"
+        );
+        assert_eq!(
+            super::StorageError::superblock_sequence_overflow().to_string(),
+            "superblock sequence counter reached its limit; resync in a fresh data directory"
+        );
+    }
+
+    #[test]
+    fn corrupt_store_errors_use_plain_names_and_tell_the_operator_how_to_recover() {
+        let mut messages = std::collections::BTreeSet::new();
+        for (index, reason) in CORRUPT_REASONS.into_iter().enumerate() {
+            assert_eq!(reason as usize, index);
+            let message = super::OpenError::Corrupt(reason).to_string();
+            let recovery = if reason == super::CorruptReason::GenesisMismatch {
+                "; check network and datadir"
+            } else {
+                "; restore from backup or resync in a fresh data directory"
+            };
+            assert!(message.ends_with(recovery), "{message}");
+            assert!(message.len() <= 140, "{} {message}", message.len());
+            for internal in ["superblock", "sector", "staging", "txpos", "txid", "grid"] {
+                assert!(!message.contains(internal), "{internal}: {message}");
+            }
+            assert!(messages.insert(message));
+        }
+        assert_eq!(messages.len(), CORRUPT_REASONS.len());
+    }
+
+    #[test]
+    fn open_errors_fit_in_the_exit_event_with_a_100_byte_datadir() {
+        let network_dir = format!("/{}", "d".repeat(99));
+        let longest_io = super::StorageError::Io {
+            file: super::FileId::FilterSegment(u32::MAX),
+            operation: super::Operation::CreateDir,
+            kind: std::io::ErrorKind::ReadOnlyFilesystem,
+            os_code: Some(i32::MIN),
+        };
+        let errors = CORRUPT_REASONS
+            .into_iter()
+            .map(super::OpenError::Corrupt)
+            .chain(
+                [
+                    longest_io,
+                    super::StorageError::needs_recovery(),
+                    super::StorageError::superblock_sequence_overflow(),
+                ]
+                .map(super::OpenError::Io),
+            )
+            .chain(
+                [0, u32::MAX].map(|found| super::OpenError::UnsupportedFormatVersion {
+                    expected: super::FORMAT_VERSION,
+                    found,
+                }),
+            );
+        for error in errors {
+            let mut stdout = Vec::new();
+            crate::logging::Last::Exit {
+                reason: &format_args!("storage: {network_dir}: {error}"),
+            }
+            .write(&mut stdout, &mut Vec::new());
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                format!("level=error event=exit reason=\"storage: {network_dir}: {error}\"\n")
+            );
+        }
     }
 
     #[test]
@@ -23726,7 +23847,7 @@ mod tests {
         for target_count in [50, 100] {
             assert_eq!(
                 live_store.truncate_txpos_to(target_count),
-                Err(super::StorageError {
+                Err(super::StorageError::Io {
                     file: super::FileId::TxposMeta,
                     operation: super::Operation::Read,
                     kind: std::io::ErrorKind::InvalidData,
@@ -23936,7 +24057,10 @@ mod tests {
                 .disk()
                 .set_fail_at(op_index, std::io::ErrorKind::Other);
             match super::HeaderStore::open_with_segment_limit(Box::new(io_shared), network, 64) {
-                Err(super::OpenError::Io(err)) if err.file == super::FileId::TxidGrid => {
+                Err(super::OpenError::Io(super::StorageError::Io {
+                    file: super::FileId::TxidGrid,
+                    ..
+                })) => {
                     saw_txid_grid_open_io = true;
                     break;
                 }
@@ -23997,7 +24121,7 @@ mod tests {
         for target_count in [50, 100] {
             assert_eq!(
                 live_txid_store.truncate_txid_to(target_count),
-                Err(super::StorageError {
+                Err(super::StorageError::Io {
                     file: super::FileId::TxidMeta,
                     operation: super::Operation::Read,
                     kind: std::io::ErrorKind::InvalidData,
@@ -24136,7 +24260,10 @@ mod tests {
                 block_hash: hashes[99],
                 keys: &key_storage[99],
             }]) {
-                Err(err) if err.file == super::FileId::TxidMeta => {
+                Err(super::StorageError::Io {
+                    file: super::FileId::TxidMeta,
+                    ..
+                }) => {
                     try_shared.disk().clear_fail();
                     assert_eq!(
                         try_store.find_txid_candidates(prefix0).unwrap(),
@@ -26822,8 +26949,14 @@ mod tests {
         let super::ReadBlockError::Io(error) = full.read().unwrap_err() else {
             panic!("expected metadata read error");
         };
-        assert_eq!(error.file, super::FileId::BlockMeta);
-        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(matches!(
+            error,
+            super::StorageError::Io {
+                file: super::FileId::BlockMeta,
+                kind: std::io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
         shared
             .disk()
             .set_fail_once_at(0, std::io::ErrorKind::UnexpectedEof);

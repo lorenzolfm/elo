@@ -8951,7 +8951,11 @@ mod tests {
             Some(crate::utxo_forest::OutNum::new(106).unwrap())
         );
 
-        for found in [1u32, 2u32, crate::storage::FORMAT_VERSION + 1] {
+        for (found, guidance) in [
+            (1u32, "; resync in a fresh data directory"),
+            (2u32, "; resync in a fresh data directory"),
+            (crate::storage::FORMAT_VERSION + 1, "; upgrade elo"),
+        ] {
             let mut old_disk = post_reorg_disk.clone();
             let sb_bytes = old_disk.durable_bytes_mut(crate::storage::FileId::Superblock);
             let body_end = crate::storage::SECTOR_SIZE - 32;
@@ -8983,13 +8987,7 @@ mod tests {
                     found,
                 }
             );
-            assert_eq!(
-                open_err.to_string(),
-                format!(
-                    "data directory has format version {found}, expected {}",
-                    crate::storage::FORMAT_VERSION
-                )
-            );
+            assert!(open_err.to_string().ends_with(guidance), "{open_err}");
         }
     }
 
@@ -15689,6 +15687,10 @@ mod tests {
         );
         assert!(chain.inner.borrow_mut().checkpoint_utxo().is_err());
         assert!(chain.inner.borrow().needs_recovery());
+        assert_eq!(
+            chain.inner.borrow_mut().checkpoint_utxo(),
+            Err(crate::storage::StorageError::needs_recovery())
+        );
         drop(chain);
 
         let recovered = super::Chain::open_with_storage_and_nursery_bytes(
