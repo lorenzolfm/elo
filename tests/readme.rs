@@ -488,6 +488,8 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--embedded-asmap",
 ];
 
+const RESET_SETTINGS: &[&str] = &["no-asmap = false", "no-proxy = true", "no-onion = true"];
+
 fn check_config_parity(
     reference: &str,
     main_rs: &str,
@@ -532,14 +534,16 @@ fn check_config_parity(
             "docs/reference.md config keys {reference_keys:?} differ from src/config.rs keys {code_keys:?}"
         ));
     }
-    if !help.contains("no-asmap = false") {
-        return Err("elo --help does not document 'no-asmap = false'".to_owned());
-    }
-    if !reference_section(reference, "Configuration").contains("`no-asmap = false`") {
-        return Err(
-            "docs/reference.md Configuration section does not document `no-asmap = false`"
-                .to_owned(),
-        );
+    let configuration = reference_section(reference, "Configuration");
+    for reset in RESET_SETTINGS {
+        if !help.contains(reset) {
+            return Err(format!("elo --help does not document '{reset}'"));
+        }
+        if !configuration.contains(&format!("`{reset}`")) {
+            return Err(format!(
+                "docs/reference.md Configuration section does not document `{reset}`"
+            ));
+        }
     }
     Ok(())
 }
@@ -1310,9 +1314,19 @@ fn drift_checks_detect_removed_interfaces() {
     assert_ne!(omitted_from_config_rs, config_rs);
     assert!(check_config_parity(&reference, &main_rs, &omitted_from_config_rs, &help).is_err());
 
-    let missing_no_asmap_doc = help.replacen("no-asmap = false", "no-asmap", 1);
-    assert_ne!(missing_no_asmap_doc, help);
-    assert!(check_config_parity(&reference, &main_rs, &config_rs, &missing_no_asmap_doc).is_err());
+    for reset in RESET_SETTINGS {
+        let (key, _) = reset.split_once(" = ").unwrap();
+        let missing_help_reset = help.replace(reset, key);
+        assert_ne!(missing_help_reset, help);
+        assert!(
+            check_config_parity(&reference, &main_rs, &config_rs, &missing_help_reset).is_err()
+        );
+        let missing_reference_reset = reference.replace(reset, key);
+        assert_ne!(missing_reference_reset, reference);
+        assert!(
+            check_config_parity(&missing_reference_reset, &main_rs, &config_rs, &help).is_err()
+        );
+    }
 
     let missing_cookie_rule = reference.replacen("`<datadir>/.cookie`", "`<datadir>/cookie`", 1);
     assert_ne!(missing_cookie_rule, reference);

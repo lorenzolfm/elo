@@ -331,56 +331,78 @@ fn peer_errors_report_the_item_line_and_escape_controls_even_in_inactive_section
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+fn assert_regtest_dials_listener(
+    conf: &std::path::Path,
+    flags: &[&str],
+    config: impl Fn(std::net::SocketAddr) -> String,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::write(conf, config(listener.local_addr().unwrap())).unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--conf", conf.to_str().unwrap()])
+        .args(flags)
+        .arg("regtest")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut connected = false;
+    while std::time::Instant::now() < deadline {
+        match listener.accept() {
+            Ok(_) => {
+                connected = true;
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("accepting regtest peer from {conf:?} {flags:?}: {error}");
+            }
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "elo exited early with {status}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        connected,
+        "elo did not dial regtest peer from {conf:?} {flags:?}"
+    );
+}
+
 #[test]
 fn regtest_starts_from_conf_connect_and_multiline_peer_without_cli_flags() {
     let dir = temp_dir("regtest-conf");
-    for (name, key) in [("connect.toml", "connect"), ("peer.toml", "peer")] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let conf = dir.join(name);
-        std::fs::write(
-            &conf,
-            format!("[regtest]\n{key} = [\n  # local regtest peer\n  \"{addr}\",\n]\n"),
-        )
-        .unwrap();
-
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
-            .args(["--conf", conf.to_str().unwrap(), "regtest"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut connected = false;
-        while std::time::Instant::now() < deadline {
-            match listener.accept() {
-                Ok(_) => {
-                    connected = true;
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!("accepting regtest peer from {name}: {error}");
-                }
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                let output = child.wait_with_output().unwrap();
-                panic!(
-                    "elo exited early with {status}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(connected, "elo did not dial regtest peer from {name}");
+    for key in ["connect", "peer"] {
+        assert_regtest_dials_listener(&dir.join(format!("{key}.toml")), &[], |addr| {
+            format!("[regtest]\n{key} = [\n  # local regtest peer\n  \"{addr}\",\n]\n")
+        });
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn regtest_dials_its_peer_directly_when_the_global_proxy_is_cleared() {
+    let dir = temp_dir("regtest-no-proxy");
+    let dead_proxy = "proxy = \"127.0.0.1:1\"\n";
+    assert_regtest_dials_listener(&dir.join("key.toml"), &[], |addr| {
+        format!("{dead_proxy}[regtest]\nno-proxy = true\nconnect = [\"{addr}\"]\n")
+    });
+    assert_regtest_dials_listener(&dir.join("flag.toml"), &["--no-proxy"], |addr| {
+        format!("{dead_proxy}[regtest]\nconnect = [\"{addr}\"]\n")
+    });
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
