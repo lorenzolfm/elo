@@ -16,7 +16,9 @@ const REFUSALS_MAX: usize = 8;
 
 const REFUSAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-const REFUSAL_READS_MAX: usize = 2_048;
+const REFUSAL_READS_MAX: usize = 16 * 1024;
+
+pub(crate) const REFUSAL_LENGTH_MAX: usize = REFUSAL_READS_MAX * DRAIN_LENGTH;
 
 const CHUNK_LINE_LENGTH_MAX: usize = 256;
 
@@ -915,6 +917,7 @@ async fn read_chunked_body(
     pending: &mut Vec<u8>,
     body_length_max: usize,
 ) -> Result<Vec<u8>, BodyError> {
+    assert!(pending.len() < HEAD_LENGTH_MAX);
     let mut reader = ChunkReader {
         stream,
         pending,
@@ -948,6 +951,7 @@ async fn read_chunked_body(
         trailers_length_left -= line.len() + LINE_END.len();
     }
     reader.discard_consumed();
+    assert!(pending.len() < HEAD_LENGTH_MAX);
     Ok(body)
 }
 

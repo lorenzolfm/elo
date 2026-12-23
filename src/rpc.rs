@@ -29,6 +29,7 @@ const BODY_LENGTH_MAX: usize = 1024 * 1024;
 const BLOCK_BODY_LENGTH_MAX: usize = 2 * crate::transaction::BLOCK_WEIGHT_MAX + BODY_LENGTH_MAX;
 
 const _: () = assert!(BODY_LENGTH_MAX < BLOCK_BODY_LENGTH_MAX);
+const _: () = assert!(BLOCK_BODY_LENGTH_MAX < crate::http::REFUSAL_LENGTH_MAX);
 const _: () = assert!(BODY_LENGTH_MAX >= 2 * crate::policy::STANDARD_TX_WEIGHT_MAX + 64 * 1024);
 
 const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -6306,6 +6307,14 @@ mod tests {
                         clients.push(tokio::net::TcpStream::connect(address).await.unwrap());
                     }
                     let mut refused = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let block_head = format!(
+                        "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
+                         Content-Length: {}\r\n\r\n",
+                        super::BLOCK_BODY_LENGTH_MAX
+                    );
+                    let block_body = vec![b' '; super::BLOCK_BODY_LENGTH_MAX];
+                    refused.write_all(block_head.as_bytes()).await.unwrap();
+                    refused.write_all(&block_body).await.unwrap();
                     let mut response = String::new();
                     refused.read_to_string(&mut response).await.unwrap();
                     assert!(
