@@ -518,6 +518,9 @@ hash=$(printf %s "$password" | openssl dgst -sha256 -hmac "$salt" -r | cut -d ' 
 echo "alice:$salt\$$hash"
 ```
 
+Use a long random password, such as the output of `openssl rand -hex 32`. elo does not limit the
+rate of password guesses, and a person who can read the entry can guess a weak password offline.
+
 Put the entry in single quotes on the command line, because a shell expands `$`. The flag is
 repeatable up to 16 times. Two entries can have the same user, so that the old and the new password
 both work during a change:
