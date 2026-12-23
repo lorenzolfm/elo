@@ -35,31 +35,48 @@ for (( attempt = 1; attempt <= readiness_attempts_max; attempt += 1 )); do
   test "$(docker inspect "$container_id" --format '{{.State.Running}}')" = true || break
   sleep 1
 done
-for asset in \
-  /:index.html:text/html \
-  /styles.css:styles.css:text/css \
-  /app.js:app.js:application/javascript \
-  /favicon.svg:favicon.svg:image/svg+xml
-do
-  IFS=: read -r path source_file expected_type <<< "$asset"
+revalidated="no-cache"
+kept="public, max-age=2592000"
+assets=(
+  "/|index.html|text/html|$revalidated"
+  "/styles.css|styles.css|text/css|$revalidated"
+  "/app.js|app.js|application/javascript|$revalidated"
+  "/favicon.svg|favicon.svg|image/svg+xml|$revalidated"
+)
+for font in archivo martian-mono; do
+  assets+=("/fonts/$font.woff2|fonts/$font.woff2|font/woff2|$kept")
+  assets+=("/fonts/$font-OFL.txt|fonts/$font-OFL.txt|text/plain|$revalidated")
+done
+stills_count=0
+for still in "$site_dir"/stills/*.webp; do
+  test -f "$still"
+  name="${still##*/}"
+  assets+=("/stills/$name|stills/$name|image/webp|$kept")
+  stills_count=$(( stills_count + 1 ))
+done
+test "$stills_count" -gt 0
+mkdir "$temp_dir/fonts" "$temp_dir/stills"
+for asset in "${assets[@]}"; do
+  IFS='|' read -r path source_file expected_type expected_cache <<< "$asset"
   test -f "$site_dir/$source_file"
   size_bytes="$(stat --format=%s -- "$site_dir/$source_file")"
   test "$size_bytes" -gt 0
   body="$temp_dir/$source_file"
   response="$(curl --silent --show-error --noproxy '*' --max-time "$request_timeout_s" \
     --max-filesize "$size_bytes" --output "$body" \
-    --write-out '%{http_code}\t%{content_type}' "http://$endpoint$path")"
-  status="${response%%$'\t'*}"
-  content_type="${response#*$'\t'}"
+    --write-out '%{http_code}\t%{content_type}\t%header{cache-control}' "http://$endpoint$path")"
+  IFS=$'\t' read -r status content_type cache_control <<< "$response"
   content_type="${content_type%%;*}"
   test "$status" = 200
   test "$content_type" = "$expected_type"
+  test "$cache_control" = "$expected_cache"
   cmp --silent "$body" "$site_dir/$source_file"
 done
-grep --fixed-strings --quiet '<title>elo — A Bitcoin node daemon written in Rust</title>' "$temp_dir/index.html"
+grep --fixed-strings --quiet '<title>elo, a Bitcoin node written in Rust</title>' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'href="favicon.svg"' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'href="styles.css"' "$temp_dir/index.html"
-grep --fixed-strings --quiet 'src="favicon.svg"' "$temp_dir/index.html"
+grep --fixed-strings --quiet 'href="fonts/archivo.woff2"' "$temp_dir/index.html"
+grep --fixed-strings --quiet 'url("fonts/martian-mono.woff2")' "$temp_dir/styles.css"
 grep --fixed-strings --quiet 'src="app.js"' "$temp_dir/index.html"
 missing_status="$(curl --silent --show-error --noproxy '*' --max-time "$request_timeout_s" \
   --output /dev/null --write-out '%{http_code}' "http://$endpoint/does-not-exist")"

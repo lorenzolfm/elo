@@ -92,7 +92,7 @@
         commentGlobs = {
           rust = ["*.rs"];
           nix = ["*.nix"];
-          bash = ["*.sh" ".envrc" ".gitignore" "pre-commit"];
+          bash = ["*.sh" ".envrc" ".gitignore" "pre-commit" "default.conf"];
           yaml = ["*.yml" "*.yaml"];
           toml = ["*.toml"];
           html = ["*.html" "*.svg"];
@@ -100,7 +100,7 @@
           javascript = ["*.js"];
           dockerfile = ["Dockerfile"];
         };
-        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./docs/reference.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*"];
+        commentFree = ["./Cargo.lock" "./fuzz/Cargo.lock" "./flake.lock" "./README.md" "./AGENTS.md" "./docs/reference.md" "./fuzz/corpus/*" "./data/ip_asn.dat" "./tests/fixtures/format3/*" "./tests/fixtures/format4/*" "./site/fonts/*.woff2" "./site/fonts/*-OFL.txt" "./site/stills/*.webp"];
         commentRead = pkgs.lib.concatStringsSep "|" (
           map (glob:
             if pkgs.lib.hasInfix "/" glob

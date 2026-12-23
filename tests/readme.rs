@@ -406,6 +406,32 @@ fn check_cli_parity(reference: &str, main_rs: &str, help: &str) -> Result<(), St
     Ok(())
 }
 
+fn extract_help_config_keys(help: &str) -> Result<std::collections::BTreeSet<String>, String> {
+    let marker = "Supported keys match the runtime";
+    let start = help
+        .find(marker)
+        .ok_or_else(|| "elo --help missing supported config keys list".to_owned())?;
+    let rest = &help[start + marker.len()..];
+    let open = rest
+        .find('(')
+        .ok_or_else(|| "elo --help missing '(' in supported config keys list".to_owned())?;
+    let after_open = &rest[open + 1..];
+    let close = after_open
+        .find(')')
+        .ok_or_else(|| "elo --help missing ')' in supported config keys list".to_owned())?;
+    let mut keys = std::collections::BTreeSet::new();
+    for entry in after_open[..close].split(',') {
+        let key = entry.trim();
+        if !key.is_empty() {
+            keys.insert(key.to_owned());
+        }
+    }
+    if keys.is_empty() {
+        return Err("no config keys extracted from elo --help".to_owned());
+    }
+    Ok(keys)
+}
+
 fn extract_config_keys(config_rs: &str) -> Result<std::collections::BTreeSet<String>, String> {
     let apply_key = find_block(config_rs, "fn apply_key(");
     let match_key = find_block(apply_key, "match key");

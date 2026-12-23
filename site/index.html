@@ -1,569 +1,236 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="still">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>elo — A Bitcoin node daemon written in Rust</title>
-  <meta name="description" content="An unapologetically opinionated Bitcoin node daemon written from scratch in Rust with TigerStyle engineering, a purpose-built database inspired by TigerBeetle, and reproducible Nix builds.">
-  <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f7f5f0" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#10100e" media="(prefers-color-scheme: dark)">
-  <link rel="canonical" href="https://elo.lorenzo.sh/">
-  <link rel="icon" type="image/svg+xml" href="favicon.svg">
-  <meta property="og:type" content="website">
-  <meta property="og:site_name" content="elo">
-  <meta property="og:url" content="https://elo.lorenzo.sh/">
-  <meta property="og:title" content="elo — A Bitcoin node daemon written in Rust">
-  <meta property="og:description" content="An unapologetically opinionated Bitcoin node daemon written from scratch in Rust: modern defaults, TigerStyle engineering, and a purpose-built database inspired by TigerBeetle.">
-  <meta name="twitter:card" content="summary">
-  <meta name="twitter:title" content="elo — A Bitcoin node daemon written in Rust">
-  <meta name="twitter:description" content="An unapologetically opinionated Bitcoin node daemon written from scratch in Rust: modern defaults, TigerStyle engineering, and a purpose-built database inspired by TigerBeetle.">
-  <link rel="stylesheet" href="styles.css">
+<meta charset="utf-8">
+<title>elo, a Bitcoin node written in Rust</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="elo is a Bitcoin node daemon written from scratch in Rust. It downloads the whole chain and checks every link.">
+<meta name="theme-color" content="#f7931a">
+<link rel="canonical" href="https://elo.lorenzo.sh/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="elo">
+<meta property="og:url" content="https://elo.lorenzo.sh/">
+<meta property="og:title" content="elo, a Bitcoin node written in Rust">
+<meta property="og:description" content="elo is a Bitcoin node daemon written from scratch in Rust. It downloads the whole chain and checks every link.">
+<meta name="twitter:card" content="summary">
+<link rel="preload" href="fonts/archivo.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="styles.css">
 </head>
-<body id="top">
-  <a class="skip-link" href="#main-content">Skip to main content</a>
+<body>
+<a class="skip" href="#install">Skip to the install commands</a>
+<canvas class="chain" aria-hidden="true"></canvas>
+<script>
+{
+  const moves = !matchMedia("(prefers-reduced-motion: reduce)").matches && innerHeight >= 520;
+  const options = {
+    antialias: true,
+    alpha: false,
+    powerPreference: "high-performance",
+    failIfMajorPerformanceCaveat: true,
+  };
+  const gl = moves ? document.querySelector(".chain").getContext("webgl2", options) : null;
+  if (gl) {
+    gl.clearColor(0.969, 0.576, 0.102, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    document.documentElement.className = "live";
+  }
+}
+</script>
 
-  <header class="site-header">
-    <div class="container header-inner">
-      <div class="brand-group">
-        <a class="brand" href="#top">
-          <img class="brand-mark" src="favicon.svg" alt="" width="28" height="28">
-          <span class="brand-name">elo</span>
-          <span class="sr-only">home</span>
-        </a>
-        <span class="brand-tag">opinionated bitcoin node</span>
-      </div>
-      <nav class="site-nav" aria-label="Primary">
-        <a href="#why">Why elo</a>
-        <a href="#database">Database</a>
-        <a href="#architecture">Architecture</a>
-        <a href="#start">Quickstart</a>
-        <a href="https://github.com/lorenzolfm/elo">GitHub</a>
-      </nav>
+<header class="top" data-over="orange">
+  <a class="home" href="#start" aria-label="elo, back to the start">
+    <svg viewBox="0 -44 372 154" aria-hidden="true"><path d="M20 55H130" stroke-width="18"/><path d="M136 64V55A41 41 0 0 0 95 14H55A41 41 0 0 0 55 96H126" stroke-width="28"/><path d="M184 -44V110" stroke-width="32"/><path d="M273 14H303A41 41 0 0 1 303 96H273A41 41 0 0 1 273 14Z" stroke-width="28"/></svg>
+  </a>
+  <p class="height" aria-hidden="true">block <span class="count">0</span></p>
+  <nav aria-label="Site">
+    <a href="#install">Install</a>
+    <a href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">Reference</a>
+    <a href="https://github.com/lorenzolfm/elo">GitHub</a>
+  </nav>
+</header>
+
+<main>
+<section id="start" class="hero" data-keep="out" data-field="orange" data-heights="0:0 1:0">
+  <div class="stage">
+    <h1>
+      <span class="spoken">elo</span>
+      <svg class="wordmark" viewBox="0 -44 372 154" aria-hidden="true"><path d="M20 55H130" stroke-width="18"/><path d="M136 64V55A41 41 0 0 0 95 14H55A41 41 0 0 0 55 96H126" stroke-width="28"/><path d="M184 -44V110" stroke-width="32"/><path d="M273 14H303A41 41 0 0 1 303 96H273A41 41 0 0 1 273 14Z" stroke-width="28"/><rect class="hole" x="246" y="28" width="84" height="54"/></svg>
+      <picture class="threaded"><source media="(max-width: 759px), (max-aspect-ratio: 86/100)" srcset="stills/hero-tall.webp"><img src="stills/hero.webp" alt="" loading="lazy" width="1187" height="1800"></picture>
+    </h1>
+    <div class="lede">
+      <p class="lead">A Bitcoin node, written from scratch in Rust. It takes the whole chain from strangers and checks every link.</p>
+      <p>Elo is Portuguese for the link of a chain.</p>
     </div>
-  </header>
+  </div>
+</section>
 
-  <main id="main-content" tabindex="-1">
-    <section class="hero" aria-labelledby="hero-heading">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <p class="eyebrow">
-            <span class="eyebrow-dot" aria-hidden="true"></span>
-            Rust 2024 &middot; <code>#![forbid(unsafe_code)]</code> &middot; Active development
-          </p>
-          <h1 id="hero-heading">An unapologetically opinionated Bitcoin node.</h1>
-          <p class="hero-lead">
-            <strong>elo</strong> is a validating Bitcoin daemon written from scratch in Rust. It trades decades of legacy configuration sprawl for safe modern defaults, <strong>TigerStyle</strong> engineering, and a purpose-built database inspired by TigerBeetle.
-          </p>
-          <div class="hero-actions">
-            <a class="btn btn-primary" href="#start">Quickstart</a>
-            <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo">Read source on GitHub</a>
-          </div>
-          <dl class="facts" aria-label="Verified repository facts">
-            <div class="fact">
-              <dt>Direct deps</dt>
-              <dd>3</dd>
-            </div>
-            <div class="fact">
-              <dt>Unsafe code</dt>
-              <dd>0</dd>
-            </div>
-            <div class="fact">
-              <dt>Fuzz targets</dt>
-              <dd>26</dd>
-            </div>
-            <div class="fact">
-              <dt>Networks</dt>
-              <dd>4</dd>
-            </div>
-          </dl>
-        </div>
-
-        <aside class="specimen" aria-label="Architecture overview and core design bets">
-          <div class="specimen-bar">
-            <span class="specimen-title">elo &mdash; architecture</span>
-            <span class="specimen-badge">mainnet &middot; testnet4 &middot; signet &middot; regtest</span>
-          </div>
-
-          <figure class="pipeline-figure">
-            <svg class="pipeline-svg" viewBox="0 0 540 120" role="img" aria-labelledby="pipeline-title pipeline-desc">
-              <title id="pipeline-title">elo high-level architecture</title>
-              <desc id="pipeline-desc">Outbound peers connect over BIP324 v2 with automatic v1 fallback, flow into anti-DoS header sync and full Taproot validation, persist to a purpose-built sector store and UTXO Coin Forest, and serve bounded logfmt stdout, Prometheus metrics, and cookie-authenticated JSON-RPC.</desc>
-              <line x1="120" y1="40" x2="144" y2="40" class="pipe-line"/>
-              <line x1="256" y1="40" x2="280" y2="40" class="pipe-line"/>
-              <line x1="408" y1="40" x2="432" y2="40" class="pipe-line"/>
-              <line x1="8" y1="75" x2="532" y2="75" class="pipe-line-muted"/>
-
-              <g class="pipe-node">
-                <rect x="8" y="14" width="112" height="52" rx="6"/>
-                <text x="64" y="36" text-anchor="middle" class="pipe-label">P2P v2/v1</text>
-                <text x="64" y="52" text-anchor="middle" class="pipe-sub">BIP324 &middot; ASMap</text>
-              </g>
-              <g class="pipe-node">
-                <rect x="144" y="14" width="112" height="52" rx="6"/>
-                <text x="200" y="36" text-anchor="middle" class="pipe-label">Validation</text>
-                <text x="200" y="52" text-anchor="middle" class="pipe-sub">Presync &middot; Taproot</text>
-              </g>
-              <g class="pipe-node pipe-node-accent">
-                <rect x="280" y="14" width="128" height="52" rx="6"/>
-                <text x="344" y="36" text-anchor="middle" class="pipe-label">Custom DB</text>
-                <text x="344" y="52" text-anchor="middle" class="pipe-sub">Sectors &middot; UTXO</text>
-              </g>
-              <g class="pipe-node">
-                <rect x="432" y="14" width="100" height="52" rx="6"/>
-                <text x="482" y="36" text-anchor="middle" class="pipe-label">Ops</text>
-                <text x="482" y="52" text-anchor="middle" class="pipe-sub">RPC &middot; /metrics</text>
-              </g>
-
-              <g class="pipe-pill">
-                <rect x="8" y="84" width="166" height="28" rx="5"/>
-                <text x="91" y="102" text-anchor="middle" class="pipe-sub">Opinionated defaults</text>
-              </g>
-              <g class="pipe-pill">
-                <rect x="186" y="84" width="168" height="28" rx="5"/>
-                <text x="270" y="102" text-anchor="middle" class="pipe-sub">TigerStyle bounded</text>
-              </g>
-              <g class="pipe-pill">
-                <rect x="366" y="84" width="166" height="28" rx="5"/>
-                <text x="449" y="102" text-anchor="middle" class="pipe-sub">Nix reproducible</text>
-              </g>
-            </svg>
-          </figure>
-
-          <figure class="bets-sample" aria-label="Summary of elo design bets">
-            <figcaption class="bets-header">core design bets</figcaption>
-            <dl class="bets-list">
-              <div class="bets-row">
-                <dt>defaults</dt>
-                <dd>BIP324 v2 first, anti-DoS presync, 3 direct crates</dd>
-              </div>
-              <div class="bets-row">
-                <dt>tigerstyle</dt>
-                <dd>safety first, static bounds, high assertion density</dd>
-              </div>
-              <div class="bets-row">
-                <dt>database</dt>
-                <dd>mirrored A/B sectors, UTXO Coin Forest, CoW Grid</dd>
-              </div>
-              <div class="bets-row">
-                <dt>operations</dt>
-                <dd>reproducible Nix builds, rootless OCI images</dd>
-              </div>
-            </dl>
-          </figure>
-        </aside>
-      </div>
-    </section>
-
-    <section class="section" id="why" aria-labelledby="why-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Why elo</p>
-          <h2 id="why-heading">Four opinionated bets, zero legacy sprawl</h2>
-          <p class="section-intro">
-            General-purpose nodes accumulate flags, compatibility shims, and external dependencies over decades. <code>elo</code> starts from a narrow, modern baseline where safety and auditability come first.
-          </p>
-        </div>
-
-        <div class="principle-list">
-          <article class="principle">
-            <div class="principle-num" aria-hidden="true">01</div>
-            <div class="principle-body">
-              <h3>Opinionated by design</h3>
-              <p>
-                Modern Bitcoin defaults without legacy configuration sprawl. Outbound peers negotiate BIP324 v2 encrypted transport first (with automatic v1 fallback), enforce two-pass anti-DoS header presync, and diversify slots across an embedded ASMap plus optional Tor v3 / SOCKS5 isolation. Only three direct crates (<code>bitcoin_hashes</code>, <code>secp256k1</code>, and <code>tokio</code>) sit under <code>#![forbid(unsafe_code)]</code>.
-              </p>
-            </div>
-          </article>
-
-          <article class="principle">
-            <div class="principle-num" aria-hidden="true">02</div>
-            <div class="principle-body">
-              <h3>TigerStyle engineering</h3>
-              <p>
-                Safety first, performance second, developer experience third. Channels, block windows, buffers, RPC batches, logs, and disk I/O all carry explicit static upper bounds. Compile-time and runtime assertions verify invariants continuously, state machines run under a deterministic simulator (<code>src/sim.rs</code>) and <code>SIGKILL</code> crash tests, 26 libFuzzer targets replay committed corpora, and an AST lint forbids comments so intent lives in types and tests.
-              </p>
-            </div>
-          </article>
-
-          <article class="principle">
-            <div class="principle-num" aria-hidden="true">03</div>
-            <div class="principle-body">
-              <h3>Purpose-built Bitcoin database</h3>
-              <p>
-                Inspired by TigerStyle and TigerBeetle, <code>elo</code> skips generic embedded key-value stores like LevelDB or RocksDB and their write amplification, compaction stalls, and opaque crash semantics. Its custom storage engine is designed from scratch for Bitcoin&rsquo;s append-heavy, reorg-capable, UTXO-dominated access patterns.
-              </p>
-            </div>
-          </article>
-
-          <article class="principle">
-            <div class="principle-num" aria-hidden="true">04</div>
-            <div class="principle-body">
-              <h3>Simple, reproducible operations</h3>
-              <p>
-                <code>flake.lock</code> and <code>rust-toolchain.toml</code> pin every input and compiler for byte-for-byte reproducible Nix builds. Loopback-first cookie-auth JSON-RPC, bounded <code>logfmt</code> stdout, pull-only Prometheus metrics, and rootless read-only OCI images ship out of the box.
-              </p>
-            </div>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-alt" id="database" aria-labelledby="database-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Purpose-built storage</p>
-          <h2 id="database-heading">A custom database shaped for Bitcoin</h2>
-          <p class="section-intro">
-            Bitcoin is not a generic key-value workload. <code>elo</code> builds every storage layer in-tree around explicit crash recovery, reversible reorgs, and predictable disk I/O.
-          </p>
-        </div>
-
-        <div class="card-grid">
-          <article class="card">
-            <h3>Crash-safe sector storage</h3>
-            <p>
-              Headers, raw blocks, undo data, and per-height metadata live in 4 KiB-aligned, checksummed sectors governed by a mirrored A/B superblock, single-process locking, and atomic reorg staging. On restart, <code>elo</code> verifies stored headers, truncates torn tails, and unwinds corrupted blocks automatically.
-            </p>
-          </article>
-
-          <article class="card">
-            <h3>Persistent UTXO Coin Forest</h3>
-            <p>
-              Unspent outputs buffer in a bounded in-memory nursery and flush into immutable, checksummed, compacted tables built for Bitcoin&rsquo;s short-lived UTXO churn and batched prefetching.
-            </p>
-          </article>
-
-          <article class="card">
-            <h3>Copy-on-Write block Grid</h3>
-            <p>
-              A 64 KiB Copy-on-Write block grid with explicit free-set tracking (<code>src/grid.rs</code>) backs the UTXO Coin Forest and optional transaction index, alongside optional BIP158 compact block filters and in-tree fuzzed scrubber, Utreexo, and SwiftSync modules.
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" id="architecture" aria-labelledby="architecture-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Architecture &amp; status</p>
-          <h2 id="architecture-heading">Four focused layers, honest boundaries</h2>
-          <p class="section-intro">
-            <code>elo</code> is under active development and not a drop-in replacement for Bitcoin Core. Every layer below runs in-tree on <code>main</code> across <code>mainnet</code>, <code>testnet4</code>, <code>signet</code>, and <code>regtest</code>.
-          </p>
-        </div>
-
-        <div class="arch-grid">
-          <article class="card">
-            <h3>P2P &amp; Peers</h3>
-            <p>
-              8 full and 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy support, and persistent address book and anchors.
-            </p>
-          </article>
-
-          <article class="card">
-            <h3>Sync &amp; Validation</h3>
-            <p>
-              Two-pass anti-DoS header sync, parallel block download, full consensus and Taproot script validation, and atomic branch reorgs.
-            </p>
-          </article>
-
-          <article class="card">
-            <h3>Storage Engine</h3>
-            <p>
-              4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, CoW block Grid, and optional BIP158 filters and txindex.
-            </p>
-          </article>
-
-          <article class="card">
-            <h3>Observability &amp; RPC</h3>
-            <p>
-              Bounded <code>logfmt</code> stdout, pull-only Prometheus <code>GET /metrics</code>, and loopback-first cookie-authenticated JSON-RPC (read-only chain and network queries plus <code>stop</code>).
-            </p>
-          </article>
-        </div>
-
-        <div class="status-strip">
-          <article class="status-card">
-            <div class="status-card-head">
-              <span class="badge badge-ok">Live today</span>
-              <h3>Working in the daemon</h3>
-            </div>
-            <p>
-              Multi-peer outbound BIP324 v2/v1 sync, full witness and Taproot block validation, crash-safe UTXO Coin Forest storage, BIP158 compact block filters, ASMap bucketing, <code>elo.toml</code> configuration, JSON-RPC, Prometheus metrics, and rootless OCI images.
-            </p>
-          </article>
-
-          <article class="status-card">
-            <div class="status-card-head">
-              <span class="badge badge-todo">Not built yet</span>
-              <h3>Explicitly out of scope for now</h3>
-            </div>
-            <p>
-              Inbound P2P listener, mempool and unconfirmed transaction relay, wallet or mining RPCs, and wiring the in-tree fuzzed Utreexo and SwiftSync modules into the live sync loop.
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section section-alt" id="start" aria-labelledby="start-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Quickstart</p>
-          <h2 id="start-heading">Build and run with Cargo, Nix, or Docker</h2>
-          <p class="section-intro">
-            Building with Cargo or Nix needs Linux (<code>x86_64</code> or <code>aarch64</code>). On macOS or Windows, run the published rootless GHCR image with Docker. The image is <code>linux/amd64</code> only, so Docker emulates it on Apple silicon, which is slower. Full CLI flags, TOML config, RPC, and metrics schemas live on GitHub.
-          </p>
-        </div>
-
-        <div class="install-switcher">
-          <div class="install-tabs" role="tablist" aria-label="Build and run method" hidden>
-            <button type="button" class="install-tab" role="tab" id="tab-cargo" aria-controls="panel-cargo">Cargo</button>
-            <button type="button" class="install-tab" role="tab" id="tab-nix" aria-controls="panel-nix">Nix</button>
-            <button type="button" class="install-tab" role="tab" id="tab-docker" aria-controls="panel-docker">Docker (GHCR)</button>
-          </div>
-
-          <div class="install-panel" id="panel-cargo">
-            <h3 class="track-noscript-title">Cargo</h3>
-            <div class="steps-grid">
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">1</span>
-                  <h3 id="step-1-heading">Build with Cargo</h3>
-                </div>
-                <p class="step-desc">Install a C compiler and use rustup to install Rust. Cargo uses the toolchain pinned in <code>rust-toolchain.toml</code>.</p>
-                <div class="code-wrap" data-copy-label="Build with Cargo">
-                  <pre tabindex="0" role="region" aria-labelledby="step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
-cd elo
-cargo build --release</code></pre>
-                </div>
-              </article>
-
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">2</span>
-                  <h3 id="step-2-heading">Run the daemon</h3>
-                </div>
-                <p class="step-desc">Sync Signet with Prometheus metrics, or connect to a local regtest peer on port <code>18444</code>. On regtest, elo serves JSON-RPC on port <code>18445</code>.</p>
-                <div class="code-stack">
-                  <div class="code-group">
-                    <p class="code-label" id="step-2-signet-label">Signet</p>
-                    <div class="code-wrap" data-copy-label="Run the Cargo binary (signet)">
-                      <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-signet-label"><code>./target/release/elo --datadir "$HOME/elo-data" --metrics 127.0.0.1:9332 signet</code></pre>
-                    </div>
-                  </div>
-                  <div class="code-group">
-                    <p class="code-label" id="step-2-regtest-label">Regtest</p>
-                    <div class="code-wrap" data-copy-label="Run the Cargo binary (regtest)">
-                      <pre tabindex="0" role="region" aria-labelledby="step-2-heading step-2-regtest-label"><code>./target/release/elo --datadir "$HOME/elo-data" --rpc 127.0.0.1:18445 --connect 127.0.0.1:18444 regtest</code></pre>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </div>
-
-          <div class="install-panel" id="panel-nix">
-            <h3 class="track-noscript-title">Nix</h3>
-            <div class="steps-grid">
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">1</span>
-                  <h3 id="nix-step-1-heading">Build with Nix</h3>
-                </div>
-                <p class="step-desc">Clone the repository and build <code>./result/bin/elo</code> reproducibly on <code>x86_64-linux</code> or <code>aarch64-linux</code>.</p>
-                <div class="code-wrap" data-copy-label="Build with Nix">
-                  <pre tabindex="0" role="region" aria-labelledby="nix-step-1-heading"><code>git clone https://github.com/lorenzolfm/elo.git
-cd elo
-nix build</code></pre>
-                </div>
-              </article>
-
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">2</span>
-                  <h3 id="nix-step-2-heading">Run the daemon</h3>
-                </div>
-                <p class="step-desc">Sync Signet with Prometheus metrics, or connect to a local regtest peer on port <code>18444</code>. On regtest, elo serves JSON-RPC on port <code>18445</code>.</p>
-                <div class="code-stack">
-                  <div class="code-group">
-                    <p class="code-label" id="nix-step-2-signet-label">Signet</p>
-                    <div class="code-wrap" data-copy-label="Run the Nix binary (signet)">
-                      <pre tabindex="0" role="region" aria-labelledby="tab-nix nix-step-2-heading nix-step-2-signet-label"><code>./result/bin/elo --datadir "$HOME/elo-data" --metrics 127.0.0.1:9332 signet</code></pre>
-                    </div>
-                  </div>
-                  <div class="code-group">
-                    <p class="code-label" id="nix-step-2-regtest-label">Regtest</p>
-                    <div class="code-wrap" data-copy-label="Run the Nix binary (regtest)">
-                      <pre tabindex="0" role="region" aria-labelledby="tab-nix nix-step-2-heading nix-step-2-regtest-label"><code>./result/bin/elo --datadir "$HOME/elo-data" --rpc 127.0.0.1:18445 --connect 127.0.0.1:18444 regtest</code></pre>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </div>
-
-          <div class="install-panel" id="panel-docker">
-            <h3 class="track-noscript-title">Docker (GHCR)</h3>
-            <div class="steps-grid">
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">1</span>
-                  <h3 id="docker-step-1-heading">Pull the image</h3>
-                </div>
-                <p class="step-desc">Pull the rootless OCI image (UID <code>65534</code>). To run the same build even if the tag moves, replace <code>:main</code> in the run commands below with <code>@sha256:&lt;digest&gt;</code> from the pull output.</p>
-                <div class="code-stack">
-                  <div class="code-group">
-                    <p class="code-label" id="docker-step-1-pull-label">Pull image</p>
-                    <div class="code-wrap" data-copy-label="Pull the GHCR image">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-1-heading docker-step-1-pull-label"><code>docker pull --platform linux/amd64 ghcr.io/lorenzolfm/elo:main</code></pre>
-                    </div>
-                  </div>
-                </div>
-              </article>
-
-              <article class="step-card">
-                <div class="step-head">
-                  <span class="step-num">2</span>
-                  <h3 id="docker-step-2-heading">Run the hardened container</h3>
-                </div>
-                <p class="step-desc">On Linux, the regtest command uses host networking to reach a local peer on port <code>18444</code>. To build locally on Linux, run <code>nix build .#elo-image &amp;&amp; docker load --input result</code> in the repository and use <code>elo:local</code> as the image.</p>
-                <div class="code-stack">
-                  <div class="code-group">
-                    <p class="code-label" id="docker-step-2-signet-label">Signet</p>
-                    <div class="code-wrap" data-copy-label="Run the rootless OCI image (signet)">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-signet-label"><code>docker run --rm --read-only --cap-drop ALL --platform linux/amd64 ghcr.io/lorenzolfm/elo:main signet</code></pre>
-                    </div>
-                  </div>
-                  <div class="code-group">
-                    <p class="code-label" id="docker-step-2-regtest-label">Regtest</p>
-                    <div class="code-wrap" data-copy-label="Run the rootless OCI image (regtest)">
-                      <pre tabindex="0" role="region" aria-labelledby="docker-step-2-heading docker-step-2-regtest-label"><code>docker run --rm --read-only --cap-drop ALL --platform linux/amd64 --network host ghcr.io/lorenzolfm/elo:main --connect 127.0.0.1 regtest</code></pre>
-                    </div>
-                  </div>
-                </div>
-              </article>
-            </div>
-          </div>
-        </div>
-
-        <div class="utility-grid">
-          <article class="utility-card">
-            <h3 id="step-3-heading">Configure with elo.toml</h3>
-            <p class="step-desc">
-              Pass <code>--conf &lt;path&gt;</code> or save <code>elo.toml</code> in the directory given to <code>--datadir</code> for automatic loading. The example uses a data directory relative to where you start elo.
-            </p>
-            <p class="step-desc">
-              CLI flags override the active network section (<code>[main]</code>, <code>[testnet4]</code>, <code>[signet]</code>, or <code>[regtest]</code>), which overrides global settings.
-            </p>
-            <p class="code-label">Supported keys</p>
-            <p class="step-desc" id="config-keys">
-              <code>datadir</code>, <code>blockfilterindex</code>, <code>txindex</code>, <code>nursery-bytes</code>, <code>mempool-bytes</code>, <code>metrics</code>, <code>rpc</code>, <code>rpc-cookie</code>, <code>v1</code>, <code>script-threads</code>, <code>asmap</code>, <code>no-asmap</code>, <code>proxy</code>, <code>onion</code>, <code>onlynet</code>, <code>peer</code>, <code>connect</code>
-            </p>
-            <p class="step-desc">
-              Use <code>no-asmap = false</code> to restore the embedded ASMap (the TOML equivalent of <code>--embedded-asmap</code>). <code>proxy</code> and <code>onion</code> accept <code>&lt;ip&gt;:&lt;port&gt;</code> or <code>localhost:&lt;port&gt;</code> without DNS.
-            </p>
-            <div class="code-wrap" data-copy-label="Configure with elo.toml">
-              <pre tabindex="0" role="region" aria-labelledby="step-3-heading"><code>datadir = "elo-data"
-
-[signet]
-metrics = "127.0.0.1:9332"
-
-[regtest]
-connect = ["127.0.0.1:18444"]
-rpc = "127.0.0.1:18445"</code></pre>
-            </div>
-          </article>
-
-          <article class="utility-card">
-            <h3 id="step-4-heading">Verify CI gates &amp; reproducibility</h3>
-            <p class="step-desc">
-              From the repository root, run the CI checks for your platform. These include formatting, Clippy, tests, and comment checks. On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.
-            </p>
-            <div class="code-stack">
-              <div class="code-group">
-                <p class="code-label" id="ci-label">CI checks</p>
-                <div class="code-wrap" data-copy-label="Run Nix flake checks">
-                  <pre tabindex="0" role="region" aria-labelledby="step-4-heading ci-label"><code>nix flake check</code></pre>
-                </div>
-              </div>
-              <div class="code-group">
-                <p class="step-desc">Build elo and its dependencies, then rebuild both. Nix reports an error if the outputs differ.</p>
-                <p class="code-label" id="repro-label">Reproducibility</p>
-                <div class="code-wrap" data-copy-label="Verify Nix build reproducibility">
-                  <pre tabindex="0" role="region" aria-labelledby="step-4-heading repro-label"><code>nix build .#elo .#elo.cargoArtifacts
-nix build --rebuild .#elo .#elo.cargoArtifacts</code></pre>
-                </div>
-              </div>
-            </div>
-          </article>
-        </div>
-
-        <div class="reference-bar">
-          <p>
-            Need every CLI flag, TOML setting, logfmt event, Prometheus metric, or JSON-RPC method? Pass <code>--help</code> to the binary or container, or browse the full reference on GitHub.
-          </p>
-          <a class="btn btn-secondary" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">Open docs/reference.md</a>
-        </div>
-
-        <span id="copy-status" class="sr-only" role="status" aria-live="polite"></span>
-      </div>
-    </section>
-
-    <section class="section" id="links" aria-labelledby="links-heading">
-      <div class="container">
-        <div class="section-head">
-          <p class="section-kicker">Resources</p>
-          <h2 id="links-heading">Code, reference docs, and images</h2>
-        </div>
-
-        <div class="links-grid">
-          <a class="link-card" href="https://github.com/lorenzolfm/elo">
-            <span class="link-title">GitHub repository</span>
-            <span class="link-desc">Browse the Rust source, Nix flake, simulator, and ast-grep rules.</span>
-            <span class="link-url">github.com/lorenzolfm/elo</span>
-          </a>
-
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">
-            <span class="link-title">Reference documentation</span>
-            <span class="link-desc">Exhaustive CLI, TOML config, logfmt, Prometheus metrics, and JSON-RPC reference.</span>
-            <span class="link-url">docs/reference.md</span>
-          </a>
-
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/issues">
-            <span class="link-title">Issues &amp; roadmap</span>
-            <span class="link-desc">Follow design work on storage, P2P, validation, and sync protocols.</span>
-            <span class="link-url">github.com/lorenzolfm/elo/issues</span>
-          </a>
-
-          <a class="link-card" href="https://github.com/lorenzolfm/elo/pkgs/container/elo">
-            <span class="link-title">Container images (GHCR)</span>
-            <span class="link-desc">Rootless OCI images for <code>elo</code>, <code>elo-fuzz</code>, and <code>elo-mutants</code>.</span>
-            <span class="link-url">ghcr.io/lorenzolfm/elo</span>
-          </a>
-        </div>
-      </div>
-    </section>
-  </main>
-
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <p>
-        <strong>elo</strong> &mdash; An opinionated Bitcoin node daemon by <a href="https://lorenzo.sh">Lorenzo Maturano</a>.
-      </p>
-      <nav class="footer-nav" aria-label="Footer">
-        <a href="#why">Why elo</a>
-        <a href="#database">Database</a>
-        <a href="#architecture">Architecture</a>
-        <a href="#start">Quickstart</a>
-        <a href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">Reference</a>
-        <a href="https://github.com/lorenzolfm/elo">GitHub</a>
-      </nav>
+<section id="headers" class="pin long" data-keep="in" data-field="white" data-heights="0:0 0.1:170 0.26:170 0.92:209999 1:209999">
+  <div class="stage">
+    <div class="steps">
+      <article data-step="0">
+        <h2>First, only the headers</h2>
+        <p>A header is 80 bytes: enough to prove the work, not enough to hold a payment. elo asks its peers for all of them before it asks for a single block.</p>
+      </article>
+      <article data-step="0.26">
+        <h2 id="presync-heading">It takes the chain once and keeps nothing</h2>
+        <p>Cheap headers are an old way to fill up a node. So on the first pass elo only remembers one salted bit for about every 600 headers.</p>
+        <pre class="log" tabindex="0" role="region" aria-labelledby="presync-heading"><code>event=sync phase=presync height=2000
+event=sync phase=presync height=66000</code></pre>
+      </article>
+      <article data-step="0.6">
+        <h2 id="redownload-heading">Then it takes the chain again, for real</h2>
+        <p>On the second pass every one of those bits has to match. A chain that was swapped in between the two doesn’t get in.</p>
+        <pre class="log" tabindex="0" role="region" aria-labelledby="redownload-heading"><code>event=sync phase=redownload height=184000
+event=sync phase=redownload height=206000</code></pre>
+      </article>
     </div>
+    <div class="tally">
+      <p class="mark"><span data-step="0">Block 0: genesis</span><span data-step="0.08">Block 170: the first payment from one person to another</span><span data-step="0.27"></span></p>
+      <p class="count">170</p>
+    </div>
+  </div>
+</section>
+
+<section id="blocks" class="pin long right" data-field="blue" data-heights="0:210000 0.26:210000 0.36:481824 0.62:481824 0.72:709632 1:709632">
+  <div class="stage">
+    <div class="steps">
+      <article data-step="0">
+        <h2>Then every block, every coin</h2>
+        <p>At block 210,000 the reward halves to 25 bitcoin. elo checks that no miner takes more than the reward and the fees, and that every coin spent exists and hasn’t been spent before.</p>
+      </article>
+      <article data-step="0.31">
+        <h2>Every signature</h2>
+        <p>At 481,824 SegWit arrives, and signatures move to a separate part of the block. elo checks that part against the commitment in the block, then runs the scripts.</p>
+      </article>
+      <article data-step="0.67">
+        <h2>And every script, however old</h2>
+        <p>At 709,632 it’s Taproot. elo runs every script of every block on the way there. It doesn’t skip the old ones to go faster.</p>
+      </article>
+    </div>
+    <div class="tally">
+      <p class="mark"><span data-step="0">First halving</span><span data-step="0.31">SegWit</span><span data-step="0.67">Taproot</span></p>
+      <p class="count">481,824</p>
+    </div>
+  </div>
+</section>
+
+<section id="broken" class="pin" data-field="white" data-heights="0:709632 0.3:751200 0.62:751200 1:839999">
+  <div class="stage">
+    <div class="steps">
+      <article data-step="0">
+        <h2>One bad link</h2>
+        <p>A signature that doesn’t match. A coin spent twice. A reward that’s one satoshi too high.</p>
+      </article>
+      <article data-step="0.32">
+        <h2>The block is out, and so is the peer</h2>
+        <p>elo drops the block, hangs up on whoever sent it, and goes on with the others. By default it talks to ten peers at once.</p>
+      </article>
+    </div>
+    <div class="tally">
+      <p class="count">751,200</p>
+    </div>
+  </div>
+</section>
+
+<section id="limits" class="pin long" data-enter="0.02" data-field="orange" data-heights="0:840000 1:840000">
+  <div class="stage">
+    <h2>Everything has a limit</h2>
+    <dl class="steps">
+      <div data-step="0"><dt>1,024</dt><dd>blocks in the download window, and never one more</dd></div>
+      <div data-step="0.2"><dt>16</dt><dd>blocks asked of one peer at a time</dd></div>
+      <div data-step="0.4"><dt>64 MiB</dt><dd>for blocks that arrive out of order</dd></div>
+      <div data-step="0.6"><dt>50,000</dt><dd>addresses of badly behaved peers, then the oldest is forgotten</dd></div>
+      <div data-step="0.8"><dt>16 KiB</dt><dd>for one log line, whatever a peer sends</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section id="plug" class="pin long" data-keep="out" data-field="blue" data-heights="0:840000 0.4:880000 0.78:880000 1:900000">
+  <div class="stage">
+    <div class="steps">
+      <article data-step="0">
+        <h2>It writes the chain with its own storage engine</h2>
+        <p>No database underneath. Checksummed sectors of 4 KiB, and a superblock that is always kept twice.</p>
+      </article>
+      <article data-step="0.4">
+        <h2 id="kill-heading">So pull the plug</h2>
+        <pre class="log" tabindex="0" role="region" aria-labelledby="kill-heading"><code>docker kill -s KILL elo</code></pre>
+      </article>
+      <article data-step="0.7">
+        <h2 id="restart-heading">It drops the torn end and goes on</h2>
+        <p>These are real lines, from elo killed in the middle of a signet sync and started again.</p>
+        <pre class="log" tabindex="0" role="region" aria-labelledby="restart-heading"><code>event=start version=0.1.0 network=signet
+event=ready headers=336367 elapsed_ms=236</code></pre>
+      </article>
+    </div>
+    <div class="tally">
+      <p class="count">880,000</p>
+    </div>
+  </div>
+</section>
+
+<section id="code" class="pin long" data-keep="in" data-field="white" data-heights="0:900000 1:960000">
+  <div class="stage">
+    <div class="steps">
+      <article data-step="0">
+        <h2>Three dependencies, no unsafe code</h2>
+        <p class="crates"><code>bitcoin_hashes</code> <code>secp256k1</code> <code>tokio</code></p>
+        <p>Three direct crates. Everything else is written here, and the library doesn’t compile with an unsafe block in it.</p>
+      </article>
+      <article data-step="0.44">
+        <h2 id="rebuild-heading">Build it twice, get the same bytes</h2>
+        <p>Nix pins the compiler and every input. Ask it to rebuild and it fails if one byte is different.</p>
+        <pre class="log" tabindex="0" role="region" aria-labelledby="rebuild-heading"><code>nix build --rebuild .#elo</code></pre>
+      </article>
+      <article data-step="0.76">
+        <h2>Then try to break it</h2>
+        <p>26 fuzz targets throw garbage at the parsers, the scripts, the storage and the peer messages. Their saved inputs run again on every push to main.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="status" class="pin" data-field="blue" data-heights="0:960000 1:981263">
+  <div class="stage">
+    <div class="built">
+      <h2>What it does</h2>
+      <p>Full validation and storage on mainnet, testnet4, signet and regtest. Encrypted connections, Tor, block filters, a transaction index, read-only JSON-RPC, Prometheus metrics.</p>
+    </div>
+    <div class="unbuilt">
+      <h2>What it doesn’t do yet</h2>
+      <p>No wallet, no mining, no transactions that aren’t in a block yet, and no incoming peers. elo is in active development and can’t replace Bitcoin Core today.</p>
+    </div>
+  </div>
+</section>
+
+<section id="install" class="install" data-keep="in" data-field="orange" data-heights="0:981263 1:981263">
+  <div class="inside">
+    <h2>Start at block 0</h2>
+    <div class="command">
+      <h3 id="docker-heading">With Docker, on any system</h3>
+      <pre tabindex="0" role="region" aria-labelledby="docker-heading"><code id="docker">docker run --rm --read-only --cap-drop ALL --platform linux/amd64 ghcr.io/lorenzolfm/elo:main signet</code></pre>
+      <button type="button" data-copy="docker" aria-label="Copy the Docker command" hidden>Copy</button>
+      <p>This syncs signet, a test network, and keeps the chain in memory. On Apple silicon Docker emulates the image, which is slower.</p>
+    </div>
+    <div class="command">
+      <h3 id="nix-heading">With Nix, on Linux</h3>
+      <pre tabindex="0" role="region" aria-labelledby="nix-heading"><code id="nix">git clone https://github.com/lorenzolfm/elo.git
+cd elo
+nix build
+./result/bin/elo --datadir /tmp/elo-data signet</code></pre>
+      <button type="button" data-copy="nix" aria-label="Copy the Nix commands" hidden>Copy</button>
+      <p>The build needs Linux, on x86_64 or aarch64.</p>
+    </div>
+    <p class="more">Flags, log events, metrics and RPC calls are all in <a href="https://github.com/lorenzolfm/elo/blob/main/docs/reference.md">the reference</a>. The code is on <a href="https://github.com/lorenzolfm/elo">GitHub</a>.</p>
+  </div>
+  <footer>
+    <p class="tip"><span>981,263</span></p>
+    <p>The newest mainnet header elo had on 23 December 2026. The next halving is at 1,050,000.</p>
   </footer>
-
-  <script src="app.js" defer></script>
+</section>
+</main>
+<p class="said" id="copy-status" role="status" aria-live="polite"></p>
+<script src="app.js" onerror="document.documentElement.className='still'"></script>
 </body>
 </html>
