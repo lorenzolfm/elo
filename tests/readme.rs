@@ -1184,6 +1184,7 @@ fn linux_notice_checks_detect_drift() {
     let readme = manifest_file("README.md");
     let reference = manifest_file("docs/reference.md");
     let lib_rs = manifest_file("src/lib.rs");
+    assert!(builds_only_on_linux(&lib_rs));
     check_linux_notices(&readme, &reference, &lib_rs).unwrap();
 
     let silent_readme = readme.replace("Linux", "a computer");

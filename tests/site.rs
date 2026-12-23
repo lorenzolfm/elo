@@ -318,6 +318,29 @@ fn extract_quickstart_elo_args(line: &str) -> Option<Vec<&str>> {
     None
 }
 
+struct InstallCard<'a> {
+    html: &'a str,
+    code_text: &'a str,
+}
+
+fn extract_install_cards(html: &str) -> Result<Vec<InstallCard<'_>>, String> {
+    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
+    let mut cards = Vec::new();
+    for chunk in install.split("<div class=\"command\">").skip(1) {
+        let (card, _) = chunk
+            .split_once("</div>")
+            .ok_or("unclosed .command in install section")?;
+        let (_, code_text) = extract_tag_inner(card, "<code", "</code>")?
+            .split_once('>')
+            .ok_or("unclosed <code> tag in install section")?;
+        cards.push(InstallCard {
+            html: card,
+            code_text,
+        });
+    }
+    Ok(cards)
+}
+
 fn check_quickstart_and_reference_links(
     html: &str,
     main_rs: &str,
@@ -328,17 +351,10 @@ fn check_quickstart_and_reference_links(
     let valid_flags = extract_main_parse_flags(main_rs);
     assert!(!valid_flags.is_empty());
     let networks = extract_networks(chainparams_rs);
-    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
 
     let mut elo_command_count = 0usize;
-    for chunk in install.split("<div class=\"command\">").skip(1) {
-        let (command, _) = chunk
-            .split_once("</div>")
-            .ok_or("unclosed .command in quickstart section")?;
-        let (_, code_text) = extract_tag_inner(command, "<code", "</code>")?
-            .split_once('>')
-            .ok_or("unclosed <code> tag in quickstart section")?;
-        for line in code_text.lines() {
+    for card in extract_install_cards(html)? {
+        for line in card.code_text.lines() {
             let trimmed = line.trim();
             let Some(args) = extract_quickstart_elo_args(trimmed) else {
                 continue;
@@ -426,18 +442,12 @@ fn check_linux_notices(html: &str, lib_rs: &str) -> Result<(), String> {
     if html.contains("for your platform") {
         return Err("site/index.html offers a build 'for your platform'".to_owned());
     }
-    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
-    for chunk in install.split("<div class=\"command\">").skip(1) {
-        let (command, _) = chunk.split_once("</div>").ok_or("unclosed .command")?;
-        let (_, code_text) = extract_tag_inner(command, "<code", "</code>")?
-            .split_once('>')
-            .ok_or("unclosed <code> tag")?;
-        let builds = code_text
-            .lines()
-            .any(|line| matches!(line.split_ascii_whitespace().next(), Some("nix" | "cargo")));
-        if builds && !command.contains("Linux") {
+    for card in extract_install_cards(html)? {
+        let code_text = card.code_text;
+        let only_docker = code_text.lines().all(|line| line.starts_with("docker "));
+        if !only_docker && !card.html.contains("Linux") {
             return Err(format!(
-                "site/index.html does not mention Linux next to the build commands '{code_text}'"
+                "site/index.html does not mention Linux next to the commands '{code_text}'"
             ));
         }
     }
@@ -1034,10 +1044,19 @@ fn site_quickstart_checks_detect_drift() {
 fn site_linux_notice_checks_detect_drift() {
     let html = manifest_file("site/index.html");
     let lib_rs = manifest_file("src/lib.rs");
+    assert!(builds_only_on_linux(&lib_rs));
     let silent = html.replace("Linux", "a computer");
     assert!(check_linux_notices(&silent, &lib_rs).is_err());
-    let cargo = mutated(&silent, "\nnix build\n", "\ncargo build --release\n");
-    assert!(check_linux_notices(&cargo, &lib_rs).is_err());
+    for (from, to) in [
+        ("git clone ", "docker --version\ngit clone "),
+        (
+            "\ncd elo\nnix build\n",
+            " &amp;&amp; cd elo &amp;&amp; cargo build --release\n",
+        ),
+    ] {
+        let stale = mutated(&silent, from, to);
+        assert!(check_linux_notices(&stale, &lib_rs).is_err(), "{to}");
+    }
     let any_platform = mutated(
         &html,
         "</main>",
