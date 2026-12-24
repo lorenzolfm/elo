@@ -137,11 +137,22 @@ Options:
   --signetchallenge <hex>
       Block challenge script of a custom signet, as hex. Signet only.
       A custom challenge changes the P2P magic, turns off the built-in seeds, and
-      keeps its state in <path>/signet_<magic>/. Default: the global signet.
+      keeps its state in <path>/signet_<magic>/. Changing the challenge clears
+      inherited signetseednode entries. Default: the global signet.
+      Mutually exclusive with --no-signetchallenge.
+  --no-signetchallenge
+      Use the global signet challenge (overrides config) and clear inherited
+      custom signet seed nodes. Signet only.
+      Mutually exclusive with --signetchallenge.
   --signetseednode <host[:port]>
       Seed for signet as a public IPv4, [IPv6], .onion address, or hostname with
       optional :port. Repeatable up to 8 times. Replaces the built-in DNS seeds.
       Signet only. Use --peer for a node on a private address.
+      Mutually exclusive with --no-signetseednode.
+  --no-signetseednode
+      Clear inherited signetseednode entries (overrides config). Keeps the active
+      signet challenge and restores built-in DNS seeds on the global signet.
+      Signet only. Mutually exclusive with --signetseednode.
   -h, --help
       Print this help message and exit.
   -V, --version
@@ -168,11 +179,12 @@ values), for rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (1 to
 64 entries), and for peer or connect (up to 8 targets per section).
 An empty peer array clears inherited targets; on regtest, elo then runs
 standalone and requires rpc. A connect array must have at least one target.
-signetchallenge and signetseednode (a non-empty string array) go under [signet],
-or at top level when the network is signet. CLI flags override the active network
-section, then global settings, then built-in defaults. Each rpc-auth,
-rpc-allowip, rpc-whitelist, onlynet, peer, connect, or signetseednode setting
-replaces the inherited list.
+signetchallenge and signetseednode (a string array) go under [signet], or at top
+level when the network is signet. An empty signetseednode array clears inherited
+seed nodes, and changing signetchallenge in [signet] or on the CLI clears
+inherited seed nodes. CLI flags override the active network section, then global
+settings, then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist,
+onlynet, peer, connect, or signetseednode setting replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -1608,6 +1620,16 @@ enum PeerFlagKind {
     Connect,
 }
 
+enum SignetChallengeOption {
+    Challenge(elo::chainparams::SignetConfig),
+    Default,
+}
+
+enum SignetSeedNodesOption {
+    Nodes(Vec<elo::net::SeedNode>),
+    Cleared,
+}
+
 fn parse_peer_targets(
     flag: &'static str,
     raw: &[&std::ffi::OsStr],
@@ -1683,8 +1705,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut onion = None;
     let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
-    let mut signet_challenge = None;
-    let mut signet_seed_nodes: Option<Vec<elo::net::SeedNode>> = None;
+    let mut signet_challenge: Option<SignetChallengeOption> = None;
+    let mut signet_seed_nodes: Option<SignetSeedNodesOption> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
     let mut index = 0;
@@ -2034,20 +2056,81 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
-                    b"--signetchallenge" => {
-                        if signet_challenge.is_some() {
+                    b"--signetchallenge" => match signet_challenge {
+                        Some(SignetChallengeOption::Challenge(_)) => {
                             return Err(ParseError::DuplicateFlag("--signetchallenge"));
                         }
-                        let value = take_value("--signetchallenge", inline, args, &mut index)?;
-                        signet_challenge = Some(parse_signet_challenge(value)?);
-                    }
-                    b"--signetseednode" => {
-                        let value = take_value("--signetseednode", inline, args, &mut index)?;
-                        let seeds = signet_seed_nodes.get_or_insert_default();
-                        if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
-                            return Err(ParseError::TooManySeedNodes);
+                        Some(SignetChallengeOption::Default) => {
+                            return Err(ParseError::ConflictingFlags(
+                                "--signetchallenge",
+                                "--no-signetchallenge",
+                            ));
                         }
-                        parse_signet_seed_node(value, seeds)?;
+                        None => {
+                            let value = take_value("--signetchallenge", inline, args, &mut index)?;
+                            signet_challenge = Some(SignetChallengeOption::Challenge(
+                                parse_signet_challenge(value)?,
+                            ));
+                        }
+                    },
+                    b"--no-signetchallenge" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-signetchallenge"));
+                        }
+                        match signet_challenge {
+                            Some(SignetChallengeOption::Default) => {
+                                return Err(ParseError::DuplicateFlag("--no-signetchallenge"));
+                            }
+                            Some(SignetChallengeOption::Challenge(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--signetchallenge",
+                                    "--no-signetchallenge",
+                                ));
+                            }
+                            None => {
+                                signet_challenge = Some(SignetChallengeOption::Default);
+                            }
+                        }
+                    }
+                    b"--signetseednode" => match &mut signet_seed_nodes {
+                        Some(SignetSeedNodesOption::Cleared) => {
+                            return Err(ParseError::ConflictingFlags(
+                                "--signetseednode",
+                                "--no-signetseednode",
+                            ));
+                        }
+                        Some(SignetSeedNodesOption::Nodes(seeds)) => {
+                            let value = take_value("--signetseednode", inline, args, &mut index)?;
+                            if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
+                                return Err(ParseError::TooManySeedNodes);
+                            }
+                            parse_signet_seed_node(value, seeds)?;
+                        }
+                        None => {
+                            let value = take_value("--signetseednode", inline, args, &mut index)?;
+                            let mut seeds = Vec::new();
+                            parse_signet_seed_node(value, &mut seeds)?;
+                            signet_seed_nodes = Some(SignetSeedNodesOption::Nodes(seeds));
+                        }
+                    },
+                    b"--no-signetseednode" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-signetseednode"));
+                        }
+                        match signet_seed_nodes {
+                            Some(SignetSeedNodesOption::Cleared) => {
+                                return Err(ParseError::DuplicateFlag("--no-signetseednode"));
+                            }
+                            Some(SignetSeedNodesOption::Nodes(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--signetseednode",
+                                    "--no-signetseednode",
+                                ));
+                            }
+                            None => {
+                                signet_seed_nodes = Some(SignetSeedNodesOption::Cleared);
+                            }
+                        }
                     }
                     _ => {
                         return Err(ParseError::UnknownFlag(arg.to_string_lossy().into_owned()));
@@ -2184,32 +2267,60 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         config_peers = section.peers.map(|entry| (config, entry));
+        let section_signet = section.signet.as_ref().map(|entry| &entry.value);
+        let effective_signet = match &signet_challenge {
+            Some((SignetChallengeOption::Challenge(signet), _)) => Some(signet),
+            Some((SignetChallengeOption::Default, _)) => None,
+            None => section_signet,
+        };
+        let inherit_config_seeds =
+            elo::chainparams::SignetConfig::same_challenge(effective_signet, section_signet);
         signet_challenge = signet_challenge.or_else(|| {
-            section
-                .signet
-                .map(|entry| (entry.value, source(entry.line)))
+            section.signet.map(|entry| {
+                (
+                    SignetChallengeOption::Challenge(entry.value),
+                    source(entry.line),
+                )
+            })
         });
         signet_seed_nodes = signet_seed_nodes.or_else(|| {
-            section
-                .signet_seed_nodes
-                .map(|entry| (entry.value, source(entry.line)))
+            inherit_config_seeds
+                .then_some(section.signet_seed_nodes)
+                .flatten()
+                .map(|entry| {
+                    (
+                        SignetSeedNodesOption::Nodes(entry.value),
+                        source(entry.line),
+                    )
+                })
         });
     }
     if network != elo::chainparams::Network::Signet {
-        if let Some((_, source)) = signet_challenge {
+        if let Some((option, source)) = signet_challenge {
+            let flag = match option {
+                SignetChallengeOption::Challenge(_) => "--signetchallenge",
+                SignetChallengeOption::Default => "--no-signetchallenge",
+            };
             return Err(source.error(
-                ParseError::SignetOnly("--signetchallenge"),
+                ParseError::SignetOnly(flag),
                 ConfigErrorKind::SignetOnly("signetchallenge"),
             ));
         }
-        if let Some((_, source)) = signet_seed_nodes {
+        if let Some((option, source)) = signet_seed_nodes {
+            let flag = match option {
+                SignetSeedNodesOption::Nodes(_) => "--signetseednode",
+                SignetSeedNodesOption::Cleared => "--no-signetseednode",
+            };
             return Err(source.error(
-                ParseError::SignetOnly("--signetseednode"),
+                ParseError::SignetOnly(flag),
                 ConfigErrorKind::SignetOnly("signetseednode"),
             ));
         }
     }
-    let network = signet_challenge.map_or(network, |(signet, _)| signet.into_network());
+    let network = match signet_challenge {
+        Some((SignetChallengeOption::Challenge(signet), _)) => signet.into_network(),
+        Some((SignetChallengeOption::Default, _)) | None => network,
+    };
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
@@ -2392,13 +2503,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
     let signet_seed_nodes = match signet_seed_nodes {
-        Some((seeds, source)) => {
+        Some((SignetSeedNodesOption::Nodes(seeds), source)) => {
             if peers.is_automatic() {
                 validate_seed_proxy_compatibility(&seeds, proxy_config, source, onlynet_source)?;
             }
             seeds
         }
-        None => Vec::new(),
+        Some((SignetSeedNodesOption::Cleared, _)) | None => Vec::new(),
     };
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.error(
@@ -6159,6 +6270,216 @@ peer = [
         assert_eq!(warning(&["--signetseednode", "45.79.52.207"]), None);
         assert_eq!(warning(&["--peer", "127.0.0.1"]), None);
         assert_eq!(warning(&["--connect", "127.0.0.1"]), None);
+    }
+
+    #[test]
+    fn signet_seed_inheritance_is_scoped_to_challenge_and_reset_flags_work() {
+        let dir = temp_dir("signet-scope-and-reset");
+        let custom_conf = dir.join("custom.toml");
+        std::fs::write(
+            &custom_conf,
+            format!(
+                "[signet]\nsignetchallenge = '{CUSTOM_CHALLENGE}'\nsignetseednode = ['45.79.52.207']\n"
+            ),
+        )
+        .unwrap();
+        let custom_conf_str = custom_conf.to_str().unwrap();
+
+        let switched_custom = parse_options(&[
+            "--conf",
+            custom_conf_str,
+            "signet",
+            "--signetchallenge",
+            "51",
+        ])
+        .unwrap();
+        assert_ne!(switched_custom.network, elo::chainparams::Network::Signet);
+        assert_ne!(switched_custom.network.dir_name(), "signet_a5df2dcb");
+        assert!(switched_custom.signet_seed_nodes.is_empty());
+        assert_eq!(
+            super::bootstrap_warning(
+                switched_custom.network,
+                &switched_custom.signet_seed_nodes,
+                &switched_custom.peers,
+                switched_custom.proxy,
+                &[],
+                0,
+            ),
+            Some(elo::logging::BootstrapWarning::CustomSignet)
+        );
+
+        let same_custom = parse_options(&[
+            "--conf",
+            custom_conf_str,
+            "signet",
+            "--signetchallenge",
+            CUSTOM_CHALLENGE,
+        ])
+        .unwrap();
+        assert_eq!(same_custom.network.dir_name(), "signet_a5df2dcb");
+        assert_eq!(same_custom.signet_seed_nodes.len(), 1);
+        assert_eq!(
+            same_custom.signet_seed_nodes[0].to_string(),
+            "45.79.52.207:38333"
+        );
+
+        let via_no_challenge =
+            parse_options(&["--conf", custom_conf_str, "signet", "--no-signetchallenge"]).unwrap();
+        assert_eq!(via_no_challenge.network, elo::chainparams::Network::Signet);
+        assert!(via_no_challenge.signet_seed_nodes.is_empty());
+        assert_eq!(
+            super::bootstrap_warning(
+                via_no_challenge.network,
+                &via_no_challenge.signet_seed_nodes,
+                &via_no_challenge.peers,
+                via_no_challenge.proxy,
+                &[],
+                0,
+            ),
+            None
+        );
+
+        let via_default_challenge = parse_options(&[
+            "--conf",
+            custom_conf_str,
+            "signet",
+            "--signetchallenge",
+            DEFAULT_CHALLENGE,
+        ])
+        .unwrap();
+        assert_eq!(
+            via_default_challenge.network,
+            elo::chainparams::Network::Signet
+        );
+        assert!(via_default_challenge.signet_seed_nodes.is_empty());
+
+        let reset_with_cli_seed = parse_options(&[
+            "--conf",
+            custom_conf_str,
+            "signet",
+            "--no-signetchallenge",
+            "--signetseednode",
+            "45.79.52.208",
+        ])
+        .unwrap();
+        assert_eq!(
+            reset_with_cli_seed.network,
+            elo::chainparams::Network::Signet
+        );
+        assert_eq!(reset_with_cli_seed.signet_seed_nodes.len(), 1);
+        assert_eq!(
+            reset_with_cli_seed.signet_seed_nodes[0].to_string(),
+            "45.79.52.208:38333"
+        );
+
+        let cleared_seeds =
+            parse_options(&["--conf", custom_conf_str, "signet", "--no-signetseednode"]).unwrap();
+        assert_eq!(cleared_seeds.network.dir_name(), "signet_a5df2dcb");
+        assert!(cleared_seeds.signet_seed_nodes.is_empty());
+        assert_eq!(
+            super::bootstrap_warning(
+                cleared_seeds.network,
+                &cleared_seeds.signet_seed_nodes,
+                &cleared_seeds.peers,
+                cleared_seeds.proxy,
+                &[],
+                0,
+            ),
+            Some(elo::logging::BootstrapWarning::CustomSignet)
+        );
+
+        let global_conf = dir.join("global.toml");
+        std::fs::write(
+            &global_conf,
+            "[signet]\nsignetseednode = ['45.79.52.207']\n",
+        )
+        .unwrap();
+        let global_conf_str = global_conf.to_str().unwrap();
+
+        let global_same_default = parse_options(&[
+            "--conf",
+            global_conf_str,
+            "signet",
+            "--signetchallenge",
+            DEFAULT_CHALLENGE,
+        ])
+        .unwrap();
+        assert_eq!(
+            global_same_default.network,
+            elo::chainparams::Network::Signet
+        );
+        assert_eq!(global_same_default.signet_seed_nodes.len(), 1);
+
+        let global_cleared =
+            parse_options(&["--conf", global_conf_str, "signet", "--no-signetseednode"]).unwrap();
+        assert_eq!(global_cleared.network, elo::chainparams::Network::Signet);
+        assert!(global_cleared.signet_seed_nodes.is_empty());
+
+        let toml_empty_conf = dir.join("toml-empty.toml");
+        std::fs::write(
+            &toml_empty_conf,
+            format!(
+                "signetchallenge = '{CUSTOM_CHALLENGE}'\nsignetseednode = ['45.79.52.207']\n[signet]\nsignetseednode = []\n"
+            ),
+        )
+        .unwrap();
+        let toml_cleared =
+            parse_options(&["--conf", toml_empty_conf.to_str().unwrap(), "signet"]).unwrap();
+        assert_eq!(toml_cleared.network.dir_name(), "signet_a5df2dcb");
+        assert!(toml_cleared.signet_seed_nodes.is_empty());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signet_reset_flags_reject_invalid_combinations_and_non_signet_networks() {
+        for network in ["mainnet", "testnet4", "regtest"] {
+            for flag in ["--no-signetchallenge", "--no-signetseednode"] {
+                let error = parse_result(&[network, flag]).unwrap_err();
+                assert_eq!(error, super::ParseError::SignetOnly(flag));
+                assert_eq!(
+                    error.to_string(),
+                    format!("'{flag}' applies only to signet")
+                );
+            }
+        }
+        for (args, error) in [
+            (
+                &["--no-signetchallenge=1"][..],
+                super::ParseError::UnexpectedValue("--no-signetchallenge"),
+            ),
+            (
+                &["--no-signetseednode=1"],
+                super::ParseError::UnexpectedValue("--no-signetseednode"),
+            ),
+            (
+                &["--no-signetchallenge", "--no-signetchallenge"],
+                super::ParseError::DuplicateFlag("--no-signetchallenge"),
+            ),
+            (
+                &["--no-signetseednode", "--no-signetseednode"],
+                super::ParseError::DuplicateFlag("--no-signetseednode"),
+            ),
+            (
+                &["--signetchallenge", "51", "--no-signetchallenge"],
+                super::ParseError::ConflictingFlags("--signetchallenge", "--no-signetchallenge"),
+            ),
+            (
+                &["--no-signetchallenge", "--signetchallenge", "51"],
+                super::ParseError::ConflictingFlags("--signetchallenge", "--no-signetchallenge"),
+            ),
+            (
+                &["--signetseednode", "45.79.52.207", "--no-signetseednode"],
+                super::ParseError::ConflictingFlags("--signetseednode", "--no-signetseednode"),
+            ),
+            (
+                &["--no-signetseednode", "--signetseednode", "45.79.52.207"],
+                super::ParseError::ConflictingFlags("--signetseednode", "--no-signetseednode"),
+            ),
+        ] {
+            let args = [&["signet"], args].concat();
+            assert_eq!(parse_result(&args), Err(error), "{args:?}");
+        }
     }
 
     #[test]
