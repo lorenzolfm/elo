@@ -34,7 +34,6 @@ body {
   color: var(--black);
   font: 500 clamp(17px, 0.62vw + 13.2px, 26px) / 1.4 Archivo, "Arial Black", Arial, sans-serif;
   font-stretch: 100%;
-  overflow-x: clip;
 }
 
 a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 2px; }
@@ -120,10 +119,11 @@ svg path { fill: none; stroke: currentColor; }
 }
 
 .count, .tip span {
-  font-size: clamp(62px, 10.4vw, 210px);
+  font-size: clamp(40px, 10.4vw, 210px);
   line-height: 0.76;
   letter-spacing: -0.045em;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
 .mark { font-weight: 700; font-size: clamp(17px, 1.5vw, 26px); font-stretch: 108%; line-height: 1.2; }
 
@@ -137,7 +137,7 @@ pre {
 code { font: inherit; font-family: var(--mono); }
 .log { background: var(--black); color: var(--white); padding: 16px 18px; width: fit-content; max-width: 100%; }
 
-.crates { font: 600 clamp(20px, 2.3vw, 42px) / 1.25 var(--mono); font-stretch: 87%; letter-spacing: -0.04em; }
+.crates { font: 600 clamp(17px, 2.3vw, 42px) / 1.25 var(--mono); font-stretch: 87%; letter-spacing: -0.04em; overflow-wrap: anywhere; }
 .crates code { display: block; }
 
 .install { position: relative; }
@@ -162,7 +162,7 @@ code { font: inherit; font-family: var(--mono); }
 .command p { max-width: 34em; }
 
 footer { padding: clamp(40px, 9vh, 110px) var(--edge) clamp(24px, 4vh, 44px); font-weight: 700; }
-.tip span { display: block; font-size: clamp(60px, 17.4vw, 400px); margin-left: -0.05em; }
+.tip span { display: block; font-size: clamp(38px, 14vw, 320px); margin-left: -0.05em; }
 footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
 
 .live .chain { display: block; position: fixed; inset: 0; width: 100%; height: 100lvh; z-index: -1; }
@@ -184,7 +184,7 @@ footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
 .live .pin { height: 340vh; }
 .live .pin.long { height: 460vh; }
 .live .hero { height: 170vh; }
-.live .stage { position: sticky; top: 0; height: 100vh; height: 100svh; overflow: clip; display: flex; flex-direction: column; }
+.live .stage { position: sticky; top: 0; min-height: 100vh; min-height: 100svh; max-height: 100vh; max-height: 100svh; overflow-y: auto; overflow-x: visible; display: flex; flex-direction: column; }
 
 .hero h1 { line-height: 0; }
 .wordmark { width: 100%; height: auto; }
@@ -195,7 +195,7 @@ footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
 
 .live .stage { transition: opacity 0.24s; }
 .live .off .stage { opacity: 0; }
-.live .steps { position: relative; flex: 1; }
+.live .steps { position: relative; flex: 1 0 auto; }
 .live .steps > * {
   position: absolute;
   inset: 0 auto auto 0;
@@ -206,11 +206,12 @@ footer p + p { margin-top: clamp(26px, 3.4vw, 70px); }
   transition: opacity 0.22s, transform 0.42s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 .live .steps > .past { transform: translateY(-46px); }
-.live .steps > .now { opacity: 1; transform: none; pointer-events: auto; transition-delay: 0.08s; }
+.live .steps > .now { position: relative; inset: auto; opacity: 1; transform: none; pointer-events: auto; transition-delay: 0.08s; }
 article > * + * { margin-top: clamp(16px, 2.6vh, 28px); }
 article > p { max-width: 31em; }
 
 .live .right .steps > * { inset: 0 0 auto auto; width: min(46vw, 960px); }
+.live .right .steps > .now { margin-left: auto; }
 .live .right .tally { align-self: flex-end; text-align: right; }
 .live .mark { display: grid; margin-bottom: 0.9em; }
 .live .mark span { grid-area: 1 / 1; opacity: 0; transition: opacity 0.2s; }
@@ -219,7 +220,7 @@ article > p { max-width: 31em; }
 .live #limits .stage { justify-content: flex-start; }
 .live #limits .steps { margin-top: 5vh; }
 .live #limits .steps > * { width: 100%; }
-dt { font-size: clamp(84px, min(18vw, 29vh), 400px); line-height: 0.78; letter-spacing: -0.055em; font-variant-numeric: tabular-nums; white-space: nowrap; margin-left: -0.04em; padding-bottom: 0.13em; }
+dt { font-size: clamp(44px, min(15.5vw, 27vh), 360px); line-height: 0.78; letter-spacing: -0.055em; font-variant-numeric: tabular-nums; overflow-wrap: break-word; margin-left: -0.04em; padding-bottom: 0.13em; }
 dd { margin: 0.9em 0 0; }
 #limits dd { font-size: clamp(20px, 2vw, 36px); font-weight: 700; font-stretch: 108%; line-height: 1.15; }
 
@@ -234,7 +235,7 @@ dd { margin: 0.9em 0 0; }
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
   body { font-size: clamp(17px, 2.3vw, 27px); }
   h2 { font-size: clamp(29px, min(8.6vw, 5.4vh), 76px); }
-  .count { font-size: clamp(52px, 16.6vw, 170px); }
+  .count { font-size: clamp(38px, 13.5vw, 170px); }
   .mark { font-size: clamp(16px, 4.2vw, 28px); }
   .top nav a:nth-child(2) { display: none; }
   .live .home, .live .top nav { box-shadow: 0 0 0 5px var(--over); }
@@ -247,11 +248,11 @@ dd { margin: 0.9em 0 0; }
   .live .hero .stage { padding-top: 88px; }
   .live .hero .wordmark { width: 100%; }
   .live .lede { width: 100%; max-width: 27em; }
-  .live .steps { margin-top: 38svh; }
+  .live .steps { margin-top: 30svh; }
   .live .steps > *, .live .right .steps > * { inset: 0 auto auto 0; width: 100%; }
   .live .right .tally { align-self: flex-start; text-align: left; }
   .live #limits .steps { margin-top: 5vh; }
-  dt { font-size: clamp(66px, 21.5vw, 230px); }
+  dt { font-size: clamp(44px, 16vw, 200px); }
   #status .stage > div, .still #status .stage > div, .still #limits h2 { max-width: 100%; }
   .live .install { padding-top: 34svh; }
   .live #status .stage { padding-top: 96px; }
@@ -264,11 +265,12 @@ dd { margin: 0.9em 0 0; }
 .still .stage > *, .still .inside { max-width: min(56vw, 1100px); }
 .still .hero h1 { max-width: none; }
 .still .steps { display: grid; gap: clamp(48px, 9vh, 96px); }
+.still .steps > * { min-width: 0; }
 .still .mark { display: grid; gap: 6px; }
 .still .tally { display: grid; gap: 28px; margin-top: auto; }
-.still .count { font-size: clamp(56px, 9vw, 180px); }
+.still .count { font-size: clamp(38px, 9vw, 180px); }
 .still #limits .stage > * { max-width: 62vw; }
-.still #limits dt { font-size: clamp(56px, 11vw, 230px); }
+.still #limits dt { font-size: clamp(44px, 10.5vw, 210px); }
 .still #plug article:nth-child(2) { background: var(--black); padding: 5vh 32px; margin-left: -32px; }
 .still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
@@ -292,7 +294,7 @@ dd { margin: 0.9em 0 0; }
   .still .threaded { top: -60.7%; left: 44%; width: calc(56% + var(--edge)); }
   .still .top nav { background: var(--orange); box-shadow: 0 0 0 5px var(--orange); }
   .still .lede { margin-top: auto; max-width: 64%; }
-  .still #limits dt { font-size: clamp(56px, 19vw, 200px); }
+  .still #limits dt { font-size: clamp(44px, 16vw, 180px); }
   .still .pin, .still .install { padding-top: 58vw; }
   .still .install .inside { padding-top: 7vh; }
   .still #headers, .still #blocks, .still #plug, .still #broken, .still #limits, .still #install, .still #code, .still #status { background-attachment: scroll; background-position: top left; background-size: 100% auto; }
@@ -305,23 +307,23 @@ dd { margin: 0.9em 0 0; }
 }
 
 @media (max-height: 719px) {
-  .live dt { font-size: clamp(66px, min(18vw, 27vh), 400px); }
+  .live dt { font-size: clamp(44px, min(15.5vw, 25vh), 360px); }
   .live .stage { padding-top: 76px; }
 }
 
 @media (max-height: 719px) and (max-width: 759px) {
   .live .stage { padding-top: 64px; }
-  .live .steps { margin-top: 27svh; }
+  .live .steps { margin-top: 22svh; }
   .live body { font-size: 16px; }
   .live h2 { font-size: 28px; }
   .live .mark { font-size: 15px; margin-bottom: 0.6em; }
-  .live dt { font-size: 21vw; }
+  .live dt { font-size: clamp(44px, 16vw, 120px); }
 }
 
 @media (max-width: 345px) {
   .live h2 { font-size: 28px; }
-  .live .steps { margin-top: 23svh; }
+  .live .steps { margin-top: 18svh; }
   .live #limits .steps { margin-top: 5vh; }
   .live .steps .log { padding: 10px 12px; }
-  .live .tally .count { font-size: 50px; }
+  .live .tally .count { font-size: clamp(38px, 13.5vw, 44px); }
 }

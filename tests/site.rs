@@ -793,6 +793,21 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     )
 }
 
+fn check_text_spacing_guardrails(css: &str) -> Result<(), String> {
+    for (selector, property, forbidden) in [
+        ("body", "overflow-x", "clip"),
+        ("dt", "white-space", "nowrap"),
+        (".live .stage", "overflow", "clip"),
+    ] {
+        if css_base_property(css, selector, property) == Some(forbidden) {
+            return Err(format!(
+                "site/styles.css {selector} must not declare '{property}: {forbidden}'"
+            ));
+        }
+    }
+    check_css_base_declarations(css, &[(".live .stage", "overflow-y", "auto")])
+}
+
 fn palette_luminance(css: &str, color: &str) -> Result<f64, String> {
     let name = color
         .strip_prefix("var(")
@@ -1009,6 +1024,39 @@ fn site_reflow_checks_detect_drift() {
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_reflow_and_button_wrapping(&print_only).is_err());
+}
+
+#[test]
+fn site_text_spacing_avoids_clipping() {
+    let css = manifest_file("site/styles.css");
+    check_text_spacing_guardrails(&css).unwrap();
+}
+
+#[test]
+fn site_text_spacing_checks_detect_drift() {
+    let css = "body { font-stretch: 100%; }
+               dt { overflow-wrap: break-word; }
+               .live .stage { min-height: 100svh; overflow-y: auto; overflow-x: visible; }";
+    check_text_spacing_guardrails(css).unwrap();
+
+    for (from, to) in [
+        (
+            "body { font-stretch: 100%; }",
+            "body { font-stretch: 100%; overflow-x: clip; }",
+        ),
+        (
+            "dt { overflow-wrap: break-word; }",
+            "dt { overflow-wrap: break-word; white-space: nowrap; }",
+        ),
+        (
+            "overflow-y: auto; overflow-x: visible;",
+            "overflow: clip; overflow-y: auto;",
+        ),
+        ("overflow-y: auto;", ""),
+    ] {
+        let drifted = mutated(css, from, to);
+        assert!(check_text_spacing_guardrails(&drifted).is_err(), "{to}");
+    }
 }
 
 #[test]
