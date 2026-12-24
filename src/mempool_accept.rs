@@ -66,6 +66,14 @@ rules! {
     ClusterTooLarge = "too-large-cluster",
     DiagramNotBetter = "replacement-failed",
     MempoolFull = "mempool full",
+    TrucTxSize = "TRUC-tx-too-large",
+    TrucChildTxSize = "TRUC-child-too-large",
+    TrucNonTrucParent = "TRUC-non-truc-parent",
+    NonTrucTrucParent = "non-TRUC-truc-parent",
+    TrucAncestorLimit = "TRUC-ancestor-limit",
+    TrucDescendantLimit = "TRUC-descendant-limit",
+    EphemeralDustFee = "tx with dust output must be 0-fee",
+    MissingEphemeralSpends = "missing-ephemeral-spends",
 }
 
 impl From<crate::mempool::InvalidTransaction> for Rule {
@@ -535,6 +543,25 @@ enum Replacement {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EphemeralDust {
+    Disallowed,
+    AllowedInPackage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StageRules {
+    fee_floor: FeeFloor,
+    replacement: Replacement,
+    ephemeral_dust: EphemeralDust,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Staged {
+    tested: Tested,
+    ephemeral_dust: Option<crate::transaction::OutPoint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tested {
     pub(crate) fee: crate::transaction::Amount,
     pub(crate) virtual_size: usize,
@@ -672,15 +699,96 @@ fn stage(
     Ok(())
 }
 
+fn pre_check_ephemeral(
+    transaction: &crate::transaction::CheckedRegularTransaction,
+    fee: crate::transaction::Amount,
+    ephemeral_dust: EphemeralDust,
+) -> Result<Option<crate::transaction::OutPoint>, Rule> {
+    let mut dust = crate::policy::dust_outputs(transaction);
+    let Some(vout) = dust.next() else {
+        return Ok(None);
+    };
+    assert!(dust.next().is_none());
+    if fee != crate::transaction::Amount::ZERO {
+        return Err(Rule::EphemeralDustFee);
+    }
+    if ephemeral_dust == EphemeralDust::Disallowed {
+        return Err(Rule::MissingEphemeralSpends);
+    }
+    Ok(Some(crate::transaction::OutPoint {
+        txid: transaction.txid(),
+        vout,
+    }))
+}
+
+fn check_truc(
+    changes: &crate::mempool::ChangeSet<'_>,
+    transaction: &crate::mempool::UnconfirmedTransaction,
+    virtual_size: usize,
+    replacement: Replacement,
+    conflicts: &mut Vec<crate::mempool::Hash>,
+) -> Result<(), Rule> {
+    let parents = changes.unconfirmed_parents(transaction);
+    if transaction.checked().version() != crate::policy::TRUC_VERSION {
+        if parents
+            .iter()
+            .any(|parent| parent.transaction.checked().version() == crate::policy::TRUC_VERSION)
+        {
+            return Err(Rule::NonTrucTrucParent);
+        }
+        return Ok(());
+    }
+    if virtual_size > crate::policy::TRUC_MAX_VSIZE {
+        return Err(Rule::TrucTxSize);
+    }
+    if parents
+        .iter()
+        .any(|parent| parent.transaction.checked().version() != crate::policy::TRUC_VERSION)
+    {
+        return Err(Rule::TrucNonTrucParent);
+    }
+    match parents.as_slice() {
+        [] => Ok(()),
+        [parent] => {
+            let parent_txid = parent.transaction.txid();
+            if changes.ancestor_count(parent_txid) >= crate::policy::TRUC_ANCESTOR_LIMIT {
+                return Err(Rule::TrucAncestorLimit);
+            }
+            if virtual_size > crate::policy::TRUC_CHILD_MAX_VSIZE {
+                return Err(Rule::TrucChildTxSize);
+            }
+            let siblings: Vec<crate::mempool::Hash> = changes
+                .unconfirmed_children(parent_txid)
+                .into_iter()
+                .map(|child| child.transaction.txid())
+                .filter(|txid| !conflicts.contains(txid))
+                .collect();
+            match siblings.as_slice() {
+                [] => Ok(()),
+                [sibling]
+                    if replacement == Replacement::Allowed
+                        && changes.is_committed(*sibling)
+                        && changes.descendant_count(*sibling)
+                            < crate::policy::TRUC_DESCENDANT_LIMIT =>
+                {
+                    conflicts.push(*sibling);
+                    Ok(())
+                }
+                _ => Err(Rule::TrucDescendantLimit),
+            }
+        }
+        [_, _, ..] => Err(Rule::TrucAncestorLimit),
+    }
+}
+
 fn check_and_stage(
     changes: &mut crate::mempool::ChangeSet<'_>,
     chain: &mut crate::chain::ChainInner,
     transaction: crate::transaction::Transaction,
     entry_time: u64,
     now: u64,
-    fee_floor: FeeFloor,
-    replacement: Replacement,
-) -> Result<Tested, Error> {
+    rules: StageRules,
+) -> Result<Staged, Error> {
     let standard = crate::policy::check_transaction(&transaction);
     let transaction =
         crate::mempool::UnconfirmedTransaction::new(transaction).map_err(Rule::from)?;
@@ -690,8 +798,8 @@ fn check_and_stage(
         return Err(Rule::NonFinal.into());
     }
     check_unknown(changes, &transaction)?;
-    let conflicts = changes.conflicts(&transaction);
-    if replacement == Replacement::Refused && !conflicts.is_empty() {
+    let mut conflicts = changes.conflicts(&transaction);
+    if rules.replacement == Replacement::Refused && !conflicts.is_empty() {
         return Err(Rule::Conflict.into());
     }
 
@@ -726,13 +834,25 @@ fn check_and_stage(
         fee,
         virtual_size: entry.virtual_size(),
     };
-    if fee_floor == FeeFloor::Enforced {
+    let dust_outpoint =
+        pre_check_ephemeral(entry.transaction.checked(), fee, rules.ephemeral_dust)?;
+    if rules.fee_floor == FeeFloor::Enforced && dust_outpoint.is_none() {
         check_fee(fee, tested.virtual_size, changes.min_fee_rate(now))?;
     }
+    check_truc(
+        changes,
+        &entry.transaction,
+        tested.virtual_size,
+        rules.replacement,
+        &mut conflicts,
+    )?;
     let transaction = entry.transaction.checked_arc();
     stage(changes, entry, &conflicts, tested)?;
     check_scripts(chain, next, &transaction, &coins)?;
-    Ok(tested)
+    Ok(Staged {
+        tested,
+        ephemeral_dust: dust_outpoint,
+    })
 }
 
 fn resolve<'a>(
@@ -779,16 +899,12 @@ impl crate::mempool::Mempool {
     ) -> Result<(), Error> {
         let txid = transaction.txid();
         let mut changes = self.change_set()?;
-        let allowed = Replacement::Allowed;
-        check_and_stage(
-            &mut changes,
-            chain,
-            transaction,
-            entry_time,
-            now,
+        let rules = StageRules {
             fee_floor,
-            allowed,
-        )?;
+            replacement: Replacement::Allowed,
+            ephemeral_dust: EphemeralDust::Disallowed,
+        };
+        check_and_stage(&mut changes, chain, transaction, entry_time, now, rules)?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
@@ -839,32 +955,67 @@ impl crate::mempool::Mempool {
         now: u64,
     ) -> Result<Vec<Result<Tested, Reject>>, Fault> {
         assert!(!transactions.is_empty());
-        let replacement = if transactions.len() == 1 {
-            Replacement::Allowed
+        let (replacement, ephemeral_dust) = if transactions.len() == 1 {
+            (Replacement::Allowed, EphemeralDust::Disallowed)
         } else {
-            Replacement::Refused
+            (Replacement::Refused, EphemeralDust::AllowedInPackage)
         };
-        let fee_floor = FeeFloor::Enforced;
+        let rules = StageRules {
+            fee_floor: FeeFloor::Enforced,
+            replacement,
+            ephemeral_dust,
+        };
         let mut results = Vec::with_capacity(transactions.len());
+        let mut unspent_dust = std::collections::BTreeMap::new();
+        let mut ephemeral_fee = crate::transaction::Amount::ZERO;
+        let mut ephemeral_vsize: usize = 0;
         let mut changes = self.change_set()?;
-        for transaction in transactions {
-            let tested = check_and_stage(
-                &mut changes,
-                chain,
-                transaction,
-                now,
-                now,
-                fee_floor,
-                replacement,
-            );
-            match tested {
-                Ok(tested) => results.push(Ok(tested)),
+        for (index, transaction) in transactions.into_iter().enumerate() {
+            let spent_inputs: Vec<crate::transaction::OutPoint> = transaction
+                .inputs()
+                .iter()
+                .map(|input| input.previous_output)
+                .collect();
+            let staged = check_and_stage(&mut changes, chain, transaction, now, now, rules);
+            match staged {
+                Ok(staged) => {
+                    let mut touches_ephemeral = false;
+                    for outpoint in spent_inputs {
+                        if unspent_dust.remove(&outpoint).is_some() {
+                            touches_ephemeral = true;
+                        }
+                    }
+                    if let Some(dust) = staged.ephemeral_dust {
+                        unspent_dust.insert(dust, index);
+                        touches_ephemeral = true;
+                    }
+                    if touches_ephemeral {
+                        ephemeral_fee = ephemeral_fee
+                            .checked_add(staged.tested.fee)
+                            .unwrap_or(ephemeral_fee);
+                        ephemeral_vsize =
+                            ephemeral_vsize.saturating_add(staged.tested.virtual_size);
+                    }
+                    results.push(Ok(staged.tested));
+                }
                 Err(Error::Reject(reject)) => {
                     results.push(Err(reject));
-                    break;
+                    return Ok(results);
                 }
                 Err(Error::Fault(fault)) => return Err(fault),
             }
+        }
+        if let Some(&first_unspent) = unspent_dust.values().min() {
+            results.truncate(first_unspent + 1);
+            results[first_unspent] = Err(Reject::Rule(Rule::MissingEphemeralSpends));
+            return Ok(results);
+        }
+        if ephemeral_vsize > 0
+            && let Err(detail) =
+                check_fee(ephemeral_fee, ephemeral_vsize, changes.min_fee_rate(now))
+            && let Some(last) = results.last_mut()
+        {
+            *last = Err(Reject::Detailed(detail));
         }
         Ok(results)
     }
@@ -1279,8 +1430,19 @@ pub(crate) mod support {
             self.transaction().weight().max(self.sigops_cost() * 20)
         }
 
+        fn virtual_size(&self) -> usize {
+            self.weight().div_ceil(4)
+        }
+
+        fn dust_count(&self) -> usize {
+            self.outputs
+                .iter()
+                .filter(|(kind, value)| *value < kind.dust_below())
+                .count()
+        }
+
         fn fee_at(&self, sat_per_kvb: u64) -> i64 {
-            let virtual_size = u64::try_from(self.weight().div_ceil(4)).unwrap();
+            let virtual_size = u64::try_from(self.virtual_size()).unwrap();
             i64::try_from((sat_per_kvb * virtual_size).div_ceil(1_000)).unwrap()
         }
 
@@ -1292,11 +1454,7 @@ pub(crate) mod support {
                 .map(|&(outpoint, _, _)| outpoint)
                 .collect();
             let has_null = outpoints.iter().any(OutPoint::is_null);
-            let dust = self
-                .outputs
-                .iter()
-                .filter(|(kind, value)| *value < kind.dust_below())
-                .count();
+            let dust = self.dust_count();
             let rules = [
                 (
                     "bad-txns-inputs-duplicate",
@@ -1405,6 +1563,36 @@ pub(crate) mod support {
             }
         }
 
+        fn unconfirmed_parents(&self, plan: &Plan) -> Vec<usize> {
+            let mut parents = Vec::new();
+            for (outpoint, _, _) in &plan.inputs {
+                if let Some(&parent) = self
+                    .inside
+                    .iter()
+                    .find(|&&at| self.made[at].txid == outpoint.txid)
+                    && !parents.contains(&parent)
+                {
+                    parents.push(parent);
+                }
+            }
+            parents
+        }
+
+        fn unconfirmed_children(&self, parent: usize) -> Vec<usize> {
+            let txid = self.made[parent].txid;
+            self.inside
+                .iter()
+                .copied()
+                .filter(|&at| {
+                    self.made[at]
+                        .plan
+                        .inputs
+                        .iter()
+                        .any(|(outpoint, _, _)| outpoint.txid == txid)
+                })
+                .collect()
+        }
+
         fn replaced(&self, plan: &Plan) -> Set {
             let spends = |child: usize, parent: usize| {
                 let inputs = &self.made[child].plan.inputs;
@@ -1424,6 +1612,25 @@ pub(crate) mod support {
                 .copied()
                 .filter(|&at| shares_input(at))
                 .collect();
+            if plan.version == crate::policy::TRUC_VERSION
+                && let [parent] = self.unconfirmed_parents(plan).as_slice()
+                && self.made[*parent].plan.version == crate::policy::TRUC_VERSION
+                && self
+                    .unconfirmed_parents(&self.made[*parent].plan)
+                    .is_empty()
+                && plan.virtual_size() <= crate::policy::TRUC_CHILD_MAX_VSIZE
+            {
+                let siblings: Vec<usize> = self
+                    .unconfirmed_children(*parent)
+                    .into_iter()
+                    .filter(|at| !replaced.contains(at))
+                    .collect();
+                if let [sibling] = siblings.as_slice()
+                    && self.unconfirmed_children(*sibling).is_empty()
+                {
+                    replaced.insert(*sibling);
+                }
+            }
             loop {
                 let more: Set = self
                     .inside
@@ -1555,6 +1762,14 @@ pub(crate) mod support {
             });
             let has = |kind: Kind| found.iter().any(|(source, _)| source.kind == kind);
             let has_shape = plan.witness != WitnessShape::Right && has(Kind::WitnessScript);
+            let dust = plan.dust_count();
+            let parents = self.unconfirmed_parents(plan);
+            let is_truc = plan.version == crate::policy::TRUC_VERSION;
+            let truc_ancestor_limit = is_truc
+                && (parents.len() > 1
+                    || parents.iter().any(|&parent| {
+                        !self.unconfirmed_parents(&self.made[parent].plan).is_empty()
+                    }));
             let rules = [
                 (
                     "non-BIP68-final",
@@ -1574,11 +1789,38 @@ pub(crate) mod support {
                     plan.witness == WitnessShape::LargeItem && has(Kind::WitnessScript),
                 ),
                 ("bad-txns-too-many-sigops", sigops_cost > 16_000),
+                ("tx with dust output must be 0-fee", dust == 1 && fee > 0),
+                ("missing-ephemeral-spends", dust == 1 && fee == 0),
                 (
                     "mempool min fee not met",
                     fee < plan.fee_at(self.pool.min_fee_rate(self.now)),
                 ),
                 ("min relay fee not met", fee < plan.fee_at(100)),
+                (
+                    "non-TRUC-truc-parent",
+                    !is_truc
+                        && parents.iter().any(|&parent| {
+                            self.made[parent].plan.version == crate::policy::TRUC_VERSION
+                        }),
+                ),
+                (
+                    "TRUC-tx-too-large",
+                    is_truc && plan.virtual_size() > crate::policy::TRUC_MAX_VSIZE,
+                ),
+                (
+                    "TRUC-non-truc-parent",
+                    is_truc
+                        && parents.iter().any(|&parent| {
+                            self.made[parent].plan.version != crate::policy::TRUC_VERSION
+                        }),
+                ),
+                ("TRUC-ancestor-limit", truc_ancestor_limit),
+                (
+                    "TRUC-child-too-large",
+                    is_truc
+                        && parents.len() == 1
+                        && plan.virtual_size() > crate::policy::TRUC_CHILD_MAX_VSIZE,
+                ),
                 (
                     "insufficient fee",
                     !replaced.is_empty() && fee < replaced_fees + plan.fee_at(100),
@@ -2005,7 +2247,9 @@ mod tests {
 
     const VALUE: i64 = 100_000;
 
-    const OUTCOMES: [&str; 28] = [
+    const OUTCOMES: [&str; 32] = [
+        "TRUC-non-truc-parent",
+        "TRUC-tx-too-large",
         "bad-cb-length",
         "bad-txns-in-belowout",
         "bad-txns-inputs-duplicate",
@@ -2024,11 +2268,13 @@ mod tests {
         "mempool-script-verify-flag-failed",
         "min relay fee not met",
         "non-BIP68-final",
+        "non-TRUC-truc-parent",
         "non-final",
         "ok",
         "replacement-failed",
         "scriptpubkey",
         "too-large-cluster",
+        "tx with dust output must be 0-fee",
         "tx-size-small",
         "txn-already-in-mempool",
         "txn-already-known",
@@ -2085,6 +2331,14 @@ mod tests {
                 "too many potential replacements",
                 "too-large-cluster",
                 "mempool full",
+                "TRUC-tx-too-large",
+                "TRUC-child-too-large",
+                "TRUC-non-truc-parent",
+                "non-TRUC-truc-parent",
+                "TRUC-ancestor-limit",
+                "TRUC-descendant-limit",
+                "tx with dust output must be 0-fee",
+                "missing-ephemeral-spends",
                 "mempool min fee not met",
                 "block-script-verify-flag-failed",
             ]
@@ -2693,6 +2947,426 @@ mod tests {
         assert_eq!(pool.accept(&mut chain, nursery_only_tx, 0), Ok(()));
         assert_eq!(chain.persistent_lock_count(), locks_before);
         assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+    }
+
+    fn spend_version(
+        version: u32,
+        inputs: &[OutPoint],
+        values: &[i64],
+    ) -> crate::transaction::Transaction {
+        let outputs = values
+            .iter()
+            .map(|&value| crate::transaction::TxOut {
+                value,
+                script_pubkey: witness_script_hash(&[OP_TRUE]),
+            })
+            .collect();
+        spend_version_to(version, inputs, vec![vec![OP_TRUE]], outputs)
+    }
+
+    fn spend_version_to(
+        version: u32,
+        inputs: &[OutPoint],
+        stack: Vec<Vec<u8>>,
+        outputs: Vec<crate::transaction::TxOut>,
+    ) -> crate::transaction::Transaction {
+        let inputs = inputs
+            .iter()
+            .map(|&previous_output| crate::transaction::TxIn {
+                previous_output,
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&stack),
+            })
+            .collect();
+        crate::transaction::Transaction::new(version, inputs, outputs, 0).unwrap()
+    }
+
+    fn padded_op_return(size: usize) -> crate::transaction::TxOut {
+        let mut script = vec![crate::script::OP_RETURN];
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk = remaining.min(75);
+            script.push(u8::try_from(chunk).unwrap());
+            script.extend(std::iter::repeat_n(0x42, chunk));
+            remaining -= chunk;
+        }
+        crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: script,
+        }
+    }
+
+    fn tx_with_exact_vsize(
+        version: u32,
+        inputs: &[OutPoint],
+        value: i64,
+        target_vsize: usize,
+    ) -> crate::transaction::Transaction {
+        let base_output = crate::transaction::TxOut {
+            value,
+            script_pubkey: witness_script_hash(&[OP_TRUE]),
+        };
+        let mut padding = target_vsize.saturating_sub(150);
+        loop {
+            let tx = spend_version_to(
+                version,
+                inputs,
+                vec![vec![OP_TRUE]],
+                vec![base_output.clone(), padded_op_return(padding)],
+            );
+            let vsize = crate::policy::virtual_size(tx.weight(), 0);
+            if vsize == target_vsize {
+                return tx;
+            }
+            if vsize < target_vsize {
+                padding += 1;
+            } else {
+                padding -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn truc_version_inheritance_is_enforced() {
+        let mut chain = chain_with(&[VALUE, VALUE]);
+        let mut pool = pool(100_000_000);
+
+        let v3_parent = spend_version(3, &[confirmed(1)], &[VALUE - 1_000]);
+        let v3_out = output_of(&v3_parent);
+        assert_eq!(pool.accept(&mut chain, v3_parent, 0), Ok(()));
+
+        let v2_child = spend_version(2, &[v3_out], &[VALUE - 2_000]);
+        assert_eq!(
+            answer(pool.accept(&mut chain, v2_child, 0)),
+            "non-TRUC-truc-parent"
+        );
+
+        let v2_parent = spend_version(2, &[confirmed(2)], &[VALUE - 1_000]);
+        let v2_out = output_of(&v2_parent);
+        assert_eq!(pool.accept(&mut chain, v2_parent, 0), Ok(()));
+
+        let v3_child_of_v2 = spend_version(3, &[v2_out], &[VALUE - 2_000]);
+        assert_eq!(
+            answer(pool.accept(&mut chain, v3_child_of_v2, 0)),
+            "TRUC-non-truc-parent"
+        );
+
+        let v3_child = spend_version(3, &[v3_out], &[VALUE - 2_000]);
+        assert_eq!(pool.accept(&mut chain, v3_child, 0), Ok(()));
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn truc_size_limits_are_enforced() {
+        let mut chain = chain_with(&[VALUE, VALUE]);
+        let mut pool = pool(100_000_000);
+
+        let too_big_parent = tx_with_exact_vsize(3, &[confirmed(1)], VALUE - 20_000, 10_001);
+        assert_eq!(
+            answer(pool.accept(&mut chain, too_big_parent, 0)),
+            "TRUC-tx-too-large"
+        );
+
+        let max_parent = tx_with_exact_vsize(3, &[confirmed(1)], VALUE - 20_000, 10_000);
+        let parent_out = output_of(&max_parent);
+        assert_eq!(pool.accept(&mut chain, max_parent, 0), Ok(()));
+
+        let too_big_child = tx_with_exact_vsize(3, &[parent_out], VALUE - 25_000, 1_001);
+        assert_eq!(
+            answer(pool.accept(&mut chain, too_big_child, 0)),
+            "TRUC-child-too-large"
+        );
+
+        let max_child = tx_with_exact_vsize(3, &[parent_out], VALUE - 25_000, 1_000);
+        assert_eq!(pool.accept(&mut chain, max_child, 0), Ok(()));
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn truc_ancestor_and_descendant_limits_are_enforced() {
+        let mut chain = chain_with(&[VALUE, VALUE, VALUE]);
+        let mut pool = pool(100_000_000);
+
+        let p1 = spend_version(3, &[confirmed(1)], &[VALUE / 2 - 1_000, VALUE / 2 - 1_000]);
+        let p2 = spend_version(3, &[confirmed(2)], &[VALUE - 1_000]);
+        let p1_out0 = OutPoint {
+            txid: p1.txid(),
+            vout: 0,
+        };
+        let p1_out1 = OutPoint {
+            txid: p1.txid(),
+            vout: 1,
+        };
+        let p2_out0 = output_of(&p2);
+        assert_eq!(pool.accept(&mut chain, p1, 0), Ok(()));
+        assert_eq!(pool.accept(&mut chain, p2, 0), Ok(()));
+
+        let two_parents = spend_version(3, &[p1_out0, p2_out0], &[VALUE - 3_000]);
+        assert_eq!(
+            answer(pool.accept(&mut chain, two_parents, 0)),
+            "TRUC-ancestor-limit"
+        );
+
+        let child = spend_version(3, &[p1_out0], &[VALUE / 2 - 2_000]);
+        let child_out = output_of(&child);
+        assert_eq!(pool.accept(&mut chain, child, 0), Ok(()));
+
+        let grandchild = spend_version(3, &[child_out], &[VALUE / 2 - 3_000]);
+        assert_eq!(
+            answer(pool.accept(&mut chain, grandchild, 0)),
+            "TRUC-ancestor-limit"
+        );
+
+        let sibling = spend_version(3, &[p1_out1], &[VALUE / 2 - 5_000]);
+        let unrelated = spend_version(3, &[confirmed(3)], &[VALUE - 1_000]);
+        let tested = pool
+            .test_accept(&mut chain, vec![sibling, unrelated], 0)
+            .unwrap();
+        assert_eq!(
+            tested,
+            vec![Err(super::Reject::Rule(super::Rule::TrucDescendantLimit))]
+        );
+
+        let pkg_parent = spend_version(3, &[confirmed(3)], &[VALUE / 2 - 1_000, VALUE / 2 - 1_000]);
+        let pkg_c1 = spend_version(
+            3,
+            &[OutPoint {
+                txid: pkg_parent.txid(),
+                vout: 0,
+            }],
+            &[VALUE / 2 - 2_000],
+        );
+        let pkg_c2 = spend_version(
+            3,
+            &[OutPoint {
+                txid: pkg_parent.txid(),
+                vout: 1,
+            }],
+            &[VALUE / 2 - 5_000],
+        );
+        let pkg_tested = pool
+            .test_accept(&mut chain, vec![pkg_parent, pkg_c1, pkg_c2], 0)
+            .unwrap();
+        assert_eq!(pkg_tested.len(), 3);
+        assert!(pkg_tested[0].is_ok());
+        assert!(pkg_tested[1].is_ok());
+        assert_eq!(
+            pkg_tested[2],
+            Err(super::Reject::Rule(super::Rule::TrucDescendantLimit))
+        );
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn truc_sibling_eviction_runs_feerate_diagram_rbf() {
+        let mut chain = chain_with(&[VALUE]);
+        let mut pool = pool(100_000_000);
+
+        let parent = spend_version(3, &[confirmed(1)], &[VALUE / 2 - 1_000, VALUE / 2 - 1_000]);
+        let p_out0 = OutPoint {
+            txid: parent.txid(),
+            vout: 0,
+        };
+        let p_out1 = OutPoint {
+            txid: parent.txid(),
+            vout: 1,
+        };
+        assert_eq!(pool.accept(&mut chain, parent.clone(), 0), Ok(()));
+
+        let child1 = spend_version(3, &[p_out0], &[VALUE / 2 - 2_000]);
+        let child1_txid = child1.txid();
+        assert_eq!(pool.accept(&mut chain, child1, 0), Ok(()));
+
+        let low_fee_sibling = spend_version(3, &[p_out1], &[VALUE / 2 - 2_000]);
+        assert_eq!(
+            answer(pool.accept(&mut chain, low_fee_sibling, 0)),
+            "insufficient fee"
+        );
+        assert!(pool.get(child1_txid).is_some());
+
+        let worse_diagram_sibling = tx_with_exact_vsize(3, &[p_out1], VALUE / 2 - 2_200, 900);
+        assert_eq!(
+            answer(pool.accept(&mut chain, worse_diagram_sibling, 0)),
+            "replacement-failed"
+        );
+        assert!(pool.get(child1_txid).is_some());
+
+        let better_sibling = spend_version(3, &[p_out1], &[VALUE / 2 - 4_000]);
+        let better_txid = better_sibling.txid();
+        assert_eq!(pool.accept(&mut chain, better_sibling, 0), Ok(()));
+        assert!(pool.get(parent.txid()).is_some());
+        assert!(pool.get(child1_txid).is_none());
+        assert!(pool.get(better_txid).is_some());
+        assert_eq!(pool.watch_stats().borrow().evictions.replaced, 1);
+        pool.assert_consistent();
+    }
+
+    #[test]
+    fn ephemeral_dust_requires_zero_fee_and_same_package_spend() {
+        let mut chain = chain_with(&[VALUE, VALUE]);
+        let mut pool = pool(100_000_000);
+        let script = witness_script_hash(&[OP_TRUE]);
+        let anchor = vec![OP_TRUE, 2, 0x4e, 0x73];
+
+        let fee_paying_dust = spend_version_to(
+            3,
+            &[confirmed(1)],
+            vec![vec![OP_TRUE]],
+            vec![
+                crate::transaction::TxOut {
+                    value: VALUE - 1_000,
+                    script_pubkey: script.clone(),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: anchor.clone(),
+                },
+            ],
+        );
+        assert_eq!(
+            answer(pool.accept(&mut chain, fee_paying_dust.clone(), 0)),
+            "tx with dust output must be 0-fee"
+        );
+
+        let zero_fee_dust = spend_version_to(
+            3,
+            &[confirmed(1)],
+            vec![vec![OP_TRUE]],
+            vec![
+                crate::transaction::TxOut {
+                    value: VALUE,
+                    script_pubkey: script.clone(),
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: anchor.clone(),
+                },
+            ],
+        );
+        assert_eq!(
+            answer(pool.accept(&mut chain, zero_fee_dust.clone(), 0)),
+            "missing-ephemeral-spends"
+        );
+        assert_eq!(
+            pool.test_accept(&mut chain, vec![zero_fee_dust.clone()], 0)
+                .unwrap(),
+            vec![Err(super::Reject::Rule(
+                super::Rule::MissingEphemeralSpends
+            ))]
+        );
+
+        let dust_out = OutPoint {
+            txid: zero_fee_dust.txid(),
+            vout: 1,
+        };
+        let non_dust_out = OutPoint {
+            txid: zero_fee_dust.txid(),
+            vout: 0,
+        };
+
+        let child_skips_dust = spend_version(3, &[non_dust_out], &[VALUE - 1_000]);
+        let res = pool
+            .test_accept(&mut chain, vec![zero_fee_dust.clone(), child_skips_dust], 0)
+            .unwrap();
+        assert_eq!(
+            res,
+            vec![Err(super::Reject::Rule(
+                super::Rule::MissingEphemeralSpends
+            ))]
+        );
+
+        let child_spends_dust_low_fee = spend_version_to(
+            3,
+            &[non_dust_out, dust_out],
+            vec![vec![OP_TRUE]],
+            vec![crate::transaction::TxOut {
+                value: VALUE - 20,
+                script_pubkey: script.clone(),
+            }],
+        );
+        let child_spends_dust_low_fee = crate::transaction::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: non_dust_out,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: dust_out,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[]),
+                },
+            ],
+            child_spends_dust_low_fee.outputs().to_vec(),
+            0,
+        )
+        .unwrap();
+        let ephemeral_vsize =
+            zero_fee_dust.weight().div_ceil(4) + child_spends_dust_low_fee.weight().div_ceil(4);
+        let low_fee_reject = Err(super::Reject::Detailed(
+            super::RejectDetail::BelowMinRelayFee {
+                fee: satoshis(20),
+                fee_sats_min: crate::policy::min_relay_fee(ephemeral_vsize),
+            },
+        ));
+        let res = pool
+            .test_accept(
+                &mut chain,
+                vec![zero_fee_dust.clone(), child_spends_dust_low_fee.clone()],
+                0,
+            )
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res[0].is_ok());
+        assert_eq!(res[1], low_fee_reject);
+
+        let unrelated = spend_version(2, &[confirmed(2)], &[VALUE - 50_000]);
+        let res = pool
+            .test_accept(
+                &mut chain,
+                vec![unrelated, zero_fee_dust.clone(), child_spends_dust_low_fee],
+                0,
+            )
+            .unwrap();
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[2], low_fee_reject);
+
+        let child_spends_dust = crate::transaction::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: non_dust_out,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: dust_out,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[]),
+                },
+            ],
+            vec![crate::transaction::TxOut {
+                value: VALUE - 1_000,
+                script_pubkey: script,
+            }],
+            0,
+        )
+        .unwrap();
+        let res = pool
+            .test_accept(&mut chain, vec![zero_fee_dust, child_spends_dust], 0)
+            .unwrap();
+        assert_eq!(res.len(), 2);
+        assert!(res[0].is_ok());
+        assert!(res[1].is_ok());
+        assert_eq!(res[0].unwrap().fee.satoshis(), 0);
+        assert_eq!(res[1].unwrap().fee.satoshis(), 1_000);
+        pool.assert_consistent();
     }
 
     fn satoshis(value: i64) -> crate::transaction::Amount {
