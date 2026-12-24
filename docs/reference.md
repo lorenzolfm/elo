@@ -621,7 +621,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
-| `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. |
+| `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |
@@ -705,7 +705,7 @@ The reply has no `disk_size`.
 
 elo makes one scan at a time, and the next request waits for it. A scan uses one of the 16 slots for
 [wait requests](#waiting-for-blocks), has no time limit, and stops when the client closes its side of
-the connection or elo stops. In a batch, the limit of 30 s applies. During the initial sync, elo can
+the connection or elo stops. In a batch, it gets error `-32600`. During the initial sync, elo can
 write over the part of the set that a scan reads. elo then starts the scan again one time, and a second
 failure gives error `-32603`. Send the request again when the sync is complete.
 

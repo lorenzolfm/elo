@@ -80,7 +80,7 @@ pub(super) const GET_TX_OUT_SET_INFO_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "gettxoutsetinfo",
     synopsis: "gettxoutsetinfo ( \"hash_type\" hash_or_height use_index )",
-    description: "Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes.",
+    description: "Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch.",
     args: &GET_TX_OUT_SET_INFO_ARGS,
     result: "\
 {
@@ -228,13 +228,6 @@ impl super::Server {
         Ok(output.map_or(crate::json::Value::Null, |output| {
             output_json(&output, self.chain.network())
         }))
-    }
-
-    pub(super) async fn get_tx_out_set_info(
-        &self,
-        params: super::Params,
-    ) -> Result<crate::json::Value, super::RpcError> {
-        self.scan_utxo_set(set_info_params(params)?).await
     }
 
     async fn scan_utxo_set(
@@ -514,9 +507,56 @@ mod tests {
             let crate::json::Value::Array(replies) = &batch else {
                 panic!("a batch gets an array");
             };
-            assert_eq!(field(&replies[0], "result").to_json(), hashed);
+            assert_eq!(replies.len(), 1);
+            let batch_error = field(&replies[0], "error");
+            assert_eq!(
+                field(batch_error, "code").as_i64(),
+                Some(super::super::RPC_INVALID_REQUEST)
+            );
+            assert_eq!(
+                field(batch_error, "message").as_str(),
+                Some("gettxoutsetinfo is not available in a batch")
+            );
+            assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
 
             let scan_slot = chain.handle.utxo_scans.lock().await;
+            let best_hash = crate::chain::hash_display(block.header.hash()).to_string();
+            let mixed = format!(
+                r#"[{{"jsonrpc":"2.0","id":1,"method":"getbestblockhash","params":[]}},{},{notification}]"#,
+                body("[]")
+            );
+            let crate::http::Answer::Reply(mixed_reply) = start(&mixed).await else {
+                panic!("a batch never waits");
+            };
+            let mixed_reply = ok_json(mixed_reply);
+            let crate::json::Value::Array(mixed_replies) = &mixed_reply else {
+                panic!("a batch gets an array");
+            };
+            assert_eq!(mixed_replies.len(), 2);
+            assert_eq!(
+                field(&mixed_replies[0], "result").as_str(),
+                Some(best_hash.as_str())
+            );
+            let mixed_error = field(&mixed_replies[1], "error");
+            assert_eq!(
+                field(mixed_error, "code").as_i64(),
+                Some(super::super::RPC_INVALID_REQUEST)
+            );
+            assert_eq!(
+                field(mixed_error, "message").as_str(),
+                Some("gettxoutsetinfo is not available in a batch")
+            );
+            let crate::http::Answer::Reply(notification_batch) =
+                start(&format!("[{notification}]")).await
+            else {
+                panic!("a batch never waits");
+            };
+            assert!(matches!(
+                notification_batch,
+                crate::http::Response::NoContent
+            ));
+            assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
+
             let mut waits = Vec::new();
             for _ in 0..crate::http::WAITS_MAX {
                 let crate::http::Answer::Wait(mut wait) = start(&body("[]")).await else {
