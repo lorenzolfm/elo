@@ -7890,46 +7890,19 @@ fn finish_migration_to_v6(
         SuperblockState::Clean { .. }
     ));
     let staged = StagedBlocks::from_storage(storage.as_ref(), final_superblock.blocks)?;
-    let store = HeaderStore {
+    let store = HeaderStore::from_verified(
         storage,
         network,
-        sequence: final_superblock.sequence(),
-        header_count: final_superblock.header_count,
-        tip_hash: final_superblock.tip_hash,
-        tip_work: final_superblock.tip_work,
-        sector_digests,
-        header_tail: final_superblock.tail,
-        blocks: final_superblock.blocks,
-        block_meta_sector_digests,
-        block_meta_tail: final_superblock.block_meta_tail,
-        filters: final_superblock.filters,
-        filter_meta_sector_digests,
-        filter_meta_tail: final_superblock.filter_meta_tail,
-        filter_buffer: FilterWriteBuffer::default(),
-        utxo: final_superblock.utxo,
-        txpos: final_superblock.txpos,
-        txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
-        txpos_meta_tail: final_superblock.txpos_meta_tail,
-        txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
-        txpos_dir_tail: std::sync::Arc::new(final_superblock.txpos_dir_tail),
-        txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
-        txpos_data_tail: std::sync::Arc::new(final_superblock.txpos_data_tail),
-        txpos_buffer: TxposWriteBuffer::default(),
-        txid: final_superblock.txid,
-        txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
-        txid_meta_tail: final_superblock.txid_meta_tail,
-        txid_lsm: tx_indexes.txid_lsm,
-        txid_buffer: TxidWriteBuffer::default(),
+        final_superblock,
+        VerifiedSectorDigests {
+            sector_digests,
+            block_meta_sector_digests,
+            filter_meta_sector_digests,
+        },
+        tx_indexes,
         staged,
         segment_sectors_max,
-        needs_recovery: false,
-        commit_in_flight: false,
-        reorg_epoch: 0,
-        filter_epoch: 0,
-        tx_index_epoch: 0,
-        cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    };
-    store.refresh_cached_size_on_disk();
+    );
     Ok(store)
 }
 
@@ -7954,11 +7927,15 @@ pub(crate) enum OpenedStore {
     },
 }
 
-struct VerifiedStoreFiles {
-    loaded: LoadedHeaders,
+struct VerifiedSectorDigests {
     sector_digests: Vec<[u8; DIGEST_SIZE]>,
     block_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     filter_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
+}
+
+struct VerifiedStoreFiles {
+    loaded: LoadedHeaders,
+    digests: VerifiedSectorDigests,
 }
 
 struct VerifiedTxIndexFiles {
@@ -8233,13 +8210,67 @@ fn load_verified_store_files(
             tip_work: active.tip_work,
             block_tx_counts,
         },
-        sector_digests,
-        block_meta_sector_digests,
-        filter_meta_sector_digests,
+        digests: VerifiedSectorDigests {
+            sector_digests,
+            block_meta_sector_digests,
+            filter_meta_sector_digests,
+        },
     })
 }
 
 impl HeaderStore {
+    fn from_verified(
+        storage: Box<dyn Storage>,
+        network: crate::chainparams::Network,
+        superblock: Superblock,
+        digests: VerifiedSectorDigests,
+        tx_indexes: VerifiedTxIndexFiles,
+        staged: StagedBlocks,
+        segment_sectors_max: u32,
+    ) -> Self {
+        let store = HeaderStore {
+            storage,
+            network,
+            sequence: superblock.sequence(),
+            header_count: superblock.header_count,
+            tip_hash: superblock.tip_hash,
+            tip_work: superblock.tip_work,
+            sector_digests: digests.sector_digests,
+            header_tail: superblock.tail,
+            blocks: superblock.blocks,
+            block_meta_sector_digests: digests.block_meta_sector_digests,
+            block_meta_tail: superblock.block_meta_tail,
+            filters: superblock.filters,
+            filter_meta_sector_digests: digests.filter_meta_sector_digests,
+            filter_meta_tail: superblock.filter_meta_tail,
+            filter_buffer: FilterWriteBuffer::default(),
+            utxo: superblock.utxo,
+            txpos: superblock.txpos,
+            txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
+            txpos_meta_tail: superblock.txpos_meta_tail,
+            txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
+            txpos_dir_tail: std::sync::Arc::new(superblock.txpos_dir_tail),
+            txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
+            txpos_data_tail: std::sync::Arc::new(superblock.txpos_data_tail),
+            txpos_buffer: TxposWriteBuffer::default(),
+            txid: superblock.txid,
+            txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
+            txid_meta_tail: superblock.txid_meta_tail,
+            txid_lsm: tx_indexes.txid_lsm,
+            txid_buffer: TxidWriteBuffer::default(),
+            staged,
+            segment_sectors_max,
+            needs_recovery: false,
+            commit_in_flight: false,
+            reorg_epoch: 0,
+            filter_epoch: 0,
+            tx_index_epoch: 0,
+            cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        store.refresh_cached_size_on_disk();
+        store
+    }
+
     pub(crate) fn open_or_migrate(
         storage: Box<dyn Storage>,
         network: crate::chainparams::Network,
@@ -8579,48 +8610,15 @@ impl HeaderStore {
             let tx_indexes =
                 HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &active)?;
             let staged = StagedBlocks::from_storage(storage.as_ref(), active.blocks)?;
-            let store = HeaderStore {
+            let store = HeaderStore::from_verified(
                 storage,
                 network,
-                sequence: active.sequence(),
-                header_count: active.header_count,
-                tip_hash: active.tip_hash,
-                tip_work: active.tip_work,
-                sector_digests: verified.sector_digests,
-                header_tail: active.tail,
-                blocks: active.blocks,
-                block_meta_sector_digests: verified.block_meta_sector_digests,
-                block_meta_tail: active.block_meta_tail,
-                filters: active.filters,
-                filter_meta_sector_digests: verified.filter_meta_sector_digests,
-                filter_meta_tail: active.filter_meta_tail,
-                filter_buffer: FilterWriteBuffer::default(),
-                utxo: active.utxo,
-                txpos: active.txpos,
-                txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
-                txpos_meta_tail: active.txpos_meta_tail,
-                txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
-                txpos_dir_tail: std::sync::Arc::new(active.txpos_dir_tail),
-                txpos_data_sector_digests: std::sync::Arc::new(
-                    tx_indexes.txpos_data_sector_digests,
-                ),
-                txpos_data_tail: std::sync::Arc::new(active.txpos_data_tail),
-                txpos_buffer: TxposWriteBuffer::default(),
-                txid: active.txid,
-                txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
-                txid_meta_tail: active.txid_meta_tail,
-                txid_lsm: tx_indexes.txid_lsm,
-                txid_buffer: TxidWriteBuffer::default(),
+                active,
+                verified.digests,
+                tx_indexes,
                 staged,
                 segment_sectors_max,
-                needs_recovery: false,
-                commit_in_flight: false,
-                reorg_epoch: 0,
-                filter_epoch: 0,
-                tx_index_epoch: 0,
-                cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            };
-            store.refresh_cached_size_on_disk();
+            );
             if v5_copies.iter().any(Option::is_some) {
                 return Ok(OpenedStore::LegacyV5 {
                     store: Box::new(LegacyV5Store { store }),
@@ -8705,7 +8703,7 @@ impl HeaderStore {
                     storage,
                     network,
                     active: active_v3,
-                    block_meta_sector_digests: verified.block_meta_sector_digests,
+                    block_meta_sector_digests: verified.digests.block_meta_sector_digests,
                     segment_sectors_max,
                 }),
                 loaded: verified.loaded,
@@ -8790,47 +8788,15 @@ impl HeaderStore {
             load_verified_store_files(FormatVersion::V6, storage.as_mut(), network, &initial)?;
         let tx_indexes =
             HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &initial)?;
-        let staged = StagedBlocks::empty();
-        let store = HeaderStore {
+        let store = HeaderStore::from_verified(
             storage,
             network,
-            sequence: initial.sequence(),
-            header_count: initial.header_count,
-            tip_hash: initial.tip_hash,
-            tip_work: initial.tip_work,
-            sector_digests: verified.sector_digests,
-            header_tail: initial.tail,
-            blocks: initial.blocks,
-            block_meta_sector_digests: verified.block_meta_sector_digests,
-            block_meta_tail: initial.block_meta_tail,
-            filters: initial.filters,
-            filter_meta_sector_digests: verified.filter_meta_sector_digests,
-            filter_meta_tail: initial.filter_meta_tail,
-            filter_buffer: FilterWriteBuffer::default(),
-            utxo: initial.utxo,
-            txpos: initial.txpos,
-            txpos_meta_sector_digests: tx_indexes.txpos_meta_sector_digests,
-            txpos_meta_tail: initial.txpos_meta_tail,
-            txpos_dir_sector_digests: std::sync::Arc::new(tx_indexes.txpos_dir_sector_digests),
-            txpos_dir_tail: std::sync::Arc::new(initial.txpos_dir_tail),
-            txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
-            txpos_data_tail: std::sync::Arc::new(initial.txpos_data_tail),
-            txpos_buffer: TxposWriteBuffer::default(),
-            txid: initial.txid,
-            txid_meta_sector_digests: tx_indexes.txid_meta_sector_digests,
-            txid_meta_tail: initial.txid_meta_tail,
-            txid_lsm: tx_indexes.txid_lsm,
-            txid_buffer: TxidWriteBuffer::default(),
-            staged,
+            initial,
+            verified.digests,
+            tx_indexes,
+            StagedBlocks::empty(),
             segment_sectors_max,
-            needs_recovery: false,
-            commit_in_flight: false,
-            reorg_epoch: 0,
-            filter_epoch: 0,
-            tx_index_epoch: 0,
-            cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        };
-        store.refresh_cached_size_on_disk();
+        );
         Ok(OpenedStore::Ready {
             store: Box::new(store),
             loaded: verified.loaded,
