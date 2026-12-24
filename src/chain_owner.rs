@@ -23,6 +23,7 @@ impl std::error::Error for ChainThreadError {}
 pub enum OpenChainError {
     Spawn(std::io::Error),
     Open(crate::storage::OpenError),
+    Mempool(std::io::Error),
     ChannelClosed,
     ThreadPanicked,
 }
@@ -32,6 +33,7 @@ impl std::fmt::Display for OpenChainError {
         match self {
             OpenChainError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
             OpenChainError::Open(error) => write!(f, "{error}"),
+            OpenChainError::Mempool(error) => write!(f, "mempool: {error}"),
             OpenChainError::ThreadPanicked => write!(f, "chain thread panicked during open"),
             OpenChainError::ChannelClosed => write!(f, "chain thread stopped during open"),
         }
@@ -466,6 +468,7 @@ pub struct ChainHandle {
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+    mempool_load_outcome: crate::mempool_persist::LoadOutcome,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
 }
@@ -518,6 +521,7 @@ impl ChainOwner {
             cmd_tx,
             snapshot_rx,
             mempool_rx,
+            crate::mempool_persist::LoadOutcome::Missing,
             announcements,
             mempool_wipes,
             join,
@@ -528,6 +532,7 @@ impl ChainOwner {
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+        mempool_load_outcome: crate::mempool_persist::LoadOutcome,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
         mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
         join: std::thread::JoinHandle<()>,
@@ -536,6 +541,7 @@ impl ChainOwner {
             tx: tx.clone(),
             snapshot,
             mempool,
+            mempool_load_outcome,
             announcements,
             mempool_wipes,
             peers: Default::default(),
@@ -580,7 +586,7 @@ impl ChainOwner {
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
-        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
@@ -604,10 +610,31 @@ impl ChainOwner {
                     });
                 match opened {
                     Ok(mut inner) => {
+                        let outcome = match crate::mempool_persist::load(&dir, network) {
+                            Ok((entries, outcome)) => {
+                                match mempool.reload(&mut inner, entries, clock) {
+                                    Ok(()) => outcome,
+                                    Err(error) => {
+                                        let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                                            OpenChainError::Open(crate::storage::OpenError::Io(
+                                                error,
+                                            )),
+                                        )));
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                                    OpenChainError::Mempool(error),
+                                )));
+                                return;
+                            }
+                        };
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
-                        if open_tx.send(Ok(snapshot_rx)).is_err() {
+                        if open_tx.send(Ok((snapshot_rx, outcome))).is_err() {
                             return;
                         }
                         let desk = crate::mempool_desk::MempoolDesk::new(
@@ -617,30 +644,31 @@ impl ChainOwner {
                         );
                         owner_loop(inner, desk, owner_wipes, cmd_rx);
                     }
-                    Err(error) => {
-                        let _ = open_tx.send(Err(error));
+                    Err(crate::chain::OpenProgressError::Open(error)) => {
+                        let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                            OpenChainError::Open(error),
+                        )));
+                    }
+                    Err(crate::chain::OpenProgressError::Progress(error)) => {
+                        let _ = open_tx.send(Err(OpenChainProgressError::Progress(error)));
                     }
                 }
             })
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok(snapshot)) => {
+            Ok(Ok((snapshot, outcome))) => {
                 return Ok(Self::with_handle(
                     cmd_tx,
                     snapshot,
                     mempool_rx,
+                    outcome,
                     announcements,
                     mempool_wipes,
                     join,
                 ));
             }
-            Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
-                OpenChainProgressError::Open(OpenChainError::Open(error))
-            }
-            Ok(Err(crate::chain::OpenProgressError::Progress(error))) => {
-                OpenChainProgressError::Progress(error)
-            }
+            Ok(Err(error)) => error,
             Err(_) => OpenChainProgressError::Open(OpenChainError::ChannelClosed),
         };
         join.join()
@@ -718,6 +746,10 @@ impl ChainHandle {
 
     pub(crate) fn watch_mempool(&self) -> tokio::sync::watch::Receiver<crate::mempool::Stats> {
         self.mempool.clone()
+    }
+
+    pub fn mempool_load_outcome(&self) -> crate::mempool_persist::LoadOutcome {
+        self.mempool_load_outcome
     }
 
     async fn start_call<R>(
@@ -1427,6 +1459,16 @@ impl ChainHandle {
         &self,
     ) -> Result<Vec<crate::tx_relay::Announcement>, ChainCallError> {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FindUnbroadcast { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_snapshot(
+        &self,
+    ) -> Result<
+        Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Snapshot { reply })
             .await
     }
 

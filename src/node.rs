@@ -350,6 +350,7 @@ pub enum ShutdownError {
     ChainClosed,
     Anchors(std::io::Error),
     AddrMan(std::io::Error),
+    Mempool(std::io::Error),
     Stdout(std::io::Error),
 }
 
@@ -360,6 +361,7 @@ impl std::fmt::Display for ShutdownError {
             ShutdownError::ChainClosed => write!(f, "chain owner closed"),
             ShutdownError::Anchors(error) => write!(f, "anchors: {error}"),
             ShutdownError::AddrMan(error) => write!(f, "addrman: {error}"),
+            ShutdownError::Mempool(error) => write!(f, "mempool: {error}"),
             ShutdownError::Stdout(error) => write!(f, "stdout: {error}"),
         }
     }
@@ -1032,6 +1034,27 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .expect("addrman save task panicked")
                 .map_err(ShutdownError::AddrMan)?;
             self.peer_manager.mark_addrman_saved(saved);
+        }
+        if let Some(dir) = &self.addrman_dir {
+            let entries = match self.chain.mempool_snapshot().await {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(error)) => {
+                    return Err(ShutdownError::Mempool(std::io::Error::other(format!(
+                        "{error:?}"
+                    ))));
+                }
+                Err(crate::chain_owner::ChainCallError::Closed) => {
+                    return Err(ShutdownError::ChainClosed);
+                }
+            };
+            let dir = dir.clone();
+            let network = self.chain.network();
+            tokio::task::spawn_blocking(move || {
+                crate::mempool_persist::save(&dir, network, &entries)
+            })
+            .await
+            .expect("mempool save task panicked")
+            .map_err(ShutdownError::Mempool)?;
         }
         warning.map_err(ShutdownError::Stdout)
     }

@@ -4,7 +4,7 @@ type TxId = crate::txgraph::TxId;
 pub(crate) const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(300_000_000).unwrap();
 
-const EXPIRY_SECS: u64 = 336 * 60 * 60;
+pub(crate) const EXPIRY_SECS: u64 = 336 * 60 * 60;
 
 const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
@@ -842,6 +842,24 @@ impl Mempool {
         }
         assert_eq!(ids.len(), self.entries.by_id.len());
         Ok(self.txids(ids))
+    }
+
+    pub(crate) fn snapshot_for_persist(
+        &mut self,
+    ) -> Result<Vec<crate::mempool_persist::SavedEntry>, Error> {
+        let txids = self.txids_best_first()?;
+        let mut entries = Vec::with_capacity(txids.len());
+        for txid in txids {
+            let Some(entry) = self.get(txid) else {
+                continue;
+            };
+            entries.push(crate::mempool_persist::SavedEntry {
+                transaction: entry.transaction.checked().to_transaction(),
+                time: entry.time,
+                unbroadcast: self.unbroadcast.contains(&txid),
+            });
+        }
+        Ok(entries)
     }
 
     pub(crate) fn limit(&mut self, now: u64) -> Result<(), Error> {

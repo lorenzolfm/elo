@@ -207,4 +207,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "mempool_persist"
+path = "fuzz_targets/mempool_persist.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

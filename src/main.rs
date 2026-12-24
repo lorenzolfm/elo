@@ -24,7 +24,7 @@ Options:
       Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
       The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
-      Store chain state, blocks, undo data, address table, and anchors under <path>/<network>/.
+      Store chain state, blocks, undo data, mempool, address table, and anchors under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
@@ -564,6 +564,12 @@ async fn run_opened(
             source: *source,
             asmap: map,
         })
+        .map_err(RunFailure::Stdout)?;
+    }
+    if chain.mempool_load_outcome() == elo::mempool_persist::LoadOutcome::Corrupt {
+        log(&elo::logging::Event::PeerCache(
+            elo::logging::PeerCacheWarning::MempoolReset,
+        ))
         .map_err(RunFailure::Stdout)?;
     }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));

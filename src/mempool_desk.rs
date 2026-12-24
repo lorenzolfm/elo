@@ -95,6 +95,9 @@ pub(crate) enum MempoolCommand {
         view: CoinView,
         reply: Reply<Result<Option<UnspentOutput>, crate::chain::ReadUtxoError>>,
     },
+    Snapshot {
+        reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
+    },
 }
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
@@ -257,6 +260,9 @@ impl MempoolDesk {
                 reply,
             } => {
                 let _ = reply.send(self.unspent(outpoint, view, chain));
+            }
+            MempoolCommand::Snapshot { reply } => {
+                let _ = reply.send(self.mempool.snapshot_for_persist());
             }
         }
     }

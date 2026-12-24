@@ -72,6 +72,7 @@ pub enum PeerCacheWarning<'a> {
     AddrManSave(&'a std::io::Error),
     AddrManReset,
     AnchorsReset,
+    MempoolReset,
 }
 
 #[derive(Clone, Copy)]
@@ -585,6 +586,7 @@ impl Event<'_> {
                     PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
                     PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
                     PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::MempoolReset => ("mempool.dat", "reset", &"corrupt"),
                 };
                 line.field("file", file);
                 line.field("action", action);
@@ -1166,6 +1168,10 @@ mod tests {
             (
                 super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
                 "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::MempoolReset),
+                "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {
