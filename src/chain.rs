@@ -356,6 +356,7 @@ struct DisconnectStep {
     block_work: crate::pow::Work,
 }
 
+#[cfg(any(test, fuzzing))]
 impl DisconnectStep {
     fn to_bitset_disconnect(&self) -> crate::utxo::BitsetDisconnect {
         let expected_removed_unspent =
@@ -851,6 +852,7 @@ enum ReorgAction {
     ToCommitted {
         committed_coins: u64,
         committed_next_out: u64,
+        #[cfg(any(test, fuzzing))]
         bitset_reorg: crate::utxo::BitsetReorg,
     },
     Staged {
@@ -864,6 +866,7 @@ enum ReorgAction {
         new_coins_count: u64,
         new_next_out_num: u64,
         disconnected_work: crate::pow::Work,
+        #[cfg(any(test, fuzzing))]
         bitset_reorg: crate::utxo::BitsetReorg,
     },
 }
@@ -1831,14 +1834,14 @@ impl ChainAccess for ChainInner {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[cfg_attr(any(test, fuzzing), expect(clippy::too_many_arguments))]
 fn restore_ready_utxo_state(
     chain: &mut ChainInner,
     store: &mut crate::storage::HeaderStore,
     loaded: &crate::storage::LoadedHeaders,
     mut forest: crate::utxo_forest::ExternalCoinForest,
     network: crate::chainparams::Network,
-    track_spent_bitset: bool,
+    #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
     work_cache: &mut crate::pow::WorkCache,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
 ) -> Result<(), crate::storage::OpenError> {
@@ -1869,6 +1872,7 @@ fn restore_ready_utxo_state(
             network.genesis().hash(),
             0,
             0,
+            #[cfg(any(test, fuzzing))]
             track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
             forest,
         );
@@ -1887,6 +1891,7 @@ fn restore_ready_utxo_state(
         const { assert!(usize::BITS <= u64::BITS) };
         chain.blocks_connected = stored_blocks as u64;
         let best_block = chain.header_at(stored_blocks).hash();
+        #[cfg(any(test, fuzzing))]
         let spent_bitset =
             (track_spent_bitset && stored_blocks == 0).then(crate::swiftsync::SpentBitset::new);
         chain.utxo = crate::utxo::UtxoSet::from_forest(
@@ -1895,6 +1900,7 @@ fn restore_ready_utxo_state(
             best_block,
             store.utxo_checkpoint().coins_count,
             store.next_out_num(),
+            #[cfg(any(test, fuzzing))]
             spent_bitset,
             forest,
         );
@@ -1978,12 +1984,13 @@ impl ChainInner {
             work_min,
             nursery_bytes_budget,
             script_pool,
+            #[cfg(any(test, fuzzing))]
             crate::utxo::DEFAULT_TRACK_SPENT_BITSET,
             on_migration,
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[cfg_attr(any(test, fuzzing), expect(clippy::too_many_arguments))]
     fn open_with_storage_work_min_nursery_and_tracking<E>(
         network: crate::chainparams::Network,
         storage: Box<dyn crate::storage::Storage>,
@@ -1991,7 +1998,7 @@ impl ChainInner {
         work_min: crate::pow::Work,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        track_spent_bitset: bool,
+        #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
         on_migration: &mut dyn FnMut(crate::storage::MigrationEvent) -> Result<(), E>,
     ) -> Result<ChainInner, OpenProgressError<E>> {
         let opened = crate::storage::HeaderStore::open_or_migrate(storage, network)?;
@@ -2007,6 +2014,7 @@ impl ChainInner {
             work_min,
             nursery_bytes_budget,
             script_pool,
+            #[cfg(any(test, fuzzing))]
             track_spent_bitset,
         );
         let Some((&first, rest)) = loaded.headers.split_first() else {
@@ -2105,6 +2113,7 @@ impl ChainInner {
                     loaded,
                     forest,
                     network,
+                    #[cfg(any(test, fuzzing))]
                     track_spent_bitset,
                     &mut work_cache,
                     forest_open_error,
@@ -2185,6 +2194,7 @@ impl ChainInner {
                     &loaded,
                     forest,
                     network,
+                    #[cfg(any(test, fuzzing))]
                     track_spent_bitset,
                     &mut work_cache,
                     forest_open_error,
@@ -2221,6 +2231,7 @@ impl ChainInner {
                         network.genesis().hash(),
                         0,
                         0,
+                        #[cfg(any(test, fuzzing))]
                         track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
                         forest,
                     );
@@ -2239,6 +2250,7 @@ impl ChainInner {
                         network.genesis().hash(),
                         0,
                         0,
+                        #[cfg(any(test, fuzzing))]
                         track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
                         forest,
                     );
@@ -2403,6 +2415,7 @@ impl ChainInner {
             work_min,
             nursery_bytes_budget,
             script_pool,
+            #[cfg(any(test, fuzzing))]
             crate::utxo::DEFAULT_TRACK_SPENT_BITSET,
         )
     }
@@ -2413,7 +2426,7 @@ impl ChainInner {
         work_min: crate::pow::Work,
         nursery_bytes_budget: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        track_spent_bitset: bool,
+        #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
     ) -> ChainInner {
         let genesis = network.genesis();
         let Some((genesis_hash, work)) = crate::pow::proven(&genesis, network) else {
@@ -2431,6 +2444,7 @@ impl ChainInner {
             utxo: crate::utxo::UtxoSet::new_with_nursery_bytes_and_tracking(
                 network,
                 nursery_bytes_budget,
+                #[cfg(any(test, fuzzing))]
                 track_spent_bitset,
             ),
             script_pool,
@@ -3230,6 +3244,7 @@ impl ChainInner {
             } else {
                 match fork_height.cmp(&committed_height) {
                     std::cmp::Ordering::Equal => {
+                        #[cfg(any(test, fuzzing))]
                         let bitset_reorg = if fork_height == 0 {
                             crate::utxo::BitsetReorg::ResetToGenesis
                         } else if self.utxo.spent_bitset().is_some() {
@@ -3254,6 +3269,7 @@ impl ChainInner {
                             ReorgAction::ToCommitted {
                                 committed_coins,
                                 committed_next_out,
+                                #[cfg(any(test, fuzzing))]
                                 bitset_reorg,
                             },
                             None,
@@ -3295,6 +3311,7 @@ impl ChainInner {
                             let mut new_coins_count = self.utxo.coins_count();
                             let mut new_next_out_num = self.utxo.next_out_num();
                             let mut disconnected_work = crate::pow::Work::ZERO;
+                            #[cfg(any(test, fuzzing))]
                             let mut bitset_reorg = if self.utxo.spent_bitset().is_some() {
                                 crate::utxo::BitsetReorg::Disconnect(Vec::with_capacity(
                                     current_height - fork_height,
@@ -3329,6 +3346,7 @@ impl ChainInner {
                                 new_next_out_num = step.out_range.first_out_num();
                                 disconnected_work =
                                     disconnected_work.saturating_add(step.block_work);
+                                #[cfg(any(test, fuzzing))]
                                 if let crate::utxo::BitsetReorg::Disconnect(steps) =
                                     &mut bitset_reorg
                                 {
@@ -3374,6 +3392,7 @@ impl ChainInner {
                                     new_coins_count,
                                     new_next_out_num,
                                     disconnected_work,
+                                    #[cfg(any(test, fuzzing))]
                                     bitset_reorg,
                                 },
                                 Some(new_utxo),
@@ -3573,6 +3592,7 @@ impl ChainInner {
                     ReorgAction::ToCommitted {
                         committed_coins,
                         committed_next_out,
+                        #[cfg(any(test, fuzzing))]
                         bitset_reorg,
                     } => {
                         if let StoreState::Persistent(store) = &self.store {
@@ -3588,6 +3608,7 @@ impl ChainInner {
                             fork_hash,
                             committed_coins,
                             committed_next_out,
+                            #[cfg(any(test, fuzzing))]
                             bitset_reorg,
                         );
                         self.connected_work = validated.work_at_fork;
@@ -3616,6 +3637,7 @@ impl ChainInner {
                             genesis_hash,
                             0,
                             0,
+                            #[cfg(any(test, fuzzing))]
                             crate::utxo::BitsetReorg::ResetToGenesis,
                         );
                         self.connected_work = self.work_at(0);
@@ -3626,6 +3648,7 @@ impl ChainInner {
                         new_coins_count,
                         new_next_out_num,
                         disconnected_work,
+                        #[cfg(any(test, fuzzing))]
                         bitset_reorg,
                     } => {
                         if let Some(flush) = prepared_flush
@@ -3643,6 +3666,7 @@ impl ChainInner {
                             fork_hash,
                             new_coins_count,
                             new_next_out_num,
+                            #[cfg(any(test, fuzzing))]
                             bitset_reorg,
                         );
                         self.connected_work = self.connected_work.minus(disconnected_work);
