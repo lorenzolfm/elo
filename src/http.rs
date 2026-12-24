@@ -702,17 +702,14 @@ async fn exchange_once_async<'a>(
     pending: &mut Vec<u8>,
     phase: &std::cell::Cell<ExchangePhase>,
 ) -> Result<Exchanged<'a>, std::io::Error> {
-    let (response, requested_connection) = match read_head(stream, pending, phase).await {
+    let refused = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => match check_head(RequestHead {
                 method: parsed.method,
                 target: parsed.target,
                 authorization: parsed.authorization,
             }) {
-                HeadDecision::Respond(response) => {
-                    write_response(stream, &response, Connection::Close).await?;
-                    return Ok(Exchanged::Refused);
-                }
+                HeadDecision::Respond(response) => response,
                 HeadDecision::ReadBody(body_length_max) => {
                     assert!(body_length_max >= config.body_length_max);
                     let has_body = match parsed.framing {
@@ -744,12 +741,19 @@ async fn exchange_once_async<'a>(
                                 body: &body,
                             };
                             match answer(request).await {
-                                Answer::Reply(response) => (response, parsed.connection),
+                                Answer::Reply(response) => {
+                                    let connection = response.connection(
+                                        parsed.connection,
+                                        force_close || should_stop(),
+                                    );
+                                    write_response(stream, &response, connection).await?;
+                                    return Ok(Exchanged::Replied(connection));
+                                }
                                 Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
                             }
                         }
-                        Err(BodyError::Malformed) => (Response::BadRequest, Connection::Close),
-                        Err(BodyError::TooLarge) => (Response::PayloadTooLarge, Connection::Close),
+                        Err(BodyError::Malformed) => Response::BadRequest,
+                        Err(BodyError::TooLarge) => Response::PayloadTooLarge,
                         Err(BodyError::Closed) => {
                             return Ok(Exchanged::Replied(Connection::Close));
                         }
@@ -757,16 +761,15 @@ async fn exchange_once_async<'a>(
                     }
                 }
             },
-            Err(HeadParseError::BadRequest) => (Response::BadRequest, Connection::Close),
-            Err(HeadParseError::NotImplemented) => (Response::NotImplemented, Connection::Close),
+            Err(HeadParseError::BadRequest) => Response::BadRequest,
+            Err(HeadParseError::NotImplemented) => Response::NotImplemented,
         },
-        Err(HeadError::TooLong) => (Response::RequestHeaderFieldsTooLarge, Connection::Close),
+        Err(HeadError::TooLong) => Response::RequestHeaderFieldsTooLarge,
         Err(HeadError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
         Err(HeadError::Io(error)) => return Err(error),
     };
-    let connection = response.connection(requested_connection, force_close || should_stop());
-    write_response(stream, &response, connection).await?;
-    Ok(Exchanged::Replied(connection))
+    write_response(stream, &refused, Connection::Close).await?;
+    Ok(Exchanged::Refused)
 }
 
 async fn write_response(
@@ -3507,6 +3510,89 @@ mod tests {
                 let reply = reply_line(&mut allowed).await;
                 assert!(reply.ends_with("\r\n\r\nGET /allowed"), "{reply}");
                 assert!(start.elapsed() < super::REFUSAL_TIMEOUT);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn early_error_replies_drain_unread_bytes_and_reclaim_the_idle_slot() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = super::Config {
+                body_length_max: 8,
+                exchanges_max: 1,
+                overflow_policy: super::OverflowPolicy::RejectBusy,
+                ..default_config()
+            };
+            let serve = super::serve_until(
+                listener,
+                config,
+                answer,
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || false,
+            );
+            let check = async {
+                let unread = "a".repeat(256 * 1024);
+                let cases = [
+                    (
+                        format!(
+                            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{unread}",
+                            unread.len()
+                        ),
+                        super::Response::PayloadTooLarge,
+                    ),
+                    (
+                        format!(
+                            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{unread}\r\n0\r\n\r\n",
+                            unread.len()
+                        ),
+                        super::Response::PayloadTooLarge,
+                    ),
+                    (
+                        format!(
+                            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n{unread}"
+                        ),
+                        super::Response::BadRequest,
+                    ),
+                    (
+                        format!(
+                            "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n{unread}"
+                        ),
+                        super::Response::BadRequest,
+                    ),
+                    (
+                        format!("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n{unread}"),
+                        super::Response::NotImplemented,
+                    ),
+                    (
+                        format!("GET / HTTP/1.1\r\nA: {unread}\r\n\r\n"),
+                        super::Response::RequestHeaderFieldsTooLarge,
+                    ),
+                ];
+                let mut open = Vec::new();
+                for (request, expected) in cases {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream.write_all(request.as_bytes()).await.unwrap();
+                    let mut reply = Vec::new();
+                    stream.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(
+                        String::from_utf8_lossy(&reply),
+                        String::from_utf8_lossy(&expected.bytes(super::Connection::Close))
+                    );
+                    open.push(stream);
+                }
+                let ok = scrape(address).await;
+                assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
+                assert!(ok.ends_with("\r\n\r\nGET /"), "{ok}");
+                drop(open);
             };
             let mut serve = std::pin::pin!(serve);
             let mut check = std::pin::pin!(check);
