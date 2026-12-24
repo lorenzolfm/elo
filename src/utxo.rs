@@ -1317,7 +1317,11 @@ impl UtxoSet {
             (CoinBackend::Forest { forest, .. }, Some(source)) => {
                 let (blocks_count, keys) = plan_prefetch_block_batch(blocks, forest);
                 let coins = forest
-                    .prefetch_from_source(source, &keys, crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX)
+                    .prefetch_nursery_misses(
+                        source,
+                        &keys,
+                        crate::utxo_forest::PREFETCH_IN_FLIGHT_MAX,
+                    )
                     .map_err(|error| ConnectError::Storage(error.to_storage_error()))?;
                 Ok(PrefetchedBlocks {
                     blocks: blocks[..blocks_count].to_vec(),
@@ -1488,9 +1492,15 @@ impl UtxoSet {
 
         let mut fees = crate::transaction::Amount::ZERO;
         let mut script_batch = session.begin_block(block.rest_shared(), script_flags);
+        let mut base_coins = Vec::new();
         for (tx_index, transaction) in rest.iter().enumerate() {
+            base_coins.clear();
             let resolved = transaction
-                .resolve_inputs(|previous_output| overlay.get(previous_output))
+                .resolve_inputs(|previous_output| {
+                    let found = overlay.get(previous_output)?;
+                    base_coins.push(found.base_coin());
+                    Some(found.coin())
+                })
                 .ok_or(ConnectError::MissingInputs)?;
 
             let mut value_in = crate::transaction::Amount::ZERO;
@@ -1540,8 +1550,9 @@ impl UtxoSet {
 
             script_batch.enqueue(tx_index, resolved, |coin| coin.output());
 
-            for input in transaction.inputs() {
-                overlay.spend(input.previous_output());
+            assert_eq!(base_coins.len(), transaction.inputs_count().get());
+            for (input, &base_coin) in transaction.inputs().zip(&base_coins) {
+                overlay.spend(input.previous_output(), base_coin);
             }
             overlay.add_regular(
                 transaction.txid(),
@@ -2071,11 +2082,8 @@ impl<'a> OverlayBase<'a> {
                 crate::utxo_forest::NurseryLookup::Coin(coin) => Some(coin),
                 crate::utxo_forest::NurseryLookup::Spent => None,
                 crate::utxo_forest::NurseryLookup::Miss => {
-                    if !forest.might_exist_on_disk(outpoint) {
-                        return None;
-                    }
                     let found = prefetched.get(outpoint);
-                    assert!(found.is_some());
+                    assert!(found.is_some() || !forest.might_exist_on_disk(outpoint));
                     found.flatten()
                 }
             },
@@ -2151,6 +2159,27 @@ enum OverlayEntry {
     },
 }
 
+#[derive(Clone, Copy)]
+enum OverlayCoin<'overlay, 'base> {
+    Created(&'overlay crate::utxo_forest::ForestCoin),
+    Base(&'base crate::utxo_forest::ForestCoin),
+}
+
+impl<'overlay, 'base: 'overlay> OverlayCoin<'overlay, 'base> {
+    fn coin(self) -> &'overlay crate::utxo_forest::ForestCoin {
+        match self {
+            OverlayCoin::Created(coin) | OverlayCoin::Base(coin) => coin,
+        }
+    }
+
+    fn base_coin(self) -> Option<&'base crate::utxo_forest::ForestCoin> {
+        match self {
+            OverlayCoin::Created(_) => None,
+            OverlayCoin::Base(coin) => Some(coin),
+        }
+    }
+}
+
 struct Overlay<'a> {
     base: OverlayBase<'a>,
     spent: crate::undo::UndoCoins,
@@ -2173,34 +2202,33 @@ impl<'a> Overlay<'a> {
         }
     }
 
-    fn get(
-        &self,
-        outpoint: crate::transaction::NonNullOutPoint,
-    ) -> Option<&crate::utxo_forest::ForestCoin> {
+    fn get(&self, outpoint: crate::transaction::NonNullOutPoint) -> Option<OverlayCoin<'_, 'a>> {
         match self.changes.get(&outpoint) {
             Some(
                 OverlayEntry::Added(coin)
                 | OverlayEntry::Overwritten {
                     replacement: coin, ..
                 },
-            ) => Some(coin),
+            ) => Some(OverlayCoin::Created(coin)),
             Some(OverlayEntry::Spent) => None,
-            None => self.base.get(outpoint),
+            None => self.base.get(outpoint).map(OverlayCoin::Base),
         }
     }
 
-    fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
-        match self.changes.entry(outpoint) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                assert!(matches!(entry.remove(), OverlayEntry::Added(_)));
+    fn spend(
+        &mut self,
+        outpoint: crate::transaction::NonNullOutPoint,
+        base_coin: Option<&'a crate::utxo_forest::ForestCoin>,
+    ) {
+        match base_coin {
+            Some(coin) => {
+                let previous = self.changes.insert(outpoint, OverlayEntry::Spent);
+                assert!(previous.is_none());
+                self.spent.push((outpoint, coin.clone()));
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let previous = self.base.get(outpoint);
-                assert!(previous.is_some());
-                if let Some(coin) = previous {
-                    entry.insert(OverlayEntry::Spent);
-                    self.spent.push((outpoint, coin.clone()));
-                }
+            None => {
+                let created = self.changes.remove(&outpoint);
+                assert!(matches!(created, Some(OverlayEntry::Added(_))));
             }
         }
     }
@@ -8689,6 +8717,246 @@ mod tests {
                 vout,
             })
             .collect()
+    }
+
+    fn multi_level_utxo(
+        coins_per_flush: u32,
+        config: crate::utxo_forest::ForestConfig,
+    ) -> (
+        crate::storage::test_support::SharedSimStorage,
+        super::UtxoSet,
+        Vec<crate::transaction::OutPoint>,
+    ) {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut forest = crate::utxo_forest::ExternalCoinForest::new_empty(
+            crate::storage::FileId::UtxoGrid,
+            16_384,
+            config,
+        )
+        .unwrap();
+        let mut outpoints = Vec::new();
+        let mut l0_only_flushes = 0;
+        while l0_only_flushes < config.l0_tables_max {
+            assert!(outpoints.len() < 1_000_000);
+            let mut created = Vec::new();
+            for _ in 0..coins_per_flush {
+                let out_num = u64::try_from(outpoints.len()).unwrap();
+                let outpoint = crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::hash(&out_num.to_le_bytes()),
+                    vout: 0,
+                };
+                outpoints.push(outpoint);
+                created.push((
+                    key(outpoint),
+                    crate::utxo_forest::ForestCoin::new(
+                        crate::transaction::Amount::from_satoshis(10_000).unwrap(),
+                        crate::transaction::SpendableScript::new(vec![0x51; 25]).unwrap(),
+                        std::num::NonZeroU32::MIN,
+                        false,
+                        crate::utxo_forest::OutNum::new(out_num).unwrap(),
+                    ),
+                ));
+            }
+            let _ = forest
+                .nursery_mut()
+                .apply_block(crate::utxo_forest::BlockChanges {
+                    created,
+                    spent: Vec::new(),
+                    overwritten: Vec::new(),
+                });
+            let prepared = forest
+                .prepare_flush_all(&mut storage, true)
+                .unwrap()
+                .unwrap();
+            forest.finish_flush(prepared);
+            if forest.level_table_counts()[1..=3].contains(&0) {
+                while let Some(compaction) = forest.prepare_compact_step(&mut storage).unwrap() {
+                    let _ = forest.finish_compact_step(compaction);
+                }
+            } else {
+                l0_only_flushes += 1;
+            }
+        }
+        assert!(!forest.level_table_counts()[..=3].contains(&0));
+        let regtest = crate::chainparams::Network::Regtest;
+        let coins_count = u64::try_from(outpoints.len()).unwrap();
+        let utxo = super::UtxoSet::from_forest(
+            regtest,
+            1,
+            regtest.genesis().hash(),
+            coins_count,
+            coins_count,
+            None,
+            forest,
+        );
+        (storage, utxo, outpoints)
+    }
+
+    fn small_multi_level_utxo() -> (
+        crate::storage::test_support::SharedSimStorage,
+        super::UtxoSet,
+        Vec<crate::transaction::OutPoint>,
+    ) {
+        multi_level_utxo(
+            10,
+            crate::utxo_forest::ForestConfig {
+                nursery_bytes_budget: 1 << 20,
+                flush_bytes_max: 8_192,
+                compaction_bytes_max: 16_384,
+                target_table_bytes: 512,
+                l0_tables_max: 2,
+                l1_bytes_max: 1_024,
+                level_size_multiplier: 2,
+            },
+        )
+    }
+
+    #[test]
+    fn prepare_block_reads_prefetched_inputs_without_probing_disk_filters() {
+        let (storage, utxo, outpoints) = small_multi_level_utxo();
+        let creates = plan_test_transaction(&outpoints, 1);
+        let created = crate::transaction::OutPoint {
+            txid: creates.txid(),
+            vout: 0,
+        };
+        let spends_created = plan_test_transaction(&[created], 1);
+        let block = plan_test_block(2, vec![creates, spends_created]);
+        let mtp = block.position().prev_median_time_past();
+
+        crate::utxo_forest::take_filter_probe_counters();
+        let prefetched = utxo
+            .prefetch_blocks(
+                Some(super::PrefetchSource::Storage(&storage)),
+                &[(&block, super::Bip30Check::SkipPostBip34)],
+            )
+            .unwrap();
+        let counters = crate::utxo_forest::take_filter_probe_counters();
+        assert_eq!(counters.key_hashes, outpoints.len());
+
+        let mut pool = crate::script_pool::ScriptPool::single_thread();
+        let mut session = pool.begin_session();
+        let prepared = utxo
+            .prepare_block(&prefetched.iter().next().unwrap(), |_| mtp, &mut session)
+            .unwrap();
+        session.finish().unwrap();
+        assert_eq!(
+            crate::utxo_forest::take_filter_probe_counters(),
+            crate::utxo_forest::FilterProbeCounters::default()
+        );
+        let spent: Vec<_> = prepared
+            .spent
+            .iter()
+            .map(|(outpoint, coin)| (*outpoint, coin.out_num().get()))
+            .collect();
+        let expected: Vec<_> = outpoints.iter().copied().map(key).zip(0u64..).collect();
+        assert_eq!(spent, expected);
+        assert!(!prepared.changes.contains_key(&key(created)));
+    }
+
+    #[test]
+    fn overlay_base_checks_disk_filters_only_for_keys_that_were_not_prefetched() {
+        let (storage, utxo, outpoints) = small_multi_level_utxo();
+        let forest = utxo.forest().unwrap();
+        let on_disk = key(outpoints[0]);
+        let absent = (0..1_000)
+            .map(|vout| {
+                crate::transaction::NonNullOutPoint::from_txid_vout(outpoints[0].txid, vout)
+            })
+            .find(|&outpoint| !forest.might_exist_on_disk(outpoint))
+            .unwrap();
+        let prefetched = forest.prefetch(&storage, &[on_disk], 1).unwrap();
+        let base = super::OverlayBase::Forest {
+            forest,
+            prefetched: &prefetched,
+        };
+
+        crate::utxo_forest::take_filter_probe_counters();
+        assert_eq!(base.get(on_disk).unwrap().out_num().get(), 0);
+        assert_eq!(
+            crate::utxo_forest::take_filter_probe_counters(),
+            crate::utxo_forest::FilterProbeCounters::default()
+        );
+        assert_eq!(base.get(absent), None);
+        assert_eq!(
+            crate::utxo_forest::take_filter_probe_counters().key_hashes,
+            1
+        );
+
+        let nothing_prefetched = super::OverlayBase::Forest {
+            forest,
+            prefetched: &crate::utxo_forest::PrefetchedCoins::default(),
+        };
+        let missed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            nothing_prefetched.get(on_disk).is_some()
+        }));
+        assert!(missed.is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_prefetch_and_prepare_on_a_multi_level_forest() {
+        let (storage, utxo, outpoints) = multi_level_utxo(
+            2_000,
+            crate::utxo_forest::ForestConfig {
+                nursery_bytes_budget: 1 << 30,
+                flush_bytes_max: 1 << 20,
+                compaction_bytes_max: 1 << 23,
+                target_table_bytes: 1 << 15,
+                l0_tables_max: 4,
+                l1_bytes_max: 1 << 18,
+                level_size_multiplier: 4,
+            },
+        );
+        let inputs_count = 4_000usize;
+        let stride = outpoints.len() / inputs_count;
+        let inputs: Vec<crate::transaction::OutPoint> = outpoints
+            .iter()
+            .step_by(stride)
+            .take(inputs_count)
+            .copied()
+            .collect();
+        assert_eq!(inputs.len(), inputs_count);
+        let block = plan_test_block(
+            2,
+            inputs
+                .chunks(2)
+                .map(|inputs| plan_test_transaction(inputs, 25))
+                .collect(),
+        );
+        let blocks = [(&block, super::Bip30Check::SkipPostBip34)];
+        let mtp = block.position().prev_median_time_past();
+        let mut pool = crate::script_pool::ScriptPool::single_thread();
+        let mut prefetch_times = Vec::new();
+        let mut prepare_times = Vec::new();
+        for _ in 0..200 {
+            let start = std::time::Instant::now();
+            let prefetched = utxo
+                .prefetch_blocks(Some(super::PrefetchSource::Storage(&storage)), &blocks)
+                .unwrap();
+            prefetch_times.push(start.elapsed());
+            let prefetched_block = prefetched.iter().next().unwrap();
+            let mut session = pool.begin_session();
+            let start = std::time::Instant::now();
+            let prepared = utxo
+                .prepare_block(&prefetched_block, |_| mtp, &mut session)
+                .unwrap();
+            prepare_times.push(start.elapsed());
+            assert_eq!(prepared.spent.len(), inputs_count);
+            session.finish().unwrap();
+        }
+        prefetch_times.sort_unstable();
+        prepare_times.sort_unstable();
+        eprintln!(
+            "prefetch and prepare: inputs={inputs_count} coins={} levels={:?} prefetch min={:?} median={:?} | prepare min={:?} median={:?}",
+            outpoints.len(),
+            utxo.forest().unwrap().level_table_counts(),
+            prefetch_times[0],
+            prefetch_times[prefetch_times.len() / 2],
+            prepare_times[0],
+            prepare_times[prepare_times.len() / 2],
+        );
     }
 
     #[test]
