@@ -12,8 +12,9 @@ A Bitcoin node daemon.
 Arguments:
   <network>
       Network to connect to: mainnet (8333), testnet4 (48333), signet (38333),
-      or regtest (18444). Regtest without --peer or --connect runs standalone:
-      elo dials no peers and makes blocks from JSON-RPC.
+      or regtest (18444). Regtest without --peer or --connect runs standalone
+      (requires --rpc with --datadir, --rpc-cookie, or --rpc-auth): elo dials no
+      peers and makes blocks from JSON-RPC.
 
 Options:
   --conf <path>
@@ -142,7 +143,7 @@ multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
 values), for rpc-auth (1 to 16 entries), and for peer or connect (up to 8
 targets per section).
 An empty peer array clears inherited targets; on regtest, elo then runs
-standalone. A connect array must have at least one target. signetchallenge and
+standalone (requiring rpc). A connect array must have at least one target. signetchallenge and
 signetseednode (a non-empty string array) go under [signet], or at top level
 when the network is signet. CLI flags override the active network section, then
 global settings, then built-in defaults. Each rpc-auth, onlynet, peer, connect, or
@@ -1018,6 +1019,7 @@ enum ParseError {
     },
     InvalidOnlyNet(String),
     NoReachableNetwork,
+    StandaloneRequiresRpc,
     PeerNetworkDisabled {
         flag: &'static str,
         peer: String,
@@ -1093,6 +1095,10 @@ impl std::fmt::Display for ParseError {
             ParseError::NoReachableNetwork => {
                 write!(f, "'--onlynet onion' requires '--proxy' or '--onion'")
             }
+            ParseError::StandaloneRequiresRpc => write!(
+                f,
+                "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+            ),
             ParseError::PeerNetworkDisabled {
                 flag,
                 peer,
@@ -2169,6 +2175,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             ConfigErrorKind::NoReachableNetwork,
         ));
     }
+    if peers.is_standalone() && rpc.is_none() {
+        return Err(peers_source.error(
+            ParseError::StandaloneRequiresRpc,
+            ConfigErrorKind::StandaloneRequiresRpc,
+        ));
+    }
     let config = loaded.map(|(config, source)| ConfigFile {
         path: config.path,
         source,
@@ -2721,6 +2733,29 @@ mod tests {
         assert_eq!(parse(&[]), Err(super::ParseError::MissingNetwork));
         assert_eq!(
             parse(&["regtest"]),
+            Err(super::ParseError::StandaloneRequiresRpc)
+        );
+        assert_eq!(
+            super::ParseError::StandaloneRequiresRpc.to_string(),
+            "standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+        );
+        assert_eq!(
+            parse_options(&["--datadir", "/tmp/elo-regtest", "--rpc", "0", "regtest"])
+                .map(|options| (options.network, options.peers)),
+            Ok((
+                elo::chainparams::Network::Regtest,
+                elo::node::PeerMode::Standalone
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--rpc",
+                "127.0.0.1:0",
+                "--rpc-cookie",
+                "/tmp/elo-regtest/.cookie",
+                "regtest"
+            ])
+            .map(|options| (options.network, options.peers)),
             Ok((
                 elo::chainparams::Network::Regtest,
                 elo::node::PeerMode::Standalone
@@ -4384,6 +4419,7 @@ proxy = \"127.0.0.1:9250\"
 onion = \"127.0.0.1:9350\"
 
 [regtest]
+peer = [\"127.0.0.1:18444\"]
 no-proxy = true
 no-onion = true
 ",
@@ -5387,7 +5423,37 @@ peer = []
         )
         .unwrap();
         assert_eq!(
-            parse_options(&["--conf", conf_str, "regtest"]).map(|options| options.peers),
+            parse_options(&["--conf", conf_str, "regtest"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(4),
+                kind: elo::config::ConfigErrorKind::StandaloneRequiresRpc,
+            }))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--conf",
+                conf_str,
+                "--datadir",
+                "/tmp/elo-regtest",
+                "--rpc",
+                "127.0.0.1:0",
+                "regtest"
+            ])
+            .map(|options| options.peers),
+            Ok(elo::node::PeerMode::Standalone)
+        );
+        assert_eq!(
+            parse_options(&[
+                "--conf",
+                conf_str,
+                "--rpc",
+                "127.0.0.1:0",
+                "--rpc-cookie",
+                "/tmp/elo-regtest/.cookie",
+                "regtest"
+            ])
+            .map(|options| options.peers),
             Ok(elo::node::PeerMode::Standalone)
         );
 

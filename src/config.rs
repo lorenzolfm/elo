@@ -305,6 +305,7 @@ pub enum ConfigErrorKind {
         value: String,
     },
     TooManyPeers(&'static str),
+    StandaloneRequiresRpc,
     NoReachableNetwork,
     PeerNetworkDisabled {
         key: &'static str,
@@ -410,6 +411,10 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "expected at most {} peers for '{key}'",
                 crate::peer_manager::MANUAL_PEERS_MAX
+            ),
+            ConfigErrorKind::StandaloneRequiresRpc => write!(
+                f,
+                "standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer"
             ),
             ConfigErrorKind::NoReachableNetwork => {
                 write!(f, "'onlynet' with only 'onion' requires 'proxy' or 'onion'")
@@ -2718,6 +2723,10 @@ connect = [ # comment after open
         assert_eq!(
             render(11, ConfigErrorKind::InvalidOnlyNet("i2p".to_owned())),
             "/etc/elo/elo.toml:11: invalid network 'i2p' for 'onlynet' (expected ipv4, ipv6, or onion)"
+        );
+        assert_eq!(
+            render(13, ConfigErrorKind::StandaloneRequiresRpc),
+            "/etc/elo/elo.toml:13: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer"
         );
         assert_eq!(
             render(13, ConfigErrorKind::NoReachableNetwork),
