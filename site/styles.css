@@ -73,6 +73,7 @@ p { text-wrap: pretty; }
   color: var(--white);
 }
 .skip:focus { top: 12px; }
+.skip:focus-visible { outline-color: var(--black); box-shadow: 0 0 0 4px var(--white); }
 
 .spoken, .said {
   position: absolute;
@@ -135,6 +136,7 @@ pre {
 }
 code { font: inherit; font-family: var(--mono); }
 .log { background: var(--black); color: var(--white); padding: 16px 18px; width: fit-content; max-width: 100%; }
+[data-field="white"] .log:focus-visible, [data-field="orange"] .log:focus-visible { outline-color: var(--black); }
 
 .crates { font: 600 clamp(20px, 2.3vw, 42px) / 1.25 var(--mono); font-stretch: 87%; letter-spacing: -0.04em; }
 .crates code { display: block; }
@@ -143,6 +145,7 @@ code { font: inherit; font-family: var(--mono); }
 .inside { max-width: 1100px; display: grid; gap: clamp(36px, 5vh, 60px); }
 .command { display: grid; gap: 12px; justify-items: start; }
 .command pre { background: var(--black); color: var(--white); padding: 20px 22px; max-width: 100%; }
+.command pre:focus-visible { outline-color: var(--black); }
 .command button {
   max-width: 100%;
   text-align: center;
@@ -229,7 +232,7 @@ dd { margin: 0.9em 0 0; }
 .live #status .unbuilt { align-self: flex-end; }
 
 .live .install .inside { min-height: 100vh; }
-.dark .stage .log { outline: 2px solid var(--white); }
+.dark .stage .log { box-shadow: 0 0 0 2px var(--white); }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
   body { font-size: clamp(17px, 2.3vw, 27px); }
@@ -270,7 +273,7 @@ dd { margin: 0.9em 0 0; }
 .still #limits .stage > * { max-width: 62vw; }
 .still #limits dt { font-size: clamp(56px, 11vw, 230px); }
 .still #plug article:nth-child(2) { background: var(--black); padding: 5vh 32px; margin-left: -32px; }
-.still #plug article:nth-child(2) .log { outline: 2px solid var(--white); }
+.still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
 .still .threaded { display: block; position: absolute; left: 55%; top: -14.84%; width: 45%; }
 .threaded img { display: block; width: 100%; height: auto; }

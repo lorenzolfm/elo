@@ -792,6 +792,59 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     )
 }
 
+fn check_focus_outline_contrast(css: &str) -> Result<(), String> {
+    check_css_base_declarations(
+        css,
+        &[
+            (":focus-visible", "outline", "4px solid currentColor"),
+            (":focus-visible", "outline-offset", "4px"),
+            (".skip:focus-visible", "outline-color", "var(--black)"),
+            (
+                ".skip:focus-visible",
+                "box-shadow",
+                "0 0 0 4px var(--white)",
+            ),
+            (
+                "[data-field=\"white\"] .log:focus-visible",
+                "outline-color",
+                "var(--black)",
+            ),
+            (
+                "[data-field=\"orange\"] .log:focus-visible",
+                "outline-color",
+                "var(--black)",
+            ),
+            (
+                ".command pre:focus-visible",
+                "outline-color",
+                "var(--black)",
+            ),
+            (
+                ".command button:focus-visible",
+                "outline-color",
+                "var(--black)",
+            ),
+            (".dark .stage .log", "box-shadow", "0 0 0 2px var(--white)"),
+            (
+                ".still #plug article:nth-child(2) .log",
+                "box-shadow",
+                "0 0 0 2px var(--white)",
+            ),
+        ],
+    )?;
+    for selector in [
+        ".dark .stage .log",
+        ".still #plug article:nth-child(2) .log",
+    ] {
+        if let Some(outline) = css_base_property(css, selector, "outline") {
+            return Err(format!(
+                "site/styles.css {selector} must not override :focus-visible with 'outline: {outline}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -929,6 +982,57 @@ fn site_reflow_checks_detect_drift() {
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_reflow_and_button_wrapping(&print_only).is_err());
+}
+
+#[test]
+fn site_focus_outlines_have_high_contrast() {
+    let css = manifest_file("site/styles.css");
+    check_focus_outline_contrast(&css).unwrap();
+}
+
+#[test]
+fn site_focus_outline_contrast_detects_drift() {
+    let css = ":focus-visible { outline: 4px solid currentColor; outline-offset: 4px; }
+               .skip:focus-visible { outline-color: var(--black); box-shadow: 0 0 0 4px var(--white); }
+               [data-field=\"white\"] .log:focus-visible, [data-field=\"orange\"] .log:focus-visible { outline-color: var(--black); }
+               .command pre:focus-visible { outline-color: var(--black); }
+               .command button:focus-visible { outline-color: var(--black); }
+               .dark .stage .log { box-shadow: 0 0 0 2px var(--white); }
+               .still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }";
+    check_focus_outline_contrast(css).unwrap();
+
+    for snippet in [
+        "outline: 4px solid currentColor;",
+        "outline-offset: 4px;",
+        "box-shadow: 0 0 0 4px var(--white);",
+        "[data-field=\"white\"] .log:focus-visible,",
+        ", [data-field=\"orange\"] .log:focus-visible",
+        ".command pre:focus-visible { outline-color: var(--black); }",
+        ".command button:focus-visible { outline-color: var(--black); }",
+        ".dark .stage .log { box-shadow: 0 0 0 2px var(--white); }",
+        ".still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }",
+    ] {
+        let missing = mutated(css, snippet, "");
+        assert!(check_focus_outline_contrast(&missing).is_err(), "{snippet}");
+    }
+
+    for extra in [
+        ".skip:focus-visible { outline-color: var(--white); }",
+        "[data-field=\"white\"] .log:focus-visible { outline-color: var(--white); }",
+        "[data-field=\"orange\"] .log:focus-visible { outline-color: var(--white); }",
+        ".command pre:focus-visible { outline-color: var(--white); }",
+        ".dark .stage .log { outline: 2px solid var(--white); }",
+        ".still #plug article:nth-child(2) .log { outline: 2px solid var(--white); }",
+    ] {
+        let overridden = format!("{css} {extra}");
+        assert!(
+            check_focus_outline_contrast(&overridden).is_err(),
+            "{extra}"
+        );
+    }
+
+    let print_only = format!("@media print {{ {css} }}");
+    assert!(check_focus_outline_contrast(&print_only).is_err());
 }
 
 #[test]
