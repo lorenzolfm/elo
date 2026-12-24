@@ -30,6 +30,12 @@ impl ProxySetting {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RpcAuthSetting {
+    Users(Vec<crate::rpc::RpcAuth>),
+    Disabled,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerKind {
     Peer,
@@ -220,7 +226,7 @@ pub struct Section {
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
-    pub rpc_auth: Option<Spanned<Vec<crate::rpc::RpcAuth>>>,
+    pub rpc_auth: Option<Spanned<RpcAuthSetting>>,
     pub rpc_allowip: Option<Spanned<Vec<crate::rpc::RpcAllowIp>>>,
     pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
     pub rpc_whitelist_default: Option<Spanned<bool>>,
@@ -1175,13 +1181,44 @@ fn expect_seed_nodes(value: TomlValue) -> Result<Vec<crate::net::SeedNode>, Conf
     }
 }
 
-fn expect_rpc_auth(value: TomlValue) -> Result<Vec<crate::rpc::RpcAuth>, ConfigErrorKind> {
+fn expect_rpc_auth(value: TomlValue) -> Result<RpcAuthSetting, ConfigErrorKind> {
     match value {
-        TomlValue::RpcAuth(users) if !users.is_empty() => Ok(users),
+        TomlValue::RpcAuth(users) if !users.is_empty() => Ok(RpcAuthSetting::Users(users)),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-auth",
             expected: "non-empty array of strings",
         }),
+    }
+}
+
+fn expect_rpc_auth_disabled(value: TomlValue) -> Result<RpcAuthSetting, ConfigErrorKind> {
+    if expect_bool("no-rpc-auth", value)? {
+        Ok(RpcAuthSetting::Disabled)
+    } else {
+        Err(ConfigErrorKind::NegationNotTrue("no-rpc-auth"))
+    }
+}
+
+fn set_rpc_auth(
+    slot: &mut Option<Spanned<RpcAuthSetting>>,
+    setting: RpcAuthSetting,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
+    match (slot.as_ref().map(|entry| &entry.value), setting) {
+        (None, setting) => {
+            *slot = Some(Spanned::new(setting, line));
+            Ok(())
+        }
+        (Some(RpcAuthSetting::Users(_)), RpcAuthSetting::Users(_)) => {
+            Err(ConfigErrorKind::DuplicateKey("rpc-auth"))
+        }
+        (Some(RpcAuthSetting::Disabled), RpcAuthSetting::Disabled) => {
+            Err(ConfigErrorKind::DuplicateKey("no-rpc-auth"))
+        }
+        (Some(RpcAuthSetting::Users(_)), RpcAuthSetting::Disabled)
+        | (Some(RpcAuthSetting::Disabled), RpcAuthSetting::Users(_)) => {
+            Err(ConfigErrorKind::ConflictingKeys("rpc-auth", "no-rpc-auth"))
+        }
     }
 }
 
@@ -1370,8 +1407,12 @@ fn apply_key(
             set_once(&mut section.rpc_cookie, "rpc-cookie", text, line)
         }
         "rpc-auth" => {
-            let users = expect_rpc_auth(value)?;
-            set_once(&mut section.rpc_auth, "rpc-auth", users, line)
+            let setting = expect_rpc_auth(value)?;
+            set_rpc_auth(&mut section.rpc_auth, setting, line)
+        }
+        "no-rpc-auth" => {
+            let setting = expect_rpc_auth_disabled(value)?;
+            set_rpc_auth(&mut section.rpc_auth, setting, line)
         }
         "rpc-allowip" => {
             let subnets = expect_rpc_allowip(value)?;
@@ -1550,8 +1591,10 @@ pub(crate) mod fuzz {
         }
         if let Some(rpc_auth) = rpc_auth {
             assert!(rpc_auth.line.get() <= line_count);
-            assert!(!rpc_auth.value.is_empty());
-            assert!(rpc_auth.value.len() <= crate::rpc::RPC_AUTH_MAX);
+            if let super::RpcAuthSetting::Users(users) = &rpc_auth.value {
+                assert!(!users.is_empty());
+                assert!(users.len() <= crate::rpc::RPC_AUTH_MAX);
+            }
         }
         if let Some(rpc_allowip) = rpc_allowip {
             assert!(rpc_allowip.line.get() <= line_count);
@@ -1882,14 +1925,21 @@ pub(crate) mod fuzz {
             out.push('\n');
         }
         if let Some(rpc_auth) = rpc_auth {
-            out.push_str("rpc-auth = [");
-            for (index, user) in rpc_auth.value.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
+            match &rpc_auth.value {
+                super::RpcAuthSetting::Users(users) => {
+                    out.push_str("rpc-auth = [");
+                    for (index, user) in users.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        push_escaped_string(out, &user.to_text());
+                    }
+                    out.push_str("]\n");
                 }
-                push_escaped_string(out, &user.to_text());
+                super::RpcAuthSetting::Disabled => {
+                    out.push_str("no-rpc-auth = true\n");
+                }
             }
-            out.push_str("]\n");
         }
         if let Some(rpc_allowip) = rpc_allowip {
             out.push_str("rpc-allowip = [");
@@ -2171,7 +2221,7 @@ pub(crate) mod fuzz {
 mod tests {
     use super::{
         AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, PeerKind,
-        ProxySetting, Spanned,
+        ProxySetting, RpcAuthSetting, Spanned,
     };
     use crate::chainparams::Network;
 
@@ -3383,11 +3433,17 @@ no-onion = true
         .unwrap();
         assert_eq!(
             config.for_network(Network::Regtest).rpc_auth,
-            Some(Spanned::new(vec![parsed("alice"), parsed("bob")], 1))
+            Some(Spanned::new(
+                RpcAuthSetting::Users(vec![parsed("alice"), parsed("bob")]),
+                1
+            ))
         );
         assert_eq!(
             config.for_network(Network::Mainnet).rpc_auth,
-            Some(Spanned::new(vec![parsed("carol")], 3))
+            Some(Spanned::new(
+                RpcAuthSetting::Users(vec![parsed("carol")]),
+                3
+            ))
         );
 
         let list = |count: usize| {
@@ -3397,7 +3453,10 @@ no-onion = true
             format!("rpc-auth = [{}]", entries.join(","))
         };
         let full = parse(&list(16)).unwrap().global.rpc_auth.unwrap();
-        assert_eq!(full.value.len(), 16);
+        let RpcAuthSetting::Users(full_users) = full.value else {
+            panic!("expected users");
+        };
+        assert_eq!(full_users.len(), 16);
         let not_an_array = || ConfigErrorKind::InvalidType {
             key: "rpc-auth",
             expected: "non-empty array of strings",
@@ -3432,6 +3491,87 @@ no-onion = true
             let err = parse(&text).unwrap_err();
             assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
         }
+    }
+
+    #[test]
+    fn no_rpc_auth_clears_global_and_rejects_invalid_forms() {
+        let entry = |name: &str| format!("{name}:salt${}", "0a".repeat(32));
+        let parsed = |name: &str| crate::rpc::RpcAuth::parse(&entry(name)).unwrap();
+        let config = parse(&format!(
+            "rpc-auth = ['{}']\n[regtest]\nno-rpc-auth = true\n",
+            entry("alice")
+        ))
+        .unwrap();
+        assert_eq!(
+            config.for_network(Network::Mainnet).rpc_auth,
+            Some(Spanned::new(
+                RpcAuthSetting::Users(vec![parsed("alice")]),
+                1
+            ))
+        );
+        assert_eq!(
+            config.for_network(Network::Regtest).rpc_auth,
+            Some(Spanned::new(RpcAuthSetting::Disabled, 3))
+        );
+
+        let override_disabled = parse(&format!(
+            "no-rpc-auth = true\n[main]\nrpc-auth = ['{}']\n",
+            entry("bob")
+        ))
+        .unwrap();
+        assert_eq!(
+            override_disabled.for_network(Network::Mainnet).rpc_auth,
+            Some(Spanned::new(RpcAuthSetting::Users(vec![parsed("bob")]), 3))
+        );
+        assert_eq!(
+            override_disabled.for_network(Network::Testnet4).rpc_auth,
+            Some(Spanned::new(RpcAuthSetting::Disabled, 1))
+        );
+
+        let set = format!("rpc-auth = ['{}']\n", entry("alice"));
+        let clear = "no-rpc-auth = true\n";
+        for (text, kind) in [
+            (
+                format!("{set}{clear}"),
+                ConfigErrorKind::ConflictingKeys("rpc-auth", "no-rpc-auth"),
+            ),
+            (
+                format!("{clear}{set}"),
+                ConfigErrorKind::ConflictingKeys("rpc-auth", "no-rpc-auth"),
+            ),
+            (
+                format!("{clear}{clear}"),
+                ConfigErrorKind::DuplicateKey("no-rpc-auth"),
+            ),
+            (
+                "\nno-rpc-auth = false\n".to_owned(),
+                ConfigErrorKind::NegationNotTrue("no-rpc-auth"),
+            ),
+            (
+                "\nno-rpc-auth = \"true\"\n".to_owned(),
+                ConfigErrorKind::InvalidType {
+                    key: "no-rpc-auth",
+                    expected: "boolean",
+                },
+            ),
+            (
+                "\nno-rpc-auth = []\n".to_owned(),
+                ConfigErrorKind::InvalidType {
+                    key: "no-rpc-auth",
+                    expected: "boolean",
+                },
+            ),
+        ] {
+            let err = parse(&text).unwrap_err();
+            assert_eq!(err.line, Some(2), "{text:?}");
+            assert_eq!(err.kind, kind, "{text:?}");
+        }
+
+        let round_trip = format!(
+            "rpc-auth = ['{}']\n[regtest]\nno-rpc-auth = true\n",
+            entry("alice")
+        );
+        super::fuzz::config_toml(round_trip.as_bytes());
     }
 
     #[test]

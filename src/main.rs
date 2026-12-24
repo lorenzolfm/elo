@@ -61,6 +61,11 @@ Options:
       HMAC-SHA256 of the password with <salt> as the key, in hex, as in the
       rpcauth option of Bitcoin Core. Quote the value, because a shell expands $.
       Repeatable up to 16 times. Requires --rpc.
+      Mutually exclusive with --no-rpc-auth.
+  --no-rpc-auth
+      Clear the configured RPC users (overrides config). Restores the default
+      cookie file when --rpc and --datadir are set without --rpc-cookie.
+      Mutually exclusive with --rpc-auth.
   --rpc-allowip <ip|cidr>
       Allow RPC and REST connections from the given IPv4/IPv6 address, CIDR
       prefix, or netmask. Repeatable up to 64 times. Requires --rpc.
@@ -151,12 +156,13 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, rpc-auth, rpc-allowip, rpc-whitelist,
+metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip, rpc-whitelist,
 rpc-whitelist-default, rest, v1, script-threads, asmap, no-asmap,
 proxy, no-proxy, onion, no-onion, onlynet, peer, connect, signetchallenge,
 signetseednode). Set no-asmap = false to restore the embedded ASMap (the TOML
-equivalent of --embedded-asmap). Set no-proxy = true or no-onion = true to clear
-an inherited proxy or onion address (false is an error). Use a single-line or
+equivalent of --embedded-asmap). Set no-proxy = true, no-onion = true, or
+no-rpc-auth = true to clear an inherited proxy, onion address, or rpc-auth list
+(false is an error). Use a single-line or
 multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
 values), for rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (1 to
 64 entries), and for peer or connect (up to 8 targets per section).
@@ -1633,7 +1639,7 @@ fn cookie_overwrites_config(
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
-    use elo::config::{AsmapConfig, ConfigErrorKind, ProxySetting};
+    use elo::config::{AsmapConfig, ConfigErrorKind, ProxySetting, RpcAuthSetting};
     use std::os::unix::ffi::OsStrExt;
 
     let mut conf = None;
@@ -1645,7 +1651,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    let mut rpc_auth: Option<Vec<elo::rpc::RpcAuth>> = None;
+    let mut rpc_auth: Option<RpcAuthSetting> = None;
     let mut rpc_allowip: Option<Vec<elo::rpc::RpcAllowIp>> = None;
     let mut rpc_whitelist: Option<Vec<elo::rpc::RpcWhitelistEntry>> = None;
     let mut rpc_whitelist_default = None;
@@ -1786,16 +1792,52 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
                     }
                     b"--rpc-auth" => {
-                        let value = take_value("--rpc-auth", inline, args, &mut index)?;
-                        let users = rpc_auth.get_or_insert_default();
-                        if users.len() == elo::rpc::RPC_AUTH_MAX {
-                            return Err(ParseError::TooManyRpcAuth);
+                        if matches!(rpc_auth, Some(RpcAuthSetting::Disabled)) {
+                            return Err(ParseError::ConflictingFlags(
+                                "--rpc-auth",
+                                "--no-rpc-auth",
+                            ));
                         }
-                        let user = value
-                            .to_str()
-                            .and_then(elo::rpc::RpcAuth::parse)
-                            .ok_or(ParseError::InvalidRpcAuth)?;
-                        users.push(user);
+                        let value = take_value("--rpc-auth", inline, args, &mut index)?;
+                        match &mut rpc_auth {
+                            Some(RpcAuthSetting::Users(users)) => {
+                                if users.len() == elo::rpc::RPC_AUTH_MAX {
+                                    return Err(ParseError::TooManyRpcAuth);
+                                }
+                                let user = value
+                                    .to_str()
+                                    .and_then(elo::rpc::RpcAuth::parse)
+                                    .ok_or(ParseError::InvalidRpcAuth)?;
+                                users.push(user);
+                            }
+                            None => {
+                                let user = value
+                                    .to_str()
+                                    .and_then(elo::rpc::RpcAuth::parse)
+                                    .ok_or(ParseError::InvalidRpcAuth)?;
+                                rpc_auth = Some(RpcAuthSetting::Users(vec![user]));
+                            }
+                            Some(RpcAuthSetting::Disabled) => unreachable!(),
+                        }
+                    }
+                    b"--no-rpc-auth" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-rpc-auth"));
+                        }
+                        match rpc_auth {
+                            Some(RpcAuthSetting::Disabled) => {
+                                return Err(ParseError::DuplicateFlag("--no-rpc-auth"));
+                            }
+                            Some(RpcAuthSetting::Users(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--rpc-auth",
+                                    "--no-rpc-auth",
+                                ));
+                            }
+                            None => {
+                                rpc_auth = Some(RpcAuthSetting::Disabled);
+                            }
+                        }
                     }
                     b"--rpc-allowip" => {
                         let value = take_value("--rpc-allowip", inline, args, &mut index)?;
@@ -2190,6 +2232,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         None
     };
+    let rpc_auth = rpc_auth.and_then(|(setting, source)| match setting {
+        RpcAuthSetting::Users(users) => Some((users, source)),
+        RpcAuthSetting::Disabled => None,
+    });
     let rpc = match (rpc_address, rpc_cookie, rpc_auth) {
         (Some((address, rpc_source)), cookie, users) => {
             let cookie = match (cookie, &users, &storage) {
@@ -3183,6 +3229,53 @@ mod tests {
                 kind: elo::config::ConfigErrorKind::RpcAuthRequiresRpc,
             }))
         );
+        let cleared = parse_options(&["--conf", conf_str, "--no-rpc-auth", "mainnet"]).unwrap();
+        assert_eq!(cleared.rpc, None);
+
+        std::fs::write(
+            &conf_path,
+            format!(
+                "rpc-auth = ['{alice}']\n[testnet4]\nrpc = 0\ndatadir = '{}'\nno-rpc-auth = true\n[signet]\nno-rpc-auth = true\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            auth(&["--conf", conf_str, "testnet4"]),
+            Ok(rpc_auth(
+                Some(dir.join("testnet4").join(".cookie").to_str().unwrap()),
+                &[]
+            ))
+        );
+        assert_eq!(
+            parse_options(&["--conf", conf_str, "signet"]).unwrap().rpc,
+            None
+        );
+
+        std::fs::write(&conf_path, format!("rpc = 0\nrpc-auth = ['{alice}']\n")).unwrap();
+        assert_eq!(
+            auth(&[
+                "--conf",
+                conf_str,
+                "--datadir",
+                dir.to_str().unwrap(),
+                "--no-rpc-auth",
+                "mainnet",
+            ]),
+            Ok(rpc_auth(Some(dir.join(".cookie").to_str().unwrap()), &[]))
+        );
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--no-rpc-auth", "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(1),
+                kind: elo::config::ConfigErrorKind::RpcRequiresCredentials,
+            }))
+        );
+        assert_eq!(
+            parse_options(&["--no-rpc-auth", "mainnet"]).unwrap().rpc,
+            None
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3698,6 +3791,8 @@ mod tests {
             "--metrics",
             "--rpc",
             "--rpc-cookie",
+            "--rpc-auth",
+            "--no-rpc-auth",
             "<datadir>/.cookie on mainnet",
             "<datadir>/<network>/.cookie",
             "--v1",
@@ -5388,6 +5483,8 @@ no-asmap = true
             ("--no-proxy=", "--no-proxy"),
             ("--no-onion=true", "--no-onion"),
             ("--no-onion=", "--no-onion"),
+            ("--no-rpc-auth=true", "--no-rpc-auth"),
+            ("--no-rpc-auth=", "--no-rpc-auth"),
         ] {
             assert_eq!(
                 parse_result(&[arg, "mainnet"]),
@@ -5405,6 +5502,7 @@ no-asmap = true
             "--embedded-asmap",
             "--no-proxy",
             "--no-onion",
+            "--no-rpc-auth",
         ] {
             assert_eq!(
                 parse_result(&[flag, flag, "mainnet"]),
@@ -5499,6 +5597,20 @@ no-asmap = true
             assert_eq!(
                 parse_result(args),
                 Err(super::ParseError::ConflictingFlags(first, second))
+            );
+        }
+
+        let alice = rpc_auth_entry("alice");
+        for args in [
+            &["--rpc-auth", alice.as_str(), "--no-rpc-auth", "mainnet"][..],
+            &["--no-rpc-auth", "--rpc-auth", alice.as_str(), "mainnet"][..],
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Err(super::ParseError::ConflictingFlags(
+                    "--rpc-auth",
+                    "--no-rpc-auth"
+                ))
             );
         }
     }

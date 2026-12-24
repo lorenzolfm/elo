@@ -126,7 +126,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -154,7 +154,8 @@ elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
-is also set.
+is also set. `--no-rpc-auth` clears `rpc-auth` set in configuration, restoring the default
+cookie file when `--rpc` and `--datadir` are set without `--rpc-cookie`.
 `--rpc-allowip <ip|cidr>` allows RPC and REST connections from the given IPv4/IPv6 address,
 CIDR prefix, or netmask (repeatable up to 64 times; requires `--rpc`). It replaces the
 default list, which has only loopback.
@@ -287,10 +288,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 26 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 27 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, `rest`, `v1`,
-`script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`, `no-onion`, `onlynet`,
+`rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, `rest`,
+`v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`, `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -341,8 +342,11 @@ an error. CLI `--signetseednode` replaces the entire configured list.
 
 `rpc-auth` takes a non-empty array of up to 16 entries in the format of `--rpc-auth`. The
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
-configured list. An error message about an entry does not show the entry, because it can
-hold a password by mistake.
+configured list. Set `no-rpc-auth = true` in a section to clear the global list (the TOML
+equivalent of `--no-rpc-auth`); when `rpc` and `datadir` are set without `rpc-cookie`,
+this restores the default cookie file. `no-rpc-auth = false` is an error, as is `rpc-auth`
+with `no-rpc-auth` in the same section. An error message about an entry does not show the
+entry, because it can hold a password by mistake.
 
 `rpc-allowip` takes a non-empty array of up to 64 IP/CIDR/netmask entries in the format of
 `--rpc-allowip`. `rpc-whitelist` takes a non-empty array of up to 64 `<user>:<methods>`
