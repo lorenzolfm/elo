@@ -117,6 +117,16 @@ const MEMPOOL_REJECTS: Definition = Definition::counter(
     "The transactions that the mempool refused, by reason.",
 );
 
+const MEMPOOL_ERRORS: Definition = Definition::counter(
+    "elo_mempool_errors_total",
+    "The internal storage or mempool errors hit while syncing or accepting transactions, by source.",
+);
+
+const TX_RELAY_LAGGED_ANNOUNCEMENTS: Definition = Definition::counter(
+    "elo_tx_relay_lagged_announcements_total",
+    "The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel.",
+);
+
 #[cfg(test)]
 const UTREEXO_BLOCKS_WAITING_PROOF: Definition = Definition::gauge(
     "elo_utreexo_blocks_waiting_proof",
@@ -248,6 +258,7 @@ pub struct Metrics {
     progress: std::cell::Cell<crate::net_processing::Progress>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+    tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
     #[cfg(test)]
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
@@ -404,6 +415,7 @@ impl Metrics {
             progress: std::cell::Cell::new(progress),
             snapshot,
             mempool: handle.watch_mempool(),
+            tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
             #[cfg(test)]
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
@@ -511,6 +523,14 @@ impl Metrics {
     pub(crate) fn record_v2_fallback(&self) {
         self.peer_v2_fallbacks
             .set(self.peer_v2_fallbacks.get().saturating_add(1));
+    }
+
+    pub(crate) fn record_tx_relay_lagged_announcements(&self, skipped: u64) {
+        self.tx_relay_lagged_announcements.set(
+            self.tx_relay_lagged_announcements
+                .get()
+                .saturating_add(skipped),
+        );
     }
 
     pub fn rpc_failed(&self, failure: crate::rpc::Failure) {
@@ -681,6 +701,7 @@ impl Metrics {
             ("replaced", mempool.evictions.replaced),
             ("conflict", mempool.evictions.conflict),
             ("reorg", mempool.evictions.reorg),
+            ("fault", mempool.evictions.fault),
         ] {
             family.sample_labelled("cause", cause, count);
         }
@@ -689,6 +710,15 @@ impl Metrics {
         for (reason, count) in mempool.rejects.by_reason() {
             family.sample_labelled("reason", reason, count);
         }
+        let mut family = text.family(MEMPOOL_ERRORS);
+        for (source, count) in [
+            ("sync", mempool.errors.sync),
+            ("accept", mempool.errors.accept),
+        ] {
+            family.sample_labelled("source", source, count);
+        }
+        text.family(TX_RELAY_LAGGED_ANNOUNCEMENTS)
+            .sample(self.tx_relay_lagged_announcements.get());
         #[cfg(test)]
         text.family(UTREEXO_BLOCKS_WAITING_PROOF)
             .sample(self.utreexo_blocks_waiting_proof.get());
@@ -1070,6 +1100,7 @@ elo_mempool_evictions_total{cause=\"expiry\"} 0
 elo_mempool_evictions_total{cause=\"replaced\"} 0
 elo_mempool_evictions_total{cause=\"conflict\"} 0
 elo_mempool_evictions_total{cause=\"reorg\"} 0
+elo_mempool_evictions_total{cause=\"fault\"} 0
 # HELP elo_mempool_accepts_total The transactions that passed all checks and entered the mempool.
 # TYPE elo_mempool_accepts_total counter
 elo_mempool_accepts_total 0
@@ -1115,6 +1146,13 @@ elo_mempool_rejects_total{reason=\"replacement-failed\"} 0
 elo_mempool_rejects_total{reason=\"mempool full\"} 0
 elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 0
 elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 0
+# HELP elo_mempool_errors_total The internal storage or mempool errors hit while syncing or accepting transactions, by source.
+# TYPE elo_mempool_errors_total counter
+elo_mempool_errors_total{source=\"sync\"} 0
+elo_mempool_errors_total{source=\"accept\"} 0
+# HELP elo_tx_relay_lagged_announcements_total The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel.
+# TYPE elo_tx_relay_lagged_announcements_total counter
+elo_tx_relay_lagged_announcements_total 0
 # HELP elo_utreexo_blocks_waiting_proof The blocks waiting on a utreexo proof before they can be verified and connected.
 # TYPE elo_utreexo_blocks_waiting_proof gauge
 elo_utreexo_blocks_waiting_proof 0
@@ -2240,10 +2278,13 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
                 replaced: 7,
                 conflict: 9,
                 reorg: 10,
+                fault: 11,
             },
             accepts: 8,
             rejects,
+            errors: crate::mempool::Errors { sync: 2, accept: 4 },
         });
+        metrics.record_tx_relay_lagged_announcements(17);
         let now = std::time::Instant::now();
         let text = metrics.text_at(now, 1_000);
         for sample in [
@@ -2255,12 +2296,16 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
             "elo_mempool_evictions_total{cause=\"replaced\"} 7\n",
             "elo_mempool_evictions_total{cause=\"conflict\"} 9\n",
             "elo_mempool_evictions_total{cause=\"reorg\"} 10\n",
+            "elo_mempool_evictions_total{cause=\"fault\"} 11\n",
             "elo_mempool_accepts_total 8\n",
             "elo_mempool_rejects_total{reason=\"bad-txns-inputs-missingorspent\"} 2\n",
             "elo_mempool_rejects_total{reason=\"mempool full\"} 1\n",
             "elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 1\n",
             "elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 3\n",
             "elo_mempool_rejects_total{reason=\"too-large-cluster\"} 0\n",
+            "elo_mempool_errors_total{source=\"sync\"} 2\n",
+            "elo_mempool_errors_total{source=\"accept\"} 4\n",
+            "elo_tx_relay_lagged_announcements_total 17\n",
         ] {
             assert!(text.contains(sample), "{sample} {text}");
         }

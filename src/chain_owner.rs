@@ -453,6 +453,7 @@ pub struct ChainHandle {
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
 }
 
 #[derive(Debug)]
@@ -488,13 +489,15 @@ impl ChainOwner {
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
+        let mempool_wipes = crate::mempool_desk::mempool_wipes();
+        let owner_wipes = mempool_wipes.clone();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
                 let desk =
                     crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
-                owner_loop(inner, desk, cmd_rx);
+                owner_loop(inner, desk, owner_wipes, cmd_rx);
             })
             .map_err(ChainThreadError::Spawn)?;
         Ok(Self::with_handle(
@@ -502,6 +505,7 @@ impl ChainOwner {
             snapshot_rx,
             mempool_rx,
             announcements,
+            mempool_wipes,
             join,
         ))
     }
@@ -511,6 +515,7 @@ impl ChainOwner {
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+        mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
@@ -518,6 +523,7 @@ impl ChainOwner {
             snapshot,
             mempool,
             announcements,
+            mempool_wipes,
             peers: Default::default(),
             indexes: Default::default(),
             utxo_scans: Default::default(),
@@ -564,6 +570,8 @@ impl ChainOwner {
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
+        let mempool_wipes = crate::mempool_desk::mempool_wipes();
+        let owner_wipes = mempool_wipes.clone();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -593,7 +601,7 @@ impl ChainOwner {
                             &mut inner,
                             owner_announcements,
                         );
-                        owner_loop(inner, desk, cmd_rx);
+                        owner_loop(inner, desk, owner_wipes, cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -609,6 +617,7 @@ impl ChainOwner {
                     snapshot,
                     mempool_rx,
                     announcements,
+                    mempool_wipes,
                     join,
                 ));
             }
@@ -1264,6 +1273,26 @@ impl ChainHandle {
         self.announcements.subscribe()
     }
 
+    pub(crate) fn watch_mempool_wipes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe> {
+        self.mempool_wipes.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announcements_sender(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
+        self.announcements.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mempool_wipes_sender(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe> {
+        self.mempool_wipes.clone()
+    }
+
     pub(crate) async fn node_new_syncing(
         &self,
         work_min: crate::pow::Work,
@@ -1541,6 +1570,7 @@ pub(crate) fn connect_window_blocks(
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut desk: crate::mempool_desk::MempoolDesk,
+    mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     #[cfg(test)]
@@ -1890,7 +1920,9 @@ fn owner_loop(
                 break;
             }
         }
-        desk.follow(&mut inner, crate::net::clock());
+        if let Some(wipe) = desk.follow(&mut inner, crate::net::clock()) {
+            let _ = mempool_wipes.send(wipe);
+        }
     }
 }
 

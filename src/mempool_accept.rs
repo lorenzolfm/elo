@@ -186,6 +186,16 @@ impl From<crate::mempool::Error> for Error {
     }
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Reject(reject) => write!(f, "{reject}"),
+            Error::Storage(error) => write!(f, "{error}"),
+            Error::Mempool(error) => write!(f, "{error}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NextBlock {
     height: std::num::NonZeroUsize,
@@ -635,7 +645,7 @@ impl crate::mempool::Mempool {
                 self.count_accept();
             }
             Err(Error::Reject(reject)) => self.count_reject(reject),
-            Err(Error::Storage(_) | Error::Mempool(_)) => {}
+            Err(Error::Storage(_) | Error::Mempool(_)) => self.count_accept_error(),
         }
         result
     }
@@ -2459,6 +2469,8 @@ mod tests {
         let stats_after = *pool.watch_stats().borrow();
         assert_eq!(stats_after.accepts, stats_before.accepts);
         assert_eq!(stats_after.rejects, stats_before.rejects);
+        assert_eq!(stats_after.errors.accept, stats_before.errors.accept + 1);
+        assert_eq!(stats_after.errors.sync, stats_before.errors.sync);
 
         let nursery_only_tx = spend(&[nursery_live_3], &[VALUE - 2_000]);
         let locks_before = chain.persistent_lock_count();

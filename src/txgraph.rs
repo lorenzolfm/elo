@@ -70,6 +70,18 @@ impl From<crate::cluster_linearize::Error> for Error {
     }
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Oversized => f.write_str("transaction graph cluster oversized"),
+            Error::UnknownTransaction => f.write_str("unknown transaction in graph"),
+            Error::NoStaging => f.write_str("no active graph staging level"),
+            Error::StagingExists => f.write_str("graph staging level already active"),
+            Error::Cluster(error) => write!(f, "cluster error: {error}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ChunkTxs {
     pub(crate) txs: Vec<TxId>,

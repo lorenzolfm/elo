@@ -617,9 +617,29 @@ type RelayJob = std::pin::Pin<
     >,
 >;
 
+const MEMPOOL_ERROR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct MempoolErrorThrottle {
+    last: Option<tokio::time::Instant>,
+}
+
+impl MempoolErrorThrottle {
+    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
+        let emit = self.last.is_none_or(|last_time| {
+            now.saturating_duration_since(last_time) >= MEMPOOL_ERROR_LOG_INTERVAL
+        });
+        if emit {
+            self.last = Some(now);
+        }
+        emit
+    }
+}
+
 struct RelayEvents {
     job: Option<RelayJob>,
     announcements: tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
+    wipes: tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe>,
 }
 
 #[derive(Default)]
@@ -644,6 +664,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     relay: crate::tx_relay::TxRelay,
     relay_events: RelayEvents,
     relay_tip: bitcoin_hashes::sha256d::Hash,
+    mempool_error_throttle: MempoolErrorThrottle,
     deferred_chain_work: std::collections::VecDeque<DeferredChainWork>,
     draining_deferred_chain_work: bool,
     pending_schedule: bool,
@@ -742,6 +763,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         let relay_events = RelayEvents {
             job: None,
             announcements: chain.watch_announcements(),
+            wipes: chain.watch_mempool_wipes(),
         };
         let relay_tip = chain.snapshot().best_block_hash();
         Ok(Self {
@@ -756,6 +778,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             relay: crate::tx_relay::TxRelay::new(now_instant.into_std()),
             relay_events,
             relay_tip,
+            mempool_error_throttle: MempoolErrorThrottle::default(),
             deferred_chain_work: std::collections::VecDeque::new(),
             draining_deferred_chain_work: false,
             pending_schedule: false,
@@ -1673,16 +1696,41 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         event: RelayEvent,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
+        let now_instant = tokio::time::Instant::now();
+        let now = now_instant.into_std();
         let done = match event {
             RelayEvent::Announced(announcement) => {
                 self.relay.announce(announcement);
                 return Ok(());
             }
+            RelayEvent::AnnouncementsLagged(skipped) => {
+                self.metrics.record_tx_relay_lagged_announcements(skipped);
+                self.relay.schedule_unbroadcast(now);
+                on_log(&crate::logging::Event::RelayLag { skipped }).map_err(RunStop::Stdout)?;
+                return Ok(());
+            }
+            RelayEvent::MempoolWiped(wipe) => {
+                on_log(&crate::logging::Event::MempoolWipe {
+                    evicted: wipe.evicted,
+                    height: wipe.height,
+                    reason: &wipe.error,
+                })
+                .map_err(RunStop::Stdout)?;
+                return Ok(());
+            }
             RelayEvent::JobDone(done) => done.map_err(|_| chain_closed_stop())?,
         };
-        let now = tokio::time::Instant::now().into_std();
-        let outbounds = self.relay.finish_job(done, now);
-        self.send_relay(outbounds, on_log).await
+        let outcome = self.relay.finish_job(done, now);
+        if let Some(fault) = outcome.accept_fault
+            && self.mempool_error_throttle.should_emit(now_instant)
+        {
+            on_log(&crate::logging::Event::MempoolError {
+                kind: fault.kind(),
+                reason: &fault,
+            })
+            .map_err(RunStop::Stdout)?;
+        }
+        self.send_relay(outcome.outbounds, on_log).await
     }
 
     async fn send_relay(
@@ -4149,7 +4197,14 @@ enum OwnerLoopEvent {
 
 enum RelayEvent {
     Announced(crate::tx_relay::Announcement),
+    AnnouncementsLagged(u64),
+    MempoolWiped(crate::mempool_follow::Wipe),
     JobDone(Result<crate::tx_relay::JobDone, crate::chain_owner::ChainCallError>),
+}
+
+enum AnnouncementRecv {
+    Announced(crate::tx_relay::Announcement),
+    Lagged(u64),
 }
 
 fn chain_closed_stop() -> RunStop {
@@ -4166,10 +4221,22 @@ fn shuffle_candidates<T>(items: &mut [T], rng: &mut impl crate::addrman::AddrRng
 
 async fn next_announcement(
     announcements: &mut tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
-) -> crate::tx_relay::Announcement {
+) -> AnnouncementRecv {
+    match announcements.recv().await {
+        Ok(announcement) => AnnouncementRecv::Announced(announcement),
+        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+            AnnouncementRecv::Lagged(skipped)
+        }
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
+    }
+}
+
+async fn next_mempool_wipe(
+    wipes: &mut tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe>,
+) -> crate::mempool_follow::Wipe {
     loop {
-        match announcements.recv().await {
-            Ok(announcement) => return announcement,
+        match wipes.recv().await {
+            Ok(wipe) => return wipe,
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
             Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
         }
@@ -4189,12 +4256,17 @@ async fn next_owner_event(
 ) -> OwnerLoopEvent {
     let mut recv = std::pin::pin!(inbox.recv());
     let mut sleep = std::pin::pin!(tokio::time::sleep_until(next_wake));
-    let RelayEvents { job, announcements } = relay_events;
+    let RelayEvents {
+        job,
+        announcements,
+        wipes,
+    } = relay_events;
     let RpcRequests {
         submissions,
         peer_commands,
     } = rpc_requests;
     let mut announced = std::pin::pin!(next_announcement(announcements));
+    let mut wiped = std::pin::pin!(next_mempool_wipe(wipes));
     std::future::poll_fn(|context| {
         if let Some(handle) = in_flight_save.as_mut()
             && let std::task::Poll::Ready(joined) = std::pin::Pin::new(handle).poll(context)
@@ -4240,10 +4312,17 @@ async fn next_owner_event(
                 None => *peer_commands = None,
             }
         }
-        if let std::task::Poll::Ready(announcement) = announced.as_mut().poll(context) {
-            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(RelayEvent::Announced(
-                announcement,
-            ))));
+        if let std::task::Poll::Ready(wipe) = wiped.as_mut().poll(context) {
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(
+                RelayEvent::MempoolWiped(wipe),
+            )));
+        }
+        if let std::task::Poll::Ready(received) = announced.as_mut().poll(context) {
+            let relay_event = match received {
+                AnnouncementRecv::Announced(announcement) => RelayEvent::Announced(announcement),
+                AnnouncementRecv::Lagged(skipped) => RelayEvent::AnnouncementsLagged(skipped),
+            };
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(relay_event)));
         }
         if let Some(running) = job.as_mut()
             && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
@@ -14652,6 +14731,203 @@ mod tests {
                 Ok(())
             );
             assert!(!node.is_single_connect);
+        });
+    }
+
+    #[test]
+    fn relay_lag_logs_increments_metric_and_schedules_unbroadcast_recovery() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let mode = super::PeerMode::Standalone;
+            let v1 = crate::net::Transport::V1Only;
+            let state = ControlState::default();
+            let mut node = controlled_node(&chain, &metrics, &state, &mode, v1);
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            node.relay.add_peer(
+                peer_id,
+                crate::tx_relay::IdKind::Wtxid,
+                tokio::time::Instant::now().into_std(),
+            );
+
+            let sender = chain.handle.announcements_sender();
+            let skipped = 15_u64;
+            for index in 0..(4_096 + skipped) {
+                let mut bytes = [0_u8; 32];
+                bytes[..8].copy_from_slice(&index.to_le_bytes());
+                let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes);
+                let _ = sender.send(crate::tx_relay::Announcement {
+                    txid: hash,
+                    wtxid: hash,
+                    fee_sats: 1_000,
+                    virtual_size: 200,
+                });
+            }
+
+            let event = super::next_owner_event(
+                &mut node.inbox_rx,
+                &mut node.in_flight_addrman_save,
+                &mut node.in_flight_connect,
+                &mut node.relay_events,
+                &mut node.decode_pool,
+                &mut node.rpc_requests,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .await;
+            let super::OwnerLoopEvent::Relay(relay_event) = event else {
+                panic!("expected relay lag event");
+            };
+            let mut lines = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                let mut buf = Vec::new();
+                event.write(&mut buf)?;
+                lines.push(String::from_utf8(buf).unwrap());
+                Ok(())
+            };
+            node.handle_relay_event(*relay_event, &mut on_log)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                lines,
+                vec![format!("level=warn event=relay_lag skipped={skipped}\n")]
+            );
+            assert!(metrics.text().contains(&format!(
+                "elo_tx_relay_lagged_announcements_total {skipped}\n"
+            )));
+            let job = node.relay.next_job(&node.relay_conditions(), |_| true);
+            assert!(matches!(
+                job,
+                Some(crate::tx_relay::Job::AnnounceUnbroadcast)
+            ));
+        });
+    }
+
+    #[test]
+    fn mempool_wipe_and_throttled_accept_fault_emit_warn_logs() {
+        runtime().block_on(async {
+            let chain = crate::chain_owner::test_support::TestChain::new(
+                crate::chainparams::Network::Regtest,
+            );
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let mode = super::PeerMode::Standalone;
+            let v1 = crate::net::Transport::V1Only;
+            let state = ControlState::default();
+            let mut node = controlled_node(&chain, &metrics, &state, &mode, v1);
+
+            let wipe_sender = chain.handle.mempool_wipes_sender();
+            let _ = wipe_sender.send(crate::mempool_follow::Wipe {
+                evicted: 7,
+                height: 100,
+                error: crate::mempool_accept::Error::Mempool(crate::mempool::Error::Oversized),
+            });
+
+            let event = super::next_owner_event(
+                &mut node.inbox_rx,
+                &mut node.in_flight_addrman_save,
+                &mut node.in_flight_connect,
+                &mut node.relay_events,
+                &mut node.decode_pool,
+                &mut node.rpc_requests,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .await;
+            let super::OwnerLoopEvent::Relay(relay_event) = event else {
+                panic!("expected mempool wipe event");
+            };
+            let mut lines = Vec::new();
+            let mut on_log = |event: &crate::logging::Event<'_>| {
+                let mut buf = Vec::new();
+                event.write(&mut buf)?;
+                lines.push(String::from_utf8(buf).unwrap());
+                Ok(())
+            };
+            node.handle_relay_event(*relay_event, &mut on_log)
+                .await
+                .unwrap();
+            assert_eq!(
+                lines,
+                vec![
+                    "level=warn event=mempool_wipe evicted=7 height=100 reason=\"mempool cluster oversized\"\n"
+                ]
+            );
+
+            let mut error_lines = Vec::new();
+            let mut on_error_log = |event: &crate::logging::Event<'_>| {
+                let mut buf = Vec::new();
+                event.write(&mut buf)?;
+                error_lines.push(String::from_utf8(buf).unwrap());
+                Ok(())
+            };
+            let peer_id = crate::peer_manager::PeerId::new(1);
+            let now = tokio::time::Instant::now().into_std();
+            node.relay
+                .add_peer(peer_id, crate::tx_relay::IdKind::Wtxid, now);
+            let tx = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let conditions = crate::tx_relay::Conditions {
+                now,
+                is_initial_download: false,
+                min_sat_per_kvb: crate::policy::MIN_RELAY_FEE_SAT_PER_KVB,
+            };
+            let wtxid = crate::protocol::TxEntry::Wtxid(tx.wtxid());
+            for _ in 0..2 {
+                node.relay.receive_inv(peer_id, &[wtxid], now);
+                let Some(crate::tx_relay::Job::FindUnknown { peer, hashes }) =
+                    node.relay.next_job(&conditions, |_| true)
+                else {
+                    panic!("missing find_unknown job");
+                };
+                node.relay.finish_job(
+                    crate::tx_relay::JobDone::FoundUnknown {
+                        peer,
+                        hashes: hashes.clone(),
+                        unknown: hashes,
+                    },
+                    now,
+                );
+                node.relay.receive_transaction(peer_id, tx.clone(), None);
+                let Some(crate::tx_relay::Job::Accept(received)) =
+                    node.relay.next_job(&conditions, |_| true)
+                else {
+                    panic!("missing accept job");
+                };
+                node.handle_relay_event(
+                    super::RelayEvent::JobDone(Ok(crate::tx_relay::JobDone::Accepted(
+                        received,
+                        Err(crate::mempool_accept::Error::Mempool(
+                            crate::mempool::Error::Oversized,
+                        )),
+                    ))),
+                    &mut on_error_log,
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                error_lines,
+                vec![
+                    "level=warn event=mempool_error kind=mempool reason=\"mempool cluster oversized\"\n"
+                ]
+            );
         });
     }
 }

@@ -8,6 +8,10 @@ pub(crate) type Tests = Vec<Result<crate::mempool_accept::Tested, crate::mempool
 
 const ANNOUNCEMENTS_MAX: usize = 4_096;
 
+const MEMPOOL_WIPES_MAX: usize = 64;
+
+const _: () = assert!(MEMPOOL_WIPES_MAX >= 1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoinView {
     Chain,
@@ -86,6 +90,10 @@ pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay:
     tokio::sync::broadcast::Sender::new(ANNOUNCEMENTS_MAX)
 }
 
+pub(crate) fn mempool_wipes() -> tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe> {
+    tokio::sync::broadcast::Sender::new(MEMPOOL_WIPES_MAX)
+}
+
 pub(crate) struct MempoolDesk {
     mempool: crate::mempool::Mempool,
     follower: crate::mempool_follow::MempoolFollower,
@@ -105,8 +113,12 @@ impl MempoolDesk {
         }
     }
 
-    pub(crate) fn follow(&mut self, chain: &mut crate::chain::ChainInner, clock: u64) {
-        self.follower.follow(chain, &mut self.mempool, clock);
+    pub(crate) fn follow(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        clock: u64,
+    ) -> Option<crate::mempool_follow::Wipe> {
+        self.follower.follow(chain, &mut self.mempool, clock)
     }
 
     fn announce(&self, txid: Hash) {

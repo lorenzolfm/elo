@@ -59,6 +59,13 @@ impl Reorg {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Wipe {
+    pub(crate) evicted: u64,
+    pub(crate) height: usize,
+    pub(crate) error: crate::mempool_accept::Error,
+}
+
 #[derive(Debug)]
 pub(crate) struct MempoolFollower {
     history: std::collections::VecDeque<crate::chain::LoggedBlock>,
@@ -92,10 +99,19 @@ impl MempoolFollower {
         chain: &mut crate::chain::ChainInner,
         mempool: &mut crate::mempool::Mempool,
         now: u64,
-    ) {
-        if self.sync(chain, mempool, now).is_err() {
-            self.reorg = None;
-            mempool.clear();
+    ) -> Option<Wipe> {
+        match self.sync(chain, mempool, now) {
+            Ok(()) => None,
+            Err(error) => {
+                self.reorg = None;
+                mempool.count_sync_error();
+                let evicted = mempool.clear_on_fault();
+                Some(Wipe {
+                    evicted,
+                    height: self.height,
+                    error,
+                })
+            }
         }
     }
 
@@ -430,9 +446,33 @@ mod tests {
         }
         let loser = pay(&[node.coin(2)], &[VALUE - 1_000]);
         node.accept(&loser);
+        let before_count = u64::try_from(node.mempool.entries().count()).unwrap();
+        assert!(before_count > 1);
         node.mempool.link(last_txids[0], last_txids[1]);
-        node.mine(vec![pay(&[node.coin(2)], &[VALUE])]);
+        let (_, height) = node.tip();
+        let block = block_on(
+            node.header_at(height),
+            height + 1,
+            1,
+            0,
+            vec![pay(&[node.coin(2)], &[VALUE])],
+        );
+        assert!(submit(&mut node.chain, &mut node.blocks, &block).is_ok());
+        let wipe = node
+            .follower
+            .follow(&mut node.chain, &mut node.mempool, clock())
+            .expect("sync fault triggers wipe report");
         assert_eq!(node.mempool.entries().count(), 0);
+        assert_eq!(wipe.evicted, before_count);
+        assert_eq!(wipe.height, height + 1);
+        assert!(matches!(
+            wipe.error,
+            crate::mempool_accept::Error::Mempool(_)
+        ));
+        let stats = *node.mempool.watch_stats().borrow();
+        assert_eq!(stats.evictions.fault, before_count);
+        assert_eq!(stats.evictions.reorg, 0);
+        assert_eq!(stats.errors.sync, 1);
         let next = pay(&[node.coin(3)], &[VALUE - 1_000]);
         node.accept(&next);
         node.mine(vec![next.clone()]);
