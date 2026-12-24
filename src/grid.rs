@@ -1210,12 +1210,18 @@ impl BlockRead {
     }
 }
 
+pub(crate) fn new_run_scratch() -> crate::storage::AlignedSectorBuf {
+    crate::storage::AlignedSectorBuf::new(GRID_IO_BATCH_BLOCKS_MAX * BLOCK_SECTORS)
+}
+
 pub(crate) fn read_blocks_coalesced<G: GridReader + Sync>(
     grid: &G,
     reads: &[BlockRead],
+    scratch: &mut crate::storage::AlignedSectorBuf,
     worker_count: usize,
 ) -> Vec<Result<Vec<u8>, GridError>> {
     assert!(worker_count >= 1);
+    assert!(scratch.as_bytes().len() >= GRID_IO_BATCH_BLOCKS_MAX * BLOCK_SIZE);
     let mut order: Vec<usize> = (0..reads.len()).collect();
     order.sort_by_key(|&index| reads[index].pointer.address);
     let runs: Vec<&[usize]> = order
@@ -1223,9 +1229,7 @@ pub(crate) fn read_blocks_coalesced<G: GridReader + Sync>(
         .flat_map(|contiguous| contiguous.chunks(GRID_IO_BATCH_BLOCKS_MAX))
         .collect();
     let next_run = std::sync::atomic::AtomicUsize::new(0);
-    let run_worker = || {
-        let mut scratch =
-            crate::storage::AlignedSectorBuf::new(GRID_IO_BATCH_BLOCKS_MAX * BLOCK_SECTORS);
+    let run_worker = |scratch: &mut crate::storage::AlignedSectorBuf| {
         let mut run = Vec::with_capacity(GRID_IO_BATCH_BLOCKS_MAX);
         let mut payloads = Vec::new();
         while let Some(&indices) =
@@ -1233,7 +1237,7 @@ pub(crate) fn read_blocks_coalesced<G: GridReader + Sync>(
         {
             run.clear();
             run.extend(indices.iter().map(|&index| reads[index]));
-            let results = grid.read_block_run(&run, &mut scratch);
+            let results = grid.read_block_run(&run, scratch);
             assert_eq!(results.len(), indices.len());
             payloads.extend(indices.iter().copied().zip(results));
         }
@@ -1244,11 +1248,11 @@ pub(crate) fn read_blocks_coalesced<G: GridReader + Sync>(
             .map_while(|index| {
                 std::thread::Builder::new()
                     .name(format!("grid-read-{index}"))
-                    .spawn_scoped(scope, run_worker)
+                    .spawn_scoped(scope, || run_worker(&mut new_run_scratch()))
                     .ok()
             })
             .collect();
-        let mut payloads = run_worker();
+        let mut payloads = run_worker(scratch);
         for worker in spawned {
             match worker.join() {
                 Ok(output) => payloads.extend(output),
@@ -6711,10 +6715,15 @@ mod tests {
         let requested = order.map(|index| written[index]);
         let expected = order.map(|index| Ok(payloads[index].clone()));
 
+        let mut scratch = super::new_run_scratch();
         for worker_count in [1, 3, 64] {
             storage.trace_block_reads();
-            let results =
-                super::read_blocks_coalesced(&grid.as_reader(&storage), &requested, worker_count);
+            let results = super::read_blocks_coalesced(
+                &grid.as_reader(&storage),
+                &requested,
+                &mut scratch,
+                worker_count,
+            );
             assert_eq!(results, expected);
             let mut runs: Vec<(u64, usize)> = storage
                 .take_block_reads()
@@ -6724,7 +6733,10 @@ mod tests {
             runs.sort_unstable();
             assert_eq!(runs, [(1, 3), (3, 4), (7, 1), (10, 1), (12, 1)]);
         }
-        assert!(super::read_blocks_coalesced(&grid.as_reader(&storage), &[], 4).is_empty());
+        assert!(
+            super::read_blocks_coalesced(&grid.as_reader(&storage), &[], &mut scratch, 4)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -6769,21 +6781,28 @@ mod tests {
                 expected
             );
         }
+        let mut scratch = super::new_run_scratch();
         for worker_count in [1, 3] {
             assert_eq!(
-                super::read_blocks_coalesced(&grid.as_reader(&storage), &reads, worker_count),
+                super::read_blocks_coalesced(
+                    &grid.as_reader(&storage),
+                    &reads,
+                    &mut scratch,
+                    worker_count
+                ),
                 expected
             );
         }
 
         storage.set_fail_at(0, std::io::ErrorKind::Other);
-        let failed = super::read_blocks_coalesced(&grid.as_reader(&storage), &reads[..4], 1);
+        let failed =
+            super::read_blocks_coalesced(&grid.as_reader(&storage), &reads[..4], &mut scratch, 1);
         assert_eq!(failed.len(), 4);
         for result in failed {
             assert!(matches!(result, Err(super::GridError::Io(_))));
         }
         storage.trace_block_reads();
-        super::read_blocks_coalesced(&grid.as_reader(&storage), &reads[..1], 1);
+        super::read_blocks_coalesced(&grid.as_reader(&storage), &reads[..1], &mut scratch, 1);
         assert_eq!(storage.take_block_reads().len(), 1);
     }
 
