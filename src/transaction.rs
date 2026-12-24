@@ -1243,6 +1243,8 @@ impl<'a> SpendingInput<'a> {
 pub(crate) struct HashedTransaction {
     transaction: Transaction,
     txid: bitcoin_hashes::sha256d::Hash,
+    size_without_witness: usize,
+    witness_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1337,7 +1339,7 @@ impl Transaction {
         engine.input(&self.version.to_le_bytes());
         self.hash_transfers(&mut engine);
         engine.input(&self.lock_time.to_le_bytes());
-        assert_eq!(
+        debug_assert_eq!(
             engine.n_bytes_hashed(),
             u64::try_from(self.size_without_witness()).expect("transaction size fits in u64")
         );
@@ -1360,7 +1362,7 @@ impl Transaction {
             input.witness.hash_into(&mut engine);
         }
         engine.input(&self.lock_time.to_le_bytes());
-        assert_eq!(
+        debug_assert_eq!(
             engine.n_bytes_hashed(),
             u64::try_from(self.size_with_witness()).expect("transaction size fits in u64")
         );
@@ -1504,9 +1506,10 @@ impl Transaction {
     fn into_checked_coinbase_with_txid(
         self,
         txid: bitcoin_hashes::sha256d::Hash,
+        size_without_witness: usize,
     ) -> Result<CheckedCoinbase, TransactionError> {
         assert!(self.coinbase_input().is_some());
-        let size_without_witness = self.size_without_witness();
+        debug_assert_eq!(size_without_witness, self.size_without_witness());
         let lock_time = self.lock_time();
         let Transfers::NonEmpty { inputs, outputs } = self.transfers else {
             panic!("coinbase transaction has one input");
@@ -1538,11 +1541,13 @@ impl Transaction {
     fn into_checked_regular_with_txid_and_seen(
         self,
         txid: bitcoin_hashes::sha256d::Hash,
+        size_without_witness: usize,
+        witness_bytes: usize,
         seen: &mut std::collections::HashSet<OutPoint>,
     ) -> Result<CheckedRegularTransaction, TransactionError> {
         assert!(self.coinbase_input().is_none());
-        let size_without_witness = self.size_without_witness();
-        let witness_bytes = self.witness_bytes();
+        debug_assert_eq!(size_without_witness, self.size_without_witness());
+        debug_assert_eq!(witness_bytes, self.witness_bytes());
         let lock_time = self.lock_time();
         let version = self.version;
         let Transfers::NonEmpty { inputs, outputs } = self.transfers else {
@@ -1666,7 +1671,32 @@ fn check_outputs_and_sigops(
 impl HashedTransaction {
     pub(crate) fn new(transaction: Transaction) -> HashedTransaction {
         let txid = transaction.txid();
-        HashedTransaction { transaction, txid }
+        let size_without_witness = transaction.size_without_witness();
+        let witness_bytes = transaction.witness_bytes();
+        HashedTransaction {
+            transaction,
+            txid,
+            size_without_witness,
+            witness_bytes,
+        }
+    }
+
+    pub(crate) fn from_span(
+        transaction: Transaction,
+        span: RawTransactionSpan<'_>,
+    ) -> HashedTransaction {
+        let txid = span.txid();
+        let size_without_witness = span.size_without_witness();
+        let witness_bytes = span.witness_bytes();
+        debug_assert_eq!(txid, transaction.txid());
+        debug_assert_eq!(size_without_witness, transaction.size_without_witness());
+        debug_assert_eq!(witness_bytes, transaction.witness_bytes());
+        HashedTransaction {
+            transaction,
+            txid,
+            size_without_witness,
+            witness_bytes,
+        }
     }
 
     pub(crate) fn txid(&self) -> bitcoin_hashes::sha256d::Hash {
@@ -1677,20 +1707,37 @@ impl HashedTransaction {
         self.transaction.wtxid_if_witness().unwrap_or(self.txid)
     }
 
+    pub(crate) fn size_without_witness(&self) -> usize {
+        self.size_without_witness
+    }
+
+    pub(crate) fn witness_bytes(&self) -> usize {
+        self.witness_bytes
+    }
+
+    pub(crate) fn has_witness(&self) -> bool {
+        self.witness_bytes > 0
+    }
+
     pub(crate) fn transaction(&self) -> &Transaction {
         &self.transaction
     }
 
     pub(crate) fn into_checked_coinbase(self) -> Result<CheckedCoinbase, TransactionError> {
-        self.transaction.into_checked_coinbase_with_txid(self.txid)
+        self.transaction
+            .into_checked_coinbase_with_txid(self.txid, self.size_without_witness)
     }
 
     pub(crate) fn into_checked_regular(
         self,
         seen: &mut std::collections::HashSet<OutPoint>,
     ) -> Result<CheckedRegularTransaction, TransactionError> {
-        self.transaction
-            .into_checked_regular_with_txid_and_seen(self.txid, seen)
+        self.transaction.into_checked_regular_with_txid_and_seen(
+            self.txid,
+            self.size_without_witness,
+            self.witness_bytes,
+            seen,
+        )
     }
 }
 
@@ -1989,20 +2036,25 @@ impl Encode for Transaction {
     }
 }
 
-impl Decode for Transaction {
-    fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+impl Transaction {
+    pub(crate) fn decode_with_span<'a>(
+        input: &mut &'a [u8],
+    ) -> Result<(Self, RawTransactionSpan<'a>), crate::serialize::Error> {
+        let start = *input;
         let version = u32::decode(input)?;
         let inputs: Vec<TxIn> = read_vector(input)?;
-        let transfers = if let Some(inputs) = NonEmptyInputs::new(inputs) {
+        let (transfers, raw_transfers) = if let Some(inputs) = NonEmptyInputs::new(inputs) {
             let outputs = read_vector(input)?;
-            Transfers::NonEmpty { inputs, outputs }
+            (Transfers::NonEmpty { inputs, outputs }, None)
         } else {
             let flags = u8::decode(input)?;
             if flags == 0 {
-                Transfers::Empty
+                (Transfers::Empty, None)
             } else {
+                let transfers_start = *input;
                 let inputs: Vec<TxIn> = read_vector(input)?;
                 let outputs: Vec<TxOut> = read_vector(input)?;
+                let raw_transfers = &transfers_start[..transfers_start.len() - input.len()];
                 if flags & WITNESS_FLAG == 0 {
                     return Err(crate::serialize::Error::TransactionFlags(flags));
                 }
@@ -2022,14 +2074,28 @@ impl Decode for Transaction {
                 if flags & !WITNESS_FLAG != 0 {
                     return Err(crate::serialize::Error::TransactionFlags(flags));
                 }
-                Transfers::NonEmpty { inputs, outputs }
+                (Transfers::NonEmpty { inputs, outputs }, Some(raw_transfers))
             }
         };
-        Ok(Self {
+        let lock_time = u32::decode(input)?;
+        let raw = &start[..start.len() - input.len()];
+        assert!(raw.len() >= Transaction::SIZE_MIN);
+        let transaction = Self {
             version,
             transfers,
-            lock_time: u32::decode(input)?,
-        })
+            lock_time,
+        };
+        let span = RawTransactionSpan {
+            raw,
+            transfers: raw_transfers,
+        };
+        Ok((transaction, span))
+    }
+}
+
+impl Decode for Transaction {
+    fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        Self::decode_with_span(input).map(|(transaction, _)| transaction)
     }
 }
 
@@ -2060,6 +2126,16 @@ impl<'a> RawTransactionSpan<'a> {
         let witness = self.raw.len() - base;
         assert!(matches!(witness, 0 | 4..));
         witness
+    }
+
+    pub(crate) fn has_witness(self) -> bool {
+        self.transfers.is_some()
+    }
+
+    pub(crate) fn wtxid_if_witness(self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        assert!(self.raw.len() >= Transaction::SIZE_MIN);
+        self.has_witness()
+            .then(|| bitcoin_hashes::sha256d::Hash::hash(self.raw))
     }
 
     pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
@@ -3710,20 +3786,47 @@ mod tests {
             expected.push((
                 start..stream.len(),
                 tx.txid(),
+                tx.wtxid(),
+                tx.has_witness(),
                 tx.size_without_witness(),
                 tx.witness_bytes(),
+                tx,
             ));
         }
 
-        let mut cursor = stream.as_slice();
-        for (range, expected_txid, expected_base, expected_witness) in expected {
-            let span = super::scan_raw(&mut cursor).unwrap();
+        let mut scan_cursor = stream.as_slice();
+        let mut decode_cursor = stream.as_slice();
+        for (
+            range,
+            expected_txid,
+            expected_wtxid,
+            expected_has_witness,
+            expected_base,
+            expected_witness,
+            expected_tx,
+        ) in expected
+        {
+            let span = super::scan_raw(&mut scan_cursor).unwrap();
+            let (decoded, decoded_span) =
+                super::Transaction::decode_with_span(&mut decode_cursor).unwrap();
+            assert_eq!(decoded, expected_tx);
+            assert_eq!(decoded_span, span);
             assert_eq!(span.raw(), &stream[range]);
             assert_eq!(span.txid(), expected_txid);
+            assert_eq!(span.has_witness(), expected_has_witness);
+            assert_eq!(
+                span.wtxid_if_witness(),
+                expected_has_witness.then_some(expected_wtxid)
+            );
+            assert_eq!(
+                span.wtxid_if_witness().unwrap_or_else(|| span.txid()),
+                expected_wtxid
+            );
             assert_eq!(span.size_without_witness(), expected_base);
             assert_eq!(span.witness_bytes(), expected_witness);
         }
-        assert!(cursor.is_empty());
+        assert!(scan_cursor.is_empty());
+        assert!(decode_cursor.is_empty());
     }
 
     #[test]
@@ -3751,6 +3854,10 @@ mod tests {
         for bytes in invalid_cases {
             let mut decode_cursor = bytes.as_slice();
             let decode_err = super::Transaction::decode(&mut decode_cursor).unwrap_err();
+            let mut span_decode_cursor = bytes.as_slice();
+            let span_decode_err =
+                super::Transaction::decode_with_span(&mut span_decode_cursor).unwrap_err();
+            assert_eq!(span_decode_err, decode_err);
             let mut scan_cursor = bytes.as_slice();
             let scan_err = super::scan_raw(&mut scan_cursor).unwrap_err();
             assert_eq!(scan_err, decode_err);

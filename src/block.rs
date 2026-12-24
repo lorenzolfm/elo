@@ -89,13 +89,8 @@ pub(crate) struct Transactions {
     pub(crate) rest: Vec<crate::transaction::Transaction>,
 }
 
-fn transactions_base_size<'a>(
-    count: usize,
-    transactions: impl Iterator<Item = &'a crate::transaction::Transaction>,
-) -> usize {
-    let transactions_size: usize = transactions
-        .map(crate::transaction::Transaction::size_without_witness)
-        .sum();
+fn block_base_size_from_sizes(count: usize, sizes: impl Iterator<Item = usize>) -> usize {
+    let transactions_size: usize = sizes.sum();
     let size = BLOCK_HEADER_SIZE + crate::serialize::compact_size_length(count) + transactions_size;
     assert!(
         size >= BLOCK_HEADER_SIZE
@@ -105,12 +100,8 @@ fn transactions_base_size<'a>(
     size
 }
 
-fn transactions_witness_bytes<'a>(
-    transactions: impl Iterator<Item = &'a crate::transaction::Transaction>,
-) -> usize {
-    let size: usize = transactions
-        .map(crate::transaction::Transaction::witness_bytes)
-        .sum();
+fn block_witness_bytes_from_sizes(sizes: impl Iterator<Item = usize>) -> usize {
+    let size: usize = sizes.sum();
     assert!(matches!(size, 0 | 4..));
     size
 }
@@ -125,12 +116,27 @@ impl Transactions {
     }
 
     fn block_base_size(&self) -> usize {
-        transactions_base_size(self.len(), self.iter())
+        block_base_size_from_sizes(
+            self.len(),
+            self.iter()
+                .map(crate::transaction::Transaction::size_without_witness),
+        )
     }
 
     fn witness_bytes(&self) -> usize {
-        transactions_witness_bytes(self.iter())
+        block_witness_bytes_from_sizes(
+            self.iter()
+                .map(crate::transaction::Transaction::witness_bytes),
+        )
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DecodedTransactions<'a> {
+    first: crate::transaction::Transaction,
+    first_span: crate::transaction::RawTransactionSpan<'a>,
+    rest: Vec<crate::transaction::Transaction>,
+    rest_spans: Vec<crate::transaction::RawTransactionSpan<'a>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,6 +146,7 @@ struct HashedTransactions {
 }
 
 impl HashedTransactions {
+    #[cfg(any(test, fuzzing))]
     fn from_transactions(transactions: Transactions) -> HashedTransactions {
         HashedTransactions {
             first: crate::transaction::HashedTransaction::new(transactions.first),
@@ -151,16 +158,34 @@ impl HashedTransactions {
         }
     }
 
+    fn from_decoded<'a>(
+        transactions: DecodedTransactions<'a>,
+    ) -> (
+        HashedTransactions,
+        Vec<crate::transaction::RawTransactionSpan<'a>>,
+    ) {
+        assert_eq!(transactions.rest.len(), transactions.rest_spans.len());
+        let first = crate::transaction::HashedTransaction::from_span(
+            transactions.first,
+            transactions.first_span,
+        );
+        let rest = transactions
+            .rest
+            .into_iter()
+            .zip(&transactions.rest_spans)
+            .map(|(transaction, &span)| {
+                crate::transaction::HashedTransaction::from_span(transaction, span)
+            })
+            .collect();
+        (HashedTransactions { first, rest }, transactions.rest_spans)
+    }
+
     fn len(&self) -> usize {
         1 + self.rest.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = &crate::transaction::Transaction> {
-        std::iter::once(self.first.transaction()).chain(
-            self.rest
-                .iter()
-                .map(crate::transaction::HashedTransaction::transaction),
-        )
+    fn iter(&self) -> impl Iterator<Item = &crate::transaction::HashedTransaction> {
+        std::iter::once(&self.first).chain(&self.rest)
     }
 
     fn merkle_root(&self) -> crate::merkle::Root {
@@ -171,11 +196,18 @@ impl HashedTransactions {
     }
 
     fn block_base_size(&self) -> usize {
-        transactions_base_size(self.len(), self.iter())
+        block_base_size_from_sizes(
+            self.len(),
+            self.iter()
+                .map(crate::transaction::HashedTransaction::size_without_witness),
+        )
     }
 
     fn witness_bytes(&self) -> usize {
-        transactions_witness_bytes(self.iter())
+        block_witness_bytes_from_sizes(
+            self.iter()
+                .map(crate::transaction::HashedTransaction::witness_bytes),
+        )
     }
 }
 
@@ -243,11 +275,36 @@ impl MatchedHeader {
         input: &mut &'a [u8],
     ) -> Result<DownloadedBlock<'a>, crate::serialize::Error> {
         let start = *input;
-        let block = Block::decode_body(self.header, input)?;
+        let count = crate::serialize::read_compact_size(input)?;
+        let transactions = match count.checked_sub(1) {
+            None => None,
+            Some(rest_count) => {
+                let (first, first_span) = crate::transaction::Transaction::decode_with_span(input)?;
+                let capacity = rest_count.min(
+                    input.len()
+                        / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+                );
+                let mut rest = Vec::with_capacity(capacity);
+                let mut rest_spans = Vec::with_capacity(capacity);
+                for _ in 0..rest_count {
+                    let (transaction, span) =
+                        crate::transaction::Transaction::decode_with_span(input)?;
+                    rest.push(transaction);
+                    rest_spans.push(span);
+                }
+                Some(DecodedTransactions {
+                    first,
+                    first_span,
+                    rest,
+                    rest_spans,
+                })
+            }
+        };
         let consumed = start.len() - input.len();
         Ok(DownloadedBlock {
             position: self.position,
-            block,
+            header: self.header,
+            transactions,
             body: &start[..consumed],
         })
     }
@@ -256,16 +313,29 @@ impl MatchedHeader {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DownloadedBlock<'a> {
     position: crate::chain::BlockPosition,
-    block: Block,
+    header: BlockHeader,
+    transactions: Option<DecodedTransactions<'a>>,
     body: &'a [u8],
 }
 
 impl DownloadedBlock<'_> {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let (checked, raw_len) = Unmutated::check_mutation(self.block, self.position.position())
-            .map_err(CheckError::Mutated)?
-            .check_consensus()
-            .map_err(CheckError::Invalid)?;
+        let (transactions, rest_spans) = match self.transactions {
+            None => (None, None),
+            Some(decoded) => {
+                let (hashed, spans) = HashedTransactions::from_decoded(decoded);
+                (Some(hashed), Some(spans))
+            }
+        };
+        let (checked, raw_len) = Unmutated::check_mutation_with_spans(
+            self.header,
+            transactions,
+            rest_spans.as_deref(),
+            self.position.position(),
+        )
+        .map_err(CheckError::Mutated)?
+        .check_consensus()
+        .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
         assert_eq!(raw_len, BLOCK_HEADER_SIZE + self.body.len());
@@ -398,10 +468,16 @@ impl PositionedBlock {
     }
 
     pub(crate) fn check(self) -> Result<Checked, CheckError> {
-        let (checked, _) = Unmutated::check_mutation(self.block, self.position)
-            .map_err(CheckError::Mutated)?
-            .check_consensus()
-            .map_err(CheckError::Invalid)?;
+        let Block {
+            header,
+            transactions,
+        } = self.block;
+        let transactions = transactions.map(HashedTransactions::from_transactions);
+        let (checked, _) =
+            Unmutated::check_mutation_with_spans(header, transactions, None, self.position)
+                .map_err(CheckError::Mutated)?
+                .check_consensus()
+                .map_err(CheckError::Invalid)?;
         Ok(checked)
     }
 }
@@ -671,14 +747,12 @@ impl Block {
 }
 
 impl Unmutated {
-    fn check_mutation(
-        block: Block,
+    fn check_mutation_with_spans(
+        header: BlockHeader,
+        transactions: Option<HashedTransactions>,
+        rest_spans: Option<&[crate::transaction::RawTransactionSpan<'_>]>,
         position: crate::chain::Position,
     ) -> Result<Unmutated, MutationError> {
-        let Block {
-            header,
-            transactions,
-        } = block;
         assert_eq!(header.hash(), position.hash());
         match position {
             crate::chain::Position::Block(block_position) => {
@@ -687,7 +761,6 @@ impl Unmutated {
             #[cfg(any(test, fuzzing))]
             crate::chain::Position::Genesis { .. } => {}
         }
-        let transactions = transactions.map(HashedTransactions::from_transactions);
         let root = match &transactions {
             Some(transactions) => transactions.merkle_root(),
             None => crate::merkle::root(Vec::new()),
@@ -700,12 +773,16 @@ impl Unmutated {
         }
 
         let Some(transactions) = transactions else {
+            assert!(rest_spans.is_none());
             return Ok(Unmutated {
                 position,
                 header,
                 transactions: None,
             });
         };
+        if let Some(spans) = rest_spans {
+            assert_eq!(spans.len(), transactions.rest.len());
+        }
         let Some(coinbase_input) = transactions.first.transaction().coinbase_input() else {
             return if transactions
                 .iter()
@@ -731,12 +808,23 @@ impl Unmutated {
                 .witness
                 .reserved_value()
                 .ok_or(MutationError::WitnessReservedValue)?;
-            let witness_root = witness_merkle_root(
-                transactions
-                    .rest
-                    .iter()
-                    .map(crate::transaction::HashedTransaction::wtxid),
-            );
+            let witness_root = match rest_spans {
+                Some(spans) => witness_merkle_root(transactions.rest.iter().zip(spans).map(
+                    |(transaction, span)| {
+                        let wtxid = span
+                            .wtxid_if_witness()
+                            .unwrap_or_else(|| transaction.txid());
+                        debug_assert_eq!(wtxid, transaction.wtxid());
+                        wtxid
+                    },
+                )),
+                None => witness_merkle_root(
+                    transactions
+                        .rest
+                        .iter()
+                        .map(crate::transaction::HashedTransaction::wtxid),
+                ),
+            };
             let committed =
                 bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
             return if committed.as_byte_array() == commitment {
@@ -752,7 +840,7 @@ impl Unmutated {
 
         if transactions
             .iter()
-            .any(crate::transaction::Transaction::has_witness)
+            .any(crate::transaction::HashedTransaction::has_witness)
         {
             return Err(MutationError::UnexpectedWitness);
         }
@@ -2854,6 +2942,333 @@ mod tests {
         assert_eq!(
             signet_error(committed, crate::chainparams::Network::Signet),
             crate::signet::SolutionError::Script(crate::script::ScriptError::InvalidStackOperation)
+        );
+    }
+
+    fn assert_downloaded_matches_positioned(
+        block: super::Block,
+        network: crate::chainparams::Network,
+        height: usize,
+        expected: Result<(), super::CheckError>,
+    ) {
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        let block_position = crate::chain::BlockPosition::new(
+            network,
+            std::num::NonZeroUsize::new(height).unwrap(),
+            block.header.hash(),
+            block.header.time - 1,
+        );
+        let positioned_result = super::PositionedBlock::new(block, block_position.position())
+            .unwrap()
+            .check();
+        let mut input = raw.as_slice();
+        let header = super::BlockHeader::decode(&mut input).unwrap();
+        let matched = super::MatchedHeader::new(block_position, header).unwrap();
+        let downloaded_result = matched.decode_body(&mut input).unwrap().check();
+        assert!(input.is_empty());
+        assert_eq!(
+            downloaded_result.as_ref().map(|checked| &checked.checked),
+            positioned_result.as_ref()
+        );
+        if let Ok(checked) = &downloaded_result {
+            assert_eq!(checked.raw(), raw.as_slice());
+        }
+        assert_eq!(downloaded_result.map(|_| ()), expected);
+    }
+
+    #[test]
+    fn downloaded_block_check_matches_positioned_block_check_across_all_outcomes() {
+        assert_downloaded_matches_positioned(block_103(), REGTEST, 103, Ok(()));
+        assert_downloaded_matches_positioned(valid_block_at(103), REGTEST, 103, Ok(()));
+
+        let mut bad_merkle = block_103();
+        bad_merkle.header.merkle_root[0] ^= 1;
+        assert_downloaded_matches_positioned(
+            bad_merkle,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(super::MutationError::MerkleRoot)),
+        );
+
+        let mut duplicate_txs = block_103();
+        let last = duplicate_txs.transactions.as_ref().unwrap().rest[1].clone();
+        duplicate_txs.transactions.as_mut().unwrap().rest.push(last);
+        assert_downloaded_matches_positioned(
+            duplicate_txs,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::DuplicateTransactions,
+            )),
+        );
+
+        let tx_64 = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                script_sig: vec![0; 4],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1,
+                script_pubkey: Vec::new(),
+            }],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            tx_64.size_without_witness(),
+            super::TRANSACTION_SIZE_MUTATED
+        );
+        let mutated_64 = with_merkle_root(super::Block {
+            header: REGTEST.genesis(),
+            transactions: Some(super::Transactions {
+                first: tx_64,
+                rest: Vec::new(),
+            }),
+        });
+        assert_downloaded_matches_positioned(
+            mutated_64,
+            REGTEST,
+            1,
+            Err(super::CheckError::Mutated(
+                super::MutationError::TransactionOf64Bytes,
+            )),
+        );
+
+        let mut bad_reserved = block_103();
+        let short_reserved = [&[0x01, 0x1f][..], &[0; 31]].concat();
+        bad_reserved.transactions.as_mut().unwrap().first = changed(
+            &bad_reserved.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].witness = witness(&short_reserved);
+            },
+        );
+        assert_downloaded_matches_positioned(
+            bad_reserved,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::WitnessReservedValue,
+            )),
+        );
+
+        let mut bad_witness_root = block_103();
+        bad_witness_root.transactions.as_mut().unwrap().rest[0] = changed(
+            &bad_witness_root.transactions.as_ref().unwrap().rest[0],
+            |inputs, _| {
+                inputs[0].witness = witness(&[0x01, 0x01, 0xbb]);
+            },
+        );
+        assert_downloaded_matches_positioned(
+            bad_witness_root,
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::WitnessMerkleRoot,
+            )),
+        );
+
+        let mut unexpected_witness = block_103();
+        unexpected_witness.transactions.as_mut().unwrap().first = changed(
+            &unexpected_witness.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs.retain(|output| {
+                    !output
+                        .script_pubkey
+                        .starts_with(&super::WITNESS_COMMITMENT_HEADER)
+                });
+            },
+        );
+        assert_downloaded_matches_positioned(
+            with_merkle_root(unexpected_witness),
+            REGTEST,
+            103,
+            Err(super::CheckError::Mutated(
+                super::MutationError::UnexpectedWitness,
+            )),
+        );
+
+        let empty_block = with_merkle_root(super::Block {
+            header: REGTEST.genesis(),
+            transactions: None,
+        });
+        assert_downloaded_matches_positioned(
+            empty_block,
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::Empty)),
+        );
+
+        let mut base_too_large = valid_block_at(1);
+        base_too_large.transactions.as_mut().unwrap().first = changed(
+            &base_too_large.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs[0].script_pubkey = vec![0; crate::transaction::BLOCK_BASE_SIZE_MAX];
+            },
+        );
+        assert_downloaded_matches_positioned(
+            with_merkle_root(base_too_large),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::BaseSizeTooLarge,
+            )),
+        );
+
+        let mut coinbase_missing = valid_block_at(1);
+        coinbase_missing.transactions.as_mut().unwrap().first = changed(
+            &coinbase_missing.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].previous_output.vout = 0;
+            },
+        );
+        assert_downloaded_matches_positioned(
+            with_merkle_root(coinbase_missing),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::CoinbaseMissing,
+            )),
+        );
+
+        let mut multiple_coinbases = valid_block_at(1);
+        let second_coinbase = changed(
+            &multiple_coinbases.transactions.as_ref().unwrap().first,
+            |inputs, _| {
+                inputs[0].script_sig.push(0x01);
+            },
+        );
+        multiple_coinbases
+            .transactions
+            .as_mut()
+            .unwrap()
+            .rest
+            .push(second_coinbase);
+        assert_downloaded_matches_positioned(
+            with_merkle_root(multiple_coinbases),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::MultipleCoinbases,
+            )),
+        );
+
+        let signet_network = crate::chainparams::SignetConfig::from_hex("51")
+            .unwrap()
+            .into_network();
+        assert_downloaded_matches_positioned(
+            valid_block_at(1),
+            signet_network,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::SignetSolution(crate::signet::SolutionError::CommitmentMissing),
+            )),
+        );
+
+        let mut bad_tx = valid_block_at(1);
+        bad_tx.transactions.as_mut().unwrap().first =
+            changed(&bad_tx.transactions.as_ref().unwrap().first, |inputs, _| {
+                inputs[0].script_sig = vec![0x01];
+            });
+        assert_downloaded_matches_positioned(
+            with_merkle_root(bad_tx),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::Transaction(
+                crate::transaction::TransactionError::CoinbaseScriptSize,
+            ))),
+        );
+
+        let mut too_many_sigops = valid_block_at(1);
+        too_many_sigops.transactions.as_mut().unwrap().first = changed(
+            &too_many_sigops.transactions.as_ref().unwrap().first,
+            |_, outputs| {
+                outputs[0].script_pubkey =
+                    vec![crate::script::OP_CHECKSIG; super::LEGACY_SIGOPS_MAX + 1];
+            },
+        );
+        assert_downloaded_matches_positioned(
+            with_merkle_root(too_many_sigops),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(super::BlockError::SigOpsTooMany)),
+        );
+
+        let mut non_final = valid_block_at(1);
+        let first = &non_final.transactions.as_ref().unwrap().first;
+        non_final.transactions.as_mut().unwrap().first = crate::transaction::Transaction::new(
+            first.version,
+            vec![crate::transaction::TxIn {
+                sequence: 0,
+                ..first.inputs()[0].clone()
+            }],
+            first.outputs().to_vec(),
+            10,
+        )
+        .unwrap();
+        assert_downloaded_matches_positioned(
+            with_merkle_root(non_final),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::NonFinalTransaction,
+            )),
+        );
+
+        assert_downloaded_matches_positioned(
+            valid_block_at(1),
+            REGTEST,
+            2,
+            Err(super::CheckError::Invalid(
+                super::BlockError::CoinbaseHeight,
+            )),
+        );
+
+        let mut weight_too_large = valid_block_at(1);
+        let witness_payload = crate::transaction::BLOCK_WEIGHT_MAX / 2;
+        let mut big_witness = vec![0x01];
+        crate::serialize::write_compact_size(&mut big_witness, witness_payload);
+        big_witness.resize(big_witness.len() + witness_payload, 0);
+        let half_heavy = witness(&big_witness);
+        for index in 0u32..2 {
+            let heavy_tx = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
+                        vout: index,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: half_heavy.clone(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1,
+                    script_pubkey: Vec::new(),
+                }],
+                0,
+            )
+            .unwrap();
+            weight_too_large
+                .transactions
+                .as_mut()
+                .unwrap()
+                .rest
+                .push(heavy_tx);
+        }
+        assert_downloaded_matches_positioned(
+            with_commitment(weight_too_large),
+            REGTEST,
+            1,
+            Err(super::CheckError::Invalid(
+                super::BlockError::WeightTooLarge,
+            )),
         );
     }
 }
