@@ -844,21 +844,29 @@ const said = document.querySelector(".said");
 document.querySelectorAll("[data-copy]").forEach((button) => {
   const code = document.getElementById(button.dataset.copy);
   const label = button.textContent;
+  const ariaLabel = button.getAttribute("aria-label");
+  const statusLabel = (status) =>
+    ariaLabel.startsWith("Copy ") ? `${status} ${ariaLabel.slice(5)}` : status;
+  const setStatus = (status) => {
+    button.textContent = status;
+    if (ariaLabel !== null) button.setAttribute("aria-label", statusLabel(status));
+  };
   let reset = 0;
   button.hidden = false;
   button.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(code.textContent.trim());
-      button.textContent = "Copied";
+      setStatus("Copied");
       said.textContent = "Command copied";
     } catch {
       getSelection().selectAllChildren(code);
-      button.textContent = "Selected";
+      setStatus("Selected");
       said.textContent = "Command selected. Press Control C or Command C to copy it.";
     }
     clearTimeout(reset);
     reset = setTimeout(() => {
       button.textContent = label;
+      if (ariaLabel !== null) button.setAttribute("aria-label", ariaLabel);
       said.textContent = "";
     }, 2200);
   });
