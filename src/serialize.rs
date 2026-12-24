@@ -264,7 +264,7 @@ pub(crate) fn read_limited_string(input: &mut &[u8], length_max: usize) -> Resul
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const _: () = assert!(super::COMPACT_SIZE_MAX == 0x0200_0000);

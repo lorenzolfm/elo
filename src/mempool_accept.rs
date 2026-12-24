@@ -1800,7 +1800,7 @@ pub(crate) mod support {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn mempool_accept(data: &[u8]) {
@@ -2468,7 +2468,6 @@ mod tests {
         assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_seeds_agree_with_the_model() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/mempool_accept");

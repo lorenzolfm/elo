@@ -1228,7 +1228,7 @@ impl Bip324Cipher {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const PACKETS_MAX: usize = 12;

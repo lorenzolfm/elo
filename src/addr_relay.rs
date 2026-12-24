@@ -392,7 +392,7 @@ pub(crate) fn decode_v2(input: &mut &[u8]) -> Result<Vec<WireAddr>, AddrError> {
     Ok(addresses)
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;

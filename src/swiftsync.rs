@@ -1749,7 +1749,7 @@ impl Iterator for SnapshotReader<'_> {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const _: () = assert!(usize::BITS >= u32::BITS);

@@ -2076,7 +2076,7 @@ mod support {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn txgraph(data: &[u8]) {
@@ -2730,7 +2730,6 @@ mod tests {
         }
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_seeds_agree_with_the_model() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/txgraph");

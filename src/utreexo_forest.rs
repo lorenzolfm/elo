@@ -3958,12 +3958,15 @@ mod tests {
             .join("fuzz")
             .join("corpus")
             .join("utreexo_forest");
+        let mut count = 0usize;
         for entry in std::fs::read_dir(&corpus_dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_file() {
                 let seed = std::fs::read(&path).unwrap();
                 super::fuzz::utreexo_forest(&seed);
+                count += 1;
             }
         }
+        assert!(count > 0);
     }
 }

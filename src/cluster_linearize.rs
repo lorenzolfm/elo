@@ -1859,7 +1859,7 @@ mod support {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn cluster_linearize(data: &[u8]) {
@@ -2482,7 +2482,6 @@ mod tests {
         support::cluster_linearize(&repeat_merge);
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn fuzz_seeds_hold_the_invariants() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/cluster_linearize");

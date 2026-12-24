@@ -415,7 +415,7 @@ fn interpret_raw(
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const IPV4_PREFIX_ASMAP: [u8; 27] = [

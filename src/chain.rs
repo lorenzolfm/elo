@@ -6001,7 +6001,7 @@ impl BranchTip {
         self.hash
     }
 
-    #[cfg(fuzzing)]
+    #[cfg(any(test, fuzzing))]
     #[cfg_attr(false, mutants::skip)]
     pub(crate) fn work_max(&self) -> crate::pow::Work {
         self.work_max
@@ -6036,7 +6036,7 @@ impl std::fmt::Display for ExtendError {
 
 impl std::error::Error for ExtendError {}
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const MEDIAN_CHECK_HEADERS_COUNT_MAX: usize = 4 * super::MEDIAN_TIME_HEADERS_COUNT_MAX;

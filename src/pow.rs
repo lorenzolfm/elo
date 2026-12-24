@@ -499,7 +499,7 @@ pub(crate) fn mined_for_regtest(header: crate::block::BlockHeader) -> crate::blo
     mined
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub(crate) fn retarget_check(header: &crate::block::BlockHeader) {

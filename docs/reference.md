@@ -965,8 +965,8 @@ gh attestation verify oci://docker.io/lorenzolfm/elo-site:<commit> --repo lorenz
 
 ## Fuzz
 
-Each target in `fuzz/fuzz_targets/` calls a function that only a build with
-`--cfg fuzzing` has. The compiler is stable, so the targets run with no sanitizer.
+Each target in `fuzz/fuzz_targets/` calls a function that only test builds and builds with
+`--cfg fuzzing` have. The compiler is stable, so the targets run with no sanitizer.
 
 ```sh
 nix develop -c cargo fuzz run --sanitizer none frame    # Ctrl-C stops it
@@ -977,8 +977,14 @@ A run writes new inputs to `fuzz/corpus/<target>/` and crashes to
 once and does no random run. To keep a crash fixed, copy it to the corpus and run
 `git add -f`. The committed corpus is at most 1 MiB. A seed of `machines` also needs
 a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
-`RUSTFLAGS="--cfg fuzzing" cargo test --lib`. It also fails on the new inputs of a
-random run, because they have no row. `nix build .#elo-fuzz` sees only tracked files.
+`cargo test --lib`. It also fails on the new inputs of a random run, because they have
+no row. `nix build .#elo-fuzz` sees only tracked files.
+
+Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
+`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest` and `utxo`. The seeds of
+`mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
+change that breaks the seeds fails on its pull request. Then add a seed for each outcome that is
+missing.
 
 Each commit on `main` also pushes the targets of the gate to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation

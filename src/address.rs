@@ -294,7 +294,7 @@ fn base58_address(version: u8, hash: &[u8; HASH_LENGTH]) -> String {
         .collect()
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn address(data: &[u8]) {

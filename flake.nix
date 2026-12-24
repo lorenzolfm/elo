@@ -69,6 +69,7 @@
             || pkgs.lib.hasSuffix "/site/styles.css" path
             || (type == "directory" && baseNameOf path == "fuzz")
             || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path
+            || pkgs.lib.hasInfix "/fuzz/corpus/" path
             || pkgs.lib.hasSuffix "/tests/fixtures" path
             || pkgs.lib.hasInfix "/tests/fixtures/" path;
         };
@@ -234,6 +235,7 @@
 
           elo-clippy = craneLib.cargoClippy (commonArgs
             // {
+              src = fuzzSrc;
               inherit cargoArtifacts;
               cargoClippyExtraArgs = "--all-targets -- --deny warnings";
             });

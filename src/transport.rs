@@ -1327,7 +1327,7 @@ impl PeerFraming {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
@@ -3045,7 +3045,6 @@ mod tests {
         });
     }
 
-    #[cfg(fuzzing)]
     #[test]
     fn v2_frame_fuzz_handles_garbage_containing_terminator() {
         let init_seed = 0u8;

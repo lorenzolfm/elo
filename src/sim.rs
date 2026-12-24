@@ -3963,7 +3963,7 @@ impl PeerManager for SkeletonPeerManager {
     }
 }
 
-#[cfg(fuzzing)]
+#[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     use super::PeerManager;
