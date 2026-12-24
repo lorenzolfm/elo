@@ -11197,6 +11197,26 @@ mod tests {
                     "]\n"
                 )
             );
+            assert_eq!(
+                server
+                    .handle_batch_with_limit(parse_array(&max_limit_req), max_limit_body.len())
+                    .await,
+                crate::http::Response::Ok {
+                    content_type: super::CONTENT_TYPE_JSON,
+                    body: max_limit_body.clone(),
+                }
+            );
+            assert_eq!(
+                server
+                    .handle_batch_with_limit(parse_array(&max_limit_req), max_limit_body.len() - 1)
+                    .await,
+                crate::http::Response::JsonError {
+                    status: crate::http::ErrorStatus::BadRequest,
+                    body: String::from(
+                        "{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Batch response too large\"},\"id\":null}\n"
+                    ),
+                }
+            );
         });
     }
 
