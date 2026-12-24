@@ -214,4 +214,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "zmq"
+path = "fuzz_targets/zmq.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

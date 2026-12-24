@@ -632,6 +632,7 @@ pub(crate) struct ChainInner {
     store: StoreState,
     utxo_io: UtxoIo,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
+    block_events_tx: Option<tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>>,
     connect_log: Option<Vec<LoggedBlock>>,
 }
 
@@ -650,6 +651,7 @@ struct UncommittedBatch {
     connected_before: usize,
     rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
     logged: Vec<LoggedBlock>,
+    block_events: Vec<crate::zmq::BlockEvent>,
 }
 
 #[derive(Clone, Debug)]
@@ -2661,12 +2663,37 @@ impl ChainInner {
             store: StoreState::Memory,
             utxo_io: UtxoIo::Idle,
             snapshot_tx: None,
+            block_events_tx: None,
             connect_log: None,
         }
     }
 
     pub(crate) fn attach_snapshot_sender(&mut self, tx: tokio::sync::watch::Sender<ChainSnapshot>) {
         self.snapshot_tx = Some(tx);
+    }
+
+    pub(crate) fn attach_block_events_sender(
+        &mut self,
+        tx: tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>,
+    ) {
+        self.block_events_tx = Some(tx);
+    }
+
+    fn block_events(
+        &self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Vec<crate::zmq::BlockEvent> {
+        if self.block_events_tx.is_none() {
+            return Vec::new();
+        }
+        std::iter::once(first)
+            .chain(rest.iter().copied())
+            .map(|block| crate::zmq::BlockEvent {
+                hash: block.position().hash(),
+                raw: std::sync::Arc::from(block.raw()),
+            })
+            .collect()
     }
 
     pub(crate) fn publish_snapshot(&self) {
@@ -4599,8 +4626,7 @@ impl ChainInner {
                     Ok(Some(job))
                 }
                 Ok(None) => {
-                    self.accept_batch(batch);
-                    self.publish_snapshot();
+                    self.publish_batch(batch);
                     self.begin_compaction()
                 }
                 Err(error) => {
@@ -4626,8 +4652,7 @@ impl ChainInner {
                     self.drop_batch(batch);
                     return Err(error);
                 }
-                self.accept_batch(batch);
-                self.publish_snapshot();
+                self.publish_batch(batch);
                 self.utxo_io = UtxoIo::CompactionReady;
                 Ok(())
             }
@@ -4760,6 +4785,20 @@ impl ChainInner {
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
         Ok(())
+    }
+
+    fn publish_batch(&mut self, mut batch: Option<UncommittedBatch>) {
+        let block_events = match &mut batch {
+            Some(batch) => std::mem::take(&mut batch.block_events),
+            None => Vec::new(),
+        };
+        self.accept_batch(batch);
+        self.publish_snapshot();
+        if let Some(tx) = &self.block_events_tx {
+            for event in block_events {
+                let _ = tx.try_send(event);
+            }
+        }
     }
 
     fn accept_batch(&mut self, batch: Option<UncommittedBatch>) {
@@ -5431,12 +5470,12 @@ impl ChainInner {
             } else {
                 Vec::new()
             },
+            block_events: self.block_events(first, &rest[..connected_rest_len]),
         };
         if self.utxo.needs_flush() {
             self.utxo_io = UtxoIo::CheckpointReady(Some(batch));
         } else {
-            self.accept_batch(Some(batch));
-            self.publish_snapshot();
+            self.publish_batch(Some(batch));
         }
         Ok((first_connected, rest_connected))
     }
@@ -6894,6 +6933,7 @@ mod tests {
             store: super::StoreState::Memory,
             utxo_io: super::UtxoIo::Idle,
             snapshot_tx: None,
+            block_events_tx: None,
             connect_log: None,
         })
     }
@@ -17199,6 +17239,102 @@ mod tests {
             trailing_err,
             crate::index::IndexErrorKind::CorruptBlock { height: 1 }
         );
+    }
+
+    #[test]
+    fn block_events_emit_in_connect_order_across_reorg() {
+        use crate::serialize::Encode;
+
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let make_raw_block = |height: usize, prev: crate::block::BlockHeader, tag: u32| {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&tag.to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let txids = vec![coinbase.txid().to_byte_array()];
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(txids).hash,
+                time: prev.time + 1,
+                ..genesis
+            });
+            let block = crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            };
+            let mut raw = Vec::new();
+            block.encode(&mut raw);
+            (header, raw)
+        };
+
+        let (h1a, raw1a) = make_raw_block(1, genesis, 1);
+        let (h1b, raw1b) = make_raw_block(1, genesis, 2);
+        let (h2b, raw2b) = make_raw_block(2, h1b, 3);
+
+        let mut chain = regtest_with(&[h1a]);
+        let (tx, mut rx) = crate::zmq::block_event_channel();
+        chain.inner.borrow_mut().attach_block_events_sender(tx);
+
+        let pos1a = chain
+            .block_position(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let checked1a = crate::block::CheckedBlock::decode_raw(pos1a, &raw1a).unwrap();
+        chain.connect_blocks(&checked1a, &[]).unwrap();
+
+        let event1a = rx.try_recv().unwrap();
+        assert_eq!(event1a.hash, h1a.hash());
+        assert_eq!(event1a.raw.as_ref(), raw1a.as_slice());
+
+        assert_eq!(
+            on_locator(&mut chain, &[h1b, h2b]),
+            Ok(super::Extended::Reorged {
+                full: false,
+                fork_height: 0,
+            })
+        );
+
+        let pos1b = chain
+            .block_position(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        let pos2b = chain
+            .block_position(std::num::NonZeroUsize::new(2).unwrap())
+            .unwrap();
+        let checked1b = crate::block::CheckedBlock::decode_raw(pos1b, &raw1b).unwrap();
+        let checked2b = crate::block::CheckedBlock::decode_raw(pos2b, &raw2b).unwrap();
+        chain.connect_blocks(&checked1b, &[&checked2b]).unwrap();
+
+        let event1b = rx.try_recv().unwrap();
+        assert_eq!(event1b.hash, h1b.hash());
+        assert_eq!(event1b.raw.as_ref(), raw1b.as_slice());
+
+        let event2b = rx.try_recv().unwrap();
+        assert_eq!(event2b.hash, h2b.hash());
+        assert_eq!(event2b.raw.as_ref(), raw2b.as_slice());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

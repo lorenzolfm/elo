@@ -261,6 +261,21 @@ const RPC_FAILURES: Definition = Definition::counter(
     "The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or too many connections.",
 );
 
+const ZMQ_SUBSCRIBERS: Definition = Definition::gauge(
+    "elo_zmq_subscribers",
+    "The active ZMQ subscribers, by topic.",
+);
+
+const ZMQ_MESSAGES_SENT: Definition = Definition::counter(
+    "elo_zmq_messages_sent_total",
+    "The ZMQ messages sent to subscribers, by topic.",
+);
+
+const ZMQ_MESSAGES_DROPPED: Definition = Definition::counter(
+    "elo_zmq_messages_dropped_total",
+    "The ZMQ messages dropped for slow subscribers, by topic.",
+);
+
 #[derive(Debug)]
 pub struct Metrics {
     chain_id: crate::chain::ChainId,
@@ -295,6 +310,9 @@ pub struct Metrics {
     rpc_io_failures: std::cell::Cell<u64>,
     rpc_timeout_failures: std::cell::Cell<u64>,
     rpc_busy_failures: std::cell::Cell<u64>,
+    zmq_subscribers: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
+    zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
+    zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -456,6 +474,9 @@ impl Metrics {
             rpc_io_failures: std::cell::Cell::new(0),
             rpc_timeout_failures: std::cell::Cell::new(0),
             rpc_busy_failures: std::cell::Cell::new(0),
+            zmq_subscribers: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
+            zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
+            zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
         }
     }
 
@@ -616,6 +637,41 @@ impl Metrics {
 
     pub(crate) fn sent(&self, msg_type: crate::protocol::MessageType, wire_length: usize) {
         self.sent.count(msg_type, wire_length);
+    }
+
+    pub(crate) fn zmq_subscriber_added(&self, topic: crate::zmq::Topic) {
+        let gauge = &self.zmq_subscribers[topic.index()];
+        gauge.set(gauge.get().saturating_add(1));
+    }
+
+    pub(crate) fn zmq_subscriber_removed(&self, topic: crate::zmq::Topic) {
+        let gauge = &self.zmq_subscribers[topic.index()];
+        gauge.set(gauge.get().saturating_sub(1));
+    }
+
+    pub(crate) fn zmq_message_sent(&self, topic: crate::zmq::Topic) {
+        let counter = &self.zmq_messages_sent[topic.index()];
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    pub(crate) fn zmq_message_dropped(&self, topic: crate::zmq::Topic) {
+        let counter = &self.zmq_messages_dropped[topic.index()];
+        counter.set(counter.get().saturating_add(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zmq_subscribers(&self, topic: crate::zmq::Topic) -> u64 {
+        self.zmq_subscribers[topic.index()].get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zmq_messages_sent(&self, topic: crate::zmq::Topic) -> u64 {
+        self.zmq_messages_sent[topic.index()].get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn zmq_messages_dropped(&self, topic: crate::zmq::Topic) -> u64 {
+        self.zmq_messages_dropped[topic.index()].get()
     }
 
     pub fn listen(
@@ -858,6 +914,30 @@ impl Metrics {
             ("busy", &self.rpc_busy_failures),
         ] {
             family.sample_labelled("kind", kind, failures.get());
+        }
+        let mut family = text.family(ZMQ_SUBSCRIBERS);
+        for topic in crate::zmq::Topic::ALL {
+            family.sample_labelled(
+                "topic",
+                topic.name(),
+                self.zmq_subscribers[topic.index()].get(),
+            );
+        }
+        let mut family = text.family(ZMQ_MESSAGES_SENT);
+        for topic in crate::zmq::Topic::ALL {
+            family.sample_labelled(
+                "topic",
+                topic.name(),
+                self.zmq_messages_sent[topic.index()].get(),
+            );
+        }
+        let mut family = text.family(ZMQ_MESSAGES_DROPPED);
+        for topic in crate::zmq::Topic::ALL {
+            family.sample_labelled(
+                "topic",
+                topic.name(),
+                self.zmq_messages_dropped[topic.index()].get(),
+            );
         }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
@@ -1298,6 +1378,21 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 # TYPE elo_rpc_failures_total counter
 ";
 
+    const EXPECTED_ZMQ_ZERO: &str = "\
+# HELP elo_zmq_subscribers The active ZMQ subscribers, by topic.
+# TYPE elo_zmq_subscribers gauge
+elo_zmq_subscribers{topic=\"rawblock\"} 0
+elo_zmq_subscribers{topic=\"hashblock\"} 0
+# HELP elo_zmq_messages_sent_total The ZMQ messages sent to subscribers, by topic.
+# TYPE elo_zmq_messages_sent_total counter
+elo_zmq_messages_sent_total{topic=\"rawblock\"} 0
+elo_zmq_messages_sent_total{topic=\"hashblock\"} 0
+# HELP elo_zmq_messages_dropped_total The ZMQ messages dropped for slow subscribers, by topic.
+# TYPE elo_zmq_messages_dropped_total counter
+elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0
+elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
+";
+
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
         "\
 # HELP elo_peer_received_messages_total The messages from the peer that elo read whole and checked, by command: other for each command that elo does not know.
@@ -1534,7 +1629,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
     #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 19]),
             traffic(1, [0; 19]),
