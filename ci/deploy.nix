@@ -6,6 +6,7 @@
   gnugrep,
   jq,
   lib,
+  openssh,
   prPackages,
   python3,
   skopeo,
@@ -26,7 +27,7 @@ in
   lib.throwIf (unknown != []) "the deploy step in ci.toml needs jobs that do not exist: ${lib.concatStringsSep ", " unknown}"
   (writeShellApplication {
     name = "deploy";
-    runtimeInputs = [coreutils gh git gnugrep jq python3 skopeo];
+    runtimeInputs = [coreutils gh git gnugrep jq openssh python3 skopeo];
     runtimeEnv.ELO_IMAGE = prPackages.elo-image;
     text = lib.readFile ./deploy.sh;
   })

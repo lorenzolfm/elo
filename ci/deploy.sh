@@ -1,6 +1,8 @@
 set -euo pipefail
 shopt -s inherit_errexit
 : "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
+homelab_deploy_key="${HOMELAB_DEPLOY_KEY:-}"
+unset HOMELAB_DEPLOY_KEY
 
 repository=ghcr.io/lorenzolfm/elo
 manifests=(apps/elo/signet.yaml apps/elo/testnet4.yaml)
@@ -128,7 +130,7 @@ for attempt in 1 2 3; do
     for manifest in "${manifests[@]}"; do
       pins+=(--pin "$manifest=$repository@$digest")
     done
-    python3 .github/scripts/image_deploy.py \
+    HOMELAB_DEPLOY_KEY="$homelab_deploy_key" python3 .github/scripts/image_deploy.py \
       --app elo --source lorenzolfm/elo --sha "$sha" "${pins[@]}"
   )
 done
