@@ -524,7 +524,7 @@ fn a_signal_during_startup_logs_the_startup_phase_before_the_stop() {
         .arg(&datadir)
         .arg("--asmap")
         .arg(&asmap)
-        .args(["--blockfilterindex", "regtest"])
+        .args(["--blockfilterindex", "--rpc", "0", "regtest"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();

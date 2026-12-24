@@ -209,9 +209,9 @@ seed addresses.
 Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
 no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
-warning. Because standalone mode has no peers, it requires `--rpc` (with
-`--datadir`, `--rpc-cookie`, or `--rpc-auth`); omitting `--rpc` exits with code 2.
-For example:
+warning. Only JSON-RPC can give a standalone elo blocks or peers, so it requires
+`--rpc` or `rpc` in `elo.toml` (with a datadir, an RPC cookie path, or an RPC
+user). Without it, elo exits with code 2. For example:
 
 ```sh
 elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest
