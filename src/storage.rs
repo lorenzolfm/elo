@@ -13071,6 +13071,7 @@ pub(crate) mod test_support {
     #[derive(Clone, Copy, Debug, Default)]
     pub(crate) struct ReadCounts {
         pub(crate) block_calls: usize,
+        pub(crate) block_sectors: usize,
         pub(crate) undo_calls: usize,
         pub(crate) sectors: usize,
     }
@@ -13802,7 +13803,10 @@ pub(crate) mod test_support {
             let mut disk = self.disk.lock().unwrap();
             disk.reads.sectors += out.len();
             match file {
-                super::FileId::BlockSegment(_) => disk.reads.block_calls += 1,
+                super::FileId::BlockSegment(_) => {
+                    disk.reads.block_calls += 1;
+                    disk.reads.block_sectors += out.len();
+                }
                 super::FileId::UndoSegment(_) => disk.reads.undo_calls += 1,
                 _ => {}
             }
