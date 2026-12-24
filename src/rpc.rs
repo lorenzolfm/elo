@@ -72,8 +72,6 @@ const _: () = assert!(BATCH_RESPONSE_END.len() < BATCH_RESPONSE_BYTES_MAX);
 
 const PEERS_COUNT_MAX: usize = 128;
 
-const VERSION_PART_DIGITS_MAX: usize = 9;
-
 const RPC_INVALID_REQUEST: i64 = -32600;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
 const RPC_INTERNAL_ERROR: i64 = -32603;
@@ -87,23 +85,6 @@ const RPC_VERIFY_ERROR: i64 = -25;
 
 const STOP_RESULT: &str = "elo stopping";
 
-const fn parse_version_part(text: &str) -> u64 {
-    const _: () = assert!(size_of::<u8>() <= size_of::<u64>());
-    let bytes = text.as_bytes();
-    assert!(!bytes.is_empty());
-    assert!(bytes.len() <= VERSION_PART_DIGITS_MAX);
-    let mut value: u64 = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        let digit = bytes[index];
-        assert!(digit >= b'0');
-        assert!(digit <= b'9');
-        value = value * 10 + (digit - b'0') as u64;
-        index += 1;
-    }
-    value
-}
-
 const fn client_version(major: u64, minor: u64, patch: u64) -> u64 {
     assert!(minor < 100);
     assert!(patch < 100);
@@ -111,11 +92,7 @@ const fn client_version(major: u64, minor: u64, patch: u64) -> u64 {
     major * 10_000 + minor * 100 + patch
 }
 
-const CLIENT_VERSION: u64 = client_version(
-    parse_version_part(env!("CARGO_PKG_VERSION_MAJOR")),
-    parse_version_part(env!("CARGO_PKG_VERSION_MINOR")),
-    parse_version_part(env!("CARGO_PKG_VERSION_PATCH")),
-);
+const CLIENT_VERSION: u64 = client_version(23, 0, 0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HelpCategory {
@@ -7126,7 +7103,7 @@ mod tests {
 
         let net_0 = call(r#"{"jsonrpc":"2.0","id":4,"method":"getnetworkinfo","params":[]}"#);
         let net_obj = field(&net_0, "result");
-        assert_eq!(field(net_obj, "version").as_i64(), Some(100));
+        assert_eq!(field(net_obj, "version").as_i64(), Some(230_000));
         assert_eq!(field(net_obj, "subversion").as_str(), Some("/elo:0.1.0/"));
         assert_eq!(field(net_obj, "protocolversion").as_i64(), Some(70016));
         assert_eq!(
@@ -7426,14 +7403,11 @@ mod tests {
     }
 
     #[test]
-    fn helpers_classify_networks_sanitize_subver_and_parse_versions() {
-        assert_eq!(super::parse_version_part("0"), 0);
-        assert_eq!(super::parse_version_part("7"), 7);
-        assert_eq!(super::parse_version_part("31"), 31);
-        assert_eq!(super::parse_version_part("205"), 205);
+    fn helpers_classify_networks_sanitize_subver_and_encode_versions() {
         assert_eq!(super::client_version(31, 1, 2), 310_102);
+        assert_eq!(super::client_version(23, 0, 0), 230_000);
         assert_eq!(super::client_version(0, 1, 0), 100);
-        assert_eq!(super::CLIENT_VERSION, 100);
+        assert_eq!(super::CLIENT_VERSION, 230_000);
 
         let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
         let version = crate::protocol::Version {

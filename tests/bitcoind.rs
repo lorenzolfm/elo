@@ -3766,7 +3766,7 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
             "getnetworkinfo {key}"
         );
     }
-    assert_eq!(raw_field(&elo_net, "version"), "100");
+    assert_eq!(raw_field(&elo_net, "version"), "230000");
     assert_eq!(raw_field(&elo_net, "connections_in"), "0");
     assert_eq!(raw_field(&elo_net, "connections_out"), "1");
     assert_eq!(raw_field(&elo_net, "localrelay"), "true");
