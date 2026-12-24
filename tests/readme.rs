@@ -541,6 +541,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-blockfilterindex",
     "--no-txindex",
     "--no-rest",
+    "--no-rpc-whitelist-default",
     "--no-v1",
     "--embedded-asmap",
 ];

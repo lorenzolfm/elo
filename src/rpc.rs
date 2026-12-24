@@ -11,7 +11,11 @@ mod mempool;
 mod peer_control;
 mod utxo;
 
-pub use auth::{AuthConfig, RPC_AUTH_FORMAT, RPC_AUTH_MAX, RpcAuth};
+pub use auth::{
+    AuthConfig, RPC_ALLOWIP_FORMAT, RPC_ALLOWIP_MAX, RPC_AUTH_FORMAT, RPC_AUTH_MAX,
+    RPC_WHITELIST_FORMAT, RPC_WHITELIST_MAX, RpcAllowIp, RpcAllowList, RpcAuth, RpcWhitelist,
+    RpcWhitelistEntry, RpcWhitelistParseError,
+};
 
 const COOKIE_USER: &str = "__cookie__";
 
@@ -442,6 +446,18 @@ impl RpcMethod {
             let method = RpcMethod::ALL[index];
             if str_eq(method.help().name, name) {
                 return Some(method);
+            }
+            index += 1;
+        }
+        None
+    }
+
+    const fn bit_for_name(name: &str) -> Option<u64> {
+        const _: () = assert!(RpcMethod::ALL.len() <= u64::BITS as usize);
+        let mut index = 0;
+        while index < RpcMethod::ALL.len() {
+            if str_eq(RpcMethod::ALL[index].help().name, name) {
+                return Some(1_u64 << index);
             }
             index += 1;
         }
@@ -1280,16 +1296,16 @@ impl Failure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Route {
+enum Route<'a> {
     Rest,
-    Rpc,
+    Rpc { user: &'a str },
 }
 
-impl Route {
+impl Route<'_> {
     fn body_length_max(self) -> usize {
         match self {
             Route::Rest => BODY_LENGTH_MAX,
-            Route::Rpc => BLOCK_BODY_LENGTH_MAX,
+            Route::Rpc { .. } => BLOCK_BODY_LENGTH_MAX,
         }
     }
 }
@@ -1297,6 +1313,8 @@ impl Route {
 pub struct Server {
     chain: crate::chain::ChainHandle,
     credentials: auth::Credentials,
+    allow_list: auth::RpcAllowList,
+    whitelist: auth::RpcWhitelist,
     started: std::time::Instant,
     peers: Box<dyn Fn() -> Vec<PeerInfo>>,
     stale_tip: Box<dyn Fn() -> bool>,
@@ -1320,6 +1338,8 @@ impl std::fmt::Debug for Server {
                 &self.credentials.cookie.as_ref().map(|cookie| &cookie.path),
             )
             .field("users", &self.credentials.users)
+            .field("allow_list", &self.allow_list)
+            .field("whitelist", &self.whitelist)
             .field("proxy", &self.proxy)
             .field("indexes", &self.indexes)
             .field("stop", &self.is_stopping())
@@ -1357,6 +1377,8 @@ impl Server {
         Ok(Server {
             chain,
             credentials,
+            allow_list: auth::RpcAllowList::default(),
+            whitelist: auth::RpcWhitelist::default(),
             started,
             peers: Box::new(peers),
             stale_tip: Box::new(stale_tip),
@@ -1400,6 +1422,18 @@ impl Server {
     #[must_use]
     pub fn with_indexes(mut self, indexes: crate::index::IndexConfig) -> Self {
         self.indexes = indexes;
+        self
+    }
+
+    #[must_use]
+    pub fn with_allow_list(mut self, allow_list: RpcAllowList) -> Self {
+        self.allow_list = allow_list;
+        self
+    }
+
+    #[must_use]
+    pub fn with_whitelist(mut self, whitelist: RpcWhitelist) -> Self {
+        self.whitelist = whitelist;
         self
     }
 
@@ -1481,6 +1515,7 @@ impl Server {
         crate::http::serve_until_async(
             listener,
             config,
+            |peer| self.allow_list.allows(peer.ip()),
             |head| self.check_head(head),
             async |request| self.answer(request).await,
             |failure| failed(Failure::of(failure)),
@@ -1496,7 +1531,10 @@ impl Server {
         }
     }
 
-    fn route(&self, head: crate::http::RequestHead<'_>) -> Result<Route, crate::http::Response> {
+    fn route(
+        &self,
+        head: crate::http::RequestHead<'_>,
+    ) -> Result<Route<'_>, crate::http::Response> {
         if self.rest && head.target.starts_with(crate::rest::PREFIX) {
             if head.method != "GET" {
                 return Err(crate::http::Response::MethodNotAllowed { allow: "GET" });
@@ -1509,27 +1547,21 @@ impl Server {
         if head.method != "POST" {
             return Err(crate::http::Response::MethodNotAllowed { allow: "POST" });
         }
-        if !self.authorized(head.authorization) {
+        let Some(user) = self.authorized(head.authorization) else {
             return Err(crate::http::Response::Unauthorized {
                 authenticate: WWW_AUTHENTICATE,
             });
-        }
-        Ok(Route::Rpc)
+        };
+        Ok(Route::Rpc { user })
     }
 
-    fn authorized(&self, header: Option<&str>) -> bool {
-        let Some(header) = header else {
-            return false;
-        };
-        let Some((scheme, encoded)) = header.split_once(' ') else {
-            return false;
-        };
+    fn authorized(&self, header: Option<&str>) -> Option<&str> {
+        let header = header?;
+        let (scheme, encoded) = header.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case("Basic") {
-            return false;
+            return None;
         }
-        let Some(decoded) = decode_base64(encoded.trim_matches([' ', '\t'])) else {
-            return false;
-        };
+        let decoded = decode_base64(encoded.trim_matches([' ', '\t']))?;
         self.credentials.accept(&decoded)
     }
 
@@ -1548,12 +1580,12 @@ impl Server {
             )
             .await
             .into(),
-            Ok(Route::Rpc) => self.answer_rpc(request.body).await,
+            Ok(Route::Rpc { user }) => self.answer_rpc(request.body, user).await,
             Err(response) => response.into(),
         }
     }
 
-    async fn answer_rpc(&self, body: &[u8]) -> crate::http::Answer<'_> {
+    async fn answer_rpc(&self, body: &[u8], user: &str) -> crate::http::Answer<'_> {
         let Ok(mut value) = crate::json::parse(body) else {
             return legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Parse error"),
@@ -1568,10 +1600,10 @@ impl Server {
 
         match &mut value {
             crate::json::Value::Object(entries) => {
-                self.handle_singleton(std::mem::take(entries)).await
+                self.handle_singleton(std::mem::take(entries), user).await
             }
             crate::json::Value::Array(items) => {
-                self.handle_batch(std::mem::take(items)).await.into()
+                self.handle_batch(std::mem::take(items), user).await.into()
             }
             _ => legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
@@ -1584,6 +1616,7 @@ impl Server {
     async fn handle_singleton(
         &self,
         entries: Vec<(String, crate::json::Value)>,
+        user: &str,
     ) -> crate::http::Answer<'_> {
         let request = match parse_rpc_request(entries) {
             Ok(request) => request,
@@ -1598,6 +1631,9 @@ impl Server {
                 .into();
             }
         };
+        if !self.whitelist.allows(user, &request.method) {
+            return crate::http::Response::Forbidden.into();
+        }
         match RpcMethod::parse(&request.method) {
             Some(RpcMethod::Wait(method)) => {
                 return self
@@ -1775,14 +1811,29 @@ impl Server {
         BestBlock::of(self.chain.snapshot())
     }
 
-    async fn handle_batch(&self, items: Vec<crate::json::Value>) -> crate::http::Response {
-        self.handle_batch_with_limit(items, BATCH_RESPONSE_BYTES_MAX)
+    async fn handle_batch(
+        &self,
+        items: Vec<crate::json::Value>,
+        user: &str,
+    ) -> crate::http::Response {
+        self.handle_batch_for_user(items, user, BATCH_RESPONSE_BYTES_MAX)
             .await
     }
 
+    #[cfg(test)]
     async fn handle_batch_with_limit(
         &self,
         items: Vec<crate::json::Value>,
+        response_bytes_max: usize,
+    ) -> crate::http::Response {
+        self.handle_batch_for_user(items, COOKIE_USER, response_bytes_max)
+            .await
+    }
+
+    async fn handle_batch_for_user(
+        &self,
+        items: Vec<crate::json::Value>,
+        user: &str,
         response_bytes_max: usize,
     ) -> crate::http::Response {
         if items.len() > BATCH_REQUESTS_MAX {
@@ -1791,8 +1842,15 @@ impl Server {
                 crate::json::Value::Null,
             );
         }
+        let parsed: Vec<Result<RpcRequest, crate::json::Value>> =
+            items.into_iter().map(parse_batch_item).collect();
+        if parsed.iter().any(
+            |item| matches!(item, Ok(request) if !self.whitelist.allows(user, &request.method)),
+        ) {
+            return crate::http::Response::Forbidden;
+        }
         let stop = std::cell::Cell::new(false);
-        let Ok(batch) = self.collect_batch(items, response_bytes_max, &stop).await else {
+        let Ok(batch) = self.collect_batch(parsed, response_bytes_max, &stop).await else {
             return legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
                 crate::json::Value::Null,
@@ -1864,7 +1922,7 @@ impl Server {
 
     async fn collect_batch(
         &self,
-        items: Vec<crate::json::Value>,
+        items: Vec<Result<RpcRequest, crate::json::Value>>,
         response_bytes_max: usize,
         stop: &std::cell::Cell<bool>,
     ) -> Result<BatchOutput, ResponseTooLarge> {
@@ -1896,7 +1954,7 @@ impl Server {
                     let item_bytes_max = used_bytes
                         .checked_add(1 + BATCH_RESPONSE_END.len())
                         .and_then(|overhead| response_bytes_max.checked_sub(overhead));
-                    *slot = match parse_batch_item(item) {
+                    *slot = match item {
                         Ok(request) => BatchSlot::Running(Box::pin(self.execute_batch_request(
                             request,
                             stop,
@@ -4741,6 +4799,8 @@ pub(crate) mod fuzz {
                 peer_controller: None,
                 standalone: true,
                 rest: true,
+                allow_list: super::RpcAllowList::default(),
+                whitelist: super::RpcWhitelist::default(),
             };
             let auth = format!("Basic {}", encode_base64(FUZZ_CREDENTIALS.as_bytes()));
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -4878,6 +4938,14 @@ pub(crate) mod fuzz {
             assert!(text.eq_ignore_ascii_case(&canonical));
             assert_eq!(super::RpcAuth::parse(&canonical), Some(auth));
         }
+        if let Some(allowip) = super::RpcAllowIp::parse(text) {
+            let canonical = allowip.to_string();
+            assert_eq!(super::RpcAllowIp::parse(&canonical), Some(allowip));
+        }
+        if let Ok(entry) = super::RpcWhitelistEntry::parse(text) {
+            let canonical = entry.to_text();
+            assert_eq!(super::RpcWhitelistEntry::parse(&canonical), Ok(entry));
+        }
         if let Some(decoded) = super::decode_base64(text) {
             assert!(text.len().is_multiple_of(4));
             assert!(decoded.len() <= (text.len() / 4) * 3);
@@ -4976,10 +5044,13 @@ pub(crate) mod fuzz {
 
         SERVER.with(|(_owner, server, auth, runtime)| {
             server.stop.send_replace(false);
-            assert!(server.authorized(Some(auth.as_str())));
-            assert!(!server.authorized(None));
+            assert_eq!(
+                server.authorized(Some(auth.as_str())),
+                Some(super::COOKIE_USER)
+            );
+            assert!(server.authorized(None).is_none());
             if let Ok(text) = std::str::from_utf8(data)
-                && server.authorized(Some(text))
+                && server.authorized(Some(text)).is_some()
             {
                 let (scheme, encoded) = text
                     .split_once(' ')
@@ -5169,7 +5240,7 @@ mod tests {
         server: &super::Server,
         entries: Vec<(String, crate::json::Value)>,
     ) -> crate::http::Response {
-        reply(server.handle_singleton(entries).await)
+        reply(server.handle_singleton(entries, super::COOKIE_USER).await)
     }
 
     fn block_on_answer(
@@ -11394,11 +11465,16 @@ mod tests {
         rt.block_on(async {
             let stop = std::cell::Cell::new(false);
             gated.arm(false);
-            let mut request = Box::pin(server.collect_batch(
-                std::mem::take(items),
-                super::BATCH_RESPONSE_BYTES_MAX,
-                &stop,
-            ));
+            let mut request = Box::pin(
+                server.collect_batch(
+                    std::mem::take(items)
+                        .into_iter()
+                        .map(super::parse_batch_item)
+                        .collect(),
+                    super::BATCH_RESPONSE_BYTES_MAX,
+                    &stop,
+                ),
+            );
             let waiter = gated.clone();
             let mut reads = tokio::task::spawn_blocking(move || waiter.wait_in_flight(2));
             std::future::poll_fn(|context| {

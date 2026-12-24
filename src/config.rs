@@ -221,6 +221,9 @@ pub struct Section {
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
     pub rpc_cookie: Option<Spanned<String>>,
     pub rpc_auth: Option<Spanned<Vec<crate::rpc::RpcAuth>>>,
+    pub rpc_allowip: Option<Spanned<Vec<crate::rpc::RpcAllowIp>>>,
+    pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
+    pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
@@ -327,6 +330,14 @@ pub enum ConfigErrorKind {
     InvalidRpcAuth,
     TooManyRpcAuth,
     RpcAuthRequiresRpc,
+    InvalidRpcAllowIp(String),
+    TooManyRpcAllowIp,
+    RpcAllowIpRequiresRpc,
+    InvalidRpcWhitelist,
+    UnknownRpcWhitelistMethod(String),
+    TooManyRpcWhitelist,
+    RpcWhitelistRequiresRpc,
+    RpcWhitelistDefaultRequiresRpc,
     RestRequiresRpc,
     CookieOverwritesConfig(&'static str),
     SignetOnly(&'static str),
@@ -461,6 +472,39 @@ impl std::fmt::Display for ConfigError {
                 crate::rpc::RPC_AUTH_MAX
             ),
             ConfigErrorKind::RpcAuthRequiresRpc => write!(f, "'rpc-auth' requires 'rpc'"),
+            ConfigErrorKind::InvalidRpcAllowIp(value) => write!(
+                f,
+                "invalid entry '{}' for 'rpc-allowip' (expected {})",
+                value.escape_debug(),
+                crate::rpc::RPC_ALLOWIP_FORMAT
+            ),
+            ConfigErrorKind::TooManyRpcAllowIp => write!(
+                f,
+                "expected at most {} entries for 'rpc-allowip'",
+                crate::rpc::RPC_ALLOWIP_MAX
+            ),
+            ConfigErrorKind::RpcAllowIpRequiresRpc => write!(f, "'rpc-allowip' requires 'rpc'"),
+            ConfigErrorKind::InvalidRpcWhitelist => write!(
+                f,
+                "invalid entry for 'rpc-whitelist' (expected {})",
+                crate::rpc::RPC_WHITELIST_FORMAT
+            ),
+            ConfigErrorKind::UnknownRpcWhitelistMethod(method) => write!(
+                f,
+                "unknown RPC method '{}' for 'rpc-whitelist'",
+                method.escape_debug()
+            ),
+            ConfigErrorKind::TooManyRpcWhitelist => write!(
+                f,
+                "expected at most {} entries for 'rpc-whitelist'",
+                crate::rpc::RPC_WHITELIST_MAX
+            ),
+            ConfigErrorKind::RpcWhitelistRequiresRpc => {
+                write!(f, "'rpc-whitelist' requires 'rpc'")
+            }
+            ConfigErrorKind::RpcWhitelistDefaultRequiresRpc => {
+                write!(f, "'rpc-whitelist-default' requires 'rpc'")
+            }
             ConfigErrorKind::RestRequiresRpc => write!(f, "'rest' requires 'rpc'"),
             ConfigErrorKind::SignetOnly(key) => write!(f, "'{key}' applies only to signet"),
             ConfigErrorKind::InvalidSignetChallenge(error) => {
@@ -570,6 +614,8 @@ enum TomlValue {
     OnlyNet(crate::net::AllowedNetworks),
     SeedNodes(Vec<crate::net::SeedNode>),
     RpcAuth(Vec<crate::rpc::RpcAuth>),
+    RpcAllowIp(Vec<crate::rpc::RpcAllowIp>),
+    RpcWhitelist(Vec<crate::rpc::RpcWhitelistEntry>),
 }
 
 impl Config {
@@ -682,6 +728,41 @@ impl Config {
                     })
                     .map_err(|(err_line, kind)| error(path, err_line, kind))?;
                     TomlValue::RpcAuth(users)
+                } else if key == "rpc-allowip" {
+                    let mut subnets = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if subnets.len() == crate::rpc::RPC_ALLOWIP_MAX {
+                            return Err(ConfigErrorKind::TooManyRpcAllowIp);
+                        }
+                        let subnet = crate::rpc::RpcAllowIp::parse(&item)
+                            .ok_or(ConfigErrorKind::InvalidRpcAllowIp(item))?;
+                        subnets.push(subnet);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::RpcAllowIp(subnets)
+                } else if key == "rpc-whitelist" {
+                    let mut entries = Vec::new();
+                    parse_string_array(after_open, line_number, &mut lines, |item, _| {
+                        if entries.len() == crate::rpc::RPC_WHITELIST_MAX {
+                            return Err(ConfigErrorKind::TooManyRpcWhitelist);
+                        }
+                        let entry =
+                            crate::rpc::RpcWhitelistEntry::parse(&item).map_err(
+                                |err| match err {
+                                    crate::rpc::RpcWhitelistParseError::Format => {
+                                        ConfigErrorKind::InvalidRpcWhitelist
+                                    }
+                                    crate::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
+                                        ConfigErrorKind::UnknownRpcWhitelistMethod(method)
+                                    }
+                                },
+                            )?;
+                        entries.push(entry);
+                        Ok(())
+                    })
+                    .map_err(|(err_line, kind)| error(path, err_line, kind))?;
+                    TomlValue::RpcWhitelist(entries)
                 } else {
                     let peer_key = match key {
                         "peer" => Some("peer"),
@@ -765,6 +846,17 @@ impl Config {
                 .rpc_auth
                 .clone()
                 .or_else(|| self.global.rpc_auth.clone()),
+            rpc_allowip: specific
+                .rpc_allowip
+                .clone()
+                .or_else(|| self.global.rpc_allowip.clone()),
+            rpc_whitelist: specific
+                .rpc_whitelist
+                .clone()
+                .or_else(|| self.global.rpc_whitelist.clone()),
+            rpc_whitelist_default: specific
+                .rpc_whitelist_default
+                .or(self.global.rpc_whitelist_default),
             rest: specific.rest.or(self.global.rest),
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
@@ -1002,7 +1094,9 @@ fn expect_string_or_integer(
         | TomlValue::Peers(_)
         | TomlValue::OnlyNet(_)
         | TomlValue::SeedNodes(_)
-        | TomlValue::RpcAuth(_) => Err(ConfigErrorKind::InvalidType {
+        | TomlValue::RpcAuth(_)
+        | TomlValue::RpcAllowIp(_)
+        | TomlValue::RpcWhitelist(_) => Err(ConfigErrorKind::InvalidType {
             key,
             expected: "string or integer",
         }),
@@ -1080,6 +1174,28 @@ fn expect_rpc_auth(value: TomlValue) -> Result<Vec<crate::rpc::RpcAuth>, ConfigE
         TomlValue::RpcAuth(users) if !users.is_empty() => Ok(users),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-auth",
+            expected: "non-empty array of strings",
+        }),
+    }
+}
+
+fn expect_rpc_allowip(value: TomlValue) -> Result<Vec<crate::rpc::RpcAllowIp>, ConfigErrorKind> {
+    match value {
+        TomlValue::RpcAllowIp(subnets) if !subnets.is_empty() => Ok(subnets),
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "rpc-allowip",
+            expected: "non-empty array of strings",
+        }),
+    }
+}
+
+fn expect_rpc_whitelist(
+    value: TomlValue,
+) -> Result<Vec<crate::rpc::RpcWhitelistEntry>, ConfigErrorKind> {
+    match value {
+        TomlValue::RpcWhitelist(entries) if !entries.is_empty() => Ok(entries),
+        _ => Err(ConfigErrorKind::InvalidType {
+            key: "rpc-whitelist",
             expected: "non-empty array of strings",
         }),
     }
@@ -1251,6 +1367,23 @@ fn apply_key(
             let users = expect_rpc_auth(value)?;
             set_once(&mut section.rpc_auth, "rpc-auth", users, line)
         }
+        "rpc-allowip" => {
+            let subnets = expect_rpc_allowip(value)?;
+            set_once(&mut section.rpc_allowip, "rpc-allowip", subnets, line)
+        }
+        "rpc-whitelist" => {
+            let entries = expect_rpc_whitelist(value)?;
+            set_once(&mut section.rpc_whitelist, "rpc-whitelist", entries, line)
+        }
+        "rpc-whitelist-default" => {
+            let flag = expect_bool("rpc-whitelist-default", value)?;
+            set_once(
+                &mut section.rpc_whitelist_default,
+                "rpc-whitelist-default",
+                flag,
+                line,
+            )
+        }
         "rest" => {
             let flag = expect_bool("rest", value)?;
             set_once(&mut section.rest, "rest", flag, line)
@@ -1367,6 +1500,9 @@ pub(crate) mod fuzz {
             rpc,
             rpc_cookie,
             rpc_auth,
+            rpc_allowip,
+            rpc_whitelist,
+            rpc_whitelist_default,
             rest,
             v1,
             script_threads,
@@ -1410,6 +1546,19 @@ pub(crate) mod fuzz {
             assert!(rpc_auth.line.get() <= line_count);
             assert!(!rpc_auth.value.is_empty());
             assert!(rpc_auth.value.len() <= crate::rpc::RPC_AUTH_MAX);
+        }
+        if let Some(rpc_allowip) = rpc_allowip {
+            assert!(rpc_allowip.line.get() <= line_count);
+            assert!(!rpc_allowip.value.is_empty());
+            assert!(rpc_allowip.value.len() <= crate::rpc::RPC_ALLOWIP_MAX);
+        }
+        if let Some(rpc_whitelist) = rpc_whitelist {
+            assert!(rpc_whitelist.line.get() <= line_count);
+            assert!(!rpc_whitelist.value.is_empty());
+            assert!(rpc_whitelist.value.len() <= crate::rpc::RPC_WHITELIST_MAX);
+        }
+        if let Some(rpc_whitelist_default) = rpc_whitelist_default {
+            assert!(rpc_whitelist_default.line.get() <= line_count);
         }
         if let Some(rest) = rest {
             assert!(rest.line.get() <= line_count);
@@ -1668,6 +1817,9 @@ pub(crate) mod fuzz {
             rpc,
             rpc_cookie,
             rpc_auth,
+            rpc_allowip,
+            rpc_whitelist,
+            rpc_whitelist_default,
             rest,
             v1,
             script_threads,
@@ -1732,6 +1884,33 @@ pub(crate) mod fuzz {
                 push_escaped_string(out, &user.to_text());
             }
             out.push_str("]\n");
+        }
+        if let Some(rpc_allowip) = rpc_allowip {
+            out.push_str("rpc-allowip = [");
+            for (index, subnet) in rpc_allowip.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &subnet.to_string());
+            }
+            out.push_str("]\n");
+        }
+        if let Some(rpc_whitelist) = rpc_whitelist {
+            out.push_str("rpc-whitelist = [");
+            for (index, entry) in rpc_whitelist.value.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                push_escaped_string(out, &entry.to_text());
+            }
+            out.push_str("]\n");
+        }
+        if let Some(rpc_whitelist_default) = *rpc_whitelist_default {
+            out.push_str(if rpc_whitelist_default.value {
+                "rpc-whitelist-default = true\n"
+            } else {
+                "rpc-whitelist-default = false\n"
+            });
         }
         if let Some(rest) = *rest {
             out.push_str(if rest.value {
@@ -3277,6 +3456,141 @@ no-onion = true
             "short.onion",
         ] {
             assert_eq!(super::signet_seed_node(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn rpc_allowip_and_whitelist_parse_override_and_reject_invalid_values() {
+        let config = parse(
+            "\
+rpc = 8332
+rpc-allowip = ['10.0.0.0/24', '2001:db8::/32']
+rpc-whitelist = ['alice:getblockcount,getblockchaininfo']
+rpc-whitelist-default = false
+
+[main]
+rpc-allowip = ['192.168.1.1']
+rpc-whitelist = ['bob:uptime']
+rpc-whitelist-default = true
+",
+        )
+        .unwrap();
+        assert_eq!(
+            config.for_network(Network::Regtest).rpc_allowip,
+            Some(Spanned::new(
+                vec![
+                    crate::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
+                    crate::rpc::RpcAllowIp::parse("2001:db8::/32").unwrap(),
+                ],
+                2
+            ))
+        );
+        assert_eq!(
+            config.for_network(Network::Mainnet).rpc_allowip,
+            Some(Spanned::new(
+                vec![crate::rpc::RpcAllowIp::parse("192.168.1.1").unwrap()],
+                7
+            ))
+        );
+        assert_eq!(
+            config.for_network(Network::Regtest).rpc_whitelist,
+            Some(Spanned::new(
+                vec![
+                    crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount,getblockchaininfo")
+                        .unwrap()
+                ],
+                3
+            ))
+        );
+        assert_eq!(
+            config.for_network(Network::Mainnet).rpc_whitelist,
+            Some(Spanned::new(
+                vec![crate::rpc::RpcWhitelistEntry::parse("bob:uptime").unwrap()],
+                8
+            ))
+        );
+        assert_eq!(
+            config.for_network(Network::Regtest).rpc_whitelist_default,
+            Some(Spanned::new(false, 4))
+        );
+        assert_eq!(
+            config.for_network(Network::Mainnet).rpc_whitelist_default,
+            Some(Spanned::new(true, 9))
+        );
+
+        let too_many_allowip = format!(
+            "rpc-allowip = [{}]",
+            std::iter::repeat_n("'10.0.0.1'", crate::rpc::RPC_ALLOWIP_MAX + 1)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let too_many_whitelist = format!(
+            "rpc-whitelist = [{}]",
+            std::iter::repeat_n("'alice:getblockcount'", crate::rpc::RPC_WHITELIST_MAX + 1)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        for (text, line, kind) in [
+            (
+                String::from("rpc-allowip = []"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc-allowip",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                String::from("rpc-allowip = '10.0.0.0/24'"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc-allowip",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                String::from("rpc-allowip = ['10.0.0.0/33']"),
+                1,
+                ConfigErrorKind::InvalidRpcAllowIp(String::from("10.0.0.0/33")),
+            ),
+            (too_many_allowip, 1, ConfigErrorKind::TooManyRpcAllowIp),
+            (
+                String::from("rpc-whitelist = []"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc-whitelist",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                String::from("rpc-whitelist = 'alice:getblockcount'"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc-whitelist",
+                    expected: "non-empty array of strings",
+                },
+            ),
+            (
+                String::from("rpc-whitelist = ['alice']"),
+                1,
+                ConfigErrorKind::InvalidRpcWhitelist,
+            ),
+            (
+                String::from("rpc-whitelist = ['alice:notamethod']"),
+                1,
+                ConfigErrorKind::UnknownRpcWhitelistMethod(String::from("notamethod")),
+            ),
+            (too_many_whitelist, 1, ConfigErrorKind::TooManyRpcWhitelist),
+            (
+                String::from("rpc-whitelist-default = 'yes'"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "rpc-whitelist-default",
+                    expected: "boolean",
+                },
+            ),
+        ] {
+            let err = parse(&text).unwrap_err();
+            assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
         }
     }
 }

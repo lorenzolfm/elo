@@ -126,7 +126,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -155,6 +155,14 @@ existing directory permissions unchanged.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
 is also set.
+`--rpc-allowip <ip|cidr>` allows RPC and REST connections from the given IPv4/IPv6 address,
+CIDR prefix, or netmask (repeatable up to 64 times; requires `--rpc`). By default only
+loopback (`127.0.0.1/8` and `::1/128`) is allowed; disallowed peers receive HTTP `403`.
+`--rpc-whitelist <user>:<methods>` restricts an RPC user (or `__cookie__`) to a
+comma-separated list of known RPC methods (repeatable up to 64 times; requires `--rpc`).
+`--no-rpc-whitelist-default` denies all RPC methods to users without a whitelist rule,
+while `--rpc-whitelist-default` restores the default of allowing all methods (overrides
+configuration; both require `--rpc`).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
 elo verifies every script of every block. `--v1` forces the
@@ -279,9 +287,9 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 23 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 26 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`,
+`rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`,
 `onion`, `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
@@ -335,6 +343,12 @@ an error. CLI `--signetseednode` replaces the entire configured list.
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
 configured list. An error message about an entry does not show the entry, because it can
 hold a password by mistake.
+
+`rpc-allowip` takes a non-empty array of up to 64 IP/CIDR/netmask entries in the format of
+`--rpc-allowip`. `rpc-whitelist` takes a non-empty array of up to 64 `<user>:<methods>`
+entries in the format of `--rpc-whitelist`. `rpc-whitelist-default` takes a boolean
+(default `true`). For both `rpc-allowip` and `rpc-whitelist`, the active network's list
+replaces the global list, and the CLI flag replaces the entire configured list.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -583,7 +597,10 @@ bitcoin-cli -rpcport=8332 -rpcuser=alice -stdinrpcpass getblockcount
 ```
 
 With `--rpc-auth`, elo does not write the default cookie file. To accept the cookie too, add
-`--rpc-cookie <path>`. Every user can call every method.
+`--rpc-cookie <path>`. By default every user can call every method; use `--rpc-whitelist`
+and `--no-rpc-whitelist-default` to restrict methods per user (disallowed calls return HTTP
+`403 Forbidden`), and use `--rpc-allowip` to allow non-loopback client subnets (disallowed
+peers receive HTTP `403 Forbidden` on both `POST /` and `GET /rest/`).
 
 ### Requests
 

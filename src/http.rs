@@ -134,6 +134,7 @@ pub(crate) enum Response {
     Unauthorized {
         authenticate: &'static str,
     },
+    Forbidden,
     NotFound,
     MethodNotAllowed {
         allow: &'static str,
@@ -352,6 +353,7 @@ pub(crate) async fn serve_until<E>(
     serve_until_async(
         listener,
         config,
+        |_| true,
         |_| HeadDecision::ReadBody(config.body_length_max),
         async |request| Answer::Reply(answer(request)),
         failed,
@@ -440,9 +442,8 @@ fn poll_refusal<R: Future>(
     }
 }
 
-async fn refuse(mut stream: tokio::net::TcpStream) {
+async fn refuse(mut stream: tokio::net::TcpStream, response: Response) {
     let refusal = async {
-        let response = Response::ServiceUnavailable;
         write_response(&mut stream, &response, Connection::Close).await?;
         read_until_closed(&mut stream, REFUSAL_READS_MAX).await
     };
@@ -452,6 +453,7 @@ async fn refuse(mut stream: tokio::net::TcpStream) {
 pub(crate) async fn serve_until_async<'a, E>(
     listener: tokio::net::TcpListener,
     config: Config,
+    peer_allowed: impl Fn(std::net::SocketAddr) -> bool,
     check_head: impl Fn(RequestHead<'_>) -> HeadDecision,
     answer: impl AsyncFn(Request<'_>) -> Answer<'a>,
     failed: impl Fn(Failure) -> Result<(), E>,
@@ -497,7 +499,14 @@ pub(crate) async fn serve_until_async<'a, E>(
                     break;
                 };
                 match listener.poll_accept(context) {
-                    std::task::Poll::Ready(Ok((mut stream, _))) => {
+                    std::task::Poll::Ready(Ok((mut stream, peer))) => {
+                        if !peer_allowed(peer) {
+                            if let Some(slot) = refusals.iter_mut().find(|slot| slot.is_none()) {
+                                *slot = Some(Box::pin(refuse(stream, Response::Forbidden)));
+                                poll_refusal(slot, context);
+                            }
+                            continue;
+                        }
                         let slot_index = match admission {
                             Admission::Free { slot_index } | Admission::Reclaim { slot_index } => {
                                 slot_index
@@ -513,7 +522,8 @@ pub(crate) async fn serve_until_async<'a, E>(
                                     return std::task::Poll::Ready(Err(error));
                                 }
                                 let slot = &mut refusals[refusal_index];
-                                *slot = Some(Box::pin(refuse(stream)));
+                                *slot =
+                                    Some(Box::pin(refuse(stream, Response::ServiceUnavailable)));
                                 poll_refusal(slot, context);
                                 continue;
                             }
@@ -1185,6 +1195,11 @@ impl Response {
                     b"".as_slice(),
                 )
             }
+            Response::Forbidden => (
+                "403 Forbidden",
+                String::from("Content-Type: text/plain\r\n"),
+                b"forbidden\n".as_slice(),
+            ),
             Response::NotFound => ("404 Not Found", String::new(), b"".as_slice()),
             Response::MethodNotAllowed { allow } => {
                 assert!(!allow.contains(['\r', '\n']), "{allow:?}");
@@ -2933,6 +2948,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
+                |_| true,
                 |_| super::HeadDecision::ReadBody(0),
                 async |request| match request.target {
                     "/wait" => {
@@ -3029,6 +3045,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
+                |_| true,
                 |_| super::HeadDecision::ReadBody(config.body_length_max),
                 async |request| {
                     tokio::task::yield_now().await;
@@ -3262,6 +3279,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
+                |_| true,
                 |head| {
                     if head.target != "/" {
                         super::HeadDecision::Respond(super::Response::NotFound)
@@ -3389,6 +3407,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
+                |_| true,
                 |_| super::HeadDecision::Respond(super::Response::NotFound),
                 async |_| unreachable!("the head guard refuses each request"),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
@@ -3407,6 +3426,45 @@ mod tests {
                     assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
                     open.push(stream);
                 }
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn a_disallowed_peer_receives_403_without_reaching_the_handler() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = default_config();
+            let serve = super::serve_until_async(
+                listener,
+                config,
+                |peer| !peer.ip().is_loopback(),
+                |_| unreachable!("disallowed peers never reach check_head"),
+                async |_| unreachable!("disallowed peers never reach answer"),
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || false,
+            );
+            let check = async {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stream
+                    .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                stream.shutdown().await.unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).await.unwrap();
+                assert!(
+                    reply.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+                    "unexpected reply: {reply}"
+                );
             };
             let mut serve = std::pin::pin!(serve);
             let mut check = std::pin::pin!(check);
