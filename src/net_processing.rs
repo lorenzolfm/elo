@@ -3699,6 +3699,18 @@ fn receive_on_genesis(
     }
 }
 
+fn headers_on_active_chain(
+    chain: &impl crate::chain::ChainAccess,
+    headers: &[crate::block::BlockHeader],
+) -> bool {
+    headers
+        .last()
+        .is_some_and(|last| chain.contains_header(last.hash()))
+        && headers
+            .windows(2)
+            .all(|pair| pair[1].prev == pair[0].hash())
+}
+
 fn receive_announcement<C: crate::chain::ChainAccess>(
     chain: &mut C,
     work_min: crate::pow::Work,
@@ -3728,6 +3740,7 @@ fn receive_announcement<C: crate::chain::ChainAccess>(
             }
         };
     }
+    let known = !full && headers_on_active_chain(chain, headers.as_slice());
     match chain.prepare_extend(headers, clock) {
         Ok(crate::chain::ChainStep::Done(())) => {
             let next = PostSyncDownload::on_tip(chain, work_min);
@@ -3738,9 +3751,9 @@ fn receive_announcement<C: crate::chain::ChainAccess>(
             commit,
             full,
         }),
-        Err(crate::chain::ExtendError::NotOnTip) => Ok(AnnouncementStep::Ready(Some(
-            PostSyncDownload::on_tip(chain, work_min),
-        ))),
+        Err(crate::chain::ExtendError::NotOnTip) => Ok(AnnouncementStep::Ready(
+            (!known).then(|| PostSyncDownload::on_tip(chain, work_min)),
+        )),
         Err(error) => Err(PeerError::Extend(error)),
     }
 }
@@ -5536,8 +5549,7 @@ pub(crate) mod fuzz {
                     if let Some(first) = headers.first()
                         && first.prev != self.tip()
                     {
-                        self.receive_off_tip(first.prev, &headers)?;
-                        return Ok(ReceivedExpected::NoReply);
+                        return self.receive_off_tip(first.prev, &headers);
                     }
                 }
                 GetHeadersModel::Due => return Err(super::PeerError::UnsolicitedHeaders),
@@ -5616,27 +5628,37 @@ pub(crate) mod fuzz {
             &mut self,
             prev: bitcoin_hashes::sha256d::Hash,
             headers: &[crate::block::BlockHeader],
-        ) -> Result<(), super::PeerError> {
+        ) -> Result<ReceivedExpected, super::PeerError> {
+            let full = headers.len() == HEADERS_FULL_COUNT;
             if let Some((hash, work, _)) = self.branch_tip
                 && hash == prev
             {
                 let hashes = script_hashes(self.network, hash, headers).map_err(extend_error)?;
                 const { assert!(usize::BITS <= 64) };
                 let work = work + hashes.len() as u128 * SCRIPT_HEADER_WORK;
-                let full = headers.len() == HEADERS_FULL_COUNT;
                 if full || work > self.work() {
                     self.branch_tip = None;
                     self.get_headers = GetHeadersModel::Due;
-                    return Ok(());
+                    return Ok(ReceivedExpected::NoReply);
                 }
                 let Some(last) = hashes.last() else {
                     panic!("an announcement off our tip has no header");
                 };
                 self.branch_tip = Some((*last, work, self.height()));
-                return Ok(());
+                return Ok(ReceivedExpected::Synced);
+            }
+            if !full
+                && headers
+                    .last()
+                    .is_some_and(|last| self.chain.contains(&last.hash()))
+                && headers
+                    .windows(2)
+                    .all(|pair| pair[1].prev == pair[0].hash())
+            {
+                return Ok(ReceivedExpected::Synced);
             }
             self.get_headers = GetHeadersModel::Due;
-            Ok(())
+            Ok(ReceivedExpected::NoReply)
         }
 
         fn extend_on_locator(
@@ -7505,12 +7527,7 @@ mod tests {
         let peer = announced(peer, &[branch[0], branch[1], more[0]]);
         let theirs = [&ours[..98], &branch[..], &more[..]].concat();
         assert_eq!(peer.chain.chain().tip(), tip_after(&theirs[..101]));
-        let (peer, get_headers) = synced_batch_then_tick(peer, &more[..1], start);
-        assert_eq!(
-            get_headers,
-            crate::protocol::GetHeaders::new(peer.chain.chain().locator())
-        );
-        let peer = announced(peer, &[]);
+        let peer = announced(peer, &more[..1]);
         let (peer, _) = idle(peer, start);
         let peer = announced(peer, &more[1..]);
         let (peer, _) = idle(peer, start);
@@ -7623,7 +7640,7 @@ mod tests {
             ..headers[0]
         });
         assert_ne!(other.hash(), headers[0].hash());
-        for announced_headers in [&headers[..1], &[other][..], &headers[2..]] {
+        for announced_headers in [&[other][..], &headers[2..]] {
             let mut chain = regtest();
             let peer = announced(pinged(&mut chain, start, 7), &headers[..1]);
             let later = start + std::time::Duration::from_mins(1);
@@ -7634,6 +7651,108 @@ mod tests {
                 panic!("{received:?}");
             };
             assert_eq!(tip, tip_after(&headers));
+        }
+    }
+
+    #[test]
+    fn known_active_chain_announcements_stay_synced_without_getheaders() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let later = start + std::time::Duration::from_mins(1);
+        for batch in [&headers[..1], &headers[..2], &headers[1..3]] {
+            let mut chain = regtest();
+            chain
+                .extend(
+                    crate::fixtures::headers_batch(&headers),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let peer = sent_send_headers(synced(asked(&mut chain, start, 7), &[]), start);
+            assert_eq!(peer.state.best(), None);
+            let peer = announced(peer, batch);
+            assert!(peer.state.is_synced());
+            let last_hash = batch.last().unwrap().hash();
+            let (expected_work, expected_height) = peer
+                .chain
+                .chain()
+                .header_work_and_height(last_hash)
+                .unwrap();
+            assert_eq!(
+                peer.state.best(),
+                Some(super::PeerBest {
+                    work: expected_work,
+                    height: expected_height,
+                })
+            );
+            let (peer, _) = idle(peer, later);
+            assert!(peer.state.is_synced());
+        }
+    }
+
+    #[test]
+    fn back_to_back_known_active_chain_announcements_do_not_error_as_unsolicited() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(2);
+        let mut chain = regtest();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let peer = sent_send_headers(synced(asked(&mut chain, start, 7), &[]), start);
+        let peer = announced(peer, &headers[..1]);
+        let peer = announced(peer, &headers[1..2]);
+        assert!(peer.state.is_synced());
+        assert_eq!(peer.state.best_work(), Some(tip_after(&headers).work()));
+        let (peer, _) = idle(peer, start + std::time::Duration::from_mins(1));
+        assert!(peer.state.is_synced());
+    }
+
+    #[test]
+    fn full_known_active_chain_announcement_still_sends_getheaders() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(crate::protocol::HEADERS_COUNT_MAX);
+        let mut chain = regtest();
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let peer = sent_send_headers(synced(asked(&mut chain, start, 7), &[]), start);
+        let later = start + std::time::Duration::from_mins(1);
+        let (peer, get_headers) = synced_batch_then_tick(peer, &headers, later);
+        assert_eq!(get_headers, get_headers_on(&headers));
+        assert_eq!(peer.chain.chain().tip(), tip_after(&headers));
+    }
+
+    #[test]
+    fn discontinuous_or_extending_announcements_ending_off_tip_still_send_getheaders() {
+        let start = std::time::Instant::now();
+        let headers = crate::fixtures::headers_on_genesis(3);
+        let other = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            time: headers[0].time + 1,
+            ..headers[0]
+        });
+        assert_ne!(other.hash(), headers[0].hash());
+        let later = start + std::time::Duration::from_mins(1);
+        for (tip_headers, announced_headers) in [
+            (&headers[..2], vec![other, headers[1]]),
+            (&headers[..3], vec![headers[0], headers[2]]),
+            (&headers[..1], vec![headers[0], headers[1]]),
+        ] {
+            let mut chain = regtest();
+            chain
+                .extend(
+                    crate::fixtures::headers_batch(tip_headers),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let peer = sent_send_headers(synced(asked(&mut chain, start, 7), &[]), start);
+            let (peer, get_headers) = synced_batch_then_tick(peer, &announced_headers, later);
+            assert_eq!(get_headers, get_headers_on(tip_headers));
+            assert_eq!(peer.chain.chain().tip(), tip_after(tip_headers));
         }
     }
 
