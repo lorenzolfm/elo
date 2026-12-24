@@ -981,9 +981,10 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `policy`, `simulator`, `txgraph` and `utxo`. The seeds of `mempool_accept`
-must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule change that
-breaks the seeds fails on its pull request. Then add a seed for each outcome that is missing.
+`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest` and `utxo`. The seeds of
+`mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
+change that breaks the seeds fails on its pull request. Then add a seed for each outcome that is
+missing.
 
 Each commit on `main` also pushes the targets of the gate to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
