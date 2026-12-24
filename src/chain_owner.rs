@@ -3334,6 +3334,7 @@ mod tests {
                 crate::index::IndexConfig {
                     blockfilterindex: true,
                     txindex: false,
+                    electrumindex: false,
                 },
             );
             let indexed_heights = std::cell::RefCell::new(Vec::new());
@@ -3807,6 +3808,7 @@ mod tests {
             let index_config = crate::index::IndexConfig {
                 blockfilterindex: true,
                 txindex: true,
+                electrumindex: false,
             };
             let (mut runner, initial_heights) =
                 crate::index::IndexRunner::open_handle_with_heights(handle.clone(), index_config)
@@ -4090,6 +4092,7 @@ mod tests {
             let config = crate::index::IndexConfig {
                 blockfilterindex: true,
                 txindex: true,
+                electrumindex: false,
             };
             let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), config)
                 .await
@@ -4669,11 +4672,13 @@ mod tests {
                 let config = crate::index::IndexConfig {
                     blockfilterindex: true,
                     txindex: true,
+                    electrumindex: true,
                 };
                 let heights = |height| crate::chain::ActiveIndexHeights {
                     blockfilter: Some(height),
                     txpos: Some(height),
                     txid: Some(height),
+                    electrum: Some(height),
                 };
                 let mut runner = crate::index::IndexRunner::open_handle(sim.handle.clone(), config)
                     .await

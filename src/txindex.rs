@@ -72,6 +72,8 @@ const TXID_COMPACTION_STEPS_MAX: usize = 8;
 
 pub(crate) const TXID_PREFIX_CANDIDATES_MAX: usize = 4096;
 
+pub(crate) const ELECTRUM_PREFIX_CANDIDATES_MAX: usize = 1_048_576;
+
 const TX_OFFSET_MIN: u32 = (crate::block::BLOCK_HEADER_SIZE + 1) as u32;
 
 const TX_LEN_MIN: u32 = crate::transaction::Transaction::SIZE_MIN as u32;
@@ -123,6 +125,7 @@ const _: () = assert!(TXID_TABLE_KEYS_MAX <= TXID_DATA_KEYS_MAX * TXID_INDEX_CHU
 const _: () = assert!(TXID_LSM_LEVELS >= 2);
 const _: () = assert!(TXID_L0_COMPACTION_TRIGGER_DEFAULT >= 2);
 const _: () = assert!(TXID_COMPACTION_STEPS_MAX >= 1);
+const _: () = assert!(ELECTRUM_PREFIX_CANDIDATES_MAX > TXID_PREFIX_CANDIDATES_MAX);
 
 fn u32_to_usize(value: u32) -> usize {
     usize::try_from(value).expect("u32 fits in usize")
@@ -412,6 +415,14 @@ pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)
     RawBlockFrame::open(raw_block)?.scan(crate::transaction::scan_raw)
 }
 
+pub(crate) fn script_hash(script_pubkey: &[u8]) -> bitcoin_hashes::sha256::Hash {
+    bitcoin_hashes::sha256::Hash::hash(script_pubkey)
+}
+
+pub(crate) fn script_hash_prefix(hash: bitcoin_hashes::sha256::Hash) -> [u8; TXID_PREFIX_BYTES] {
+    read_array::<TXID_PREFIX_BYTES>(&hash.as_byte_array()[..TXID_PREFIX_BYTES])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct TxidKey([u8; TXID_KEY_BYTES]);
 
@@ -426,6 +437,14 @@ impl TxidKey {
     pub(crate) fn from_txid(txid: bitcoin_hashes::sha256d::Hash, tx_num: TxNum) -> TxidKey {
         let prefix = read_array::<TXID_PREFIX_BYTES>(&txid.as_byte_array()[..TXID_PREFIX_BYTES]);
         TxidKey::new(prefix, tx_num)
+    }
+
+    pub(crate) fn from_script_hash(hash: bitcoin_hashes::sha256::Hash, tx_num: TxNum) -> TxidKey {
+        TxidKey::new(script_hash_prefix(hash), tx_num)
+    }
+
+    pub(crate) fn from_script_pubkey(script_pubkey: &[u8], tx_num: TxNum) -> TxidKey {
+        TxidKey::from_script_hash(script_hash(script_pubkey), tx_num)
     }
 
     pub(crate) const fn from_bytes(bytes: [u8; TXID_KEY_BYTES]) -> TxidKey {
@@ -863,7 +882,15 @@ struct RawTxidTableMeta {
     filter_blocks: Vec<crate::grid::BlockPointer>,
 }
 
+#[cfg(any(test, fuzzing))]
 fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorruptReason> {
+    decode_raw_table_meta_with_multiplicity(input, true)
+}
+
+fn decode_raw_table_meta_with_multiplicity(
+    input: &mut &[u8],
+    unique_tx_nums: bool,
+) -> Result<RawTxidTableMeta, TxidCorruptReason> {
     let id = decode_u64(input, TxidCorruptReason::ManifestTruncated)?;
     let root = decode_block_pointer(
         input,
@@ -908,11 +935,13 @@ fn decode_raw_table_meta(input: &mut &[u8]) -> Result<RawTxidTableMeta, TxidCorr
         && u64::from(entry_count_u32) <= max_entries;
     let valid_keys = if entry_count_u32 == 1 {
         min_key == max_key && min_tx_num == max_tx_num && min_tx_num == min_key.tx_num().get()
-    } else {
+    } else if unique_tx_nums {
         min_key < max_key
             && max_tx_num
                 .checked_sub(min_tx_num)
                 .is_some_and(|span| span >= u64::from(entry_count_u32 - 1))
+    } else {
+        min_key < max_key && min_tx_num <= max_tx_num
     };
     let valid_tx_nums = max_tx_num <= TX_NUM_MAX
         && min_key.tx_num().get() >= min_tx_num
@@ -1110,6 +1139,7 @@ fn read_manifest_payload_from_grid<G: GridReader>(
 fn decode_raw_levels(
     input: &mut &[u8],
     next_table_id: u64,
+    unique_tx_nums: bool,
     levels: &mut [Vec<RawTxidTableMeta>; TXID_LSM_LEVELS],
 ) -> Result<(), TxidCorruptReason> {
     let mut seen_ids = std::collections::BTreeSet::new();
@@ -1117,7 +1147,7 @@ fn decode_raw_levels(
         let table_count = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
         let mut prev_max: Option<TxidKey> = None;
         for _ in 0..table_count {
-            let raw = decode_raw_table_meta(input)?;
+            let raw = decode_raw_table_meta_with_multiplicity(input, unique_tx_nums)?;
             if raw.id >= next_table_id || !seen_ids.insert(raw.id) {
                 return Err(TxidCorruptReason::ManifestTableMeta);
             }
@@ -1185,8 +1215,16 @@ fn decode_table_storage(
     }
 }
 
+#[cfg(test)]
 fn load_manifest_from_grid<G: GridReader + Sync>(
     grid: &G,
+) -> Result<(TxidManifest, Vec<crate::grid::BlockPointer>), TxidError> {
+    load_manifest_from_grid_with_multiplicity(grid, true)
+}
+
+fn load_manifest_from_grid_with_multiplicity<G: GridReader + Sync>(
+    grid: &G,
+    unique_tx_nums: bool,
 ) -> Result<(TxidManifest, Vec<crate::grid::BlockPointer>), TxidError> {
     let Some(root) = grid.user_root() else {
         return Ok((TxidManifest::empty(), Vec::new()));
@@ -1208,7 +1246,7 @@ fn load_manifest_from_grid<G: GridReader + Sync>(
     }
     let mut raw_levels: [Vec<RawTxidTableMeta>; TXID_LSM_LEVELS] =
         std::array::from_fn(|_| Vec::new());
-    let decoded = decode_raw_levels(&mut input, next_table_id, &mut raw_levels);
+    let decoded = decode_raw_levels(&mut input, next_table_id, unique_tx_nums, &mut raw_levels);
 
     let reads = plan_manifest_reads(&raw_levels);
     let mut payloads = crate::utxo_forest::read_manifest_blocks(grid, &reads);
@@ -1248,10 +1286,20 @@ fn load_manifest_from_grid<G: GridReader + Sync>(
     ))
 }
 
+#[cfg(test)]
 fn write_table_to_grid<G: GridWriter>(
     grid: &mut G,
     id: u64,
     keys: &[TxidKey],
+) -> Result<std::sync::Arc<TxidTableMeta>, TxidError> {
+    write_table_to_grid_with_multiplicity(grid, id, keys, true)
+}
+
+fn write_table_to_grid_with_multiplicity<G: GridWriter>(
+    grid: &mut G,
+    id: u64,
+    keys: &[TxidKey],
+    unique_tx_nums: bool,
 ) -> Result<std::sync::Arc<TxidTableMeta>, TxidError> {
     assert!(!keys.is_empty());
     assert!(keys.len() <= TXID_TABLE_KEYS_MAX);
@@ -1270,7 +1318,7 @@ fn write_table_to_grid<G: GridWriter>(
         prev = Some(key);
     }
     assert!(min_tx_num <= max_tx_num);
-    if max_tx_num - min_tx_num < usize_to_u64(keys.len() - 1) {
+    if unique_tx_nums && max_tx_num - min_tx_num < usize_to_u64(keys.len() - 1) {
         return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
     }
     let filter = crate::utxo_forest::BinaryFuse8::build(&prefix_hashes)?;
@@ -1497,8 +1545,10 @@ fn read_table_keys_and_blocks<G: GridReader>(
 fn scan_data_block_for_prefix(
     keys: &[TxidKey],
     prefix: [u8; TXID_PREFIX_BYTES],
+    candidates_max: usize,
     out: &mut Vec<TxNum>,
 ) -> Result<(), TxidError> {
+    assert!(candidates_max >= 1);
     let low = TxidKey::prefix_min(prefix);
     let high = TxidKey::prefix_max(prefix);
     let start = keys.partition_point(|&key| key < low);
@@ -1507,7 +1557,7 @@ fn scan_data_block_for_prefix(
             break;
         }
         assert_eq!(key.prefix(), prefix);
-        if out.len() >= TXID_PREFIX_CANDIDATES_MAX {
+        if out.len() >= candidates_max {
             return Err(TxidError::Corrupt(TxidCorruptReason::TooManyCandidates));
         }
         out.push(key.tx_num());
@@ -1519,18 +1569,20 @@ fn find_prefix_in_table<G: GridBlockReader>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
+    candidates_max: usize,
     out: &mut Vec<TxNum>,
 ) -> Result<(), TxidError> {
     if !meta.overlaps_prefix(prefix) {
         return Ok(());
     }
-    find_prefix_in_overlapping_table(grid, meta, prefix, out)
+    find_prefix_in_overlapping_table(grid, meta, prefix, candidates_max, out)
 }
 
 fn find_prefix_in_overlapping_table<G: GridBlockReader>(
     grid: &G,
     meta: &TxidTableMeta,
     prefix: [u8; TXID_PREFIX_BYTES],
+    candidates_max: usize,
     out: &mut Vec<TxNum>,
 ) -> Result<(), TxidError> {
     assert!(meta.overlaps_prefix(prefix));
@@ -1544,7 +1596,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockReader>(
         TxidTableStorage::SingleBlock { root } => {
             let raw = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
             let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
-            scan_data_block_for_prefix(&keys, prefix, out)?;
+            scan_data_block_for_prefix(&keys, prefix, candidates_max, out)?;
         }
         TxidTableStorage::Indexed { chunks, .. } => {
             let first_after_low = chunks.partition_point(|chunk| chunk.first_key <= low);
@@ -1555,7 +1607,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockReader>(
                 }
                 let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
                 let keys = decode_data_block(&raw).map_err(TxidError::Corrupt)?;
-                scan_data_block_for_prefix(&keys, prefix, out)?;
+                scan_data_block_for_prefix(&keys, prefix, candidates_max, out)?;
             }
         }
     }
@@ -1567,6 +1619,7 @@ fn compact_manifest_once(
     storage: &mut dyn crate::storage::Storage,
     manifest: &mut TxidManifest,
     config: TxidLsmConfig,
+    unique_tx_nums: bool,
     release_addresses: &mut Vec<crate::grid::BlockAddress>,
 ) -> Result<bool, TxidError> {
     let source_level = if manifest.levels[0].len() >= config.l0_compaction_trigger {
@@ -1650,7 +1703,12 @@ fn compact_manifest_once(
             let id = manifest.next_table_id;
             manifest.next_table_id = id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
             let mut writer = grid.as_writer(storage);
-            new_dest_tables.push(write_table_to_grid(&mut writer, id, &out_keys)?);
+            new_dest_tables.push(write_table_to_grid_with_multiplicity(
+                &mut writer,
+                id,
+                &out_keys,
+                unique_tx_nums,
+            )?);
             out_keys.clear();
         }
     }
@@ -1687,10 +1745,12 @@ fn find_candidates_with_reader<G: GridBlockReader>(
     manifest: &TxidManifest,
     reader: &G,
     prefix: [u8; TXID_PREFIX_BYTES],
+    candidates_max: usize,
 ) -> Result<Vec<TxNum>, TxidError> {
+    assert!(candidates_max >= 1);
     let mut candidates = Vec::new();
     for meta in manifest.levels[0].iter() {
-        find_prefix_in_table(reader, meta, prefix, &mut candidates)?;
+        find_prefix_in_table(reader, meta, prefix, candidates_max, &mut candidates)?;
     }
     let low = TxidKey::prefix_min(prefix);
     let high = TxidKey::prefix_max(prefix);
@@ -1700,7 +1760,13 @@ fn find_candidates_with_reader<G: GridBlockReader>(
             if meta.min_key > high {
                 break;
             }
-            find_prefix_in_overlapping_table(reader, meta, prefix, &mut candidates)?;
+            find_prefix_in_overlapping_table(
+                reader,
+                meta,
+                prefix,
+                candidates_max,
+                &mut candidates,
+            )?;
         }
     }
     candidates.sort_unstable();
@@ -1715,11 +1781,12 @@ pub(crate) struct TxidLsmReadPlan {
 }
 
 impl TxidLsmReadPlan {
-    pub(crate) fn find_candidates(
+    pub(crate) fn find_candidates_with_limit(
         &self,
         prefix: [u8; TXID_PREFIX_BYTES],
+        candidates_max: usize,
     ) -> Result<Vec<TxNum>, TxidError> {
-        find_candidates_with_reader(&self.manifest, &self.reader, prefix)
+        find_candidates_with_reader(&self.manifest, &self.reader, prefix, candidates_max)
     }
 }
 
@@ -1729,6 +1796,7 @@ pub(crate) struct TxidLsm {
     manifest: TxidManifest,
     manifest_blocks: Vec<crate::grid::BlockPointer>,
     config: TxidLsmConfig,
+    unique_tx_nums: bool,
     has_pending_checkpoint: bool,
 }
 
@@ -1749,6 +1817,7 @@ impl TxidLsm {
             manifest: TxidManifest::empty(),
             manifest_blocks: Vec::new(),
             config,
+            unique_tx_nums: file != crate::storage::FileId::ElectrumGrid,
             has_pending_checkpoint: false,
         }
     }
@@ -1761,14 +1830,17 @@ impl TxidLsm {
     ) -> Result<TxidLsm, TxidError> {
         assert!(config.is_valid());
         assert!(checkpoint.free_set_pointers.len() <= TXID_GRID_FREE_SET_POINTERS_MAX);
+        let unique_tx_nums = file != crate::storage::FileId::ElectrumGrid;
         let grid = crate::grid::ExternalGrid::open(storage, file, checkpoint)?;
-        let (manifest, manifest_blocks) = load_manifest_from_grid(&grid.as_reader(storage))?;
+        let (manifest, manifest_blocks) =
+            load_manifest_from_grid_with_multiplicity(&grid.as_reader(storage), unique_tx_nums)?;
         assert_eq!(manifest.table_count() == 0, manifest_blocks.is_empty());
         Ok(TxidLsm {
             grid,
             manifest,
             manifest_blocks,
             config,
+            unique_tx_nums,
             has_pending_checkpoint: false,
         })
     }
@@ -1820,13 +1892,22 @@ impl TxidLsm {
         storage: &dyn crate::storage::Storage,
         prefix: [u8; TXID_PREFIX_BYTES],
     ) -> Result<Vec<TxNum>, TxidError> {
+        self.find_candidates_with_limit(storage, prefix, TXID_PREFIX_CANDIDATES_MAX)
+    }
+
+    pub(crate) fn find_candidates_with_limit(
+        &self,
+        storage: &dyn crate::storage::Storage,
+        prefix: [u8; TXID_PREFIX_BYTES],
+        candidates_max: usize,
+    ) -> Result<Vec<TxNum>, TxidError> {
         if self.grid.needs_recovery() {
             return Err(TxidError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
             ));
         }
         let reader = self.grid.as_reader(storage);
-        find_candidates_with_reader(&self.manifest, &reader, prefix)
+        find_candidates_with_reader(&self.manifest, &reader, prefix, candidates_max)
     }
 
     fn prepare_update(
@@ -1911,6 +1992,7 @@ impl TxidLsm {
         mut keys: Vec<TxidKey>,
     ) -> Result<PreparedTxidUpdate, TxidError> {
         let config = self.config;
+        let unique_tx_nums = self.unique_tx_nums;
         self.prepare_update(
             storage,
             |grid, storage, next_manifest, release_addresses| {
@@ -1923,7 +2005,12 @@ impl TxidLsm {
                         let table_id = next_manifest.next_table_id;
                         next_manifest.next_table_id =
                             table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
-                        let meta = write_table_to_grid(&mut writer, table_id, batch)?;
+                        let meta = write_table_to_grid_with_multiplicity(
+                            &mut writer,
+                            table_id,
+                            batch,
+                            unique_tx_nums,
+                        )?;
                         std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
                     }
                 }
@@ -1935,6 +2022,7 @@ impl TxidLsm {
                         storage,
                         next_manifest,
                         config,
+                        unique_tx_nums,
                         release_addresses,
                     )? {
                         break;
@@ -1951,6 +2039,7 @@ impl TxidLsm {
         storage: &mut dyn crate::storage::Storage,
         target_tx_num: u64,
     ) -> Result<PreparedTxidUpdate, TxidError> {
+        let unique_tx_nums = self.unique_tx_nums;
         self.prepare_update(
             storage,
             |grid, storage, next_manifest, release_addresses| {
@@ -1981,7 +2070,12 @@ impl TxidLsm {
                             next_manifest.next_table_id =
                                 table_id.checked_add(1).ok_or(TxidError::ManifestTooLarge)?;
                             let mut writer = grid.as_writer(storage);
-                            let rebuilt = write_table_to_grid(&mut writer, table_id, &kept)?;
+                            let rebuilt = write_table_to_grid_with_multiplicity(
+                                &mut writer,
+                                table_id,
+                                &kept,
+                                unique_tx_nums,
+                            )?;
                             next_level.push(rebuilt);
                         }
                     }
@@ -2037,8 +2131,17 @@ impl TxidLsm {
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) fn fuzz_codecs(data: &[u8]) {
+    let key = TxidKey::from_script_pubkey(data, TxNum::MIN);
+    assert_eq!(key.prefix(), script_hash_prefix(script_hash(data)));
     if let Ok(keys) = decode_data_block(data) {
         assert_eq!(encode_data_block(&keys), data);
+        let prefix = keys[0].prefix();
+        let mut bounded = Vec::new();
+        let _ = scan_data_block_for_prefix(&keys, prefix, TXID_PREFIX_CANDIDATES_MAX, &mut bounded);
+        let mut electrum = Vec::new();
+        scan_data_block_for_prefix(&keys, prefix, ELECTRUM_PREFIX_CANDIDATES_MAX, &mut electrum)
+            .expect("single data block fits electrum candidate limit");
+        assert!(!electrum.is_empty());
     }
     if let Ok(index) = decode_index_block(data) {
         assert_eq!(encode_index_block(&index), data);
@@ -3384,12 +3487,33 @@ mod tests {
 
         grid.clear_reads();
         let mut out = Vec::new();
-        find_prefix_in_table(&grid, &tbl_meta, 9u64.to_be_bytes(), &mut out).unwrap();
-        find_prefix_in_table(&grid, &tbl_meta, 41u64.to_be_bytes(), &mut out).unwrap();
+        find_prefix_in_table(
+            &grid,
+            &tbl_meta,
+            9u64.to_be_bytes(),
+            TXID_PREFIX_CANDIDATES_MAX,
+            &mut out,
+        )
+        .unwrap();
+        find_prefix_in_table(
+            &grid,
+            &tbl_meta,
+            41u64.to_be_bytes(),
+            TXID_PREFIX_CANDIDATES_MAX,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(grid.read_count(), 0);
 
         grid.clear_reads();
-        find_prefix_in_table(&grid, &tbl_meta, 20u64.to_be_bytes(), &mut out).unwrap();
+        find_prefix_in_table(
+            &grid,
+            &tbl_meta,
+            20u64.to_be_bytes(),
+            TXID_PREFIX_CANDIDATES_MAX,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, vec![TxNum::new(TX_NUM_MAX).unwrap()]);
         assert_eq!(grid.read_count(), 2);
         assert_eq!(
@@ -3401,6 +3525,7 @@ mod tests {
         scan_data_block_for_prefix(
             &[key(5, 0), key(6, 1)],
             5u64.to_be_bytes(),
+            TXID_PREFIX_CANDIDATES_MAX,
             &mut scan_zero_out,
         )
         .unwrap();
@@ -4336,6 +4461,7 @@ mod tests {
             &mut storage,
             &mut manifest,
             cfg,
+            true,
             &mut release_addresses,
         )
         .unwrap();
@@ -4455,7 +4581,14 @@ mod tests {
         assert_eq!(cursor_addrs, collected);
 
         let mut out = Vec::new();
-        find_prefix_in_overlapping_table(&fake, &meta, target_key.prefix(), &mut out).unwrap();
+        find_prefix_in_overlapping_table(
+            &fake,
+            &meta,
+            target_key.prefix(),
+            TXID_PREFIX_CANDIDATES_MAX,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, vec![target_key.tx_num()]);
         assert_eq!(
             fake.read_count_by_kind(crate::grid::UserBlockKind::TableIndex),
@@ -4493,8 +4626,14 @@ mod tests {
         assert_eq!(loaded_cursor_addrs, collected);
 
         let mut loaded_out = Vec::new();
-        find_prefix_in_overlapping_table(&fake, loaded_meta, target_key.prefix(), &mut loaded_out)
-            .unwrap();
+        find_prefix_in_overlapping_table(
+            &fake,
+            loaded_meta,
+            target_key.prefix(),
+            TXID_PREFIX_CANDIDATES_MAX,
+            &mut loaded_out,
+        )
+        .unwrap();
         assert_eq!(loaded_out, vec![target_key.tx_num()]);
         assert_eq!(
             fake.read_count_by_kind(crate::grid::UserBlockKind::TableIndex),
@@ -4567,6 +4706,112 @@ mod tests {
 
         fake.replace_payload(index_root, encode_index_block(&orig_index));
         assert!(load_manifest_from_grid(&fake).is_ok());
+    }
+
+    #[test]
+    fn electrum_script_hash_keys_support_large_prefix_scans_and_rewind() {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::ElectrumGrid;
+        let config = TxidLsmConfig::DEFAULT;
+
+        let script_a = [0x00, 0x14, 0xaa, 0xbb, 0xcc, 0xdd];
+        let script_b = [0x51, 0x20, 0x11, 0x22, 0x33, 0x44];
+        let hash_a = script_hash(&script_a);
+        let hash_b = script_hash(&script_b);
+        assert_ne!(hash_a, hash_b);
+        assert_eq!(script_hash_prefix(hash_a), hash_a.as_byte_array()[..8]);
+        assert_eq!(
+            TxidKey::from_script_pubkey(&script_a, TxNum::new(7).unwrap()),
+            TxidKey::from_script_hash(hash_a, TxNum::new(7).unwrap())
+        );
+
+        let total_hits = TXID_PREFIX_CANDIDATES_MAX + 500;
+        let mut keys = Vec::with_capacity(total_hits + 2);
+        for tx_num in 0..total_hits {
+            keys.push(TxidKey::from_script_pubkey(
+                &script_a,
+                TxNum::new(u64::try_from(tx_num).unwrap()).unwrap(),
+            ));
+        }
+        keys.push(TxidKey::from_script_pubkey(
+            &script_b,
+            TxNum::new(u64::try_from(total_hits).unwrap()).unwrap(),
+        ));
+        keys.push(TxidKey::from_script_pubkey(
+            &script_b,
+            TxNum::new(u64::try_from(total_hits).unwrap()).unwrap(),
+        ));
+
+        let mut lsm = TxidLsm::new_empty(file, 256, config);
+        let prepared = lsm.prepare_append(&mut storage, keys).unwrap();
+        let checkpoint = prepared.grid_checkpoint().clone();
+        lsm.finish_update(prepared);
+
+        let err = lsm
+            .find_candidates(&storage, script_hash_prefix(hash_a))
+            .unwrap_err();
+        assert_eq!(
+            err,
+            TxidError::Corrupt(TxidCorruptReason::TooManyCandidates)
+        );
+
+        let hits_a = lsm
+            .find_candidates_with_limit(
+                &storage,
+                script_hash_prefix(hash_a),
+                ELECTRUM_PREFIX_CANDIDATES_MAX,
+            )
+            .unwrap();
+        assert_eq!(hits_a.len(), total_hits);
+        assert_eq!(hits_a[0].get(), 0);
+        assert_eq!(hits_a[total_hits - 1].get(), (total_hits - 1) as u64);
+
+        let hits_b = lsm
+            .find_candidates_with_limit(
+                &storage,
+                script_hash_prefix(hash_b),
+                ELECTRUM_PREFIX_CANDIDATES_MAX,
+            )
+            .unwrap();
+        assert_eq!(
+            hits_b,
+            vec![TxNum::new(u64::try_from(total_hits).unwrap()).unwrap()]
+        );
+
+        let mut reopened = TxidLsm::open(&storage, file, &checkpoint, config).unwrap();
+        let reader = crate::storage::Storage::index_sector_reader(&storage).electrum_grid();
+        let plan = reopened.read_plan(reader);
+        assert_eq!(
+            plan.find_candidates_with_limit(
+                script_hash_prefix(hash_a),
+                ELECTRUM_PREFIX_CANDIDATES_MAX,
+            )
+            .unwrap()
+            .len(),
+            total_hits
+        );
+        let rewound = reopened.prepare_rewind(&mut storage, 100).unwrap();
+        reopened.finish_update(rewound);
+        let after_rewind = reopened
+            .find_candidates_with_limit(
+                &storage,
+                script_hash_prefix(hash_a),
+                ELECTRUM_PREFIX_CANDIDATES_MAX,
+            )
+            .unwrap();
+        assert_eq!(after_rewind.len(), 100);
+        assert!(
+            reopened
+                .find_candidates_with_limit(
+                    &storage,
+                    script_hash_prefix(hash_b),
+                    ELECTRUM_PREFIX_CANDIDATES_MAX,
+                )
+                .unwrap()
+                .is_empty()
+        );
     }
 
     struct LsmFixture {

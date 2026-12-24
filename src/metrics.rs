@@ -801,6 +801,7 @@ impl Metrics {
                 }
                 crate::index::IndexName::Txpos => (self.indexes.txindex, heights.txpos),
                 crate::index::IndexName::Txid => (self.indexes.txindex, heights.txid),
+                crate::index::IndexName::Electrum => (self.indexes.electrumindex, heights.electrum),
             };
             (name.name(), enabled.then_some(height.unwrap_or(0)))
         });
@@ -1266,16 +1267,19 @@ elo_utreexo_blocks_waiting_proof 0
 elo_index_enabled{name=\"blockfilter\"} 0
 elo_index_enabled{name=\"txpos\"} 0
 elo_index_enabled{name=\"txid\"} 0
+elo_index_enabled{name=\"electrum\"} 0
 # HELP elo_index_height The active tip height of each background index, or 0 when disabled, empty or awaiting rewind.
 # TYPE elo_index_height gauge
 elo_index_height{name=\"blockfilter\"} 0
 elo_index_height{name=\"txpos\"} 0
 elo_index_height{name=\"txid\"} 0
+elo_index_height{name=\"electrum\"} 0
 # HELP elo_index_lag_blocks The number of connected blocks each enabled background index is behind elo_block_height, or 0 when disabled or caught up.
 # TYPE elo_index_lag_blocks gauge
 elo_index_lag_blocks{name=\"blockfilter\"} 0
 elo_index_lag_blocks{name=\"txpos\"} 0
 elo_index_lag_blocks{name=\"txid\"} 0
+elo_index_lag_blocks{name=\"electrum\"} 0
 # HELP elo_peer_state The step of the connection to the peer: 1 for the step it is in, 0 for each other.
 # TYPE elo_peer_state gauge
 ";
@@ -2661,6 +2665,7 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
         let only_filter = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: false,
+            electrumindex: false,
         };
         let metrics = super::Metrics::from_handle_with_indexes(&chain.handle, only_filter);
         let initial = metrics.text();
@@ -2668,10 +2673,12 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
             "elo_index_enabled{name=\"blockfilter\"} 1\n",
             "elo_index_enabled{name=\"txpos\"} 0\n",
             "elo_index_enabled{name=\"txid\"} 0\n",
+            "elo_index_enabled{name=\"electrum\"} 0\n",
             "elo_index_height{name=\"blockfilter\"} 0\n",
             "elo_index_lag_blocks{name=\"blockfilter\"} 2\n",
             "elo_index_lag_blocks{name=\"txpos\"} 0\n",
             "elo_index_lag_blocks{name=\"txid\"} 0\n",
+            "elo_index_lag_blocks{name=\"electrum\"} 0\n",
         ] {
             assert!(
                 initial.contains(expected),
@@ -2701,6 +2708,7 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
         let all_enabled = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: true,
+            electrumindex: true,
         };
         runtime.block_on(async {
             let mut runner =
@@ -2716,12 +2724,15 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
             "elo_index_enabled{name=\"blockfilter\"} 1\n",
             "elo_index_enabled{name=\"txpos\"} 1\n",
             "elo_index_enabled{name=\"txid\"} 1\n",
+            "elo_index_enabled{name=\"electrum\"} 1\n",
             "elo_index_height{name=\"blockfilter\"} 2\n",
             "elo_index_height{name=\"txpos\"} 2\n",
             "elo_index_height{name=\"txid\"} 2\n",
+            "elo_index_height{name=\"electrum\"} 2\n",
             "elo_index_lag_blocks{name=\"blockfilter\"} 0\n",
             "elo_index_lag_blocks{name=\"txpos\"} 0\n",
             "elo_index_lag_blocks{name=\"txid\"} 0\n",
+            "elo_index_lag_blocks{name=\"electrum\"} 0\n",
         ] {
             assert!(
                 synced.contains(expected),
@@ -2732,6 +2743,7 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
         let only_tx = crate::index::IndexConfig {
             blockfilterindex: false,
             txindex: true,
+            electrumindex: false,
         };
         for (config, filter_height, tx_height) in [(only_filter, 2, 0), (only_tx, 0, 2)] {
             let text = super::Metrics::from_handle_with_indexes(&chain.handle, config).text();

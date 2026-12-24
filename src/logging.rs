@@ -367,6 +367,9 @@ impl Event<'_> {
                     line.field("txpos", transactions.txpos);
                     line.field("txid", transactions.txid);
                 }
+                if let Some(height) = indexes.electrum {
+                    line.field("electrum", height);
+                }
             }
             Event::Asmap { source, asmap } => {
                 match source {
@@ -1616,6 +1619,7 @@ mod tests {
                     txpos: 839_995,
                     txid: 839_993,
                 }),
+                electrum: None,
             },
         });
         assert!(with_indexes.len() <= super::LINE_LENGTH_MAX);

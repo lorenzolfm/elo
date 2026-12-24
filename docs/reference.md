@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -139,7 +139,7 @@ tail, replays stored blocks into the UTXO set, and unwinds past any corrupted
 block so a peer can resend it. Without `--datadir`, state stays only in memory.
 
 The first start after an upgrade can move the datadir to a new storage format, in
-place and without a new sync, and logs `migrate`. The current storage format is 6.
+place and without a new sync, and logs `migrate`. The current storage format is 7.
 A datadir of format 5 keeps all its files: elo reads the undo records that are
 there, writes smaller ones for new blocks, and does not make the old records
 smaller. To make them all smaller, sync again into an empty datadir. An older elo
@@ -179,10 +179,10 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
-`--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
+`--blockfilterindex`, `--txindex`, `--electrumindex`, and `--nursery-bytes <bytes>` require `--datadir`, and `--electrumindex` also requires `--txindex`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
-`--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
+`--no-blockfilterindex`, `--no-txindex`, and `--no-electrumindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
 disables ASMap, or restores the embedded ASMap (`no-asmap = false` in `elo.toml`).
@@ -305,9 +305,9 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 29 runtime flags (`datadir`, `blockfilterindex`,
-`txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
+Supported TOML keys match the 30 runtime flags (`datadir`, `blockfilterindex`,
+`txindex`, `electrumindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`,
+`rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `zmqpubrawblock`, `zmqpubhashblock`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
@@ -427,7 +427,7 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. With `--electrumindex`, also `electrum`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
 | `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |

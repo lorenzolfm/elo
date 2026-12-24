@@ -540,6 +540,7 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-conf",
     "--no-blockfilterindex",
     "--no-txindex",
+    "--no-electrumindex",
     "--no-rest",
     "--no-rpc-whitelist-default",
     "--no-v1",
