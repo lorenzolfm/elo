@@ -7045,12 +7045,10 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     for args in [
         &["getrawtransaction", &child] as &[&str],
         &["getrawtransaction", &child, "1"],
-        &["testmempoolaccept", &format!("[\"{child_hex}\"]")],
         &["getmempoolentry", &"00".repeat(32)],
         &["sendrawtransaction", "00"],
         &["sendrawtransaction", &child_hex],
         &["testmempoolaccept", "[]"],
-        &["testmempoolaccept", "[\"00\"]"],
         &["estimatesmartfee", "6"],
         &["estimatesmartfee", "0"],
         &["estimatesmartfee", "1009"],
@@ -7058,6 +7056,20 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ] {
         pair.assert_same(args);
     }
+    let known = pair.elo_cli(&["testmempoolaccept", &format!("[\"{child_hex}\"]")]);
+    assert!(
+        known.contains(r#""reject-reason": "txn-already-in-mempool""#),
+        "{known}"
+    );
+    assert!(!known.contains("reject-details"), "{known}");
+    let bad_hex = pair.elo_rpc(&["testmempoolaccept", "[\"00\"]"]);
+    assert!(!bad_hex.status.success());
+    let bad_hex_err = String::from_utf8(bad_hex.stderr).unwrap();
+    assert!(
+        bad_hex_err.contains("TX decode failed at index 0."),
+        "{bad_hex_err}"
+    );
+    assert!(!bad_hex_err.contains("00"), "{bad_hex_err}");
 
     let (costly_hex, costly, _) = pair.spend(&[pair.coins[2]], 100_000_000);
     let burn = [
@@ -7066,10 +7078,7 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ];
     let (burn_hex, _) = build_raw_tx(&[pair.coins[3]], &burn);
     for args in [
-        &["sendrawtransaction", &costly_hex] as &[&str],
-        &["sendrawtransaction", &costly_hex, "0.5"],
-        &["sendrawtransaction", &costly_hex, "2"],
-        &["testmempoolaccept", &format!("[\"{costly_hex}\"]")],
+        &["sendrawtransaction", &costly_hex, "2"] as &[&str],
         &["testmempoolaccept", &format!("[\"{costly_hex}\"]"), "0"],
         &["sendrawtransaction", &burn_hex],
         &["sendrawtransaction", &burn_hex, "0.1", "0.99999999"],
@@ -7077,6 +7086,25 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ] {
         pair.assert_same(args);
     }
+    for args in [
+        &["sendrawtransaction", &costly_hex] as &[&str],
+        &["sendrawtransaction", &costly_hex, "0.5"],
+    ] {
+        let output = pair.elo_rpc(args);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains("maxfeerate:"), "{stderr}");
+        assert!(!stderr.contains("-maxtxfee"), "{stderr}");
+    }
+    let costly_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{costly_hex}\"]")]);
+    assert!(
+        costly_test.contains(r#""reject-reason": "max-fee-exceeded""#),
+        "{costly_test}"
+    );
+    assert!(
+        costly_test.contains(r#""reject-details": ""#),
+        "{costly_test}"
+    );
     assert_eq!(pair.mempool_txids().0.len(), 2);
     pair.elo_cli(&["sendrawtransaction", &costly_hex, "0"]);
     pair.wait_for_mempools(&[&parent, &child, &costly]);
@@ -7270,9 +7298,15 @@ fn replacements_get_the_answers_of_bitcoind() {
     let (no_relay_fee, _, _) = pair.spend(&[pair.coins[0]], 2_001);
     let (spends_conflict, _, _) = pair.spend(&[pair.coins[0], first_coin], 9_000);
     let (accepted_hex, accepted, _) = pair.spend(&[pair.coins[0], pair.coins[1]], 9_000);
-    for hex in [&same_fees, &no_relay_fee, &spends_conflict, &accepted_hex] {
+    for hex in [&same_fees, &no_relay_fee, &accepted_hex] {
         pair.assert_same(&["testmempoolaccept", &format!("[\"{hex}\"]")]);
     }
+    let conflict_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{spends_conflict}\"]")]);
+    assert!(
+        conflict_test.contains(r#""reject-reason": "bad-txns-spends-conflicting-tx""#),
+        "{conflict_test}"
+    );
+    assert!(!conflict_test.contains("reject-details"), "{conflict_test}");
     for hex in [&same_fees, &no_relay_fee, &spends_conflict] {
         pair.assert_same(&["sendrawtransaction", hex]);
     }
@@ -7311,7 +7345,15 @@ fn blocks_and_reorgs_change_the_mempool_as_in_bitcoind() {
     pair.wait_for_mempools(&[&child, &other]);
     pair.assert_same(&["getmempoolentry", &loser]);
     pair.assert_same(&["sendrawtransaction", &parent_hex]);
-    pair.assert_same(&["testmempoolaccept", &format!("[\"{parent_hex}\"]")]);
+    let confirmed_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{parent_hex}\"]")]);
+    assert!(
+        confirmed_test.contains(r#""reject-reason": "txn-already-known""#),
+        "{confirmed_test}"
+    );
+    assert!(
+        !confirmed_test.contains("reject-details"),
+        "{confirmed_test}"
+    );
 
     let tip = pair.bitcoind.cli(&["getbestblockhash"]);
     pair.bitcoind.cli(&["invalidateblock", tip.trim_end()]);

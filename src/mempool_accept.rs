@@ -104,16 +104,78 @@ impl From<crate::policy::Reject> for Rule {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RejectDetail {
+    BelowMempoolMinFee {
+        fee_sats: u64,
+        min_fee_sats: u64,
+    },
+    BelowMinRelayFee {
+        fee_sats: u64,
+        min_fee_sats: u64,
+    },
+    ReplacementFeeTooLow {
+        fee_sats: u64,
+        replaced_fee_sats: i64,
+        required_additional_sats: u64,
+    },
+}
+
+impl RejectDetail {
+    pub(crate) fn rule(self) -> Rule {
+        match self {
+            RejectDetail::BelowMempoolMinFee { .. } => Rule::BelowMempoolMinFee,
+            RejectDetail::BelowMinRelayFee { .. } => Rule::BelowMinRelayFee,
+            RejectDetail::ReplacementFeeTooLow { .. } => Rule::ReplacementFeeTooLow,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reject {
     Rule(Rule),
+    Detailed(RejectDetail),
     PolicyScript(crate::script::ScriptError),
     ConsensusScript(crate::script::ScriptError),
+}
+
+impl Reject {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Reject::Rule(rule) => rule.name(),
+            Reject::Detailed(detail) => detail.rule().name(),
+            Reject::PolicyScript(_) => POLICY_SCRIPT,
+            Reject::ConsensusScript(_) => CONSENSUS_SCRIPT,
+        }
+    }
+
+    pub(crate) fn has_details(self) -> bool {
+        !matches!(self, Reject::Rule(_))
+    }
 }
 
 impl std::fmt::Display for Reject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Reject::Rule(rule) => f.write_str(rule.name()),
+            Reject::Detailed(detail) => match *detail {
+                RejectDetail::BelowMempoolMinFee {
+                    fee_sats,
+                    min_fee_sats,
+                }
+                | RejectDetail::BelowMinRelayFee {
+                    fee_sats,
+                    min_fee_sats,
+                } => write!(f, "{}, {fee_sats} < {min_fee_sats}", detail.rule().name()),
+                RejectDetail::ReplacementFeeTooLow {
+                    fee_sats,
+                    replaced_fee_sats,
+                    required_additional_sats,
+                } => write!(
+                    f,
+                    "{}, {fee_sats} < {replaced_fee_sats} + {required_additional_sats}",
+                    detail.rule().name()
+                ),
+            },
             Reject::PolicyScript(error) => write!(f, "{POLICY_SCRIPT} ({error})"),
             Reject::ConsensusScript(error) => write!(f, "{CONSENSUS_SCRIPT} ({error})"),
         }
@@ -137,6 +199,7 @@ impl Rejects {
     pub(crate) fn count(&mut self, reject: Reject) {
         let count = match reject {
             Reject::Rule(rule) => &mut self.rules[rule as usize],
+            Reject::Detailed(detail) => &mut self.rules[detail.rule() as usize],
             Reject::PolicyScript(_) => &mut self.policy_script,
             Reject::ConsensusScript(_) => &mut self.consensus_script,
         };
@@ -200,6 +263,12 @@ pub(crate) enum Error {
 impl From<Rule> for Error {
     fn from(rule: Rule) -> Error {
         Error::Reject(Reject::Rule(rule))
+    }
+}
+
+impl From<RejectDetail> for Error {
+    fn from(detail: RejectDetail) -> Error {
+        Error::Reject(Reject::Detailed(detail))
     }
 }
 
@@ -323,13 +392,21 @@ fn check_fee(
     fee: crate::transaction::Amount,
     virtual_size: usize,
     mempool_min_sat_per_kvb: u64,
-) -> Result<(), Rule> {
-    let fee = u64::try_from(fee.satoshis()).unwrap_or(0);
-    if fee < crate::policy::fee_at_rate(mempool_min_sat_per_kvb, virtual_size) {
-        return Err(Rule::BelowMempoolMinFee);
+) -> Result<(), RejectDetail> {
+    let fee_sats = u64::try_from(fee.satoshis()).unwrap_or(0);
+    let mempool_min = crate::policy::fee_at_rate(mempool_min_sat_per_kvb, virtual_size);
+    if fee_sats < mempool_min {
+        return Err(RejectDetail::BelowMempoolMinFee {
+            fee_sats,
+            min_fee_sats: mempool_min,
+        });
     }
-    if fee < crate::policy::min_relay_fee(virtual_size) {
-        return Err(Rule::BelowMinRelayFee);
+    let relay_min = crate::policy::min_relay_fee(virtual_size);
+    if fee_sats < relay_min {
+        return Err(RejectDetail::BelowMinRelayFee {
+            fee_sats,
+            min_fee_sats: relay_min,
+        });
     }
     Ok(())
 }
@@ -465,7 +542,11 @@ impl Tested {
 pub(crate) enum SendError {
     Accept(Error),
     Confirmed,
-    FeeTooHigh,
+    FeeTooHigh {
+        fee: crate::transaction::Amount,
+        virtual_size: usize,
+        sat_per_kvb_max: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,7 +635,12 @@ fn replace_conflicts(
         }
         return Ok(());
     }
-    Err(Rule::ReplacementFeeTooLow.into())
+    Err(RejectDetail::ReplacementFeeTooLow {
+        fee_sats: u64::try_from(tested.fee.satoshis()).unwrap_or(0),
+        replaced_fee_sats: replaced.fee_sats,
+        required_additional_sats: relay_fee,
+    }
+    .into())
 }
 
 fn stage(
@@ -750,10 +836,14 @@ impl crate::mempool::Mempool {
             let tested = self
                 .test_accept(chain, vec![transaction.clone()], now)
                 .map_err(|fault| self.send_fault(fault))?;
-            if let Some(Ok(Tested { fee, virtual_size })) = tested.first()
-                && exceeds_fee_rate(*fee, *virtual_size, sat_per_kvb_max)
+            if let Some(&Ok(Tested { fee, virtual_size })) = tested.first()
+                && exceeds_fee_rate(fee, virtual_size, sat_per_kvb_max)
             {
-                return Err(SendError::FeeTooHigh);
+                return Err(SendError::FeeTooHigh {
+                    fee,
+                    virtual_size,
+                    sat_per_kvb_max,
+                });
             }
         }
         match self.accept(chain, transaction, now) {
@@ -1199,11 +1289,7 @@ pub(crate) mod support {
     }
 
     fn name(reject: Reject) -> &'static str {
-        match reject {
-            Reject::Rule(rule) => rule.name(),
-            Reject::PolicyScript(_) => super::POLICY_SCRIPT,
-            Reject::ConsensusScript(_) => super::CONSENSUS_SCRIPT,
-        }
+        reject.reason()
     }
 
     impl Run {
@@ -1894,6 +1980,9 @@ mod tests {
     fn answer(result: Result<(), super::Error>) -> String {
         match result {
             Ok(()) => String::from("ok"),
+            Err(super::Error::Reject(super::Reject::Detailed(detail))) => {
+                String::from(detail.rule().name())
+            }
             Err(super::Error::Reject(reject)) => reject.to_string(),
             Err(error) => panic!("{error:?}"),
         }
@@ -2526,6 +2615,120 @@ mod tests {
         assert_eq!(pool.accept(&mut chain, nursery_only_tx, 0), Ok(()));
         assert_eq!(chain.persistent_lock_count(), locks_before);
         assert_eq!(chain.forest_prefetch_calls(), prefetches_before);
+    }
+
+    #[test]
+    fn reject_details_carry_fee_and_replacement_numbers() {
+        let mut chain = chain_with(&[VALUE; 3]);
+        let mut wide = pool(100_000_000);
+        let good = spend(&[confirmed(1)], &[VALUE - 5_000]);
+        let cheap = spend(&[confirmed(2)], &[VALUE - 1_000]);
+        let free = spend(&[confirmed(3)], &[VALUE]);
+        assert_eq!(wide.accept(&mut chain, good.clone(), 0), Ok(()));
+        assert_eq!(wide.accept(&mut chain, cheap.clone(), 0), Ok(()));
+        let bytes = wide.watch_stats().borrow().bytes;
+
+        let mut pool = pool(bytes - 1);
+        assert_eq!(pool.accept(&mut chain, good.clone(), 0), Ok(()));
+        assert_eq!(
+            pool.accept(&mut chain, cheap.clone(), 0),
+            Err(super::Rule::MempoolFull.into())
+        );
+        let mempool_min_err = pool.accept(&mut chain, cheap.clone(), 0).unwrap_err();
+        let super::Error::Reject(
+            mempool_reject @ super::Reject::Detailed(super::RejectDetail::BelowMempoolMinFee {
+                fee_sats,
+                min_fee_sats,
+            }),
+        ) = mempool_min_err
+        else {
+            panic!("expected BelowMempoolMinFee detail, got {mempool_min_err:?}");
+        };
+        assert_eq!(fee_sats, 1_000);
+        assert!(min_fee_sats > fee_sats);
+        assert_eq!(mempool_reject.reason(), "mempool min fee not met");
+        assert!(mempool_reject.has_details());
+        assert_eq!(
+            mempool_reject.to_string(),
+            format!("mempool min fee not met, {fee_sats} < {min_fee_sats}")
+        );
+
+        let mut open = self::pool(100_000_000);
+        let free_err = open.accept(&mut chain, free.clone(), 0).unwrap_err();
+        let free_min = crate::policy::min_relay_fee(free.weight().div_ceil(4));
+        assert_eq!(
+            free_err,
+            super::RejectDetail::BelowMinRelayFee {
+                fee_sats: 0,
+                min_fee_sats: free_min,
+            }
+            .into()
+        );
+        if let super::Error::Reject(relay_reject) = free_err {
+            assert_eq!(relay_reject.reason(), "min relay fee not met");
+            assert!(relay_reject.has_details());
+            assert_eq!(
+                relay_reject.to_string(),
+                format!("min relay fee not met, 0 < {free_min}")
+            );
+        }
+
+        assert_eq!(open.accept(&mut chain, good, 0), Ok(()));
+        let low_rbf = spend(&[confirmed(1)], &[VALUE - 5_001]);
+        let rbf_min = crate::policy::fee_at_rate(
+            crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB,
+            low_rbf.weight().div_ceil(4),
+        );
+        let rbf_err = open.accept(&mut chain, low_rbf, 0).unwrap_err();
+        assert_eq!(
+            rbf_err,
+            super::RejectDetail::ReplacementFeeTooLow {
+                fee_sats: 5_001,
+                replaced_fee_sats: 5_000,
+                required_additional_sats: rbf_min,
+            }
+            .into()
+        );
+        if let super::Error::Reject(rbf_reject) = rbf_err {
+            assert_eq!(rbf_reject.reason(), "insufficient fee");
+            assert!(rbf_reject.has_details());
+            assert_eq!(
+                rbf_reject.to_string(),
+                format!("insufficient fee, 5001 < 5000 + {rbf_min}")
+            );
+        }
+
+        let stats = *open.watch_stats().borrow();
+        let counted: std::collections::BTreeMap<&str, u64> = stats
+            .rejects
+            .by_reason()
+            .filter(|&(_, count)| count > 0)
+            .collect();
+        assert_eq!(
+            counted,
+            std::collections::BTreeMap::from([
+                ("min relay fee not met", 1),
+                ("insufficient fee", 1),
+            ])
+        );
+
+        let plain = super::Reject::Rule(super::Rule::Known);
+        assert_eq!(plain.reason(), "txn-already-in-mempool");
+        assert!(!plain.has_details());
+        let policy_script = super::Reject::PolicyScript(crate::script::ScriptError::EvalFalse);
+        assert_eq!(policy_script.reason(), "mempool-script-verify-flag-failed");
+        assert!(policy_script.has_details());
+
+        let costly = spend(&[confirmed(2)], &[VALUE - 50_000]);
+        let costly_vsize = costly.weight().div_ceil(4);
+        assert_eq!(
+            open.send(&mut chain, costly, 10_000, 0),
+            Err(super::SendError::FeeTooHigh {
+                fee: crate::transaction::Amount::from_satoshis(50_000).unwrap(),
+                virtual_size: costly_vsize,
+                sat_per_kvb_max: 10_000,
+            })
+        );
     }
 
     #[test]
