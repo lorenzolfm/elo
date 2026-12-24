@@ -243,7 +243,7 @@ fn count_value(count: usize) -> crate::json::Value {
     crate::json::Value::unsigned(super::usize_to_u64(count))
 }
 
-fn rate_value(sat_per_kvb: u64) -> crate::json::Value {
+pub(super) fn rate_value(sat_per_kvb: u64) -> crate::json::Value {
     crate::json::Value::btc_amount(i64::try_from(sat_per_kvb).unwrap_or(i64::MAX))
 }
 

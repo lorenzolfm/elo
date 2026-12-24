@@ -3755,6 +3755,8 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         "networkactive",
         "connections",
         "timeoffset",
+        "relayfee",
+        "incrementalfee",
     ] {
         assert_eq!(
             raw_field(&elo_net, key),
