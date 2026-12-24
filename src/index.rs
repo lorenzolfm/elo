@@ -284,9 +284,9 @@ pub(crate) struct ConsumerTip {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BlockInput {
-    Block,
-    BlockAndUndo,
     TxSpans,
+    Txids,
+    Filter,
 }
 
 #[derive(Debug)]
@@ -297,43 +297,32 @@ pub(crate) struct ConnectedBlock {
 }
 
 #[derive(Debug)]
-enum BlockData {
-    SpansOnly(Vec<(u32, u32)>),
-    Decoded {
-        block: crate::block::Block,
-        raw_undo: Option<Vec<u8>>,
-        tx_spans: Option<Vec<(u32, u32)>>,
-    },
+struct BlockData {
+    tx_spans: Option<Vec<(u32, u32)>>,
+    txids: Option<Vec<bitcoin_hashes::sha256d::Hash>>,
+    filter: Option<Result<crate::blockfilter::BasicFilter, crate::undo::UndoError>>,
 }
 
 impl ConnectedBlock {
-    fn decoded(&self) -> &crate::block::Block {
-        let BlockData::Decoded { block, .. } = &self.data else {
-            unreachable!("consumer requires a decoded block");
-        };
-        block
-    }
-
-    fn undo(&self) -> &[u8] {
-        let BlockData::Decoded {
-            raw_undo: Some(undo),
-            ..
-        } = &self.data
-        else {
-            unreachable!("consumer requires undo");
-        };
-        undo
-    }
-
     fn tx_spans(&self) -> &[(u32, u32)] {
-        match &self.data {
-            BlockData::SpansOnly(spans)
-            | BlockData::Decoded {
-                tx_spans: Some(spans),
-                ..
-            } => spans,
-            BlockData::Decoded { tx_spans: None, .. } => unreachable!("consumer requires spans"),
-        }
+        let Some(spans) = self.data.tx_spans.as_deref() else {
+            unreachable!("consumer requires spans");
+        };
+        spans
+    }
+
+    fn txids(&self) -> &[bitcoin_hashes::sha256d::Hash] {
+        let Some(txids) = self.data.txids.as_deref() else {
+            unreachable!("consumer requires txids");
+        };
+        txids
+    }
+
+    fn filter(&self) -> Result<&crate::blockfilter::BasicFilter, crate::undo::UndoError> {
+        let Some(filter) = &self.data.filter else {
+            unreachable!("consumer requires filter");
+        };
+        filter.as_ref().map_err(|&error| error)
     }
 }
 
@@ -722,7 +711,7 @@ impl IndexBackend for BlockFilterBackend {
 
     const NAME: IndexName = IndexName::BlockFilter;
     const INITIAL_STATE: Self::State = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
-    const INPUT: BlockInput = BlockInput::BlockAndUndo;
+    const INPUT: BlockInput = BlockInput::Filter;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -767,19 +756,15 @@ impl IndexBackend for BlockFilterBackend {
         block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let block_height = std::num::NonZeroU32::try_from(block.height)
-            .expect("a stored block height fits in u32");
-        let filter = crate::blockfilter::BasicFilter::from_block_and_undo(
-            block_height,
-            block.decoded(),
-            block.undo(),
-        )
-        .map_err(|error| {
-            IndexError::new(IndexErrorKind::CorruptUndo {
-                height: block.height.get(),
-                error,
-            })
-        })?;
+        let filter = block
+            .filter()
+            .map_err(|error| {
+                IndexError::new(IndexErrorKind::CorruptUndo {
+                    height: block.height.get(),
+                    error,
+                })
+            })?
+            .clone();
         assert_eq!(filter.block_hash(), block.block_hash);
         Ok(crate::storage::PendingFilter::new(filter, prev_state))
     }
@@ -964,7 +949,7 @@ impl IndexBackend for TxidBackend {
 
     const NAME: IndexName = IndexName::Txid;
     const INITIAL_STATE: Self::State = 0;
-    const INPUT: BlockInput = BlockInput::Block;
+    const INPUT: BlockInput = BlockInput::Txids;
 
     fn committed_from_store(
         store: &crate::storage::HeaderStore,
@@ -1008,17 +993,13 @@ impl IndexBackend for TxidBackend {
         block: &ConnectedBlock,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let transactions = block
-            .decoded()
-            .transactions
-            .as_ref()
-            .expect("connected block has transactions");
+        let txids = block.txids();
         let mut next_tx_num = prev_state;
-        let mut keys = Vec::with_capacity(transactions.len());
-        for tx in transactions.iter() {
+        let mut keys = Vec::with_capacity(txids.len());
+        for &txid in txids {
             let tx_num = crate::txindex::TxNum::new(next_tx_num)
                 .expect("connected transaction number fits in 40 bits");
-            keys.push(crate::txindex::TxidKey::from_txid(tx.txid(), tx_num));
+            keys.push(crate::txindex::TxidKey::from_txid(txid, tx_num));
             next_tx_num = next_tx_num
                 .checked_add(1)
                 .expect("transaction count fits in u64");
@@ -1370,34 +1351,30 @@ fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BatchInputs {
-    SpansOnly,
-    Decoded { undo: bool, spans: bool },
+struct BatchInputs {
+    spans: bool,
+    txids: bool,
+    filter: bool,
 }
 
 impl BatchInputs {
     fn for_consumers(consumers: &[&mut dyn IndexConsumer]) -> Self {
         assert!(!consumers.is_empty());
         assert!(consumers.len() <= IndexName::COUNT);
-        let mut decoded = false;
-        let mut undo = false;
-        let mut spans = false;
+        let mut inputs = Self {
+            spans: false,
+            txids: false,
+            filter: false,
+        };
         for consumer in consumers {
             match consumer.input() {
-                BlockInput::Block => decoded = true,
-                BlockInput::BlockAndUndo => {
-                    decoded = true;
-                    undo = true;
-                }
-                BlockInput::TxSpans => spans = true,
+                BlockInput::TxSpans => inputs.spans = true,
+                BlockInput::Txids => inputs.txids = true,
+                BlockInput::Filter => inputs.filter = true,
             }
         }
-        if decoded {
-            Self::Decoded { undo, spans }
-        } else {
-            assert!(spans);
-            Self::SpansOnly
-        }
+        assert!(inputs.spans || inputs.txids || inputs.filter);
+        inputs
     }
 
     fn decode(
@@ -1406,46 +1383,141 @@ impl BatchInputs {
         expected_hash: bitcoin_hashes::sha256d::Hash,
         expected_count: u32,
         raw_block: &[u8],
-        raw_undo: Option<Vec<u8>>,
+        raw_undo: Option<&[u8]>,
     ) -> Option<ConnectedBlock> {
-        let (header, count, data) = match self {
-            Self::SpansOnly => {
-                assert!(raw_undo.is_none());
-                let (header, spans) = crate::txindex::decode_header_and_tx_spans(raw_block)?;
-                (header, spans.len(), BlockData::SpansOnly(spans))
-            }
-            Self::Decoded { undo, spans } => {
-                assert_eq!(undo, raw_undo.is_some());
-                let (block, tx_spans) = if spans {
-                    let (block, spans) = crate::txindex::decode_block_with_tx_spans(raw_block)?;
-                    (block, Some(spans))
-                } else {
-                    let mut input = raw_block;
-                    let block = crate::block::Block::decode(&mut input).ok()?;
-                    if !input.is_empty() {
-                        return None;
-                    }
-                    (block, None)
-                };
-                let count = block.transactions.as_ref()?.len();
-                (
-                    block.header,
-                    count,
-                    BlockData::Decoded {
-                        block,
-                        raw_undo,
-                        tx_spans,
-                    },
-                )
-            }
-        };
-        if count != usize::try_from(expected_count).ok()? || header.hash() != expected_hash {
+        assert!(self.spans || self.txids || self.filter);
+        assert_eq!(self.filter, raw_undo.is_some());
+        if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
             return None;
         }
+        let mut input = raw_block;
+        let header = crate::block::BlockHeader::decode(&mut input).ok()?;
+        if header.hash() != expected_hash {
+            return None;
+        }
+        let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
+        let expected_tx_count = usize::try_from(expected_count).ok()?;
+        if !(1..=crate::block::BLOCK_TRANSACTIONS_COUNT_MAX).contains(&tx_count) {
+            return None;
+        }
+        if tx_count != expected_tx_count {
+            return None;
+        }
+        if tx_count
+            > input.len()
+                / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
+        {
+            return None;
+        }
+
+        let mut tx_spans = self.spans.then(|| Vec::with_capacity(tx_count));
+        let mut txids = self.txids.then(|| Vec::with_capacity(tx_count));
+        let mut output_scripts: Vec<&[u8]> = if self.filter {
+            Vec::with_capacity(tx_count)
+        } else {
+            Vec::new()
+        };
+        let mut spend_scan = self
+            .filter
+            .then(|| crate::undo::SpendScan::with_capacity(tx_count));
+        let mut spend_error: Option<crate::undo::UndoError> = None;
+
+        for tx_index in 0..tx_count {
+            let start = raw_block.len() - input.len();
+            let span = if self.filter {
+                let is_coinbase = tx_index == 0;
+                crate::transaction::scan_raw_with_inputs_and_outputs(
+                    &mut input,
+                    |outpoint| {
+                        if !is_coinbase {
+                            if let Some(non_null) =
+                                crate::transaction::NonNullOutPoint::new(outpoint)
+                            {
+                                if let Some(scan) = &mut spend_scan {
+                                    scan.spend(non_null);
+                                }
+                            } else {
+                                spend_error.get_or_insert(crate::undo::UndoError::NullOutPoint);
+                            }
+                        }
+                    },
+                    |script| {
+                        if let Some(&first) = script.first()
+                            && first != crate::script::OP_RETURN
+                        {
+                            output_scripts.push(script);
+                        }
+                    },
+                )
+                .ok()?
+            } else {
+                crate::transaction::scan_raw(&mut input).ok()?
+            };
+
+            if let Some(spans) = &mut tx_spans {
+                let offset = u32::try_from(start).expect("block offset fits in u32");
+                let len = u32::try_from(span.raw().len()).expect("transaction length fits in u32");
+                assert!(
+                    crate::txindex::TxPos {
+                        block_height: 0,
+                        offset,
+                        len,
+                    }
+                    .is_valid()
+                );
+                spans.push((offset, len));
+            }
+
+            if self.txids || self.filter {
+                let txid = span.txid();
+                if let Some(ids) = &mut txids {
+                    ids.push(txid);
+                }
+                if let Some(scan) = &mut spend_scan {
+                    scan.create(txid);
+                }
+            }
+        }
+
+        if !input.is_empty() {
+            return None;
+        }
+        if let Some(spans) = &tx_spans {
+            assert_eq!(spans.len(), tx_count);
+        }
+        if let Some(ids) = &txids {
+            assert_eq!(ids.len(), tx_count);
+        }
+
+        let filter = match (spend_scan, raw_undo) {
+            (Some(scan), Some(undo)) => {
+                let block_height = std::num::NonZeroU32::try_from(height)
+                    .expect("a stored block height fits in u32");
+                let built = match spend_error {
+                    Some(error) => Err(error),
+                    None => {
+                        let spends = scan.finish(expected_hash, block_height);
+                        crate::blockfilter::BasicFilter::from_output_scripts_and_undo(
+                            &spends,
+                            output_scripts,
+                            undo,
+                        )
+                    }
+                };
+                Some(built)
+            }
+            (None, None) => None,
+            _ => unreachable!("filter input requires undo bytes"),
+        };
+
         Some(ConnectedBlock {
             height,
             block_hash: expected_hash,
-            data,
+            data: BlockData {
+                tx_spans,
+                txids,
+                filter,
+            },
         })
     }
 }
@@ -1629,7 +1701,7 @@ fn execute_shared_batch_inner(
                         };
                         let height = height_nz.get();
                         let read_result = if let Some(reader) = segment_reader.as_deref_mut() {
-                            if matches!(inputs, BatchInputs::Decoded { undo: true, .. }) {
+                            if inputs.filter {
                                 crate::storage::read_block_and_undo_with_reader(reader, meta)
                                     .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
                             } else {
@@ -1643,7 +1715,7 @@ fn execute_shared_batch_inner(
                                 rollback_consumers(consumers);
                                 return Ok(Vec::new());
                             }
-                            if matches!(inputs, BatchInputs::Decoded { undo: true, .. }) {
+                            if inputs.filter {
                                 guard
                                     .read_block_and_undo_with_meta(meta)
                                     .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
@@ -1683,7 +1755,7 @@ fn execute_shared_batch_inner(
                             expected_hash,
                             meta.tx_count,
                             &raw_block,
-                            raw_undo,
+                            raw_undo.as_deref(),
                         ) else {
                             let guard = crate::chain::lock_header_store(&store);
                             if store_snapshot_stale(&guard, reorg_epoch) {
@@ -2406,7 +2478,7 @@ mod tests {
         }
 
         fn input(&self) -> super::BlockInput {
-            super::BlockInput::BlockAndUndo
+            super::BlockInput::Filter
         }
 
         fn committed_tip(&self) -> Option<super::ConsumerTip> {
@@ -2447,7 +2519,7 @@ mod tests {
             self.events.push(RecordedEvent::Connect {
                 height: block.height.get(),
                 block_hash: block.block_hash,
-                undo_non_empty: !block.undo().is_empty(),
+                undo_non_empty: block.filter().is_ok(),
             });
             Ok(())
         }
@@ -3814,21 +3886,49 @@ mod tests {
         let hash = network.genesis().hash();
         let wrong_hash = crate::chainparams::Network::Mainnet.genesis().hash();
         let height = std::num::NonZeroUsize::MIN;
+        let empty_undo = crate::undo::encode_undo(hash, &[], &[]);
         for inputs in [
-            super::BatchInputs::SpansOnly,
-            super::BatchInputs::Decoded {
-                undo: false,
-                spans: false,
-            },
-            super::BatchInputs::Decoded {
-                undo: false,
+            super::BatchInputs {
                 spans: true,
+                txids: false,
+                filter: false,
+            },
+            super::BatchInputs {
+                spans: false,
+                txids: true,
+                filter: false,
+            },
+            super::BatchInputs {
+                spans: true,
+                txids: true,
+                filter: false,
+            },
+            super::BatchInputs {
+                spans: false,
+                txids: false,
+                filter: true,
+            },
+            super::BatchInputs {
+                spans: true,
+                txids: false,
+                filter: true,
+            },
+            super::BatchInputs {
+                spans: false,
+                txids: true,
+                filter: true,
+            },
+            super::BatchInputs {
+                spans: true,
+                txids: true,
+                filter: true,
             },
         ] {
-            assert!(inputs.decode(height, hash, 1, &raw, None).is_some());
-            assert!(inputs.decode(height, wrong_hash, 1, &raw, None).is_none());
-            assert!(inputs.decode(height, hash, 2, &raw, None).is_none());
-            assert!(inputs.decode(height, hash, 1, &trailing, None).is_none());
+            let undo = inputs.filter.then_some(empty_undo.as_slice());
+            assert!(inputs.decode(height, hash, 1, &raw, undo).is_some());
+            assert!(inputs.decode(height, wrong_hash, 1, &raw, undo).is_none());
+            assert!(inputs.decode(height, hash, 2, &raw, undo).is_none());
+            assert!(inputs.decode(height, hash, 1, &trailing, undo).is_none());
         }
     }
 
@@ -7386,5 +7486,621 @@ mod tests {
                 "unified index catch-up ({block_count} blocks) all three {all_elapsed:?} {all_reads:?}, txindex only {tx_elapsed:?} {tx_reads:?}"
             );
         });
+    }
+
+    #[test]
+    fn unified_raw_scanner_matches_block_decode_across_tx_kinds_and_combinations() {
+        use crate::serialize::Encode;
+
+        let height = std::num::NonZeroUsize::new(10).unwrap();
+        let height_u32 = std::num::NonZeroU32::new(10).unwrap();
+
+        let coinbase = make_coinbase(
+            10,
+            10,
+            vec![
+                crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x00, 0x14, 0x10, 0x11],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x04, 0xaa, 0xbb, 0xcc, 0xdd],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: Vec::new(),
+                },
+            ],
+        );
+
+        let spent_outpoint_legacy = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+            vout: 0,
+        };
+        let legacy_tx = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: spent_outpoint_legacy,
+                script_sig: vec![0x51],
+                sequence: 0xffff_fffe,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 100_000,
+                    script_pubkey: vec![0x76, 0xa9, 0x14, 0x22, 0x33],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x02, 0xde, 0xad],
+                },
+                crate::transaction::TxOut {
+                    value: 50_000,
+                    script_pubkey: Vec::new(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        let spent_outpoint_segwit = crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]),
+            vout: 1,
+        };
+        let segwit_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: spent_outpoint_segwit,
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+                witness: crate::transaction::Witness::from_reserved_value([0xab; 32]),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: 200_000,
+                    script_pubkey: vec![0x00, 0x14, 0x44, 0x55],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0xff],
+                },
+            ],
+            123,
+        )
+        .unwrap();
+
+        let intra_spend_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: segwit_tx.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+                witness: crate::transaction::Witness::from_reserved_value([0xcd; 32]),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 199_000,
+                script_pubkey: vec![0x51, 0x20, 0x99],
+            }],
+            0,
+        )
+        .unwrap();
+
+        let prev = crate::chainparams::Network::Regtest.genesis();
+        let block = mine_block(prev, coinbase, vec![legacy_tx, segwit_tx, intra_spend_tx]);
+        let mut raw_block = Vec::new();
+        block.encode(&mut raw_block);
+        let block_hash = block.header.hash();
+
+        let spent_coin_legacy = crate::utxo_forest::ForestCoin::new(
+            crate::transaction::Amount::from_satoshis(150_000).unwrap(),
+            crate::transaction::SpendableScript::new(vec![0x76, 0xa9, 0x01, 0x77]).unwrap(),
+            std::num::NonZeroU32::new(1).unwrap(),
+            false,
+            crate::utxo_forest::OutNum::new(1).unwrap(),
+        );
+        let spent_coin_segwit = crate::utxo_forest::ForestCoin::new(
+            crate::transaction::Amount::from_satoshis(250_000).unwrap(),
+            crate::transaction::SpendableScript::new(vec![0x00, 0x14, 0x88, 0x99]).unwrap(),
+            std::num::NonZeroU32::new(2).unwrap(),
+            false,
+            crate::utxo_forest::OutNum::new(2).unwrap(),
+        );
+        let raw_undo = crate::undo::encode_undo(
+            block_hash,
+            &[
+                (
+                    crate::transaction::NonNullOutPoint::new(spent_outpoint_legacy).unwrap(),
+                    spent_coin_legacy,
+                ),
+                (
+                    crate::transaction::NonNullOutPoint::new(spent_outpoint_segwit).unwrap(),
+                    spent_coin_segwit,
+                ),
+            ],
+            &[],
+        );
+
+        let decoded_block = crate::block::Block::decode_exact(&raw_block).unwrap();
+        let decoded_txs = decoded_block.transactions.as_ref().unwrap();
+        let expected_txids: Vec<bitcoin_hashes::sha256d::Hash> =
+            decoded_txs.iter().map(|tx| tx.txid()).collect();
+        let expected_spans = crate::txindex::tx_spans_from_raw_block(&raw_block).unwrap();
+        let expected_filter = crate::blockfilter::BasicFilter::from_block_and_undo(
+            height_u32,
+            &decoded_block,
+            &raw_undo,
+        )
+        .unwrap();
+
+        for spans in [false, true] {
+            for txids in [false, true] {
+                for filter in [false, true] {
+                    if !spans && !txids && !filter {
+                        continue;
+                    }
+                    let inputs = super::BatchInputs {
+                        spans,
+                        txids,
+                        filter,
+                    };
+                    let undo = filter.then_some(raw_undo.as_slice());
+                    let connected = inputs
+                        .decode(height, block_hash, 4, &raw_block, undo)
+                        .unwrap();
+
+                    if spans {
+                        assert_eq!(connected.tx_spans(), expected_spans.as_slice());
+                        let (positions, next_count) =
+                            <super::TxposBackend as super::IndexBackend>::build_block(
+                                &connected, 10,
+                            )
+                            .unwrap();
+                        assert_eq!(next_count, 14);
+                        assert_eq!(positions.len(), expected_spans.len());
+                        for (pos, &(offset, len)) in positions.iter().zip(expected_spans.iter()) {
+                            assert_eq!(pos.block_height, 10);
+                            assert_eq!(pos.offset, offset);
+                            assert_eq!(pos.len, len);
+                        }
+                    }
+                    if txids {
+                        assert_eq!(connected.txids(), expected_txids.as_slice());
+                        let (keys, next_count) =
+                            <super::TxidBackend as super::IndexBackend>::build_block(
+                                &connected, 10,
+                            )
+                            .unwrap();
+                        assert_eq!(next_count, 14);
+                        let expected_keys: Vec<crate::txindex::TxidKey> = expected_txids
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &txid)| {
+                                crate::txindex::TxidKey::from_txid(
+                                    txid,
+                                    crate::txindex::TxNum::new(10 + i as u64).unwrap(),
+                                )
+                            })
+                            .collect();
+                        assert_eq!(keys, expected_keys);
+                    }
+                    if filter {
+                        let built_filter = connected.filter().unwrap();
+                        assert_eq!(built_filter.as_bytes(), expected_filter.as_bytes());
+                        assert_eq!(built_filter.block_hash(), expected_filter.block_hash());
+                        let (pending, header) =
+                            <super::BlockFilterBackend as super::IndexBackend>::build_block(
+                                &connected,
+                                crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+                            )
+                            .unwrap();
+                        let (expected_pending, expected_header) =
+                            crate::storage::PendingFilter::new(
+                                expected_filter.clone(),
+                                crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+                            );
+                        assert_eq!(header, expected_header);
+                        assert_eq!(pending.record(), expected_pending.record());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unified_raw_scanner_rejects_malformed_blocks_and_reports_null_outpoint_as_corrupt_undo() {
+        use crate::serialize::Encode;
+
+        let network = crate::chainparams::Network::Regtest;
+        let genesis_raw = network.genesis_block_bytes();
+        let genesis_hash = network.genesis().hash();
+        let height = std::num::NonZeroUsize::MIN;
+        let empty_undo = crate::undo::encode_undo(genesis_hash, &[], &[]);
+
+        let all_inputs = super::BatchInputs {
+            spans: true,
+            txids: true,
+            filter: true,
+        };
+
+        assert!(
+            all_inputs
+                .decode(
+                    height,
+                    genesis_hash,
+                    1,
+                    &genesis_raw[..80],
+                    Some(&empty_undo)
+                )
+                .is_none()
+        );
+        assert!(
+            all_inputs
+                .decode(
+                    height,
+                    genesis_hash,
+                    1,
+                    &genesis_raw[..genesis_raw.len() - 1],
+                    Some(&empty_undo),
+                )
+                .is_none()
+        );
+
+        let mut oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
+        oversized[..80].copy_from_slice(&genesis_raw[..80]);
+        assert!(
+            all_inputs
+                .decode(height, genesis_hash, 1, &oversized, Some(&empty_undo))
+                .is_none()
+        );
+
+        let mut zero_tx = genesis_raw[..80].to_vec();
+        zero_tx.push(0);
+        assert!(
+            all_inputs
+                .decode(height, genesis_hash, 0, &zero_tx, Some(&empty_undo))
+                .is_none()
+        );
+
+        let mut too_many = genesis_raw[..80].to_vec();
+        let over_limit = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX + 1;
+        crate::serialize::write_compact_size(&mut too_many, over_limit);
+        assert!(
+            all_inputs
+                .decode(
+                    height,
+                    genesis_hash,
+                    u32::try_from(over_limit).unwrap(),
+                    &too_many,
+                    Some(&empty_undo),
+                )
+                .is_none()
+        );
+
+        let mut invalid_witness_flag_block = genesis_raw[..80].to_vec();
+        invalid_witness_flag_block.push(1);
+        invalid_witness_flag_block.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x01, 0x01, 0xaa,
+            0x00, 0x00, 0x00, 0x00,
+        ]);
+        assert!(
+            all_inputs
+                .decode(
+                    height,
+                    genesis_hash,
+                    1,
+                    &invalid_witness_flag_block,
+                    Some(&empty_undo),
+                )
+                .is_none()
+        );
+
+        let mut superfluous_witness_block = genesis_raw[..80].to_vec();
+        superfluous_witness_block.push(1);
+        superfluous_witness_block.extend_from_slice(&[
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+            0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ]);
+        assert!(
+            all_inputs
+                .decode(
+                    height,
+                    genesis_hash,
+                    1,
+                    &superfluous_witness_block,
+                    Some(&empty_undo),
+                )
+                .is_none()
+        );
+
+        let null_input_tx = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig: vec![0x51],
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let cb = make_coinbase(
+            1,
+            1,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let null_block = mine_block(network.genesis(), cb, vec![null_input_tx]);
+        let mut null_raw = Vec::new();
+        null_block.encode(&mut null_raw);
+        let null_hash = null_block.header.hash();
+        let null_undo = crate::undo::encode_undo(null_hash, &[], &[]);
+
+        let connected = all_inputs
+            .decode(height, null_hash, 2, &null_raw, Some(&null_undo))
+            .unwrap();
+        let Err(err) = <super::BlockFilterBackend as super::IndexBackend>::build_block(
+            &connected,
+            crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+        ) else {
+            panic!("expected CorruptUndo error");
+        };
+        assert_eq!(
+            err.kind(),
+            super::IndexErrorKind::CorruptUndo {
+                height: 1,
+                error: crate::undo::UndoError::NullOutPoint,
+            }
+        );
+
+        let mut null_trailing = null_raw;
+        null_trailing.push(0);
+        assert!(
+            all_inputs
+                .decode(height, null_hash, 2, &null_trailing, Some(&null_undo))
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_unified_raw_block_scanner_64_segwit_blocks() {
+        use crate::serialize::Encode;
+
+        const BLOCK_COUNT: usize = 64;
+        const TXS_PER_BLOCK: usize = 500;
+        const RUNS: usize = 5;
+
+        struct BenchBlock {
+            height: std::num::NonZeroUsize,
+            hash: bitcoin_hashes::sha256d::Hash,
+            tx_count: u32,
+            raw_block: Vec<u8>,
+            raw_undo: Vec<u8>,
+        }
+
+        let mut prev = crate::chainparams::Network::Regtest.genesis();
+        let mut raw_blocks: Vec<BenchBlock> = Vec::with_capacity(BLOCK_COUNT);
+
+        for block_idx in 0..BLOCK_COUNT {
+            let height = block_idx + 2;
+            let height_nz = std::num::NonZeroUsize::new(height).unwrap();
+            let cb = make_coinbase(
+                height,
+                u32::try_from(height).unwrap(),
+                vec![crate::transaction::TxOut {
+                    value: 5_000_000_000,
+                    script_pubkey: vec![0x00, 0x14, (block_idx & 0xff) as u8, 0x01],
+                }],
+            );
+            let mut rest = Vec::with_capacity(TXS_PER_BLOCK - 1);
+            let mut spent_coins = Vec::with_capacity(TXS_PER_BLOCK - 1);
+            for tx_idx in 1..TXS_PER_BLOCK {
+                let mut txid_bytes = [0u8; 32];
+                txid_bytes[0..4].copy_from_slice(&(block_idx as u32).to_le_bytes());
+                txid_bytes[4..8].copy_from_slice(&(tx_idx as u32).to_le_bytes());
+                txid_bytes[31] = 0x01;
+                let outpoint = crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes),
+                    vout: (tx_idx % 4) as u32,
+                };
+                let mut witness_val = [0u8; 32];
+                witness_val[0..4].copy_from_slice(&(tx_idx as u32).to_le_bytes());
+                let tx = crate::transaction::Transaction::new(
+                    2,
+                    vec![crate::transaction::TxIn {
+                        previous_output: outpoint,
+                        script_sig: Vec::new(),
+                        sequence: 0xffff_fffe,
+                        witness: crate::transaction::Witness::from_reserved_value(witness_val),
+                    }],
+                    vec![
+                        crate::transaction::TxOut {
+                            value: 100_000,
+                            script_pubkey: vec![
+                                0x00,
+                                0x14,
+                                (block_idx & 0xff) as u8,
+                                (tx_idx & 0xff) as u8,
+                                ((tx_idx >> 8) & 0xff) as u8,
+                            ],
+                        },
+                        crate::transaction::TxOut {
+                            value: 50_000,
+                            script_pubkey: vec![
+                                0x51,
+                                0x20,
+                                (block_idx & 0xff) as u8,
+                                (tx_idx & 0xff) as u8,
+                            ],
+                        },
+                    ],
+                    0,
+                )
+                .unwrap();
+                rest.push(tx);
+                let coin = crate::utxo_forest::ForestCoin::new(
+                    crate::transaction::Amount::from_satoshis(160_000).unwrap(),
+                    crate::transaction::SpendableScript::new(vec![
+                        0x00,
+                        0x14,
+                        (tx_idx & 0xff) as u8,
+                        0xee,
+                    ])
+                    .unwrap(),
+                    std::num::NonZeroU32::new(1).unwrap(),
+                    false,
+                    crate::utxo_forest::OutNum::new(u64::try_from(tx_idx).unwrap()).unwrap(),
+                );
+                spent_coins.push((
+                    crate::transaction::NonNullOutPoint::new(outpoint).unwrap(),
+                    coin,
+                ));
+            }
+            let block = mine_block(prev, cb, rest);
+            prev = block.header;
+            let hash = block.header.hash();
+            let mut raw_block = Vec::new();
+            block.encode(&mut raw_block);
+            let raw_undo = crate::undo::encode_undo(hash, &spent_coins, &[]);
+            raw_blocks.push(BenchBlock {
+                height: height_nz,
+                hash,
+                tx_count: u32::try_from(TXS_PER_BLOCK).unwrap(),
+                raw_block,
+                raw_undo,
+            });
+        }
+
+        let inputs = super::BatchInputs {
+            spans: true,
+            txids: true,
+            filter: true,
+        };
+
+        let mut unified_times = Vec::with_capacity(RUNS);
+        let mut legacy_times = Vec::with_capacity(RUNS);
+        let mut unified_checksum = Vec::new();
+        let mut legacy_checksum = Vec::new();
+
+        for run in 0..RUNS {
+            let start = std::time::Instant::now();
+            let mut txpos_state = 0u64;
+            let mut txid_state = 0u64;
+            let mut filter_state = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
+            for item in &raw_blocks {
+                let connected = inputs
+                    .decode(
+                        item.height,
+                        item.hash,
+                        item.tx_count,
+                        &item.raw_block,
+                        Some(&item.raw_undo),
+                    )
+                    .unwrap();
+                let (positions, next_txpos) =
+                    <super::TxposBackend as super::IndexBackend>::build_block(
+                        &connected,
+                        txpos_state,
+                    )
+                    .unwrap();
+                let (keys, next_txid) = <super::TxidBackend as super::IndexBackend>::build_block(
+                    &connected, txid_state,
+                )
+                .unwrap();
+                let (_pending_filter, next_filter) =
+                    <super::BlockFilterBackend as super::IndexBackend>::build_block(
+                        &connected,
+                        filter_state,
+                    )
+                    .unwrap();
+                txpos_state = next_txpos;
+                txid_state = next_txid;
+                filter_state = next_filter;
+                if run == 0 {
+                    unified_checksum.push((
+                        positions,
+                        keys,
+                        connected.filter().unwrap().as_bytes().to_vec(),
+                        next_filter,
+                    ));
+                }
+            }
+            unified_times.push(start.elapsed());
+
+            let start = std::time::Instant::now();
+            let mut txpos_state = 0u64;
+            let mut txid_state = 0u64;
+            let mut filter_state = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
+            for item in &raw_blocks {
+                let block = crate::block::Block::decode_exact(&item.raw_block).unwrap();
+                let spans = crate::txindex::tx_spans_from_raw_block(&item.raw_block).unwrap();
+                let block_height = u32::try_from(item.height.get()).unwrap();
+                let positions: Vec<crate::txindex::TxPos> = spans
+                    .iter()
+                    .map(|&(offset, len)| crate::txindex::TxPos {
+                        block_height,
+                        offset,
+                        len,
+                    })
+                    .collect();
+                txpos_state += positions.len() as u64;
+                let txs = block.transactions.as_ref().unwrap();
+                let mut keys = Vec::with_capacity(txs.len());
+                for tx in txs.iter() {
+                    keys.push(crate::txindex::TxidKey::from_txid(
+                        tx.txid(),
+                        crate::txindex::TxNum::new(txid_state).unwrap(),
+                    ));
+                    txid_state += 1;
+                }
+                let filter = crate::blockfilter::BasicFilter::from_block_and_undo(
+                    std::num::NonZeroU32::try_from(item.height).unwrap(),
+                    &block,
+                    &item.raw_undo,
+                )
+                .unwrap();
+                let filter_bytes = filter.as_bytes().to_vec();
+                let (_pending_filter, next_filter) =
+                    crate::storage::PendingFilter::new(filter, filter_state);
+                filter_state = next_filter;
+                if run == 0 {
+                    legacy_checksum.push((positions, keys, filter_bytes, next_filter));
+                }
+            }
+            assert_eq!(txpos_state, (BLOCK_COUNT * TXS_PER_BLOCK) as u64);
+            assert_eq!(txid_state, (BLOCK_COUNT * TXS_PER_BLOCK) as u64);
+            legacy_times.push(start.elapsed());
+        }
+
+        assert_eq!(unified_checksum, legacy_checksum);
+        unified_times.sort();
+        legacy_times.sort();
+        let unified_median = unified_times[RUNS / 2];
+        let legacy_median = legacy_times[RUNS / 2];
+        let unified_bps = BLOCK_COUNT as f64 / unified_median.as_secs_f64();
+        let legacy_bps = BLOCK_COUNT as f64 / legacy_median.as_secs_f64();
+        let speedup = legacy_median.as_secs_f64() / unified_median.as_secs_f64();
+        eprintln!(
+            "64 SegWit blocks x 500 txs (all 3 backends): legacy Block::decode median={legacy_median:?} ({legacy_bps:.1} blk/s) vs unified raw scanner median={unified_median:?} ({unified_bps:.1} blk/s), speedup={speedup:.2}x"
+        );
     }
 }

@@ -2127,23 +2127,33 @@ fn skip_fixed(input: &mut &[u8], size: usize) -> Result<(), crate::serialize::Er
     Ok(())
 }
 
-fn skip_inputs(input: &mut &[u8], count: usize) -> Result<(), crate::serialize::Error> {
+fn scan_inputs(
+    input: &mut &[u8],
+    count: usize,
+    mut on_input: impl FnMut(OutPoint),
+) -> Result<(), crate::serialize::Error> {
     for _ in 0..count {
         let start = input.len();
-        skip_fixed(input, 32 + size_of::<u32>())?;
+        let previous_output = OutPoint::decode(input)?;
         crate::serialize::read_bytes(input)?;
         skip_fixed(input, size_of::<u32>())?;
         assert!(start - input.len() >= TxIn::SIZE_MIN);
+        on_input(previous_output);
     }
     Ok(())
 }
 
-fn skip_outputs(input: &mut &[u8], count: usize) -> Result<(), crate::serialize::Error> {
+fn scan_outputs<'a>(
+    input: &mut &'a [u8],
+    count: usize,
+    mut on_output: impl FnMut(&'a [u8]),
+) -> Result<(), crate::serialize::Error> {
     for _ in 0..count {
         let start = input.len();
         skip_fixed(input, size_of::<i64>())?;
-        crate::serialize::read_bytes(input)?;
+        let script_pubkey = crate::serialize::read_bytes(input)?;
         assert!(start - input.len() >= TxOut::SIZE_MIN);
+        on_output(script_pubkey);
     }
     Ok(())
 }
@@ -2156,16 +2166,18 @@ fn skip_witness_stack(input: &mut &[u8]) -> Result<bool, crate::serialize::Error
     Ok(count > 0)
 }
 
-pub(crate) fn scan_raw<'a>(
+pub(crate) fn scan_raw_with_inputs_and_outputs<'a>(
     input: &mut &'a [u8],
+    on_input: impl FnMut(OutPoint),
+    on_output: impl FnMut(&'a [u8]),
 ) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
     let start = *input;
     skip_fixed(input, size_of::<u32>())?;
     let input_count = crate::serialize::read_compact_size(input)?;
     let transfers = if input_count > 0 {
-        skip_inputs(input, input_count)?;
+        scan_inputs(input, input_count, on_input)?;
         let output_count = crate::serialize::read_compact_size(input)?;
-        skip_outputs(input, output_count)?;
+        scan_outputs(input, output_count, on_output)?;
         None
     } else {
         let flags = u8::decode(input)?;
@@ -2174,9 +2186,9 @@ pub(crate) fn scan_raw<'a>(
         } else {
             let transfers_start = *input;
             let witness_input_count = crate::serialize::read_compact_size(input)?;
-            skip_inputs(input, witness_input_count)?;
+            scan_inputs(input, witness_input_count, on_input)?;
             let output_count = crate::serialize::read_compact_size(input)?;
-            skip_outputs(input, output_count)?;
+            scan_outputs(input, output_count, on_output)?;
             let transfers = &transfers_start[..transfers_start.len() - input.len()];
             if flags & WITNESS_FLAG == 0 {
                 return Err(crate::serialize::Error::TransactionFlags(flags));
@@ -2203,6 +2215,19 @@ pub(crate) fn scan_raw<'a>(
     let raw = &start[..start.len() - input.len()];
     assert!(raw.len() >= Transaction::SIZE_MIN);
     Ok(RawTransactionSpan { raw, transfers })
+}
+
+pub(crate) fn scan_raw_with_outputs<'a>(
+    input: &mut &'a [u8],
+    on_output: impl FnMut(&'a [u8]),
+) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
+    scan_raw_with_inputs_and_outputs(input, |_| {}, on_output)
+}
+
+pub(crate) fn scan_raw<'a>(
+    input: &mut &'a [u8],
+) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
+    scan_raw_with_outputs(input, |_| {})
 }
 
 pub(crate) trait SizeMin {
@@ -3736,6 +3761,114 @@ mod tests {
             let mut scan_cursor = bytes.as_slice();
             let scan_err = super::scan_raw(&mut scan_cursor).unwrap_err();
             assert_eq!(scan_err, decode_err);
+        }
+    }
+
+    #[test]
+    fn scan_raw_with_outputs_and_inputs_matches_decoded_transactions() {
+        let legacy = super::Transaction::new(
+            1,
+            vec![super::TxIn {
+                previous_output: super::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+                    vout: 0,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffff_fffe,
+                witness: super::Witness::default(),
+            }],
+            vec![
+                super::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51, 0x52],
+                },
+                super::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x02, 0xaa, 0xbb],
+                },
+                super::TxOut {
+                    value: 500,
+                    script_pubkey: Vec::new(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        let segwit = super::Transaction::new(
+            2,
+            vec![
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_ffff,
+                    witness: super::Witness::from_reserved_value([0xaa; 32]),
+                },
+                super::TxIn {
+                    previous_output: super::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x33; 32]),
+                        vout: 2,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: 0xffff_ffff,
+                    witness: super::Witness::default(),
+                },
+            ],
+            vec![
+                super::TxOut {
+                    value: 2_000,
+                    script_pubkey: vec![0x00, 0x14, 0x01, 0x02],
+                },
+                super::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_RETURN, 0x01, 0xcc],
+                },
+            ],
+            42,
+        )
+        .unwrap();
+
+        let empty = super::Transaction::new(1, Vec::new(), Vec::new(), 0).unwrap();
+
+        for tx in [legacy, segwit, empty] {
+            let mut raw = Vec::new();
+            tx.encode(&mut raw);
+
+            let mut out_only_cursor = raw.as_slice();
+            let mut out_only_scripts = Vec::new();
+            let span_out = super::scan_raw_with_outputs(&mut out_only_cursor, |script| {
+                out_only_scripts.push(script);
+            })
+            .unwrap();
+            assert!(out_only_cursor.is_empty());
+            assert_eq!(span_out.raw(), raw.as_slice());
+            assert_eq!(span_out.txid(), tx.txid());
+
+            let expected_outputs: Vec<&[u8]> = tx
+                .outputs()
+                .iter()
+                .map(|o| o.script_pubkey.as_slice())
+                .collect();
+            assert_eq!(out_only_scripts, expected_outputs);
+
+            let mut io_cursor = raw.as_slice();
+            let mut scanned_inputs = Vec::new();
+            let mut scanned_outputs = Vec::new();
+            let span_io = super::scan_raw_with_inputs_and_outputs(
+                &mut io_cursor,
+                |outpoint| scanned_inputs.push(outpoint),
+                |script| scanned_outputs.push(script),
+            )
+            .unwrap();
+            assert!(io_cursor.is_empty());
+            assert_eq!(span_io, span_out);
+            let expected_inputs: Vec<super::OutPoint> =
+                tx.inputs().iter().map(|i| i.previous_output).collect();
+            assert_eq!(scanned_inputs, expected_inputs);
+            assert_eq!(scanned_outputs, expected_outputs);
         }
     }
 }

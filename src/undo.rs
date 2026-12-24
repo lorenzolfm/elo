@@ -121,24 +121,46 @@ pub(crate) struct BlockSpends {
 }
 
 #[derive(Default)]
-struct SpendScan {
+pub(crate) struct SpendScan {
     created_txids: std::collections::HashSet<bitcoin_hashes::sha256d::Hash>,
     outpoints: Vec<crate::transaction::NonNullOutPoint>,
 }
 
 impl SpendScan {
-    fn create(&mut self, txid: bitcoin_hashes::sha256d::Hash) {
+    pub(crate) fn with_capacity(tx_count: usize) -> Self {
+        Self {
+            created_txids: std::collections::HashSet::with_capacity(tx_count),
+            outpoints: Vec::new(),
+        }
+    }
+
+    pub(crate) fn create(&mut self, txid: bitcoin_hashes::sha256d::Hash) {
         self.created_txids.insert(txid);
     }
 
-    fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
+    pub(crate) fn spend(&mut self, outpoint: crate::transaction::NonNullOutPoint) {
         if !self.created_txids.contains(&outpoint.outpoint().txid) {
             self.outpoints.push(outpoint);
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        block_height: std::num::NonZeroU32,
+    ) -> BlockSpends {
+        BlockSpends {
+            block_hash,
+            block_height,
+            outpoints: self.outpoints,
         }
     }
 }
 
 impl BlockSpends {
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
     pub(crate) fn from_checked(block: &crate::block::CheckedBlock) -> Option<BlockSpends> {
         let position = block.position();
         let mut scan = SpendScan::default();
