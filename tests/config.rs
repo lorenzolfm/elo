@@ -561,3 +561,55 @@ fn proxy_routing_validation_and_startup_events() {
     assert!(lines[3].contains("--connect"), "{lines:?}");
     assert!(lines[3].contains("addrman.dat"), "{lines:?}");
 }
+
+#[test]
+fn standalone_regtest_without_rpc_exits_with_code_2() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["regtest"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "elo: standalone regtest requires '--rpc' (with '--datadir', '--rpc-cookie', or '--rpc-auth'), or '--peer'/'--connect' to dial a peer"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("usage: elo"), "{stderr}");
+    assert!(stderr.contains("--help"), "{stderr}");
+
+    let dir = temp_dir("standalone-regtest-config");
+    let conf = dir.join("elo.toml");
+    std::fs::write(
+        &conf,
+        "peer = [\"127.0.0.1:18444\"]\n\n[regtest]\npeer = []\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--conf", conf.to_str().unwrap(), "regtest"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    assert!(
+        stderr.contains(&format!(
+            "elo: {}:4: standalone regtest requires 'rpc' (with 'datadir', 'rpc-cookie', or 'rpc-auth'), or 'peer'/'connect' to dial a peer",
+            conf.display()
+        )),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("usage: elo"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

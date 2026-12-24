@@ -13,8 +13,9 @@ inspired by TigerBeetle rather than a generic embedded key-value store.
 > headers, validates full witness and Taproot blocks into a persistent UTXO set, relays
 > transactions through a fee-ordered mempool, and serves chain, network, mempool, and
 > submission JSON-RPC, Prometheus metrics, and structured logs
-> across `mainnet`, `testnet4`, `signet`, and `regtest`. `elo regtest` runs without peers and
-> generates its own blocks. Inbound P2P, wallet, and block templates are not built yet.
+> across `mainnet`, `testnet4`, `signet`, and `regtest`. Standalone `regtest`
+> (for example `elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest`) requires `--rpc`,
+> runs without peers, and generates its own blocks. Inbound P2P, wallet, and block templates are not built yet.
 
 ## Quickstart
 

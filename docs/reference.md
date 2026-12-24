@@ -207,9 +207,17 @@ seeds fail or yield no dialable peer, elo falls back to the network's fixed
 seed addresses.
 
 Regtest has no seeds. Without `--peer` or `--connect` (and with no `connect` and
-no or an empty `peer` in `elo.toml`), `elo regtest` runs standalone: it dials no
+no or an empty `peer` in `elo.toml`), `elo` on `regtest` runs standalone: it dials no
 peers, looks up no seeds, uses no anchors, and gives no `No peers connected`
-warning. The [mining RPCs](#mining) make its blocks. On start, a standalone elo
+warning. Only JSON-RPC can give a standalone elo blocks or peers, so it requires
+`--rpc` or `rpc` in `elo.toml` (with a datadir, an RPC cookie path, or an RPC
+user). Without it, elo exits with code 2. For example:
+
+```sh
+elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest
+```
+
+The [mining RPCs](#mining) make its blocks. On start, a standalone elo
 drops stored headers above its last connected block, because no peer can send
 those blocks. A clean stop (`stop`, SIGINT or SIGTERM) saves all blocks. After a
 crash or SIGKILL, a standalone elo loses the blocks since its last flush to disk,
@@ -315,7 +323,7 @@ so a global list can contain a duplicate on one network and be valid on another.
 The active network's list replaces the global list. CLI `--peer` or `--connect`
 replaces the entire configured list and selects the corresponding mode.
 `peer = []` clears inherited targets and restores automatic discovery, or
-standalone mode on regtest.
+standalone mode on regtest (which requires `rpc`).
 `connect` requires at least one target and disables automatic discovery.
 
 `signetchallenge` takes a hex string, and `signetseednode` takes a non-empty array of
