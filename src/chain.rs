@@ -1268,11 +1268,7 @@ impl Chain {
         txid: [u8; 32],
     ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
         let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
-        Ok(self
-            .inner
-            .borrow()
-            .lookup_transaction(hash)?
-            .map(|(stored, _)| stored))
+        self.inner.borrow().lookup_transaction(hash)
     }
 
     pub(crate) fn open_with_storage_work_min(
@@ -2797,10 +2793,11 @@ impl ChainInner {
                 }
             };
             resolved.push(ResolvedTxCandidate {
-                tx_num,
-                pos,
-                height,
-                expected_hash,
+                location: TxCandidateLocation {
+                    tx_num,
+                    pos,
+                    expected_hash,
+                },
                 block_time,
                 confirmations,
                 txpos_meta_plan,
@@ -2813,13 +2810,7 @@ impl ChainInner {
     pub(crate) fn lookup_transaction(
         &self,
         target_txid: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<
-        Option<(
-            crate::index::StoredTransaction,
-            crate::transaction::Transaction,
-        )>,
-        crate::index::IndexError,
-    > {
+    ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(None);
         };
@@ -2877,18 +2868,17 @@ impl ChainInner {
                     store_ref.read_block_part(height_nz, offset, len)
                 }),
             };
-            if let Some(found) = verify_tx_candidate(
+            if let Some((stored, _)) = verify_tx_candidate(
                 target_txid,
                 TxCandidateLocation {
                     tx_num,
                     pos,
-                    height,
                     expected_hash,
                 },
                 || store.txpos_meta(height),
                 block_source,
             )? {
-                return Ok(Some(found));
+                return Ok(Some(stored));
             }
         }
         Ok(None)
@@ -5555,10 +5545,7 @@ impl TxIndexLookupPlan {
 
 #[derive(Debug)]
 pub(crate) struct ResolvedTxCandidate {
-    tx_num: u64,
-    pos: crate::txindex::TxPos,
-    height: usize,
-    expected_hash: bitcoin_hashes::sha256d::Hash,
+    location: TxCandidateLocation,
     block_time: u32,
     confirmations: std::num::NonZeroU64,
     txpos_meta_plan: crate::storage::StoredTxposMetaReadPlan,
@@ -5571,11 +5558,17 @@ pub(crate) enum TxCandidatesResolution {
     Ready(Vec<ResolvedTxCandidate>),
 }
 
+#[derive(Clone, Copy, Debug)]
 struct TxCandidateLocation {
     tx_num: u64,
     pos: crate::txindex::TxPos,
-    height: usize,
     expected_hash: bitcoin_hashes::sha256d::Hash,
+}
+
+impl TxCandidateLocation {
+    fn height(self) -> usize {
+        usize::try_from(self.pos.block_height).expect("block height fits in usize")
+    }
 }
 
 enum TxBlockBytesSource<F> {
@@ -5585,13 +5578,13 @@ enum TxBlockBytesSource<F> {
 
 fn verify_tx_candidate<R, B>(
     target_txid: bitcoin_hashes::sha256d::Hash,
-    candidate: TxCandidateLocation,
+    location: TxCandidateLocation,
     read_txpos_meta: R,
     block_source: TxBlockBytesSource<B>,
 ) -> Result<
     Option<(
         crate::index::StoredTransaction,
-        crate::transaction::Transaction,
+        crate::transaction::HashedTransaction,
     )>,
     crate::index::IndexError,
 >
@@ -5599,6 +5592,11 @@ where
     R: FnOnce() -> Result<crate::storage::TxIndexHeightMeta, crate::storage::ReadBlockError>,
     B: FnOnce(u32, u32) -> Result<Vec<u8>, crate::storage::ReadBlockError>,
 {
+    let height = location.height();
+    match &block_source {
+        TxBlockBytesSource::Genesis(_) => assert_eq!(height, 0),
+        TxBlockBytesSource::Stored(_) => assert!(height > 0),
+    }
     let txpos_meta = match read_txpos_meta() {
         Ok(meta) => meta,
         Err(crate::storage::ReadBlockError::Io(error)) => {
@@ -5608,39 +5606,37 @@ where
         }
         Err(crate::storage::ReadBlockError::Corrupt) => {
             return Err(crate::index::IndexError::new(
-                crate::index::IndexErrorKind::CorruptTxposMeta {
-                    height: candidate.height,
-                },
+                crate::index::IndexErrorKind::CorruptTxposMeta { height },
             ));
         }
     };
-    if candidate.tx_num >= txpos_meta.end_tx_num {
+    if location.tx_num >= txpos_meta.end_tx_num {
         return Err(crate::index::IndexError::new(
             crate::index::IndexErrorKind::CorruptTxpos {
-                tx_num: candidate.tx_num,
+                tx_num: location.tx_num,
             },
         ));
     }
-    if txpos_meta.block_hash != *candidate.expected_hash.as_byte_array() {
+    if txpos_meta.block_hash != *location.expected_hash.as_byte_array() {
         return Ok(None);
     }
     let raw_tx = match block_source {
         TxBlockBytesSource::Genesis(network) => {
             let genesis = network.genesis_block_bytes();
-            let start = usize::try_from(candidate.pos.offset).expect("offset fits in usize");
+            let start = usize::try_from(location.pos.offset).expect("offset fits in usize");
             let end =
-                start.checked_add(usize::try_from(candidate.pos.len).expect("len fits in usize"));
+                start.checked_add(usize::try_from(location.pos.len).expect("len fits in usize"));
             let Some(slice) = end.and_then(|end| genesis.get(start..end)) else {
                 return Err(crate::index::IndexError::new(
                     crate::index::IndexErrorKind::CorruptTxpos {
-                        tx_num: candidate.tx_num,
+                        tx_num: location.tx_num,
                     },
                 ));
             };
             slice.to_vec()
         }
         TxBlockBytesSource::Stored(read_part) => {
-            match read_part(candidate.pos.offset, candidate.pos.len) {
+            match read_part(location.pos.offset, location.pos.len) {
                 Ok(bytes) => bytes,
                 Err(crate::storage::ReadBlockError::Io(error)) => {
                     return Err(crate::index::IndexError::new(
@@ -5649,9 +5645,7 @@ where
                 }
                 Err(crate::storage::ReadBlockError::Corrupt) => {
                     return Err(crate::index::IndexError::new(
-                        crate::index::IndexErrorKind::CorruptBlock {
-                            height: candidate.height,
-                        },
+                        crate::index::IndexErrorKind::CorruptBlock { height },
                     ));
                 }
             }
@@ -5661,27 +5655,24 @@ where
     let Ok(tx) = <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut slice)
     else {
         return Err(crate::index::IndexError::new(
-            crate::index::IndexErrorKind::CorruptBlock {
-                height: candidate.height,
-            },
+            crate::index::IndexErrorKind::CorruptBlock { height },
         ));
     };
     if !slice.is_empty() {
         return Err(crate::index::IndexError::new(
-            crate::index::IndexErrorKind::CorruptBlock {
-                height: candidate.height,
-            },
+            crate::index::IndexErrorKind::CorruptBlock { height },
         ));
     }
-    if tx.txid() == target_txid {
+    let transaction = crate::transaction::HashedTransaction::new(tx);
+    if transaction.txid() == target_txid {
         return Ok(Some((
             crate::index::StoredTransaction {
                 txid: target_txid,
-                block_hash: candidate.expected_hash,
-                block_height: candidate.height,
+                block_hash: location.expected_hash,
+                block_height: height,
                 bytes: raw_tx,
             },
-            tx,
+            transaction,
         )));
     }
     Ok(None)
@@ -5698,20 +5689,15 @@ pub(crate) fn resolve_and_verify_tx_candidates(
                 TxBlockBytesSource::Stored(|offset, len| plan.read_part(offset, len))
             }
         };
-        if let Some((stored, tx)) = verify_tx_candidate(
+        if let Some((stored, transaction)) = verify_tx_candidate(
             target_txid,
-            TxCandidateLocation {
-                tx_num: candidate.tx_num,
-                pos: candidate.pos,
-                height: candidate.height,
-                expected_hash: candidate.expected_hash,
-            },
+            candidate.location,
             || candidate.txpos_meta_plan.read(),
             block_source,
         )? {
             return Ok(Some(IndexedTransaction {
                 stored,
-                transaction: crate::transaction::HashedTransaction::new(tx),
+                transaction,
                 confirmations: candidate.confirmations,
                 block_time: candidate.block_time,
             }));
@@ -16520,7 +16506,7 @@ mod tests {
         };
 
         for txid in [genesis_txid, coinbase1_txid] {
-            let (lookup_stored, _) = chain
+            let lookup_stored = chain
                 .inner
                 .borrow()
                 .lookup_transaction(txid)
@@ -16587,7 +16573,6 @@ mod tests {
                 offset,
                 len,
             },
-            height: 0,
             expected_hash: genesis_hash,
         };
         let genesis_source = || {
@@ -16671,19 +16656,18 @@ mod tests {
             );
         }
 
-        let stored_loc = super::TxCandidateLocation {
+        let stored_loc = |len: u32| super::TxCandidateLocation {
             tx_num: 0,
             pos: crate::txindex::TxPos {
                 block_height: 1,
                 offset: 81,
-                len: 10,
+                len,
             },
-            height: 1,
             expected_hash: genesis_hash,
         };
         let stored_io = super::verify_tx_candidate(
             genesis_txid,
-            stored_loc,
+            stored_loc(10),
             || Ok(valid_meta),
             super::TxBlockBytesSource::Stored(|_, _| {
                 Err(crate::storage::ReadBlockError::Io(
@@ -16700,16 +16684,7 @@ mod tests {
 
         let stored_corrupt = super::verify_tx_candidate(
             genesis_txid,
-            super::TxCandidateLocation {
-                tx_num: 0,
-                pos: crate::txindex::TxPos {
-                    block_height: 1,
-                    offset: 81,
-                    len: 10,
-                },
-                height: 1,
-                expected_hash: genesis_hash,
-            },
+            stored_loc(10),
             || Ok(valid_meta),
             super::TxBlockBytesSource::Stored(|_, _| Err(crate::storage::ReadBlockError::Corrupt)),
         )
@@ -16722,16 +16697,7 @@ mod tests {
 
         let decode_corrupt = super::verify_tx_candidate(
             genesis_txid,
-            super::TxCandidateLocation {
-                tx_num: 0,
-                pos: crate::txindex::TxPos {
-                    block_height: 1,
-                    offset: 81,
-                    len: 2,
-                },
-                height: 1,
-                expected_hash: genesis_hash,
-            },
+            stored_loc(2),
             || Ok(valid_meta),
             super::TxBlockBytesSource::Stored(|_, _| Ok(vec![0x01, 0x02])),
         )
@@ -16751,9 +16717,7 @@ mod tests {
                 0,
             ),
             || Ok(valid_meta),
-            super::TxBlockBytesSource::<
-                fn(u32, u32) -> Result<Vec<u8>, crate::storage::ReadBlockError>,
-            >::Genesis(network),
+            genesis_source(),
         )
         .unwrap();
         assert!(txid_mismatch.is_none());
@@ -16761,16 +16725,7 @@ mod tests {
         raw_genesis_tx.push(0x00);
         let trailing_err = super::verify_tx_candidate(
             genesis_txid,
-            super::TxCandidateLocation {
-                tx_num: 0,
-                pos: crate::txindex::TxPos {
-                    block_height: 1,
-                    offset: 81,
-                    len: u32::try_from(raw_genesis_tx.len()).unwrap(),
-                },
-                height: 1,
-                expected_hash: genesis_hash,
-            },
+            stored_loc(u32::try_from(raw_genesis_tx.len()).unwrap()),
             || Ok(valid_meta),
             super::TxBlockBytesSource::Stored(|_, _| Ok(raw_genesis_tx)),
         )

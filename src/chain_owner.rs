@@ -1580,10 +1580,7 @@ fn owner_loop(
             }
             ChainCommand::ReadTransactionByTxid { txid, reply } => {
                 let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
-                let result = inner
-                    .lookup_transaction(hash)
-                    .map(|found| found.map(|(stored, _)| stored));
-                let _ = reply.send(result);
+                let _ = reply.send(inner.lookup_transaction(hash));
             }
             ChainCommand::FilterReadPlan { hash, reply } => {
                 let _ = reply.send(inner.filter_read_plan_by_hash(hash));
