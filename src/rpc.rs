@@ -1305,6 +1305,21 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Rest,
+    Rpc,
+}
+
+impl Route {
+    fn body_length_max(self) -> usize {
+        match self {
+            Route::Rest => BODY_LENGTH_MAX,
+            Route::Rpc => BLOCK_BODY_LENGTH_MAX,
+        }
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     credentials: auth::Credentials,
@@ -1501,28 +1516,31 @@ impl Server {
     }
 
     fn check_head(&self, head: crate::http::RequestHead<'_>) -> crate::http::HeadDecision {
+        match self.route(head) {
+            Ok(route) => crate::http::HeadDecision::ReadBody(route.body_length_max()),
+            Err(response) => crate::http::HeadDecision::Respond(response),
+        }
+    }
+
+    fn route(&self, head: crate::http::RequestHead<'_>) -> Result<Route, crate::http::Response> {
         if self.rest && head.target.starts_with(crate::rest::PREFIX) {
             if head.method != "GET" {
-                return crate::http::HeadDecision::Respond(
-                    crate::http::Response::MethodNotAllowed { allow: "GET" },
-                );
+                return Err(crate::http::Response::MethodNotAllowed { allow: "GET" });
             }
-            return crate::http::HeadDecision::ReadBody(BODY_LENGTH_MAX);
+            return Ok(Route::Rest);
         }
         if head.target != "/" {
-            return crate::http::HeadDecision::Respond(crate::http::Response::NotFound);
+            return Err(crate::http::Response::NotFound);
         }
         if head.method != "POST" {
-            return crate::http::HeadDecision::Respond(crate::http::Response::MethodNotAllowed {
-                allow: "POST",
-            });
+            return Err(crate::http::Response::MethodNotAllowed { allow: "POST" });
         }
         if !self.authorized(head.authorization) {
-            return crate::http::HeadDecision::Respond(crate::http::Response::Unauthorized {
+            return Err(crate::http::Response::Unauthorized {
                 authenticate: WWW_AUTHENTICATE,
             });
         }
-        crate::http::HeadDecision::ReadBody(BLOCK_BODY_LENGTH_MAX)
+        Ok(Route::Rpc)
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -1542,28 +1560,27 @@ impl Server {
     }
 
     async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
-        if let crate::http::HeadDecision::Respond(response) =
-            self.check_head(crate::http::RequestHead {
-                method: request.method,
-                target: request.target,
-                authorization: request.authorization,
-            })
-        {
-            return response.into();
-        }
-        if request.target.starts_with(crate::rest::PREFIX) {
-            assert!(self.rest);
-            return crate::rest::answer(
+        let head = crate::http::RequestHead {
+            method: request.method,
+            target: request.target,
+            authorization: request.authorization,
+        };
+        match self.route(head) {
+            Ok(Route::Rest) => crate::rest::answer(
                 &self.chain,
                 &self.block_reads,
                 || self.get_blockchain_info(),
                 request.target,
             )
             .await
-            .into();
+            .into(),
+            Ok(Route::Rpc) => self.answer_rpc(request.body).await,
+            Err(response) => response.into(),
         }
+    }
 
-        let Ok(mut value) = crate::json::parse(request.body) else {
+    async fn answer_rpc(&self, body: &[u8]) -> crate::http::Answer<'_> {
+        let Ok(mut value) = crate::json::parse(body) else {
             return legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Parse error"),
                 crate::json::Value::Null,
@@ -1571,7 +1588,7 @@ impl Server {
             .into();
         };
 
-        if request.body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
+        if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
             return crate::http::Response::PayloadTooLarge.into();
         }
 
@@ -5363,6 +5380,14 @@ mod tests {
                 cache_control: crate::http::CacheControl::NoStore,
                 body: format!("{}\n", server.get_blockchain_info().to_json()).into_bytes(),
             }
+        );
+        assert_eq!(
+            server.check_head(crate::http::RequestHead {
+                method: "GET",
+                target: "/rest/chaininfo.json",
+                authorization: Some(&basic_auth(&server)),
+            }),
+            crate::http::HeadDecision::ReadBody(super::BODY_LENGTH_MAX)
         );
         for method in ["POST", "HEAD", "PUT"] {
             assert_eq!(
@@ -11787,6 +11812,18 @@ mod tests {
                         assert!(response.contains("Connection: close\r\n"), "{response}");
                         assert!(!response.contains("100 Continue"), "{response}");
                     }
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let head = format!(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {max}\r\n\r\n"
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&vec![b' '; max]).await.unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).await.unwrap();
+                    assert!(
+                        response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                        "{response}"
+                    );
                     let not_found = reply(address, "POST", "/other", "", over).await.unwrap();
                     assert!(
                         not_found.starts_with("HTTP/1.1 404 Not Found\r\n"),
