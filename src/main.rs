@@ -672,6 +672,7 @@ async fn run_opened(
                 rpc_listener,
                 address,
                 rpc_options.auth.cookie(),
+                rpc_options.rest,
             ))
         }
     };
@@ -684,9 +685,14 @@ async fn run_opened(
     };
     let rpc = match rpc {
         None => None,
-        Some((server, rpc_listener, address, cookie)) => {
-            log(&elo::logging::Event::Rpc { address, cookie }).map_err(RunFailure::Stdout)?;
-            if let Some(event) = rpc_exposed_event(address) {
+        Some((server, rpc_listener, address, cookie, rest)) => {
+            log(&elo::logging::Event::Rpc {
+                address,
+                cookie,
+                rest,
+            })
+            .map_err(RunFailure::Stdout)?;
+            if let Some(event) = rpc_exposed_event(address, rest) {
                 log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
@@ -1263,11 +1269,14 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Event<'static>> {
+fn rpc_exposed_event(
+    address: std::net::SocketAddr,
+    rest: bool,
+) -> Option<elo::logging::Event<'static>> {
     if address.ip().to_canonical().is_loopback() {
         None
     } else {
-        Some(elo::logging::Event::RpcExposed { address })
+        Some(elo::logging::Event::RpcExposed { address, rest })
     }
 }
 
@@ -3687,40 +3696,65 @@ mod tests {
     #[test]
     fn rpc_exposure_warning_excludes_native_and_mapped_loopback() {
         let mapped_loopback = "[::ffff:127.0.0.1]:8332".parse().unwrap();
-        assert!(super::rpc_exposed_event(mapped_loopback).is_none());
+        assert!(super::rpc_exposed_event(mapped_loopback, false).is_none());
+        assert!(super::rpc_exposed_event(mapped_loopback, true).is_none());
         let mapped_external = "[::ffff:192.0.2.1]:8332".parse().unwrap();
         assert!(matches!(
-            super::rpc_exposed_event(mapped_external),
-            Some(elo::logging::Event::RpcExposed { address }) if address == mapped_external
+            super::rpc_exposed_event(mapped_external, false),
+            Some(elo::logging::Event::RpcExposed {
+                address,
+                rest: false
+            }) if address == mapped_external
         ));
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from(([127, 0, 0, 1], 8332))).is_none()
-        );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from((
-                std::net::Ipv6Addr::LOCALHOST,
-                8332
-            )))
-            .is_none()
-        );
+        assert!(matches!(
+            super::rpc_exposed_event(mapped_external, true),
+            Some(elo::logging::Event::RpcExposed {
+                address,
+                rest: true
+            }) if address == mapped_external
+        ));
+        let ipv4_loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 8332));
+        assert!(super::rpc_exposed_event(ipv4_loopback, false).is_none());
+        assert!(super::rpc_exposed_event(ipv4_loopback, true).is_none());
+        let ipv6_loopback = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8332));
+        assert!(super::rpc_exposed_event(ipv6_loopback, false).is_none());
+        assert!(super::rpc_exposed_event(ipv6_loopback, true).is_none());
         let exposed =
-            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332))).unwrap();
+            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332)), false)
+                .unwrap();
         let mut exposed_line = Vec::new();
         exposed.write(&mut exposed_line).unwrap();
         assert_eq!(
             String::from_utf8(exposed_line).unwrap(),
             "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"\n"
         );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from((
-                std::net::Ipv6Addr::UNSPECIFIED,
-                8332
-            )))
-            .is_some()
+        let exposed_rest =
+            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332)), true)
+                .unwrap();
+        let mut exposed_rest_line = Vec::new();
+        exposed_rest.write(&mut exposed_rest_line).unwrap();
+        assert_eq!(
+            String::from_utf8(exposed_rest_line).unwrap(),
+            "level=warn event=rpc_exposed address=0.0.0.0:8332 rest=true reason=\"cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address\"\n"
         );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from(([192, 0, 2, 1], 8332))).is_some()
-        );
+        let ipv6_unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 8332));
+        assert!(matches!(
+            super::rpc_exposed_event(ipv6_unspecified, false),
+            Some(elo::logging::Event::RpcExposed {
+                address,
+                rest: false
+            }) if address == ipv6_unspecified
+        ));
+        assert!(matches!(
+            super::rpc_exposed_event(ipv6_unspecified, true),
+            Some(elo::logging::Event::RpcExposed {
+                address,
+                rest: true
+            }) if address == ipv6_unspecified
+        ));
+        let ipv4_external = std::net::SocketAddr::from(([192, 0, 2, 1], 8332));
+        assert!(super::rpc_exposed_event(ipv4_external, false).is_some());
+        assert!(super::rpc_exposed_event(ipv4_external, true).is_some());
     }
 
     #[test]
