@@ -526,6 +526,22 @@ pub(crate) enum LocalReceive<S> {
     NeedsChain(S),
 }
 
+impl LocalReceive<()> {
+    fn with_state<S>(self, state: S) -> LocalReceive<S> {
+        match self {
+            LocalReceive::NoReply(()) => LocalReceive::NoReply(state),
+            LocalReceive::Pong((), nonce) => LocalReceive::Pong(state, nonce),
+            LocalReceive::NeedsChain(()) => LocalReceive::NeedsChain(state),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LocalBlockPolicy {
+    Unsolicited,
+    NonBlock { block_inv_needs_chain: bool },
+}
+
 #[derive(Debug, Default)]
 struct PeerActivity {
     ping: PingState,
@@ -565,6 +581,48 @@ impl PeerActivity {
         }
         *count += 1;
         Ok(())
+    }
+
+    fn receive_local(
+        &mut self,
+        message: &crate::transport::Message,
+        now: std::time::Instant,
+        block_policy: LocalBlockPolicy,
+    ) -> Result<LocalReceive<()>, PeerError> {
+        let msg_type = message.msg_type();
+        if matches!(block_policy, LocalBlockPolicy::NonBlock { .. }) {
+            assert_ne!(msg_type, crate::protocol::BLOCK);
+        }
+        if msg_type == crate::protocol::PING {
+            Ok(LocalReceive::Pong((), PingState::receive_ping(message)?))
+        } else if msg_type == crate::protocol::PONG {
+            self.ping = self.ping.receive_pong(message, now)?;
+            Ok(LocalReceive::NoReply(()))
+        } else if msg_type == crate::protocol::HEADERS {
+            Ok(LocalReceive::NeedsChain(()))
+        } else if msg_type == crate::protocol::BLOCK {
+            let mut input = message.payload();
+            crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
+            self.unsolicited_block(now)?;
+            Ok(LocalReceive::NoReply(()))
+        } else if msg_type == crate::protocol::INV {
+            let mut input = message.payload();
+            let inv = crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
+            match block_policy {
+                LocalBlockPolicy::NonBlock {
+                    block_inv_needs_chain: true,
+                } if inv.has_block() => Ok(LocalReceive::NeedsChain(())),
+                LocalBlockPolicy::NonBlock { .. } | LocalBlockPolicy::Unsolicited => {
+                    Ok(LocalReceive::NoReply(()))
+                }
+            }
+        } else if msg_type == crate::protocol::WTXIDRELAY {
+            Err(PeerError::LateWtxidRelay)
+        } else if msg_type == crate::protocol::SENDADDRV2 {
+            Err(PeerError::LateSendAddrV2)
+        } else {
+            Ok(LocalReceive::NoReply(()))
+        }
     }
 }
 
@@ -608,30 +666,9 @@ impl WaitingState {
         message: &crate::transport::Message,
         now: std::time::Instant,
     ) -> Result<LocalReceive<Self>, PeerError> {
-        let msg_type = message.msg_type();
-        if msg_type == crate::protocol::PING {
-            Ok(LocalReceive::Pong(self, PingState::receive_ping(message)?))
-        } else if msg_type == crate::protocol::PONG {
-            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::HEADERS {
-            Ok(LocalReceive::NeedsChain(self))
-        } else if msg_type == crate::protocol::BLOCK {
-            let mut input = message.payload();
-            crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-            self.activity.unsolicited_block(now)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::INV {
-            let mut input = message.payload();
-            crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::WTXIDRELAY {
-            Err(PeerError::LateWtxidRelay)
-        } else if msg_type == crate::protocol::SENDADDRV2 {
-            Err(PeerError::LateSendAddrV2)
-        } else {
-            Ok(LocalReceive::NoReply(self))
-        }
+        self.activity
+            .receive_local(message, now, LocalBlockPolicy::Unsolicited)
+            .map(|received| received.with_state(self))
     }
 
     pub(crate) fn receive(
@@ -1738,30 +1775,9 @@ impl SyncingState {
         message: &crate::transport::Message,
         now: std::time::Instant,
     ) -> Result<LocalReceive<Self>, PeerError> {
-        let msg_type = message.msg_type();
-        if msg_type == crate::protocol::PING {
-            Ok(LocalReceive::Pong(self, PingState::receive_ping(message)?))
-        } else if msg_type == crate::protocol::PONG {
-            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::HEADERS {
-            Ok(LocalReceive::NeedsChain(self))
-        } else if msg_type == crate::protocol::BLOCK {
-            let mut input = message.payload();
-            crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-            self.activity.unsolicited_block(now)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::INV {
-            let mut input = message.payload();
-            crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::WTXIDRELAY {
-            Err(PeerError::LateWtxidRelay)
-        } else if msg_type == crate::protocol::SENDADDRV2 {
-            Err(PeerError::LateSendAddrV2)
-        } else {
-            Ok(LocalReceive::NoReply(self))
-        }
+        self.activity
+            .receive_local(message, now, LocalBlockPolicy::Unsolicited)
+            .map(|received| received.with_state(self))
     }
 
     pub(crate) fn receive_step<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
@@ -2127,30 +2143,12 @@ impl SyncedState {
         message: &crate::transport::Message,
         now: std::time::Instant,
     ) -> Result<LocalReceive<Self>, PeerError> {
-        let msg_type = message.msg_type();
-        assert_ne!(msg_type, crate::protocol::BLOCK);
-        if msg_type == crate::protocol::PING {
-            Ok(LocalReceive::Pong(self, PingState::receive_ping(message)?))
-        } else if msg_type == crate::protocol::PONG {
-            self.activity.ping = self.activity.ping.receive_pong(message, now)?;
-            Ok(LocalReceive::NoReply(self))
-        } else if msg_type == crate::protocol::HEADERS {
-            Ok(LocalReceive::NeedsChain(self))
-        } else if msg_type == crate::protocol::INV {
-            let mut input = message.payload();
-            let inv = crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
-            if inv.has_block() && matches!(self.sync, PostSyncState::Synced) {
-                Ok(LocalReceive::NeedsChain(self))
-            } else {
-                Ok(LocalReceive::NoReply(self))
-            }
-        } else if msg_type == crate::protocol::WTXIDRELAY {
-            Err(PeerError::LateWtxidRelay)
-        } else if msg_type == crate::protocol::SENDADDRV2 {
-            Err(PeerError::LateSendAddrV2)
-        } else {
-            Ok(LocalReceive::NoReply(self))
-        }
+        let block_policy = LocalBlockPolicy::NonBlock {
+            block_inv_needs_chain: matches!(self.sync, PostSyncState::Synced),
+        };
+        self.activity
+            .receive_local(message, now, block_policy)
+            .map(|received| received.with_state(self))
     }
 
     pub(crate) fn receive_step_non_block<C: crate::chain::ChainAccess + ChainStore<Chain = C>>(
@@ -9497,6 +9495,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(get_headers, get_headers_on(&headers));
+        let peer = accept(peer, &inv_message(&[2]));
 
         let deadline = start + super::CHAIN_SYNC_TIMEOUT;
         let (peer, wake) = idle(peer, deadline);
