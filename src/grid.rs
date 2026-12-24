@@ -847,6 +847,119 @@ impl FreeSet {
     }
 }
 
+pub(crate) fn encode_checkpoint_pointers(
+    block_count_max: u64,
+    user_root: Option<BlockPointer>,
+    free_set_pointers: &[BlockPointer],
+    user_root_out: &mut [u8],
+    free_set_out: &mut [u8],
+) {
+    assert_eq!(user_root_out.len(), BLOCK_POINTER_SIZE);
+    assert!(free_set_pointers.len() * BLOCK_POINTER_SIZE <= free_set_out.len());
+    if let Some(root) = user_root {
+        assert!(root.address.get() <= block_count_max);
+        assert!(
+            !free_set_pointers
+                .iter()
+                .any(|pointer| pointer.address == root.address)
+        );
+        user_root_out[0..8].copy_from_slice(&root.address.get().to_le_bytes());
+        user_root_out[8..BLOCK_POINTER_SIZE].copy_from_slice(&root.checksum);
+    }
+    for (index, pointer) in free_set_pointers.iter().enumerate() {
+        assert!(pointer.address.get() <= block_count_max);
+        assert!(
+            !free_set_pointers[..index]
+                .iter()
+                .any(|existing| existing.address == pointer.address)
+        );
+        let offset = index * BLOCK_POINTER_SIZE;
+        free_set_out[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
+        free_set_out[offset + 8..offset + BLOCK_POINTER_SIZE].copy_from_slice(&pointer.checksum);
+    }
+}
+
+pub(crate) fn decode_checkpoint(
+    block_count_max: u64,
+    block_count_max_limit: u64,
+    allocated_count: u64,
+    free_set_count: usize,
+    user_root_bytes: &[u8],
+    pointer_bytes: &[u8],
+    require_user_root: bool,
+) -> Option<GridCheckpoint> {
+    assert!(block_count_max_limit >= GRID_BLOCKS_MIN);
+    assert!(block_count_max_limit <= GRID_BLOCKS_MAX);
+    assert_eq!(user_root_bytes.len(), BLOCK_POINTER_SIZE);
+    assert!(
+        free_set_chunk_count(block_count_max_limit) * BLOCK_POINTER_SIZE <= pointer_bytes.len()
+    );
+
+    if !(GRID_BLOCKS_MIN..=block_count_max_limit).contains(&block_count_max) {
+        return None;
+    }
+    let expected_chunks = free_set_chunk_count(block_count_max);
+    assert!(expected_chunks * BLOCK_POINTER_SIZE <= pointer_bytes.len());
+    if free_set_count != expected_chunks {
+        return None;
+    }
+    let raw_root_address = u64::from_le_bytes(read_array(&user_root_bytes[0..8]));
+    let root_checksum = read_array::<DIGEST_SIZE>(&user_root_bytes[8..BLOCK_POINTER_SIZE]);
+    let user_root = if raw_root_address == 0 {
+        if require_user_root || root_checksum != [0; DIGEST_SIZE] {
+            return None;
+        }
+        None
+    } else {
+        let address = BlockAddress::new(raw_root_address)?;
+        if address.get() > block_count_max {
+            return None;
+        }
+        Some(BlockPointer {
+            address,
+            checksum: root_checksum,
+        })
+    };
+    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
+    let max_allocated = block_count_max - (expected_chunks as u64);
+    if allocated_count < min_allocated || allocated_count > max_allocated {
+        return None;
+    }
+    let mut free_set_pointers = Vec::with_capacity(expected_chunks);
+    for index in 0..expected_chunks {
+        let offset = index * BLOCK_POINTER_SIZE;
+        let raw_address = u64::from_le_bytes(read_array(&pointer_bytes[offset..offset + 8]));
+        let checksum =
+            read_array::<DIGEST_SIZE>(&pointer_bytes[offset + 8..offset + BLOCK_POINTER_SIZE]);
+        let address = BlockAddress::new(raw_address)?;
+        if address.get() > block_count_max {
+            return None;
+        }
+        if let Some(root) = user_root
+            && root.address == address
+        {
+            return None;
+        }
+        if free_set_pointers
+            .iter()
+            .any(|existing: &BlockPointer| existing.address == address)
+        {
+            return None;
+        }
+        free_set_pointers.push(BlockPointer { address, checksum });
+    }
+    let unused_start = expected_chunks * BLOCK_POINTER_SIZE;
+    if !pointer_bytes[unused_start..].iter().all(|&byte| byte == 0) {
+        return None;
+    }
+    Some(GridCheckpoint {
+        block_count_max,
+        allocated_count,
+        user_root,
+        free_set_pointers,
+    })
+}
+
 #[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GridSuperblock {
@@ -891,28 +1004,14 @@ fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate
     bytes[16..24].copy_from_slice(&superblock.sequence.to_le_bytes());
     bytes[24..32].copy_from_slice(&superblock.block_count_max.to_le_bytes());
     bytes[32..40].copy_from_slice(&superblock.allocated_count.to_le_bytes());
-    if let Some(root) = superblock.user_root {
-        assert!(root.address.get() <= superblock.block_count_max);
-        assert!(
-            !superblock
-                .free_set_pointers
-                .iter()
-                .any(|pointer| pointer.address == root.address)
-        );
-        bytes[40..48].copy_from_slice(&root.address.get().to_le_bytes());
-        bytes[48..80].copy_from_slice(&root.checksum);
-    }
-    for (index, pointer) in superblock.free_set_pointers.iter().enumerate() {
-        assert!(pointer.address.get() <= superblock.block_count_max);
-        assert!(
-            !superblock.free_set_pointers[..index]
-                .iter()
-                .any(|existing| existing.address == pointer.address)
-        );
-        let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        bytes[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-        bytes[offset + 8..offset + BLOCK_POINTER_SIZE].copy_from_slice(&pointer.checksum);
-    }
+    let (header, pointer_bytes) = bytes[..SUPERBLOCK_BODY_SIZE].split_at_mut(SUPERBLOCK_FIXED_SIZE);
+    encode_checkpoint_pointers(
+        superblock.block_count_max,
+        superblock.user_root,
+        &superblock.free_set_pointers,
+        &mut header[40..80],
+        pointer_bytes,
+    );
     let checksum = sha256_bytes(&bytes[..SUPERBLOCK_BODY_SIZE]);
     bytes[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&checksum);
     sector
@@ -944,75 +1043,27 @@ fn decode_grid_superblock(
     let sequence = u64::from_le_bytes(read_array(&bytes[16..24]));
     let block_count_max = u64::from_le_bytes(read_array(&bytes[24..32]));
     let allocated_count = u64::from_le_bytes(read_array(&bytes[32..40]));
-    if sequence == 0 || !(GRID_BLOCKS_MIN..=GRID_BLOCKS_MAX).contains(&block_count_max) {
-        return None;
-    }
-    if (expected_copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT
-        != superblock_slot_for_sequence(sequence)
+    if sequence == 0
+        || (expected_copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT
+            != superblock_slot_for_sequence(sequence)
     {
         return None;
     }
-    let expected_chunks = free_set_chunk_count(block_count_max);
-    if free_set_block_count != expected_chunks {
-        return None;
-    }
-    let raw_root_address = u64::from_le_bytes(read_array(&bytes[40..48]));
-    let root_checksum = read_array::<DIGEST_SIZE>(&bytes[48..80]);
-    let user_root = if raw_root_address == 0 {
-        if root_checksum != [0; DIGEST_SIZE] {
-            return None;
-        }
-        None
-    } else {
-        let address = BlockAddress::new(raw_root_address)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        Some(BlockPointer {
-            address,
-            checksum: root_checksum,
-        })
-    };
-    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
-    let max_allocated = block_count_max - (expected_chunks as u64);
-    if allocated_count < min_allocated || allocated_count > max_allocated {
-        return None;
-    }
-    let mut free_set_pointers = Vec::with_capacity(expected_chunks);
-    for index in 0..expected_chunks {
-        let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        let raw_address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
-        let checksum = read_array::<DIGEST_SIZE>(&bytes[offset + 8..offset + BLOCK_POINTER_SIZE]);
-        let address = BlockAddress::new(raw_address)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        if let Some(root) = user_root
-            && root.address == address
-        {
-            return None;
-        }
-        if free_set_pointers
-            .iter()
-            .any(|existing: &BlockPointer| existing.address == address)
-        {
-            return None;
-        }
-        free_set_pointers.push(BlockPointer { address, checksum });
-    }
-    let unused_start = SUPERBLOCK_FIXED_SIZE + expected_chunks * BLOCK_POINTER_SIZE;
-    if !bytes[unused_start..SUPERBLOCK_BODY_SIZE]
-        .iter()
-        .all(|&byte| byte == 0)
-    {
-        return None;
-    }
+    let checkpoint = decode_checkpoint(
+        block_count_max,
+        GRID_BLOCKS_MAX,
+        allocated_count,
+        free_set_block_count,
+        &bytes[40..80],
+        &bytes[SUPERBLOCK_FIXED_SIZE..SUPERBLOCK_BODY_SIZE],
+        false,
+    )?;
     Some(GridSuperblock {
         sequence,
-        block_count_max,
-        allocated_count,
-        user_root,
-        free_set_pointers,
+        block_count_max: checkpoint.block_count_max,
+        allocated_count: checkpoint.allocated_count,
+        user_root: checkpoint.user_root,
+        free_set_pointers: checkpoint.free_set_pointers,
     })
 }
 
