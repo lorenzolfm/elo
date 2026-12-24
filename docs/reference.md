@@ -702,7 +702,7 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
-| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
@@ -718,7 +718,10 @@ and `synced: false` until it rewinds to an active block.
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
 the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
-`in_active_chain` only when a block hash was supplied.
+`in_active_chain` only when a block hash was supplied. With verbosity 2, confirmed transactions
+read the block undo data (subject to the same 4 MiB limit, returning error `-1` if exceeded) and
+mempool transactions resolve inputs from the mempool and UTXO set to include `fee` and
+`vin[].prevout`. Coinbase transactions have no `fee` and no `prevout`.
 
 `getblock` with verbosity 2 or 3 also reads the undo data of the block, for the fees and for the
 outputs that its inputs spend. The scripts of these outputs can be much larger than the block. If

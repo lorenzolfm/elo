@@ -1172,6 +1172,37 @@ pub(super) mod tests {
             rpc.result("getrawtransaction", &format!(r#"["{id}"]"#)),
             format!("\"{raw}\"")
         );
+        let parent_v2 = rpc.result("getrawtransaction", &format!(r#"["{id}",2]"#));
+        assert!(parent_v2.contains(r#""fee":0.00001000,"#), "{parent_v2}");
+        assert!(
+            parent_v2.contains(r#""prevout":{"generated":false,"height":101,"value":0.10000000,"#),
+            "{parent_v2}"
+        );
+        assert!(!parent_v2.contains("\"blockhash\":"), "{parent_v2}");
+        assert!(!parent_v2.contains("\"confirmations\":"), "{parent_v2}");
+        assert!(!parent_v2.contains("\"in_active_chain\":"), "{parent_v2}");
+
+        let child = spend(
+            &[crate::transaction::OutPoint {
+                txid: transaction.txid(),
+                vout: 0,
+            }],
+            vec![output(COIN_VALUE - 3_000)],
+        );
+        let (child_raw, child_id) = (hex(&child), txid(&child));
+        assert_eq!(
+            rpc.result("sendrawtransaction", &format!(r#"["{child_raw}"]"#)),
+            format!("\"{child_id}\"")
+        );
+        let child_v2 = rpc.result("getrawtransaction", &format!(r#"["{child_id}",2]"#));
+        assert!(child_v2.contains(r#""fee":0.00002000,"#), "{child_v2}");
+        assert!(
+            child_v2.contains(r#""prevout":{"generated":false,"height":0,"value":0.09999000,"#),
+            "{child_v2}"
+        );
+        assert!(!child_v2.contains("\"blockhash\":"), "{child_v2}");
+        assert!(!child_v2.contains("\"confirmations\":"), "{child_v2}");
+        assert!(!child_v2.contains("\"in_active_chain\":"), "{child_v2}");
         let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
         assert_eq!(
             tests,

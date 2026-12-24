@@ -27,6 +27,21 @@ pub(crate) struct UnspentOutput {
     pub(crate) is_coinbase: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Prevout {
+    pub(crate) generated: bool,
+    pub(crate) height: u64,
+    pub(crate) value: crate::transaction::Amount,
+    pub(crate) script_pubkey: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MempoolTransactionDetails {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) fee: crate::transaction::Amount,
+    pub(crate) prevouts: Vec<(crate::transaction::OutPoint, Prevout)>,
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -61,6 +76,10 @@ pub(crate) enum MempoolCommand {
     Raw {
         txid: Hash,
         reply: Reply<Option<Vec<u8>>>,
+    },
+    RawWithPrevouts {
+        txid: Hash,
+        reply: Reply<Result<Option<MempoolTransactionDetails>, crate::chain::ReadUtxoError>>,
     },
     EstimateFee {
         target: usize,
@@ -212,6 +231,9 @@ impl MempoolDesk {
                 });
                 let _ = reply.send(raw);
             }
+            MempoolCommand::RawWithPrevouts { txid, reply } => {
+                let _ = reply.send(self.raw_with_prevouts(txid, chain));
+            }
             MempoolCommand::EstimateFee {
                 target,
                 mode,
@@ -286,6 +308,55 @@ impl MempoolDesk {
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
             is_coinbase: coin.is_coinbase(),
+        }))
+    }
+
+    fn raw_with_prevouts(
+        &self,
+        txid: Hash,
+        chain: &crate::chain::ChainInner,
+    ) -> Result<Option<MempoolTransactionDetails>, crate::chain::ReadUtxoError> {
+        let Some(entry) = self.mempool.get(txid) else {
+            return Ok(None);
+        };
+        let checked = entry.transaction.checked();
+        let mut prevouts = Vec::with_capacity(checked.inputs_count().get());
+        for input in checked.inputs() {
+            let outpoint = input.previous_output();
+            let raw_outpoint = outpoint.outpoint();
+            let prevout = if let Some(parent) = self.mempool.get(raw_outpoint.txid) {
+                let outputs = parent.transaction.checked().outputs();
+                let Some(output) = usize::try_from(raw_outpoint.vout)
+                    .ok()
+                    .and_then(|vout| outputs.iter().nth(vout))
+                else {
+                    return Ok(None);
+                };
+                Prevout {
+                    generated: false,
+                    height: 0,
+                    value: output.value(),
+                    script_pubkey: output.script_pubkey().to_vec(),
+                }
+            } else {
+                let Some(coin) = chain.unspent_coin(outpoint)? else {
+                    return Ok(None);
+                };
+                Prevout {
+                    generated: coin.is_coinbase(),
+                    height: u64::from(coin.height().get()),
+                    value: coin.value(),
+                    script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+                }
+            };
+            prevouts.push((raw_outpoint, prevout));
+        }
+        Ok(Some(MempoolTransactionDetails {
+            raw: entry
+                .transaction
+                .encoded(crate::protocol::TxEncoding::Witness),
+            fee: entry.fee,
+            prevouts,
         }))
     }
 

@@ -108,7 +108,7 @@ fn output_index_param(value: Option<&crate::json::Value>) -> Result<u32, super::
         .map_err(|_| super::RpcError::new(super::RPC_MISC_ERROR, "JSON integer out of range"))
 }
 
-fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
+pub(super) fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
     use crate::chain::ReadUtxoError;
     let message = match error {
         ReadUtxoError::CommitInFlight => String::from("Storage commit in flight"),

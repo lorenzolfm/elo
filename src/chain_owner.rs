@@ -1235,6 +1235,19 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn mempool_transaction_details(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<
+        Result<Option<crate::mempool_desk::MempoolTransactionDetails>, crate::chain::ReadUtxoError>,
+        ChainCallError,
+    > {
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::RawWithPrevouts { txid, reply },
+        )
+        .await
+    }
+
     pub(crate) async fn estimate_fee(
         &self,
         target: usize,

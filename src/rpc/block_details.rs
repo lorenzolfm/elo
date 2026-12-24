@@ -78,18 +78,7 @@ impl BlockWithSpent {
         } = self;
         let (fields, txids) = super::block_fields(&raw, info)?;
         let height = super::usize_to_u64(info.height);
-        let mut coins: std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin> = spent
-            .into_iter()
-            .map(|(outpoint, coin)| {
-                let coin = SpentCoin {
-                    generated: coin.is_coinbase(),
-                    height: u64::from(coin.height().get()),
-                    value: coin.value().satoshis(),
-                    script_pubkey: coin.script_pubkey().as_slice().to_vec(),
-                };
-                (outpoint.outpoint(), coin)
-            })
-            .collect();
+        let mut coins = spent_coins_map(spent);
         let mut head = Value::Object(fields).to_json();
         let closing = head.pop();
         assert_eq!(closing, Some('}'));
@@ -128,6 +117,149 @@ impl BlockWithSpent {
         out.write_str("]}")?;
         Ok(())
     }
+
+    pub(crate) fn transaction_json(
+        self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        include_in_active_chain: bool,
+    ) -> Result<Option<Value>, &'static str> {
+        let BlockWithSpent {
+            raw,
+            spent,
+            info,
+            network,
+        } = self;
+        let (_, txids) = super::block_fields(&raw, info)?;
+        if !txids.contains(&txid) {
+            return Ok(None);
+        }
+        let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
+            return Err("Block is not connected");
+        };
+        let height = super::usize_to_u64(info.height);
+        let mut coins = spent_coins_map(spent);
+        let mut input = &raw[crate::block::BLOCK_HEADER_SIZE..];
+        let count =
+            crate::serialize::read_compact_size(&mut input).expect("a scanned block decodes");
+        assert_eq!(count, txids.len());
+        for (index, current_txid) in txids.into_iter().enumerate() {
+            let start = input;
+            let transaction =
+                <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut input)
+                    .expect("a scanned transaction decodes");
+            let raw_transaction = &start[..start.len() - input.len()];
+            let hashed = crate::transaction::HashedTransaction::new(transaction);
+            assert_eq!(hashed.txid(), current_txid);
+            if current_txid == txid {
+                let mut fields = transaction_detail_fields(
+                    &hashed,
+                    raw_transaction,
+                    &mut coins,
+                    network,
+                    TransactionDetails::FeeAndPrevouts,
+                )?;
+                let block_time = u64::from(info.header.time);
+                fields.extend([
+                    field(
+                        "blockhash",
+                        Value::String(crate::chain::hash_display(info.hash).to_string()),
+                    ),
+                    field("confirmations", Value::unsigned(confirmations.get())),
+                    field("time", Value::unsigned(block_time)),
+                    field("blocktime", Value::unsigned(block_time)),
+                ]);
+                if include_in_active_chain {
+                    fields.push(field("in_active_chain", Value::Bool(true)));
+                }
+                return Ok(Some(Value::Object(fields)));
+            }
+            if index > 0 {
+                for tx_input in hashed.transaction().inputs() {
+                    coins.remove(&tx_input.previous_output);
+                }
+            }
+            for (vout, output) in (0_u32..).zip(hashed.transaction().outputs()) {
+                coins.insert(
+                    crate::transaction::OutPoint {
+                        txid: current_txid,
+                        vout,
+                    },
+                    SpentCoin {
+                        generated: index == 0,
+                        height,
+                        value: output.value,
+                        script_pubkey: output.script_pubkey.clone(),
+                    },
+                );
+            }
+        }
+        unreachable!("txid was found in txids")
+    }
+}
+
+pub(crate) fn mempool_transaction_json(
+    details: &crate::mempool_desk::MempoolTransactionDetails,
+    network: crate::chainparams::Network,
+) -> Result<Value, &'static str> {
+    let mut raw = details.raw.as_slice();
+    let transaction =
+        <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut raw)
+            .map_err(|_| "Transaction decode failed")?;
+    if !raw.is_empty() {
+        return Err("Transaction decode failed");
+    }
+    let hashed = crate::transaction::HashedTransaction::new(transaction);
+    let input_total: i64 = details
+        .prevouts
+        .iter()
+        .map(|(_, prevout)| prevout.value.satoshis())
+        .sum();
+    let output_total: i64 = hashed
+        .transaction()
+        .outputs()
+        .iter()
+        .map(|output| output.value)
+        .sum();
+    assert_eq!(input_total - output_total, details.fee.satoshis());
+    let mut coins: std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin> = details
+        .prevouts
+        .iter()
+        .map(|(outpoint, prevout)| {
+            (
+                *outpoint,
+                SpentCoin {
+                    generated: prevout.generated,
+                    height: prevout.height,
+                    value: prevout.value.satoshis(),
+                    script_pubkey: prevout.script_pubkey.clone(),
+                },
+            )
+        })
+        .collect();
+    transaction_details(
+        &hashed,
+        &details.raw,
+        &mut coins,
+        network,
+        TransactionDetails::FeeAndPrevouts,
+    )
+}
+
+fn spent_coins_map(
+    spent: crate::undo::UndoCoins,
+) -> std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin> {
+    spent
+        .into_iter()
+        .map(|(outpoint, coin)| {
+            let coin = SpentCoin {
+                generated: coin.is_coinbase(),
+                height: u64::from(coin.height().get()),
+                value: coin.value().satoshis(),
+                script_pubkey: coin.script_pubkey().as_slice().to_vec(),
+            };
+            (outpoint.outpoint(), coin)
+        })
+        .collect()
 }
 
 fn transaction_details(
@@ -137,6 +269,16 @@ fn transaction_details(
     network: crate::chainparams::Network,
     details: TransactionDetails,
 ) -> Result<Value, &'static str> {
+    transaction_detail_fields(hashed, raw, coins, network, details).map(Value::Object)
+}
+
+fn transaction_detail_fields(
+    hashed: &crate::transaction::HashedTransaction,
+    raw: &[u8],
+    coins: &mut std::collections::BTreeMap<crate::transaction::OutPoint, SpentCoin>,
+    network: crate::chainparams::Network,
+    details: TransactionDetails,
+) -> Result<Vec<(String, Value)>, &'static str> {
     let transaction = hashed.transaction();
     let is_coinbase = transaction.coinbase_input().is_some();
     let mut fee = -transaction
@@ -219,7 +361,7 @@ fn transaction_details(
         fields.push(field("fee", Value::btc_amount(fee)));
     }
     fields.push(field("hex", Value::String(hex_lower(raw))));
-    Ok(Value::Object(fields))
+    Ok(fields)
 }
 
 fn field(name: &str, value: Value) -> (String, Value) {
@@ -424,5 +566,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn single_transaction_json_includes_fees_prevouts_and_block_fields() {
+        let block = Block::new();
+        let coinbase_txid = {
+            let mut input = &block.raw[crate::block::BLOCK_HEADER_SIZE..];
+            let _ = crate::serialize::read_compact_size(&mut input).unwrap();
+            <crate::transaction::Transaction as crate::serialize::Decode>::decode(&mut input)
+                .unwrap()
+                .txid()
+        };
+        let coinbase_explicit = block
+            .with_spent(block.spent.clone())
+            .transaction_json(coinbase_txid, true)
+            .unwrap()
+            .unwrap()
+            .to_json();
+        assert!(!coinbase_explicit.contains("\"fee\":"));
+        assert!(!coinbase_explicit.contains("\"prevout\":"));
+        assert!(coinbase_explicit.contains("\"in_active_chain\":true"));
+        assert!(coinbase_explicit.contains("\"blockhash\":"));
+        assert!(coinbase_explicit.contains("\"confirmations\":1"));
+
+        let second_indexed = block
+            .with_spent(block.spent.clone())
+            .transaction_json(block.second.txid(), false)
+            .unwrap()
+            .unwrap()
+            .to_json();
+        assert!(!second_indexed.contains("\"in_active_chain\":"));
+        assert!(second_indexed.contains("\"fee\":0.00000301"));
+        assert_eq!(second_indexed.matches("\"prevout\":").count(), 2);
+        assert!(second_indexed.contains(&prevout(false, 150, "0.00000300", &[0x51])));
+        assert!(second_indexed.contains(&prevout(true, 150, "50.00000000", &[0x51])));
+
+        let missing = bitcoin_hashes::sha256d::Hash::hash(b"missing");
+        assert_eq!(
+            block
+                .with_spent(block.spent.clone())
+                .transaction_json(missing, true),
+            Ok(None)
+        );
+        assert_eq!(
+            block
+                .with_spent(Vec::new())
+                .transaction_json(block.first.txid(), true),
+            Err("Undo data does not have a spent output")
+        );
     }
 }
