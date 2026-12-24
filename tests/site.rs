@@ -646,7 +646,7 @@ fn check_copy_buttons(html: &str) -> Result<(), String> {
             .trim_start()
             .strip_prefix("<button")
             .ok_or("a .command must have its copy button right after its <pre>")?;
-        let (tag, _) = button.split_once('>').ok_or("unclosed <button> tag")?;
+        let (tag, text) = button.split_once('>').ok_or("unclosed <button> tag")?;
         let (code_tag, _) = extract_tag_inner(command, "<code", "</code>")?
             .split_once('>')
             .ok_or("unclosed <code> tag")?;
@@ -670,6 +670,9 @@ fn check_copy_buttons(html: &str) -> Result<(), String> {
             .map(str::trim)
             .filter(|label| label.starts_with("Copy "))
             .ok_or_else(|| format!("copy button has no label: <button{tag}>"))?;
+        if text != "Copy" {
+            return Err(format!("copy button must show 'Copy', not '{text}'"));
+        }
         if !labels.insert(label) {
             return Err(format!("duplicate copy button label '{label}'"));
         }
@@ -1150,6 +1153,7 @@ fn site_accessibility_checks_detect_drift() {
         ("Copy the Nix commands", "Copy the Docker command"),
         ("aria-label=\"Copy the Nix commands\"", ""),
         (" hidden>Copy", ">Copy"),
+        (" hidden>Copy", " hidden>Copy command"),
         ("</main>", "<button data-copy=\"nix\">Copy</button></main>"),
     ] {
         let stale = mutated(&html, from, to);
