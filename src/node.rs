@@ -5705,7 +5705,7 @@ mod tests {
                     }
                 }
             }
-            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_secs(3_600);
+            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_hours(1);
             let good_id = *node.connected.keys().next().unwrap();
             node.next_manager_tick = far_tick;
             let ok_addr = test_message(crate::protocol::ADDR, &[0]);
@@ -7194,7 +7194,7 @@ mod tests {
             );
 
             let now = tokio::time::Instant::now();
-            let far = now + std::time::Duration::from_secs(3_600);
+            let far = now + std::time::Duration::from_hours(1);
             node.connected.get_mut(&peer_id).unwrap().meta.wake = Some(far);
             node.manual_targets[0].activity = super::ManualTargetActivity::Backoff(far);
             node.seed.as_mut().unwrap().activity = super::SeedActivity::Backoff(far);
@@ -7702,7 +7702,7 @@ mod tests {
             assert_eq!(node.downloader.in_flight_count(), 0);
 
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
-            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_secs(3_600);
+            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_hours(1);
             node.next_manager_tick = far_tick;
             let ping_msg = test_message(crate::protocol::PING, &42_u64.to_le_bytes());
             assert!(node.connected.get(&id_a).unwrap().meta.wake.is_none());
@@ -8358,7 +8358,7 @@ mod tests {
             let dropped_one = node.promote_waiting_peers(&mut on_log).await.unwrap();
             assert!(dropped_one);
 
-            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_secs(3_600);
+            let far_tick = tokio::time::Instant::now() + std::time::Duration::from_hours(1);
             node.next_manager_tick = far_tick;
             let ping_id = crate::peer_manager::PeerId::new(7);
             let s7 = make_synced_on_handle(

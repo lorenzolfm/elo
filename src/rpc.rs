@@ -11890,7 +11890,7 @@ mod tests {
     fn a_standalone_node_has_no_peer_warning() {
         let chain =
             crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
-        let now = std::time::Instant::now() + std::time::Duration::from_secs(3_600);
+        let now = std::time::Instant::now() + std::time::Duration::from_hours(1);
         let server = start_server(&chain, temp_cookie("standalone")).unwrap();
         assert_eq!(server.warnings_at(&[], now).len(), 1);
         let server = server.with_standalone(true);
