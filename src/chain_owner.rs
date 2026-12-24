@@ -1,8 +1,13 @@
 const CHAIN_THREAD_NAME: &str = "elo-chain";
 
+const CHAIN_IO_THREAD_NAME: &str = "elo-chain-io";
+
 pub(crate) const CHAIN_COMMAND_CAPACITY: usize = 32;
 
+const PENDING_MUTATING_CAPACITY: usize = CHAIN_COMMAND_CAPACITY;
+
 const _: () = assert!(CHAIN_COMMAND_CAPACITY >= 1);
+const _: () = assert!(PENDING_MUTATING_CAPACITY >= 1);
 
 #[derive(Debug)]
 pub enum ChainThreadError {
@@ -389,6 +394,124 @@ enum ChainCommand {
     },
 }
 
+impl ChainCommand {
+    fn is_read_only_during_io(&self) -> bool {
+        match self {
+            ChainCommand::BlockHash { .. }
+            | ChainCommand::Header { .. }
+            | ChainCommand::HeaderInfo { .. }
+            | ChainCommand::ConnectedHeaders { .. }
+            | ChainCommand::BlockReadPlan { .. }
+            | ChainCommand::FilterHeight { .. }
+            | ChainCommand::BlockFilterReadPlan { .. }
+            | ChainCommand::TxposHeight { .. }
+            | ChainCommand::TxidHeight { .. }
+            | ChainCommand::ReadTransactionByTxid { .. }
+            | ChainCommand::FilterReadPlan { .. }
+            | ChainCommand::FilterReadEpoch { .. }
+            | ChainCommand::TxIndexLookupPlan { .. }
+            | ChainCommand::ResolveTxCandidates { .. }
+            | ChainCommand::TxIndexReadEpoch { .. }
+            | ChainCommand::PlanIndexBatch { .. }
+            | ChainCommand::PublishSnapshot { .. }
+            | ChainCommand::MiningBase { .. }
+            | ChainCommand::NodeNewSyncing { .. }
+            | ChainCommand::NodeWaitingIntoSyncing { .. }
+            | ChainCommand::NodeWaitingReceive { .. }
+            | ChainCommand::NodeWindowPositions { .. }
+            | ChainCommand::NodeSyncingTick { .. }
+            | ChainCommand::NodeSyncedTick { .. } => true,
+            #[cfg(test)]
+            ChainCommand::SetConnectPauseGate { .. } | ChainCommand::BlockPosition { .. } => true,
+            ChainCommand::Flush { .. }
+            | ChainCommand::UtxoScan { .. }
+            | ChainCommand::ForestVersion { .. }
+            | ChainCommand::OpenIndexes { .. }
+            | ChainCommand::RestartIfBelow { .. }
+            | ChainCommand::DropUnconnectedHeaders { .. }
+            | ChainCommand::CheckBlockOnTip { .. }
+            | ChainCommand::SubmitBlock { .. }
+            | ChainCommand::Mempool(_)
+            | ChainCommand::NodeSyncingReceive { .. }
+            | ChainCommand::NodeSyncedReceiveNonBlock { .. }
+            | ChainCommand::NodeConnectBlocks { .. }
+            | ChainCommand::Shutdown { .. } => false,
+            #[cfg(test)]
+            ChainCommand::ExtendHeaders { .. }
+            | ChainCommand::ExtendOnLocator { .. }
+            | ChainCommand::ConnectBlocks { .. } => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IoMode {
+    BackgroundWorker,
+    #[cfg(test)]
+    Inline,
+}
+
+enum WorkerJob {
+    Checkpoint(crate::chain::CheckpointIoJob),
+    Compaction(crate::chain::CompactionIoJob),
+}
+
+enum WorkerOutcome {
+    Checkpoint(crate::chain::CheckpointIoResult),
+    Compaction(crate::chain::CompactionIoResult),
+}
+
+struct IoWorker {
+    mode: IoMode,
+    job_tx: Option<std::sync::mpsc::SyncSender<WorkerJob>>,
+    done_rx: tokio::sync::mpsc::Receiver<WorkerOutcome>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl IoWorker {
+    fn spawn(mode: IoMode) -> Result<IoWorker, std::io::Error> {
+        let (done_tx, done_rx) = tokio::sync::mpsc::channel(1);
+        match mode {
+            IoMode::BackgroundWorker => {
+                let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<WorkerJob>(1);
+                let join = std::thread::Builder::new()
+                    .name(String::from(CHAIN_IO_THREAD_NAME))
+                    .spawn(move || {
+                        while let Ok(job) = job_rx.recv() {
+                            let outcome = match job {
+                                WorkerJob::Checkpoint(job) => WorkerOutcome::Checkpoint(job.run()),
+                                WorkerJob::Compaction(job) => WorkerOutcome::Compaction(job.run()),
+                            };
+                            if done_tx.blocking_send(outcome).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                Ok(IoWorker {
+                    mode,
+                    job_tx: Some(job_tx),
+                    done_rx,
+                    join: Some(join),
+                })
+            }
+            #[cfg(test)]
+            IoMode::Inline => Ok(IoWorker {
+                mode,
+                job_tx: None,
+                done_rx,
+                join: None,
+            }),
+        }
+    }
+
+    fn shutdown(mut self) {
+        drop(self.job_tx.take());
+        if let Some(join) = self.join.take() {
+            join.join().expect("chain io worker panicked");
+        }
+    }
+}
+
 const INDEX_READ_ATTEMPTS_MAX: usize = 2;
 
 const UTXO_SCAN_ATTEMPTS_MAX: usize = 2;
@@ -466,13 +589,35 @@ impl ChainOwner {
 
     #[cfg(test)]
     pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
-        Self::spawn(chain.into_inner(), crate::mempool::DEFAULT_MEMPOOL_BYTES)
-            .expect("spawn test chain thread")
+        Self::spawn_with_mode(
+            chain.into_inner(),
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
+            IoMode::BackgroundWorker,
+        )
+        .expect("spawn test chain thread")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_inline_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
+        Self::spawn_with_mode(
+            chain.into_inner(),
+            crate::mempool::DEFAULT_MEMPOOL_BYTES,
+            IoMode::Inline,
+        )
+        .expect("spawn inline test chain thread")
     }
 
     fn spawn(
+        inner: crate::chain::ChainInner,
+        mempool_bytes: std::num::NonZeroUsize,
+    ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
+        Self::spawn_with_mode(inner, mempool_bytes, IoMode::BackgroundWorker)
+    }
+
+    fn spawn_with_mode(
         mut inner: crate::chain::ChainInner,
         mempool_bytes: std::num::NonZeroUsize,
+        mode: IoMode,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
         let initial = inner.snapshot();
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
@@ -482,12 +627,16 @@ impl ChainOwner {
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(ChainThreadError::Spawn)?;
+        let worker = IoWorker::spawn(mode).map_err(ChainThreadError::Spawn)?;
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
                 let desk =
                     crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
-                owner_loop(inner, desk, cmd_rx);
+                owner_loop(inner, desk, cmd_rx, runtime, worker);
             })
             .map_err(ChainThreadError::Spawn)?;
         Ok(Self::with_handle(
@@ -557,6 +706,11 @@ impl ChainOwner {
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
+        let worker = IoWorker::spawn(IoMode::BackgroundWorker)
+            .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -579,6 +733,7 @@ impl ChainOwner {
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
                         if open_tx.send(Ok(snapshot_rx)).is_err() {
+                            worker.shutdown();
                             return;
                         }
                         let desk = crate::mempool_desk::MempoolDesk::new(
@@ -586,9 +741,10 @@ impl ChainOwner {
                             &mut inner,
                             owner_announcements,
                         );
-                        owner_loop(inner, desk, cmd_rx);
+                        owner_loop(inner, desk, cmd_rx, runtime, worker);
                     }
                     Err(error) => {
+                        worker.shutdown();
                         let _ = open_tx.send(Err(error));
                     }
                 }
@@ -1448,6 +1604,7 @@ impl ChainHandle {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn connect_window_blocks(
     inner: &mut crate::chain::ChainInner,
     first: &crate::block::CheckedBlock,
@@ -1517,92 +1674,396 @@ pub(crate) fn connect_window_blocks(
     }
 }
 
-fn owner_loop(
-    mut inner: crate::chain::ChainInner,
-    mut desk: crate::mempool_desk::MempoolDesk,
-    mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
-) {
-    #[cfg(test)]
-    let mut connect_pause_gate: Option<crate::block_decode_pool::DecodePauseGate> = None;
-    #[cfg(test)]
-    let never_stopped = std::sync::atomic::AtomicBool::new(false);
-    let mut block_pool = crate::submission::BlockPool::default();
+struct PendingWindowConnect {
+    height_before: usize,
+    first: Box<crate::block::CheckedBlock>,
+    rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
+    connected: Vec<crate::utxo::ConnectedBlock>,
+    end: usize,
+    failure: Option<crate::utxo::ConnectError>,
+    flushed: bool,
+    reply: tokio::sync::oneshot::Sender<NodeConnectBlocksOutcome>,
+}
 
-    while let Some(cmd) = rx.blocking_recv() {
+enum InFlightIo {
+    WindowConnectCheckpoint {
+        state: Box<PendingWindowConnect>,
+        pending: Box<crate::chain::PendingConnectCheckpoint>,
+    },
+    FlushCheckpoint {
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    },
+    FlushCompaction {
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    },
+    BackgroundCompaction,
+    #[cfg(test)]
+    TestConnectCheckpoint {
+        pending: Box<crate::chain::PendingConnectCheckpoint>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (
+                    crate::utxo::ConnectedBlock,
+                    Vec<crate::utxo::ConnectedBlock>,
+                ),
+                crate::utxo::ConnectError,
+            >,
+        >,
+    },
+}
+
+enum LoopEvent {
+    WorkerDone(Box<WorkerOutcome>),
+    WorkerExited,
+    Command(ChainCommand),
+    CommandsClosed,
+}
+
+struct OwnerState {
+    inner: crate::chain::ChainInner,
+    desk: crate::mempool_desk::MempoolDesk,
+    block_pool: crate::submission::BlockPool,
+    worker: IoWorker,
+    in_flight: Option<InFlightIo>,
+    pending_mutating: std::collections::VecDeque<ChainCommand>,
+    #[cfg(test)]
+    connect_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
+    #[cfg(test)]
+    never_stopped: std::sync::atomic::AtomicBool,
+}
+
+impl OwnerState {
+    fn dispatch_checkpoint(&mut self, job: crate::chain::CheckpointIoJob, state: InFlightIo) {
+        assert!(self.in_flight.is_none());
+        match self.worker.mode {
+            IoMode::BackgroundWorker => {
+                self.worker
+                    .job_tx
+                    .as_ref()
+                    .expect("background worker channel exists")
+                    .send(WorkerJob::Checkpoint(job))
+                    .expect("chain io worker exited");
+                self.in_flight = Some(state);
+            }
+            #[cfg(test)]
+            IoMode::Inline => {
+                self.in_flight = Some(state);
+                let result = job.run();
+                self.handle_worker_outcome(WorkerOutcome::Checkpoint(result));
+            }
+        }
+    }
+
+    fn dispatch_compaction(&mut self, job: crate::chain::CompactionIoJob, state: InFlightIo) {
+        assert!(self.in_flight.is_none());
+        match self.worker.mode {
+            IoMode::BackgroundWorker => {
+                self.worker
+                    .job_tx
+                    .as_ref()
+                    .expect("background worker channel exists")
+                    .send(WorkerJob::Compaction(job))
+                    .expect("chain io worker exited");
+                self.in_flight = Some(state);
+            }
+            #[cfg(test)]
+            IoMode::Inline => {
+                self.in_flight = Some(state);
+                let result = job.run();
+                self.handle_worker_outcome(WorkerOutcome::Compaction(result));
+            }
+        }
+    }
+
+    fn maybe_schedule_background_compaction(&mut self) {
+        assert!(self.in_flight.is_none());
+        if let Ok(crate::chain::CompactionStep::Background(job)) = self.inner.begin_maybe_compact()
+        {
+            self.dispatch_compaction(job, InFlightIo::BackgroundCompaction);
+        }
+    }
+
+    fn step_window_connect(&mut self, mut state: PendingWindowConnect) {
+        while state.connected.len() < state.end {
+            let start = state.connected.len();
+            let step = {
+                let blocks: Vec<&crate::block::CheckedBlock> =
+                    std::iter::once(state.first.as_ref())
+                        .chain(state.rest.iter().map(|(block, _)| block))
+                        .collect();
+                self.inner.begin_connect_blocks_indexed_up_to_flush(
+                    blocks[start],
+                    &blocks[start + 1..state.end],
+                )
+            };
+            match step {
+                Ok(crate::chain::ConnectBlocksStep::Done(done)) => {
+                    state.connected.push(done.first);
+                    state.connected.extend(done.rest);
+                    state.flushed |= done.flushed;
+                    assert!(state.connected.len() <= state.end);
+                    assert_eq!(
+                        self.inner.connected_height(),
+                        state.height_before + state.connected.len()
+                    );
+                }
+                Ok(crate::chain::ConnectBlocksStep::PendingCheckpoint { pending, job }) => {
+                    self.dispatch_checkpoint(
+                        job,
+                        InFlightIo::WindowConnectCheckpoint {
+                            state: Box::new(state),
+                            pending: Box::new(pending),
+                        },
+                    );
+                    return;
+                }
+                Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+                    self.inner.publish_snapshot();
+                    self.desk.follow(&mut self.inner, crate::net::clock());
+                    let _ = state.reply.send(NodeConnectBlocksOutcome::Storage {
+                        error,
+                        connected_height: self.inner.connected_height(),
+                    });
+                    return;
+                }
+                Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+                    assert!(!matches!(error, crate::utxo::ConnectError::Storage(_)));
+                    assert!(start + index < state.end);
+                    state.end = start + index;
+                    state.failure = Some(error);
+                    assert_eq!(
+                        self.inner.connected_height(),
+                        state.height_before + state.connected.len()
+                    );
+                }
+            }
+        }
+        assert_eq!(state.connected.len(), state.end);
+        let connected_height = self.inner.connected_height();
+        let tip_height = crate::chain::ChainAccess::tip(&self.inner).height();
+        let mut connected = state.connected.into_iter();
+        let outcome = match (connected.next(), state.failure) {
+            (Some(first), None) => NodeConnectBlocksOutcome::Connected {
+                first,
+                rest: connected.collect(),
+                connected_height,
+                tip_height,
+            },
+            (Some(first), Some(error)) => {
+                let unconnected_tail = state.rest.split_off(state.end);
+                NodeConnectBlocksOutcome::BufferedInvalid {
+                    first,
+                    rest: connected.collect(),
+                    error,
+                    connected_height,
+                    tip_height,
+                    unconnected_tail,
+                }
+            }
+            (None, Some(error)) => NodeConnectBlocksOutcome::OldestInvalid {
+                error,
+                unconnected: state.rest,
+            },
+            (None, None) => unreachable!("a batch with no failure connects its first block"),
+        };
+        self.inner.publish_snapshot();
+        self.desk.follow(&mut self.inner, crate::net::clock());
+        let _ = state.reply.send(outcome);
+        if state.flushed {
+            self.maybe_schedule_background_compaction();
+        }
+    }
+
+    fn finish_flush_after_checkpoint(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
+    ) {
+        self.inner.publish_snapshot();
+        match self.inner.begin_maybe_compact() {
+            Ok(crate::chain::CompactionStep::Done) => {
+                let result = self.inner.flush_indexes();
+                self.inner.publish_snapshot();
+                self.desk.follow(&mut self.inner, crate::net::clock());
+                let _ = reply.send(result);
+            }
+            Ok(crate::chain::CompactionStep::Background(job)) => {
+                self.dispatch_compaction(job, InFlightIo::FlushCompaction { reply });
+            }
+            Err(error) => {
+                self.inner.publish_snapshot();
+                self.desk.follow(&mut self.inner, crate::net::clock());
+                let _ = reply.send(Err(error));
+            }
+        }
+    }
+
+    fn handle_worker_outcome(&mut self, outcome: WorkerOutcome) {
+        let in_flight = self
+            .in_flight
+            .take()
+            .expect("worker completed without in-flight job");
+        match (in_flight, outcome) {
+            (
+                InFlightIo::WindowConnectCheckpoint { mut state, pending },
+                WorkerOutcome::Checkpoint(result),
+            ) => match self.inner.finish_connect_checkpoint(*pending, result) {
+                Ok(done) => {
+                    state.connected.push(done.first);
+                    state.connected.extend(done.rest);
+                    state.flushed |= done.flushed;
+                    assert!(state.connected.len() <= state.end);
+                    assert_eq!(
+                        self.inner.connected_height(),
+                        state.height_before + state.connected.len()
+                    );
+                    self.step_window_connect(*state);
+                }
+                Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+                    self.inner.publish_snapshot();
+                    self.desk.follow(&mut self.inner, crate::net::clock());
+                    let _ = state.reply.send(NodeConnectBlocksOutcome::Storage {
+                        error,
+                        connected_height: self.inner.connected_height(),
+                    });
+                }
+                Err(crate::chain::ConnectBlocksError::Block { .. }) => {
+                    unreachable!("checkpoint completion cannot fail with block error");
+                }
+            },
+            (InFlightIo::FlushCheckpoint { reply }, WorkerOutcome::Checkpoint(result)) => {
+                match self.inner.finish_checkpoint_utxo(result) {
+                    Ok(()) => self.finish_flush_after_checkpoint(reply),
+                    Err(error) => {
+                        self.inner.publish_snapshot();
+                        self.desk.follow(&mut self.inner, crate::net::clock());
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            (InFlightIo::FlushCompaction { reply }, WorkerOutcome::Compaction(result)) => {
+                let result = self
+                    .inner
+                    .finish_maybe_compact(result)
+                    .and_then(|()| self.inner.flush_indexes());
+                self.inner.publish_snapshot();
+                self.desk.follow(&mut self.inner, crate::net::clock());
+                let _ = reply.send(result);
+            }
+            (InFlightIo::BackgroundCompaction, WorkerOutcome::Compaction(result)) => {
+                let _ = self.inner.finish_maybe_compact(result);
+                self.inner.publish_snapshot();
+                self.desk.follow(&mut self.inner, crate::net::clock());
+            }
+            #[cfg(test)]
+            (
+                InFlightIo::TestConnectCheckpoint { pending, reply },
+                WorkerOutcome::Checkpoint(result),
+            ) => {
+                let finished = self.inner.finish_connect_checkpoint(*pending, result);
+                let flushed = matches!(&finished, Ok(done) if done.flushed);
+                let mapped = finished
+                    .map(|done| (done.first, done.rest))
+                    .map_err(crate::chain::ConnectBlocksError::into_connect_error);
+                self.inner.publish_snapshot();
+                self.desk.follow(&mut self.inner, crate::net::clock());
+                let _ = reply.send(mapped);
+                if flushed {
+                    self.maybe_schedule_background_compaction();
+                }
+            }
+            _ => unreachable!("worker outcome kind must match in-flight job kind"),
+        }
+    }
+
+    fn execute_command(&mut self, cmd: ChainCommand) -> bool {
+        let read_only = cmd.is_read_only_during_io();
+        if !read_only {
+            assert!(self.in_flight.is_none());
+        }
         match cmd {
             ChainCommand::BlockHash { height, reply } => {
-                let _ = reply.send(inner.block_hash(height));
+                let _ = reply.send(self.inner.block_hash(height));
             }
             ChainCommand::Header { hash, reply } => {
-                let _ = reply.send(inner.header(hash));
+                let _ = reply.send(self.inner.header(hash));
             }
             ChainCommand::HeaderInfo { hash, reply } => {
-                let _ = reply.send(inner.header_info(hash));
+                let _ = reply.send(self.inner.header_info(hash));
             }
             ChainCommand::ConnectedHeaders {
                 first,
                 count_max,
                 reply,
             } => {
-                let _ = reply.send(inner.connected_headers(first, count_max));
+                let _ = reply.send(self.inner.connected_headers(first, count_max));
             }
             ChainCommand::BlockReadPlan { hash, reply } => {
-                let _ = reply.send(inner.block_read_plan(hash));
+                let _ = reply.send(self.inner.block_read_plan(hash));
             }
-            ChainCommand::Flush { reply } => {
-                let result = inner.flush();
-                inner.publish_snapshot();
-                let _ = reply.send(result);
-            }
+            ChainCommand::Flush { reply } => match self.inner.begin_checkpoint_utxo() {
+                Ok(crate::chain::CheckpointStep::Done) => {
+                    self.finish_flush_after_checkpoint(reply);
+                    return false;
+                }
+                Ok(crate::chain::CheckpointStep::Background(job)) => {
+                    self.dispatch_checkpoint(job, InFlightIo::FlushCheckpoint { reply });
+                    return false;
+                }
+                Err(error) => {
+                    self.inner.publish_snapshot();
+                    let _ = reply.send(Err(error));
+                }
+            },
             ChainCommand::FilterHeight { reply } => {
-                let height = inner.filter_height();
-                inner.publish_snapshot();
+                let height = self.inner.filter_height();
+                self.inner.publish_snapshot();
                 let _ = reply.send(height);
             }
             ChainCommand::BlockFilterReadPlan { height, reply } => {
-                let _ = reply.send(inner.filter_read_plan_by_height(height));
+                let _ = reply.send(self.inner.filter_read_plan_by_height(height));
             }
             ChainCommand::UtxoScan { stop, reply } => {
-                let _ = reply.send(inner.utxo_scan(&stop));
+                let _ = reply.send(self.inner.utxo_scan(&stop));
             }
             ChainCommand::ForestVersion { reply } => {
-                let _ = reply.send(inner.forest_version());
+                let _ = reply.send(self.inner.forest_version());
             }
             ChainCommand::TxposHeight { reply } => {
-                let height = inner.txpos_height();
-                inner.publish_snapshot();
+                let height = self.inner.txpos_height();
+                self.inner.publish_snapshot();
                 let _ = reply.send(height);
             }
             ChainCommand::TxidHeight { reply } => {
-                let height = inner.txid_height();
-                inner.publish_snapshot();
+                let height = self.inner.txid_height();
+                self.inner.publish_snapshot();
                 let _ = reply.send(height);
             }
             ChainCommand::ReadTransactionByTxid { txid, reply } => {
                 let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
-                let _ = reply.send(inner.lookup_transaction(hash));
+                let _ = reply.send(self.inner.lookup_transaction(hash));
             }
             ChainCommand::FilterReadPlan { hash, reply } => {
-                let _ = reply.send(inner.filter_read_plan_by_hash(hash));
+                let _ = reply.send(self.inner.filter_read_plan_by_hash(hash));
             }
             ChainCommand::FilterReadEpoch { reply } => {
-                let _ = reply.send(inner.filter_read_epoch());
+                let _ = reply.send(self.inner.filter_read_epoch());
             }
             ChainCommand::TxIndexLookupPlan { txid, reply } => {
-                let _ = reply.send(inner.tx_index_lookup_plan(txid));
+                let _ = reply.send(self.inner.tx_index_lookup_plan(txid));
             }
             ChainCommand::ResolveTxCandidates {
                 epoch,
                 candidates,
                 reply,
             } => {
-                let _ = reply.send(inner.resolve_tx_candidates(epoch, &candidates));
+                let _ = reply.send(self.inner.resolve_tx_candidates(epoch, &candidates));
             }
             ChainCommand::TxIndexReadEpoch { reply } => {
-                let _ = reply.send(inner.tx_index_read_epoch());
+                let _ = reply.send(self.inner.tx_index_read_epoch());
             }
             ChainCommand::OpenIndexes { config, reply } => {
-                let result = inner
+                let result = self
+                    .inner
                     .with_store(|store| crate::index::open_consumers_with_heights(store, config))
                     .map(|(consumers, heights)| crate::index::OpenedIndexes { consumers, heights })
                     .ok_or_else(|| {
@@ -1612,51 +2073,60 @@ fn owner_loop(
             }
             ChainCommand::PlanIndexBatch { request, reply } => {
                 let result = crate::index::prepare_shared_batch_on_inner(
-                    &inner,
+                    &self.inner,
                     request.consumers(),
                     request.batch_max(),
                 );
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
-                inner.publish_snapshot();
+                self.inner.publish_snapshot();
                 let _ = reply.send(());
             }
             ChainCommand::RestartIfBelow { work_min, reply } => {
-                let result = match inner.prepare_restart_if_below(work_min) {
+                let result = match self.inner.prepare_restart_if_below(work_min) {
                     Ok(None) => Ok(()),
                     Ok(Some(commit)) => {
                         let completed = commit.run();
-                        inner.finish_restart(completed)
+                        self.inner.finish_restart(completed)
                     }
                     Err(error) => Err(error),
                 };
-                inner.publish_snapshot();
+                self.inner.publish_snapshot();
                 let _ = reply.send(result);
             }
             ChainCommand::DropUnconnectedHeaders { reply } => {
-                let _ = reply.send(inner.drop_unconnected_headers());
+                let _ = reply.send(self.inner.drop_unconnected_headers());
             }
             ChainCommand::MiningBase { clock, reply } => {
-                let _ = reply.send(inner.mining_base(clock));
+                let _ = reply.send(self.inner.mining_base(clock));
             }
             ChainCommand::CheckBlockOnTip { raw, clock, reply } => {
-                let _ = reply.send(crate::submission::check_on_tip(&mut inner, &raw, clock));
+                let _ = reply.send(crate::submission::check_on_tip(
+                    &mut self.inner,
+                    &raw,
+                    clock,
+                ));
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
-                let result = crate::submission::submit(&mut inner, &mut block_pool, &raw, clock);
-                inner.publish_snapshot();
+                let result =
+                    crate::submission::submit(&mut self.inner, &mut self.block_pool, &raw, clock);
+                self.inner.publish_snapshot();
                 let _ = reply.send(result);
             }
-            ChainCommand::Mempool(command) => desk.run(command, &mut inner),
+            ChainCommand::Mempool(command) => self.desk.run(command, &mut self.inner),
             ChainCommand::NodeNewSyncing {
                 work_min,
                 salt,
                 timestamp,
                 reply,
             } => {
-                let state =
-                    crate::net_processing::SyncingState::new(&inner, work_min, salt, timestamp);
+                let state = crate::net_processing::SyncingState::new(
+                    &self.inner,
+                    work_min,
+                    salt,
+                    timestamp,
+                );
                 let _ = reply.send(state);
             }
             ChainCommand::NodeWaitingIntoSyncing {
@@ -1664,7 +2134,7 @@ fn owner_loop(
                 work_min,
                 reply,
             } => {
-                let state = waiting.into_syncing(&inner, work_min);
+                let state = waiting.into_syncing(&self.inner, work_min);
                 let _ = reply.send(state);
             }
             ChainCommand::NodeWaitingReceive {
@@ -1673,7 +2143,7 @@ fn owner_loop(
                 now,
                 reply,
             } => {
-                let result = waiting.receive(&inner, &message, now);
+                let result = waiting.receive(&self.inner, &message, now);
                 let _ = reply.send(result);
             }
             ChainCommand::NodeSyncingReceive {
@@ -1685,22 +2155,27 @@ fn owner_loop(
             } => {
                 let is_headers = message.msg_type() == crate::protocol::HEADERS;
                 let mut reorg = RecordReorg::new();
-                let received =
-                    match state.receive_step(&mut inner, Some(&mut reorg), &message, clock, now) {
-                        Ok(crate::net_processing::SyncingStateStep::Done(received)) => Ok(received),
-                        Ok(crate::net_processing::SyncingStateStep::Commit(pending, commit)) => {
-                            let completed = commit.run();
-                            pending.finish(&mut inner, Some(&mut reorg), completed)
-                        }
-                        Err(error) => Err(error),
-                    };
-                inner.publish_snapshot();
+                let received = match state.receive_step(
+                    &mut self.inner,
+                    Some(&mut reorg),
+                    &message,
+                    clock,
+                    now,
+                ) {
+                    Ok(crate::net_processing::SyncingStateStep::Done(received)) => Ok(received),
+                    Ok(crate::net_processing::SyncingStateStep::Commit(pending, commit)) => {
+                        let completed = commit.run();
+                        pending.finish(&mut self.inner, Some(&mut reorg), completed)
+                    }
+                    Err(error) => Err(error),
+                };
+                self.inner.publish_snapshot();
                 let result = received.map(|received| {
                     let progress = match &received {
                         crate::net_processing::SyncingStateReceived::NoReply(next)
                             if is_headers =>
                         {
-                            Some(next.progress(&inner, now))
+                            Some(next.progress(&self.inner, now))
                         }
                         _ => None,
                     };
@@ -1716,29 +2191,44 @@ fn owner_loop(
                 reply,
             } => {
                 let mut reorg = RecordReorg::new();
-                let result = match state
-                    .receive_step_non_block(&mut inner, &mut reorg, &message, clock, now)
-                {
+                let result = match state.receive_step_non_block(
+                    &mut self.inner,
+                    &mut reorg,
+                    &message,
+                    clock,
+                    now,
+                ) {
                     Ok(crate::net_processing::SyncedStateStep::Done(next, received)) => {
                         Ok((next, received))
                     }
                     Ok(crate::net_processing::SyncedStateStep::Commit(pending, commit)) => {
                         let completed = commit.run();
-                        pending.finish(&mut inner, &mut reorg, completed)
+                        pending.finish(&mut self.inner, &mut reorg, completed)
                     }
                     Err(error) => Err(error),
                 };
-                inner.publish_snapshot();
+                self.inner.publish_snapshot();
                 let _ = reply.send((reorg.reorgs, result));
             }
             ChainCommand::NodeConnectBlocks { first, rest, reply } => {
                 #[cfg(test)]
-                if let Some(gate) = &connect_pause_gate {
-                    gate.wait_if_paused_for_chain(&never_stopped);
+                if let Some(gate) = &self.connect_pause_gate {
+                    gate.wait_if_paused_for_chain(&self.never_stopped);
                 }
-                let outcome = connect_window_blocks(&mut inner, &first, rest);
-                inner.publish_snapshot();
-                let _ = reply.send(outcome);
+                assert!(rest.len() < crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW);
+                let end = 1 + rest.len();
+                let state = PendingWindowConnect {
+                    height_before: self.inner.connected_height(),
+                    first,
+                    rest,
+                    connected: Vec::with_capacity(end),
+                    end,
+                    failure: None,
+                    flushed: false,
+                    reply,
+                };
+                self.step_window_connect(state);
+                return false;
             }
             ChainCommand::NodeWindowPositions {
                 start_height,
@@ -1755,7 +2245,8 @@ fn owner_loop(
                     else {
                         break;
                     };
-                    let Some(position) = crate::chain::ChainAccess::block_position(&inner, height)
+                    let Some(position) =
+                        crate::chain::ChainAccess::block_position(&self.inner, height)
                     else {
                         break;
                     };
@@ -1765,7 +2256,7 @@ fn owner_loop(
             }
             #[cfg(test)]
             ChainCommand::SetConnectPauseGate { gate } => {
-                connect_pause_gate = gate;
+                self.connect_pause_gate = gate;
             }
             ChainCommand::NodeSyncingTick {
                 state,
@@ -1773,7 +2264,7 @@ fn owner_loop(
                 nonce,
                 reply,
             } => {
-                let result = state.tick(&inner, now, nonce);
+                let result = state.tick(&self.inner, now, nonce);
                 let _ = reply.send(result);
             }
             ChainCommand::NodeSyncedTick {
@@ -1782,7 +2273,7 @@ fn owner_loop(
                 nonce,
                 reply,
             } => {
-                let result = state.tick(&inner, None, now, nonce);
+                let result = state.tick(&self.inner, None, now, nonce);
                 let _ = reply.send(result);
             }
             #[cfg(test)]
@@ -1791,16 +2282,19 @@ fn owner_loop(
                 clock,
                 reply,
             } => {
-                let result =
-                    match crate::chain::ChainAccess::prepare_extend(&mut inner, headers, clock) {
-                        Ok(crate::chain::ChainStep::Done(())) => Ok(()),
-                        Ok(crate::chain::ChainStep::Pending(token, commit)) => {
-                            let completed = commit.run();
-                            inner.finish_header_commit(token, completed)
-                        }
-                        Err(error) => Err(error),
-                    };
-                inner.publish_snapshot();
+                let result = match crate::chain::ChainAccess::prepare_extend(
+                    &mut self.inner,
+                    headers,
+                    clock,
+                ) {
+                    Ok(crate::chain::ChainStep::Done(())) => Ok(()),
+                    Ok(crate::chain::ChainStep::Pending(token, commit)) => {
+                        let completed = commit.run();
+                        self.inner.finish_header_commit(token, completed)
+                    }
+                    Err(error) => Err(error),
+                };
+                self.inner.publish_snapshot();
                 let _ = reply.send(result);
             }
             #[cfg(test)]
@@ -1810,12 +2304,15 @@ fn owner_loop(
                 work_min,
                 reply,
             } => {
-                let result = match inner.prepare_extend_on_locator(headers, clock, work_min) {
+                let result = match self
+                    .inner
+                    .prepare_extend_on_locator(headers, clock, work_min)
+                {
                     Ok(None) => Ok(None),
                     Ok(Some(crate::chain::ExtendStep::Done(extended))) => Ok(Some(extended)),
                     Ok(Some(crate::chain::ExtendStep::Pending(token, commit))) => {
                         let completed = commit.run();
-                        inner
+                        self.inner
                             .finish_header_commit(token, completed)
                             .map(|committed| {
                                 Some(match committed {
@@ -1831,36 +2328,168 @@ fn owner_loop(
                     }
                     Err(error) => Err(error),
                 };
-                inner.publish_snapshot();
+                self.inner.publish_snapshot();
                 let _ = reply.send(result);
             }
             #[cfg(test)]
             ChainCommand::BlockPosition { height, reply } => {
-                let _ = reply.send(crate::chain::ChainAccess::block_position(&inner, height));
+                let _ = reply.send(crate::chain::ChainAccess::block_position(
+                    &self.inner,
+                    height,
+                ));
             }
             #[cfg(test)]
             ChainCommand::ConnectBlocks { first, rest, reply } => {
                 let rest_refs: Vec<&crate::block::CheckedBlock> = rest.iter().collect();
-                let result = inner.connect_blocks(&first, &rest_refs);
-                inner.publish_snapshot();
-                let _ = reply.send(result);
+                match self.inner.begin_connect_blocks_indexed(&first, &rest_refs) {
+                    Ok(crate::chain::ConnectBlocksStep::Done(done)) => {
+                        let flushed = done.flushed;
+                        self.inner.publish_snapshot();
+                        self.desk.follow(&mut self.inner, crate::net::clock());
+                        let _ = reply.send(Ok((done.first, done.rest)));
+                        if flushed {
+                            self.maybe_schedule_background_compaction();
+                        }
+                    }
+                    Ok(crate::chain::ConnectBlocksStep::PendingCheckpoint { pending, job }) => {
+                        self.dispatch_checkpoint(
+                            job,
+                            InFlightIo::TestConnectCheckpoint {
+                                pending: Box::new(pending),
+                                reply,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        self.inner.publish_snapshot();
+                        self.desk.follow(&mut self.inner, crate::net::clock());
+                        let _ = reply.send(Err(error.into_connect_error()));
+                    }
+                }
+                return false;
             }
             ChainCommand::Shutdown { flush, reply } => {
                 let result = if flush {
-                    let result = inner.flush();
-                    inner.publish_snapshot();
+                    let result = self.inner.flush();
+                    self.inner.publish_snapshot();
                     result
                 } else {
                     Ok(())
                 };
-                drop(desk);
-                drop(inner);
                 let _ = reply.send(result);
-                break;
+                return true;
             }
         }
-        desk.follow(&mut inner, crate::net::clock());
+        if self.in_flight.is_none() {
+            self.desk.follow(&mut self.inner, crate::net::clock());
+        }
+        false
     }
+
+    fn drain_pending_mutating(&mut self) -> bool {
+        while self.in_flight.is_none() {
+            let Some(cmd) = self.pending_mutating.pop_front() else {
+                break;
+            };
+            if self.execute_command(cmd) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn owner_loop(
+    inner: crate::chain::ChainInner,
+    desk: crate::mempool_desk::MempoolDesk,
+    mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
+    runtime: tokio::runtime::Runtime,
+    worker: IoWorker,
+) {
+    let mut state = OwnerState {
+        inner,
+        desk,
+        block_pool: crate::submission::BlockPool::default(),
+        worker,
+        in_flight: None,
+        pending_mutating: std::collections::VecDeque::with_capacity(PENDING_MUTATING_CAPACITY),
+        #[cfg(test)]
+        connect_pause_gate: None,
+        #[cfg(test)]
+        never_stopped: std::sync::atomic::AtomicBool::new(false),
+    };
+
+    runtime.block_on(async {
+        let mut cmd_closed = false;
+        loop {
+            if state.in_flight.is_none() && state.pending_mutating.is_empty() && cmd_closed {
+                break;
+            }
+            let accept_commands =
+                !cmd_closed && state.pending_mutating.len() < PENDING_MUTATING_CAPACITY;
+            let event = std::future::poll_fn(|cx| {
+                if state.in_flight.is_some() {
+                    match state.worker.done_rx.poll_recv(cx) {
+                        std::task::Poll::Ready(Some(outcome)) => {
+                            return std::task::Poll::Ready(LoopEvent::WorkerDone(Box::new(
+                                outcome,
+                            )));
+                        }
+                        std::task::Poll::Ready(None) => {
+                            return std::task::Poll::Ready(LoopEvent::WorkerExited);
+                        }
+                        std::task::Poll::Pending => {}
+                    }
+                }
+                if accept_commands {
+                    match rx.poll_recv(cx) {
+                        std::task::Poll::Ready(Some(cmd)) => {
+                            return std::task::Poll::Ready(LoopEvent::Command(cmd));
+                        }
+                        std::task::Poll::Ready(None) => {
+                            return std::task::Poll::Ready(LoopEvent::CommandsClosed);
+                        }
+                        std::task::Poll::Pending => {}
+                    }
+                }
+                std::task::Poll::Pending
+            })
+            .await;
+
+            match event {
+                LoopEvent::WorkerDone(outcome) => {
+                    state.handle_worker_outcome(*outcome);
+                    if state.drain_pending_mutating() {
+                        break;
+                    }
+                }
+                LoopEvent::WorkerExited => {
+                    panic!("chain io worker exited while job was in flight");
+                }
+                LoopEvent::Command(cmd) => {
+                    if state.in_flight.is_some() && !cmd.is_read_only_during_io() {
+                        assert!(state.pending_mutating.len() < PENDING_MUTATING_CAPACITY);
+                        state.pending_mutating.push_back(cmd);
+                    } else if state.execute_command(cmd) {
+                        break;
+                    }
+                }
+                LoopEvent::CommandsClosed => {
+                    cmd_closed = true;
+                }
+            }
+        }
+    });
+
+    let OwnerState {
+        inner,
+        desk,
+        worker,
+        ..
+    } = state;
+    drop(desk);
+    drop(inner);
+    worker.shutdown();
 }
 
 #[cfg(test)]
@@ -3333,5 +3962,1146 @@ mod tests {
             owner.shutdown().await.unwrap();
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const IO_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    type GateRelease = std::sync::mpsc::SyncSender<()>;
+    type GateSender = std::sync::mpsc::SyncSender<GateRelease>;
+
+    #[derive(Debug, Default)]
+    struct IoOpGate {
+        pending: std::sync::Mutex<Option<GateSender>>,
+    }
+
+    impl IoOpGate {
+        fn arm(&self) -> std::sync::mpsc::Receiver<GateRelease> {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let mut guard = self.pending.lock().unwrap();
+            assert!(guard.is_none());
+            *guard = Some(entered_tx);
+            entered_rx
+        }
+
+        fn hit(&self) {
+            let sender = self.pending.lock().unwrap().take();
+            if let Some(entered_tx) = sender {
+                let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+                entered_tx.send(release_tx).unwrap();
+                release_rx.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+            }
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct StorageFaults {
+        fail_utxo_grid_write: std::sync::atomic::AtomicBool,
+        fail_superblock_write: std::sync::atomic::AtomicBool,
+    }
+
+    #[derive(Debug)]
+    struct GatedDetachedStorage {
+        inner: Box<dyn crate::storage::Storage>,
+        block_meta_sync_gate: std::sync::Arc<IoOpGate>,
+        utxo_grid_sync_gate: std::sync::Arc<IoOpGate>,
+        faults: std::sync::Arc<StorageFaults>,
+    }
+
+    impl crate::storage::Storage for GatedDetachedStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::UtxoGrid)
+                && self
+                    .faults
+                    .fail_utxo_grid_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let io = std::io::Error::other("injected utxo grid write failure");
+                return Err(crate::storage::StorageError::from_io(
+                    file,
+                    crate::storage::Operation::Write,
+                    &io,
+                ));
+            }
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn write_padded_bytes(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[u8],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::UtxoGrid)
+                && self
+                    .faults
+                    .fail_utxo_grid_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let io = std::io::Error::other("injected utxo grid write failure");
+                return Err(crate::storage::StorageError::from_io(
+                    file,
+                    crate::storage::Operation::Write,
+                    &io,
+                ));
+            }
+            self.inner.write_padded_bytes(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            match file {
+                crate::storage::FileId::BlockSegment(_) | crate::storage::FileId::BlockMeta => {
+                    self.block_meta_sync_gate.hit()
+                }
+                crate::storage::FileId::UtxoGrid => self.utxo_grid_sync_gate.hit(),
+                _ => {}
+            }
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner.sector_reader(file)
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage().map(|inner| {
+                Box::new(GatedDetachedStorage {
+                    inner,
+                    block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
+                    utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
+                    faults: std::sync::Arc::clone(&self.faults),
+                }) as Box<dyn crate::storage::Storage>
+            })
+        }
+
+        fn block_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.block_storage().map(|inner| {
+                Box::new(GatedDetachedStorage {
+                    inner,
+                    block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
+                    utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
+                    faults: std::sync::Arc::clone(&self.faults),
+                }) as Box<dyn crate::storage::Storage>
+            })
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct GatedChainStorage {
+        inner: crate::storage::test_support::SharedSimStorage,
+        block_meta_sync_gate: std::sync::Arc<IoOpGate>,
+        utxo_grid_sync_gate: std::sync::Arc<IoOpGate>,
+        faults: std::sync::Arc<StorageFaults>,
+    }
+
+    impl crate::storage::Storage for GatedChainStorage {
+        fn read_sectors(
+            &self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            out: &mut [crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[crate::storage::Sector],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::Superblock)
+                && self
+                    .faults
+                    .fail_superblock_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let io = std::io::Error::other("injected superblock write failure");
+                return Err(crate::storage::StorageError::from_io(
+                    file,
+                    crate::storage::Operation::Write,
+                    &io,
+                ));
+            }
+            self.inner.write_sectors(file, start_sector, data)
+        }
+
+        fn write_padded_bytes(
+            &mut self,
+            file: crate::storage::FileId,
+            start_sector: u64,
+            data: &[u8],
+        ) -> Result<(), crate::storage::StorageError> {
+            if matches!(file, crate::storage::FileId::Superblock)
+                && self
+                    .faults
+                    .fail_superblock_write
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                let io = std::io::Error::other("injected superblock write failure");
+                return Err(crate::storage::StorageError::from_io(
+                    file,
+                    crate::storage::Operation::Write,
+                    &io,
+                ));
+            }
+            self.inner.write_padded_bytes(file, start_sector, data)
+        }
+
+        fn sync(
+            &mut self,
+            file: crate::storage::FileId,
+        ) -> Result<(), crate::storage::StorageError> {
+            match file {
+                crate::storage::FileId::BlockSegment(_) | crate::storage::FileId::BlockMeta => {
+                    self.block_meta_sync_gate.hit()
+                }
+                crate::storage::FileId::UtxoGrid => self.utxo_grid_sync_gate.hit(),
+                _ => {}
+            }
+            self.inner.sync(file)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: crate::storage::FileId,
+            sector_count: u64,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Result<u64, crate::storage::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> crate::storage::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+
+        fn sector_reader(
+            &self,
+            file: crate::storage::FileId,
+        ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+            self.inner.sector_reader(file)
+        }
+
+        fn utxo_grid_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.utxo_grid_storage().map(|inner| {
+                Box::new(GatedDetachedStorage {
+                    inner,
+                    block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
+                    utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
+                    faults: std::sync::Arc::clone(&self.faults),
+                }) as Box<dyn crate::storage::Storage>
+            })
+        }
+
+        fn block_storage(&self) -> Option<Box<dyn crate::storage::Storage>> {
+            self.inner.block_storage().map(|inner| {
+                Box::new(GatedDetachedStorage {
+                    inner,
+                    block_meta_sync_gate: std::sync::Arc::clone(&self.block_meta_sync_gate),
+                    utxo_grid_sync_gate: std::sync::Arc::clone(&self.utxo_grid_sync_gate),
+                    faults: std::sync::Arc::clone(&self.faults),
+                }) as Box<dyn crate::storage::Storage>
+            })
+        }
+    }
+
+    async fn assert_read_only_calls_succeed(
+        handle: &super::ChainHandle,
+        block1_hash: bitcoin_hashes::sha256d::Hash,
+        consumers: &[crate::index::ConsumerState],
+    ) {
+        assert_eq!(handle.block_hash(1).await.unwrap(), Some(block1_hash));
+        let info = handle.header_info(block1_hash).await.unwrap().unwrap();
+        assert_eq!(info.hash, block1_hash);
+        let plan = handle.block_read_plan(block1_hash).await.unwrap().unwrap();
+        assert_eq!(plan.info().hash, block1_hash);
+        let positions = handle
+            .node_window_positions(std::num::NonZeroUsize::new(1).unwrap(), 4)
+            .await
+            .unwrap();
+        assert_eq!(positions.len(), 4);
+        let plan_rx = handle
+            .start_plan_index_batch(crate::index::IndexPlanRequest::new(consumers.to_vec(), 4))
+            .await
+            .unwrap();
+        let planned = plan_rx.await.unwrap().unwrap();
+        assert!(planned.is_some());
+    }
+
+    #[test]
+    fn checkpoint_and_compaction_sync_gates_allow_read_only_commands_on_background_worker() {
+        let blocks = build_regtest_chain(7, 21, 350);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+        let block1_hash = headers[0].hash();
+        let nursery_bytes = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+
+        let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let faults = std::sync::Arc::new(StorageFaults::default());
+        let gated = GatedChainStorage {
+            inner: shared_disk.clone(),
+            block_meta_sync_gate: std::sync::Arc::clone(&block_meta_sync_gate),
+            utxo_grid_sync_gate: std::sync::Arc::clone(&utxo_grid_sync_gate),
+            faults,
+        };
+        let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+            nursery_bytes,
+        )
+        .unwrap();
+        let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+
+        block_on(async {
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            let consumers = vec![crate::index::ConsumerState {
+                name: crate::index::IndexName::BlockFilter,
+                committed_tip: None,
+            }];
+
+            for (idx, block) in blocks[..4].iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(idx + 1).unwrap();
+                let pos = handle.block_position(height).await.unwrap().unwrap();
+                let checked = check_block_at(block, pos);
+                let outcome = handle
+                    .start_node_connect_blocks(Box::new(checked), Vec::new())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    super::NodeConnectBlocksOutcome::Connected { .. }
+                ));
+            }
+            assert_eq!(handle.snapshot().forest().flushes_total, 4);
+
+            let pos5 = handle
+                .block_position(std::num::NonZeroUsize::new(5).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let checked5 = check_block_at(&blocks[4], pos5);
+            let meta_entered = block_meta_sync_gate.arm();
+            let connect5_rx = handle
+                .start_node_connect_blocks(Box::new(checked5), Vec::new())
+                .await
+                .unwrap();
+
+            let release_meta = meta_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected BlockMeta sync gate hit during checkpoint");
+            assert_read_only_calls_succeed(&handle, block1_hash, &consumers).await;
+
+            let grid_checkpoint_entered = utxo_grid_sync_gate.arm();
+            release_meta.send(()).unwrap();
+            let release_grid_checkpoint = grid_checkpoint_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected UtxoGrid sync gate hit during checkpoint flush");
+            assert_read_only_calls_succeed(&handle, block1_hash, &consumers).await;
+
+            let grid_compaction_entered = utxo_grid_sync_gate.arm();
+            release_grid_checkpoint.send(()).unwrap();
+
+            let outcome5 = connect5_rx.await.unwrap();
+            assert!(matches!(
+                outcome5,
+                super::NodeConnectBlocksOutcome::Connected {
+                    connected_height: 5,
+                    ..
+                }
+            ));
+
+            let release_grid_compaction = grid_compaction_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected UtxoGrid sync gate hit during compaction");
+            assert_read_only_calls_succeed(&handle, block1_hash, &consumers).await;
+            release_grid_compaction.send(()).unwrap();
+
+            owner.shutdown().await.unwrap();
+        });
+
+        let reopened = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(shared_disk),
+            clock,
+            nursery_bytes,
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 5);
+    }
+
+    #[test]
+    fn inline_io_mode_blocks_read_only_commands_until_sync_gate_releases() {
+        let blocks = build_regtest_chain(4, 22, 350);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+        let block1_hash = headers[0].hash();
+        let nursery_bytes = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+
+        let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let faults = std::sync::Arc::new(StorageFaults::default());
+        let gated = GatedChainStorage {
+            inner: shared_disk,
+            block_meta_sync_gate: std::sync::Arc::clone(&block_meta_sync_gate),
+            utxo_grid_sync_gate,
+            faults,
+        };
+        let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+            nursery_bytes,
+        )
+        .unwrap();
+        let (owner, handle) = super::ChainOwner::spawn_inline_from_chain(chain);
+
+        block_on(async {
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            let consumers = vec![crate::index::ConsumerState {
+                name: crate::index::IndexName::BlockFilter,
+                committed_tip: None,
+            }];
+
+            let pos1 = handle
+                .block_position(std::num::NonZeroUsize::new(1).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let checked1 = check_block_at(&blocks[0], pos1);
+            let outcome1 = handle
+                .start_node_connect_blocks(Box::new(checked1), Vec::new())
+                .await
+                .unwrap()
+                .await
+                .unwrap();
+            assert!(matches!(
+                outcome1,
+                super::NodeConnectBlocksOutcome::Connected { .. }
+            ));
+
+            let pos2 = handle
+                .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let checked2 = check_block_at(&blocks[1], pos2);
+            let meta_entered = block_meta_sync_gate.arm();
+            let connect2_rx = handle
+                .start_node_connect_blocks(Box::new(checked2), Vec::new())
+                .await
+                .unwrap();
+
+            let release_meta = meta_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected inline BlockMeta sync gate hit");
+
+            let wait = std::time::Duration::from_millis(40);
+            assert!(
+                tokio::time::timeout(wait, handle.block_hash(1))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(wait, handle.header_info(block1_hash))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(wait, handle.block_read_plan(block1_hash))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                tokio::time::timeout(
+                    wait,
+                    handle.node_window_positions(std::num::NonZeroUsize::new(1).unwrap(), 4),
+                )
+                .await
+                .is_err()
+            );
+            let plan_rx = handle
+                .start_plan_index_batch(crate::index::IndexPlanRequest::new(consumers.clone(), 4))
+                .await
+                .unwrap();
+            assert!(tokio::time::timeout(wait, plan_rx).await.is_err());
+
+            release_meta.send(()).unwrap();
+            let outcome2 = connect2_rx.await.unwrap();
+            assert!(matches!(
+                outcome2,
+                super::NodeConnectBlocksOutcome::Connected {
+                    connected_height: 2,
+                    ..
+                }
+            ));
+            assert_read_only_calls_succeed(&handle, block1_hash, &consumers).await;
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn node_connect_blocks_returns_before_compaction_finishes() {
+        let blocks = build_regtest_chain(6, 23, 350);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+        let nursery_bytes = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+
+        let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+        let faults = std::sync::Arc::new(StorageFaults::default());
+        let gated = GatedChainStorage {
+            inner: shared_disk.clone(),
+            block_meta_sync_gate: std::sync::Arc::clone(&block_meta_sync_gate),
+            utxo_grid_sync_gate: std::sync::Arc::clone(&utxo_grid_sync_gate),
+            faults,
+        };
+        let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(gated),
+            clock,
+            nursery_bytes,
+        )
+        .unwrap();
+        let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+
+        block_on(async {
+            handle
+                .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            for (idx, block) in blocks[..4].iter().enumerate() {
+                let height = std::num::NonZeroUsize::new(idx + 1).unwrap();
+                let pos = handle.block_position(height).await.unwrap().unwrap();
+                let checked = check_block_at(block, pos);
+                let outcome = handle
+                    .start_node_connect_blocks(Box::new(checked), Vec::new())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    outcome,
+                    super::NodeConnectBlocksOutcome::Connected { .. }
+                ));
+            }
+            assert_eq!(handle.snapshot().forest().compaction_bytes_total, 0);
+
+            let pos5 = handle
+                .block_position(std::num::NonZeroUsize::new(5).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let checked5 = check_block_at(&blocks[4], pos5);
+            let grid_flush_entered = utxo_grid_sync_gate.arm();
+            let connect5_rx = handle
+                .start_node_connect_blocks(Box::new(checked5), Vec::new())
+                .await
+                .unwrap();
+
+            let release_flush = grid_flush_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected UtxoGrid sync for checkpoint flush");
+            let grid_compact_entered = utxo_grid_sync_gate.arm();
+            release_flush.send(()).unwrap();
+
+            let release_compact = grid_compact_entered
+                .recv_timeout(IO_GATE_TIMEOUT)
+                .expect("expected UtxoGrid sync for background compaction");
+
+            let outcome5 = tokio::time::timeout(std::time::Duration::from_secs(2), connect5_rx)
+                .await
+                .expect("NodeConnectBlocks must return before compaction finishes")
+                .unwrap();
+            assert!(matches!(
+                outcome5,
+                super::NodeConnectBlocksOutcome::Connected {
+                    connected_height: 5,
+                    ..
+                }
+            ));
+            let positions = handle
+                .node_window_positions(std::num::NonZeroUsize::new(1).unwrap(), 6)
+                .await
+                .unwrap();
+            assert_eq!(positions.len(), 6);
+
+            release_compact.send(()).unwrap();
+            handle.flush().await.unwrap().unwrap();
+            assert!(handle.snapshot().forest().compaction_bytes_total > 0);
+            owner.shutdown().await.unwrap();
+        });
+
+        let reopened = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+            crate::chainparams::Network::Regtest,
+            Box::new(shared_disk),
+            clock,
+            nursery_bytes,
+        )
+        .unwrap();
+        assert_eq!(reopened.connected_height(), 5);
+    }
+
+    #[test]
+    fn shutdown_restart_and_write_errors_during_in_flight_io_recover_cleanly() {
+        let blocks = build_regtest_chain(6, 24, 350);
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+        let nursery_bytes = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+
+        {
+            let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let faults = std::sync::Arc::new(StorageFaults::default());
+            let gated = GatedChainStorage {
+                inner: shared_disk.clone(),
+                block_meta_sync_gate: std::sync::Arc::clone(&block_meta_sync_gate),
+                utxo_grid_sync_gate,
+                faults,
+            };
+            let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(gated),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            block_on(async {
+                handle
+                    .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pos1 = handle
+                    .block_position(std::num::NonZeroUsize::new(1).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let checked1 = check_block_at(&blocks[0], pos1);
+                let meta_entered = block_meta_sync_gate.arm();
+                let connect_rx = handle
+                    .start_node_connect_blocks(Box::new(checked1), Vec::new())
+                    .await
+                    .unwrap();
+                let release = meta_entered.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+                let shutdown_fut = owner.shutdown();
+                let mut shutdown_fut = std::pin::pin!(shutdown_fut);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(shutdown_fut.as_mut().poll(&mut cx).is_pending());
+                release.send(()).unwrap();
+                assert!(matches!(
+                    connect_rx.await.unwrap(),
+                    super::NodeConnectBlocksOutcome::Connected {
+                        connected_height: 1,
+                        ..
+                    }
+                ));
+                shutdown_fut.await.unwrap();
+            });
+            let reopened = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(shared_disk),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            assert_eq!(reopened.connected_height(), 1);
+        }
+
+        {
+            let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let faults = std::sync::Arc::new(StorageFaults::default());
+            let gated = GatedChainStorage {
+                inner: shared_disk.clone(),
+                block_meta_sync_gate,
+                utxo_grid_sync_gate: std::sync::Arc::clone(&utxo_grid_sync_gate),
+                faults,
+            };
+            let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(gated),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            block_on(async {
+                handle
+                    .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                for (idx, block) in blocks[..4].iter().enumerate() {
+                    let pos = handle
+                        .block_position(std::num::NonZeroUsize::new(idx + 1).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let checked = check_block_at(block, pos);
+                    let _ = handle
+                        .start_node_connect_blocks(Box::new(checked), Vec::new())
+                        .await
+                        .unwrap()
+                        .await
+                        .unwrap();
+                }
+                let pos5 = handle
+                    .block_position(std::num::NonZeroUsize::new(5).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let checked5 = check_block_at(&blocks[4], pos5);
+                let flush_entered = utxo_grid_sync_gate.arm();
+                let connect5 = handle
+                    .start_node_connect_blocks(Box::new(checked5), Vec::new())
+                    .await
+                    .unwrap();
+                let release_flush = flush_entered.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+                let compact_entered = utxo_grid_sync_gate.arm();
+                release_flush.send(()).unwrap();
+                let release_compact = compact_entered.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+                assert!(matches!(
+                    connect5.await.unwrap(),
+                    super::NodeConnectBlocksOutcome::Connected {
+                        connected_height: 5,
+                        ..
+                    }
+                ));
+
+                let restart_handle = handle.clone();
+                let restart_fut = async move {
+                    restart_handle
+                        .restart_if_below(crate::pow::Work::from_be_bytes([0; 32]))
+                        .await
+                };
+                let mut restart_fut = std::pin::pin!(restart_fut);
+                assert!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(30),
+                        restart_fut.as_mut()
+                    )
+                    .await
+                    .is_err()
+                );
+                release_compact.send(()).unwrap();
+                restart_fut.await.unwrap().unwrap();
+                assert_eq!(handle.snapshot().utxo().height(), 5);
+                assert!(handle.snapshot().forest().compaction_bytes_total > 0);
+                owner.shutdown().await.unwrap();
+            });
+            let reopened = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(shared_disk),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            assert_eq!(reopened.connected_height(), 5);
+        }
+
+        {
+            let shared_disk = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let block_meta_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let utxo_grid_sync_gate = std::sync::Arc::new(IoOpGate::default());
+            let faults = std::sync::Arc::new(StorageFaults::default());
+            let gated = GatedChainStorage {
+                inner: shared_disk.clone(),
+                block_meta_sync_gate: std::sync::Arc::clone(&block_meta_sync_gate),
+                utxo_grid_sync_gate,
+                faults: std::sync::Arc::clone(&faults),
+            };
+            let chain = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(gated),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            let (owner, handle) = super::ChainOwner::spawn_from_chain(chain);
+            block_on(async {
+                handle
+                    .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let pos1 = handle
+                    .block_position(std::num::NonZeroUsize::new(1).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let checked1 = check_block_at(&blocks[0], pos1);
+                assert!(matches!(
+                    handle
+                        .start_node_connect_blocks(Box::new(checked1), Vec::new())
+                        .await
+                        .unwrap()
+                        .await
+                        .unwrap(),
+                    super::NodeConnectBlocksOutcome::Connected {
+                        connected_height: 1,
+                        ..
+                    }
+                ));
+
+                let pos2 = handle
+                    .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let checked2 = check_block_at(&blocks[1], pos2);
+                let meta_entered = block_meta_sync_gate.arm();
+                let connect2 = handle
+                    .start_node_connect_blocks(Box::new(checked2), Vec::new())
+                    .await
+                    .unwrap();
+                let release_meta = meta_entered.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+                faults
+                    .fail_utxo_grid_write
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                release_meta.send(()).unwrap();
+                assert!(matches!(
+                    connect2.await.unwrap(),
+                    super::NodeConnectBlocksOutcome::Storage {
+                        connected_height: 1,
+                        ..
+                    }
+                ));
+                faults
+                    .fail_utxo_grid_write
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+
+                let pos2_retry = handle
+                    .block_position(std::num::NonZeroUsize::new(2).unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let checked2_retry = check_block_at(&blocks[1], pos2_retry);
+                let meta_entered2 = block_meta_sync_gate.arm();
+                let connect2_retry = handle
+                    .start_node_connect_blocks(Box::new(checked2_retry), Vec::new())
+                    .await
+                    .unwrap();
+                let release_meta2 = meta_entered2.recv_timeout(IO_GATE_TIMEOUT).unwrap();
+                faults
+                    .fail_superblock_write
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                release_meta2.send(()).unwrap();
+                assert!(matches!(
+                    connect2_retry.await.unwrap(),
+                    super::NodeConnectBlocksOutcome::Storage { .. }
+                ));
+                assert!(handle.flush().await.unwrap().is_err());
+                owner.shutdown_without_flush().await.unwrap();
+            });
+            let reopened = crate::chain::Chain::open_with_storage_and_nursery_bytes(
+                crate::chainparams::Network::Regtest,
+                Box::new(shared_disk),
+                clock,
+                nursery_bytes,
+            )
+            .unwrap();
+            assert_eq!(reopened.connected_height(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_chain_handle_read_latency_during_64mib_flush_and_compaction() {
+        let nursery_bytes = std::num::NonZeroUsize::new(64 * 1024 * 1024).unwrap();
+        let genesis = crate::chainparams::Network::Regtest.genesis();
+        let mut prev = genesis;
+        let mut blocks = Vec::with_capacity(220);
+        for height in 1..=220usize {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&99_u32.to_le_bytes());
+            let outputs: Vec<_> = (0..900)
+                .map(|_| crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51; 1000],
+                })
+                .collect();
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                outputs,
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: coinbase.txid().to_byte_array(),
+                time: prev.time + 1,
+                ..genesis
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|b| b.header).collect();
+        let clock = u64::from(headers.last().unwrap().time) + 10;
+        let block1_hash = headers[0].hash();
+
+        let measure = |mode: super::IoMode, label: &str| -> (u128, u128, u128, usize, u64, u64) {
+            let dir = temp_dir(label);
+            let storage = crate::storage::PosixStorage::open(&dir).unwrap();
+            let mut on_migration = |_| Ok::<(), std::convert::Infallible>(());
+            let inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
+                crate::chainparams::Network::Regtest,
+                Box::new(storage),
+                clock,
+                crate::pow::chain_work_min(crate::chainparams::Network::Regtest),
+                nursery_bytes,
+                crate::script_pool::ScriptPool::single_thread(),
+                &mut on_migration,
+            )
+            .unwrap();
+            let (owner, handle) = super::ChainOwner::spawn_with_mode(
+                inner,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
+                mode,
+            )
+            .unwrap();
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+
+            let (latencies_us, flushes, compaction_bytes) = rt.block_on(async {
+                handle
+                    .extend_headers(crate::fixtures::headers_batch(&headers), clock)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut checked = Vec::with_capacity(blocks.len());
+                for (idx, block) in blocks.iter().enumerate() {
+                    let pos = handle
+                        .block_position(std::num::NonZeroUsize::new(idx + 1).unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    checked.push(check_block_at(block, pos));
+                }
+
+                let first_block = checked.remove(0);
+                let _ = handle
+                    .start_node_connect_blocks(Box::new(first_block), Vec::new())
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop_reader = std::sync::Arc::clone(&stop);
+                let reader_handle = handle.clone();
+                let reader_thread = std::thread::spawn(move || {
+                    let reader_rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
+                    reader_rt.block_on(async move {
+                        let mut samples = Vec::new();
+                        let mut step = 0_usize;
+                        while !stop_reader.load(std::sync::atomic::Ordering::Relaxed) {
+                            let t0 = std::time::Instant::now();
+                            match step % 4 {
+                                0 => {
+                                    let _ = reader_handle.block_hash(1).await.unwrap();
+                                }
+                                1 => {
+                                    let _ = reader_handle.header_info(block1_hash).await.unwrap();
+                                }
+                                2 => {
+                                    let _ =
+                                        reader_handle.block_read_plan(block1_hash).await.unwrap();
+                                }
+                                _ => {
+                                    let _ = reader_handle
+                                        .node_window_positions(
+                                            std::num::NonZeroUsize::new(1).unwrap(),
+                                            8,
+                                        )
+                                        .await
+                                        .unwrap();
+                                }
+                            }
+                            samples.push(t0.elapsed().as_micros());
+                            step += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                        samples
+                    })
+                });
+
+                for block in checked {
+                    let outcome = handle
+                        .start_node_connect_blocks(Box::new(block), Vec::new())
+                        .await
+                        .unwrap()
+                        .await
+                        .unwrap();
+                    assert!(matches!(
+                        outcome,
+                        super::NodeConnectBlocksOutcome::Connected { .. }
+                    ));
+                }
+                handle.flush().await.unwrap().unwrap();
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let samples = reader_thread.join().unwrap();
+                let metrics = handle.snapshot().forest();
+                owner.shutdown().await.unwrap();
+                (
+                    samples,
+                    metrics.flushes_total,
+                    metrics.compaction_bytes_total,
+                )
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut sorted = latencies_us;
+            sorted.sort_unstable();
+            let count = sorted.len();
+            assert!(count > 0);
+            let p50 = sorted[count / 2];
+            let p99 = sorted[(count * 99) / 100];
+            let max = *sorted.last().unwrap();
+            (p50, p99, max, count, flushes, compaction_bytes)
+        };
+
+        let (inline_p50, inline_p99, inline_max, inline_n, inline_flushes, inline_compact) =
+            measure(super::IoMode::Inline, "bench-inline");
+        let (bg_p50, bg_p99, bg_max, bg_n, bg_flushes, bg_compact) =
+            measure(super::IoMode::BackgroundWorker, "bench-bg");
+
+        eprintln!(
+            "INLINE (before): samples={inline_n} flushes={inline_flushes} compact_bytes={inline_compact} p50={inline_p50}us p99={inline_p99}us max={inline_max}us"
+        );
+        eprintln!(
+            "WORKER (after):  samples={bg_n} flushes={bg_flushes} compact_bytes={bg_compact} p50={bg_p50}us p99={bg_p99}us max={bg_max}us"
+        );
+        assert!(inline_flushes >= 3);
+        assert!(bg_flushes >= 3);
+        assert!(inline_compact > 0);
+        assert!(bg_compact > 0);
+        assert!(
+            bg_p99 * 10 <= inline_p99,
+            "expected >=10x p99 drop: before={inline_p99}us after={bg_p99}us"
+        );
     }
 }

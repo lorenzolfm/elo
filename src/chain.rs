@@ -631,6 +631,105 @@ impl LoggedBlock {
     }
 }
 
+pub(crate) struct CheckpointIoJob {
+    plan: Box<crate::storage::StagedBlocksPreparePlan>,
+    forest: Box<crate::utxo_forest::ExternalCoinForest>,
+}
+
+impl CheckpointIoJob {
+    pub(crate) fn run(mut self) -> CheckpointIoResult {
+        let crate::storage::StagedBlocksPreparePlan {
+            snapshot,
+            mut storage,
+        } = *self.plan;
+        let prepared = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
+            snapshot,
+            storage.as_mut(),
+        )
+        .and_then(|prepared_blocks| {
+            self.forest
+                .prepare_flush_all(storage.as_mut(), true)
+                .map_err(crate::utxo_forest::ForestError::to_storage_error)
+                .map(|prepared_forest| (prepared_blocks, prepared_forest))
+        });
+        CheckpointIoResult {
+            forest: self.forest,
+            prepared,
+        }
+    }
+}
+
+pub(crate) struct CheckpointIoResult {
+    forest: Box<crate::utxo_forest::ExternalCoinForest>,
+    prepared: Result<
+        (
+            crate::storage::PreparedBlocksCommit,
+            Option<crate::utxo_forest::PreparedForestFlush>,
+        ),
+        crate::storage::StorageError,
+    >,
+}
+
+pub(crate) enum CheckpointStep {
+    Done,
+    Background(CheckpointIoJob),
+}
+
+pub(crate) struct CompactionIoJob {
+    storage: Box<dyn crate::storage::Storage>,
+    forest: Box<crate::utxo_forest::ExternalCoinForest>,
+    coins_count: u64,
+}
+
+impl CompactionIoJob {
+    pub(crate) fn run(mut self) -> CompactionIoResult {
+        let prepared = self
+            .forest
+            .prepare_compact_batch(self.storage.as_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
+            .map_err(crate::utxo_forest::ForestError::to_storage_error);
+        CompactionIoResult {
+            forest: self.forest,
+            coins_count: self.coins_count,
+            prepared,
+        }
+    }
+}
+
+pub(crate) struct CompactionIoResult {
+    forest: Box<crate::utxo_forest::ExternalCoinForest>,
+    coins_count: u64,
+    prepared:
+        Result<Option<crate::utxo_forest::PreparedForestCompaction>, crate::storage::StorageError>,
+}
+
+pub(crate) enum CompactionStep {
+    Done,
+    Background(CompactionIoJob),
+}
+
+pub(crate) struct PendingConnectCheckpoint {
+    connected_before: usize,
+    blocks_connected_before: u64,
+    first_connected: crate::utxo::ConnectedBlock,
+    rest_connected: Vec<crate::utxo::ConnectedBlock>,
+    rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
+    logged_blocks: Vec<LoggedBlock>,
+}
+
+pub(crate) struct ConnectBlocksDone {
+    pub(crate) first: crate::utxo::ConnectedBlock,
+    pub(crate) rest: Vec<crate::utxo::ConnectedBlock>,
+    pub(crate) flushed: bool,
+}
+
+pub(crate) enum ConnectBlocksStep {
+    Done(ConnectBlocksDone),
+    PendingCheckpoint {
+        pending: PendingConnectCheckpoint,
+        job: CheckpointIoJob,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MiningBase {
     pub(crate) network: crate::chainparams::Network,
@@ -932,7 +1031,7 @@ impl ConnectBlocksError {
     }
 
     #[cfg(any(test, fuzzing))]
-    fn into_connect_error(self) -> crate::utxo::ConnectError {
+    pub(crate) fn into_connect_error(self) -> crate::utxo::ConnectError {
         match self {
             Self::Block { error, .. } => error,
             Self::Storage(error) => crate::utxo::ConnectError::Storage(error),
@@ -4306,16 +4405,25 @@ impl ChainInner {
 
     pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(!self.utxo.is_forest_in_flight());
         self.checkpoint_utxo()?;
         self.publish_snapshot();
         self.maybe_compact()?;
+        self.flush_indexes()?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_indexes(&self) -> Result<(), crate::storage::StorageError> {
         if let StoreState::Persistent(store) = &self.store {
             crate::index::flush_indexes(store)?;
         }
         Ok(())
     }
 
-    fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
+    pub(crate) fn begin_checkpoint_utxo(
+        &mut self,
+    ) -> Result<CheckpointStep, crate::storage::StorageError> {
+        assert!(!self.utxo.is_forest_in_flight());
         if self.needs_recovery() {
             return Err(crate::utxo_forest::ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
@@ -4323,7 +4431,7 @@ impl ChainInner {
             .to_storage_error());
         }
         let StoreState::Persistent(store) = &self.store else {
-            return Ok(());
+            return Ok(CheckpointStep::Done);
         };
         let plan = {
             let store = lock_header_store(store);
@@ -4331,37 +4439,51 @@ impl ChainInner {
             assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
             if store.staged_blocks_height() == store.blocks_height() {
                 assert!(self.utxo.nursery().is_empty());
-                return Ok(());
+                return Ok(CheckpointStep::Done);
             }
             assert!(store.staged_blocks_height() > store.blocks_height());
             store.begin_prepare_staged_blocks_for_commit()?
         };
-        let Some(forest) = self.utxo.forest_mut() else {
-            panic!("persistent store has a forest");
-        };
-        let (prepared_blocks, prepared_forest) = if let Some(plan) = plan {
-            let crate::storage::StagedBlocksPreparePlan {
-                snapshot,
-                mut storage,
-            } = *plan;
-            let prepared_blocks = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
-                snapshot,
-                storage.as_mut(),
-            )?;
-            (
-                prepared_blocks,
-                forest.prepare_flush_all(storage.as_mut(), true),
-            )
-        } else {
+        if let Some(plan) = plan {
+            let forest = self
+                .utxo
+                .take_forest()
+                .expect("persistent store has a forest");
+            return Ok(CheckpointStep::Background(CheckpointIoJob { plan, forest }));
+        }
+        let (prepared_blocks, prepared_forest) = {
+            let Some(forest) = self.utxo.forest_mut() else {
+                panic!("persistent store has a forest");
+            };
             let mut store = lock_header_store(store);
             let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
-            (
-                prepared_blocks,
-                forest.prepare_flush_all(store.storage_mut(), true),
-            )
+            let prepared_forest = forest.prepare_flush_all(store.storage_mut(), true);
+            (prepared_blocks, prepared_forest)
         };
         let prepared_forest =
             prepared_forest.map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        self.commit_prepared_checkpoint(prepared_blocks, prepared_forest)?;
+        Ok(CheckpointStep::Done)
+    }
+
+    pub(crate) fn finish_checkpoint_utxo(
+        &mut self,
+        result: CheckpointIoResult,
+    ) -> Result<(), crate::storage::StorageError> {
+        let CheckpointIoResult { forest, prepared } = result;
+        self.utxo.restore_forest(forest);
+        let (prepared_blocks, prepared_forest) = prepared?;
+        self.commit_prepared_checkpoint(prepared_blocks, prepared_forest)
+    }
+
+    fn commit_prepared_checkpoint(
+        &mut self,
+        prepared_blocks: crate::storage::PreparedBlocksCommit,
+        prepared_forest: Option<crate::utxo_forest::PreparedForestFlush>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &self.store else {
+            panic!("checkpoint requires persistent store");
+        };
         let mut store = lock_header_store(store);
         let utxo_checkpoint = crate::storage::UtxoCheckpoint {
             coins_count: self.utxo.coins_count(),
@@ -4388,37 +4510,98 @@ impl ChainInner {
         Ok(())
     }
 
-    fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
+    fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
+        match self.begin_checkpoint_utxo()? {
+            CheckpointStep::Done => Ok(()),
+            CheckpointStep::Background(job) => self.finish_checkpoint_utxo(job.run()),
+        }
+    }
+
+    pub(crate) fn begin_maybe_compact(
+        &mut self,
+    ) -> Result<CompactionStep, crate::storage::StorageError> {
+        assert!(!self.utxo.is_forest_in_flight());
         let StoreState::Persistent(store) = &self.store else {
-            return Ok(());
+            return Ok(CompactionStep::Done);
         };
+        let nursery_empty = self.utxo.nursery().is_empty();
         let height = self.utxo.height();
-        let coins_count = self.utxo.coins_count();
-        assert!(self.utxo.nursery().is_empty());
-        let forest = self
+        let current_coins_count = self.utxo.coins_count();
+        let needs_compaction = self
             .utxo
-            .forest_mut()
-            .expect("persistent store has a forest");
-        let needs_compaction = forest.needs_compaction().is_some();
-        let utxo_storage = {
+            .forest()
+            .expect("persistent store has a forest")
+            .needs_compaction()
+            .is_some();
+        let (coins_count, utxo_storage) = {
             let store = lock_header_store(store);
-            assert_eq!(store.staged_blocks_height(), store.blocks_height());
-            assert_eq!(height, store.blocks_height());
-            assert_eq!(coins_count, store.utxo_checkpoint().coins_count);
-            if !needs_compaction {
-                return Ok(());
+            let committed_coins_count = store.utxo_checkpoint().coins_count;
+            if nursery_empty {
+                assert_eq!(store.staged_blocks_height(), store.blocks_height());
+                assert_eq!(height, store.blocks_height());
+                assert_eq!(current_coins_count, committed_coins_count);
+            } else {
+                assert!(store.staged_blocks_height() >= store.blocks_height());
+                assert_eq!(height, store.staged_blocks_height());
             }
-            store.storage().utxo_grid_storage()
+            if !needs_compaction {
+                return Ok(CompactionStep::Done);
+            }
+            (committed_coins_count, store.storage().utxo_grid_storage())
         };
-        let prepared = if let Some(mut storage) = utxo_storage {
-            forest.prepare_compact_batch(storage.as_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
-        } else {
+        if self.needs_recovery() {
+            return Err(crate::utxo_forest::ForestError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            )
+            .to_storage_error());
+        }
+        if let Some(storage) = utxo_storage {
+            let forest = self
+                .utxo
+                .take_forest()
+                .expect("persistent store has a forest");
+            return Ok(CompactionStep::Background(CompactionIoJob {
+                storage,
+                forest,
+                coins_count,
+            }));
+        }
+        let prepared = {
             let mut store = lock_header_store(store);
-            forest.prepare_compact_batch(store.storage_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
+            self.utxo
+                .forest_mut()
+                .expect("persistent store has a forest")
+                .prepare_compact_batch(store.storage_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
         }
         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        self.commit_prepared_compaction(coins_count, prepared)?;
+        Ok(CompactionStep::Done)
+    }
+
+    pub(crate) fn finish_maybe_compact(
+        &mut self,
+        result: CompactionIoResult,
+    ) -> Result<(), crate::storage::StorageError> {
+        let CompactionIoResult {
+            forest,
+            coins_count,
+            prepared,
+        } = result;
+        self.utxo.restore_forest(forest);
+        let prepared = prepared?;
+        self.commit_prepared_compaction(coins_count, prepared)
+    }
+
+    fn commit_prepared_compaction(
+        &mut self,
+        coins_count: u64,
+        prepared: Option<crate::utxo_forest::PreparedForestCompaction>,
+    ) -> Result<(), crate::storage::StorageError> {
         let Some(prepared) = prepared else {
             return Ok(());
+        };
+        let StoreState::Persistent(store) = &self.store else {
+            panic!("compaction requires persistent store");
         };
         let utxo_checkpoint = crate::storage::UtxoCheckpoint {
             coins_count,
@@ -4426,13 +4609,27 @@ impl ChainInner {
         };
         let result = lock_header_store(store).commit_utxo_only(utxo_checkpoint);
         if let Err(error) = result {
-            forest.mark_needs_recovery();
+            self.utxo
+                .forest_mut()
+                .expect("persistent store has a forest")
+                .mark_needs_recovery();
             return Err(error);
         }
-        let report = forest.finish_compact_step(prepared);
+        let report = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest")
+            .finish_compact_step(prepared);
         self.utxo.record_compaction(report.output_bytes);
         self.publish_snapshot();
         Ok(())
+    }
+
+    fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
+        match self.begin_maybe_compact()? {
+            CompactionStep::Done => Ok(()),
+            CompactionStep::Background(job) => self.finish_maybe_compact(job.run()),
+        }
     }
 
     #[cfg(any(test, fuzzing))]
@@ -4891,20 +5088,72 @@ impl ChainInner {
         })
     }
 
-    fn connect_blocks_indexed_inner(
+    pub(crate) fn begin_connect_blocks_indexed_up_to_flush(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<ConnectBlocksStep, ConnectBlocksError> {
+        self.begin_connect_blocks_indexed_inner(first, rest, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_connect_blocks_indexed(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<ConnectBlocksStep, ConnectBlocksError> {
+        self.begin_connect_blocks_indexed_inner(first, rest, false)
+    }
+
+    pub(crate) fn finish_connect_checkpoint(
+        &mut self,
+        pending: PendingConnectCheckpoint,
+        result: CheckpointIoResult,
+    ) -> Result<ConnectBlocksDone, ConnectBlocksError> {
+        let PendingConnectCheckpoint {
+            connected_before,
+            blocks_connected_before,
+            first_connected,
+            rest_connected,
+            rollbacks,
+            logged_blocks,
+        } = pending;
+        if let Err(error) = self.finish_checkpoint_utxo(result) {
+            if self.needs_recovery() {
+                self.log_connected_entries(logged_blocks);
+                assert!(self.blocks_connected >= self.utxo.height() as u64);
+            } else {
+                if let StoreState::Persistent(store) = &self.store {
+                    lock_header_store(store).discard_staged_blocks_to(connected_before);
+                }
+                self.rollback_batch(rollbacks);
+                self.blocks_connected = blocks_connected_before;
+                assert_eq!(self.utxo.height(), connected_before);
+            }
+            return Err(ConnectBlocksError::Storage(error));
+        }
+        self.log_connected_entries(logged_blocks);
+        assert!(
+            self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
+        );
+        self.publish_snapshot();
+        Ok(ConnectBlocksDone {
+            first: first_connected,
+            rest: rest_connected,
+            flushed: true,
+        })
+    }
+
+    fn begin_connect_blocks_indexed_inner(
         &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
         stop_on_flush: bool,
-    ) -> Result<
-        (
-            crate::utxo::ConnectedBlock,
-            Vec<crate::utxo::ConnectedBlock>,
-        ),
-        ConnectBlocksError,
-    > {
+    ) -> Result<ConnectBlocksStep, ConnectBlocksError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(!self.utxo.is_forest_in_flight());
         let connected_before = self.utxo.height();
+        let blocks_connected_before = self.blocks_connected;
         let ConnectedBatch {
             first: first_connected,
             rest: rest_connected,
@@ -4972,34 +5221,97 @@ impl ChainInner {
         }
         const { assert!(usize::BITS <= u64::BITS) };
         let count = (1 + connected_rest_len) as u64;
-        let mut flushed = false;
-        if self.utxo.needs_flush() {
-            if let Err(error) = self.checkpoint_utxo() {
-                if self.needs_recovery() {
-                    self.log_connected(first, &rest[..connected_rest_len]);
-                    self.blocks_connected = self.blocks_connected.saturating_add(count);
-                    assert!(self.blocks_connected >= self.utxo.height() as u64);
-                } else {
-                    if let StoreState::Persistent(store) = &self.store {
-                        lock_header_store(store).discard_staged_blocks_to(connected_before);
-                    }
-                    self.rollback_batch(rollbacks);
-                    assert_eq!(self.utxo.height(), connected_before);
-                }
-                return Err(ConnectBlocksError::Storage(error));
-            }
-            flushed = true;
-        }
-        self.log_connected(first, &rest[..connected_rest_len]);
         self.blocks_connected = self.blocks_connected.saturating_add(count);
         assert!(
             self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
         );
+        let mut flushed = false;
+        if self.utxo.needs_flush() {
+            match self.begin_checkpoint_utxo() {
+                Ok(CheckpointStep::Done) => {
+                    flushed = true;
+                }
+                Ok(CheckpointStep::Background(job)) => {
+                    let logged_blocks = if self.connect_log.is_some() {
+                        std::iter::once(LoggedBlock::new(first))
+                            .chain(
+                                rest[..connected_rest_len]
+                                    .iter()
+                                    .map(|b| LoggedBlock::new(b)),
+                            )
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(ConnectBlocksStep::PendingCheckpoint {
+                        pending: PendingConnectCheckpoint {
+                            connected_before,
+                            blocks_connected_before,
+                            first_connected,
+                            rest_connected,
+                            rollbacks,
+                            logged_blocks,
+                        },
+                        job,
+                    });
+                }
+                Err(error) => {
+                    if self.needs_recovery() {
+                        self.log_connected(first, &rest[..connected_rest_len]);
+                        assert!(self.blocks_connected >= self.utxo.height() as u64);
+                    } else {
+                        if let StoreState::Persistent(store) = &self.store {
+                            lock_header_store(store).discard_staged_blocks_to(connected_before);
+                        }
+                        self.rollback_batch(rollbacks);
+                        self.blocks_connected = blocks_connected_before;
+                        assert_eq!(self.utxo.height(), connected_before);
+                    }
+                    return Err(ConnectBlocksError::Storage(error));
+                }
+            }
+        }
+        self.log_connected(first, &rest[..connected_rest_len]);
         self.publish_snapshot();
-        if flushed {
+        Ok(ConnectBlocksStep::Done(ConnectBlocksDone {
+            first: first_connected,
+            rest: rest_connected,
+            flushed,
+        }))
+    }
+
+    fn connect_blocks_indexed_inner(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+        stop_on_flush: bool,
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        let done = match self.begin_connect_blocks_indexed_inner(first, rest, stop_on_flush)? {
+            ConnectBlocksStep::Done(done) => done,
+            ConnectBlocksStep::PendingCheckpoint { pending, job } => {
+                self.finish_connect_checkpoint(pending, job.run())?
+            }
+        };
+        if done.flushed {
             self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
         }
-        Ok((first_connected, rest_connected))
+        Ok((done.first, done.rest))
+    }
+
+    fn log_connected_entries(&mut self, entries: Vec<LoggedBlock>) {
+        if let Some(log) = &mut self.connect_log
+            && let Some(first) = entries.first()
+        {
+            let first_height = first.height;
+            while log.pop_if(|block| block.height >= first_height).is_some() {}
+            log.extend(entries);
+        }
     }
 
     fn log_connected(

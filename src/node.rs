@@ -12978,6 +12978,7 @@ mod tests {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
             step_handle_node_until(&mut handle_node, deadline, |n| {
                 n.synced_connected_height == 120
+                    && handle.snapshot().forest().compaction_bytes_total > 0
             })
             .await;
 

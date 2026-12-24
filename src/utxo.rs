@@ -362,6 +362,62 @@ pub(crate) const DEFAULT_TRACK_SPENT_BITSET: bool = cfg!(any(test, fuzzing));
 
 #[cfg_attr(any(test, fuzzing), derive(Clone))]
 #[derive(Debug)]
+enum ForestSlot {
+    Resident(Box<crate::utxo_forest::ExternalCoinForest>),
+    InFlight { nursery_bytes: usize },
+}
+
+impl ForestSlot {
+    fn nursery_bytes(&self) -> usize {
+        match self {
+            ForestSlot::Resident(forest) => forest.nursery().bytes_used(),
+            ForestSlot::InFlight { nursery_bytes } => *nursery_bytes,
+        }
+    }
+
+    fn is_in_flight(&self) -> bool {
+        matches!(self, ForestSlot::InFlight { .. })
+    }
+
+    fn take(&mut self) -> Box<crate::utxo_forest::ExternalCoinForest> {
+        let nursery_bytes = match self {
+            ForestSlot::Resident(forest) => forest.nursery().bytes_used(),
+            ForestSlot::InFlight { .. } => panic!("forest is already in flight"),
+        };
+        match std::mem::replace(self, ForestSlot::InFlight { nursery_bytes }) {
+            ForestSlot::Resident(forest) => forest,
+            ForestSlot::InFlight { .. } => unreachable!("checked resident above"),
+        }
+    }
+
+    fn restore(&mut self, forest: Box<crate::utxo_forest::ExternalCoinForest>) {
+        assert!(self.is_in_flight());
+        *self = ForestSlot::Resident(forest);
+    }
+}
+
+impl std::ops::Deref for ForestSlot {
+    type Target = crate::utxo_forest::ExternalCoinForest;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ForestSlot::Resident(forest) => forest,
+            ForestSlot::InFlight { .. } => panic!("forest is in flight on background worker"),
+        }
+    }
+}
+
+impl std::ops::DerefMut for ForestSlot {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            ForestSlot::Resident(forest) => forest,
+            ForestSlot::InFlight { .. } => panic!("forest is in flight on background worker"),
+        }
+    }
+}
+
+#[cfg_attr(any(test, fuzzing), derive(Clone))]
+#[derive(Debug)]
 enum CoinBackend {
     NurseryOnly {
         nursery: crate::utxo_forest::Nursery,
@@ -369,7 +425,7 @@ enum CoinBackend {
         spent_bitset: Option<crate::swiftsync::SpentBitset>,
     },
     Forest {
-        forest: Box<crate::utxo_forest::ExternalCoinForest>,
+        forest: ForestSlot,
         spent_bitset: Option<crate::swiftsync::SpentBitset>,
     },
 }
@@ -871,7 +927,7 @@ impl UtxoSet {
             next_out_num,
             counters: UtxoForestCounters::default(),
             backend: CoinBackend::Forest {
-                forest: Box::new(forest),
+                forest: ForestSlot::Resident(Box::new(forest)),
                 spent_bitset,
             },
         }
@@ -966,11 +1022,36 @@ impl UtxoSet {
     }
 
     pub(crate) fn forest_metrics(&self) -> UtxoForestMetrics {
+        let nursery_bytes = match &self.backend {
+            CoinBackend::NurseryOnly { nursery, .. } => nursery.bytes_used(),
+            CoinBackend::Forest { forest, .. } => forest.nursery_bytes(),
+        };
         UtxoForestMetrics {
-            nursery_bytes: self.nursery().bytes_used(),
+            nursery_bytes,
             flushes_total: self.counters.flushes_total,
             flush_bytes_total: self.counters.flush_bytes_total,
             compaction_bytes_total: self.counters.compaction_bytes_total,
+        }
+    }
+
+    pub(crate) fn is_forest_in_flight(&self) -> bool {
+        matches!(
+            &self.backend,
+            CoinBackend::Forest { forest, .. } if forest.is_in_flight()
+        )
+    }
+
+    pub(crate) fn take_forest(&mut self) -> Option<Box<crate::utxo_forest::ExternalCoinForest>> {
+        match &mut self.backend {
+            CoinBackend::NurseryOnly { .. } => None,
+            CoinBackend::Forest { forest, .. } => Some(forest.take()),
+        }
+    }
+
+    pub(crate) fn restore_forest(&mut self, returned: Box<crate::utxo_forest::ExternalCoinForest>) {
+        match &mut self.backend {
+            CoinBackend::NurseryOnly { .. } => panic!("cannot restore forest to nursery backend"),
+            CoinBackend::Forest { forest, .. } => forest.restore(returned),
         }
     }
 
