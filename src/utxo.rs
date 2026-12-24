@@ -1492,13 +1492,12 @@ impl UtxoSet {
 
         let mut fees = crate::transaction::Amount::ZERO;
         let mut script_batch = session.begin_block(block.rest_shared(), script_flags);
-        let mut base_coins = Vec::new();
+        let mut spends = Vec::new();
         for (tx_index, transaction) in rest.iter().enumerate() {
-            base_coins.clear();
             let resolved = transaction
                 .resolve_inputs(|previous_output| {
                     let found = overlay.get(previous_output)?;
-                    base_coins.push(found.base_coin());
+                    spends.push((previous_output, found.base_coin()));
                     Some(found.coin())
                 })
                 .ok_or(ConnectError::MissingInputs)?;
@@ -1550,9 +1549,9 @@ impl UtxoSet {
 
             script_batch.enqueue(tx_index, resolved, |coin| coin.output());
 
-            assert_eq!(base_coins.len(), transaction.inputs_count().get());
-            for (input, &base_coin) in transaction.inputs().zip(&base_coins) {
-                overlay.spend(input.previous_output(), base_coin);
+            assert_eq!(spends.len(), transaction.inputs_count().get());
+            for (outpoint, base_coin) in spends.drain(..) {
+                overlay.spend(outpoint, base_coin);
             }
             overlay.add_regular(
                 transaction.txid(),
@@ -2081,11 +2080,13 @@ impl<'a> OverlayBase<'a> {
             OverlayBase::Forest { forest, prefetched } => match forest.nursery().get(outpoint) {
                 crate::utxo_forest::NurseryLookup::Coin(coin) => Some(coin),
                 crate::utxo_forest::NurseryLookup::Spent => None,
-                crate::utxo_forest::NurseryLookup::Miss => {
-                    let found = prefetched.get(outpoint);
-                    assert!(found.is_some() || !forest.might_exist_on_disk(outpoint));
-                    found.flatten()
-                }
+                crate::utxo_forest::NurseryLookup::Miss => match prefetched.get(outpoint) {
+                    Some(found) => found,
+                    None => {
+                        assert!(!forest.might_exist_on_disk(outpoint));
+                        None
+                    }
+                },
             },
         }
     }
