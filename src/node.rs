@@ -3344,12 +3344,19 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             submission.reply(Err(crate::submission::Reject::Inconclusive));
             return Ok(());
         }
-        let (raw, reply) = submission.into_parts();
-        let submitted = self
-            .chain
-            .submit_block(raw, crate::net::clock())
-            .await
-            .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?;
+        let (payload, reply) = submission.into_parts();
+        let submitted = match payload {
+            crate::submission::SubmissionPayload::Block(raw) => self
+                .chain
+                .submit_block(raw, crate::net::clock())
+                .await
+                .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?,
+            crate::submission::SubmissionPayload::Branch(blocks) => self
+                .chain
+                .submit_branch(blocks, crate::net::clock())
+                .await
+                .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?,
+        };
         match submitted {
             Ok(accepted) => {
                 reply.send(Ok(()));
@@ -10500,6 +10507,113 @@ mod tests {
                 Err(super::ShutdownError::Storage(_))
             ));
             assert!(node.in_flight_connect.is_none());
+            node.shutdown(None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn handle_submission_rejects_stale_branch_without_committing_and_accepts_valid_branch() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let (submitter, mut submissions) = crate::submission::channel();
+            let mut node = super::Node::new_with_handle(
+                chain.handle.clone(),
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new([58; 32], network, LoopbackOctetGroup::distinct()),
+                ),
+                DetRng(580),
+                &mode,
+                crate::net::Transport::V1Only,
+                crate::net::ProxyConfig::default(),
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            )
+            .unwrap();
+
+            let clock = crate::net::clock();
+            let base0 = chain.handle.mining_base(clock).await.unwrap();
+            let mut tries = 10_000;
+            let peer_block = crate::mining::Template::new(base0, vec![0x51], Vec::new())
+                .mine(crate::transaction::Amount::ZERO, &mut tries)
+                .unwrap();
+            let peer_raw = crate::mining::encode_block(&peer_block);
+            let mut stale_base = base0;
+            let mut stale_branch = Vec::with_capacity(3);
+            for _ in 0..3 {
+                let mut tries = 10_000;
+                let block = crate::mining::Template::new(stale_base, vec![0x52], Vec::new())
+                    .mine(crate::transaction::Amount::ZERO, &mut tries)
+                    .unwrap();
+                stale_base = stale_base.advance_regtest(&block.header, clock);
+                stale_branch.push(crate::mining::encode_block(&block));
+            }
+
+            let submit_peer = {
+                let submitter = submitter.clone();
+                tokio::spawn(async move { submitter.submit(peer_raw).await })
+            };
+            let submission = std::future::poll_fn(|context| submissions.poll_next(context))
+                .await
+                .unwrap();
+            node.handle_submission(submission, &mut |_: &crate::logging::Event<'_>| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(submit_peer.await.unwrap(), Some(Ok(())));
+            assert_eq!(node.connected_height(), 1);
+            let tip_after_peer = chain.handle.snapshot().best_block_hash();
+
+            let submit_stale = {
+                let submitter = submitter.clone();
+                tokio::spawn(async move { submitter.submit_branch(stale_branch).await })
+            };
+            let submission = std::future::poll_fn(|context| submissions.poll_next(context))
+                .await
+                .unwrap();
+            node.handle_submission(submission, &mut |_: &crate::logging::Event<'_>| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(
+                submit_stale.await.unwrap(),
+                Some(Err(crate::submission::Reject::Inconclusive))
+            );
+            assert_eq!(node.connected_height(), 1);
+            assert_eq!(chain.handle.snapshot().best_block_hash(), tip_after_peer);
+
+            let mut fresh_base = chain.handle.mining_base(clock).await.unwrap();
+            let mut fresh_branch = Vec::with_capacity(3);
+            let mut expected_tip = tip_after_peer;
+            for _ in 0..3 {
+                let mut tries = 10_000;
+                let block = crate::mining::Template::new(fresh_base, vec![0x51], Vec::new())
+                    .mine(crate::transaction::Amount::ZERO, &mut tries)
+                    .unwrap();
+                expected_tip = block.header.hash();
+                fresh_base = fresh_base.advance_regtest(&block.header, clock);
+                fresh_branch.push(crate::mining::encode_block(&block));
+            }
+
+            let submit_fresh =
+                tokio::spawn(async move { submitter.submit_branch(fresh_branch).await });
+            let submission = std::future::poll_fn(|context| submissions.poll_next(context))
+                .await
+                .unwrap();
+            node.handle_submission(submission, &mut |_: &crate::logging::Event<'_>| Ok(()))
+                .await
+                .unwrap();
+            assert_eq!(submit_fresh.await.unwrap(), Some(Ok(())));
+            assert_eq!(node.connected_height(), 4);
+            assert_eq!(chain.handle.snapshot().tip().height(), 4);
+            assert_eq!(chain.handle.snapshot().best_block_hash(), expected_tip);
             node.shutdown(None).await.unwrap();
         });
     }

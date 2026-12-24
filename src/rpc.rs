@@ -35,6 +35,8 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const GENERATE_BLOCKS_MAX: usize = 1_000;
 
+const _: () = assert!(GENERATE_BLOCKS_MAX <= crate::submission::BRANCH_BLOCKS_MAX);
+
 const GENERATE_TRIES_DEFAULT: u64 = 1_000_000;
 
 const GENERATE_TRIES_MAX: u64 = 10_000_000;
@@ -2216,7 +2218,7 @@ impl Server {
             })?;
         let address = address_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: address"))?;
-        let mut tries = match tries_value.filter(|value| !value.is_null()) {
+        let tries = match tries_value.filter(|value| !value.is_null()) {
             None => GENERATE_TRIES_DEFAULT,
             Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
         };
@@ -2224,25 +2226,40 @@ impl Server {
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
 
         let _generating = self.generating.lock().await;
-        let mut hashes = Vec::new();
-        for _ in 0..blocks_count {
-            let base = self.mining_base().await?;
-            let template = crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
-            let (mined, tries_left) = run_blocking(move || {
-                let mut tries = tries;
-                let mined = template.mine(crate::transaction::Amount::ZERO, &mut tries);
-                (mined, tries)
-            })
-            .await?;
-            tries = tries_left;
-            let Some(block) = mined else {
-                break;
-            };
-            self.submit_generated(&block).await?;
-            hashes.push(crate::json::Value::String(
-                crate::chain::hash_display(block.header.hash()).to_string(),
-            ));
+        if blocks_count == 0 {
+            return Ok(crate::json::Value::Array(Vec::new()));
         }
+        let clock = crate::net::clock();
+        let base = self.mining_base_at(clock).await?;
+        let blocks_count = usize::try_from(blocks_count).unwrap_or(GENERATE_BLOCKS_MAX);
+        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+        let (raw_blocks, hashes) = run_blocking(move || {
+            let mut base = base;
+            let mut tries = tries;
+            let mut raw_blocks = Vec::with_capacity(blocks_count);
+            let mut hashes = Vec::with_capacity(blocks_count);
+            for _ in 0..blocks_count {
+                let template =
+                    crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
+                let Some(block) = template.mine(crate::transaction::Amount::ZERO, &mut tries)
+                else {
+                    break;
+                };
+                base = base.advance_regtest(&block.header, clock);
+                hashes.push(crate::json::Value::String(
+                    crate::chain::hash_display(block.header.hash()).to_string(),
+                ));
+                raw_blocks.push(crate::mining::encode_block(&block));
+            }
+            assert_eq!(raw_blocks.len(), hashes.len());
+            assert!(raw_blocks.len() <= GENERATE_BLOCKS_MAX);
+            (raw_blocks, hashes)
+        })
+        .await?;
+        if raw_blocks.is_empty() {
+            return Ok(crate::json::Value::Array(Vec::new()));
+        }
+        self.submit_generated_branch(raw_blocks).await?;
         Ok(crate::json::Value::Array(hashes))
     }
 
@@ -2339,8 +2356,12 @@ impl Server {
     }
 
     async fn mining_base(&self) -> Result<crate::chain::MiningBase, RpcError> {
+        self.mining_base_at(crate::net::clock()).await
+    }
+
+    async fn mining_base_at(&self, clock: u64) -> Result<crate::chain::MiningBase, RpcError> {
         self.chain
-            .mining_base(crate::net::clock())
+            .mining_base(clock)
             .await
             .map_err(chain_unavailable)
     }
@@ -2377,6 +2398,23 @@ impl Server {
     async fn submit_generated(&self, block: &crate::block::Block) -> Result<(), RpcError> {
         self.submit(crate::mining::encode_block(block))
             .await?
+            .map_err(|reject| {
+                RpcError::new(
+                    RPC_INTERNAL_ERROR,
+                    format!("ProcessNewBlock, block not accepted: {reject}"),
+                )
+            })
+    }
+
+    async fn submit_generated_branch(&self, blocks: Vec<Vec<u8>>) -> Result<(), RpcError> {
+        assert!(!blocks.is_empty());
+        assert!(blocks.len() <= GENERATE_BLOCKS_MAX);
+        let unavailable = || RpcError::new(RPC_INTERNAL_ERROR, "Block submission is unavailable");
+        let submitter = self.submitter.as_ref().ok_or_else(unavailable)?;
+        submitter
+            .submit_branch(blocks)
+            .await
+            .ok_or_else(unavailable)?
             .map_err(|reject| {
                 RpcError::new(
                     RPC_INTERNAL_ERROR,
