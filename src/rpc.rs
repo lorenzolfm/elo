@@ -1305,6 +1305,21 @@ impl Failure {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Rest,
+    Rpc,
+}
+
+impl Route {
+    fn body_length_max(self) -> usize {
+        match self {
+            Route::Rest => BODY_LENGTH_MAX,
+            Route::Rpc => BLOCK_BODY_LENGTH_MAX,
+        }
+    }
+}
+
 pub struct Server {
     chain: crate::chain::ChainHandle,
     credentials: auth::Credentials,
@@ -1492,18 +1507,40 @@ impl Server {
         crate::http::serve_until_async(
             listener,
             config,
-            |authorization| {
-                if self.authorized(authorization) {
-                    BLOCK_BODY_LENGTH_MAX
-                } else {
-                    BODY_LENGTH_MAX
-                }
-            },
+            |head| self.check_head(head),
             async |request| self.answer(request).await,
             |failure| failed(Failure::of(failure)),
             || self.is_stopping(),
         )
         .await
+    }
+
+    fn check_head(&self, head: crate::http::RequestHead<'_>) -> crate::http::HeadDecision {
+        match self.route(head) {
+            Ok(route) => crate::http::HeadDecision::ReadBody(route.body_length_max()),
+            Err(response) => crate::http::HeadDecision::Respond(response),
+        }
+    }
+
+    fn route(&self, head: crate::http::RequestHead<'_>) -> Result<Route, crate::http::Response> {
+        if self.rest && head.target.starts_with(crate::rest::PREFIX) {
+            if head.method != "GET" {
+                return Err(crate::http::Response::MethodNotAllowed { allow: "GET" });
+            }
+            return Ok(Route::Rest);
+        }
+        if head.target != "/" {
+            return Err(crate::http::Response::NotFound);
+        }
+        if head.method != "POST" {
+            return Err(crate::http::Response::MethodNotAllowed { allow: "POST" });
+        }
+        if !self.authorized(head.authorization) {
+            return Err(crate::http::Response::Unauthorized {
+                authenticate: WWW_AUTHENTICATE,
+            });
+        }
+        Ok(Route::Rpc)
     }
 
     fn authorized(&self, header: Option<&str>) -> bool {
@@ -1523,33 +1560,27 @@ impl Server {
     }
 
     async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
-        if self.rest && request.target.starts_with(crate::rest::PREFIX) {
-            if request.method != "GET" {
-                return crate::http::Response::MethodNotAllowed { allow: "GET" }.into();
-            }
-            return crate::rest::answer(
+        let head = crate::http::RequestHead {
+            method: request.method,
+            target: request.target,
+            authorization: request.authorization,
+        };
+        match self.route(head) {
+            Ok(Route::Rest) => crate::rest::answer(
                 &self.chain,
                 &self.block_reads,
                 || self.get_blockchain_info(),
                 request.target,
             )
             .await
-            .into();
+            .into(),
+            Ok(Route::Rpc) => self.answer_rpc(request.body).await,
+            Err(response) => response.into(),
         }
-        if request.target != "/" {
-            return crate::http::Response::NotFound.into();
-        }
-        if request.method != "POST" {
-            return crate::http::Response::MethodNotAllowed { allow: "POST" }.into();
-        }
-        if !self.authorized(request.authorization) {
-            return crate::http::Response::Unauthorized {
-                authenticate: WWW_AUTHENTICATE,
-            }
-            .into();
-        }
+    }
 
-        let Ok(mut value) = crate::json::parse(request.body) else {
+    async fn answer_rpc(&self, body: &[u8]) -> crate::http::Answer<'_> {
+        let Ok(mut value) = crate::json::parse(body) else {
             return legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Parse error"),
                 crate::json::Value::Null,
@@ -1557,7 +1588,7 @@ impl Server {
             .into();
         };
 
-        if request.body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
+        if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
             return crate::http::Response::PayloadTooLarge.into();
         }
 
@@ -5349,6 +5380,14 @@ mod tests {
                 cache_control: crate::http::CacheControl::NoStore,
                 body: format!("{}\n", server.get_blockchain_info().to_json()).into_bytes(),
             }
+        );
+        assert_eq!(
+            server.check_head(crate::http::RequestHead {
+                method: "GET",
+                target: "/rest/chaininfo.json",
+                authorization: Some(&basic_auth(&server)),
+            }),
+            crate::http::HeadDecision::ReadBody(super::BODY_LENGTH_MAX)
         );
         for method in ["POST", "HEAD", "PUT"] {
             assert_eq!(
@@ -11716,21 +11755,25 @@ mod tests {
             crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
         let server = start_server(&chain, temp_cookie("mining-http")).unwrap();
         let auth = basic_auth(&server);
-        let status = async |address: std::net::SocketAddr, authorization: &str, length: usize| {
+        let reply = async |address: std::net::SocketAddr,
+                           method: &str,
+                           target: &str,
+                           extra_headers: &str,
+                           length: usize| {
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             let head = format!(
-                "POST / HTTP/1.1\r\nHost: localhost\r\n{authorization}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+                "{method} {target} HTTP/1.1\r\nHost: localhost\r\n{extra_headers}Content-Length: {length}\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(head.as_bytes()).await.unwrap();
-            let mut reply = [0; 12];
+            let mut response = String::new();
             tokio::time::timeout(
                 std::time::Duration::from_millis(500),
-                stream.read_exact(&mut reply),
+                stream.read_to_string(&mut response),
             )
             .await
             .map(|read| {
                 read.unwrap();
-                String::from_utf8_lossy(&reply).into_owned()
+                response
             })
             .ok()
         };
@@ -11745,16 +11788,68 @@ mod tests {
                 let serve = server.serve(listener, |_| Ok::<(), std::convert::Infallible>(()));
                 let check = async {
                     let valid = format!("Authorization: {auth}\r\n");
-                    let refused = Some(String::from("HTTP/1.1 413"));
                     let over = super::BODY_LENGTH_MAX + 1;
                     let max = super::BLOCK_BODY_LENGTH_MAX;
-                    assert_eq!(status(address, "", over).await, refused);
-                    assert_eq!(
-                        status(address, "Authorization: Basic YTpi\r\n", over).await,
-                        refused
+                    for extra_headers in [
+                        "",
+                        "Authorization: Basic YTpi\r\n",
+                        "Authorization: Basic YTpi\r\nExpect: 100-continue\r\n",
+                    ] {
+                        let response = reply(address, "POST", "/", extra_headers, over)
+                            .await
+                            .unwrap();
+                        assert!(
+                            response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                            "{response}"
+                        );
+                        assert!(
+                            response.contains(&format!(
+                                "WWW-Authenticate: {}\r\n",
+                                super::WWW_AUTHENTICATE
+                            )),
+                            "{response}"
+                        );
+                        assert!(response.contains("Connection: close\r\n"), "{response}");
+                        assert!(!response.contains("100 Continue"), "{response}");
+                    }
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let head = format!(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {max}\r\n\r\n"
                     );
-                    assert_eq!(status(address, &valid, max + 1).await, refused);
-                    assert_eq!(status(address, &valid, max).await, None);
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(&vec![b' '; max]).await.unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).await.unwrap();
+                    assert!(
+                        response.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                        "{response}"
+                    );
+                    let not_found = reply(address, "POST", "/other", "", over).await.unwrap();
+                    assert!(
+                        not_found.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                        "{not_found}"
+                    );
+                    assert!(not_found.contains("Connection: close\r\n"), "{not_found}");
+                    let method_not_allowed = reply(address, "GET", "/", "", over).await.unwrap();
+                    assert!(
+                        method_not_allowed.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                        "{method_not_allowed}"
+                    );
+                    assert!(
+                        method_not_allowed.contains("Allow: POST\r\n"),
+                        "{method_not_allowed}"
+                    );
+                    assert!(
+                        method_not_allowed.contains("Connection: close\r\n"),
+                        "{method_not_allowed}"
+                    );
+                    let too_large = reply(address, "POST", "/", &valid, max + 1).await.unwrap();
+                    assert!(
+                        too_large.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                        "{too_large}"
+                    );
+                    assert!(too_large.contains("Connection: close\r\n"), "{too_large}");
+                    assert_eq!(reply(address, "POST", "/", &valid, max).await, None);
                 };
                 let mut serve = std::pin::pin!(serve);
                 let mut check = std::pin::pin!(check);

@@ -66,6 +66,19 @@ pub(crate) struct Config {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestHead<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) authorization: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HeadDecision {
+    ReadBody(usize),
+    Respond(Response),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Request<'a> {
     pub(crate) method: &'a str,
     pub(crate) target: &'a str,
@@ -205,7 +218,6 @@ struct ParsedHead<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HeadParseError {
     BadRequest,
-    PayloadTooLarge,
     NotImplemented,
 }
 
@@ -224,6 +236,7 @@ enum ExchangeError {
 
 enum Exchanged<'a> {
     Replied(Connection),
+    Refused,
     Waits(Wait<'a>),
 }
 
@@ -339,7 +352,7 @@ pub(crate) async fn serve_until<E>(
     serve_until_async(
         listener,
         config,
-        |_| config.body_length_max,
+        |_| HeadDecision::ReadBody(config.body_length_max),
         async |request| Answer::Reply(answer(request)),
         failed,
         should_stop,
@@ -439,14 +452,14 @@ async fn refuse(mut stream: tokio::net::TcpStream) {
 pub(crate) async fn serve_until_async<'a, E>(
     listener: tokio::net::TcpListener,
     config: Config,
-    body_length_max_for: impl Fn(Option<&str>) -> usize,
+    check_head: impl Fn(RequestHead<'_>) -> HeadDecision,
     answer: impl AsyncFn(Request<'_>) -> Answer<'a>,
     failed: impl Fn(Failure) -> Result<(), E>,
     should_stop: impl Fn() -> bool,
 ) -> Result<(), E> {
     assert!(!config.exchange_timeout.is_zero());
     assert!(config.exchanges_max > 0);
-    let body_length_max_for = &body_length_max_for;
+    let check_head = &check_head;
     let answer = &answer;
     let should_stop = &should_stop;
     let mut exchanges: Vec<Option<ActiveExchange<_>>> = std::iter::repeat_with(|| None)
@@ -517,7 +530,7 @@ pub(crate) async fn serve_until_async<'a, E>(
                                 exchange(
                                     &mut stream,
                                     config,
-                                    body_length_max_for,
+                                    check_head,
                                     answer,
                                     should_stop,
                                     &phase,
@@ -573,7 +586,7 @@ pub(crate) async fn serve_until_async<'a, E>(
 async fn exchange<'a>(
     stream: &mut tokio::net::TcpStream,
     config: Config,
-    body_length_max_for: &impl Fn(Option<&str>) -> usize,
+    check_head: &impl Fn(RequestHead<'_>) -> HeadDecision,
     answer: &impl AsyncFn(Request<'_>) -> Answer<'a>,
     should_stop: impl Fn() -> bool,
     phase: &std::cell::Cell<ExchangePhase>,
@@ -592,7 +605,7 @@ async fn exchange<'a>(
             exchange_once_async(
                 stream,
                 config,
-                body_length_max_for,
+                check_head,
                 answer,
                 &should_stop,
                 is_last_request,
@@ -606,6 +619,12 @@ async fn exchange<'a>(
                 assert!(!is_last_request);
             }
             Ok(Ok(Exchanged::Replied(Connection::Close))) => return Ok(()),
+            Ok(Ok(Exchanged::Refused)) => {
+                phase.set(ExchangePhase::Idle);
+                let unread_body = read_until_closed(stream, REFUSAL_READS_MAX);
+                drop(tokio::time::timeout(REFUSAL_TIMEOUT, unread_body).await);
+                return Ok(());
+            }
             Ok(Ok(Exchanged::Waits(wait))) => {
                 phase.set(ExchangePhase::Waits);
                 return finish_wait(stream, config, wait).await;
@@ -666,7 +685,7 @@ async fn read_until_closed(
 async fn exchange_once_async<'a>(
     stream: &mut tokio::net::TcpStream,
     config: Config,
-    body_length_max_for: &impl Fn(Option<&str>) -> usize,
+    check_head: &impl Fn(RequestHead<'_>) -> HeadDecision,
     answer: &impl AsyncFn(Request<'_>) -> Answer<'a>,
     should_stop: &impl Fn() -> bool,
     force_close: bool,
@@ -675,46 +694,60 @@ async fn exchange_once_async<'a>(
 ) -> Result<Exchanged<'a>, std::io::Error> {
     let (response, requested_connection) = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
-            Ok(parsed) => {
-                let body_length_max = body_length_max_for(parsed.authorization);
-                assert!(body_length_max >= config.body_length_max);
-                let has_body = match parsed.framing {
-                    BodyFraming::ContentLength(length) => length > 0 && length <= body_length_max,
-                    BodyFraming::Chunked => true,
-                };
-                if parsed.expect_continue && has_body && pending.is_empty() {
-                    stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            Ok(parsed) => match check_head(RequestHead {
+                method: parsed.method,
+                target: parsed.target,
+                authorization: parsed.authorization,
+            }) {
+                HeadDecision::Respond(response) => {
+                    write_response(stream, &response, Connection::Close).await?;
+                    return Ok(Exchanged::Refused);
                 }
-                let body = match parsed.framing {
-                    BodyFraming::ContentLength(length) if length > body_length_max => {
-                        Err(BodyError::TooLarge)
-                    }
-                    BodyFraming::ContentLength(length) => read_body(stream, pending, length).await,
-                    BodyFraming::Chunked => {
-                        read_chunked_body(stream, pending, body_length_max).await
-                    }
-                };
-                match body {
-                    Ok(body) => {
-                        let request = Request {
-                            method: parsed.method,
-                            target: parsed.target,
-                            authorization: parsed.authorization,
-                            body: &body,
-                        };
-                        match answer(request).await {
-                            Answer::Reply(response) => (response, parsed.connection),
-                            Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
+                HeadDecision::ReadBody(body_length_max) => {
+                    assert!(body_length_max >= config.body_length_max);
+                    let has_body = match parsed.framing {
+                        BodyFraming::ContentLength(length) => {
+                            length > 0 && length <= body_length_max
                         }
+                        BodyFraming::Chunked => true,
+                    };
+                    if parsed.expect_continue && has_body && pending.is_empty() {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
                     }
-                    Err(BodyError::Malformed) => (Response::BadRequest, Connection::Close),
-                    Err(BodyError::TooLarge) => (Response::PayloadTooLarge, Connection::Close),
-                    Err(BodyError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
-                    Err(BodyError::Io(error)) => return Err(error),
+                    let body = match parsed.framing {
+                        BodyFraming::ContentLength(length) if length > body_length_max => {
+                            Err(BodyError::TooLarge)
+                        }
+                        BodyFraming::ContentLength(length) => {
+                            read_body(stream, pending, length).await
+                        }
+                        BodyFraming::Chunked => {
+                            read_chunked_body(stream, pending, body_length_max).await
+                        }
+                    };
+                    match body {
+                        Ok(body) => {
+                            let request = Request {
+                                method: parsed.method,
+                                target: parsed.target,
+                                authorization: parsed.authorization,
+                                body: &body,
+                            };
+                            match answer(request).await {
+                                Answer::Reply(response) => (response, parsed.connection),
+                                Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
+                            }
+                        }
+                        Err(BodyError::Malformed) => (Response::BadRequest, Connection::Close),
+                        Err(BodyError::TooLarge) => (Response::PayloadTooLarge, Connection::Close),
+                        Err(BodyError::Closed) => {
+                            return Ok(Exchanged::Replied(Connection::Close));
+                        }
+                        Err(BodyError::Io(error)) => return Err(error),
+                    }
                 }
-            }
+            },
             Err(HeadParseError::BadRequest) => (Response::BadRequest, Connection::Close),
-            Err(HeadParseError::PayloadTooLarge) => (Response::PayloadTooLarge, Connection::Close),
             Err(HeadParseError::NotImplemented) => (Response::NotImplemented, Connection::Close),
         },
         Err(HeadError::TooLong) => (Response::RequestHeaderFieldsTooLarge, Connection::Close),
@@ -1055,11 +1088,7 @@ fn parse_head(head: &[u8]) -> Result<ParsedHead<'_>, HeadParseError> {
         (Some(_), Some(_)) => return Err(HeadParseError::BadRequest),
         (None, Some(coding)) if coding.eq_ignore_ascii_case("chunked") => BodyFraming::Chunked,
         (None, Some(_)) => return Err(HeadParseError::NotImplemented),
-        (Some(length), None) => BodyFraming::ContentLength(
-            length
-                .parse()
-                .map_err(|_| HeadParseError::PayloadTooLarge)?,
-        ),
+        (Some(length), None) => BodyFraming::ContentLength(length.parse().unwrap_or(usize::MAX)),
         (None, None) => BodyFraming::ContentLength(0),
     };
 
@@ -1258,7 +1287,7 @@ mod tests {
         let result = super::exchange(
             &mut server,
             config,
-            &|_| config.body_length_max,
+            &|_| super::HeadDecision::ReadBody(config.body_length_max),
             &async |request| super::Answer::Reply(handler(request)),
             || false,
             &std::cell::Cell::new(super::ExchangePhase::Active),
@@ -1367,8 +1396,8 @@ mod tests {
 
         let huge = b"POST / HTTP/1.1\r\nContent-Length: 999999999999999999999999999999\r\n\r\n";
         assert_eq!(
-            super::parse_head(huge),
-            Err(super::HeadParseError::PayloadTooLarge)
+            super::parse_head(huge).map(|parsed| parsed.framing),
+            Ok(super::BodyFraming::ContentLength(usize::MAX))
         );
     }
 
@@ -2477,11 +2506,12 @@ mod tests {
             let echo_async =
                 async |request: super::Request<'_>| super::Answer::Reply(echo(request));
             let phase = std::cell::Cell::new(super::ExchangePhase::Active);
-            let body_length_max = |_: Option<&str>| config.body_length_max;
+            let check_head =
+                |_: super::RequestHead<'_>| super::HeadDecision::ReadBody(config.body_length_max);
             let server_task = super::exchange(
                 &mut server,
                 config,
-                &body_length_max,
+                &check_head,
                 &echo_async,
                 || false,
                 &phase,
@@ -2903,7 +2933,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
-                |_| 0,
+                |_| super::HeadDecision::ReadBody(0),
                 async |request| match request.target {
                     "/wait" => {
                         let mut stopped = stop.subscribe();
@@ -2999,7 +3029,7 @@ mod tests {
             let serve = super::serve_until_async(
                 listener,
                 config,
-                |_| config.body_length_max,
+                |_| super::HeadDecision::ReadBody(config.body_length_max),
                 async |request| {
                     tokio::task::yield_now().await;
                     if request.target == "/stop" {
@@ -3215,6 +3245,176 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
             assert_eq!(stalled.shutdowns, 0);
+        });
+    }
+
+    #[test]
+    fn head_guard_rejects_before_continue_or_body_read() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let answered = std::cell::Cell::new(0usize);
+            let config = super::Config {
+                body_length_max: 64,
+                exchange_timeout: super::EXCHANGE_TIMEOUT,
+                ..default_config()
+            };
+            let serve = super::serve_until_async(
+                listener,
+                config,
+                |head| {
+                    if head.target != "/" {
+                        super::HeadDecision::Respond(super::Response::NotFound)
+                    } else if head.method != "POST" {
+                        super::HeadDecision::Respond(super::Response::MethodNotAllowed {
+                            allow: "POST",
+                        })
+                    } else if head.authorization != Some("Basic b2s=") {
+                        super::HeadDecision::Respond(super::Response::Unauthorized {
+                            authenticate: "Basic realm=\"jsonrpc\"",
+                        })
+                    } else {
+                        super::HeadDecision::ReadBody(config.body_length_max)
+                    }
+                },
+                async |request| {
+                    answered.set(answered.get() + 1);
+                    super::Answer::Reply(super::Response::Ok {
+                        content_type: "text/plain",
+                        body: format!("{}", request.body.len()),
+                    })
+                },
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || false,
+            );
+            let check = async {
+                for raw in [
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\nExpect: 100-continue\r\n\r\n",
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999999999999999999999\r\nExpect: 100-continue\r\n\r\n",
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n",
+                ] {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream.write_all(raw.as_bytes()).await.unwrap();
+                    let mut reply = String::new();
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(500),
+                        stream.read_to_string(&mut reply),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert!(
+                        reply.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                        "{reply}"
+                    );
+                    assert!(
+                        reply.contains("WWW-Authenticate: Basic realm=\"jsonrpc\"\r\n"),
+                        "{reply}"
+                    );
+                    assert!(reply.contains("Connection: close\r\n"), "{reply}");
+                    assert!(!reply.contains("100 Continue"), "{reply}");
+                }
+
+                let mut too_large = tokio::net::TcpStream::connect(address).await.unwrap();
+                too_large
+                    .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic b2s=\r\nContent-Length: 999999999999999999999999999999\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut reply = String::new();
+                too_large.read_to_string(&mut reply).await.unwrap();
+                assert!(
+                    reply.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+                    "{reply}"
+                );
+
+                let mut wrong_path = tokio::net::TcpStream::connect(address).await.unwrap();
+                wrong_path
+                    .write_all(b"POST /other HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut reply = String::new();
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    wrong_path.read_to_string(&mut reply),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+                assert!(reply.contains("Connection: close\r\n"), "{reply}");
+
+                let mut wrong_method = tokio::net::TcpStream::connect(address).await.unwrap();
+                wrong_method
+                    .write_all(
+                        b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                reply.clear();
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    wrong_method.read_to_string(&mut reply),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert!(
+                    reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                    "{reply}"
+                );
+                assert!(reply.contains("Allow: POST\r\n"), "{reply}");
+                assert!(reply.contains("Connection: close\r\n"), "{reply}");
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+            assert_eq!(answered.get(), 0);
+        });
+    }
+
+    #[test]
+    fn a_new_connection_takes_the_place_of_a_refused_one_that_stays_open() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let config = super::Config {
+                exchanges_max: 1,
+                overflow_policy: super::OverflowPolicy::RejectBusy,
+                ..default_config()
+            };
+            let serve = super::serve_until_async(
+                listener,
+                config,
+                |_| super::HeadDecision::Respond(super::Response::NotFound),
+                async |_| unreachable!("the head guard refuses each request"),
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || false,
+            );
+            let check = async {
+                let mut open = Vec::new();
+                for _ in 0..3 {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    stream
+                        .write_all(b"POST / HTTP/1.1\r\nContent-Length: 9\r\n\r\n")
+                        .await
+                        .unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).await.unwrap();
+                    assert!(reply.starts_with("HTTP/1.1 404 Not Found\r\n"), "{reply}");
+                    open.push(stream);
+                }
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
         });
     }
 }

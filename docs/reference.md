@@ -584,9 +584,10 @@ every item in the batch is a JSON-RPC 2.0 notification. For single requests, JSO
 return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP status codes
 (`400` for invalid requests, `404` for unknown methods, and `500` for other RPC errors).
 
-Request bodies are capped at 1 MiB, so that the largest standard transaction fits in hex. Only a single `submitblock` or `generateblock` request with
-valid credentials can have a body of up to 9,048,576 bytes, so that a block of maximum
-weight fits in hex. A longer body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
+Missing or invalid credentials return `401` regardless of body length. Request bodies are capped at
+1 MiB, so that the largest standard transaction fits in hex, or at 9,048,576 bytes for a single
+`submitblock` or `generateblock` request, so that a block of maximum weight fits in hex. A longer
+body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
 `Transfer-Encoding: chunked`. A chunked body has at most 65,536 chunks, chunk size lines of at most 256 bytes
 and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
 with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 64 requests or 16 MiB of serialized replies
