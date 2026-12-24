@@ -956,7 +956,7 @@ pub(crate) struct Nursery {
     bytes_used: usize,
     generation: u64,
     flush_count: u64,
-    entries: std::collections::BTreeMap<crate::transaction::NonNullOutPoint, NurserySlot>,
+    entries: std::collections::HashMap<crate::transaction::NonNullOutPoint, NurserySlot>,
 }
 
 impl Nursery {
@@ -966,7 +966,7 @@ impl Nursery {
             bytes_used: 0,
             generation: 0,
             flush_count: 0,
-            entries: std::collections::BTreeMap::new(),
+            entries: std::collections::HashMap::new(),
         }
     }
 
@@ -1007,6 +1007,22 @@ impl Nursery {
         }
     }
 
+    fn adjust_bytes(&mut self, removed: Option<usize>, added: Option<usize>) {
+        if let Some(removed_bytes) = removed {
+            self.bytes_used = self
+                .bytes_used
+                .checked_sub(removed_bytes)
+                .expect("nursery byte accounting underflow");
+        }
+        if let Some(added_bytes) = added {
+            self.bytes_used = self
+                .bytes_used
+                .checked_add(added_bytes)
+                .expect("nursery byte accounting overflow");
+        }
+        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+    }
+
     fn set_slot(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
@@ -1017,20 +1033,8 @@ impl Nursery {
             Some(slot) => self.entries.insert(outpoint, slot),
             None => self.entries.remove(&outpoint),
         };
-        if let Some(prev) = &previous {
-            let removed = prev.state.memory_bytes();
-            self.bytes_used = self
-                .bytes_used
-                .checked_sub(removed)
-                .expect("nursery byte accounting underflow");
-        }
-        if let Some(added_bytes) = added {
-            self.bytes_used = self
-                .bytes_used
-                .checked_add(added_bytes)
-                .expect("nursery byte accounting overflow");
-        }
-        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+        let removed = previous.as_ref().map(|prev| prev.state.memory_bytes());
+        self.adjust_bytes(removed, added);
         previous
     }
 
@@ -1068,22 +1072,32 @@ impl Nursery {
 
         let mut undo_created = Vec::with_capacity(block.created.len());
         for (outpoint, coin) in block.created {
-            let next_state = match self.entries.get(&outpoint) {
-                None => NurseryState::Fresh(coin),
-                Some(slot) => match slot.state {
-                    NurseryState::Tombstone => NurseryState::Dirty(coin),
-                    NurseryState::Fresh(_) | NurseryState::Dirty(_) => {
-                        panic!("created outpoint already live in nursery")
+            let (removed_bytes, added_bytes, previous_slot) = match self.entries.entry(outpoint) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    let added = coin.memory_bytes();
+                    vacant.insert(NurserySlot {
+                        state: NurseryState::Fresh(coin),
+                        generation: next_generation,
+                    });
+                    (None, Some(added), None)
+                }
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    match occupied.get().state {
+                        NurseryState::Tombstone => {
+                            let added = coin.memory_bytes();
+                            let prev = occupied.insert(NurserySlot {
+                                state: NurseryState::Dirty(coin),
+                                generation: next_generation,
+                            });
+                            (Some(prev.state.memory_bytes()), Some(added), Some(prev))
+                        }
+                        NurseryState::Fresh(_) | NurseryState::Dirty(_) => {
+                            panic!("created outpoint already live in nursery")
+                        }
                     }
-                },
+                }
             };
-            let previous_slot = self.set_slot(
-                outpoint,
-                Some(NurserySlot {
-                    state: next_state,
-                    generation: next_generation,
-                }),
-            );
+            self.adjust_bytes(removed_bytes, added_bytes);
             undo_created.push(CreatedUndo {
                 outpoint,
                 previous_slot,
@@ -1092,27 +1106,40 @@ impl Nursery {
 
         let mut undo_spent = Vec::with_capacity(block.spent.len());
         for (outpoint, previous_coin) in block.spent {
-            let next_slot = match self.entries.get(&outpoint) {
-                Some(slot) => match &slot.state {
-                    NurseryState::Fresh(existing) => {
-                        assert_eq!(existing, &previous_coin);
-                        None
+            let (removed_bytes, added_bytes, previous_slot) = match self.entries.entry(outpoint) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(NurserySlot {
+                        state: NurseryState::Tombstone,
+                        generation: next_generation,
+                    });
+                    (None, Some(NURSERY_TOMBSTONE_BYTES), None)
+                }
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    match &occupied.get().state {
+                        NurseryState::Fresh(existing) => {
+                            assert_eq!(existing, &previous_coin);
+                            let prev = occupied.remove();
+                            (Some(prev.state.memory_bytes()), None, Some(prev))
+                        }
+                        NurseryState::Dirty(existing) => {
+                            assert_eq!(existing, &previous_coin);
+                            let prev = occupied.insert(NurserySlot {
+                                state: NurseryState::Tombstone,
+                                generation: next_generation,
+                            });
+                            (
+                                Some(prev.state.memory_bytes()),
+                                Some(NURSERY_TOMBSTONE_BYTES),
+                                Some(prev),
+                            )
+                        }
+                        NurseryState::Tombstone => {
+                            panic!("attempted to spend an already spent coin")
+                        }
                     }
-                    NurseryState::Dirty(existing) => {
-                        assert_eq!(existing, &previous_coin);
-                        Some(NurserySlot {
-                            state: NurseryState::Tombstone,
-                            generation: next_generation,
-                        })
-                    }
-                    NurseryState::Tombstone => panic!("attempted to spend an already spent coin"),
-                },
-                None => Some(NurserySlot {
-                    state: NurseryState::Tombstone,
-                    generation: next_generation,
-                }),
+                }
             };
-            let previous_slot = self.set_slot(outpoint, next_slot);
+            self.adjust_bytes(removed_bytes, added_bytes);
             undo_spent.push(RestoredCoinUndo {
                 outpoint,
                 previous_coin,
@@ -1122,27 +1149,39 @@ impl Nursery {
 
         let mut undo_overwritten = Vec::with_capacity(block.overwritten.len());
         for item in block.overwritten {
-            let next_state = match self.entries.get(&item.outpoint) {
-                Some(slot) => match &slot.state {
-                    NurseryState::Fresh(existing) => {
-                        assert_eq!(existing, &item.previous);
-                        NurseryState::Fresh(item.replacement)
+            let (removed_bytes, added_bytes, previous_slot) =
+                match self.entries.entry(item.outpoint) {
+                    std::collections::hash_map::Entry::Vacant(vacant) => {
+                        let added = item.replacement.memory_bytes();
+                        vacant.insert(NurserySlot {
+                            state: NurseryState::Dirty(item.replacement),
+                            generation: next_generation,
+                        });
+                        (None, Some(added), None)
                     }
-                    NurseryState::Dirty(existing) => {
-                        assert_eq!(existing, &item.previous);
-                        NurseryState::Dirty(item.replacement)
+                    std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                        let next_state = match &occupied.get().state {
+                            NurseryState::Fresh(existing) => {
+                                assert_eq!(existing, &item.previous);
+                                NurseryState::Fresh(item.replacement)
+                            }
+                            NurseryState::Dirty(existing) => {
+                                assert_eq!(existing, &item.previous);
+                                NurseryState::Dirty(item.replacement)
+                            }
+                            NurseryState::Tombstone => {
+                                panic!("attempted to overwrite a spent coin")
+                            }
+                        };
+                        let added = next_state.memory_bytes();
+                        let prev = occupied.insert(NurserySlot {
+                            state: next_state,
+                            generation: next_generation,
+                        });
+                        (Some(prev.state.memory_bytes()), Some(added), Some(prev))
                     }
-                    NurseryState::Tombstone => panic!("attempted to overwrite a spent coin"),
-                },
-                None => NurseryState::Dirty(item.replacement),
-            };
-            let previous_slot = self.set_slot(
-                item.outpoint,
-                Some(NurserySlot {
-                    state: next_state,
-                    generation: next_generation,
-                }),
-            );
+                };
+            self.adjust_bytes(removed_bytes, added_bytes);
             undo_overwritten.push(RestoredCoinUndo {
                 outpoint: item.outpoint,
                 previous_coin: item.previous,
@@ -1213,26 +1252,37 @@ impl Nursery {
     ) {
         let restore_generation = self.generation;
         for outpoint in created {
-            let next_slot = match self.entries.get(&outpoint) {
-                Some(slot) => match slot.state {
-                    NurseryState::Fresh(_) => None,
-                    NurseryState::Dirty(_) => Some(NurserySlot {
+            let (removed_bytes, added_bytes) = match self.entries.entry(outpoint) {
+                std::collections::hash_map::Entry::Vacant(vacant) => {
+                    vacant.insert(NurserySlot {
                         state: NurseryState::Tombstone,
                         generation: restore_generation,
-                    }),
-                    NurseryState::Tombstone => {
-                        panic!("disconnected created coin was already tombstoned")
+                    });
+                    (None, Some(NURSERY_TOMBSTONE_BYTES))
+                }
+                std::collections::hash_map::Entry::Occupied(mut occupied) => {
+                    match occupied.get().state {
+                        NurseryState::Fresh(_) => {
+                            let prev = occupied.remove();
+                            (Some(prev.state.memory_bytes()), None)
+                        }
+                        NurseryState::Dirty(_) => {
+                            let prev = occupied.insert(NurserySlot {
+                                state: NurseryState::Tombstone,
+                                generation: restore_generation,
+                            });
+                            (
+                                Some(prev.state.memory_bytes()),
+                                Some(NURSERY_TOMBSTONE_BYTES),
+                            )
+                        }
+                        NurseryState::Tombstone => {
+                            panic!("disconnected created coin was already tombstoned")
+                        }
                     }
-                },
-                None => Some(NurserySlot {
-                    state: NurseryState::Tombstone,
-                    generation: restore_generation,
-                }),
+                }
             };
-            let replaced = self.set_slot(outpoint, next_slot);
-            if let Some(slot) = replaced {
-                assert!(!matches!(slot.state, NurseryState::Tombstone));
-            }
+            self.adjust_bytes(removed_bytes, added_bytes);
         }
         for (outpoint, previous_coin) in spent {
             let replaced = self.set_slot(
@@ -1293,11 +1343,17 @@ impl Nursery {
         if self.entries.is_empty() {
             return Vec::new();
         }
+        let mut ordered: Vec<(crate::transaction::NonNullOutPoint, &NurserySlot)> = self
+            .entries
+            .iter()
+            .map(|(&outpoint, slot)| (outpoint, slot))
+            .collect();
+        ordered.sort_unstable_by_key(|(outpoint, _)| *outpoint);
         let entries_max_usize = u32_to_usize(entries_max);
         let mut batches = Vec::new();
         let mut current = Vec::new();
         let mut current_bytes: usize = 0;
-        for (&outpoint, slot) in &self.entries {
+        for (outpoint, slot) in ordered {
             let entry_mem = slot.state.memory_bytes();
             if !current.is_empty()
                 && (current_bytes.saturating_add(entry_mem) > flush_bytes_max
@@ -1348,6 +1404,8 @@ impl Nursery {
             };
             out.push(TableEntry::new(outpoint, value));
         }
+        out.sort_unstable_by_key(TableEntry::outpoint);
+        assert!(out.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
         out
     }
 
@@ -9211,6 +9269,79 @@ mod tests {
             overwritten: Vec::new(),
         });
         nursery.disconnect_undo_delta(&[], &[], &[(op, coin)]);
+    }
+
+    #[test]
+    fn nursery_plan_flush_all_and_sorted_entries_are_strictly_ascending() {
+        let mut nursery = super::Nursery::new(1024 * 1024);
+        let tags: [u64; 24] = [
+            19, 3, 42, 7, 100, 1, 88, 15, 64, 2, 55, 29, 91, 11, 37, 6, 73, 24, 48, 9, 81, 13, 60,
+            4,
+        ];
+        let mut created = Vec::new();
+        for (idx, &tag) in tags.iter().enumerate() {
+            let vout = (idx % 3) as u32;
+            let op = make_outpoint(tag, vout);
+            let coin = make_coin(
+                1_000 + idx as i64,
+                vec![0x51; 10 + (idx % 5)],
+                1,
+                idx == 0,
+                idx as u64,
+            );
+            created.push((op, coin));
+        }
+        let _ = nursery.apply_block(super::BlockChanges {
+            created,
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+
+        let tomb_a = make_outpoint(200, 1);
+        let tomb_b = make_outpoint(5, 2);
+        let tomb_coin = make_coin(500, vec![0x52; 12], 1, false, 500);
+        let overwrite_op = make_outpoint(42, 2);
+        let prev_coin = make_coin(1_002, vec![0x51; 12], 1, false, 2);
+        let replacement_coin = make_coin(9_999, vec![0x53; 20], 2, false, 999);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(tomb_a, tomb_coin.clone()), (tomb_b, tomb_coin)],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: overwrite_op,
+                previous: prev_coin,
+                replacement: replacement_coin,
+            }],
+        });
+
+        let sorted = nursery.sorted_entries();
+        assert_eq!(sorted.len(), nursery.len());
+        assert!(sorted.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
+
+        let batches_by_count = nursery.plan_flush_all(usize::MAX, 5);
+        assert!(batches_by_count.len() > 1);
+        let mut flattened_by_count = Vec::new();
+        for batch in batches_by_count {
+            assert!(!batch.is_empty());
+            assert!(batch.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
+            let table = super::Table::build(batch.clone()).unwrap();
+            assert_eq!(table.len(), batch.len());
+            flattened_by_count.extend(batch);
+        }
+        assert!(flattened_by_count.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
+        assert_eq!(flattened_by_count, sorted);
+
+        let batches_by_bytes = nursery.plan_flush_all(256, super::TABLE_ENTRIES_MAX);
+        assert!(batches_by_bytes.len() > 1);
+        let mut flattened_by_bytes = Vec::new();
+        for batch in batches_by_bytes {
+            assert!(!batch.is_empty());
+            assert!(batch.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
+            let table = super::Table::build(batch.clone()).unwrap();
+            assert_eq!(table.len(), batch.len());
+            flattened_by_bytes.extend(batch);
+        }
+        assert!(flattened_by_bytes.is_sorted_by(|a, b| a.outpoint() < b.outpoint()));
+        assert_eq!(flattened_by_bytes, sorted);
     }
 
     #[test]
