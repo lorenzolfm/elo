@@ -1,8 +1,20 @@
 pub(crate) const BATCH_BLOCKS_MAX: usize = 64;
 
+pub(crate) const INDEX_WORKERS_MAX: usize = 8;
+
 pub const INDEX_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const _: () = assert!(!INDEX_PROGRESS_INTERVAL.is_zero());
+const _: () = assert!(INDEX_WORKERS_MAX >= 1);
+const _: () = assert!(INDEX_WORKERS_MAX <= BATCH_BLOCKS_MAX);
+
+fn default_index_worker_count() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let count = cpus.clamp(1, INDEX_WORKERS_MAX);
+    assert!(count >= 1);
+    assert!(count <= INDEX_WORKERS_MAX);
+    count
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexName {
@@ -344,7 +356,9 @@ pub(crate) enum StepOutcome {
     Rewound { height: usize },
 }
 
-pub(crate) trait IndexConsumer: Send {
+pub(crate) struct PreparedConsumerBlock(Box<dyn std::any::Any + Send>);
+
+pub(crate) trait IndexConsumer: Send + Sync {
     fn name(&self) -> IndexName;
 
     fn input(&self) -> BlockInput;
@@ -361,7 +375,17 @@ pub(crate) trait IndexConsumer: Send {
 
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError>;
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError>;
+    fn prepare_connect(
+        &self,
+        block: &ConnectedBlock<'_>,
+    ) -> Result<PreparedConsumerBlock, IndexError>;
+
+    fn finalize_connect(
+        &mut self,
+        height: std::num::NonZeroUsize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        prepared: PreparedConsumerBlock,
+    ) -> Result<(), IndexError>;
 
     fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError>;
 
@@ -420,9 +444,10 @@ pub(crate) enum BeginAppendOutcome<S> {
     Prepare(S),
 }
 
-pub(crate) trait IndexBackend: Send {
-    type State: Copy + Eq + std::fmt::Debug + Send;
-    type Payload: Send;
+pub(crate) trait IndexBackend: Send + Sync {
+    type State: Copy + Eq + std::fmt::Debug + Send + Sync;
+    type Payload: Send + Sync;
+    type PreparedBlock: Send + 'static;
     type FlushSnapshot: Send;
     type PreparedFlush: Send;
 
@@ -448,10 +473,12 @@ pub(crate) trait IndexBackend: Send {
         prev_state: Self::State,
     ) -> (Self::Payload, Self::State);
 
-    fn build_block(
-        block: &ConnectedBlock<'_>,
+    fn prepare_block(block: &ConnectedBlock<'_>) -> Result<Self::PreparedBlock, IndexError>;
+
+    fn finalize_block(
+        prepared: Self::PreparedBlock,
         prev_state: Self::State,
-    ) -> Result<(Self::Payload, Self::State), IndexError>;
+    ) -> (Self::Payload, Self::State);
 
     fn begin_append(
         store: &mut crate::storage::HeaderStore,
@@ -588,14 +615,30 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         Ok(())
     }
 
-    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
-        let prev = self
-            .effective_tip()
-            .expect("on_genesis runs before on_connect");
-        let height = block.height.get();
+    fn prepare_connect(
+        &self,
+        block: &ConnectedBlock<'_>,
+    ) -> Result<PreparedConsumerBlock, IndexError> {
+        let prepared = B::prepare_block(block)?;
+        Ok(PreparedConsumerBlock(Box::new(prepared)))
+    }
+
+    fn finalize_connect(
+        &mut self,
+        height: std::num::NonZeroUsize,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        prepared: PreparedConsumerBlock,
+    ) -> Result<(), IndexError> {
+        let Some(prev) = self.effective_tip() else {
+            unreachable!("on_genesis runs before finalize_connect");
+        };
+        let height = height.get();
         assert_eq!(height, prev.height + 1);
-        let (payload, end_state) = B::build_block(block, self.effective_state())?;
-        self.push_pending(height, block.block_hash, payload, end_state);
+        let Ok(prepared) = prepared.0.downcast::<B::PreparedBlock>() else {
+            unreachable!("prepared block matches consumer backend");
+        };
+        let (payload, end_state) = B::finalize_block(*prepared, self.effective_state());
+        self.push_pending(height, block_hash, payload, end_state);
         Ok(())
     }
 
@@ -710,6 +753,7 @@ pub(crate) struct BlockFilterBackend;
 impl IndexBackend for BlockFilterBackend {
     type State = bitcoin_hashes::sha256d::Hash;
     type Payload = crate::storage::PendingFilter;
+    type PreparedBlock = crate::blockfilter::BasicFilter;
     type FlushSnapshot = crate::storage::FilterFlushSnapshot;
     type PreparedFlush = crate::storage::PreparedFilterFlush;
 
@@ -756,10 +800,7 @@ impl IndexBackend for BlockFilterBackend {
         crate::storage::PendingFilter::new(filter, prev_state)
     }
 
-    fn build_block(
-        block: &ConnectedBlock<'_>,
-        prev_state: Self::State,
-    ) -> Result<(Self::Payload, Self::State), IndexError> {
+    fn prepare_block(block: &ConnectedBlock<'_>) -> Result<Self::PreparedBlock, IndexError> {
         let filter = block.filter().build().map_err(|error| {
             IndexError::new(IndexErrorKind::CorruptUndo {
                 height: block.height.get(),
@@ -767,7 +808,14 @@ impl IndexBackend for BlockFilterBackend {
             })
         })?;
         assert_eq!(filter.block_hash(), block.block_hash);
-        Ok(crate::storage::PendingFilter::new(filter, prev_state))
+        Ok(filter)
+    }
+
+    fn finalize_block(
+        prepared: Self::PreparedBlock,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State) {
+        crate::storage::PendingFilter::new(prepared, prev_state)
     }
 
     fn begin_append(
@@ -818,6 +866,7 @@ pub(crate) struct TxposBackend;
 impl IndexBackend for TxposBackend {
     type State = u64;
     type Payload = Vec<crate::txindex::TxPos>;
+    type PreparedBlock = Vec<crate::txindex::TxPos>;
     type FlushSnapshot = crate::storage::TxposFlushSnapshot;
     type PreparedFlush = crate::storage::PreparedTxposFlush;
 
@@ -871,12 +920,11 @@ impl IndexBackend for TxposBackend {
         (vec![pos], 1)
     }
 
-    fn build_block(
-        block: &ConnectedBlock<'_>,
-        prev_state: Self::State,
-    ) -> Result<(Self::Payload, Self::State), IndexError> {
+    fn prepare_block(block: &ConnectedBlock<'_>) -> Result<Self::PreparedBlock, IndexError> {
         let height = block.height.get();
-        let block_height = u32::try_from(height).expect("block height fits in u32");
+        let Ok(block_height) = u32::try_from(height) else {
+            unreachable!("block height fits in u32");
+        };
         let positions: Vec<crate::txindex::TxPos> = block
             .tx_spans
             .iter()
@@ -887,11 +935,22 @@ impl IndexBackend for TxposBackend {
             })
             .collect();
         assert!(!positions.is_empty());
-        let end_tx_count = prev_state
-            .checked_add(u64::try_from(positions.len()).expect("tx count fits u64"))
-            .expect("txpos total fits u64");
+        Ok(positions)
+    }
+
+    fn finalize_block(
+        prepared: Self::PreparedBlock,
+        prev_state: Self::State,
+    ) -> (Self::Payload, Self::State) {
+        assert!(!prepared.is_empty());
+        let Ok(tx_count) = u64::try_from(prepared.len()) else {
+            unreachable!("tx count fits u64");
+        };
+        let Some(end_tx_count) = prev_state.checked_add(tx_count) else {
+            unreachable!("txpos total fits u64");
+        };
         assert!(end_tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
-        Ok((positions, end_tx_count))
+        (prepared, end_tx_count)
     }
 
     fn begin_append(
@@ -945,6 +1004,7 @@ pub(crate) struct TxidBackend;
 impl IndexBackend for TxidBackend {
     type State = u64;
     type Payload = Vec<crate::txindex::TxidKey>;
+    type PreparedBlock = Vec<bitcoin_hashes::sha256d::Hash>;
     type FlushSnapshot = crate::storage::TxidFlushSnapshot;
     type PreparedFlush = crate::storage::PreparedTxidFlush;
 
@@ -990,24 +1050,32 @@ impl IndexBackend for TxidBackend {
         (vec![crate::txindex::TxidKey::from_txid(txid, tx_num)], 1)
     }
 
-    fn build_block(
-        block: &ConnectedBlock<'_>,
+    fn prepare_block(block: &ConnectedBlock<'_>) -> Result<Self::PreparedBlock, IndexError> {
+        let txids = block.txids().to_vec();
+        assert!(!txids.is_empty());
+        Ok(txids)
+    }
+
+    fn finalize_block(
+        prepared: Self::PreparedBlock,
         prev_state: Self::State,
-    ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let txids = block.txids();
+    ) -> (Self::Payload, Self::State) {
+        assert!(!prepared.is_empty());
         let mut next_tx_num = prev_state;
-        let mut keys = Vec::with_capacity(txids.len());
-        for &txid in txids {
-            let tx_num = crate::txindex::TxNum::new(next_tx_num)
-                .expect("connected transaction number fits in 40 bits");
+        let mut keys = Vec::with_capacity(prepared.len());
+        for txid in prepared {
+            let Some(tx_num) = crate::txindex::TxNum::new(next_tx_num) else {
+                unreachable!("connected transaction number fits in 40 bits");
+            };
             keys.push(crate::txindex::TxidKey::from_txid(txid, tx_num));
-            next_tx_num = next_tx_num
-                .checked_add(1)
-                .expect("transaction count fits in u64");
+            let Some(next) = next_tx_num.checked_add(1) else {
+                unreachable!("transaction count fits in u64");
+            };
+            next_tx_num = next;
         }
         assert!(!keys.is_empty());
         assert!(next_tx_num <= crate::txindex::TX_NUM_COUNT_MAX);
-        Ok((keys, next_tx_num))
+        (keys, next_tx_num)
     }
 
     fn begin_append(
@@ -1471,11 +1539,233 @@ fn rollback_consumers(consumers: &mut [&mut dyn IndexConsumer]) {
     }
 }
 
+enum BlockPrepareError {
+    Storage {
+        error: crate::storage::StorageError,
+        check_stale: bool,
+    },
+    Corrupt {
+        height: usize,
+    },
+    Consumer(IndexError),
+}
+
+type PreparedBlockResult = Result<Vec<PreparedConsumerBlock>, BlockPrepareError>;
+
+fn prepare_consumers_for_block(
+    consumers: &[&mut dyn IndexConsumer],
+    connected: &ConnectedBlock<'_>,
+) -> PreparedBlockResult {
+    let mut prepared = Vec::with_capacity(consumers.len());
+    for consumer in consumers {
+        let block = consumer
+            .prepare_connect(connected)
+            .map_err(BlockPrepareError::Consumer)?;
+        prepared.push(block);
+    }
+    Ok(prepared)
+}
+
+fn finalize_consumers_for_block(
+    consumers: &mut [&mut dyn IndexConsumer],
+    height_nz: std::num::NonZeroUsize,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    prepared: Vec<PreparedConsumerBlock>,
+) -> Result<(), IndexError> {
+    assert_eq!(consumers.len(), prepared.len());
+    for (consumer, block) in consumers.iter_mut().zip(prepared) {
+        consumer.finalize_connect(height_nz, block_hash, block)?;
+    }
+    Ok(())
+}
+
+fn prepare_block_with_reader(
+    reader: &mut dyn crate::storage::SegmentReader,
+    inputs: BatchInputs,
+    consumers: &[&mut dyn IndexConsumer],
+    height_nz: std::num::NonZeroUsize,
+    expected_hash: bitcoin_hashes::sha256d::Hash,
+    meta: &crate::storage::BlockMeta,
+) -> PreparedBlockResult {
+    let height = height_nz.get();
+    let read_result = if inputs.filter {
+        crate::storage::read_block_and_undo_with_reader(reader, meta)
+            .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
+    } else {
+        crate::storage::read_block_with_reader(reader, meta).map(|raw_block| (raw_block, None))
+    };
+    let (raw_block, raw_undo) = match read_result {
+        Ok(data) => data,
+        Err(crate::storage::ReadBlockError::Io(error)) => {
+            return Err(BlockPrepareError::Storage {
+                check_stale: error.kind() == std::io::ErrorKind::NotFound,
+                error,
+            });
+        }
+        Err(crate::storage::ReadBlockError::Corrupt) => {
+            return Err(BlockPrepareError::Corrupt { height });
+        }
+    };
+    let Some(connected) = inputs.scan(
+        height_nz,
+        expected_hash,
+        meta.tx_count,
+        &raw_block,
+        raw_undo.as_deref(),
+    ) else {
+        return Err(BlockPrepareError::Corrupt { height });
+    };
+    prepare_consumers_for_block(consumers, &connected)
+}
+
+fn run_prepare_worker(
+    reader: &mut dyn crate::storage::SegmentReader,
+    inputs: BatchInputs,
+    consumers: &[&mut dyn IndexConsumer],
+    start_height: std::num::NonZeroUsize,
+    hashes: &[bitcoin_hashes::sha256d::Hash],
+    metas: &[crate::storage::BlockMeta],
+    next_offset: &std::sync::atomic::AtomicUsize,
+) -> Vec<(usize, PreparedBlockResult)> {
+    let count = hashes.len();
+    let mut outputs = Vec::new();
+    loop {
+        let offset = next_offset.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if offset >= count {
+            break;
+        }
+        let Some(height_nz) = start_height.checked_add(offset) else {
+            unreachable!("connected block height fits in usize");
+        };
+        let outcome = prepare_block_with_reader(
+            reader,
+            inputs,
+            consumers,
+            height_nz,
+            hashes[offset],
+            &metas[offset],
+        );
+        outputs.push((offset, outcome));
+    }
+    outputs
+}
+
+fn prepare_batch_parallel(
+    mut segment_readers: Vec<Box<dyn crate::storage::SegmentReader>>,
+    inputs: BatchInputs,
+    consumers: &[&mut dyn IndexConsumer],
+    start_height: std::num::NonZeroUsize,
+    hashes: &[bitcoin_hashes::sha256d::Hash],
+    metas: &[crate::storage::BlockMeta],
+) -> Vec<PreparedBlockResult> {
+    let count = hashes.len();
+    assert_eq!(count, metas.len());
+    assert!(count > 1);
+    assert!(segment_readers.len() > 1);
+    assert!(segment_readers.len() <= count);
+    let next_offset = std::sync::atomic::AtomicUsize::new(0);
+    let worker_results: Vec<Vec<(usize, PreparedBlockResult)>> = std::thread::scope(|scope| {
+        let Some(mut first_reader) = segment_readers.pop() else {
+            unreachable!("parallel batch has at least two segment readers");
+        };
+        let mut handles = Vec::with_capacity(segment_readers.len());
+        for mut reader in segment_readers {
+            let next_offset = &next_offset;
+            handles.push(scope.spawn(move || {
+                run_prepare_worker(
+                    reader.as_mut(),
+                    inputs,
+                    consumers,
+                    start_height,
+                    hashes,
+                    metas,
+                    next_offset,
+                )
+            }));
+        }
+        let mut results = Vec::with_capacity(handles.len() + 1);
+        results.push(run_prepare_worker(
+            first_reader.as_mut(),
+            inputs,
+            consumers,
+            start_height,
+            hashes,
+            metas,
+            &next_offset,
+        ));
+        for handle in handles {
+            match handle.join() {
+                Ok(worker_out) => results.push(worker_out),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results
+    });
+
+    let mut slots: Vec<Option<PreparedBlockResult>> = (0..count).map(|_| None).collect();
+    for worker_out in worker_results {
+        for (offset, outcome) in worker_out {
+            assert!(offset < count);
+            assert!(slots[offset].is_none());
+            slots[offset] = Some(outcome);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| {
+            let Some(outcome) = slot else {
+                unreachable!("every batch offset is prepared exactly once");
+            };
+            outcome
+        })
+        .collect()
+}
+
+fn resolve_prepare_error(
+    store: &crate::chain::SharedHeaderStore,
+    reorg_epoch: u64,
+    error: BlockPrepareError,
+) -> Result<(), IndexError> {
+    match error {
+        BlockPrepareError::Storage {
+            error,
+            check_stale: true,
+        } => {
+            let guard = crate::chain::lock_header_store(store);
+            if store_snapshot_stale(&guard, reorg_epoch) {
+                return Ok(());
+            }
+            Err(IndexError::new(IndexErrorKind::Storage(error)))
+        }
+        BlockPrepareError::Storage {
+            error,
+            check_stale: false,
+        } => Err(IndexError::new(IndexErrorKind::Storage(error))),
+        BlockPrepareError::Corrupt { height } => {
+            let guard = crate::chain::lock_header_store(store);
+            if store_snapshot_stale(&guard, reorg_epoch) {
+                return Ok(());
+            }
+            Err(IndexError::new(IndexErrorKind::CorruptBlock { height }))
+        }
+        BlockPrepareError::Consumer(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
 fn execute_shared_batch(
     consumers: &mut [&mut dyn IndexConsumer],
     batch: ConsumerBatch,
 ) -> Result<Vec<IndexProgress>, IndexError> {
-    match execute_shared_batch_inner(consumers, batch) {
+    execute_shared_batch_with_workers(consumers, batch, default_index_worker_count())
+}
+
+fn execute_shared_batch_with_workers(
+    consumers: &mut [&mut dyn IndexConsumer],
+    batch: ConsumerBatch,
+    worker_count: usize,
+) -> Result<Vec<IndexProgress>, IndexError> {
+    match execute_shared_batch_inner(consumers, batch, worker_count) {
         Ok(commits) => Ok(commits),
         Err(error) => {
             rollback_consumers(consumers);
@@ -1487,8 +1777,11 @@ fn execute_shared_batch(
 fn execute_shared_batch_inner(
     consumers: &mut [&mut dyn IndexConsumer],
     batch: ConsumerBatch,
+    worker_count: usize,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     assert!(!consumers.is_empty());
+    assert!(worker_count >= 1);
+    assert!(worker_count <= INDEX_WORKERS_MAX);
     match batch {
         ConsumerBatch::Rewind {
             store,
@@ -1606,7 +1899,8 @@ fn execute_shared_batch_inner(
                     let Some(end_nz) = start_height.checked_add(rest_hashes.len()) else {
                         unreachable!("batch end height fits in usize");
                     };
-                    let (metas_result, mut segment_reader) = {
+                    let workers = worker_count.min(count);
+                    let (metas_result, mut segment_readers) = {
                         let guard = crate::chain::lock_header_store(&store);
                         if store_snapshot_stale(&guard, reorg_epoch) {
                             drop(guard);
@@ -1614,8 +1908,18 @@ fn execute_shared_batch_inner(
                             return Ok(Vec::new());
                         }
                         let metas_result = guard.block_metas_in_range(start_height, end_nz);
-                        let segment_reader = guard.segment_reader();
-                        (metas_result, segment_reader)
+                        let mut readers = Vec::with_capacity(workers);
+                        if let Some(first_reader) = guard.segment_reader() {
+                            readers.push(first_reader);
+                            for _ in 1..workers {
+                                if let Some(reader) = guard.segment_reader() {
+                                    readers.push(reader);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        (metas_result, readers)
                     };
                     let metas = match metas_result {
                         Ok(metas) => {
@@ -1634,82 +1938,115 @@ fn execute_shared_batch_inner(
                     };
                     let inputs = BatchInputs::for_consumers(consumers);
                     let last_hash = rest_hashes.last().copied().unwrap_or(first_hash);
-                    for (offset, (expected_hash, meta)) in std::iter::once(first_hash)
-                        .chain(rest_hashes)
-                        .zip(metas.iter())
-                        .enumerate()
-                    {
-                        let Some(height_nz) = start_height.checked_add(offset) else {
-                            unreachable!("connected block height fits in usize");
-                        };
-                        let height = height_nz.get();
-                        let read_result = if let Some(reader) = segment_reader.as_deref_mut() {
-                            if inputs.filter {
-                                crate::storage::read_block_and_undo_with_reader(reader, meta)
-                                    .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
+                    if segment_readers.len() > 1 {
+                        let mut hashes = Vec::with_capacity(count);
+                        hashes.push(first_hash);
+                        hashes.extend(rest_hashes);
+                        let prepared_slots = prepare_batch_parallel(
+                            segment_readers,
+                            inputs,
+                            consumers,
+                            start_height,
+                            &hashes,
+                            &metas,
+                        );
+                        for (offset, outcome) in prepared_slots.into_iter().enumerate() {
+                            let Some(height_nz) = start_height.checked_add(offset) else {
+                                unreachable!("connected block height fits in usize");
+                            };
+                            let prepared = match outcome {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    resolve_prepare_error(&store, reorg_epoch, error)?;
+                                    rollback_consumers(consumers);
+                                    return Ok(Vec::new());
+                                }
+                            };
+                            finalize_consumers_for_block(
+                                consumers,
+                                height_nz,
+                                hashes[offset],
+                                prepared,
+                            )?;
+                        }
+                    } else {
+                        let mut segment_reader = segment_readers.pop();
+                        for (offset, (expected_hash, meta)) in std::iter::once(first_hash)
+                            .chain(rest_hashes)
+                            .zip(metas.iter())
+                            .enumerate()
+                        {
+                            let Some(height_nz) = start_height.checked_add(offset) else {
+                                unreachable!("connected block height fits in usize");
+                            };
+                            let height = height_nz.get();
+                            let outcome = if let Some(reader) = segment_reader.as_deref_mut() {
+                                prepare_block_with_reader(
+                                    reader,
+                                    inputs,
+                                    consumers,
+                                    height_nz,
+                                    expected_hash,
+                                    meta,
+                                )
                             } else {
-                                crate::storage::read_block_with_reader(reader, meta)
-                                    .map(|raw_block| (raw_block, None))
-                            }
-                        } else {
-                            let guard = crate::chain::lock_header_store(&store);
-                            if store_snapshot_stale(&guard, reorg_epoch) {
-                                drop(guard);
-                                rollback_consumers(consumers);
-                                return Ok(Vec::new());
-                            }
-                            if inputs.filter {
-                                guard
-                                    .read_block_and_undo_with_meta(meta)
-                                    .map(|(raw_block, raw_undo)| (raw_block, Some(raw_undo)))
-                            } else {
-                                guard
-                                    .read_block_with_meta(meta)
-                                    .map(|raw_block| (raw_block, None))
-                            }
-                        };
-                        let (raw_block, raw_undo) = match read_result {
-                            Ok(data) => data,
-                            Err(crate::storage::ReadBlockError::Io(error)) => {
-                                if error.kind() == std::io::ErrorKind::NotFound {
+                                let read_result = {
                                     let guard = crate::chain::lock_header_store(&store);
                                     if store_snapshot_stale(&guard, reorg_epoch) {
                                         drop(guard);
                                         rollback_consumers(consumers);
                                         return Ok(Vec::new());
                                     }
+                                    if inputs.filter {
+                                        guard.read_block_and_undo_with_meta(meta).map(
+                                            |(raw_block, raw_undo)| (raw_block, Some(raw_undo)),
+                                        )
+                                    } else {
+                                        guard
+                                            .read_block_with_meta(meta)
+                                            .map(|raw_block| (raw_block, None))
+                                    }
+                                };
+                                match read_result {
+                                    Ok((raw_block, raw_undo)) => {
+                                        if let Some(connected) = inputs.scan(
+                                            height_nz,
+                                            expected_hash,
+                                            meta.tx_count,
+                                            &raw_block,
+                                            raw_undo.as_deref(),
+                                        ) {
+                                            prepare_consumers_for_block(consumers, &connected)
+                                        } else {
+                                            Err(BlockPrepareError::Corrupt { height })
+                                        }
+                                    }
+                                    Err(crate::storage::ReadBlockError::Io(error)) => {
+                                        Err(BlockPrepareError::Storage {
+                                            check_stale: error.kind()
+                                                == std::io::ErrorKind::NotFound,
+                                            error,
+                                        })
+                                    }
+                                    Err(crate::storage::ReadBlockError::Corrupt) => {
+                                        Err(BlockPrepareError::Corrupt { height })
+                                    }
                                 }
-                                return Err(IndexError::new(IndexErrorKind::Storage(error)));
-                            }
-                            Err(crate::storage::ReadBlockError::Corrupt) => {
-                                let guard = crate::chain::lock_header_store(&store);
-                                if store_snapshot_stale(&guard, reorg_epoch) {
-                                    drop(guard);
+                            };
+                            let prepared = match outcome {
+                                Ok(prepared) => prepared,
+                                Err(error) => {
+                                    resolve_prepare_error(&store, reorg_epoch, error)?;
                                     rollback_consumers(consumers);
                                     return Ok(Vec::new());
                                 }
-                                return Err(IndexError::new(IndexErrorKind::CorruptBlock {
-                                    height,
-                                }));
-                            }
-                        };
-                        let Some(connected) = inputs.scan(
-                            height_nz,
-                            expected_hash,
-                            meta.tx_count,
-                            &raw_block,
-                            raw_undo.as_deref(),
-                        ) else {
-                            let guard = crate::chain::lock_header_store(&store);
-                            if store_snapshot_stale(&guard, reorg_epoch) {
-                                drop(guard);
-                                rollback_consumers(consumers);
-                                return Ok(Vec::new());
-                            }
-                            return Err(IndexError::new(IndexErrorKind::CorruptBlock { height }));
-                        };
-                        for consumer in consumers.iter_mut() {
-                            consumer.on_connect(&connected)?;
+                            };
+                            finalize_consumers_for_block(
+                                consumers,
+                                height_nz,
+                                expected_hash,
+                                prepared,
+                            )?;
                         }
                     }
                     ConsumerTip {
@@ -1818,9 +2155,36 @@ pub(crate) fn step_consumers_on_inner(
     outcome
 }
 
+#[cfg(test)]
+fn step_consumers_with_workers(
+    chain: &crate::chain::Chain,
+    consumers: &mut [Box<dyn IndexConsumer>],
+    batch_max: usize,
+    worker_count: usize,
+) -> Result<Vec<IndexProgress>, IndexError> {
+    let states: Vec<ConsumerState> = consumers
+        .iter()
+        .map(|consumer| ConsumerState::from_consumer(consumer.as_ref()))
+        .collect();
+    let Some(planned) =
+        chain.with_inner(|inner| prepare_shared_batch_on_inner(inner, &states, batch_max))?
+    else {
+        return Ok(Vec::new());
+    };
+    execute_planned_batch_with_workers(consumers, planned, worker_count)
+}
+
 fn execute_planned_batch(
     consumers: &mut [Box<dyn IndexConsumer>],
     planned: PlannedBatch,
+) -> Result<Vec<IndexProgress>, IndexError> {
+    execute_planned_batch_with_workers(consumers, planned, default_index_worker_count())
+}
+
+fn execute_planned_batch_with_workers(
+    consumers: &mut [Box<dyn IndexConsumer>],
+    planned: PlannedBatch,
+    worker_count: usize,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     assert!(!consumers.is_empty());
     assert!(consumers.len() <= IndexName::COUNT);
@@ -1852,12 +2216,12 @@ fn execute_planned_batch(
         ..
     } = &batch
     else {
-        return execute_shared_batch(&mut active, batch);
+        return execute_shared_batch_with_workers(&mut active, batch, worker_count);
     };
     let store = std::sync::Arc::clone(store);
     let reorg_epoch = *reorg_epoch;
     let tip_height = *committed_height;
-    let commits = execute_shared_batch(&mut active, batch)?;
+    let commits = execute_shared_batch_with_workers(&mut active, batch, worker_count)?;
     for progress in &commits {
         if progress.height == tip_height {
             flush_at_tip(&store, reorg_epoch, progress.name)?;
@@ -2453,19 +2817,31 @@ mod tests {
             Ok(())
         }
 
-        fn on_connect(
-            &mut self,
+        fn prepare_connect(
+            &self,
             block: &super::ConnectedBlock<'_>,
+        ) -> Result<super::PreparedConsumerBlock, super::IndexError> {
+            Ok(super::PreparedConsumerBlock(Box::new(
+                !block.filter().raw_undo.is_empty(),
+            )))
+        }
+
+        fn finalize_connect(
+            &mut self,
+            height: std::num::NonZeroUsize,
+            block_hash: bitcoin_hashes::sha256d::Hash,
+            prepared: super::PreparedConsumerBlock,
         ) -> Result<(), super::IndexError> {
             if self.pending_hashes.is_empty() {
                 self.pending_hashes = self.committed.clone();
             }
-            assert_eq!(block.height.get(), self.pending_hashes.len());
-            self.pending_hashes.push(block.block_hash);
+            assert_eq!(height.get(), self.pending_hashes.len());
+            let undo_non_empty = *prepared.0.downcast::<bool>().unwrap();
+            self.pending_hashes.push(block_hash);
             self.events.push(RecordedEvent::Connect {
-                height: block.height.get(),
-                block_hash: block.block_hash,
-                undo_non_empty: !block.filter().raw_undo.is_empty(),
+                height: height.get(),
+                block_hash,
+                undo_non_empty,
             });
             Ok(())
         }
@@ -7417,6 +7793,409 @@ mod tests {
         });
     }
 
+    struct TempPosixDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempPosixDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("elo-index-test-{label}-{pid}-{seq}"));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempPosixDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let dst_path = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir_all(&entry.path(), &dst_path);
+            } else {
+                std::fs::copy(entry.path(), dst_path).unwrap();
+            }
+        }
+    }
+
+    fn collect_relative_files(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let path = entry.path();
+            if ty.is_dir() {
+                collect_relative_files(root, &path, out);
+            } else {
+                out.push(path.strip_prefix(root).unwrap().to_path_buf());
+            }
+        }
+    }
+
+    fn open_posix_chain(dir: &std::path::Path) -> crate::chain::Chain {
+        let storage = crate::storage::PosixStorage::open(dir).unwrap();
+        crate::chain::Chain::open_with_storage(
+            crate::chainparams::Network::Regtest,
+            Box::new(storage),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap()
+    }
+
+    fn build_populated_chain_blocks(
+        block_count: usize,
+        extra_txs_per_mature_block: usize,
+    ) -> Vec<crate::block::Block> {
+        let network = crate::chainparams::Network::Regtest;
+        let mut prev = network.genesis();
+        let mut blocks = Vec::with_capacity(block_count);
+        let mut mature_coinbases: Vec<(bitcoin_hashes::sha256d::Hash, i64)> = Vec::new();
+        for height in 1..=block_count {
+            let mut rest = Vec::new();
+            if height > 100 && !mature_coinbases.is_empty() {
+                let spend_idx = (height - 101) % mature_coinbases.len();
+                let (mut prev_txid, mut prev_value) = mature_coinbases[spend_idx];
+                let mut prev_vout = 0u32;
+                let tx_count = extra_txs_per_mature_block.max(1);
+                for step in 0..tx_count {
+                    let out_value = prev_value;
+                    let tx = crate::transaction::Transaction::new(
+                        1,
+                        vec![crate::transaction::TxIn {
+                            previous_output: crate::transaction::OutPoint {
+                                txid: prev_txid,
+                                vout: prev_vout,
+                            },
+                            script_sig: Vec::new(),
+                            sequence: u32::MAX,
+                            witness: crate::transaction::Witness::default(),
+                        }],
+                        vec![
+                            crate::transaction::TxOut {
+                                value: out_value,
+                                script_pubkey: vec![
+                                    0x02,
+                                    (height & 0xff) as u8,
+                                    (step & 0xff) as u8,
+                                    0x75,
+                                    0x51,
+                                ],
+                            },
+                            crate::transaction::TxOut {
+                                value: 0,
+                                script_pubkey: vec![
+                                    crate::script::OP_RETURN,
+                                    0x04,
+                                    (height & 0xff) as u8,
+                                    ((height >> 8) & 0xff) as u8,
+                                    (step & 0xff) as u8,
+                                    0xaa,
+                                ],
+                            },
+                        ],
+                        0,
+                    )
+                    .unwrap();
+                    prev_txid = tx.txid();
+                    prev_value = out_value;
+                    prev_vout = 0;
+                    rest.push(tx);
+                }
+                mature_coinbases[spend_idx] = (prev_txid, prev_value);
+            }
+            let cb_value = 5_000_000_000i64 >> (height / 150);
+            let cb = make_coinbase(
+                height,
+                height as u32,
+                vec![crate::transaction::TxOut {
+                    value: cb_value,
+                    script_pubkey: vec![0x51],
+                }],
+            );
+            let cb_txid = cb.txid();
+            let block = mine_block(prev, cb, rest);
+            prev = block.header;
+            blocks.push(block);
+            if height <= 100 {
+                mature_coinbases.push((cb_txid, cb_value));
+            }
+        }
+        blocks
+    }
+
+    fn index_all_consumers_to_tip(chain: &mut crate::chain::Chain, worker_count: usize) {
+        let mut consumers = chain
+            .with_store(|store| super::open_consumers_with_heights(store, ALL_INDEXES).0)
+            .unwrap();
+        loop {
+            let commits = super::step_consumers_with_workers(
+                chain,
+                &mut consumers,
+                super::BATCH_BLOCKS_MAX,
+                worker_count,
+            )
+            .unwrap();
+            if commits.is_empty() {
+                break;
+            }
+        }
+        chain.flush().unwrap();
+    }
+
+    #[test]
+    fn parallel_batch_prep_matches_single_worker_bit_for_bit() {
+        let block_count = super::BATCH_BLOCKS_MAX * 2 + 2;
+        let blocks = build_populated_chain_blocks(block_count, 3);
+
+        let dir_single = TempPosixDir::new("equiv-single");
+        let mut chain_single = open_posix_chain(&dir_single.path);
+        connect_blocks_on_chain(&mut chain_single, 1, &blocks);
+        index_all_consumers_to_tip(&mut chain_single, 1);
+
+        let dir_parallel = TempPosixDir::new("equiv-parallel");
+        let mut chain_parallel = open_posix_chain(&dir_parallel.path);
+        connect_blocks_on_chain(&mut chain_parallel, 1, &blocks);
+        index_all_consumers_to_tip(&mut chain_parallel, 4);
+
+        assert_eq!(chain_single.filter_height(), Some(block_count));
+        assert_eq!(chain_parallel.filter_height(), Some(block_count));
+        assert_eq!(chain_single.txpos_height(), Some(block_count));
+        assert_eq!(chain_parallel.txpos_height(), Some(block_count));
+        assert_eq!(chain_single.txid_height(), Some(block_count));
+        assert_eq!(chain_parallel.txid_height(), Some(block_count));
+
+        for height in 0..=block_count {
+            let filter_single = chain_single.read_block_filter(height).unwrap().unwrap();
+            let filter_parallel = chain_parallel.read_block_filter(height).unwrap().unwrap();
+            assert_eq!(filter_single, filter_parallel);
+        }
+
+        let genesis_txid = crate::chainparams::Network::Regtest.genesis().merkle_root;
+        assert_eq!(
+            chain_single.read_transaction_by_txid(genesis_txid).unwrap(),
+            chain_parallel
+                .read_transaction_by_txid(genesis_txid)
+                .unwrap()
+        );
+        for block in &blocks {
+            for tx in block.transactions.as_ref().unwrap().iter() {
+                let txid = *tx.txid().as_byte_array();
+                let single_tx = chain_single
+                    .read_transaction_by_txid(txid)
+                    .unwrap()
+                    .unwrap();
+                let parallel_tx = chain_parallel
+                    .read_transaction_by_txid(txid)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(single_tx, parallel_tx);
+            }
+        }
+
+        let mut single_files = Vec::new();
+        let mut parallel_files = Vec::new();
+        collect_relative_files(&dir_single.path, &dir_single.path, &mut single_files);
+        collect_relative_files(&dir_parallel.path, &dir_parallel.path, &mut parallel_files);
+        single_files.sort();
+        parallel_files.sort();
+        assert_eq!(single_files, parallel_files);
+        for rel in &single_files {
+            assert_eq!(
+                std::fs::read(dir_single.path.join(rel)).unwrap(),
+                std::fs::read(dir_parallel.path.join(rel)).unwrap(),
+                "stored file {} must match bit for bit",
+                rel.display()
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_batch_prep_reports_lowest_corrupt_height() {
+        let block_count = super::BATCH_BLOCKS_MAX;
+        let blocks = build_populated_chain_blocks(block_count, 1);
+        let dir = TempPosixDir::new("error-order");
+        let mut chain = open_posix_chain(&dir.path);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let low_height = 10usize;
+        let high_height = 40usize;
+        let (low_meta, high_meta) = chain
+            .with_store(|store| {
+                let metas = store
+                    .block_metas_in_range(
+                        std::num::NonZeroUsize::new(1).unwrap(),
+                        std::num::NonZeroUsize::new(block_count).unwrap(),
+                    )
+                    .unwrap();
+                (metas[low_height - 1], metas[high_height - 1])
+            })
+            .unwrap();
+        assert_eq!(low_meta.blk_segment, 0);
+        assert_eq!(high_meta.blk_segment, 0);
+
+        let seg_path = dir.path.join("blocks").join("blk00000.dat");
+        let mut raw_seg = std::fs::read(&seg_path).unwrap();
+        for meta in [low_meta, high_meta] {
+            let offset =
+                usize::try_from(meta.blk_sector).unwrap() * crate::storage::SECTOR_SIZE + 16;
+            raw_seg[offset] ^= 0xff;
+        }
+        std::fs::write(&seg_path, &raw_seg).unwrap();
+
+        for _ in 0..8 {
+            let mut consumers = chain
+                .with_store(|store| super::open_consumers_with_heights(store, ALL_INDEXES).0)
+                .unwrap();
+            let err = super::step_consumers_with_workers(
+                &chain,
+                &mut consumers,
+                super::BATCH_BLOCKS_MAX,
+                4,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                super::IndexErrorKind::CorruptBlock { height: low_height }
+            );
+            assert_eq!(chain.filter_height(), None);
+            assert_eq!(chain.txpos_height(), None);
+            assert_eq!(chain.txid_height(), None);
+        }
+    }
+
+    #[test]
+    fn parallel_batch_prep_rolls_back_cleanly_on_stale_epoch_reorg() {
+        let (mut chain, storage) = open_gated_chain();
+        let blocks = mine_chain_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 16, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+
+        let mut consumers = chain
+            .with_store(|store| super::open_consumers_with_heights(store, ALL_INDEXES).0)
+            .unwrap();
+        let states: Vec<super::ConsumerState> = consumers
+            .iter()
+            .map(|consumer| super::ConsumerState::from_consumer(consumer.as_ref()))
+            .collect();
+        let planned = chain
+            .with_inner(|inner| {
+                super::prepare_shared_batch_on_inner(inner, &states, super::BATCH_BLOCKS_MAX)
+            })
+            .unwrap()
+            .unwrap();
+
+        storage.read_gate.arm();
+        let worker = std::thread::spawn(move || {
+            let outcome = super::execute_planned_batch_with_workers(&mut consumers, planned, 4);
+            (consumers, outcome)
+        });
+
+        storage.read_gate.wait_entered();
+        let fork = mine_chain_blocks(blocks[5].header, 7, 12, 200);
+        let fork_headers: Vec<_> = fork.iter().map(|block| block.header).collect();
+        let reorged = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&fork_headers),
+                crate::fixtures::CLOCK,
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+        assert!(matches!(
+            reorged,
+            Some(crate::chain::Extended::Reorged { fork_height: 6, .. })
+        ));
+        storage.read_gate.release();
+
+        let (consumers, outcome) = worker.join().unwrap();
+        assert_eq!(outcome, Ok(Vec::new()));
+        assert_eq!(chain.filter_height(), None);
+        assert_eq!(chain.txpos_height(), None);
+        assert_eq!(chain.txid_height(), None);
+        for consumer in &consumers {
+            assert_eq!(consumer.committed_tip(), None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_parallel_index_batch_prep_throughput() {
+        let block_count = 512usize;
+        let txs_per_block = 48usize;
+        let blocks = build_populated_chain_blocks(block_count, txs_per_block);
+
+        let parallel_workers = super::default_index_worker_count();
+        assert!(parallel_workers >= 2);
+
+        let dir_base = TempPosixDir::new("bench-base");
+        {
+            let mut chain = open_posix_chain(&dir_base.path);
+            connect_blocks_on_chain(&mut chain, 1, &blocks);
+            chain.flush().unwrap();
+        }
+
+        let run_once = |worker_count: usize, label: &str| -> std::time::Duration {
+            let run_dir = TempPosixDir::new(label);
+            copy_dir_all(&dir_base.path, &run_dir.path);
+            let mut chain = open_posix_chain(&run_dir.path);
+            let start = std::time::Instant::now();
+            index_all_consumers_to_tip(&mut chain, worker_count);
+            let elapsed = start.elapsed();
+            assert_eq!(chain.filter_height(), Some(block_count));
+            assert_eq!(chain.txpos_height(), Some(block_count));
+            assert_eq!(chain.txid_height(), Some(block_count));
+            elapsed
+        };
+
+        let _warmup = run_once(1, "bench-warmup");
+
+        let mut single_runs = Vec::with_capacity(3);
+        let mut parallel_runs = Vec::with_capacity(3);
+        for run in 0..3 {
+            single_runs.push(run_once(1, &format!("bench-single-{run}")));
+            parallel_runs.push(run_once(parallel_workers, &format!("bench-parallel-{run}")));
+        }
+
+        let avg_secs = |runs: &[std::time::Duration]| -> f64 {
+            runs.iter()
+                .map(std::time::Duration::as_secs_f64)
+                .sum::<f64>()
+                / (runs.len() as f64)
+        };
+        let single_avg = avg_secs(&single_runs);
+        let parallel_avg = avg_secs(&parallel_runs);
+        let single_bps = (block_count as f64) / single_avg;
+        let parallel_bps = (block_count as f64) / parallel_avg;
+        let speedup = single_avg / parallel_avg;
+
+        eprintln!(
+            "parallel index batch prep benchmark ({block_count} blocks, {txs_per_block} extra txs/mature block, workers=1 vs {parallel_workers}):"
+        );
+        eprintln!(
+            "  worker_count=1: {single_runs:?} avg={single_avg:.4}s ({single_bps:.1} blocks/s)"
+        );
+        eprintln!(
+            "  worker_count={parallel_workers}: {parallel_runs:?} avg={parallel_avg:.4}s ({parallel_bps:.1} blocks/s)"
+        );
+        eprintln!("  speedup: {speedup:.2}x");
+        assert!(
+            parallel_avg < single_avg,
+            "expected multi-worker ({parallel_avg:.4}s) to beat single-worker ({single_avg:.4}s)"
+        );
+    }
+
     #[test]
     fn unified_raw_scanner_matches_block_decode_across_tx_kinds_and_combinations() {
         use crate::serialize::Encode;
@@ -7596,29 +8375,37 @@ mod tests {
                 .scan(height, block_hash, 4, &raw_block, undo)
                 .unwrap();
 
+            let prepared_positions =
+                <super::TxposBackend as super::IndexBackend>::prepare_block(&connected).unwrap();
             let (positions, next_count) =
-                <super::TxposBackend as super::IndexBackend>::build_block(&connected, 10).unwrap();
+                <super::TxposBackend as super::IndexBackend>::finalize_block(
+                    prepared_positions,
+                    10,
+                );
             assert_eq!(next_count, 14);
             assert_eq!(positions, expected_positions);
 
             assert_eq!(connected.txids.is_some(), inputs.txids);
             if inputs.txids {
                 assert_eq!(connected.txids(), expected_txids.as_slice());
+                let prepared_txids =
+                    <super::TxidBackend as super::IndexBackend>::prepare_block(&connected).unwrap();
                 let (keys, next_count) =
-                    <super::TxidBackend as super::IndexBackend>::build_block(&connected, 10)
-                        .unwrap();
+                    <super::TxidBackend as super::IndexBackend>::finalize_block(prepared_txids, 10);
                 assert_eq!(next_count, 14);
                 assert_eq!(keys, expected_keys);
             }
 
             assert_eq!(connected.filter.is_some(), inputs.filter);
             if inputs.filter {
+                let prepared_filter =
+                    <super::BlockFilterBackend as super::IndexBackend>::prepare_block(&connected)
+                        .unwrap();
                 let (pending, header) =
-                    <super::BlockFilterBackend as super::IndexBackend>::build_block(
-                        &connected,
+                    <super::BlockFilterBackend as super::IndexBackend>::finalize_block(
+                        prepared_filter,
                         crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
-                    )
-                    .unwrap();
+                    );
                 assert_eq!(header, expected_header);
                 assert_eq!(pending.record(), expected_pending.record());
             }
@@ -7771,10 +8558,9 @@ mod tests {
         let connected = all_inputs
             .scan(height, null_hash, 2, &null_raw, Some(&null_undo))
             .unwrap();
-        let Err(err) = <super::BlockFilterBackend as super::IndexBackend>::build_block(
-            &connected,
-            crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
-        ) else {
+        let Err(err) =
+            <super::BlockFilterBackend as super::IndexBackend>::prepare_block(&connected)
+        else {
             panic!("expected CorruptUndo error");
         };
         assert_eq!(
@@ -7929,22 +8715,28 @@ mod tests {
                         Some(&item.raw_undo),
                     )
                     .unwrap();
+                let prepared_txpos =
+                    <super::TxposBackend as super::IndexBackend>::prepare_block(&connected)
+                        .unwrap();
                 let (positions, next_txpos) =
-                    <super::TxposBackend as super::IndexBackend>::build_block(
-                        &connected,
+                    <super::TxposBackend as super::IndexBackend>::finalize_block(
+                        prepared_txpos,
                         txpos_state,
-                    )
-                    .unwrap();
-                let (keys, next_txid) = <super::TxidBackend as super::IndexBackend>::build_block(
-                    &connected, txid_state,
-                )
-                .unwrap();
+                    );
+                let prepared_txid =
+                    <super::TxidBackend as super::IndexBackend>::prepare_block(&connected).unwrap();
+                let (keys, next_txid) = <super::TxidBackend as super::IndexBackend>::finalize_block(
+                    prepared_txid,
+                    txid_state,
+                );
+                let prepared_filter =
+                    <super::BlockFilterBackend as super::IndexBackend>::prepare_block(&connected)
+                        .unwrap();
                 let (_pending_filter, next_filter) =
-                    <super::BlockFilterBackend as super::IndexBackend>::build_block(
-                        &connected,
+                    <super::BlockFilterBackend as super::IndexBackend>::finalize_block(
+                        prepared_filter,
                         filter_state,
-                    )
-                    .unwrap();
+                    );
                 txpos_state = next_txpos;
                 txid_state = next_txid;
                 filter_state = next_filter;
