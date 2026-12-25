@@ -42,6 +42,7 @@ assets=(
   "/styles.css|styles.css|text/css|$revalidated"
   "/app.js|app.js|application/javascript|$revalidated"
   "/favicon.svg|favicon.svg|image/svg+xml|$revalidated"
+  "/share.jpg|share.jpg|image/jpeg|$revalidated"
 )
 for font in archivo martian-mono; do
   assets+=("/fonts/$font.woff2|fonts/$font.woff2|font/woff2|$kept")
@@ -78,6 +79,8 @@ grep --fixed-strings --quiet 'href="styles.css"' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'href="fonts/archivo.woff2"' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'url("fonts/martian-mono.woff2")' "$temp_dir/styles.css"
 grep --fixed-strings --quiet 'src="app.js"' "$temp_dir/index.html"
+grep --fixed-strings --quiet '<meta property="og:image" content="https://elo.lorenzo.sh/share.jpg">' "$temp_dir/index.html"
+grep --fixed-strings --quiet '<meta name="twitter:image" content="https://elo.lorenzo.sh/share.jpg">' "$temp_dir/index.html"
 missing_status="$(curl --silent --show-error --noproxy '*' --max-time "$request_timeout_s" \
   --output /dev/null --write-out '%{http_code}' "http://$endpoint/does-not-exist")"
 test "$missing_status" = 404

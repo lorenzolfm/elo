@@ -172,6 +172,23 @@ pub(crate) struct BlockPointer {
     pub(crate) checksum: [u8; DIGEST_SIZE],
 }
 
+impl BlockPointer {
+    fn to_bytes(self) -> [u8; BLOCK_POINTER_SIZE] {
+        let mut bytes = [0; BLOCK_POINTER_SIZE];
+        bytes[..8].copy_from_slice(&self.address.get().to_le_bytes());
+        bytes[8..].copy_from_slice(&self.checksum);
+        bytes
+    }
+
+    fn from_bytes(bytes: &[u8; BLOCK_POINTER_SIZE]) -> Option<BlockPointer> {
+        let address = BlockAddress::new(u64::from_le_bytes(read_array(&bytes[..8])))?;
+        Some(BlockPointer {
+            address,
+            checksum: read_array(&bytes[8..]),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockHeader {
     pub(crate) kind: BlockKind,
@@ -851,10 +868,7 @@ impl FreeSet {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GridSuperblock {
     sequence: u64,
-    block_count_max: u64,
-    allocated_count: u64,
-    user_root: Option<BlockPointer>,
-    free_set_pointers: Vec<BlockPointer>,
+    checkpoint: GridCheckpoint,
 }
 
 #[cfg(any(test, fuzzing))]
@@ -871,48 +885,24 @@ fn encode_grid_superblock(copy_index: u32, superblock: &GridSuperblock) -> crate
         (copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT,
         superblock_slot_for_sequence(superblock.sequence)
     );
-    assert!(superblock.block_count_max >= GRID_BLOCKS_MIN);
-    assert!(superblock.block_count_max <= GRID_BLOCKS_MAX);
-    let expected_chunks = free_set_chunk_count(superblock.block_count_max);
-    let expected_chunks_u32 = u32::try_from(expected_chunks).expect("chunk count fits u32");
-    assert_eq!(superblock.free_set_pointers.len(), expected_chunks);
-    assert!(
-        superblock.allocated_count
-            >= (expected_chunks as u64) + u64::from(superblock.user_root.is_some())
-    );
-    assert!(superblock.allocated_count <= superblock.block_count_max - (expected_chunks as u64));
+    let checkpoint = &superblock.checkpoint;
+    let free_set_count =
+        u32::try_from(checkpoint.free_set_pointers.len()).expect("free set pointers fit in u32");
 
     let mut sector = crate::storage::Sector::ZERO;
     let bytes = sector.as_bytes_mut();
     bytes[0..4].copy_from_slice(&GRID_SUPERBLOCK_MAGIC);
     bytes[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
     bytes[8..12].copy_from_slice(&copy_index.to_le_bytes());
-    bytes[12..16].copy_from_slice(&expected_chunks_u32.to_le_bytes());
+    bytes[12..16].copy_from_slice(&free_set_count.to_le_bytes());
     bytes[16..24].copy_from_slice(&superblock.sequence.to_le_bytes());
-    bytes[24..32].copy_from_slice(&superblock.block_count_max.to_le_bytes());
-    bytes[32..40].copy_from_slice(&superblock.allocated_count.to_le_bytes());
-    if let Some(root) = superblock.user_root {
-        assert!(root.address.get() <= superblock.block_count_max);
-        assert!(
-            !superblock
-                .free_set_pointers
-                .iter()
-                .any(|pointer| pointer.address == root.address)
-        );
-        bytes[40..48].copy_from_slice(&root.address.get().to_le_bytes());
-        bytes[48..80].copy_from_slice(&root.checksum);
-    }
-    for (index, pointer) in superblock.free_set_pointers.iter().enumerate() {
-        assert!(pointer.address.get() <= superblock.block_count_max);
-        assert!(
-            !superblock.free_set_pointers[..index]
-                .iter()
-                .any(|existing| existing.address == pointer.address)
-        );
-        let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        bytes[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-        bytes[offset + 8..offset + BLOCK_POINTER_SIZE].copy_from_slice(&pointer.checksum);
-    }
+    bytes[24..32].copy_from_slice(&checkpoint.block_count_max.to_le_bytes());
+    bytes[32..40].copy_from_slice(&checkpoint.allocated_count.to_le_bytes());
+    let (header, free_set_out) = bytes[..SUPERBLOCK_BODY_SIZE].split_at_mut(SUPERBLOCK_FIXED_SIZE);
+    let user_root_out = header[40..80]
+        .as_mut_array()
+        .expect("the user root field holds one block pointer");
+    checkpoint.encode_pointers(user_root_out, free_set_out);
     let checksum = sha256_bytes(&bytes[..SUPERBLOCK_BODY_SIZE]);
     bytes[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&checksum);
     sector
@@ -940,79 +930,24 @@ fn decode_grid_superblock(
     if copy_index != expected_copy_index {
         return None;
     }
-    let free_set_block_count = u32::from_le_bytes(read_array(&bytes[12..16])) as usize;
     let sequence = u64::from_le_bytes(read_array(&bytes[16..24]));
-    let block_count_max = u64::from_le_bytes(read_array(&bytes[24..32]));
-    let allocated_count = u64::from_le_bytes(read_array(&bytes[32..40]));
-    if sequence == 0 || !(GRID_BLOCKS_MIN..=GRID_BLOCKS_MAX).contains(&block_count_max) {
-        return None;
-    }
-    if (expected_copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT
-        != superblock_slot_for_sequence(sequence)
+    if sequence == 0
+        || (expected_copy_index as usize) / SUPERBLOCK_MIRRORS_COUNT
+            != superblock_slot_for_sequence(sequence)
     {
         return None;
     }
-    let expected_chunks = free_set_chunk_count(block_count_max);
-    if free_set_block_count != expected_chunks {
-        return None;
-    }
-    let raw_root_address = u64::from_le_bytes(read_array(&bytes[40..48]));
-    let root_checksum = read_array::<DIGEST_SIZE>(&bytes[48..80]);
-    let user_root = if raw_root_address == 0 {
-        if root_checksum != [0; DIGEST_SIZE] {
-            return None;
-        }
-        None
-    } else {
-        let address = BlockAddress::new(raw_root_address)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        Some(BlockPointer {
-            address,
-            checksum: root_checksum,
-        })
+    let raw = RawGridCheckpoint {
+        block_count_max: u64::from_le_bytes(read_array(&bytes[24..32])),
+        allocated_count: u64::from_le_bytes(read_array(&bytes[32..40])),
+        free_set_count: u32::from_le_bytes(read_array(&bytes[12..16])),
+        user_root: read_array(&bytes[40..80]),
+        free_set_pointers: &bytes[SUPERBLOCK_FIXED_SIZE..SUPERBLOCK_BODY_SIZE],
     };
-    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
-    let max_allocated = block_count_max - (expected_chunks as u64);
-    if allocated_count < min_allocated || allocated_count > max_allocated {
-        return None;
-    }
-    let mut free_set_pointers = Vec::with_capacity(expected_chunks);
-    for index in 0..expected_chunks {
-        let offset = SUPERBLOCK_FIXED_SIZE + index * BLOCK_POINTER_SIZE;
-        let raw_address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
-        let checksum = read_array::<DIGEST_SIZE>(&bytes[offset + 8..offset + BLOCK_POINTER_SIZE]);
-        let address = BlockAddress::new(raw_address)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        if let Some(root) = user_root
-            && root.address == address
-        {
-            return None;
-        }
-        if free_set_pointers
-            .iter()
-            .any(|existing: &BlockPointer| existing.address == address)
-        {
-            return None;
-        }
-        free_set_pointers.push(BlockPointer { address, checksum });
-    }
-    let unused_start = SUPERBLOCK_FIXED_SIZE + expected_chunks * BLOCK_POINTER_SIZE;
-    if !bytes[unused_start..SUPERBLOCK_BODY_SIZE]
-        .iter()
-        .all(|&byte| byte == 0)
-    {
-        return None;
-    }
+    let checkpoint = GridCheckpoint::decode(raw, GRID_BLOCKS_MAX)?;
     Some(GridSuperblock {
         sequence,
-        block_count_max,
-        allocated_count,
-        user_root,
-        free_set_pointers,
+        checkpoint,
     })
 }
 
@@ -1430,12 +1365,13 @@ impl<S: crate::storage::Storage> Grid<S> {
                         return Err(GridError::Corrupt(GridCorruptReason::Superblock));
                     }
                 }
-                if active.block_count_max != block_count_max {
+                if active.checkpoint.block_count_max != block_count_max {
                     return Err(GridError::Corrupt(GridCorruptReason::CapacityMismatch));
                 }
 
-                let mut chunk_payloads = Vec::with_capacity(active.free_set_pointers.len());
-                for &pointer in &active.free_set_pointers {
+                let mut chunk_payloads =
+                    Vec::with_capacity(active.checkpoint.free_set_pointers.len());
+                for &pointer in &active.checkpoint.free_set_pointers {
                     let sectors =
                         read_block_sectors(&storage, file, block_count_max, pointer.address)?;
                     let header =
@@ -1446,18 +1382,18 @@ impl<S: crate::storage::Storage> Grid<S> {
                 }
                 let chunk_refs: Vec<&[u8]> = chunk_payloads.iter().map(Vec::as_slice).collect();
                 let free_set = FreeSet::decode_checkpoint(
-                    active.block_count_max,
-                    active.allocated_count,
+                    active.checkpoint.block_count_max,
+                    active.checkpoint.allocated_count,
                     &chunk_refs,
                 )
                 .map_err(GridError::Corrupt)?;
 
-                for &pointer in &active.free_set_pointers {
+                for &pointer in &active.checkpoint.free_set_pointers {
                     if !free_set.is_allocated(pointer.address) {
                         return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
                     }
                 }
-                if let Some(root) = active.user_root
+                if let Some(root) = active.checkpoint.user_root
                     && !free_set.is_allocated(root.address)
                 {
                     return Err(GridError::Corrupt(GridCorruptReason::FreeSet));
@@ -1481,9 +1417,9 @@ impl<S: crate::storage::Storage> Grid<S> {
                     block_count_max,
                     state: GridState::Ready(GridInner {
                         sequence: active.sequence,
-                        user_root: active.user_root,
+                        user_root: active.checkpoint.user_root,
                         free_set,
-                        free_set_pointers: active.free_set_pointers,
+                        free_set_pointers: active.checkpoint.free_set_pointers,
                     }),
                 })
             }
@@ -1505,10 +1441,12 @@ impl<S: crate::storage::Storage> Grid<S> {
 
                 let initial_superblock = GridSuperblock {
                     sequence: 1,
-                    block_count_max,
-                    allocated_count: prepared.next_allocated_count,
-                    user_root: None,
-                    free_set_pointers: free_set_pointers.clone(),
+                    checkpoint: GridCheckpoint {
+                        block_count_max,
+                        allocated_count: prepared.next_allocated_count,
+                        user_root: None,
+                        free_set_pointers: free_set_pointers.clone(),
+                    },
                 };
                 write_grid_superblock_slot(&mut storage, file, &initial_superblock)?;
                 free_set.apply_checkpoint(prepared);
@@ -1708,10 +1646,12 @@ impl<S: crate::storage::Storage> Grid<S> {
 
         let next_superblock = GridSuperblock {
             sequence: next_sequence,
-            block_count_max: self.block_count_max,
-            allocated_count: prepared.next_allocated_count,
-            user_root,
-            free_set_pointers: new_free_set_pointers.clone(),
+            checkpoint: GridCheckpoint {
+                block_count_max: self.block_count_max,
+                allocated_count: prepared.next_allocated_count,
+                user_root,
+                free_set_pointers: new_free_set_pointers.clone(),
+            },
         };
         match write_grid_superblock_slot(&mut self.storage, self.file, &next_superblock) {
             Ok(()) => {
@@ -1858,6 +1798,116 @@ pub(crate) struct GridCheckpoint {
     pub(crate) allocated_count: u64,
     pub(crate) user_root: Option<BlockPointer>,
     pub(crate) free_set_pointers: Vec<BlockPointer>,
+}
+
+pub(crate) struct RawGridCheckpoint<'a> {
+    pub(crate) block_count_max: u64,
+    pub(crate) allocated_count: u64,
+    pub(crate) free_set_count: u32,
+    pub(crate) user_root: [u8; BLOCK_POINTER_SIZE],
+    pub(crate) free_set_pointers: &'a [u8],
+}
+
+impl GridCheckpoint {
+    pub(crate) fn encode_pointers(
+        &self,
+        user_root_out: &mut [u8; BLOCK_POINTER_SIZE],
+        free_set_out: &mut [u8],
+    ) {
+        assert!(self.block_count_max >= GRID_BLOCKS_MIN);
+        assert!(self.block_count_max <= GRID_BLOCKS_MAX);
+        let expected_chunks = free_set_chunk_count(self.block_count_max);
+        assert_eq!(self.free_set_pointers.len(), expected_chunks);
+        assert!(
+            self.allocated_count >= (expected_chunks as u64) + u64::from(self.user_root.is_some())
+        );
+        assert!(self.allocated_count <= self.block_count_max - (expected_chunks as u64));
+        if let Some(root) = self.user_root {
+            assert!(root.address.get() <= self.block_count_max);
+            assert!(
+                !self
+                    .free_set_pointers
+                    .iter()
+                    .any(|pointer| pointer.address == root.address)
+            );
+        }
+        *user_root_out = self
+            .user_root
+            .map_or([0; BLOCK_POINTER_SIZE], BlockPointer::to_bytes);
+
+        let (used, unused) = free_set_out.split_at_mut(expected_chunks * BLOCK_POINTER_SIZE);
+        let (slots, _) = used.as_chunks_mut::<BLOCK_POINTER_SIZE>();
+        for (index, (pointer, slot)) in self.free_set_pointers.iter().zip(slots).enumerate() {
+            assert!(pointer.address.get() <= self.block_count_max);
+            assert!(
+                !self.free_set_pointers[..index]
+                    .iter()
+                    .any(|existing| existing.address == pointer.address)
+            );
+            *slot = pointer.to_bytes();
+        }
+        unused.fill(0);
+    }
+
+    pub(crate) fn decode(
+        raw: RawGridCheckpoint<'_>,
+        block_count_max_limit: u64,
+    ) -> Option<GridCheckpoint> {
+        assert!(block_count_max_limit >= GRID_BLOCKS_MIN);
+        assert!(block_count_max_limit <= GRID_BLOCKS_MAX);
+        let (slots, _) = raw.free_set_pointers.as_chunks::<BLOCK_POINTER_SIZE>();
+        assert!(free_set_chunk_count(block_count_max_limit) <= slots.len());
+
+        let block_count_max = raw.block_count_max;
+        if !(GRID_BLOCKS_MIN..=block_count_max_limit).contains(&block_count_max) {
+            return None;
+        }
+        let expected_chunks = free_set_chunk_count(block_count_max);
+        if raw.free_set_count as usize != expected_chunks {
+            return None;
+        }
+        let user_root = if raw.user_root == [0; BLOCK_POINTER_SIZE] {
+            None
+        } else {
+            let root = BlockPointer::from_bytes(&raw.user_root)?;
+            if root.address.get() > block_count_max {
+                return None;
+            }
+            Some(root)
+        };
+        let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
+        let max_allocated = block_count_max - (expected_chunks as u64);
+        if raw.allocated_count < min_allocated || raw.allocated_count > max_allocated {
+            return None;
+        }
+        let mut free_set_pointers: Vec<BlockPointer> = Vec::with_capacity(expected_chunks);
+        for slot in &slots[..expected_chunks] {
+            let pointer = BlockPointer::from_bytes(slot)?;
+            if pointer.address.get() > block_count_max {
+                return None;
+            }
+            if user_root.is_some_and(|root| root.address == pointer.address) {
+                return None;
+            }
+            if free_set_pointers
+                .iter()
+                .any(|existing| existing.address == pointer.address)
+            {
+                return None;
+            }
+            free_set_pointers.push(pointer);
+        }
+        let unused = &raw.free_set_pointers[expected_chunks * BLOCK_POINTER_SIZE..];
+        if !unused.iter().all(|&byte| byte == 0) {
+            return None;
+        }
+        Some(GridCheckpoint {
+            block_count_max,
+            allocated_count: raw.allocated_count,
+            user_root,
+            free_set_pointers,
+        })
+    }
 }
 
 #[must_use]
@@ -4531,16 +4581,18 @@ mod tests {
     fn grid_superblock_decode_rejects_every_malformed_field() {
         let valid_sb = super::GridSuperblock {
             sequence: 5,
-            block_count_max: 64,
-            allocated_count: 3,
-            user_root: Some(super::BlockPointer {
-                address: addr(2),
-                checksum: [0xAB; 32],
-            }),
-            free_set_pointers: vec![super::BlockPointer {
-                address: addr(1),
-                checksum: [0xCD; 32],
-            }],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: 64,
+                allocated_count: 3,
+                user_root: Some(super::BlockPointer {
+                    address: addr(2),
+                    checksum: [0xAB; 32],
+                }),
+                free_set_pointers: vec![super::BlockPointer {
+                    address: addr(1),
+                    checksum: [0xCD; 32],
+                }],
+            },
         };
         let valid_sector = super::encode_grid_superblock(2, &valid_sb);
         assert_eq!(
@@ -4624,8 +4676,8 @@ mod tests {
         valid_null_root.as_bytes_mut()[32..40].copy_from_slice(&1u64.to_le_bytes());
         resign_superblock(&mut valid_null_root);
         let decoded_null = super::decode_grid_superblock(2, &valid_null_root).unwrap();
-        assert_eq!(decoded_null.user_root, None);
-        assert_eq!(decoded_null.allocated_count, 1);
+        assert_eq!(decoded_null.checkpoint.user_root, None);
+        assert_eq!(decoded_null.checkpoint.allocated_count, 1);
 
         let mut bad_null_root_zero_alloc = valid_null_root;
         bad_null_root_zero_alloc.as_bytes_mut()[32..40].copy_from_slice(&0u64.to_le_bytes());
@@ -4661,16 +4713,18 @@ mod tests {
 
         let max_headroom_sb = super::GridSuperblock {
             sequence: 6,
-            block_count_max: 64,
-            allocated_count: 63,
-            user_root: Some(super::BlockPointer {
-                address: addr(64),
-                checksum: [0xEF; 32],
-            }),
-            free_set_pointers: vec![super::BlockPointer {
-                address: addr(63),
-                checksum: [0x12; 32],
-            }],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: 64,
+                allocated_count: 63,
+                user_root: Some(super::BlockPointer {
+                    address: addr(64),
+                    checksum: [0xEF; 32],
+                }),
+                free_set_pointers: vec![super::BlockPointer {
+                    address: addr(63),
+                    checksum: [0x12; 32],
+                }],
+            },
         };
         let max_headroom_sector = super::encode_grid_superblock(1, &max_headroom_sb);
         assert_eq!(
@@ -4680,16 +4734,18 @@ mod tests {
 
         let max_fs_addr_sb = super::GridSuperblock {
             sequence: 6,
-            block_count_max: 64,
-            allocated_count: 63,
-            user_root: Some(super::BlockPointer {
-                address: addr(63),
-                checksum: [0xEF; 32],
-            }),
-            free_set_pointers: vec![super::BlockPointer {
-                address: addr(64),
-                checksum: [0x12; 32],
-            }],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: 64,
+                allocated_count: 63,
+                user_root: Some(super::BlockPointer {
+                    address: addr(63),
+                    checksum: [0xEF; 32],
+                }),
+                free_set_pointers: vec![super::BlockPointer {
+                    address: addr(64),
+                    checksum: [0x12; 32],
+                }],
+            },
         };
         let max_fs_addr_sector = super::encode_grid_superblock(1, &max_fs_addr_sb);
         assert_eq!(
@@ -4699,19 +4755,21 @@ mod tests {
 
         let multi_sb = super::GridSuperblock {
             sequence: 2,
-            block_count_max: super::FREE_SET_CHUNK_BITS_MAX + 1,
-            allocated_count: 2,
-            user_root: None,
-            free_set_pointers: vec![
-                super::BlockPointer {
-                    address: addr(1),
-                    checksum: [0x11; 32],
-                },
-                super::BlockPointer {
-                    address: addr(2),
-                    checksum: [0x22; 32],
-                },
-            ],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: super::FREE_SET_CHUNK_BITS_MAX + 1,
+                allocated_count: 2,
+                user_root: None,
+                free_set_pointers: vec![
+                    super::BlockPointer {
+                        address: addr(1),
+                        checksum: [0x11; 32],
+                    },
+                    super::BlockPointer {
+                        address: addr(2),
+                        checksum: [0x22; 32],
+                    },
+                ],
+            },
         };
         let encoded_multi = super::encode_grid_superblock(0, &multi_sb);
         let second_offset = super::SUPERBLOCK_FIXED_SIZE + super::BLOCK_POINTER_SIZE;
@@ -4872,10 +4930,12 @@ mod tests {
         );
         let forged_sb = super::GridSuperblock {
             sequence: 10,
-            block_count_max: capacity,
-            allocated_count: 1,
-            user_root: None,
-            free_set_pointers: vec![forged_ptr],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: capacity,
+                allocated_count: 1,
+                user_root: None,
+                free_set_pointers: vec![forged_ptr],
+            },
         };
         let sb_sector = super::encode_grid_superblock(0, &forged_sb);
         disk_bad_fs.write_raw_durable(file, 0, sb_sector.as_bytes());
@@ -4912,13 +4972,15 @@ mod tests {
         );
         let sb_bad_root = super::GridSuperblock {
             sequence: 11,
-            block_count_max: capacity,
-            allocated_count: 2,
-            user_root: Some(super::BlockPointer {
-                address: unalloc_root_addr,
-                checksum: [0x99; 32],
-            }),
-            free_set_pointers: vec![fs_ptr],
+            checkpoint: super::GridCheckpoint {
+                block_count_max: capacity,
+                allocated_count: 2,
+                user_root: Some(super::BlockPointer {
+                    address: unalloc_root_addr,
+                    checksum: [0x99; 32],
+                }),
+                free_set_pointers: vec![fs_ptr],
+            },
         };
         let sb_sector = super::encode_grid_superblock(2, &sb_bad_root);
         disk_bad_root.write_raw_durable(
@@ -4949,10 +5011,12 @@ mod tests {
         let divergent_disk = grid.storage().reboot();
         let forged_mirror1 = super::GridSuperblock {
             sequence: 2,
-            block_count_max: capacity,
-            allocated_count: grid.free_set().committed_count(),
-            user_root: Some(p2),
-            free_set_pointers: grid.free_set_pointers().to_vec(),
+            checkpoint: super::GridCheckpoint {
+                block_count_max: capacity,
+                allocated_count: grid.free_set().committed_count(),
+                user_root: Some(p2),
+                free_set_pointers: grid.free_set_pointers().to_vec(),
+            },
         };
         let mirror1_sector = super::encode_grid_superblock(1, &forged_mirror1);
         divergent_disk.write_raw_durable(

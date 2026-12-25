@@ -143,6 +143,13 @@ pub enum Event<'a> {
         peer: crate::net::RemoteAddrRef<'a>,
         tip: &'a crate::chain::Tip,
     },
+    Reorg {
+        peer: Option<crate::net::RemoteAddrRef<'a>>,
+        fork_height: usize,
+        old_tip: &'a crate::chain::Tip,
+        new_tip: &'a crate::chain::Tip,
+        disconnected: usize,
+    },
     Block {
         peer: Option<crate::net::RemoteAddrRef<'a>>,
         block: &'a crate::utxo::ConnectedBlock,
@@ -252,6 +259,7 @@ impl Event<'_> {
             Event::V2Fallback { .. } => "v2_fallback",
             Event::Sync { .. } => "sync",
             Event::Tip { .. } => "tip",
+            Event::Reorg { .. } => "reorg",
             Event::Block { .. } => "block",
             Event::Stall { .. } => "stall",
             Event::StaleTip { .. } => "stale_tip",
@@ -290,6 +298,7 @@ impl Event<'_> {
             | Event::Stopping { .. } => Level::Info,
             Event::Bootstrap(_)
             | Event::V2Fallback { .. }
+            | Event::Reorg { .. }
             | Event::Stall { .. }
             | Event::StaleTip { .. }
             | Event::RpcExposed { .. }
@@ -423,6 +432,23 @@ impl Event<'_> {
                 line.field("height", tip.height());
                 line.field("hash", tip.hash_display());
                 line.field("work", tip.work());
+            }
+            Event::Reorg {
+                peer,
+                fork_height,
+                old_tip,
+                new_tip,
+                disconnected,
+            } => {
+                if let Some(peer) = peer {
+                    line.field("peer", peer);
+                }
+                line.field("fork_height", fork_height);
+                line.field("old_height", old_tip.height());
+                line.field("new_height", new_tip.height());
+                line.field("disconnected", disconnected);
+                line.field("old_hash", old_tip.hash_display());
+                line.field("new_hash", new_tip.hash_display());
             }
             Event::Block { peer, block } => {
                 if let Some(peer) = peer {
@@ -836,6 +862,14 @@ mod tests {
             "level=info event=block peer=127.0.0.1:18444 height=1 hash={} transactions=1",
             block.hash_display()
         );
+        let new_tip = chain.tip();
+        let reorg_expected = format!(
+            "level=warn event=reorg peer=127.0.0.1:18444 fork_height=7 old_height=0 new_height=1 \
+             disconnected=2 \
+             old_hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 \
+             new_hash={}",
+            new_tip.hash_display()
+        );
         let embedded_asmap = crate::asmap::Asmap::embedded().unwrap();
         let file_asmap = crate::asmap::Asmap::from_bytes(crate::fixtures::hex(concat!(
             "fb03ec0fb03fc0fe00fb03ec0fb03fc0fe00fb03ec0fb0fffffeff",
@@ -985,6 +1019,16 @@ mod tests {
                 "level=info event=tip peer=127.0.0.1:18444 height=0 \
                  hash=0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206 \
                  work=0000000000000000000000000000000000000000000000000000000000000002",
+            ),
+            (
+                super::Event::Reorg {
+                    peer: Some(PEER.into()),
+                    fork_height: 7,
+                    old_tip: &tip,
+                    new_tip: &new_tip,
+                    disconnected: 2,
+                },
+                reorg_expected.as_str(),
             ),
             (
                 super::Event::Block {
