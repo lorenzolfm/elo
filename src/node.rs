@@ -3345,18 +3345,16 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             return Ok(());
         }
         let (payload, reply) = submission.into_parts();
+        let clock = crate::net::clock();
         let submitted = match payload {
-            crate::submission::SubmissionPayload::Block(raw) => self
-                .chain
-                .submit_block(raw, crate::net::clock())
-                .await
-                .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?,
-            crate::submission::SubmissionPayload::Branch(blocks) => self
-                .chain
-                .submit_branch(blocks, crate::net::clock())
-                .await
-                .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?,
-        };
+            crate::submission::SubmissionPayload::Block(raw) => {
+                self.chain.submit_block(raw, clock).await
+            }
+            crate::submission::SubmissionPayload::Branch(branch) => {
+                self.chain.submit_branch(branch, clock).await
+            }
+        }
+        .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?;
         match submitted {
             Ok(accepted) => {
                 reply.send(Ok(()));
@@ -10546,7 +10544,9 @@ mod tests {
             let peer_block = crate::mining::Template::new(base0, vec![0x51], Vec::new())
                 .mine(crate::transaction::Amount::ZERO, &mut tries)
                 .unwrap();
-            let peer_raw = crate::mining::encode_block(&peer_block);
+            let peer_payload = crate::submission::SubmissionPayload::Block(
+                crate::mining::encode_block(&peer_block),
+            );
             let mut stale_base = base0;
             let mut stale_branch = Vec::with_capacity(3);
             for _ in 0..3 {
@@ -10560,7 +10560,7 @@ mod tests {
 
             let submit_peer = {
                 let submitter = submitter.clone();
-                tokio::spawn(async move { submitter.submit(peer_raw).await })
+                tokio::spawn(async move { submitter.submit(peer_payload).await })
             };
             let submission = std::future::poll_fn(|context| submissions.poll_next(context))
                 .await
@@ -10572,9 +10572,12 @@ mod tests {
             assert_eq!(node.connected_height(), 1);
             let tip_after_peer = chain.handle.snapshot().best_block_hash();
 
+            let stale_payload = crate::submission::SubmissionPayload::Branch(
+                crate::submission::RawBranch::new(stale_branch).unwrap(),
+            );
             let submit_stale = {
                 let submitter = submitter.clone();
-                tokio::spawn(async move { submitter.submit_branch(stale_branch).await })
+                tokio::spawn(async move { submitter.submit(stale_payload).await })
             };
             let submission = std::future::poll_fn(|context| submissions.poll_next(context))
                 .await
@@ -10602,8 +10605,10 @@ mod tests {
                 fresh_branch.push(crate::mining::encode_block(&block));
             }
 
-            let submit_fresh =
-                tokio::spawn(async move { submitter.submit_branch(fresh_branch).await });
+            let fresh_payload = crate::submission::SubmissionPayload::Branch(
+                crate::submission::RawBranch::new(fresh_branch).unwrap(),
+            );
+            let submit_fresh = tokio::spawn(async move { submitter.submit(fresh_payload).await });
             let submission = std::future::poll_fn(|context| submissions.poll_next(context))
                 .await
                 .unwrap();

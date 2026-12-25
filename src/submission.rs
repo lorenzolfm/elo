@@ -141,9 +141,23 @@ impl ReplySender {
 }
 
 #[derive(Debug)]
+pub(crate) struct RawBranch(Vec<Vec<u8>>);
+
+impl RawBranch {
+    pub(crate) fn new(blocks: Vec<Vec<u8>>) -> Option<RawBranch> {
+        assert!(blocks.len() <= BRANCH_BLOCKS_MAX);
+        (!blocks.is_empty()).then_some(RawBranch(blocks))
+    }
+
+    fn first(&self) -> &[u8] {
+        self.0.first().expect("a branch has a block")
+    }
+}
+
+#[derive(Debug)]
 pub(crate) enum SubmissionPayload {
     Block(Vec<u8>),
-    Branch(Vec<Vec<u8>>),
+    Branch(RawBranch),
 }
 
 #[derive(Debug)]
@@ -174,22 +188,10 @@ pub fn channel() -> (BlockSubmitter, BlockSubmissions) {
 }
 
 impl BlockSubmitter {
-    pub(crate) async fn submit(&self, block: Vec<u8>) -> Option<SubmitReply> {
+    pub(crate) async fn submit(&self, payload: SubmissionPayload) -> Option<SubmitReply> {
         let (reply, result) = tokio::sync::oneshot::channel();
         let submission = BlockSubmission {
-            payload: SubmissionPayload::Block(block),
-            reply: ReplySender(reply),
-        };
-        self.0.send(submission).await.ok()?;
-        result.await.ok()
-    }
-
-    pub(crate) async fn submit_branch(&self, blocks: Vec<Vec<u8>>) -> Option<SubmitReply> {
-        assert!(!blocks.is_empty());
-        assert!(blocks.len() <= BRANCH_BLOCKS_MAX);
-        let (reply, result) = tokio::sync::oneshot::channel();
-        let submission = BlockSubmission {
-            payload: SubmissionPayload::Branch(blocks),
+            payload,
             reply: ReplySender(reply),
         };
         self.0.send(submission).await.ok()?;
@@ -321,6 +323,28 @@ fn connect(
     Ok(connected)
 }
 
+fn commit_and_connect(
+    chain: &mut crate::chain::ChainInner,
+    fork_height: usize,
+    headers: Vec<crate::block::BlockHeader>,
+    blocks: &[&crate::block::CheckedBlock],
+) -> Result<Accepted, SubmitError> {
+    assert_eq!(headers.len(), blocks.len());
+    let tip_height = chain.snapshot().tip().height();
+    chain
+        .commit_branch(fork_height, headers)
+        .map_err(|error| match error {
+            crate::chain::ExtendError::Storage(error) => SubmitError::Storage(error),
+            error => unreachable!("a checked branch does not extend the chain: {error:?}"),
+        })?;
+    let connected = connect(chain, blocks)?;
+    assert_eq!(chain.connected_height(), fork_height + blocks.len());
+    Ok(Accepted {
+        fork_height: (fork_height < tip_height).then_some(fork_height),
+        connected,
+    })
+}
+
 fn submit_known(
     chain: &mut crate::chain::ChainInner,
     pool: &mut BlockPool,
@@ -388,7 +412,6 @@ pub(crate) fn submit(
     let header = decode_header(raw);
     let hash = header.hash();
     let connected_height = chain.connected_height();
-    let tip_height = chain.snapshot().tip().height();
     if !chain.is_work_min_reached() {
         return Err(Reject::Inconclusive.into());
     }
@@ -436,61 +459,39 @@ pub(crate) fn submit(
         }
     }
 
-    chain
-        .commit_branch(fork_height, headers)
-        .map_err(|error| match error {
-            crate::chain::ExtendError::Storage(error) => SubmitError::Storage(error),
-            error => unreachable!("a checked branch does not extend the chain: {error:?}"),
-        })?;
-    let connected = connect(chain, &blocks)?;
-    assert_eq!(chain.connected_height(), fork_height + blocks.len());
-    Ok(Accepted {
-        fork_height: (fork_height < tip_height).then_some(fork_height),
-        connected,
-    })
+    commit_and_connect(chain, fork_height, headers, &blocks)
 }
 
 pub(crate) fn submit_branch(
     chain: &mut crate::chain::ChainInner,
-    raw_blocks: &[Vec<u8>],
+    pool: &mut BlockPool,
+    branch: &RawBranch,
     clock: u64,
 ) -> Result<Accepted, SubmitError> {
     assert_eq!(chain.network(), crate::chainparams::Network::Regtest);
-    assert!(!raw_blocks.is_empty());
-    assert!(raw_blocks.len() <= BRANCH_BLOCKS_MAX);
     if !chain.is_work_min_reached() {
         return Err(Reject::Inconclusive.into());
     }
     let connected_height = chain.connected_height();
-    let tip_height = chain.snapshot().tip().height();
-    let connected_hash = chain.header_hash_at(connected_height);
-    let mut headers = Vec::with_capacity(raw_blocks.len());
-    let mut checked = Vec::with_capacity(raw_blocks.len());
-    for raw in raw_blocks {
-        let header = decode_header(raw);
-        let expected_prev = headers
-            .last()
-            .map_or(connected_hash, crate::block::BlockHeader::hash);
-        if header.prev != expected_prev {
-            return Err(if headers.is_empty() {
-                Reject::Inconclusive.into()
-            } else {
-                Reject::Header(crate::chain::ExtendError::NotContinuous, header.version).into()
-            });
-        }
-        if chain.height_of(header.hash()).is_some() {
-            return Err(Reject::Duplicate.into());
-        }
-        headers.push(header);
-        let block = check_on_branch(chain, connected_height, &headers, raw, clock)?;
-        checked.push(block);
+    let first = decode_header(branch.first());
+    if first.prev != chain.header_hash_at(connected_height) {
+        return Err(Reject::Inconclusive.into());
     }
-    assert_eq!(headers.len(), raw_blocks.len());
-    assert_eq!(checked.len(), raw_blocks.len());
+    if chain.height_of(first.hash()).is_some() {
+        return Err(Reject::Duplicate.into());
+    }
+    let mut headers = Vec::with_capacity(branch.0.len());
+    let mut checked: Vec<SharedBlock> = Vec::with_capacity(branch.0.len());
+    for raw in &branch.0 {
+        headers.push(decode_header(raw));
+        let block = check_on_branch(chain, connected_height, &headers, raw, clock)?;
+        checked.push(std::rc::Rc::new(block));
+    }
     if !chain.is_branch_heavier(connected_height, &headers) {
         return Err(Reject::Inconclusive.into());
     }
-    let blocks: Vec<&crate::block::CheckedBlock> = checked.iter().collect();
+    let blocks: Vec<&crate::block::CheckedBlock> =
+        checked.iter().map(std::convert::AsRef::as_ref).collect();
     match chain.trial_connect(connected_height, &headers, &blocks) {
         Ok(_) => {}
         Err(crate::chain::ConnectBlocksError::Block { error, .. }) => {
@@ -500,18 +501,13 @@ pub(crate) fn submit_branch(
             return Err(SubmitError::Storage(error));
         }
     }
-    chain
-        .commit_branch(connected_height, headers)
-        .map_err(|error| match error {
-            crate::chain::ExtendError::Storage(error) => SubmitError::Storage(error),
-            error => unreachable!("a checked branch does not extend the chain: {error:?}"),
-        })?;
-    let connected = connect(chain, &blocks)?;
-    assert_eq!(chain.connected_height(), connected_height + blocks.len());
-    Ok(Accepted {
-        fork_height: (connected_height < tip_height).then_some(connected_height),
-        connected,
-    })
+    let accepted = commit_and_connect(chain, connected_height, headers, &blocks)?;
+    for block in checked {
+        if pool.get(block.position().hash()).is_none() {
+            pool.insert(block);
+        }
+    }
+    Ok(accepted)
 }
 
 pub(crate) fn check_on_tip(
@@ -859,6 +855,19 @@ mod tests {
             0,
         )
         .unwrap()
+    }
+
+    fn submit_branch(
+        chain: &mut crate::chain::ChainInner,
+        pool: &mut super::BlockPool,
+        blocks: &[&crate::block::Block],
+    ) -> Result<super::Accepted, super::SubmitError> {
+        let raw_blocks = blocks
+            .iter()
+            .map(|block| crate::mining::encode_block(block))
+            .collect();
+        let branch = super::RawBranch::new(raw_blocks).unwrap();
+        super::submit_branch(chain, pool, &branch, clock())
     }
 
     #[test]
@@ -1211,10 +1220,12 @@ mod tests {
                 .into_inner();
         let mut pool = super::BlockPool::default();
         let block = block_on(NETWORK.genesis(), 1, 0, 0, Vec::new());
-        assert_eq!(
-            reject(submit(&mut chain, &mut pool, &block)),
-            "inconclusive"
-        );
+        for result in [
+            submit(&mut chain, &mut pool, &block),
+            submit_branch(&mut chain, &mut pool, &[&block]),
+        ] {
+            assert_eq!(reject(result), "inconclusive");
+        }
         assert_eq!(chain.connected_height(), 0);
         assert!(pool.blocks.is_empty());
     }
@@ -1273,7 +1284,12 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        assert_eq!(runtime.block_on(submitter.submit(Vec::new())), None);
+        for payload in [
+            super::SubmissionPayload::Block(Vec::new()),
+            super::SubmissionPayload::Branch(super::RawBranch::new(vec![Vec::new()]).unwrap()),
+        ] {
+            assert_eq!(runtime.block_on(submitter.submit(payload)), None);
+        }
     }
 
     #[test]
@@ -1306,7 +1322,9 @@ mod tests {
         }
 
         let ops_before = storage.disk().ops().len();
-        let accepted = super::submit_branch(&mut chain, &raw_blocks, clock).unwrap();
+        let mut pool = super::BlockPool::default();
+        let branch = super::RawBranch::new(raw_blocks).unwrap();
+        let accepted = super::submit_branch(&mut chain, &mut pool, &branch, clock).unwrap();
         assert_eq!(accepted.fork_height, None);
         assert_eq!(accepted.connected.len(), super::BRANCH_BLOCKS_MAX);
         assert_eq!(chain.connected_height(), super::BRANCH_BLOCKS_MAX);
@@ -1360,44 +1378,59 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_branch_that_lost_a_reorganization_comes_back_with_more_work() {
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let ours_1 = block_on(NETWORK.genesis(), 1, 0, 0, Vec::new());
+        let ours_2 = block_on(ours_1.header, 2, 0, 0, Vec::new());
+        let ours_3 = block_on(ours_2.header, 3, 0, 0, Vec::new());
+        let ours_4 = block_on(ours_3.header, 4, 0, 0, Vec::new());
+        submit_branch(&mut chain, &mut pool, &[&ours_1, &ours_2]).unwrap();
+
+        let theirs_1 = block_on(NETWORK.genesis(), 1, 1, 0, Vec::new());
+        let theirs_2 = block_on(theirs_1.header, 2, 1, 0, Vec::new());
+        let theirs_3 = block_on(theirs_2.header, 3, 1, 0, Vec::new());
+        for block in [&theirs_1, &theirs_2] {
+            assert_eq!(reject(submit(&mut chain, &mut pool, block)), "inconclusive");
+        }
+        let accepted = submit(&mut chain, &mut pool, &theirs_3).unwrap();
+        assert_eq!(accepted.fork_height, Some(0));
+
+        assert_eq!(reject(submit(&mut chain, &mut pool, &ours_2)), "duplicate");
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &ours_3)),
+            "inconclusive"
+        );
+        let accepted = submit(&mut chain, &mut pool, &ours_4).unwrap();
+        assert_eq!(accepted.fork_height, Some(0));
+        assert_eq!(accepted.connected.len(), 4);
+        assert_eq!(chain.snapshot().best_block_hash(), ours_4.header.hash());
+    }
+
+    #[test]
     fn submit_branch_rejections_commit_zero_blocks_and_reorg_over_unconnected_headers_reports_fork()
     {
+        assert!(super::RawBranch::new(Vec::new()).is_none());
+
         let mut chain = memory_chain();
-        let clock = clock();
+        let mut pool = super::BlockPool::default();
         let genesis = NETWORK.genesis();
         let b1 = block_on(genesis, 1, 0, 0, Vec::new());
         let b2 = block_on(b1.header, 2, 0, 0, Vec::new());
         let b3 = block_on(b2.header, 3, 0, 0, Vec::new());
-
-        let wrong_prev = [crate::mining::encode_block(&b2)];
-        assert_eq!(
-            reject(super::submit_branch(&mut chain, &wrong_prev, clock)),
-            "inconclusive"
-        );
-        assert_eq!(chain.connected_height(), 0);
-        assert_eq!(chain.snapshot().tip().height(), 0);
-
-        let non_continuous = [
-            crate::mining::encode_block(&b1),
-            crate::mining::encode_block(&b3),
-        ];
-        assert_eq!(
-            reject(super::submit_branch(&mut chain, &non_continuous, clock)),
-            "prev-blk-not-found"
-        );
-        assert_eq!(chain.connected_height(), 0);
-
         let overpaid = block_on(b1.header, 2, 1, 1, Vec::new());
-        let bad_connect = [
-            crate::mining::encode_block(&b1),
-            crate::mining::encode_block(&overpaid),
-        ];
-        assert_eq!(
-            reject(super::submit_branch(&mut chain, &bad_connect, clock)),
-            "bad-cb-amount"
-        );
-        assert_eq!(chain.connected_height(), 0);
-        assert_eq!(chain.snapshot().tip().height(), 0);
+        let before = chain.snapshot();
+        for (blocks, expected) in [
+            (&[&b2][..], "inconclusive"),
+            (&[&b1, &b3][..], "prev-blk-not-found"),
+            (&[&b1, &overpaid][..], "bad-cb-amount"),
+        ] {
+            assert_eq!(
+                reject(submit_branch(&mut chain, &mut pool, blocks)),
+                expected
+            );
+            assert_eq!(chain.snapshot(), before, "{expected}");
+        }
 
         let unconnected_1 = block_on(genesis, 1, 2, 0, Vec::new());
         let unconnected_2 = block_on(unconnected_1.header, 2, 2, 0, Vec::new());
@@ -1406,42 +1439,24 @@ mod tests {
             .unwrap();
         assert_eq!(chain.connected_height(), 0);
         assert_eq!(chain.snapshot().tip().height(), 2);
+        for (blocks, expected) in [
+            (&[&unconnected_1][..], "duplicate"),
+            (&[&b1, &b2][..], "inconclusive"),
+        ] {
+            assert_eq!(
+                reject(submit_branch(&mut chain, &mut pool, blocks)),
+                expected
+            );
+            assert_eq!(chain.connected_height(), 0);
+            assert_eq!(chain.snapshot().tip().hash(), unconnected_2.header.hash());
+        }
+        assert!(pool.blocks.is_empty());
 
-        let duplicate = [crate::mining::encode_block(&unconnected_1)];
-        assert_eq!(
-            reject(super::submit_branch(&mut chain, &duplicate, clock)),
-            "duplicate"
-        );
-
-        let not_heavier = [
-            crate::mining::encode_block(&b1),
-            crate::mining::encode_block(&b2),
-        ];
-        assert_eq!(
-            reject(super::submit_branch(&mut chain, &not_heavier, clock)),
-            "inconclusive"
-        );
-        assert_eq!(chain.connected_height(), 0);
-
-        let heavier = [
-            crate::mining::encode_block(&b1),
-            crate::mining::encode_block(&b2),
-            crate::mining::encode_block(&b3),
-        ];
-        let accepted = super::submit_branch(&mut chain, &heavier, clock).unwrap();
+        let accepted = submit_branch(&mut chain, &mut pool, &[&b1, &b2, &b3]).unwrap();
         assert_eq!(accepted.fork_height, Some(0));
         assert_eq!(accepted.connected.len(), 3);
         assert_eq!(chain.connected_height(), 3);
         assert_eq!(chain.snapshot().best_block_hash(), b3.header.hash());
-
-        let (submitter, submissions) = super::channel();
-        drop(submissions);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        assert_eq!(
-            runtime.block_on(submitter.submit_branch(vec![crate::mining::encode_block(&b1)])),
-            None
-        );
+        assert_eq!(pool.blocks.len(), 3);
     }
 }

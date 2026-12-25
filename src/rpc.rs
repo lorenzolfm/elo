@@ -2201,7 +2201,8 @@ impl Server {
             crate::mining::encode_block(&block)
         })
         .await?;
-        Ok(match self.submit(raw).await? {
+        let payload = crate::submission::SubmissionPayload::Block(raw);
+        Ok(match self.submit(payload).await? {
             Ok(()) => crate::json::Value::Null,
             Err(reject) => crate::json::Value::String(reject.to_string()),
         })
@@ -2226,14 +2227,12 @@ impl Server {
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
 
         let _generating = self.generating.lock().await;
-        if blocks_count == 0 {
-            return Ok(crate::json::Value::Array(Vec::new()));
-        }
         let clock = crate::net::clock();
         let base = self.mining_base_at(clock).await?;
-        let blocks_count = usize::try_from(blocks_count).unwrap_or(GENERATE_BLOCKS_MAX);
+        let blocks_count =
+            usize::try_from(blocks_count).expect("nblocks is at most GENERATE_BLOCKS_MAX");
         assert!(blocks_count <= GENERATE_BLOCKS_MAX);
-        let (raw_blocks, hashes) = run_blocking(move || {
+        let mined = run_blocking(move || {
             let mut base = base;
             let mut tries = tries;
             let mut raw_blocks = Vec::with_capacity(blocks_count);
@@ -2252,14 +2251,14 @@ impl Server {
                 raw_blocks.push(crate::mining::encode_block(&block));
             }
             assert_eq!(raw_blocks.len(), hashes.len());
-            assert!(raw_blocks.len() <= GENERATE_BLOCKS_MAX);
-            (raw_blocks, hashes)
+            crate::submission::RawBranch::new(raw_blocks).map(|branch| (branch, hashes))
         })
         .await?;
-        if raw_blocks.is_empty() {
+        let Some((branch, hashes)) = mined else {
             return Ok(crate::json::Value::Array(Vec::new()));
-        }
-        self.submit_generated_branch(raw_blocks).await?;
+        };
+        self.submit_generated(crate::submission::SubmissionPayload::Branch(branch))
+            .await?;
         Ok(crate::json::Value::Array(hashes))
     }
 
@@ -2305,7 +2304,9 @@ impl Server {
         let hash = crate::chain::hash_display(block.header.hash()).to_string();
         let mut entries = vec![(String::from("hash"), crate::json::Value::String(hash))];
         if submit {
-            self.submit_generated(&block).await?;
+            let raw = crate::mining::encode_block(&block);
+            self.submit_generated(crate::submission::SubmissionPayload::Block(raw))
+                .await?;
         } else {
             entries.push((
                 String::from("hex"),
@@ -2389,38 +2390,25 @@ impl Server {
         }
     }
 
-    async fn submit(&self, raw: Vec<u8>) -> Result<crate::submission::SubmitReply, RpcError> {
+    async fn submit(
+        &self,
+        payload: crate::submission::SubmissionPayload,
+    ) -> Result<crate::submission::SubmitReply, RpcError> {
         let unavailable = || RpcError::new(RPC_INTERNAL_ERROR, "Block submission is unavailable");
         let submitter = self.submitter.as_ref().ok_or_else(unavailable)?;
-        submitter.submit(raw).await.ok_or_else(unavailable)
+        submitter.submit(payload).await.ok_or_else(unavailable)
     }
 
-    async fn submit_generated(&self, block: &crate::block::Block) -> Result<(), RpcError> {
-        self.submit(crate::mining::encode_block(block))
-            .await?
-            .map_err(|reject| {
-                RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    format!("ProcessNewBlock, block not accepted: {reject}"),
-                )
-            })
-    }
-
-    async fn submit_generated_branch(&self, blocks: Vec<Vec<u8>>) -> Result<(), RpcError> {
-        assert!(!blocks.is_empty());
-        assert!(blocks.len() <= GENERATE_BLOCKS_MAX);
-        let unavailable = || RpcError::new(RPC_INTERNAL_ERROR, "Block submission is unavailable");
-        let submitter = self.submitter.as_ref().ok_or_else(unavailable)?;
-        submitter
-            .submit_branch(blocks)
-            .await
-            .ok_or_else(unavailable)?
-            .map_err(|reject| {
-                RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    format!("ProcessNewBlock, block not accepted: {reject}"),
-                )
-            })
+    async fn submit_generated(
+        &self,
+        payload: crate::submission::SubmissionPayload,
+    ) -> Result<(), RpcError> {
+        self.submit(payload).await?.map_err(|reject| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("ProcessNewBlock, block not accepted: {reject}"),
+            )
+        })
     }
 
     async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {

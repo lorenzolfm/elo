@@ -682,23 +682,22 @@ pub(crate) struct MiningBase {
 
 impl MiningBase {
     pub(crate) fn advance_regtest(
-        mut self,
+        self,
         header: &crate::block::BlockHeader,
         clock: u64,
     ) -> MiningBase {
         assert_eq!(self.network, crate::chainparams::Network::Regtest);
         assert_eq!(header.prev, self.prev_hash);
         assert_eq!(header.bits, self.bits);
-        self.recent_times.push(header.time);
-        let time_min = self.recent_times.median_time_past().saturating_add(1);
-        let time = time_min.max(u32::try_from(clock).unwrap_or(u32::MAX));
+        let mut recent_times = self.recent_times;
+        recent_times.push(header.time);
+        let time_min = recent_times.median_time_past().saturating_add(1);
         MiningBase {
-            network: self.network,
             height: self.height.saturating_add(1),
             prev_hash: header.hash(),
-            time,
-            bits: self.bits,
-            recent_times: self.recent_times,
+            time: time_min.max(u32::try_from(clock).unwrap_or(u32::MAX)),
+            recent_times,
+            ..self
         }
     }
 }
