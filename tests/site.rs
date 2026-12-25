@@ -203,15 +203,15 @@ fn check_facts_and_claims_parity(html: &str, sources: &Sources) -> Result<(), St
     require(html, &format!("The next halving is at {}.", grouped(next)))
 }
 
-fn check_fuzz_schedule_parity(html: &str, ci_toml: &str) -> Result<(), String> {
-    check_image_builds_only_on_main(ci_toml, "elo-fuzz-image").map_err(|error| {
-        format!("site/index.html says that the fuzz inputs run on pushes to main, but {error}")
+fn check_fuzz_schedule_parity(html: &str, ci_toml: &str, garimpo_toml: &str) -> Result<(), String> {
+    check_image_builds_each_night(ci_toml, garimpo_toml, "elo-fuzz-image").map_err(|error| {
+        format!("site/index.html says that the fuzz inputs run every night, but {error}")
     })?;
     let card = extract_tag_inner(html, "<h2>Then try to break it</h2>", "</article>")?;
-    require(card, "Their saved inputs run again on every push to main.")?;
-    if mentions_pull_request_checks(card) {
+    require(card, "Their saved inputs run again every night.")?;
+    if mentions_pull_request_checks(card) || card.contains("push") {
         return Err(
-            "site/index.html says that pull requests run the fuzz inputs, but only pushes to main do"
+            "site/index.html says that pull requests or pushes run the fuzz inputs, but only the nightly build does"
                 .to_owned(),
         );
     }
@@ -914,7 +914,8 @@ fn site_facts_and_claims_match_repo() {
 fn site_fuzz_schedule_matches_ci() {
     let html = manifest_file("site/index.html");
     let ci_toml = manifest_file("ci.toml");
-    check_fuzz_schedule_parity(&html, &ci_toml).unwrap();
+    let garimpo_toml = manifest_file("garimpo.toml");
+    check_fuzz_schedule_parity(&html, &ci_toml, &garimpo_toml).unwrap();
 }
 
 #[test]
@@ -1197,16 +1198,19 @@ fn site_fact_checks_detect_stale_claims() {
 fn site_fuzz_schedule_checks_detect_drift() {
     let html = manifest_file("site/index.html");
     let ci_toml = manifest_file("ci.toml");
-    let claim = "Their saved inputs run again on every push to main.";
+    let garimpo_toml = manifest_file("garimpo.toml");
+    let claim = "Their saved inputs run again every night.";
     for to in [
         "",
         "Their saved inputs run again on every pull request.",
-        "Their saved inputs run again on every push to main. Every PR runs them too.",
-        "Their saved inputs run again on every push to main and in <code>nix flake check</code>.",
+        "Their saved inputs run again on every push to main.",
+        "Their saved inputs run again every night. Every PR runs them too.",
+        "Their saved inputs run again every night. Every push runs them too.",
+        "Their saved inputs run again every night. <code>nix flake check</code> runs them too.",
         "On x86_64 Linux, Nix also replays the fuzz corpus and tests the site container.",
     ] {
         let stale = mutated(&html, claim, to);
-        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml, &garimpo_toml).unwrap_err();
         assert!(error.contains("site/index.html"), "{error}");
     }
 
@@ -1220,7 +1224,7 @@ fn site_fuzz_schedule_checks_detect_drift() {
             "\nneeds = [",
             &format!("\nneeds = [\n  \"{job}\","),
         );
-        let error = check_fuzz_schedule_parity(&html, &gated).unwrap_err();
+        let error = check_fuzz_schedule_parity(&html, &gated, &garimpo_toml).unwrap_err();
         assert!(
             error.contains("site/index.html") && error.contains("every pull request"),
             "{job}: {error}"

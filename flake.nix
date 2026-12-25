@@ -515,10 +515,13 @@
               assert type(project["description"]) is str and project["description"].strip()
 
               triggers = garimpo["triggers"]
-              assert set(triggers) == {"on_push", "on_pull_request", "branches"}
+              assert set(triggers) == {"on_push", "on_pull_request", "branches", "schedules"}
               assert triggers["on_push"] is False
               assert triggers["on_pull_request"] is False
               assert triggers["branches"] == ["main"]
+              assert triggers["schedules"] == [
+                  {"name": "batch-images", "cron": "0 22 * * *", "time_zone": "America/Sao_Paulo"}
+              ]
 
               cargo_bins = [entry["name"] for entry in cargo.get("bin", [])]
               assert cargo_bins, "fuzz/Cargo.toml defines no targets"
