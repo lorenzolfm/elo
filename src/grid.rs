@@ -2414,7 +2414,7 @@ impl ExternalGrid {
     }
 
     pub(crate) fn write_checkpoint(
-        &mut self,
+        &self,
         storage: &mut dyn crate::storage::Storage,
         user_root: Option<BlockPointer>,
     ) -> Result<crate::storage::Unsynced<PreparedGridCheckpoint>, GridCheckpointError> {

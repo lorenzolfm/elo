@@ -1457,13 +1457,13 @@ enum SegmentSyncState {
 }
 
 #[derive(Debug)]
-struct CachedReadSegment {
+struct CachedSegment {
     segment: u32,
     handle: std::sync::Arc<std::fs::File>,
 }
 
 #[derive(Debug)]
-struct SharedActiveSegment {
+struct ActiveFilterSegment {
     segment: u32,
     handle: std::sync::Arc<std::fs::File>,
     sync_state: SegmentSyncState,
@@ -1471,8 +1471,8 @@ struct SharedActiveSegment {
 
 #[derive(Debug, Default)]
 struct BlockSegments {
-    active: Option<SharedActiveSegment>,
-    synced_inactive: std::collections::BTreeSet<u32>,
+    active: Option<CachedSegment>,
+    synced: std::collections::BTreeSet<u32>,
     mutation_epoch: u64,
 }
 
@@ -1487,61 +1487,33 @@ impl BlockSegments {
     fn dirty_active_segment(&self) -> Option<u32> {
         self.active
             .as_ref()
-            .filter(|active| active.sync_state == SegmentSyncState::Dirty)
             .map(|active| active.segment)
+            .filter(|&segment| !self.is_synced(segment))
     }
 
     fn is_synced(&self, segment: u32) -> bool {
-        match &self.active {
-            Some(active) if active.segment == segment => {
-                active.sync_state == SegmentSyncState::Clean
-            }
-            _ => self.synced_inactive.contains(&segment),
-        }
+        self.synced.contains(&segment)
     }
 
     fn activate(&mut self, segment: u32, handle: std::sync::Arc<std::fs::File>) {
-        if let Some(previous) = &self.active
-            && previous.sync_state == SegmentSyncState::Clean
-        {
-            self.synced_inactive.insert(previous.segment);
-        }
-        self.active = Some(SharedActiveSegment {
-            segment,
-            handle,
-            sync_state: SegmentSyncState::Dirty,
-        });
-        self.mark_dirty(segment);
+        self.active = Some(CachedSegment { segment, handle });
     }
 
     fn mark_dirty(&mut self, segment: u32) {
         self.advance_mutation_epoch();
-        self.synced_inactive.remove(&segment);
-        if let Some(active) = &mut self.active
-            && active.segment == segment
-        {
-            active.sync_state = SegmentSyncState::Dirty;
-        }
+        self.synced.remove(&segment);
     }
 
     fn mark_synced(&mut self, segment: u32, synced_epoch: u64) {
-        if self.mutation_epoch != synced_epoch {
-            return;
-        }
-        match &mut self.active {
-            Some(active) if active.segment == segment => {
-                active.sync_state = SegmentSyncState::Clean;
-            }
-            _ => {
-                self.synced_inactive.insert(segment);
-            }
+        assert!(synced_epoch <= self.mutation_epoch);
+        if synced_epoch == self.mutation_epoch {
+            self.synced.insert(segment);
         }
     }
 
     fn invalidate_above(&mut self, max_segment: u32) {
         self.advance_mutation_epoch();
-        self.synced_inactive
-            .retain(|&segment| segment <= max_segment);
+        self.synced.retain(|&segment| segment <= max_segment);
         if matches!(&self.active, Some(active) if active.segment > max_segment) {
             self.active = None;
         }
@@ -1669,7 +1641,7 @@ struct PosixBlockFiles {
     block_meta: std::sync::Arc<std::fs::File>,
     utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
     segments: std::sync::Mutex<[BlockSegments; 2]>,
-    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
 }
 
 enum PosixBlockTarget<'a> {
@@ -1682,7 +1654,7 @@ impl PosixBlockFiles {
         dir: std::path::PathBuf,
         block_meta: std::sync::Arc<std::fs::File>,
         utxo_grid: std::sync::Arc<PosixUtxoGridReader>,
-        cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
+        cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
     ) -> PosixBlockFiles {
         PosixBlockFiles {
             dir,
@@ -1731,10 +1703,14 @@ impl PosixBlockFiles {
     #[cfg(test)]
     fn active_segment_state(&self, kind: SegmentKind) -> Option<(u32, SegmentSyncState)> {
         assert_ne!(kind, SegmentKind::Filter);
-        self.lock_segments()[kind.index()]
-            .active
-            .as_ref()
-            .map(|active| (active.segment, active.sync_state))
+        let segments = &self.lock_segments()[kind.index()];
+        let segment = segments.active.as_ref()?.segment;
+        let sync_state = if segments.is_synced(segment) {
+            SegmentSyncState::Clean
+        } else {
+            SegmentSyncState::Dirty
+        };
+        Some((segment, sync_state))
     }
 
     fn flush_dirty_segment(&self, kind: SegmentKind) -> Result<bool, StorageError> {
@@ -1895,7 +1871,7 @@ impl PosixFileGroup for PosixBlockFiles {
 #[derive(Debug, Default)]
 struct IndexHandleCache {
     lazy_files: [Option<std::sync::Arc<std::fs::File>>; LAZY_FILE_COUNT],
-    active_filter: Option<SharedActiveSegment>,
+    active_filter: Option<ActiveFilterSegment>,
     filter_dir_synced: bool,
 }
 
@@ -2031,7 +2007,7 @@ impl PosixIndexFiles {
             FileId::FilterSegment(segment),
         )?);
         let mut cache = self.lock();
-        cache.active_filter = Some(SharedActiveSegment {
+        cache.active_filter = Some(ActiveFilterSegment {
             segment,
             handle: std::sync::Arc::clone(&opened),
             sync_state: SegmentSyncState::Dirty,
@@ -2301,8 +2277,8 @@ impl SectorReader for PosixTxidGridReader {
 #[derive(Debug)]
 struct PosixSegmentReader {
     dir: std::path::PathBuf,
-    block: Option<CachedReadSegment>,
-    undo: Option<CachedReadSegment>,
+    block: Option<CachedSegment>,
+    undo: Option<CachedSegment>,
 }
 
 impl PosixSegmentReader {
@@ -2329,7 +2305,7 @@ impl PosixSegmentReader {
             _ => {
                 let path = self.dir.join(kind.dir_name()).join(kind.file_name(segment));
                 let handle = std::sync::Arc::new(open_existing_data_file(&path, file)?);
-                slot.insert(CachedReadSegment { segment, handle })
+                slot.insert(CachedSegment { segment, handle })
             }
         };
         read(cached.handle.as_ref())
@@ -2509,7 +2485,7 @@ pub(crate) struct PosixStorage {
     index_io_scratch: [std::sync::Arc<IoScratch>; crate::index::IndexName::COUNT],
     block_sector_reader: BlockSectorReader,
     index_sector_reader: IndexSectorReader,
-    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedReadSegment>; 3]>>,
+    cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
     io_scratch: IoScratch,
 }
 
@@ -2629,9 +2605,7 @@ impl PosixStorage {
         self.index_files.cached_lazy_file(file)
     }
 
-    fn lock_cached_read_segments(
-        &self,
-    ) -> std::sync::MutexGuard<'_, [Option<CachedReadSegment>; 3]> {
+    fn lock_cached_read_segments(&self) -> std::sync::MutexGuard<'_, [Option<CachedSegment>; 3]> {
         self.cached_read_segments
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2715,7 +2689,7 @@ impl PosixStorage {
                     std::sync::Arc::clone(&existing.handle)
                 }
                 _ => {
-                    let inserted = slot.insert(CachedReadSegment {
+                    let inserted = slot.insert(CachedSegment {
                         segment,
                         handle: opened,
                     });
@@ -29672,10 +29646,8 @@ mod tests {
         );
 
         block_files.lock_segments()[super::SegmentKind::Block.index()]
-            .active
-            .as_mut()
-            .unwrap()
-            .sync_state = super::SegmentSyncState::Clean;
+            .synced
+            .insert(3);
         storage.sync_files(&[failed]).unwrap();
         storage.sync(failed).unwrap();
 
