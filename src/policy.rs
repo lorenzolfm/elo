@@ -2,6 +2,12 @@ const STANDARD_TX_VERSION_MIN: u32 = 1;
 
 const STANDARD_TX_VERSION_MAX: u32 = 3;
 
+pub(crate) const TRUC_VERSION: u32 = 3;
+
+pub(crate) const TRUC_VSIZE_MAX: usize = 10_000;
+
+pub(crate) const TRUC_CHILD_VSIZE_MAX: usize = 1_000;
+
 pub(crate) const STANDARD_TX_WEIGHT_MAX: usize = 400_000;
 
 const STANDARD_TX_NON_WITNESS_SIZE_MIN: usize = 65;
@@ -55,6 +61,11 @@ const PAY_TO_ANCHOR: [u8; 4] = [crate::script::OP_1, 0x02, 0x4e, 0x73];
 const OP_RESERVED: u8 = crate::script::OP_1_OFFSET;
 
 const _: () = assert!(STANDARD_TX_VERSION_MIN <= STANDARD_TX_VERSION_MAX);
+const _: () = assert!(TRUC_VERSION >= STANDARD_TX_VERSION_MIN);
+const _: () = assert!(TRUC_VERSION <= STANDARD_TX_VERSION_MAX);
+const _: () = assert!(TRUC_CHILD_VSIZE_MAX <= TRUC_VSIZE_MAX);
+const _: () =
+    assert!(TRUC_VSIZE_MAX * crate::transaction::WITNESS_SCALE_FACTOR <= STANDARD_TX_WEIGHT_MAX);
 const _: () = assert!(STANDARD_TX_WEIGHT_MAX <= crate::transaction::BLOCK_WEIGHT_MAX);
 const _: () = assert!(
     OP_RETURN_RELAY_MAX * crate::transaction::WITNESS_SCALE_FACTOR == STANDARD_TX_WEIGHT_MAX
@@ -204,8 +215,7 @@ pub(crate) fn fee_at_rate(sat_per_kvb: u64, virtual_size: usize) -> u64 {
     u64::try_from(fee).unwrap_or(u64::MAX)
 }
 
-fn dust_threshold(output: &crate::transaction::TxOut) -> i64 {
-    let script = output.script_pubkey.as_slice();
+fn dust_threshold_script(script: &[u8]) -> i64 {
     if !crate::transaction::is_spendable_script(script) {
         return 0;
     }
@@ -223,8 +233,23 @@ fn dust_threshold(output: &crate::transaction::TxOut) -> i64 {
     size.saturating_mul(DUST_RELAY_FEE_SAT_PER_KVB) / 1_000
 }
 
+fn dust_threshold(output: &crate::transaction::TxOut) -> i64 {
+    dust_threshold_script(output.script_pubkey.as_slice())
+}
+
 fn is_dust(output: &crate::transaction::TxOut) -> bool {
     output.value < dust_threshold(output)
+}
+
+pub(crate) fn dust_outputs(
+    transaction: &crate::transaction::CheckedRegularTransaction,
+) -> impl Iterator<Item = u32> + '_ {
+    (0..)
+        .zip(transaction.outputs().iter())
+        .filter(|(_, output)| {
+            output.value().satoshis() < dust_threshold_script(output.script_pubkey())
+        })
+        .map(|(vout, _)| vout)
 }
 
 fn is_standard_output(output_type: OutputType) -> bool {
@@ -1568,12 +1593,26 @@ mod tests {
     fn one_dust_output_is_allowed_and_two_are_not() {
         let one = with_outputs(vec![output(546, p2pkh()), output(0, p2pkh())]);
         assert_eq!(standard(&one), "ok");
+        let checked_one = crate::transaction::HashedTransaction::new(one)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        assert_eq!(
+            super::dust_outputs(&checked_one).collect::<Vec<_>>(),
+            vec![1]
+        );
         let two = with_outputs(vec![
             output(546, p2pkh()),
             output(0, p2pkh()),
             output(0, p2wpkh()),
         ]);
         assert_eq!(standard(&two), "dust");
+        let checked_two = crate::transaction::HashedTransaction::new(two)
+            .into_checked_regular(&mut std::collections::HashSet::new())
+            .unwrap();
+        assert_eq!(
+            super::dust_outputs(&checked_two).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     fn max_sigops_redeem_script() -> Vec<u8> {

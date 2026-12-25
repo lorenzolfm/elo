@@ -238,6 +238,14 @@ mod tests {
     }
 
     fn pay(inputs: &[(OutPoint, u32)], outputs: &[i64]) -> Transaction {
+        pay_version(2, inputs, plain_outputs(outputs))
+    }
+
+    fn pay_version(
+        version: u32,
+        inputs: &[(OutPoint, u32)],
+        outputs: Vec<crate::transaction::TxOut>,
+    ) -> Transaction {
         let inputs = inputs
             .iter()
             .map(|&(previous_output, sequence)| crate::transaction::TxIn {
@@ -247,7 +255,7 @@ mod tests {
                 witness: witness(&[vec![OP_TRUE]]),
             })
             .collect();
-        Transaction::new(2, inputs, plain_outputs(outputs), 0).unwrap()
+        Transaction::new(version, inputs, outputs, 0).unwrap()
     }
 
     fn plain_outputs(values: &[i64]) -> Vec<crate::transaction::TxOut> {
@@ -427,6 +435,78 @@ mod tests {
         assert!(node.follower.is_confirmed(&mined_again.txid()));
         node.mine(vec![returned.clone(), returned_child]);
         assert!(!node.has(&returned));
+    }
+
+    #[test]
+    fn a_reorg_returns_transactions_that_break_the_truc_and_dust_rules_for_new_ones() {
+        let output_at = |transaction: &Transaction, vout| {
+            let (outpoint, sequence) = output(transaction, u32::MAX);
+            (OutPoint { vout, ..outpoint }, sequence)
+        };
+        let truc = |inputs: &[(OutPoint, u32)], values: &[i64]| {
+            pay_version(3, inputs, plain_outputs(values))
+        };
+        let mut node = Node::new();
+        let plain = pay(&[node.coin(0)], &[VALUE - 1_000]);
+        let truc_of_plain = truc(&[output(&plain, u32::MAX)], &[VALUE - 2_000]);
+        let parent = truc(&[node.coin(1)], &[VALUE / 4; 3]);
+        let mined_child = truc(&[output_at(&parent, 0)], &[VALUE / 4 - 1_000]);
+        let pool_child = truc(&[output_at(&parent, 1)], &[VALUE / 4 - 2_000]);
+        let shared = truc(&[node.coin(2)], &[VALUE / 2, VALUE / 2 - 1_000]);
+        let joined = truc(&[node.coin(3)], &[VALUE - 1_000]);
+        let joined_child = truc(
+            &[output(&shared, u32::MAX), output(&joined, u32::MAX)],
+            &[VALUE],
+        );
+        let dusty = truc(&[node.coin(4)], &[VALUE - 1, 1]);
+        let other_dusty = truc(&[node.coin(5)], &[VALUE - 1, 1]);
+        let skips_dust = truc(&[output_at(&other_dusty, 0)], &[VALUE - 1_000]);
+        let mined = [
+            &plain,
+            &truc_of_plain,
+            &parent,
+            &mined_child,
+            &shared,
+            &joined,
+            &dusty,
+            &other_dusty,
+            &skips_dust,
+        ];
+        node.mine(mined.map(Transaction::clone).to_vec());
+        for transaction in [&pool_child, &joined_child] {
+            node.accept(transaction);
+        }
+        node.replace_tip([Vec::new(), Vec::new()]);
+        for transaction in mined.into_iter().chain([&pool_child, &joined_child]) {
+            assert!(node.has(transaction));
+        }
+        assert_eq!(node.evictions(), crate::mempool::Evictions::default());
+
+        let refused = [
+            (
+                truc(&[output_at(&parent, 2)], &[VALUE / 4 - 100_000]),
+                crate::mempool_accept::Rule::Truc,
+            ),
+            (
+                truc(&[output_at(&shared, 1)], &[VALUE / 2 - 100_000]),
+                crate::mempool_accept::Rule::Truc,
+            ),
+            (
+                truc(&[output(&dusty, u32::MAX)], &[VALUE - 1_000]),
+                crate::mempool_accept::Rule::MissingEphemeralSpends,
+            ),
+        ];
+        for (transaction, rule) in refused {
+            let result = node.mempool.accept(&mut node.chain, transaction, clock());
+            assert_eq!(result, Err(rule.into()));
+        }
+        node.accept(&truc(
+            &[output_at(&dusty, 0), output_at(&dusty, 1)],
+            &[VALUE - 1_000],
+        ));
+        node.accept(&truc(&[output_at(&parent, 1)], &[VALUE / 4 - 100_000]));
+        assert!(node.has(&mined_child));
+        assert!(!node.has(&pool_child));
     }
 
     #[test]
