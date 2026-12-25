@@ -316,6 +316,10 @@ enum ChainCommand {
         work_min: crate::pow::Work,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    AttachZmq {
+        sender: crate::zmq::MessageSender,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     DropUnconnectedHeaders {
         reply: tokio::sync::oneshot::Sender<Result<usize, crate::storage::StorageError>>,
     },
@@ -472,6 +476,7 @@ impl ChainCommand {
             | ChainCommand::OpenIndexes { .. }
             | ChainCommand::PlanIndexBatch { .. }
             | ChainCommand::PublishSnapshot { .. }
+            | ChainCommand::AttachZmq { .. }
             | ChainCommand::NodeNewSyncing { .. }
             | ChainCommand::NodeWaitingIntoSyncing { .. }
             | ChainCommand::NodeWaitingReceive { .. }
@@ -1364,6 +1369,14 @@ impl ChainHandle {
         work_min: crate::pow::Work,
     ) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
         self.call(|reply| ChainCommand::RestartIfBelow { work_min, reply })
+            .await
+    }
+
+    pub async fn attach_zmq(
+        &self,
+        sender: crate::zmq::MessageSender,
+    ) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::AttachZmq { sender, reply })
             .await
     }
 
@@ -2267,6 +2280,10 @@ impl Owner {
                 };
                 inner.publish_snapshot();
                 let _ = reply.send(result);
+            }
+            ChainCommand::AttachZmq { sender, reply } => {
+                inner.attach_zmq(sender);
+                let _ = reply.send(());
             }
             ChainCommand::DropUnconnectedHeaders { reply } => {
                 let _ = reply.send(inner.drop_unconnected_headers());
@@ -4599,6 +4616,49 @@ mod tests {
             let reopened = reopened_after_power_loss(&sim.storage);
             assert_eq!(reopened.connected_height(), sim.next_height);
         }
+    }
+
+    #[test]
+    fn zmq_gets_a_block_only_after_its_checkpoint_commits() {
+        let mut sim = SimOwner::before_first_compaction();
+        block_on(async {
+            let (sender, mut published) = crate::zmq::test_support::channel(|| 0);
+            sim.handle.attach_zmq(sender).await.unwrap();
+            sim.storage.fail_next(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Sync,
+            );
+            let failed = sim.start_connect(sim.next_height).await;
+            assert!(matches!(
+                failed.await.unwrap(),
+                super::NodeConnectBlocksOutcome::Storage { .. }
+            ));
+            assert_eq!(published.take(), None);
+
+            let paused = sim.storage.pause_next(
+                crate::storage::FileId::BlockSegment(0),
+                crate::storage::Operation::Sync,
+            );
+            let outcome = sim.start_connect(sim.next_height).await;
+            let held = paused.wait();
+            assert_eq!(published.take(), None);
+            drop(held);
+            assert_connected(&outcome.await.unwrap(), sim.next_height);
+
+            let mut hash = sim.blocks[sim.next_height - 1]
+                .header
+                .hash()
+                .to_byte_array();
+            hash.reverse();
+            let (topic, _, sequence) = published.take().unwrap();
+            assert_eq!((topic, sequence), (crate::zmq::Topic::RawBlock, 0));
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashBlock, hash.to_vec(), 0))
+            );
+            assert_eq!(published.take(), None);
+            sim.shutdown().await.unwrap();
+        });
     }
 
     #[test]

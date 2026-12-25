@@ -1,0 +1,1665 @@
+const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
+
+const MESSAGE_CHANNEL_CAPACITY: usize = Topic::ALL.len() * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW;
+
+const SUBSCRIBERS_MAX: usize = 64;
+
+const LISTEN_BACKLOG: u32 = 64;
+
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const MESSAGES_PER_POLL_MAX: usize = 32;
+
+const READS_PER_POLL_MAX: usize = 8;
+
+const WRITES_PER_POLL_MAX: usize = 8;
+
+const READ_LENGTH: usize = 1_024;
+
+const GREETING_LENGTH: usize = 64;
+
+const MECHANISM_OFFSET: usize = 12;
+
+const MECHANISM_LENGTH: usize = 20;
+
+const AS_SERVER_OFFSET: usize = 32;
+
+const NULL_MECHANISM: [u8; MECHANISM_LENGTH] = *b"NULL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+const FLAG_MORE: u8 = 0x01;
+
+const FLAG_LONG: u8 = 0x02;
+
+const FLAG_COMMAND: u8 = 0x04;
+
+const FLAGS_RESERVED_MASK: u8 = 0xF8;
+
+const FRAME_HEAD_LENGTH_MAX: usize = 9;
+
+const FRAME_BODY_LENGTH_MAX: usize = 4_096;
+
+const SUBSCRIPTIONS_MAX: usize = 64;
+
+const SUBSCRIPTION_LENGTH_MAX: usize = 256;
+
+const PING_CONTEXT_LENGTH_MAX: usize = 16;
+
+const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
+
+const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 2_048);
+const _: () = assert!(LISTEN_BACKLOG as usize == SUBSCRIBERS_MAX);
+const _: () = assert!(MESSAGES_PER_POLL_MAX > 0);
+const _: () = assert!(READS_PER_POLL_MAX > 0);
+const _: () = assert!(WRITES_PER_POLL_MAX > 0);
+const _: () = assert!(MECHANISM_OFFSET + MECHANISM_LENGTH == AS_SERVER_OFFSET);
+const _: () = assert!(AS_SERVER_OFFSET < GREETING_LENGTH);
+const _: () = assert!(SUBSCRIPTION_LENGTH_MAX < FRAME_BODY_LENGTH_MAX);
+const _: () = assert!(usize::BITS <= u64::BITS);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topic {
+    RawBlock,
+    HashBlock,
+}
+
+impl Topic {
+    pub(crate) const ALL: [Topic; 2] = [Topic::RawBlock, Topic::HashBlock];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Topic::RawBlock => "rawblock",
+            Topic::HashBlock => "hashblock",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Topic::RawBlock => 0,
+            Topic::HashBlock => 1,
+        }
+    }
+
+    fn body(self, block: &crate::block::CheckedBlock) -> std::sync::Arc<[u8]> {
+        match self {
+            Topic::RawBlock => std::sync::Arc::from(block.raw()),
+            Topic::HashBlock => {
+                let mut hash = block.position().hash().to_byte_array();
+                hash.reverse();
+                std::sync::Arc::from(hash)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TopicSet([bool; Topic::ALL.len()]);
+
+impl TopicSet {
+    fn only(topic: Topic) -> Self {
+        Self([false; Topic::ALL.len()]).with(topic)
+    }
+
+    fn with(mut self, topic: Topic) -> Self {
+        self.0[topic.index()] = true;
+        self
+    }
+
+    fn contains(self, topic: Topic) -> bool {
+        self.0[topic.index()]
+    }
+
+    fn iter(self) -> impl Iterator<Item = Topic> {
+        Topic::ALL
+            .into_iter()
+            .filter(move |topic| self.contains(*topic))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct BlockBody {
+    topic: Topic,
+    body: std::sync::Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Message {
+    topic: Topic,
+    body: std::sync::Arc<[u8]>,
+    sequence: u32,
+}
+
+#[derive(Debug)]
+pub struct MessageSender {
+    messages: tokio::sync::mpsc::Sender<Message>,
+    topics: TopicSet,
+    sequences: [u32; Topic::ALL.len()],
+    clock: fn() -> u64,
+    has_left_initial_download: bool,
+}
+
+impl MessageSender {
+    pub(crate) fn clock(&self) -> u64 {
+        (self.clock)()
+    }
+
+    pub(crate) fn block_bodies<'a>(
+        &mut self,
+        blocks: impl Iterator<Item = &'a crate::block::CheckedBlock>,
+        is_initial_download: bool,
+    ) -> Vec<BlockBody> {
+        if !is_initial_download {
+            self.has_left_initial_download = true;
+        }
+        if !self.has_left_initial_download {
+            return Vec::new();
+        }
+        blocks
+            .flat_map(|block| {
+                self.topics.iter().map(|topic| BlockBody {
+                    topic,
+                    body: topic.body(block),
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn send_all(&mut self, bodies: Vec<BlockBody>) {
+        for BlockBody { topic, body } in bodies {
+            self.send(topic, body);
+        }
+    }
+
+    fn send(&mut self, topic: Topic, body: std::sync::Arc<[u8]>) {
+        let next_sequence = &mut self.sequences[topic.index()];
+        let sequence = *next_sequence;
+        *next_sequence = sequence.wrapping_add(1);
+        match self.messages.try_send(Message {
+            topic,
+            body,
+            sequence,
+        }) {
+            Ok(())
+            | Err(
+                tokio::sync::mpsc::error::TrySendError::Full(_)
+                | tokio::sync::mpsc::error::TrySendError::Closed(_),
+            ) => {}
+        }
+    }
+}
+
+fn channel(topics: TopicSet, clock: fn() -> u64) -> (MessageSender, MessageReceiver) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(MESSAGE_CHANNEL_CAPACITY);
+    (
+        MessageSender {
+            messages: sender,
+            topics,
+            sequences: [0; Topic::ALL.len()],
+            clock,
+            has_left_initial_download: false,
+        },
+        MessageReceiver {
+            messages: receiver,
+            sequences: [0; Topic::ALL.len()],
+        },
+    )
+}
+
+struct Received {
+    message: Message,
+    missed: u32,
+}
+
+struct MessageReceiver {
+    messages: tokio::sync::mpsc::Receiver<Message>,
+    sequences: [u32; Topic::ALL.len()],
+}
+
+impl MessageReceiver {
+    fn poll_recv(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Received>> {
+        self.messages.poll_recv(context).map(|received| {
+            let message = received?;
+            let next_sequence = &mut self.sequences[message.topic.index()];
+            let missed = message.sequence.wrapping_sub(*next_sequence);
+            *next_sequence = message.sequence.wrapping_add(1);
+            Some(Received { message, missed })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Addresses {
+    pub rawblock: Option<std::net::SocketAddr>,
+    pub hashblock: Option<std::net::SocketAddr>,
+}
+
+fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)> {
+    let mut endpoints: Vec<(std::net::SocketAddr, TopicSet)> = Vec::new();
+    for topic in Topic::ALL {
+        let address = match topic {
+            Topic::RawBlock => addresses.rawblock,
+            Topic::HashBlock => addresses.hashblock,
+        };
+        let Some(address) = address else {
+            continue;
+        };
+        let shared = endpoints
+            .iter_mut()
+            .find(|(planned, _)| *planned == address && address.port() != 0);
+        match shared {
+            Some((_, topics)) => *topics = topics.with(topic),
+            None => endpoints.push((address, TopicSet::only(topic))),
+        }
+    }
+    endpoints
+}
+
+#[derive(Debug)]
+pub struct BindError {
+    address: std::net::SocketAddr,
+    error: std::io::Error,
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.address, self.error)
+    }
+}
+
+struct Endpoint {
+    listener: tokio::net::TcpListener,
+    address: std::net::SocketAddr,
+    topics: TopicSet,
+}
+
+impl Endpoint {
+    fn bind(address: std::net::SocketAddr, topics: TopicSet) -> Result<Self, std::io::Error> {
+        let socket = crate::http::bind(address)?;
+        socket.set_keepalive(true)?;
+        let listener = socket.listen(LISTEN_BACKLOG)?;
+        let address = listener.local_addr()?;
+        Ok(Self {
+            listener,
+            address,
+            topics,
+        })
+    }
+}
+
+pub fn bind(
+    addresses: Addresses,
+    clock: fn() -> u64,
+) -> Result<Option<(MessageSender, Publisher)>, BindError> {
+    let mut endpoints = Vec::new();
+    let mut topics: Option<TopicSet> = None;
+    for (address, endpoint_topics) in plan_endpoints(addresses) {
+        let endpoint = Endpoint::bind(address, endpoint_topics)
+            .map_err(|error| BindError { address, error })?;
+        endpoints.push(endpoint);
+        topics = Some(match topics {
+            Some(topics) => endpoint_topics.iter().fold(topics, TopicSet::with),
+            None => endpoint_topics,
+        });
+    }
+    Ok(topics.map(|topics| {
+        let (sender, receiver) = channel(topics, clock);
+        (sender, Publisher::new(endpoints, receiver))
+    }))
+}
+
+pub struct Publisher {
+    endpoints: Vec<Endpoint>,
+    messages: MessageReceiver,
+    subscribers: Vec<Subscriber>,
+    accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl Publisher {
+    fn new(endpoints: Vec<Endpoint>, messages: MessageReceiver) -> Self {
+        Self {
+            endpoints,
+            messages,
+            subscribers: Vec::new(),
+            accept_wait: None,
+        }
+    }
+
+    pub fn addresses(&self) -> impl Iterator<Item = (Topic, std::net::SocketAddr)> {
+        self.endpoints.iter().flat_map(|endpoint| {
+            endpoint
+                .topics
+                .iter()
+                .map(|topic| (topic, endpoint.address))
+        })
+    }
+
+    pub async fn serve(mut self, metrics: &crate::metrics::Metrics) -> std::convert::Infallible {
+        std::future::poll_fn(|context| {
+            self.poll(context, metrics);
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn poll(&mut self, context: &mut std::task::Context<'_>, metrics: &crate::metrics::Metrics) {
+        self.poll_accept(context);
+        for _ in 0..MESSAGES_PER_POLL_MAX {
+            self.poll_subscribers(context, metrics);
+            match self.messages.poll_recv(context) {
+                std::task::Poll::Ready(Some(received)) => self.publish(&received, metrics),
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => return,
+            }
+        }
+        context.waker().wake_by_ref();
+    }
+
+    fn poll_accept(&mut self, context: &mut std::task::Context<'_>) {
+        if self.accept_wait.is_none() && self.accept_ready(context).is_err() {
+            self.accept_wait = Some(Box::pin(tokio::time::sleep(crate::http::ACCEPT_ERROR_WAIT)));
+        }
+        if let Some(wait) = &mut self.accept_wait
+            && wait.as_mut().poll(context).is_ready()
+        {
+            self.accept_wait = None;
+            context.waker().wake_by_ref();
+        }
+    }
+
+    fn accept_ready(&mut self, context: &mut std::task::Context<'_>) -> Result<(), std::io::Error> {
+        for endpoint in &self.endpoints {
+            while self.subscribers.len() < SUBSCRIBERS_MAX {
+                match endpoint.listener.poll_accept(context) {
+                    std::task::Poll::Ready(accepted) => {
+                        let (stream, _) = accepted?;
+                        if stream.set_nodelay(true).is_ok() {
+                            self.subscribers
+                                .push(Subscriber::new(stream, endpoint.topics));
+                        }
+                    }
+                    std::task::Poll::Pending => break,
+                }
+            }
+        }
+        assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
+        Ok(())
+    }
+
+    fn poll_subscribers(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+    ) {
+        let count_before = self.subscribers.len();
+        self.subscribers
+            .retain_mut(|subscriber| subscriber.poll(context, metrics).is_ok());
+        if count_before == SUBSCRIBERS_MAX && self.subscribers.len() != count_before {
+            context.waker().wake_by_ref();
+        }
+        for topic in Topic::ALL {
+            let count = self
+                .subscribers
+                .iter()
+                .filter(|subscriber| subscriber.is_subscribed(topic))
+                .count();
+            metrics.set_zmq_subscribers(topic, count);
+        }
+    }
+
+    fn publish(&mut self, received: &Received, metrics: &crate::metrics::Metrics) {
+        let message = &received.message;
+        for subscriber in &mut self.subscribers {
+            if subscriber.is_subscribed(message.topic) {
+                metrics.zmq_messages_dropped(message.topic, received.missed);
+                if subscriber.queue.len() < SUBSCRIBER_QUEUE_CAPACITY {
+                    subscriber.queue.push_back(message.clone());
+                } else {
+                    metrics.zmq_messages_dropped(message.topic, 1);
+                }
+            }
+        }
+    }
+}
+
+struct Closed;
+
+struct Write {
+    bytes: Vec<u8>,
+    written: usize,
+    topic: Option<Topic>,
+}
+
+struct Subscriber {
+    stream: tokio::net::TcpStream,
+    topics: TopicSet,
+    session: Session,
+    handshake_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    write: Option<Write>,
+    queue: std::collections::VecDeque<Message>,
+}
+
+impl Subscriber {
+    fn new(stream: tokio::net::TcpStream, topics: TopicSet) -> Self {
+        Self {
+            stream,
+            topics,
+            session: Session::new(),
+            handshake_deadline: Box::pin(tokio::time::sleep(HANDSHAKE_TIMEOUT)),
+            write: None,
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn is_subscribed(&self, topic: Topic) -> bool {
+        self.topics.contains(topic) && self.session.is_subscribed(topic)
+    }
+
+    fn poll(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+    ) -> Result<(), Closed> {
+        if !self.session.is_active() && self.handshake_deadline.as_mut().poll(context).is_ready() {
+            return Err(Closed);
+        }
+        self.poll_read(context)?;
+        self.poll_write(context, metrics)
+    }
+
+    fn poll_read(&mut self, context: &mut std::task::Context<'_>) -> Result<(), Closed> {
+        use tokio::io::AsyncRead;
+
+        for _ in 0..READS_PER_POLL_MAX {
+            let mut bytes = [0u8; READ_LENGTH];
+            let mut buffer = tokio::io::ReadBuf::new(&mut bytes);
+            match std::pin::Pin::new(&mut self.stream).poll_read(context, &mut buffer) {
+                std::task::Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {
+                    self.session.receive(buffer.filled()).map_err(|_| Closed)?;
+                }
+                std::task::Poll::Ready(Ok(()) | Err(_)) => return Err(Closed),
+                std::task::Poll::Pending => return Ok(()),
+            }
+        }
+        context.waker().wake_by_ref();
+        Ok(())
+    }
+
+    fn poll_write(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+    ) -> Result<(), Closed> {
+        use tokio::io::AsyncWrite;
+
+        for _ in 0..WRITES_PER_POLL_MAX {
+            if self.write.is_none() {
+                self.write = self.next_write();
+            }
+            let Some(write) = &mut self.write else {
+                return Ok(());
+            };
+            assert!(write.written < write.bytes.len());
+            match std::pin::Pin::new(&mut self.stream)
+                .poll_write(context, &write.bytes[write.written..])
+            {
+                std::task::Poll::Ready(Ok(0) | Err(_)) => return Err(Closed),
+                std::task::Poll::Ready(Ok(count)) => {
+                    write.written += count;
+                    if write.written == write.bytes.len() {
+                        if let Some(topic) = write.topic {
+                            metrics.zmq_message_sent(topic);
+                        }
+                        self.write = None;
+                    }
+                }
+                std::task::Poll::Pending => return Ok(()),
+            }
+        }
+        context.waker().wake_by_ref();
+        Ok(())
+    }
+
+    fn next_write(&mut self) -> Option<Write> {
+        let output = std::mem::take(&mut self.session.output);
+        if !output.is_empty() {
+            return Some(Write {
+                bytes: output,
+                written: 0,
+                topic: None,
+            });
+        }
+        let message = self.queue.pop_front()?;
+        Some(Write {
+            bytes: encode_message(&message),
+            written: 0,
+            topic: Some(message.topic),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtocolError {
+    InvalidGreeting,
+    ReservedFlags,
+    InvalidCommandFlags,
+    FrameTooLarge,
+    InvalidCommand,
+    InvalidReady,
+    InvalidSocketType,
+    TooManySubscriptions,
+    SubscriptionTooLong,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Phase {
+    Greeting,
+    Ready,
+    Active { subscriptions: Vec<Vec<u8>> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Session {
+    phase: Phase,
+    input: Vec<u8>,
+    output: Vec<u8>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Greeting,
+            input: Vec::new(),
+            output: encode_greeting().to_vec(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        match self.phase {
+            Phase::Greeting | Phase::Ready => false,
+            Phase::Active { .. } => true,
+        }
+    }
+
+    fn is_subscribed(&self, topic: Topic) -> bool {
+        match &self.phase {
+            Phase::Greeting | Phase::Ready => false,
+            Phase::Active { subscriptions } => subscriptions
+                .iter()
+                .any(|prefix| topic.name().as_bytes().starts_with(prefix)),
+        }
+    }
+
+    fn receive(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
+        assert!(bytes.len() <= READ_LENGTH);
+        self.input.extend_from_slice(bytes);
+        let mut input_length = self.input.len();
+        while self.step()? {
+            assert!(self.input.len() < input_length);
+            input_length = self.input.len();
+        }
+        assert!(self.input.len() < FRAME_HEAD_LENGTH_MAX + FRAME_BODY_LENGTH_MAX);
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<bool, ProtocolError> {
+        match &mut self.phase {
+            Phase::Greeting => {
+                let Some(greeting) = self.input.first_chunk() else {
+                    return Ok(false);
+                };
+                parse_greeting(greeting)?;
+                self.input.drain(..GREETING_LENGTH);
+                encode_ready(&mut self.output);
+                self.phase = Phase::Ready;
+            }
+            Phase::Ready => {
+                let Some(frame) = take_frame(&mut self.input)? else {
+                    return Ok(false);
+                };
+                parse_ready(&frame)?;
+                self.phase = Phase::Active {
+                    subscriptions: Vec::new(),
+                };
+            }
+            Phase::Active { subscriptions } => {
+                let Some(frame) = take_frame(&mut self.input)? else {
+                    return Ok(false);
+                };
+                match parse_client_frame(&frame)? {
+                    ClientAction::Subscribe(prefix) => {
+                        if !subscriptions.iter().any(|known| known == prefix) {
+                            if subscriptions.len() == SUBSCRIPTIONS_MAX {
+                                return Err(ProtocolError::TooManySubscriptions);
+                            }
+                            subscriptions.push(prefix.to_vec());
+                        }
+                    }
+                    ClientAction::Cancel(prefix) => {
+                        subscriptions.retain(|known| known != prefix);
+                    }
+                    ClientAction::Ping(ping_context) => {
+                        if self.output.len() < PONG_BACKLOG_LENGTH_MAX {
+                            encode_command(&mut self.output, b"\x04PONG", ping_context);
+                        }
+                    }
+                    ClientAction::Ignore => {}
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn encode_greeting() -> [u8; GREETING_LENGTH] {
+    let mut greeting = [0u8; GREETING_LENGTH];
+    greeting[0] = 0xFF;
+    greeting[9] = 0x7F;
+    greeting[10] = 3;
+    greeting[11] = 1;
+    greeting[MECHANISM_OFFSET..AS_SERVER_OFFSET].copy_from_slice(&NULL_MECHANISM);
+    greeting
+}
+
+fn parse_greeting(greeting: &[u8; GREETING_LENGTH]) -> Result<(), ProtocolError> {
+    let is_valid = greeting[0] == 0xFF
+        && greeting[9] == 0x7F
+        && greeting[10] == 3
+        && greeting[MECHANISM_OFFSET..AS_SERVER_OFFSET] == NULL_MECHANISM
+        && greeting[AS_SERVER_OFFSET] == 0;
+    if is_valid {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidGreeting)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Command,
+    Message { has_more: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Frame {
+    kind: FrameKind,
+    body: Vec<u8>,
+}
+
+fn take_frame(input: &mut Vec<u8>) -> Result<Option<Frame>, ProtocolError> {
+    let Some((&flags, rest)) = input.split_first() else {
+        return Ok(None);
+    };
+    if flags & FLAGS_RESERVED_MASK != 0 {
+        return Err(ProtocolError::ReservedFlags);
+    }
+    let has_more = flags & FLAG_MORE != 0;
+    let kind = if flags & FLAG_COMMAND == 0 {
+        FrameKind::Message { has_more }
+    } else if has_more {
+        return Err(ProtocolError::InvalidCommandFlags);
+    } else {
+        FrameKind::Command
+    };
+    let (length, rest) = if flags & FLAG_LONG == 0 {
+        let Some((&length, rest)) = rest.split_first() else {
+            return Ok(None);
+        };
+        (u64::from(length), rest)
+    } else {
+        let Some((&length, rest)) = rest.split_first_chunk() else {
+            return Ok(None);
+        };
+        (u64::from_be_bytes(length), rest)
+    };
+    let length = match usize::try_from(length) {
+        Ok(length) if length <= FRAME_BODY_LENGTH_MAX => length,
+        Ok(_) | Err(_) => return Err(ProtocolError::FrameTooLarge),
+    };
+    let Some((body, rest)) = rest.split_at_checked(length) else {
+        return Ok(None);
+    };
+    let body = body.to_vec();
+    let frame_length = input.len() - rest.len();
+    input.drain(..frame_length);
+    Ok(Some(Frame { kind, body }))
+}
+
+fn encode_frame(out: &mut Vec<u8>, kind: FrameKind, body: &[u8]) {
+    let flags = match kind {
+        FrameKind::Command => FLAG_COMMAND,
+        FrameKind::Message { has_more: true } => FLAG_MORE,
+        FrameKind::Message { has_more: false } => 0,
+    };
+    match u8::try_from(body.len()) {
+        Ok(length) => out.extend_from_slice(&[flags, length]),
+        Err(_) => {
+            out.push(flags | FLAG_LONG);
+            out.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(body);
+}
+
+fn encode_command(out: &mut Vec<u8>, name: &[u8], data: &[u8]) {
+    assert_eq!(name.first().copied().map(usize::from), Some(name.len() - 1));
+    encode_frame(out, FrameKind::Command, &[name, data].concat());
+}
+
+fn encode_ready(out: &mut Vec<u8>) {
+    encode_command(out, b"\x05READY", b"\x0bSocket-Type\0\0\0\x03PUB");
+}
+
+fn encode_message(message: &Message) -> Vec<u8> {
+    let topic = message.topic.name().as_bytes();
+    let sequence = message.sequence.to_le_bytes();
+    let frames_length = topic.len() + message.body.len() + sequence.len();
+    let mut out = Vec::with_capacity(3 * FRAME_HEAD_LENGTH_MAX + frames_length);
+    encode_frame(&mut out, FrameKind::Message { has_more: true }, topic);
+    encode_frame(
+        &mut out,
+        FrameKind::Message { has_more: true },
+        &message.body,
+    );
+    encode_frame(&mut out, FrameKind::Message { has_more: false }, &sequence);
+    out
+}
+
+fn parse_command(body: &[u8]) -> Result<(&[u8], &[u8]), ProtocolError> {
+    let (&name_length, rest) = body.split_first().ok_or(ProtocolError::InvalidCommand)?;
+    rest.split_at_checked(usize::from(name_length))
+        .ok_or(ProtocolError::InvalidCommand)
+}
+
+fn parse_property(metadata: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let (&name_length, rest) = metadata.split_first()?;
+    let (name, rest) = rest.split_at_checked(usize::from(name_length))?;
+    let (&value_length, rest) = rest.split_first_chunk()?;
+    let value_length = usize::try_from(u32::from_be_bytes(value_length)).ok()?;
+    let (value, rest) = rest.split_at_checked(value_length)?;
+    (!name.is_empty()).then_some((name, value, rest))
+}
+
+fn parse_ready(frame: &Frame) -> Result<(), ProtocolError> {
+    if frame.kind != FrameKind::Command {
+        return Err(ProtocolError::InvalidReady);
+    }
+    let (name, mut metadata) = parse_command(&frame.body)?;
+    if name != b"READY" {
+        return Err(ProtocolError::InvalidReady);
+    }
+    let mut has_socket_type = false;
+    while !metadata.is_empty() {
+        let (name, value, rest) = parse_property(metadata).ok_or(ProtocolError::InvalidReady)?;
+        if name.eq_ignore_ascii_case(b"Socket-Type") {
+            if value != b"SUB" && value != b"XSUB" {
+                return Err(ProtocolError::InvalidSocketType);
+            }
+            has_socket_type = true;
+        }
+        metadata = rest;
+    }
+    if has_socket_type {
+        Ok(())
+    } else {
+        Err(ProtocolError::InvalidSocketType)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientAction<'a> {
+    Subscribe(&'a [u8]),
+    Cancel(&'a [u8]),
+    Ping(&'a [u8]),
+    Ignore,
+}
+
+fn parse_subscription(prefix: &[u8]) -> Result<&[u8], ProtocolError> {
+    if prefix.len() <= SUBSCRIPTION_LENGTH_MAX {
+        Ok(prefix)
+    } else {
+        Err(ProtocolError::SubscriptionTooLong)
+    }
+}
+
+fn parse_client_frame(frame: &Frame) -> Result<ClientAction<'_>, ProtocolError> {
+    match frame.kind {
+        FrameKind::Command => {
+            let (name, data) = parse_command(&frame.body)?;
+            match name {
+                b"SUBSCRIBE" => Ok(ClientAction::Subscribe(parse_subscription(data)?)),
+                b"CANCEL" => Ok(ClientAction::Cancel(parse_subscription(data)?)),
+                b"PING" => match data.split_first_chunk::<2>() {
+                    Some((_, context)) if context.len() <= PING_CONTEXT_LENGTH_MAX => {
+                        Ok(ClientAction::Ping(context))
+                    }
+                    Some(_) | None => Err(ProtocolError::InvalidCommand),
+                },
+                b"PONG" => Ok(ClientAction::Ignore),
+                _ => Err(ProtocolError::InvalidCommand),
+            }
+        }
+        FrameKind::Message { has_more: true } => Ok(ClientAction::Ignore),
+        FrameKind::Message { has_more: false } => match frame.body.split_first() {
+            Some((1, prefix)) => Ok(ClientAction::Subscribe(parse_subscription(prefix)?)),
+            Some((0, prefix)) => Ok(ClientAction::Cancel(parse_subscription(prefix)?)),
+            Some(_) | None => Ok(ClientAction::Ignore),
+        },
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+#[cfg_attr(false, mutants::skip)]
+pub(crate) mod fuzz {
+    pub fn zmq(data: &[u8]) {
+        let split_length = data.last().map_or(1, |byte| 1 + usize::from(*byte) % 64);
+        let whole = receive_all(data, super::READ_LENGTH);
+        assert_eq!(whole, receive_all(data, split_length));
+        if let Ok(session) = whole {
+            assert_session(session);
+        }
+    }
+
+    fn receive_all(
+        data: &[u8],
+        read_length: usize,
+    ) -> Result<super::Session, super::ProtocolError> {
+        let mut session = super::Session::new();
+        for bytes in data.chunks(read_length) {
+            session.receive(bytes)?;
+        }
+        Ok(session)
+    }
+
+    fn assert_session(session: super::Session) {
+        let mut output = session.output;
+        let output_length_max = super::PONG_BACKLOG_LENGTH_MAX + 7 + super::PING_CONTEXT_LENGTH_MAX;
+        assert!(output.len() <= output_length_max);
+        assert_eq!(
+            output.drain(..super::GREETING_LENGTH).as_slice(),
+            super::encode_greeting()
+        );
+        let mut commands = Vec::new();
+        while let Some(frame) = super::take_frame(&mut output).unwrap() {
+            assert_eq!(frame.kind, super::FrameKind::Command);
+            commands.push(super::parse_command(&frame.body).unwrap().0.to_vec());
+        }
+        assert!(output.is_empty());
+        match session.phase {
+            super::Phase::Greeting => assert!(commands.is_empty()),
+            super::Phase::Ready => assert_eq!(commands, [b"READY"]),
+            super::Phase::Active { subscriptions } => {
+                assert_eq!(commands.remove(0), b"READY");
+                assert!(commands.iter().all(|name| name == b"PONG"));
+                assert!(subscriptions.len() <= super::SUBSCRIPTIONS_MAX);
+                for (index, prefix) in subscriptions.iter().enumerate() {
+                    assert!(prefix.len() <= super::SUBSCRIPTION_LENGTH_MAX);
+                    assert!(!subscriptions[..index].contains(prefix));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) struct Published(super::MessageReceiver);
+
+    impl Published {
+        pub(crate) fn take(&mut self) -> Option<(super::Topic, Vec<u8>, u32)> {
+            let message = self.0.messages.try_recv().ok()?;
+            Some((message.topic, message.body.to_vec(), message.sequence))
+        }
+    }
+
+    pub(crate) fn channel(clock: fn() -> u64) -> (super::MessageSender, Published) {
+        let topics = super::TopicSet::only(super::Topic::RawBlock).with(super::Topic::HashBlock);
+        let (sender, receiver) = super::channel(topics, clock);
+        (sender, Published(receiver))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LOCALHOST: std::net::SocketAddr =
+        std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
+    const READY_SUB: &[u8] = b"\x04\x19\x05READY\x0bSocket-Type\0\0\0\x03SUB";
+
+    const LAST: super::FrameKind = super::FrameKind::Message { has_more: false };
+
+    const MORE: super::FrameKind = super::FrameKind::Message { has_more: true };
+
+    fn command(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        super::encode_command(&mut out, name, data);
+        out
+    }
+
+    fn frame(kind: super::FrameKind, body: &[u8]) -> super::Frame {
+        super::Frame {
+            kind,
+            body: body.to_vec(),
+        }
+    }
+
+    fn ready_with(metadata: &[u8]) -> super::Frame {
+        frame(
+            super::FrameKind::Command,
+            &[b"\x05READY".as_slice(), metadata].concat(),
+        )
+    }
+
+    fn active_session() -> super::Session {
+        let mut session = super::Session::new();
+        session.receive(&super::encode_greeting()).unwrap();
+        session.receive(READY_SUB).unwrap();
+        assert!(session.is_active());
+        session.output.clear();
+        session
+    }
+
+    fn run(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(test);
+    }
+
+    async fn with_metrics(test: impl AsyncFnOnce(&crate::metrics::Metrics)) {
+        let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+            crate::chainparams::Network::Regtest,
+            crate::chain::DEFAULT_MEMPOOL_BYTES,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        test(&crate::metrics::Metrics::from_handle(&handle)).await;
+        owner.shutdown_without_flush().await.unwrap();
+    }
+
+    async fn serve_during<T>(
+        publisher: super::Publisher,
+        metrics: &crate::metrics::Metrics,
+        client: impl Future<Output = T>,
+    ) -> T {
+        let mut serve = std::pin::pin!(publisher.serve(metrics));
+        let mut client = std::pin::pin!(client);
+        std::future::poll_fn(|context| {
+            if let std::task::Poll::Ready(output) = client.as_mut().poll(context) {
+                return std::task::Poll::Ready(output);
+            }
+            match serve.as_mut().poll(context) {
+                std::task::Poll::Ready(never) => match never {},
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    fn bind_both() -> (super::MessageSender, super::Publisher, std::net::SocketAddr) {
+        let topics = super::TopicSet::only(super::Topic::RawBlock).with(super::Topic::HashBlock);
+        let endpoint = super::Endpoint::bind(LOCALHOST, topics).unwrap();
+        let address = endpoint.address;
+        let (sender, receiver) = super::channel(topics, || 0);
+        let publisher = super::Publisher::new(vec![endpoint], receiver);
+        (sender, publisher, address)
+    }
+
+    fn metric(metrics: &crate::metrics::Metrics, name: &str, topic: &str) -> u64 {
+        let prefix = format!("elo_zmq_{name}{{topic=\"{topic}\"}} ");
+        let text = metrics.text();
+        let value = text.lines().find_map(|line| line.strip_prefix(&prefix));
+        value.unwrap().parse().unwrap()
+    }
+
+    async fn read_frame(stream: &mut tokio::net::TcpStream) -> super::Frame {
+        let mut bytes = vec![stream.read_u8().await.unwrap()];
+        let length = if bytes[0] & super::FLAG_LONG == 0 {
+            usize::from(stream.read_u8().await.unwrap())
+        } else {
+            usize::try_from(stream.read_u64().await.unwrap()).unwrap()
+        };
+        let kind = match bytes[0] & !super::FLAG_LONG {
+            0 => LAST,
+            super::FLAG_MORE => MORE,
+            super::FLAG_COMMAND => super::FrameKind::Command,
+            flags => panic!("flags {flags:#x}"),
+        };
+        bytes.resize(length, 0);
+        stream.read_exact(&mut bytes).await.unwrap();
+        super::Frame { kind, body: bytes }
+    }
+
+    async fn read_message(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>, u32) {
+        let topic = read_frame(stream).await;
+        let body = read_frame(stream).await;
+        let sequence = read_frame(stream).await;
+        assert_eq!([topic.kind, body.kind, sequence.kind], [MORE, MORE, LAST]);
+        (
+            String::from_utf8(topic.body).unwrap(),
+            body.body,
+            u32::from_le_bytes(sequence.body.try_into().unwrap()),
+        )
+    }
+
+    async fn ping(stream: &mut tokio::net::TcpStream) {
+        stream
+            .write_all(&command(b"\x04PING", b"\0\0barrier"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame(stream).await,
+            frame(super::FrameKind::Command, b"\x04PONGbarrier")
+        );
+    }
+
+    async fn subscribe(address: std::net::SocketAddr, prefix: &[u8]) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut greeting = [0; super::GREETING_LENGTH];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(super::parse_greeting(&greeting), Ok(()));
+        stream.write_all(&super::encode_greeting()).await.unwrap();
+        stream.write_all(READY_SUB).await.unwrap();
+        assert_eq!(
+            read_frame(&mut stream).await,
+            ready_with(b"\x0bSocket-Type\0\0\0\x03PUB")
+        );
+        stream
+            .write_all(&command(b"\x09SUBSCRIBE", prefix))
+            .await
+            .unwrap();
+        ping(&mut stream).await;
+        stream
+    }
+
+    fn body(byte: u8, length: usize) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::from(vec![byte; length])
+    }
+
+    #[test]
+    fn greeting_is_zmtp_3_1_null_and_malformed_greetings_are_rejected() {
+        let good = super::encode_greeting();
+        assert_eq!(good[..16], *b"\xff\0\0\0\0\0\0\0\0\x7f\x03\x01NULL");
+        assert_eq!(good[16..], [0; 48]);
+        assert_eq!(super::parse_greeting(&good), Ok(()));
+
+        let mut libzmq = good;
+        libzmq[8] = 1;
+        libzmq[11] = 0;
+        assert_eq!(super::parse_greeting(&libzmq), Ok(()));
+
+        for (index, value) in [(0, 0), (9, 0), (10, 2), (12, b'P'), (31, 1), (32, 1)] {
+            let mut bad = good;
+            bad[index] = value;
+            assert_eq!(
+                super::parse_greeting(&bad),
+                Err(super::ProtocolError::InvalidGreeting),
+                "{index}"
+            );
+        }
+    }
+
+    #[test]
+    fn frames_round_trip_and_wait_for_their_last_byte() {
+        for kind in [super::FrameKind::Command, MORE, LAST] {
+            for (length, head_length) in [(0, 2), (255, 2), (256, 9), (4_096, 9)] {
+                let expected = frame(kind, &vec![0xAB; length]);
+                let mut bytes = Vec::new();
+                super::encode_frame(&mut bytes, kind, &expected.body);
+                assert_eq!(bytes.len(), head_length + length);
+
+                for cut in [0, 1, head_length - 1, bytes.len() - 1] {
+                    let mut part = bytes[..cut].to_vec();
+                    assert_eq!(super::take_frame(&mut part), Ok(None));
+                    assert_eq!(part, bytes[..cut]);
+                }
+                bytes.push(0x77);
+                assert_eq!(super::take_frame(&mut bytes), Ok(Some(expected)));
+                assert_eq!(bytes, [0x77]);
+            }
+        }
+    }
+
+    #[test]
+    fn frames_with_bad_flags_or_a_large_body_are_rejected() {
+        let mut too_large = vec![super::FLAG_LONG];
+        too_large.extend_from_slice(&4_097u64.to_be_bytes());
+        for (mut bytes, error) in [
+            (vec![0x08], super::ProtocolError::ReservedFlags),
+            (vec![0x80], super::ProtocolError::ReservedFlags),
+            (vec![0x05], super::ProtocolError::InvalidCommandFlags),
+            (too_large, super::ProtocolError::FrameTooLarge),
+            (vec![0x02; 9], super::ProtocolError::FrameTooLarge),
+        ] {
+            assert_eq!(super::take_frame(&mut bytes), Err(error));
+        }
+    }
+
+    #[test]
+    fn ready_needs_a_subscriber_socket_type() {
+        for metadata in [
+            b"\x0bSocket-Type\0\0\0\x03SUB".as_slice(),
+            b"\x0bSocket-Type\0\0\0\x04XSUB",
+            b"\x0bsocket-type\0\0\0\x03SUB",
+            b"\x08Identity\0\0\0\0\x0bSocket-Type\0\0\0\x03SUB",
+        ] {
+            assert_eq!(super::parse_ready(&ready_with(metadata)), Ok(()));
+        }
+        for metadata in [
+            b"".as_slice(),
+            b"\x08Identity\0\0\0\0",
+            b"\x0bSocket-Type\0\0\0\x03PUB",
+        ] {
+            assert_eq!(
+                super::parse_ready(&ready_with(metadata)),
+                Err(super::ProtocolError::InvalidSocketType)
+            );
+        }
+        for metadata in [
+            b"\0\0\0\0\0".as_slice(),
+            b"\x0bSocket",
+            b"\x0bSocket-Type\0\0\0",
+            b"\x0bSocket-Type\0\0\0\x04SUB",
+            b"\x0bSocket-Type\xff\xff\xff\xffSUB",
+        ] {
+            assert_eq!(
+                super::parse_ready(&ready_with(metadata)),
+                Err(super::ProtocolError::InvalidReady)
+            );
+        }
+        for frame in [
+            frame(super::FrameKind::Command, b"\x04PING\0\0"),
+            frame(LAST, &ready_with(b"\x0bSocket-Type\0\0\0\x03SUB").body),
+        ] {
+            assert_eq!(
+                super::parse_ready(&frame),
+                Err(super::ProtocolError::InvalidReady)
+            );
+        }
+    }
+
+    #[test]
+    fn client_frames_subscribe_cancel_and_ping() {
+        const COMMAND: super::FrameKind = super::FrameKind::Command;
+        for (kind, body, action) in [
+            (
+                COMMAND,
+                b"\x09SUBSCRIBEraw".as_slice(),
+                super::ClientAction::Subscribe(b"raw"),
+            ),
+            (LAST, b"\x01raw", super::ClientAction::Subscribe(b"raw")),
+            (
+                COMMAND,
+                b"\x06CANCELraw",
+                super::ClientAction::Cancel(b"raw"),
+            ),
+            (LAST, b"\0raw", super::ClientAction::Cancel(b"raw")),
+            (COMMAND, b"\x04PING\0\0", super::ClientAction::Ping(b"")),
+            (
+                COMMAND,
+                b"\x04PING\0\x010123456789abcdef",
+                super::ClientAction::Ping(b"0123456789abcdef"),
+            ),
+            (COMMAND, b"\x04PONG", super::ClientAction::Ignore),
+            (MORE, b"\x01raw", super::ClientAction::Ignore),
+            (LAST, b"\x02raw", super::ClientAction::Ignore),
+            (LAST, b"", super::ClientAction::Ignore),
+        ] {
+            assert_eq!(super::parse_client_frame(&frame(kind, body)), Ok(action));
+        }
+        for body in [
+            b"".as_slice(),
+            b"\x05PING",
+            b"\x04PING\0",
+            b"\x04PING\0\x000123456789abcdefg",
+            b"\x05ERROR\0",
+        ] {
+            assert_eq!(
+                super::parse_client_frame(&frame(COMMAND, body)),
+                Err(super::ProtocolError::InvalidCommand)
+            );
+        }
+        for (length, is_valid) in [(256, true), (257, false)] {
+            let prefix = vec![b'x'; length];
+            for (kind, head) in [
+                (COMMAND, b"\x09SUBSCRIBE".as_slice()),
+                (COMMAND, b"\x06CANCEL"),
+                (LAST, b"\x01"),
+                (LAST, b"\0"),
+            ] {
+                let frame = frame(kind, &[head, &prefix].concat());
+                assert_eq!(super::parse_client_frame(&frame).is_ok(), is_valid);
+            }
+        }
+    }
+
+    #[test]
+    fn session_keeps_one_copy_of_each_subscription_and_limits_them() {
+        let mut session = active_session();
+        assert!(!session.is_subscribed(super::Topic::HashBlock));
+        for _ in 0..2 {
+            session
+                .receive(&command(b"\x09SUBSCRIBE", b"hash"))
+                .unwrap();
+        }
+        assert!(session.is_subscribed(super::Topic::HashBlock));
+        assert!(!session.is_subscribed(super::Topic::RawBlock));
+        session.receive(&command(b"\x06CANCEL", b"hash")).unwrap();
+        assert!(!session.is_subscribed(super::Topic::HashBlock));
+
+        for index in 0..super::SUBSCRIPTIONS_MAX {
+            let prefix = index.to_be_bytes();
+            session
+                .receive(&command(b"\x09SUBSCRIBE", &prefix))
+                .unwrap();
+        }
+        session
+            .receive(&command(b"\x09SUBSCRIBE", &0usize.to_be_bytes()))
+            .unwrap();
+        assert_eq!(
+            session.receive(&command(b"\x09SUBSCRIBE", b"one more")),
+            Err(super::ProtocolError::TooManySubscriptions)
+        );
+    }
+
+    #[test]
+    fn session_bounds_the_pongs_that_a_client_does_not_read() {
+        let mut session = active_session();
+        let ping = command(b"\x04PING", b"\0\x00123456789");
+        session.receive(&ping).unwrap();
+        assert_eq!(session.output, command(b"\x04PONG", b"123456789"));
+        assert_eq!(super::PONG_BACKLOG_LENGTH_MAX % session.output.len(), 0);
+        for _ in 0..1_000 {
+            session.receive(&ping).unwrap();
+        }
+        assert_eq!(session.output.len(), super::PONG_BACKLOG_LENGTH_MAX);
+    }
+
+    #[test]
+    fn topics_share_an_endpoint_only_at_the_same_nonzero_port() {
+        let first: std::net::SocketAddr = "127.0.0.1:28332".parse().unwrap();
+        let second: std::net::SocketAddr = "127.0.0.1:28333".parse().unwrap();
+        let raw = super::TopicSet::only(super::Topic::RawBlock);
+        let hash = super::TopicSet::only(super::Topic::HashBlock);
+        let both = raw.with(super::Topic::HashBlock);
+        for (rawblock, hashblock, expected) in [
+            (None, None, vec![]),
+            (Some(first), None, vec![(first, raw)]),
+            (None, Some(first), vec![(first, hash)]),
+            (Some(first), Some(first), vec![(first, both)]),
+            (
+                Some(first),
+                Some(second),
+                vec![(first, raw), (second, hash)],
+            ),
+            (
+                Some(LOCALHOST),
+                Some(LOCALHOST),
+                vec![(LOCALHOST, raw), (LOCALHOST, hash)],
+            ),
+        ] {
+            assert_eq!(
+                super::plan_endpoints(super::Addresses {
+                    rawblock,
+                    hashblock
+                }),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn bind_serves_each_topic_with_an_address() {
+        run(async {
+            let bind = |rawblock, hashblock| {
+                super::bind(
+                    super::Addresses {
+                        rawblock,
+                        hashblock,
+                    },
+                    || 0,
+                )
+            };
+            assert!(bind(None, None).unwrap().is_none());
+
+            let (sender, publisher) = bind(None, Some(LOCALHOST)).unwrap().unwrap();
+            assert_eq!(
+                sender.topics,
+                super::TopicSet::only(super::Topic::HashBlock)
+            );
+            let addresses: Vec<_> = publisher.addresses().collect();
+            assert_eq!(addresses.len(), 1);
+            assert_eq!(addresses[0].0, super::Topic::HashBlock);
+            assert_ne!(addresses[0].1.port(), 0);
+
+            let error = bind(Some(addresses[0].1), None).err().unwrap();
+            assert!(
+                error.to_string().starts_with(&addresses[0].1.to_string()),
+                "{error}"
+            );
+
+            let (sender, publisher) = bind(Some(LOCALHOST), Some(LOCALHOST)).unwrap().unwrap();
+            assert!(super::Topic::ALL.into_iter().eq(sender.topics.iter()));
+            assert!(
+                super::Topic::ALL
+                    .into_iter()
+                    .eq(publisher.addresses().map(|(topic, _)| topic))
+            );
+        });
+    }
+
+    #[test]
+    fn accepted_connections_have_keepalive() {
+        run(async {
+            let topics = super::TopicSet::only(super::Topic::RawBlock);
+            let endpoint = super::Endpoint::bind(LOCALHOST, topics).unwrap();
+            let _client = tokio::net::TcpStream::connect(endpoint.address)
+                .await
+                .unwrap();
+            let (accepted, _) = endpoint.listener.accept().await.unwrap();
+            let accepted = tokio::net::TcpSocket::from_std_stream(accepted.into_std().unwrap());
+            assert!(accepted.keepalive().unwrap());
+        });
+    }
+
+    #[test]
+    fn subscribers_get_the_topics_of_their_prefixes_with_a_sequence_per_topic() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut both = subscribe(address, b"").await;
+                let mut hash_only = subscribe(address, b"hash").await;
+                assert_eq!(metric(metrics, "subscribers", "rawblock"), 1);
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 2);
+
+                sender.send(super::Topic::RawBlock, body(0x11, 300));
+                sender.send(super::Topic::HashBlock, body(0x22, 32));
+                let raw = ("rawblock".to_owned(), vec![0x11; 300], 0);
+                let hash = ("hashblock".to_owned(), vec![0x22; 32], 0);
+                assert_eq!(read_message(&mut both).await, raw);
+                assert_eq!(read_message(&mut both).await, hash);
+                assert_eq!(read_message(&mut hash_only).await, hash);
+
+                hash_only
+                    .write_all(&command(b"\x06CANCEL", b"hash"))
+                    .await
+                    .unwrap();
+                ping(&mut hash_only).await;
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 1);
+
+                sender.send(super::Topic::HashBlock, body(0x33, 32));
+                let hash = ("hashblock".to_owned(), vec![0x33; 32], 1);
+                assert_eq!(read_message(&mut both).await, hash);
+                ping(&mut hash_only).await;
+
+                drop(both);
+                while metric(metrics, "subscribers", "rawblock") != 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(metric(metrics, "messages_sent_total", "rawblock"), 1);
+                assert_eq!(metric(metrics, "messages_sent_total", "hashblock"), 3);
+                for topic in ["rawblock", "hashblock"] {
+                    assert_eq!(metric(metrics, "subscribers", topic), 0);
+                    assert_eq!(metric(metrics, "messages_dropped_total", topic), 0);
+                }
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_subscriber_gets_only_the_topics_of_its_endpoint() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher) = super::bind(
+                super::Addresses {
+                    rawblock: Some(LOCALHOST),
+                    hashblock: Some(LOCALHOST),
+                },
+                || 0,
+            )
+            .unwrap()
+            .unwrap();
+            let addresses: Vec<_> = publisher.addresses().collect();
+            serve_during(publisher, metrics, async {
+                for (topic, address) in addresses {
+                    let mut subscriber = subscribe(address, b"").await;
+                    for other in super::Topic::ALL {
+                        let count = u64::from(other == topic);
+                        assert_eq!(metric(metrics, "subscribers", other.name()), count);
+                        sender.send(other, body(0x77, 32));
+                    }
+                    let (name, _, _) = read_message(&mut subscriber).await;
+                    assert_eq!(name, topic.name());
+                    ping(&mut subscriber).await;
+                    drop(subscriber);
+                    while metric(metrics, "subscribers", topic.name()) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_subscriber_that_reads_gets_every_message_of_a_full_channel() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut subscriber = subscribe(address, b"hashblock").await;
+                let count = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                for _ in 0..count {
+                    sender.send(super::Topic::HashBlock, body(0x44, 32));
+                }
+                for sequence in 0..count {
+                    assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                }
+                assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 0);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_full_channel_leaves_a_gap_in_the_sequence_and_counts_it() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut subscriber = subscribe(address, b"hashblock").await;
+                let count = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                for _ in 0..count + 5 {
+                    sender.send(super::Topic::HashBlock, body(0x55, 32));
+                }
+                for sequence in 0..count {
+                    assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                }
+                sender.send(super::Topic::HashBlock, body(0x55, 32));
+                assert_eq!(read_message(&mut subscriber).await.2, count + 5);
+                assert_eq!(metric(metrics, "messages_dropped_total", "hashblock"), 5);
+                assert_eq!(metric(metrics, "messages_dropped_total", "rawblock"), 0);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_stalled_subscriber_stays_connected_and_loses_the_messages_above_its_queue() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut subscriber = subscribe(address, b"rawblock").await;
+                let large = body(0x66, 64 * 1_024);
+                let mut count = 0;
+                while metric(metrics, "messages_dropped_total", "rawblock") < 25 {
+                    sender.send(super::Topic::RawBlock, std::sync::Arc::clone(&large));
+                    count += 1;
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::pause();
+                tokio::time::advance(std::time::Duration::from_secs(3_600)).await;
+                tokio::time::resume();
+                tokio::task::yield_now().await;
+                assert_eq!(metric(metrics, "subscribers", "rawblock"), 1);
+
+                let kept = count - 25;
+                let sent = metric(metrics, "messages_sent_total", "rawblock");
+                let unsent = usize::try_from(u64::from(kept) - sent).unwrap();
+                assert_eq!(unsent, super::SUBSCRIBER_QUEUE_CAPACITY + 1);
+                for sequence in 0..kept {
+                    assert_eq!(read_message(&mut subscriber).await.2, sequence);
+                }
+                sender.send(super::Topic::RawBlock, large);
+                assert_eq!(read_message(&mut subscriber).await.2, count);
+                assert_eq!(metric(metrics, "messages_dropped_total", "rawblock"), 25);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_connection_with_no_handshake_closes_at_the_deadline() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let start = tokio::time::Instant::now();
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                let mut greeting = [0; super::GREETING_LENGTH];
+                client.read_exact(&mut greeting).await.unwrap();
+                tokio::time::pause();
+                assert_eq!(client.read(&mut greeting).await.unwrap(), 0);
+                assert!(start.elapsed() >= super::HANDSHAKE_TIMEOUT);
+                assert!(start.elapsed() < super::HANDSHAKE_TIMEOUT * 2);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_connection_that_breaks_the_protocol_closes() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut client = subscribe(address, b"").await;
+                client.write_all(&[0x80]).await.unwrap();
+                assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+                assert_eq!(metric(metrics, "subscribers", "rawblock"), 0);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_connection_above_the_limit_waits_for_a_free_slot() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut subscribers = Vec::new();
+                for _ in 0..super::SUBSCRIBERS_MAX {
+                    subscribers.push(subscribe(address, b"rawblock").await);
+                }
+                assert_eq!(metric(metrics, "subscribers", "rawblock"), 64);
+                let mut waiting = tokio::net::TcpStream::connect(address).await.unwrap();
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(waiting.try_read(&mut [0; 1]).is_err());
+                drop(subscribers.pop());
+                let greeting =
+                    tokio::time::timeout(super::HANDSHAKE_TIMEOUT / 2, waiting.read_u8());
+                assert_eq!(greeting.await.unwrap().unwrap(), 0xFF);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn a_full_publisher_wakes_itself_only_when_a_slot_is_free() {
+        #[derive(Default)]
+        struct Wakes(std::sync::atomic::AtomicUsize);
+
+        impl std::task::Wake for Wakes {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        run(with_metrics(async |metrics| {
+            let (_sender, mut publisher, address) = bind_both();
+            let mut poll_wakes = || {
+                let wakes = std::sync::Arc::new(Wakes::default());
+                let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
+                publisher.poll(&mut std::task::Context::from_waker(&waker), metrics);
+                let wakes = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
+                (publisher.subscribers.len(), wakes)
+            };
+            let mut clients = Vec::new();
+            for count in 1..=super::SUBSCRIBERS_MAX {
+                clients.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                while poll_wakes().0 < count {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(poll_wakes(), (super::SUBSCRIBERS_MAX, 0));
+            drop(clients.pop());
+            loop {
+                match poll_wakes() {
+                    (super::SUBSCRIBERS_MAX, wakes) => assert_eq!(wakes, 0),
+                    (count, wakes) => {
+                        assert_eq!((count, wakes), (super::SUBSCRIBERS_MAX - 1, 1));
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(clients.pop());
+            loop {
+                let (count, wakes) = poll_wakes();
+                assert_eq!(wakes, 0);
+                if count == super::SUBSCRIBERS_MAX - 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    #[test]
+    fn accepts_again_after_the_wait_for_an_accept_error() {
+        run(with_metrics(async |metrics| {
+            let (_sender, mut publisher, address) = bind_both();
+            let wait = std::time::Duration::from_millis(50);
+            publisher.accept_wait = Some(Box::pin(tokio::time::sleep(wait)));
+            serve_during(publisher, metrics, async {
+                let start = tokio::time::Instant::now();
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 0xFF);
+                assert!(start.elapsed() >= wait - std::time::Duration::from_millis(5));
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn fuzz_entry_point_takes_the_seeds_and_a_full_session() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/zmq");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            super::fuzz::zmq(&std::fs::read(entry.unwrap().path()).unwrap());
+            seeds += 1;
+        }
+        assert!(seeds >= 2, "{seeds}");
+        super::fuzz::zmq(&[]);
+        super::fuzz::zmq(&[0xFF; 128]);
+        let mut session = super::encode_greeting().to_vec();
+        session.extend_from_slice(READY_SUB);
+        session.extend_from_slice(&command(b"\x09SUBSCRIBE", b"rawblock"));
+        session.extend_from_slice(&command(b"\x04PING", b"\0\0context"));
+        session.extend_from_slice(&command(b"\x06CANCEL", b"rawblock"));
+        super::fuzz::zmq(&session);
+    }
+}

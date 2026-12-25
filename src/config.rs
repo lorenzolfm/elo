@@ -231,6 +231,8 @@ pub struct Section {
     pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
     pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
+    pub zmqpubrawblock: Option<Spanned<std::net::SocketAddr>>,
+    pub zmqpubhashblock: Option<Spanned<std::net::SocketAddr>>,
     pub v1: Option<Spanned<bool>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
@@ -890,6 +892,8 @@ impl Config {
                 .rpc_whitelist_default
                 .or(self.global.rpc_whitelist_default),
             rest: specific.rest.or(self.global.rest),
+            zmqpubrawblock: specific.zmqpubrawblock.or(self.global.zmqpubrawblock),
+            zmqpubhashblock: specific.zmqpubhashblock.or(self.global.zmqpubhashblock),
             v1: specific.v1.or(self.global.v1),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
@@ -1449,6 +1453,19 @@ fn apply_key(
             let flag = expect_bool("rest", value)?;
             set_once(&mut section.rest, "rest", flag, line)
         }
+        "zmqpubrawblock" => {
+            let address = expect_address("zmqpubrawblock", value)?;
+            set_once(&mut section.zmqpubrawblock, "zmqpubrawblock", address, line)
+        }
+        "zmqpubhashblock" => {
+            let address = expect_address("zmqpubhashblock", value)?;
+            set_once(
+                &mut section.zmqpubhashblock,
+                "zmqpubhashblock",
+                address,
+                line,
+            )
+        }
         "v1" => {
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
@@ -1565,6 +1582,8 @@ pub(crate) mod fuzz {
             rpc_whitelist,
             rpc_whitelist_default,
             rest,
+            zmqpubrawblock,
+            zmqpubhashblock,
             v1,
             script_threads,
             asmap,
@@ -1598,6 +1617,12 @@ pub(crate) mod fuzz {
         }
         if let Some(rpc) = rpc {
             assert!(rpc.line.get() <= line_count);
+        }
+        if let Some(zmqpubrawblock) = zmqpubrawblock {
+            assert!(zmqpubrawblock.line.get() <= line_count);
+        }
+        if let Some(zmqpubhashblock) = zmqpubhashblock {
+            assert!(zmqpubhashblock.line.get() <= line_count);
         }
         if let Some(rpc_cookie) = rpc_cookie {
             assert!(rpc_cookie.line.get() <= line_count);
@@ -1883,6 +1908,8 @@ pub(crate) mod fuzz {
             rpc_whitelist,
             rpc_whitelist_default,
             rest,
+            zmqpubrawblock,
+            zmqpubhashblock,
             v1,
             script_threads,
             asmap,
@@ -1925,6 +1952,16 @@ pub(crate) mod fuzz {
         if let Some(metrics) = metrics {
             out.push_str("metrics = ");
             push_escaped_string(out, &metrics.value.to_string());
+            out.push('\n');
+        }
+        if let Some(zmqpubrawblock) = zmqpubrawblock {
+            out.push_str("zmqpubrawblock = ");
+            push_escaped_string(out, &zmqpubrawblock.value.to_string());
+            out.push('\n');
+        }
+        if let Some(zmqpubhashblock) = zmqpubhashblock {
+            out.push_str("zmqpubhashblock = ");
+            push_escaped_string(out, &zmqpubhashblock.value.to_string());
             out.push('\n');
         }
         if let Some(rpc) = rpc {
@@ -3680,6 +3717,39 @@ no-onion = true
         ] {
             assert_eq!(super::signet_seed_node(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn zmq_keys_parse_and_override_per_network() {
+        let parsed = parse(
+            "zmqpubrawblock = 28332\nzmqpubhashblock = '127.0.0.1:28332'\n\n[regtest]\nzmqpubhashblock = 'localhost:28333'\n",
+        )
+        .unwrap();
+        let main = parsed.for_network(Network::Mainnet);
+        assert_eq!(
+            main.zmqpubrawblock.map(|s| s.value),
+            Some("127.0.0.1:28332".parse().unwrap())
+        );
+        assert_eq!(
+            main.zmqpubhashblock.map(|s| s.value),
+            Some("127.0.0.1:28332".parse().unwrap())
+        );
+
+        let regtest = parsed.for_network(Network::Regtest);
+        assert_eq!(
+            regtest.zmqpubrawblock.map(|s| s.value),
+            Some("127.0.0.1:28332".parse().unwrap())
+        );
+        assert_eq!(
+            regtest.zmqpubhashblock.map(|s| s.value),
+            Some("127.0.0.1:28333".parse().unwrap())
+        );
+
+        let dup = parse("zmqpubrawblock = 28332\nzmqpubrawblock = 28333\n").unwrap_err();
+        assert_eq!(
+            (dup.line, dup.kind),
+            (Some(2), ConfigErrorKind::DuplicateKey("zmqpubrawblock"))
+        );
     }
 
     #[test]

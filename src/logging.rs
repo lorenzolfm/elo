@@ -181,6 +181,10 @@ pub enum Event<'a> {
     RpcFailure {
         kind: crate::rpc::Failure,
     },
+    Zmq {
+        topic: crate::zmq::Topic,
+        address: std::net::SocketAddr,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -273,6 +277,7 @@ impl Event<'_> {
             Event::Rpc { .. } => "rpc",
             Event::RpcExposed { .. } => "rpc_exposed",
             Event::RpcFailure { .. } => "rpc_failure",
+            Event::Zmq { .. } => "zmq",
             Event::Index { .. } => "index",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -299,6 +304,7 @@ impl Event<'_> {
             | Event::Block { .. }
             | Event::Metrics { .. }
             | Event::Rpc { .. }
+            | Event::Zmq { .. }
             | Event::Index { .. }
             | Event::Migrate(_)
             | Event::Stopping { .. } => Level::Info,
@@ -501,6 +507,10 @@ impl Event<'_> {
                 }
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
+            Event::Zmq { topic, address } => {
+                line.field("topic", topic.name());
+                line.field("address", address);
+            }
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);

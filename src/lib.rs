@@ -80,6 +80,7 @@ mod utreexo_forest;
 mod utxo;
 mod utxo_forest;
 mod utxo_worker;
+pub mod zmq;
 
 #[cfg(test)]
 mod fixtures;
@@ -114,4 +115,5 @@ pub mod fuzz {
     pub use crate::utreexo_forest::fuzz::utreexo_forest;
     pub use crate::utxo::fuzz::utxo;
     pub use crate::utxo_forest::fuzz::utxo_forest;
+    pub use crate::zmq::fuzz::zmq;
 }

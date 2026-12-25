@@ -7432,3 +7432,188 @@ fn fee_estimates_match_bitcoind() {
     }
     assert!(found > 0);
 }
+
+#[test]
+fn zmq_publishes_each_block_that_bitcoind_mines_after_the_initial_download() {
+    use std::io::{Read, Write};
+
+    fn zmtp_greeting() -> [u8; 64] {
+        let mut greeting = [0u8; 64];
+        greeting[0] = 0xFF;
+        greeting[9] = 0x7F;
+        greeting[10] = 3;
+        greeting[11] = 1;
+        greeting[12..16].copy_from_slice(b"NULL");
+        greeting
+    }
+
+    fn zmtp_command(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(1 + name.len() + data.len());
+        body.push(u8::try_from(name.len()).unwrap());
+        body.extend_from_slice(name);
+        body.extend_from_slice(data);
+        let mut frame = Vec::with_capacity(2 + body.len());
+        frame.push(0x04);
+        frame.push(u8::try_from(body.len()).unwrap());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn zmtp_read_frame(stream: &mut std::net::TcpStream) -> (u8, Vec<u8>) {
+        let mut flags = [0u8; 1];
+        stream.read_exact(&mut flags).unwrap();
+        let len = if flags[0] & 0x02 != 0 {
+            let mut len_bytes = [0u8; 8];
+            stream.read_exact(&mut len_bytes).unwrap();
+            usize::try_from(u64::from_be_bytes(len_bytes)).unwrap()
+        } else {
+            let mut len_byte = [0u8; 1];
+            stream.read_exact(&mut len_byte).unwrap();
+            usize::from(len_byte[0])
+        };
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).unwrap();
+        (flags[0], body)
+    }
+
+    fn zmtp_connect(addr: &str, prefix: &[u8]) -> std::net::TcpStream {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(SYNC_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(SYNC_TIMEOUT)).unwrap();
+        let mut greeting = [0u8; 64];
+        stream.read_exact(&mut greeting).unwrap();
+        assert_eq!(greeting[0], 0xFF);
+        assert_eq!(greeting[9], 0x7F);
+        assert_eq!(greeting[10], 3);
+        stream.write_all(&zmtp_greeting()).unwrap();
+
+        let mut ready_data = Vec::new();
+        ready_data.push(11);
+        ready_data.extend_from_slice(b"Socket-Type");
+        ready_data.extend_from_slice(&3u32.to_be_bytes());
+        ready_data.extend_from_slice(b"SUB");
+        stream
+            .write_all(&zmtp_command(b"READY", &ready_data))
+            .unwrap();
+        let (flags, ready_body) = zmtp_read_frame(&mut stream);
+        assert_eq!(flags & 0x04, 0x04);
+        assert!(ready_body.starts_with(b"\x05READY"));
+
+        stream
+            .write_all(&zmtp_command(b"SUBSCRIBE", prefix))
+            .unwrap();
+        stream.write_all(&zmtp_command(b"PING", b"\0\0")).unwrap();
+        assert_eq!(zmtp_read_frame(&mut stream), (0x04, b"\x04PONG".to_vec()));
+        stream
+    }
+
+    fn zmtp_read_multipart(stream: &mut std::net::TcpStream) -> (Vec<u8>, Vec<u8>, u32) {
+        let (f1, topic) = zmtp_read_frame(stream);
+        assert_eq!(f1 & 0x05, 0x01);
+        let (f2, body) = zmtp_read_frame(stream);
+        assert_eq!(f2 & 0x05, 0x01);
+        let (f3, seq_bytes) = zmtp_read_frame(stream);
+        assert_eq!(f3 & 0x05, 0x00);
+        assert_eq!(seq_bytes.len(), 4);
+        let seq = u32::from_le_bytes([seq_bytes[0], seq_bytes[1], seq_bytes[2], seq_bytes[3]]);
+        (topic, body, seq)
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    let bitcoind = Bitcoind::start();
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 24 * 60 * 60;
+    bitcoind.cli(&["setmocktime", &two_days_ago.to_string()]);
+    bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
+    bitcoind.cli(&["setmocktime", "0"]);
+    let mut elo = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--peer")
+            .arg(bitcoind.peer.to_string())
+            .arg("--zmqpubrawblock")
+            .arg("127.0.0.1:0")
+            .arg("--zmqpubhashblock")
+            .arg("127.0.0.1:0")
+            .arg("regtest")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = lines(elo.0.stdout.take().unwrap());
+
+    let mut raw_addr = None;
+    let mut hash_addr = None;
+    let mut synced = false;
+    let deadline = std::time::Instant::now() + READY_TIMEOUT;
+    while raw_addr.is_none() || hash_addr.is_none() || !synced {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for elo zmq and tip"
+        );
+        let line = stdout.recv_timeout(remaining).unwrap();
+        if line.contains("event=zmq ") {
+            let mut topic = None;
+            let mut address = None;
+            for part in line.split_whitespace() {
+                if let Some(value) = part.strip_prefix("topic=") {
+                    topic = Some(value.to_owned());
+                } else if let Some(value) = part.strip_prefix("address=") {
+                    address = Some(value.to_owned());
+                }
+            }
+            match (topic.as_deref(), address) {
+                (Some("rawblock"), Some(addr)) => raw_addr = Some(addr),
+                (Some("hashblock"), Some(addr)) => hash_addr = Some(addr),
+                _ => {}
+            }
+        }
+        if line.contains("event=block ") && line.contains(" height=2 ") {
+            synced = true;
+        }
+    }
+
+    let mut raw_client = zmtp_connect(raw_addr.as_deref().unwrap(), b"rawblock");
+    let mut hash_client = zmtp_connect(hash_addr.as_deref().unwrap(), b"hashblock");
+
+    let mined = bitcoind.cli(&["generatetodescriptor", "3", WITNESS_OP_TRUE]);
+    let hashes: Vec<String> = mined
+        .split('"')
+        .filter(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(hashes.len(), 3);
+
+    for (index, expected_hash) in hashes.iter().enumerate() {
+        let expected_raw = bitcoind
+            .cli(&["getblock", expected_hash, "0"])
+            .trim()
+            .to_owned();
+        let expected_seq = u32::try_from(index).unwrap();
+
+        let (raw_topic, raw_body, raw_seq) = zmtp_read_multipart(&mut raw_client);
+        assert_eq!(raw_topic, b"rawblock");
+        assert_eq!(to_hex(&raw_body), expected_raw);
+        assert_eq!(raw_seq, expected_seq);
+
+        let (hash_topic, hash_body, hash_seq) = zmtp_read_multipart(&mut hash_client);
+        assert_eq!(hash_topic, b"hashblock");
+        assert_eq!(to_hex(&hash_body), *expected_hash);
+        assert_eq!(hash_seq, expected_seq);
+    }
+
+    elo.signal("SIGTERM");
+    assert_eq!(elo.exit_code(), Some(0));
+}

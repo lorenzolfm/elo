@@ -89,6 +89,12 @@ Options:
   --no-rest
       Disable the REST interface (overrides config).
       Mutually exclusive with --rest.
+  --zmqpubrawblock [<ip>:]<port>
+      Publish connected raw blocks over ZMQ (ZMTP 3.1 PUB). Port alone binds
+      127.0.0.1:<port>.
+  --zmqpubhashblock [<ip>:]<port>
+      Publish connected block hashes over ZMQ (ZMTP 3.1 PUB). Port alone binds
+      127.0.0.1:<port>.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
       Mutually exclusive with --no-v1.
@@ -158,7 +164,8 @@ Options:
   -V, --version
       Print version information and exit.
 
-For --metrics and --rpc, localhost:<port> binds 127.0.0.1:<port>.
+For --metrics, --rpc, --zmqpubrawblock, and --zmqpubhashblock, localhost:<port>
+binds 127.0.0.1:<port>.
 For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
@@ -168,23 +175,24 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
 metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip, rpc-whitelist,
-rpc-whitelist-default, rest, v1, script-threads, asmap, no-asmap,
-proxy, no-proxy, onion, no-onion, onlynet, peer, connect, signetchallenge,
-signetseednode). Set no-asmap = false to restore the embedded ASMap (the TOML
-equivalent of --embedded-asmap). Set no-proxy = true, no-onion = true, or
-no-rpc-auth = true to clear an inherited proxy address, onion address, or
-rpc-auth list (false is an error). Use a single-line or
-multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
-values), for rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (1 to
-64 entries), and for peer or connect (up to 8 targets per section).
-An empty peer array clears inherited targets; on regtest, elo then runs
-standalone and requires rpc. A connect array must have at least one target.
-signetchallenge and signetseednode (a string array) go under [signet], or at top
-level when the network is signet. An empty signetseednode array clears inherited
-seed nodes, and changing signetchallenge in [signet] or on the CLI clears
-inherited seed nodes. CLI flags override the active network section, then global
-settings, then built-in defaults. Each rpc-auth, rpc-allowip, rpc-whitelist,
-onlynet, peer, connect, or signetseednode setting replaces the inherited list.
+rpc-whitelist-default, rest, zmqpubrawblock, zmqpubhashblock, v1,
+script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
+peer, connect, signetchallenge, signetseednode). Set no-asmap = false to
+restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Set
+no-proxy = true, no-onion = true, or no-rpc-auth = true to clear an inherited
+proxy address, onion address, or rpc-auth list (false is an error). Use a
+single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
+ipv6, or onion values), for rpc-auth (1 to 16 entries), for rpc-allowip or
+rpc-whitelist (1 to 64 entries), and for peer or connect (up to 8 targets per
+section). An empty peer array clears inherited targets; on regtest, elo then
+runs standalone and requires rpc. A connect array must have at least one
+target. signetchallenge and signetseednode (a string array) go under [signet],
+or at top level when the network is signet. An empty signetseednode array
+clears inherited seed nodes, and changing signetchallenge in [signet] or on the
+CLI clears inherited seed nodes. CLI flags override the active network section,
+then global settings, then built-in defaults. Each rpc-auth, rpc-allowip,
+rpc-whitelist, onlynet, peer, connect, or signetseednode setting replaces the
+inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -282,6 +290,8 @@ struct Options {
     config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
+    zmqpubrawblock: Option<std::net::SocketAddr>,
+    zmqpubhashblock: Option<std::net::SocketAddr>,
     script_threads: elo::script_pool::ScriptThreads,
     asmap: AsmapOption,
     proxy: elo::net::ProxyConfig,
@@ -643,6 +653,22 @@ async fn run_opened(
                 .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
         })
         .transpose()?;
+    let zmq_addresses = elo::zmq::Addresses {
+        rawblock: options.zmqpubrawblock,
+        hashblock: options.zmqpubhashblock,
+    };
+    let zmq_publisher = match elo::zmq::bind(zmq_addresses, clock)
+        .map_err(|error| RunFailure::Fatal(format!("zmq: {error}")))?
+    {
+        Some((sender, publisher)) => {
+            chain
+                .attach_zmq(sender)
+                .await
+                .map_err(|error| RunFailure::Fatal(format!("chain: {error}")))?;
+            Some(publisher)
+        }
+        None => None,
+    };
     let anchors_outcome = anchor_removal
         .commit_with_outcome()
         .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?;
@@ -721,10 +747,21 @@ async fn run_opened(
             Some((server, rpc_listener))
         }
     };
+    if let Some(publisher) = &zmq_publisher {
+        for (topic, address) in publisher.addresses() {
+            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
+        }
+    }
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
             Some(listener) => metrics.serve(listener).await,
+            None => std::future::pending().await,
+        }
+    };
+    let zmq_serve = async {
+        match zmq_publisher {
+            Some(publisher) => publisher.serve(&metrics).await,
             None => std::future::pending().await,
         }
     };
@@ -791,10 +828,13 @@ async fn run_opened(
         let done = beside(
             serve,
             beside(
-                stop_rpc,
-                either(
-                    index_serve,
-                    either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+                zmq_serve,
+                beside(
+                    stop_rpc,
+                    either(
+                        index_serve,
+                        either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+                    ),
                 ),
             ),
         )
@@ -1693,6 +1733,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_whitelist: Option<Vec<elo::rpc::RpcWhitelistEntry>> = None;
     let mut rpc_whitelist_default = None;
     let mut rest = None;
+    let mut zmqpubrawblock = None;
+    let mut zmqpubhashblock = None;
     let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
@@ -1911,6 +1953,20 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     }
                     b"--rest" | b"--no-rest" => {
                         rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
+                    }
+                    b"--zmqpubrawblock" => {
+                        if zmqpubrawblock.is_some() {
+                            return Err(ParseError::DuplicateFlag("--zmqpubrawblock"));
+                        }
+                        let value = take_value("--zmqpubrawblock", inline, args, &mut index)?;
+                        zmqpubrawblock = Some(parse_bind_address("--zmqpubrawblock", value)?);
+                    }
+                    b"--zmqpubhashblock" => {
+                        if zmqpubhashblock.is_some() {
+                            return Err(ParseError::DuplicateFlag("--zmqpubhashblock"));
+                        }
+                        let value = take_value("--zmqpubhashblock", inline, args, &mut index)?;
+                        zmqpubhashblock = Some(parse_bind_address("--zmqpubhashblock", value)?);
                     }
                     b"--v1" | b"--no-v1" => {
                         force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
@@ -2257,6 +2313,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
+        zmqpubrawblock = zmqpubrawblock.or_else(|| section.zmqpubrawblock.map(|entry| entry.value));
+        zmqpubhashblock =
+            zmqpubhashblock.or_else(|| section.zmqpubhashblock.map(|entry| entry.value));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
         script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
@@ -2523,6 +2582,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         config,
         metrics,
         rpc,
+        zmqpubrawblock,
+        zmqpubhashblock,
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
@@ -6251,6 +6312,76 @@ peer = [
         assert_eq!(warning(&["--signetseednode", "45.79.52.207"]), None);
         assert_eq!(warning(&["--peer", "127.0.0.1"]), None);
         assert_eq!(warning(&["--connect", "127.0.0.1"]), None);
+    }
+
+    #[test]
+    fn zmq_flags_parse_and_override_config() {
+        let parsed = parse_options(&[
+            "--zmqpubrawblock",
+            "28332",
+            "--zmqpubhashblock=localhost:28333",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.zmqpubrawblock,
+            Some("127.0.0.1:28332".parse().unwrap())
+        );
+        assert_eq!(
+            parsed.zmqpubhashblock,
+            Some("127.0.0.1:28333".parse().unwrap())
+        );
+
+        assert_eq!(
+            parse_result(&[
+                "--zmqpubrawblock",
+                "28332",
+                "--zmqpubrawblock",
+                "28334",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--zmqpubrawblock"))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--zmqpubhashblock",
+                "28332",
+                "--zmqpubhashblock",
+                "28334",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--zmqpubhashblock"))
+        );
+
+        let dir = temp_dir("zmq-config");
+        let path = dir.join("elo.toml");
+        std::fs::write(
+            &path,
+            "zmqpubrawblock = 28332\nzmqpubhashblock = '127.0.0.1:28333'\n",
+        )
+        .unwrap();
+        let conf = path.to_str().unwrap();
+        let from_config = parse_options(&["--conf", conf, "mainnet"]).unwrap();
+        assert_eq!(
+            from_config.zmqpubrawblock,
+            Some("127.0.0.1:28332".parse().unwrap())
+        );
+        assert_eq!(
+            from_config.zmqpubhashblock,
+            Some("127.0.0.1:28333".parse().unwrap())
+        );
+
+        let overridden =
+            parse_options(&["--conf", conf, "--zmqpubrawblock", "[::1]:29332", "mainnet"]).unwrap();
+        assert_eq!(
+            overridden.zmqpubrawblock,
+            Some("[::1]:29332".parse().unwrap())
+        );
+        assert_eq!(
+            overridden.zmqpubhashblock,
+            Some("127.0.0.1:28333".parse().unwrap())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
