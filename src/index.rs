@@ -8606,7 +8606,19 @@ mod tests {
         prev = b1.header;
         blocks.push(b1);
 
-        for height in 2..=101 {
+        let cb2 = make_coinbase(
+            2,
+            2,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: script_b.clone(),
+            }],
+        );
+        let b2 = mine_block(prev, cb2.clone(), Vec::new());
+        prev = b2.header;
+        blocks.push(b2);
+
+        for height in 3..=101 {
             let cb = make_coinbase(
                 height,
                 u32::try_from(height).unwrap(),
@@ -8638,10 +8650,6 @@ mod tests {
                 },
                 crate::transaction::TxOut {
                     value: 2_500_000_000,
-                    script_pubkey: script_b.clone(),
-                },
-                crate::transaction::TxOut {
-                    value: 400_000_000,
                     script_pubkey: script_b.clone(),
                 },
             ],
@@ -8685,8 +8693,8 @@ mod tests {
             1,
             vec![crate::transaction::TxIn {
                 previous_output: crate::transaction::OutPoint {
-                    txid: tx1_txid,
-                    vout: 2,
+                    txid: cb2.txid(),
+                    vout: 0,
                 },
                 script_sig: Vec::new(),
                 sequence: u32::MAX,
@@ -8746,13 +8754,12 @@ mod tests {
                 *crate::txindex::script_hash(&script_b).as_byte_array(),
             )
             .unwrap();
-        assert_eq!(hits_b.len(), 3);
-        assert_eq!(hits_b[0].block_height(), 102);
-        assert_eq!(hits_b[0].bytes(), encode_tx_bytes(&tx1).as_slice());
-        assert_eq!(hits_b[1].block_height(), 102);
-        assert_eq!(hits_b[1].bytes(), encode_tx_bytes(&tx2).as_slice());
-        assert_eq!(hits_b[2].block_height(), 103);
-        assert_eq!(hits_b[2].bytes(), encode_tx_bytes(&tx3).as_slice());
+        let hits_b_expected = [(2, &cb2), (102, &tx1), (102, &tx2), (103, &tx3)];
+        assert_eq!(hits_b.len(), hits_b_expected.len());
+        for (hit, (height, transaction)) in hits_b.iter().zip(hits_b_expected) {
+            assert_eq!(hit.block_height(), height);
+            assert_eq!(hit.bytes(), encode_tx_bytes(transaction).as_slice());
+        }
 
         let hash_b = crate::txindex::script_hash(&script_b);
         let prefix_b = crate::txindex::script_hash_prefix(hash_b);
@@ -8766,14 +8773,14 @@ mod tests {
                 .map(|plan| plan.expect("both indexes have a tip"))
         };
         let assert_limits = |chain: &crate::chain::Chain| {
-            let too_long = lookup_with_limit(chain, 2).unwrap_err();
+            let too_long = lookup_with_limit(chain, 3).unwrap_err();
             assert_eq!(
                 too_long.kind(),
-                super::IndexErrorKind::ScriptHistoryTooLong { candidates_max: 2 }
+                super::IndexErrorKind::ScriptHistoryTooLong { candidates_max: 3 }
             );
             assert!(!too_long.is_corrupt());
-            assert_eq!(lookup_with_limit(chain, 3).unwrap(), hits_b);
-            let positions = plan_with_limit(chain, 3)
+            assert_eq!(lookup_with_limit(chain, 4).unwrap(), hits_b);
+            let positions = plan_with_limit(chain, 4)
                 .unwrap()
                 .find_candidate_positions()
                 .unwrap();
@@ -8784,17 +8791,17 @@ mod tests {
                     | crate::storage::TxCandidatePos::Persisted { tx_num, .. } => tx_num,
                 })
                 .collect();
-            assert_eq!(tx_nums, [103, 104, 106]);
+            assert_eq!(tx_nums, [2, 103, 104, 106]);
         };
         assert_limits(&chain);
         assert_eq!(
-            plan_with_limit(&chain, 2).unwrap_err(),
+            plan_with_limit(&chain, 3).unwrap_err(),
             crate::storage::CandidateLookupError::TooMany
         );
         chain.flush().unwrap();
         assert_limits(&chain);
         assert_eq!(
-            plan_with_limit(&chain, 2)
+            plan_with_limit(&chain, 3)
                 .unwrap()
                 .find_candidate_positions()
                 .unwrap_err(),
@@ -8887,13 +8894,11 @@ mod tests {
         assert_eq!(hits_a_after.len(), 1);
         assert_eq!(hits_a_after[0].block_height(), 1);
 
-        assert!(
+        assert_eq!(
             chain
-                .read_transactions_by_script_hash(
-                    *crate::txindex::script_hash(&script_b).as_byte_array()
-                )
-                .unwrap()
-                .is_empty()
+                .read_transactions_by_script_hash(*hash_b.as_byte_array())
+                .unwrap(),
+            hits_b[..1]
         );
         assert!(
             chain
