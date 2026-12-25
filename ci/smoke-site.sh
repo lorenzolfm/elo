@@ -79,6 +79,8 @@ grep --fixed-strings --quiet 'href="styles.css"' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'href="fonts/archivo.woff2"' "$temp_dir/index.html"
 grep --fixed-strings --quiet 'url("fonts/martian-mono.woff2")' "$temp_dir/styles.css"
 grep --fixed-strings --quiet 'src="app.js"' "$temp_dir/index.html"
+grep --fixed-strings --quiet '<meta property="og:image" content="https://elo.lorenzo.sh/share.jpg">' "$temp_dir/index.html"
+grep --fixed-strings --quiet '<meta name="twitter:image" content="https://elo.lorenzo.sh/share.jpg">' "$temp_dir/index.html"
 missing_status="$(curl --silent --show-error --noproxy '*' --max-time "$request_timeout_s" \
   --output /dev/null --write-out '%{http_code}' "http://$endpoint/does-not-exist")"
 test "$missing_status" = 404
