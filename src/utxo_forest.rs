@@ -17541,6 +17541,31 @@ mod tests {
     }
 
     #[test]
+    fn manifest_blocks_are_claimed_once_up_to_the_last_grid_address() {
+        let capacity = 3;
+        let mut free_set = crate::grid::FreeSet::new(capacity);
+        while free_set.acquire().is_some() {}
+        let mut claimed = crate::grid::BlockAddressSet::new(capacity);
+        let mut claim = |raw| {
+            let address = crate::grid::BlockAddress::new(raw).unwrap();
+            super::claim_manifest_block(&free_set, &mut claimed, address)
+        };
+        assert_eq!(claim(capacity), Ok(()));
+        assert_eq!(
+            claim(capacity),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::ManifestDuplicateBlock
+            ))
+        );
+        assert_eq!(
+            claim(capacity + 1),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::ManifestUnallocatedBlock
+            ))
+        );
+    }
+
+    #[test]
     fn manifest_read_workers_are_bounded_and_skip_small_manifests() {
         let min = super::MANIFEST_READ_PARALLEL_BLOCKS_MIN;
         for (block_count, parallelism, expected) in [
