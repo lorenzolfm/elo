@@ -613,3 +613,66 @@ fn standalone_regtest_without_rpc_exits_with_code_2() {
     assert!(!stderr.contains("usage: elo"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn invalid_rpc_allowip_and_whitelist_options_exit_with_code_2() {
+    let alice = "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+    for (args, expected) in [
+        (
+            &["--rpc-allowip", "10.0.0.0/24", "mainnet"][..],
+            "'--rpc-allowip' requires '--rpc'",
+        ),
+        (
+            &["--rpc-whitelist", "alice:getblockcount", "mainnet"][..],
+            "'--rpc-whitelist' requires '--rpc'",
+        ),
+        (
+            &["--no-rpc-whitelist-default", "mainnet"][..],
+            "'--no-rpc-whitelist-default' requires '--rpc'",
+        ),
+        (
+            &[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-allowip",
+                "10.0.0.0/33",
+                "mainnet",
+            ][..],
+            "invalid value '10.0.0.0/33' for '--rpc-allowip'",
+        ),
+        (
+            &[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist",
+                "alice:nonexistent",
+                "mainnet",
+            ][..],
+            "unknown RPC method 'nonexistent' for '--rpc-whitelist'",
+        ),
+        (
+            &[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist",
+                "alcie:getblockcount",
+                "mainnet",
+            ][..],
+            "unknown RPC user 'alcie' for '--rpc-whitelist'",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+}

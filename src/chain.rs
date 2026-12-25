@@ -1,4 +1,6 @@
-pub use crate::chain_owner::{ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError};
+pub use crate::chain_owner::{
+    ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError, OpenEvent,
+};
 
 const MEDIAN_TIME_HEADERS_COUNT_MAX: usize = 11;
 
@@ -174,10 +176,18 @@ impl From<crate::index::IndexError> for ReadIndexError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockTransactionLookup<T> {
+    Found(T),
+    Missing,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadUtxoError {
     CommitInFlight,
     ChangedDuringScan,
     ScanTaskFailed,
+    MissingDuringReorg,
     Storage(crate::storage::StorageError),
 }
 
@@ -2890,25 +2900,25 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return Err(ReadIndexError::TransactionNotFound);
         };
-        let txid = target_txid.as_byte_array();
-        let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
-        prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
-        let store = lock_header_store(store);
-        let plan = match store.tx_index_lookup_plan(prefix) {
-            Ok(Some(plan)) => plan,
-            Ok(None) => return Err(ReadIndexError::TransactionNotFound),
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(ReadIndexError::Index(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::Storage(error),
-                )));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(ReadIndexError::Index(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::CorruptTxid,
-                )));
-            }
+        TxIndexLookupPlan::new(&lock_header_store(store), target_txid)
+    }
+
+    pub(crate) fn block_tx_index_lookup_plan(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        target_txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<TxIndexLookupPlan> {
+        let height = self.header_height(block_hash)?;
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
         };
-        Ok(TxIndexLookupPlan { plan })
+        let store = lock_header_store(store);
+        let indexes = self.active_indexes(&store);
+        if height > indexes.txpos?.min(indexes.txid?) {
+            return None;
+        }
+        assert!(height <= self.connected_height());
+        TxIndexLookupPlan::new(&store, target_txid).ok()
     }
 
     pub(crate) fn resolve_tx_candidates(
@@ -5917,6 +5927,25 @@ pub(crate) struct TxIndexLookupPlan {
 }
 
 impl TxIndexLookupPlan {
+    fn new(
+        store: &crate::storage::HeaderStore,
+        target_txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<TxIndexLookupPlan, ReadIndexError> {
+        let txid = target_txid.as_byte_array();
+        let mut prefix = [0u8; crate::txindex::TXID_PREFIX_BYTES];
+        prefix.copy_from_slice(&txid[..crate::txindex::TXID_PREFIX_BYTES]);
+        match store.tx_index_lookup_plan(prefix) {
+            Ok(Some(plan)) => Ok(TxIndexLookupPlan { plan }),
+            Ok(None) => Err(ReadIndexError::TransactionNotFound),
+            Err(crate::storage::ReadBlockError::Io(error)) => Err(ReadIndexError::Index(
+                crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
+            )),
+            Err(crate::storage::ReadBlockError::Corrupt) => Err(ReadIndexError::Index(
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+            )),
+        }
+    }
+
     pub(crate) fn epoch(&self) -> crate::storage::TxIndexReadEpoch {
         self.plan.epoch()
     }
@@ -5949,6 +5978,12 @@ pub(crate) struct ResolvedTxCandidate {
     confirmations: std::num::NonZeroU64,
     txpos_meta_plan: crate::storage::StoredTxposMetaReadPlan,
     block_source: BlockReadSource,
+}
+
+impl ResolvedTxCandidate {
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.location.expected_hash
+    }
 }
 
 #[derive(Debug)]

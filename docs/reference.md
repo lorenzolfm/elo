@@ -47,7 +47,9 @@ waits on the window or buffer, elo gives it a 2 s stall timeout (doubling at eac
 then disconnects it and reassigns its blocks. Unsolicited blocks are skipped (up to 16 per minute), and a mutated,
 invalid or unconnectable block or no block within 10 min ends the connection. elo puts
 those headers on its tip, as a batch of a sync, and logs the `tip` when it
-moves. After a reorg, the headers of an announcement are not on the tip of elo.
+moves. When another peer announced the same headers first, they are already on
+the chain of elo, and elo asks for nothing, unless they are a full batch.
+After a reorg, the headers of an announcement are not on the tip of elo.
 Then elo asks for the headers again, with the hashes of its tip and of the 11
 headers below it, then of headers further down in steps that double, then of
 genesis. The peer sends the headers after the highest of them on its chain.
@@ -126,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -154,7 +156,16 @@ elo creates missing cookie directories with owner-only access and leaves
 existing directory permissions unchanged.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
-is also set.
+is also set. `--no-rpc-auth` clears `rpc-auth` set in configuration, restoring the default
+cookie file when `--rpc` and `--datadir` are set without `--rpc-cookie`.
+`--rpc-allowip <ip|cidr>` allows RPC and REST connections from the given IPv4/IPv6 address,
+CIDR prefix, or netmask (repeatable up to 64 times; requires `--rpc`). It replaces the
+default list, which has only loopback.
+`--rpc-whitelist <user>:<methods>` restricts an RPC user (or `__cookie__`) to a
+comma-separated list of known RPC methods (repeatable up to 64 times; requires `--rpc`).
+`--no-rpc-whitelist-default` denies all RPC methods to users without a whitelist rule,
+while `--rpc-whitelist-default` restores the default of allowing all methods (overrides
+configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
 elo verifies every script of every block. `--v1` forces the
@@ -162,7 +173,7 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
-A restart empties the mempool. See [Transaction relay](#transaction-relay).
+With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
@@ -247,7 +258,7 @@ elo --datadir /tmp/elo-data --signetchallenge <hex> --signetseednode <host[:port
 
 elo derives the P2P magic from the challenge: the first 4 bytes of the double
 SHA-256 of the script with its compact-size length. This magic goes into the v1
-frames, the BIP324 handshake, the block storage, `addrman.dat` and `anchors.dat`.
+frames, the BIP324 handshake, the block storage, `addrman.dat`, `anchors.dat` and `mempool.dat`.
 The state of a custom signet is in `<datadir>/signet_<magic>/`, with the magic in
 8 hex digits. The challenge of the global signet selects the global signet, with
 its directory `<datadir>/signet/`.
@@ -279,10 +290,11 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 23 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 27 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`,
-`onion`, `no-onion`, `onlynet`,
+`rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`,
+`rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
+`no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -333,8 +345,17 @@ an error. CLI `--signetseednode` replaces the entire configured list.
 
 `rpc-auth` takes a non-empty array of up to 16 entries in the format of `--rpc-auth`. The
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
-configured list. An error message about an entry does not show the entry, because it can
-hold a password by mistake.
+configured list. Set `no-rpc-auth = true` in a section to clear the global list (the TOML
+equivalent of `--no-rpc-auth`); when `rpc` and `datadir` are set without `rpc-cookie`,
+this restores the default cookie file. `no-rpc-auth = false` is an error, as is `rpc-auth`
+with `no-rpc-auth` in the same section. An error message about an entry does not show the
+entry, because it can hold a password by mistake.
+
+`rpc-allowip` takes a non-empty array of up to 64 IP/CIDR/netmask entries in the format of
+`--rpc-allowip`. `rpc-whitelist` takes a non-empty array of up to 64 `<user>:<methods>`
+entries in the format of `--rpc-whitelist`. `rpc-whitelist-default` takes a boolean
+(default `true`). For both `rpc-allowip` and `rpc-whitelist`, the active network's list
+replaces the global list, and the CLI flag replaces the entire configured list.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -362,7 +383,7 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
+of `addrman.dat` or `mempool.dat` at a start or its write at a stop hits an I/O fault, or the
 read or delete of `anchors.dat` at a start or its write at a stop fails. elo
 also exits with 1 when the peer that you name is on a different network
 (wrong magic), has a protocol version that is too old, or does not serve
@@ -387,7 +408,7 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
 | `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |
@@ -401,17 +422,17 @@ level=info event=stop signal=SIGTERM
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |
-| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
+| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |
+| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat` or `mempool.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat` and `addrman.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat` and `mempool.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -454,8 +475,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
 | `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, `replaced` for a replacement, `conflict` for a transaction in a block that spends the same output, `reorg` for a transaction that the new chain makes invalid, or `fault` for an internal fault while following the chain. The descendants of a transaction leave with it and count too |
-| `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted |
-| `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
+| `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted, without those from `mempool.dat` |
+| `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, without those from `mempool.dat`, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
 | `elo_mempool_errors_total` | counter | The internal storage or mempool errors hit while syncing or accepting transactions, by `source` (`sync` or `accept`) |
 | `elo_tx_relay_lagged_announcements_total` | counter | The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
@@ -529,10 +550,11 @@ start at the replayed state. The two reorg counters start at 0.
 
 ## RPC
 
-With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
-and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
-the path of the cookie file, if any, in an `rpc` line before it dials. Another path gets `404`,
-and another method gets `405` with `Allow: POST`.
+With `--rpc`, elo serves JSON-RPC at `POST /` (and `GET /rest/...` when `--rest` is enabled).
+The flag takes a port on `127.0.0.1`, or an address and a port, such as `127.0.0.1:8332`. Port 0
+takes a free port. Before it dials, elo logs an `rpc` line with the bound address, the path of the
+cookie file, if any, and, with `--rest`, `rest=true`. Any other path gets `404`, and another method
+on `/` gets `405` with `Allow: POST`.
 
 Keep RPC on loopback. HTTP Basic sends the credentials over unencrypted HTTP.
 Each `POST /` requires the credentials of a [user with a password](#users-with-a-password), or
@@ -583,7 +605,36 @@ bitcoin-cli -rpcport=8332 -rpcuser=alice -stdinrpcpass getblockcount
 ```
 
 With `--rpc-auth`, elo does not write the default cookie file. To accept the cookie too, add
-`--rpc-cookie <path>`. Every user can call every method.
+`--rpc-cookie <path>`.
+
+### Access control
+
+By default, elo answers only clients on loopback (`127.0.0.0/8` and `::1`), also when `--rpc` has
+another address. `--rpc-allowip` replaces this list. To keep local clients, which Bitcoin Core
+always allows, add `127.0.0.1` and `::1`:
+
+```sh
+elo --rpc 0.0.0.0:8332 --rpc-auth 'alice:<salt>$<hash>' --rpc-allowip 10.0.0.0/24 --rpc-allowip 127.0.0.1 mainnet
+```
+
+elo checks the address before it reads the request, for JSON-RPC and for [REST](#rest). Another
+client gets `403`, or a closed connection when elo already refuses 8 others.
+
+By default, each user can call every method. `--rpc-whitelist 'alice:getblockcount,uptime'` limits
+a user to the methods in the list, and `alice:` denies every method. `--no-rpc-whitelist-default`
+denies every method to the users without a rule. A denied call gets `403`. A batch with a denied
+call also gets `403`, and elo runs none of its calls. A rule does not limit REST, which has no users.
+
+The user of a rule is a user of `--rpc-auth`, or `__cookie__` when elo writes a cookie file. Another
+name is an error, because a rule with a misspelled name leaves the real user without a limit.
+
+Two rules differ from those of Bitcoin Core. Look at them before you copy its settings:
+
+- `rpc-whitelist-default` has the opposite meaning of `rpcwhitelistdefault`: `true` allows every
+  method to a user without a rule, and `false` denies it. In Bitcoin Core, one `rpcwhitelist` also
+  denies every method to the users without one. In elo, that needs `--no-rpc-whitelist-default`.
+- Two rules for the same user add their methods. Bitcoin Core allows only the methods that are in
+  both.
 
 ### Requests
 
@@ -651,7 +702,7 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
-| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
@@ -665,9 +716,19 @@ During a reorganization, an index whose tip has left the active chain reports he
 and `synced: false` until it rewinds to an active block.
 
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
-the genesis coinbase. With a block hash, it searches the
-specified connected block even when `--txindex` is disabled. Verbose results include
+the genesis coinbase. With a block hash, it searches only the specified connected block, even when
+`--txindex` is disabled. For verbosity 0 and 1, when the transaction index covers that block, elo
+reads only the transaction. If not, it reads the full block. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+With verbosity 2, `getrawtransaction` adds the `fee`, the `prevout` of each input, and the `asm`,
+`desc` and `address` of the scripts. A coinbase transaction has no `fee` and no `prevout`. For a
+confirmed transaction, elo reads the undo data of the block, and the 4 MiB limit of `getblock`
+below applies. For a mempool transaction, elo reads the mempool and the UTXO set, and an output of
+another mempool transaction has `height` 0. Bitcoin Core adds no `fee` and no `prevout` to a
+mempool transaction. During a chain reorganization, an output that a mempool transaction spends
+can be absent until elo connects the new blocks. The request then gets error `-32603`. Send it
+again later. Another verbosity gets error `-8`.
 
 `getblock` with verbosity 2 or 3 also reads the undo data of the block, for the fees and for the
 outputs that its inputs spend. The scripts of these outputs can be much larger than the block. If
@@ -756,14 +817,18 @@ Bitcoin Core: an unknown `command` gives `-8`, a node address that elo cannot re
 
 `sendrawtransaction` returns the transaction id, also when the transaction is already in the
 mempool. It refuses a fee rate above `maxfeerate` (0.10 BTC/kvB by default, 0 for no limit) and an
-unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. A rule of
-the mempool gives error `-26` with the reason of Bitcoin Core, such as `min relay fee not met`, but
-without the numbers that Bitcoin Core adds to it. A transaction with a spent or unknown input gives
-error `-25`, and a confirmed one gives `-27`.
+unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. For the fee
+rate, the error gives the actual and the maximum rate. A rule of the mempool gives error `-26` with
+the reason of Bitcoin Core. A fee that is too low adds the numbers in satoshis, such as
+`min relay fee not met, 0 < 11`, or `insufficient fee, 2001 < 2000 + 11` for a replacement. elo does
+not add the text that Bitcoin Core adds to other reasons. A transaction with a spent or unknown input
+gives error `-25`, and a confirmed one gives `-27`.
 
 `testmempoolaccept` takes up to 25 transactions, parents first. It gives `allowed`, `txid`, `wtxid`,
-`vsize` and `fees`, or a `reject-reason`, and never changes the mempool. After the first refusal,
-the later results have only their ids.
+`vsize` and `fees`, or a `reject-reason`, and never changes the mempool. `reject-details` is the
+reason with the same numbers as in the error `-26`. A transaction with a spent or unknown input has no
+`reject-details`. Above `maxfeerate`, elo gives the two rates there, where Bitcoin Core gives
+nothing. After the first refusal, the later results have only their ids.
 
 `getrawmempool` has no `mempool_sequence` parameter. `estimatesmartfee` learns from the blocks that
 confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
@@ -809,8 +874,9 @@ With `--rest`, elo also answers `GET /rest/...` on the RPC address. The interfac
 off by default. Without the flag, these paths get `404`. The paths, the status codes, the bodies and
 the errors are those of `bitcoind -rest`.
 
-REST needs no credentials: each client that can connect to the RPC address can read the chain. Keep
-the address on loopback. A web page in a browser on the same computer can also send requests to it.
+REST needs no credentials: each client that [`--rpc-allowip`](#access-control) allows can read the
+chain, and by default these are the clients on loopback. Keep the address on loopback. A web page in
+a browser on the same computer can also send requests to it.
 
 ```sh
 elo --datadir /path/to/datadir --rpc 8332 --rest mainnet
@@ -882,7 +948,19 @@ conflicts with them. After a reorganization, it puts the transactions of the old
 they are still valid. elo cannot put back the transactions of a block that it connected before the
 last restart.
 
-elo does not relay packages (BIP331), and does not write the mempool to disk.
+With `--datadir`, a clean stop (a signal or the `stop` RPC) writes the mempool to
+`<path>/<network>/mempool.dat`, in a checksummed format of elo that Bitcoin Core cannot read. Only the
+owner can read the file, because it shows which transactions came from `sendrawtransaction`. It is at
+most 300 MB, and the transactions with the lowest fee rates are left out above that. A crash or a
+signal before elo is ready does not change the file.
+
+On the next start, before it is ready, elo checks each transaction in the file again with the rules
+for a new transaction. It drops those that are confirmed, invalid, below the minimum fee rate or older
+than 336 h. The others keep their time of entry, and elo announces those that no peer asked for again.
+A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
+unless the file is missing. Without `--datadir`, a restart empties the mempool.
+
+elo does not relay packages (BIP331).
 
 ## Build
 
@@ -1012,10 +1090,10 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and `v2_frame`. The
-seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
-change that breaks the seeds fails on its pull request. Then add a seed for each outcome that is
-missing.
+`mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and
+`v2_frame`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in
+`elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add a seed for each
+outcome that is missing.
 
 Each day, the `batch-images` workflow pushes the targets of the gate at the tip of `main` to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation

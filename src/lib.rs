@@ -31,6 +31,7 @@ mod mempool;
 mod mempool_accept;
 mod mempool_desk;
 mod mempool_follow;
+pub mod mempool_persist;
 mod merkle;
 pub mod metrics;
 mod mining;
@@ -95,6 +96,7 @@ pub mod fuzz {
     pub use crate::grid::fuzz::grid;
     pub use crate::mempool::fuzz::mempool;
     pub use crate::mempool_accept::fuzz::mempool_accept;
+    pub use crate::mempool_persist::fuzz::mempool_persist;
     pub use crate::net::fuzz::frame;
     pub use crate::net_processing::fuzz::machines;
     pub use crate::policy::fuzz::policy;

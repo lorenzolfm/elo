@@ -8,9 +8,16 @@ pub(crate) const PREFETCH_IN_FLIGHT_MAX: usize = 16;
 
 const PREFETCH_IN_FLIGHT_CAP: usize = 64;
 
+const MANIFEST_READ_PARALLEL_BLOCKS_MIN: usize = 64;
+
+const MANIFEST_READ_WINDOW_BLOCKS_MAX: usize = 4096;
+
 const _: () = assert!(DEFAULT_NURSERY_BYTES_BUDGET.get() >= 1);
 const _: () = assert!(PREFETCH_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(PREFETCH_IN_FLIGHT_MAX <= PREFETCH_IN_FLIGHT_CAP);
+const _: () = assert!(MANIFEST_READ_PARALLEL_BLOCKS_MIN <= MANIFEST_READ_WINDOW_BLOCKS_MAX);
+const _: () =
+    assert!(MANIFEST_READ_WINDOW_BLOCKS_MAX.is_multiple_of(crate::grid::GRID_IO_BATCH_BLOCKS_MAX));
 
 pub(crate) const OUT_NUM_BYTES: usize = 5;
 
@@ -1182,56 +1189,75 @@ impl Nursery {
                 assert_eq!(replaced.generation, undo.generation_applied);
                 assert!(!matches!(replaced.state, NurseryState::Tombstone));
             }
+            assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+            #[cfg(debug_assertions)]
+            self.assert_bytes_consistent();
         } else {
-            let restore_generation = self.generation;
-            for item in undo.created {
-                let next_slot = match self.entries.get(&item.outpoint) {
-                    Some(slot) => match slot.state {
-                        NurseryState::Fresh(_) => None,
-                        NurseryState::Dirty(_) => Some(NurserySlot {
-                            state: NurseryState::Tombstone,
-                            generation: restore_generation,
-                        }),
-                        NurseryState::Tombstone => {
-                            panic!("disconnected created coin was already tombstoned")
-                        }
-                    },
-                    None => Some(NurserySlot {
+            self.disconnect_post_flush(
+                undo.created.into_iter().map(|item| item.outpoint),
+                undo.spent
+                    .into_iter()
+                    .map(|item| (item.outpoint, item.previous_coin)),
+                undo.overwritten
+                    .into_iter()
+                    .map(|item| (item.outpoint, item.previous_coin)),
+            );
+        }
+    }
+
+    fn disconnect_post_flush(
+        &mut self,
+        created: impl IntoIterator<Item = crate::transaction::NonNullOutPoint>,
+        spent: impl IntoIterator<Item = (crate::transaction::NonNullOutPoint, ForestCoin)>,
+        overwritten: impl IntoIterator<Item = (crate::transaction::NonNullOutPoint, ForestCoin)>,
+    ) {
+        let restore_generation = self.generation;
+        for outpoint in created {
+            let next_slot = match self.entries.get(&outpoint) {
+                Some(slot) => match slot.state {
+                    NurseryState::Fresh(_) => None,
+                    NurseryState::Dirty(_) => Some(NurserySlot {
                         state: NurseryState::Tombstone,
                         generation: restore_generation,
                     }),
-                };
-                let replaced = self.set_slot(item.outpoint, next_slot);
-                if let Some(slot) = replaced {
-                    assert!(!matches!(slot.state, NurseryState::Tombstone));
-                }
-            }
-            for item in undo.spent {
-                let replaced = self.set_slot(
-                    item.outpoint,
-                    Some(NurserySlot {
-                        state: NurseryState::Dirty(item.previous_coin),
-                        generation: restore_generation,
-                    }),
-                );
-                if let Some(slot) = replaced {
-                    assert!(matches!(slot.state, NurseryState::Tombstone));
-                }
-            }
-            for item in undo.overwritten {
-                let replaced = self.set_slot(
-                    item.outpoint,
-                    Some(NurserySlot {
-                        state: NurseryState::Dirty(item.previous_coin),
-                        generation: restore_generation,
-                    }),
-                );
-                if let Some(slot) = replaced {
-                    assert!(!matches!(slot.state, NurseryState::Tombstone));
-                }
+                    NurseryState::Tombstone => {
+                        panic!("disconnected created coin was already tombstoned")
+                    }
+                },
+                None => Some(NurserySlot {
+                    state: NurseryState::Tombstone,
+                    generation: restore_generation,
+                }),
+            };
+            let replaced = self.set_slot(outpoint, next_slot);
+            if let Some(slot) = replaced {
+                assert!(!matches!(slot.state, NurseryState::Tombstone));
             }
         }
-
+        for (outpoint, previous_coin) in spent {
+            let replaced = self.set_slot(
+                outpoint,
+                Some(NurserySlot {
+                    state: NurseryState::Dirty(previous_coin),
+                    generation: restore_generation,
+                }),
+            );
+            if let Some(slot) = replaced {
+                assert!(matches!(slot.state, NurseryState::Tombstone));
+            }
+        }
+        for (outpoint, previous_coin) in overwritten {
+            let replaced = self.set_slot(
+                outpoint,
+                Some(NurserySlot {
+                    state: NurseryState::Dirty(previous_coin),
+                    generation: restore_generation,
+                }),
+            );
+            if let Some(slot) = replaced {
+                assert!(!matches!(slot.state, NurseryState::Tombstone));
+            }
+        }
         assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
         #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
@@ -1253,53 +1279,11 @@ impl Nursery {
         for (outpoint, _) in overwritten {
             assert!(seen.insert(*outpoint));
         }
-        let restore_generation = self.generation;
-        for &outpoint in created {
-            let next_slot = match self.entries.get(&outpoint) {
-                Some(slot) => match slot.state {
-                    NurseryState::Fresh(_) => None,
-                    NurseryState::Dirty(_) => Some(NurserySlot {
-                        state: NurseryState::Tombstone,
-                        generation: restore_generation,
-                    }),
-                    NurseryState::Tombstone => {
-                        panic!("disconnect_undo_delta created outpoint was tombstoned")
-                    }
-                },
-                None => Some(NurserySlot {
-                    state: NurseryState::Tombstone,
-                    generation: restore_generation,
-                }),
-            };
-            let _ = self.set_slot(outpoint, next_slot);
-        }
-        for (outpoint, previous_coin) in spent {
-            let replaced = self.set_slot(
-                *outpoint,
-                Some(NurserySlot {
-                    state: NurseryState::Dirty(previous_coin.clone()),
-                    generation: restore_generation,
-                }),
-            );
-            if let Some(slot) = replaced {
-                assert!(matches!(slot.state, NurseryState::Tombstone));
-            }
-        }
-        for (outpoint, previous_coin) in overwritten {
-            let replaced = self.set_slot(
-                *outpoint,
-                Some(NurserySlot {
-                    state: NurseryState::Dirty(previous_coin.clone()),
-                    generation: restore_generation,
-                }),
-            );
-            if let Some(slot) = replaced {
-                assert!(!matches!(slot.state, NurseryState::Tombstone));
-            }
-        }
-        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
-        #[cfg(debug_assertions)]
-        self.assert_bytes_consistent();
+        self.disconnect_post_flush(
+            created.iter().copied(),
+            spent.iter().cloned(),
+            overwritten.iter().cloned(),
+        );
     }
 
     fn plan_flush_all(&self, flush_bytes_max: usize, entries_max: u32) -> Vec<Vec<TableEntry>> {
@@ -3139,29 +3123,66 @@ fn decoded_record_capacity(count: usize, available_bytes: usize, min_record_byte
     count.min(available_bytes / min_record_bytes)
 }
 
-pub(crate) fn read_filter_from_grid<G: GridReader>(
+fn manifest_read_worker_count(block_count: usize, parallelism: usize) -> usize {
+    if block_count < MANIFEST_READ_PARALLEL_BLOCKS_MIN {
+        return 1;
+    }
+    parallelism.clamp(1, PREFETCH_IN_FLIGHT_MAX)
+}
+
+pub(crate) fn read_manifest_blocks<G: GridReader + Sync>(
+    grid: &G,
+    reads: &[crate::grid::BlockRead],
+) -> impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>> {
+    let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    reads
+        .chunks(MANIFEST_READ_WINDOW_BLOCKS_MAX)
+        .flat_map(move |window| {
+            let worker_count = manifest_read_worker_count(window.len(), parallelism);
+            crate::grid::read_blocks_coalesced(grid, window, worker_count)
+        })
+}
+
+pub(crate) fn filter_block_reads(
+    pointers: &[crate::grid::BlockPointer],
+) -> impl Iterator<Item = crate::grid::BlockRead> {
+    pointers.iter().map(|&pointer| crate::grid::BlockRead {
+        pointer,
+        kind: crate::grid::UserBlockKind::Filter,
+    })
+}
+
+pub(crate) fn decode_filter_payloads(
+    filter_len: u32,
+    block_count: usize,
+    payloads: &mut impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>>,
+) -> Result<BinaryFuse8, FilterGridReadError> {
+    let expected_len = u32_to_usize(filter_len);
+    if !is_valid_filter_grid_layout(filter_len, block_count) {
+        return Err(FilterGridReadError::ChunkLength);
+    }
+    let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
+    for payload in payloads.take(block_count) {
+        let chunk = payload?;
+        let remaining = expected_len - bytes.len();
+        if chunk.len() != remaining.min(crate::grid::BLOCK_PAYLOAD_MAX) {
+            return Err(FilterGridReadError::ChunkLength);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(bytes.len(), expected_len);
+    BinaryFuse8::decode(&bytes).map_err(FilterGridReadError::Decode)
+}
+
+#[cfg(test)]
+pub(crate) fn read_filter_from_grid<G: GridReader + Sync>(
     grid: &G,
     filter_len: u32,
     pointers: &[crate::grid::BlockPointer],
 ) -> Result<BinaryFuse8, FilterGridReadError> {
-    let expected_len = u32_to_usize(filter_len);
-    if !is_valid_filter_grid_layout(filter_len, pointers.len()) {
-        return Err(FilterGridReadError::ChunkLength);
-    }
-    let mut bytes = Vec::with_capacity(expected_len.min(crate::grid::BLOCK_PAYLOAD_MAX * 4));
-    for batch in pointers.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
-        let payloads = grid.read_blocks(batch, crate::grid::UserBlockKind::Filter)?;
-        assert_eq!(payloads.len(), batch.len());
-        for chunk in payloads {
-            let remaining = expected_len - bytes.len();
-            if chunk.len() != remaining.min(crate::grid::BLOCK_PAYLOAD_MAX) {
-                return Err(FilterGridReadError::ChunkLength);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-    }
-    assert_eq!(bytes.len(), expected_len);
-    BinaryFuse8::decode(&bytes).map_err(FilterGridReadError::Decode)
+    let reads: Vec<_> = filter_block_reads(pointers).collect();
+    let mut payloads = read_manifest_blocks(grid, &reads);
+    decode_filter_payloads(filter_len, pointers.len(), &mut payloads)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3666,7 +3687,10 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), ForestError> {
-    let root_payload = grid.read_block(root, crate::grid::UserBlockKind::Manifest)?;
+    let mut scratch = crate::storage::AlignedSectorBuf::new(crate::grid::BLOCK_SECTORS);
+    let root_payload = grid
+        .read_block_into(root, crate::grid::UserBlockKind::Manifest, &mut scratch)?
+        .to_vec();
     let Some((magic, _)) = root_payload.split_first_chunk::<4>() else {
         return Err(ForestError::Corrupt(ForestCorruptReason::ManifestHeader));
     };
@@ -3741,7 +3765,8 @@ fn read_manifest_payload_from_grid<G: GridReader>(
 
     let mut payload = Vec::with_capacity(total_len.min(MANIFEST_CHUNK_DATA_MAX * 4));
     for (expected_index, pointer) in chunk_pointers.into_iter().enumerate() {
-        let chunk_payload = grid.read_block(pointer, crate::grid::UserBlockKind::Manifest)?;
+        let chunk_payload =
+            grid.read_block_into(pointer, crate::grid::UserBlockKind::Manifest, &mut scratch)?;
         let Some((chunk_header, data)) =
             chunk_payload.split_first_chunk::<MANIFEST_CHUNK_HEADER_SIZE>()
         else {
@@ -3813,10 +3838,28 @@ fn read_verified_table_index<G: GridReader>(
     min_key: crate::transaction::NonNullOutPoint,
     max_key: crate::transaction::NonNullOutPoint,
 ) -> Result<TableIndex, ForestError> {
+    let index_payload = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
+    decode_verified_table_index(
+        &index_payload,
+        index_root,
+        data_block_count,
+        entry_count,
+        min_key,
+        max_key,
+    )
+}
+
+fn decode_verified_table_index(
+    index_payload: &[u8],
+    index_root: crate::grid::BlockPointer,
+    data_block_count: u32,
+    entry_count: std::num::NonZeroU32,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
+) -> Result<TableIndex, ForestError> {
     assert!(u32_to_usize(data_block_count) >= 2);
     assert!(u32_to_usize(data_block_count) <= TABLE_INDEX_CHUNKS_MAX);
-    let index_payload = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
-    let index = TableIndex::decode(&index_payload).map_err(ForestError::Corrupt)?;
+    let index = TableIndex::decode(index_payload).map_err(ForestError::Corrupt)?;
     if index
         .chunks
         .iter()
@@ -3865,7 +3908,54 @@ fn check_release_block(
     Ok(())
 }
 
-fn load_manifest_from_grid<G: GridReader>(
+fn claim_manifest_block(
+    free_set: &crate::grid::FreeSet,
+    claimed: &mut crate::grid::BlockAddressSet,
+    address: crate::grid::BlockAddress,
+) -> Result<(), ForestError> {
+    if address.get() > free_set.block_count_max() || !free_set.is_allocated(address) {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::ManifestUnallocatedBlock,
+        ));
+    }
+    if !claimed.insert(address) {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::ManifestDuplicateBlock,
+        ));
+    }
+    Ok(())
+}
+
+fn plan_manifest_reads(
+    free_set: &crate::grid::FreeSet,
+    mut claimed: crate::grid::BlockAddressSet,
+    levels: &[Vec<RawTableMeta>; FOREST_LEVELS_COUNT],
+) -> Vec<crate::grid::BlockRead> {
+    let mut reads = Vec::new();
+    for raw_meta in levels.iter().flatten() {
+        let root = raw_meta.storage.root();
+        if claim_manifest_block(free_set, &mut claimed, root.address).is_err() {
+            break;
+        }
+        if raw_meta.storage.is_indexed() {
+            reads.push(crate::grid::BlockRead {
+                pointer: root,
+                kind: crate::grid::UserBlockKind::TableIndex,
+            });
+        }
+        if raw_meta
+            .filter_blocks
+            .iter()
+            .any(|pointer| claim_manifest_block(free_set, &mut claimed, pointer.address).is_err())
+        {
+            break;
+        }
+        reads.extend(filter_block_reads(&raw_meta.filter_blocks));
+    }
+    reads
+}
+
+fn load_manifest_from_grid<G: GridReader + Sync>(
     grid: &G,
 ) -> Result<(LevelManifest, Vec<crate::grid::BlockPointer>), ForestError> {
     let Some(root) = grid.user_root() else {
@@ -3874,48 +3964,36 @@ fn load_manifest_from_grid<G: GridReader>(
     let (payload, manifest_blocks) = read_manifest_payload_from_grid(grid, root)?;
     let raw = decode_raw_manifest(&payload).map_err(ForestError::Corrupt)?;
 
-    let mut seen_blocks = std::collections::BTreeSet::new();
+    let free_set = grid.free_set();
+    let mut claimed = crate::grid::BlockAddressSet::new(free_set.block_count_max());
     for pointer in grid.free_set_pointers() {
-        let inserted = seen_blocks.insert(pointer.address);
+        let inserted = claimed.insert(pointer.address);
         assert!(inserted);
     }
     for pointer in &manifest_blocks {
-        if !grid.free_set().is_allocated(pointer.address) {
-            return Err(ForestError::Corrupt(
-                ForestCorruptReason::ManifestUnallocatedBlock,
-            ));
-        }
-        if !seen_blocks.insert(pointer.address) {
-            return Err(ForestError::Corrupt(
-                ForestCorruptReason::ManifestDuplicateBlock,
-            ));
-        }
+        claim_manifest_block(free_set, &mut claimed, pointer.address)?;
     }
+
+    let reads = plan_manifest_reads(free_set, claimed.clone(), &raw.levels);
+    let mut payloads = read_manifest_blocks(grid, &reads);
 
     let mut levels: [Vec<std::sync::Arc<TableMeta>>; FOREST_LEVELS_COUNT] =
         std::array::from_fn(|_| Vec::new());
     for (level_tables, raw_level) in levels.iter_mut().zip(raw.levels) {
         level_tables.reserve(raw_level.len());
         for raw_meta in raw_level {
-            let root_address = raw_meta.storage.root().address;
-            if !grid.free_set().is_allocated(root_address) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestUnallocatedBlock,
-                ));
-            }
-            if !seen_blocks.insert(root_address) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::ManifestDuplicateBlock,
-                ));
-            }
+            claim_manifest_block(free_set, &mut claimed, raw_meta.storage.root().address)?;
             let storage = match raw_meta.storage {
                 TableStorage::SingleBlock { root } => TableMetaStorage::SingleBlock { root },
                 TableStorage::Indexed {
                     index_root,
                     data_block_count,
                 } => {
-                    let index = read_verified_table_index(
-                        grid,
+                    let index_payload = payloads
+                        .next()
+                        .expect("claimed index root has a planned read")?;
+                    let index = decode_verified_table_index(
+                        &index_payload,
                         index_root,
                         data_block_count,
                         raw_meta.entry_count,
@@ -3923,16 +4001,7 @@ fn load_manifest_from_grid<G: GridReader>(
                         raw_meta.max_key,
                     )?;
                     for chunk in &index.chunks {
-                        if !grid.free_set().is_allocated(chunk.pointer.address) {
-                            return Err(ForestError::Corrupt(
-                                ForestCorruptReason::ManifestUnallocatedBlock,
-                            ));
-                        }
-                        if !seen_blocks.insert(chunk.pointer.address) {
-                            return Err(ForestError::Corrupt(
-                                ForestCorruptReason::ManifestDuplicateBlock,
-                            ));
-                        }
+                        claim_manifest_block(free_set, &mut claimed, chunk.pointer.address)?;
                     }
                     TableMetaStorage::Indexed {
                         index_root,
@@ -3940,19 +4009,14 @@ fn load_manifest_from_grid<G: GridReader>(
                     }
                 }
             };
-            for &filter_ptr in &raw_meta.filter_blocks {
-                if !grid.free_set().is_allocated(filter_ptr.address) {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::ManifestUnallocatedBlock,
-                    ));
-                }
-                if !seen_blocks.insert(filter_ptr.address) {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::ManifestDuplicateBlock,
-                    ));
-                }
+            for pointer in &raw_meta.filter_blocks {
+                claim_manifest_block(free_set, &mut claimed, pointer.address)?;
             }
-            let filter = read_filter_from_grid(grid, raw_meta.filter_len, &raw_meta.filter_blocks)?;
+            let filter = decode_filter_payloads(
+                raw_meta.filter_len,
+                raw_meta.filter_blocks.len(),
+                &mut payloads,
+            )?;
             if filter.is_empty()
                 || !filter.contains(outpoint_key_hash(raw_meta.min_key))
                 || !filter.contains(outpoint_key_hash(raw_meta.max_key))
@@ -8956,6 +9020,197 @@ mod tests {
         let mut nursery = super::Nursery::new(1_000);
         nursery.bytes_used = 1;
         nursery.assert_bytes_consistent();
+    }
+
+    #[test]
+    fn nursery_disconnect_undo_delta_restores_created_spent_and_overwritten_slots() {
+        let op_fresh = make_outpoint(110, 0);
+        let op_dirty = make_outpoint(111, 0);
+        let op_absent_created = make_outpoint(112, 0);
+        let op_spent_tombstone = make_outpoint(113, 0);
+        let op_spent_absent = make_outpoint(114, 0);
+        let op_overwritten_live = make_outpoint(115, 0);
+        let op_overwritten_absent = make_outpoint(116, 0);
+
+        let coin_fresh = make_coin(100, vec![0x51], 3, false, 110);
+        let coin_dirty_v1 = make_coin(200, vec![0x52], 1, true, 111);
+        let coin_dirty_v2 = make_coin(250, vec![0x52, 0x52], 3, true, 112);
+        let coin_absent_created = make_coin(300, vec![0x53], 2, false, 113);
+        let coin_spent_tombstone = make_coin(400, vec![0x54], 1, false, 114);
+        let coin_spent_absent = make_coin(500, vec![0x55], 1, false, 115);
+        let coin_overwritten_live_prev = make_coin(600, vec![0x56], 1, true, 116);
+        let coin_overwritten_live_next = make_coin(650, vec![0x56, 0x56], 3, true, 117);
+        let coin_overwritten_absent_prev = make_coin(700, vec![0x57], 1, true, 118);
+        let coin_overwritten_absent_next = make_coin(750, vec![0x57, 0x57], 2, true, 119);
+
+        let mut nursery = super::Nursery::new(10_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![
+                (op_dirty, coin_dirty_v1.clone()),
+                (op_spent_tombstone, coin_spent_tombstone.clone()),
+                (op_spent_absent, coin_spent_absent.clone()),
+                (op_overwritten_live, coin_overwritten_live_prev.clone()),
+                (op_overwritten_absent, coin_overwritten_absent_prev.clone()),
+            ],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op_absent_created, coin_absent_created)],
+            spent: vec![(op_spent_absent, coin_spent_absent.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op_overwritten_absent,
+                previous: coin_overwritten_absent_prev.clone(),
+                replacement: coin_overwritten_absent_next,
+            }],
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op_fresh, coin_fresh)],
+            spent: vec![(op_spent_tombstone, coin_spent_tombstone.clone())],
+            overwritten: vec![
+                super::OverwrittenCoin {
+                    outpoint: op_dirty,
+                    previous: coin_dirty_v1,
+                    replacement: coin_dirty_v2,
+                },
+                super::OverwrittenCoin {
+                    outpoint: op_overwritten_live,
+                    previous: coin_overwritten_live_prev.clone(),
+                    replacement: coin_overwritten_live_next,
+                },
+            ],
+        });
+        let generation_before = nursery.generation();
+
+        nursery.disconnect_undo_delta(
+            &[op_fresh, op_dirty, op_absent_created],
+            &[
+                (op_spent_tombstone, coin_spent_tombstone.clone()),
+                (op_spent_absent, coin_spent_absent.clone()),
+            ],
+            &[
+                (op_overwritten_live, coin_overwritten_live_prev.clone()),
+                (op_overwritten_absent, coin_overwritten_absent_prev.clone()),
+            ],
+        );
+
+        assert_eq!(nursery.generation(), generation_before);
+        assert_eq!(nursery.get(op_fresh), super::NurseryLookup::Miss);
+        assert_eq!(nursery.get(op_dirty), super::NurseryLookup::Spent);
+        assert_eq!(nursery.get(op_absent_created), super::NurseryLookup::Spent);
+        assert_eq!(
+            nursery.get(op_spent_tombstone),
+            super::NurseryLookup::Coin(&coin_spent_tombstone)
+        );
+        assert_eq!(
+            nursery.get(op_spent_absent),
+            super::NurseryLookup::Coin(&coin_spent_absent)
+        );
+        assert_eq!(
+            nursery.get(op_overwritten_live),
+            super::NurseryLookup::Coin(&coin_overwritten_live_prev)
+        );
+        assert_eq!(
+            nursery.get(op_overwritten_absent),
+            super::NurseryLookup::Coin(&coin_overwritten_absent_prev)
+        );
+        assert_eq!(nursery.len(), 6);
+        nursery.assert_bytes_consistent();
+
+        let mut fresh_only = super::Nursery::new(10_000);
+        let _ = fresh_only.apply_block(super::BlockChanges {
+            created: vec![(op_fresh, make_coin(10, vec![0x51], 1, false, 120))],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        fresh_only.disconnect_undo_delta(&[op_fresh], &[], &[]);
+        assert!(fresh_only.is_empty());
+        assert_eq!(fresh_only.bytes_used(), 0);
+        fresh_only.assert_bytes_consistent();
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_duplicate_created_outpoint() {
+        let op = make_outpoint(120, 0);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[op, op], &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(*outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_created_and_spent_overlap() {
+        let op = make_outpoint(121, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 121);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[op], &[(op, coin)], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(*outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_spent_and_overwritten_overlap() {
+        let op = make_outpoint(122, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 122);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[], &[(op, coin.clone())], &[(op, coin)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "disconnected created coin was already tombstoned")]
+    fn nursery_disconnect_undo_delta_panics_on_tombstoned_created_outpoint() {
+        let op = make_outpoint(123, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 123);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(op, coin)],
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[op], &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed: matches!(slot.state, NurseryState::Tombstone)")]
+    fn nursery_disconnect_undo_delta_panics_on_live_spent_outpoint() {
+        let op = make_outpoint(124, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 124);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[], &[(op, coin)], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed: !matches!(slot.state, NurseryState::Tombstone)")]
+    fn nursery_disconnect_undo_delta_panics_on_tombstoned_overwritten_outpoint() {
+        let op = make_outpoint(125, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 125);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(op, coin.clone())],
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[], &[], &[(op, coin)]);
     }
 
     #[test]
@@ -17204,5 +17459,398 @@ mod tests {
         assert!(batch_barriers < baseline_barriers);
         assert!(batch_peak >= 2);
         assert!(batch_reads <= baseline_reads);
+    }
+
+    struct ManifestFixture {
+        storage: crate::grid::sim::SimStorage,
+        grid: crate::grid::ExternalGrid,
+        tables: Vec<super::TableMeta>,
+    }
+
+    impl ManifestFixture {
+        const FILE: crate::storage::FileId = crate::storage::FileId::UtxoGrid;
+        const CAPACITY: u64 = 512;
+        const TABLES: usize = 72;
+        const INDEXED_EVERY: usize = 6;
+
+        fn new() -> ManifestFixture {
+            let mut storage = crate::grid::sim::SimStorage::new();
+            let mut grid = crate::grid::ExternalGrid::new_empty(Self::FILE, Self::CAPACITY);
+            let mut tables: Vec<super::TableMeta> = Vec::new();
+            for index in 0..Self::TABLES {
+                let is_indexed = index % Self::INDEXED_EVERY == 0;
+                let (count, script_len) = if is_indexed { (14, 6_000) } else { (4, 10) };
+                let table =
+                    make_sorted_table(700_000 + index as u64 * 100, count, script_len, false);
+                let mut writer = grid.as_writer(&mut storage);
+                let meta =
+                    super::write_table_meta_to_grid(&mut writer, index as u64, &table).unwrap();
+                assert_eq!(meta.is_indexed(), is_indexed);
+                assert_eq!(meta.filter_blocks.len(), 1);
+                if is_indexed && let Some(previous) = tables.last_mut() {
+                    (previous.filter_len, previous.filter_blocks) =
+                        super::write_filter_to_grid(&mut writer, &previous.filter).unwrap();
+                }
+                tables.push(clone_table_meta(&meta));
+            }
+            let prepared = grid.prepare_checkpoint(&mut storage, None).unwrap();
+            grid.finish_checkpoint(prepared);
+            ManifestFixture {
+                storage,
+                grid,
+                tables,
+            }
+        }
+
+        fn open(
+            &mut self,
+            change: impl FnOnce(&mut [super::TableMeta]),
+        ) -> Result<(), super::ForestError> {
+            let mut tables: Vec<_> = self.tables.iter().map(clone_table_meta).collect();
+            change(&mut tables);
+            let mut manifest = super::LevelManifest::empty();
+            manifest.next_table_id = tables.len() as u64;
+            manifest.levels[0] =
+                std::sync::Arc::new(tables.into_iter().map(std::sync::Arc::new).collect());
+            let payload = manifest.encode_payload().unwrap();
+            let mut writer = self.grid.as_writer(&mut self.storage);
+            let (root, _) = super::write_manifest_payload_to_grid(&mut writer, &payload).unwrap();
+            let prepared = self
+                .grid
+                .prepare_checkpoint(&mut self.storage, Some(root))
+                .unwrap();
+            self.storage.trace_block_reads();
+            let opened = super::ExternalCoinForest::open(
+                &self.storage,
+                Self::FILE,
+                prepared.checkpoint(),
+                super::ForestConfig::for_chain(super::DEFAULT_NURSERY_BYTES_BUDGET),
+            );
+            self.grid.rollback();
+            opened.map(|forest| {
+                assert_eq!(*forest.manifest, manifest);
+            })
+        }
+    }
+
+    fn block_pointer_at(raw: u64) -> crate::grid::BlockPointer {
+        crate::grid::BlockPointer {
+            address: crate::grid::BlockAddress::new(raw).unwrap(),
+            checksum: [0x5a; 32],
+        }
+    }
+
+    fn table_index(meta: &super::TableMeta) -> &super::TableIndex {
+        let super::TableMetaStorage::Indexed { index, .. } = &meta.storage else {
+            panic!("expected indexed table");
+        };
+        index
+    }
+
+    #[test]
+    fn manifest_open_coalesces_blocks_of_neighbor_tables_with_one_buffer_per_worker() {
+        let mut fixture = ManifestFixture::new();
+        let indexed_count = ManifestFixture::TABLES / ManifestFixture::INDEXED_EVERY;
+        let block_count = ManifestFixture::TABLES + indexed_count;
+        assert!(block_count >= super::MANIFEST_READ_PARALLEL_BLOCKS_MIN);
+        fixture.open(|_| {}).unwrap();
+        let reads = fixture.storage.take_block_reads();
+
+        let caller = std::thread::current().id();
+        let caller_allocs: Vec<usize> = reads
+            .iter()
+            .filter(|read| read.thread == caller)
+            .map(|read| read.thread_buf_allocs)
+            .collect();
+        let free_set_manifest_and_worker_bufs = 3;
+        assert!(
+            caller_allocs.iter().max().unwrap() - caller_allocs.iter().min().unwrap()
+                < free_set_manifest_and_worker_bufs
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|read| read.thread == caller || read.thread_buf_allocs == 1)
+        );
+        let threads: std::collections::HashSet<_> = reads.iter().map(|read| read.thread).collect();
+        assert!(threads.len() <= super::PREFETCH_IN_FLIGHT_MAX);
+
+        for [previous, table] in fixture.tables.array_windows() {
+            if !table.is_indexed() {
+                continue;
+            }
+            let start = table.root().address;
+            assert_eq!(table.filter_blocks[0].address.get(), start.get() + 1);
+            assert_eq!(previous.filter_blocks[0].address.get(), start.get() + 2);
+            assert!(
+                reads
+                    .iter()
+                    .any(|read| read.start == start && read.blocks == 3)
+            );
+        }
+        let free_set_and_manifest_reads = 2;
+        let read_blocks: usize = reads.iter().map(|read| read.blocks).sum();
+        assert_eq!(read_blocks, block_count + free_set_and_manifest_reads);
+        let coalesced_away = 2 * (indexed_count - 1) + 1;
+        assert_eq!(reads.len(), read_blocks - coalesced_away);
+    }
+
+    #[test]
+    fn manifest_open_reports_the_first_fault_in_manifest_order() {
+        type Change = fn(&mut [super::TableMeta]);
+        let corrupt = super::ForestError::Corrupt;
+        let checksum_mismatch = super::ForestError::Grid(crate::grid::GridError::Corrupt(
+            crate::grid::GridCorruptReason::BlockChecksumMismatch,
+        ));
+        let duplicate = corrupt(super::ForestCorruptReason::ManifestDuplicateBlock);
+        let unallocated = corrupt(super::ForestCorruptReason::ManifestUnallocatedBlock);
+        let bounds_mismatch = corrupt(super::ForestCorruptReason::TableDataBoundsMismatch);
+        let count_mismatch = corrupt(super::ForestCorruptReason::TableDataCountMismatch);
+        let filter_mismatch = corrupt(super::ForestCorruptReason::FilterMismatch);
+
+        let break_filter_checksum = |meta: &mut super::TableMeta| {
+            meta.filter_blocks[0].checksum[0] ^= 1;
+        };
+        let break_index_bounds = |meta: &mut super::TableMeta| {
+            meta.min_key = table_index(meta).chunks[0].last_key;
+        };
+        let set_root = |meta: &mut super::TableMeta, root| {
+            meta.storage = super::TableMetaStorage::SingleBlock { root };
+        };
+
+        let mut fixture = ManifestFixture::new();
+        fixture.open(|_| {}).unwrap();
+
+        let single_faults: [(&str, super::ForestError, Change); 11] = [
+            ("repeated filter block", duplicate, |tables| {
+                tables[40].filter_blocks = tables[10].filter_blocks.clone();
+            }),
+            ("root repeats an earlier data block", duplicate, |tables| {
+                let root = table_index(&tables[6]).chunks[1].pointer;
+                tables[41].storage = super::TableMetaStorage::SingleBlock { root };
+            }),
+            ("data block repeats an earlier root", duplicate, |tables| {
+                let root = table_index(&tables[6]).chunks[1].pointer;
+                tables[5].storage = super::TableMetaStorage::SingleBlock { root };
+            }),
+            ("unallocated root", unallocated, |tables| {
+                let root = block_pointer_at(ManifestFixture::CAPACITY);
+                tables[31].storage = super::TableMetaStorage::SingleBlock { root };
+            }),
+            ("unallocated filter block", unallocated, |tables| {
+                tables[31].filter_blocks[0] = block_pointer_at(ManifestFixture::CAPACITY);
+            }),
+            ("filter block past the grid", unallocated, |tables| {
+                tables[31].filter_blocks[0] = block_pointer_at(ManifestFixture::CAPACITY + 1);
+            }),
+            ("index bounds", bounds_mismatch, |tables| {
+                tables[12].min_key = table_index(&tables[12]).chunks[0].last_key;
+            }),
+            ("index entry count", count_mismatch, |tables| {
+                tables[12].entry_count = tables[12].entry_count.checked_add(1).unwrap();
+            }),
+            ("index checksum", checksum_mismatch, |tables| {
+                let super::TableMetaStorage::Indexed { index_root, .. } = &mut tables[12].storage
+                else {
+                    panic!("expected indexed table");
+                };
+                index_root.checksum[0] ^= 1;
+            }),
+            ("filter checksum", checksum_mismatch, |tables| {
+                tables[20].filter_blocks[0].checksum[0] ^= 1;
+            }),
+            ("filter of another table", filter_mismatch, |tables| {
+                let other = tables[21].filter_blocks.clone();
+                tables[21].filter_blocks = std::mem::replace(&mut tables[20].filter_blocks, other);
+            }),
+        ];
+        for (name, expected, change) in single_faults {
+            assert_eq!(fixture.open(change), Err(expected), "{name}");
+        }
+
+        for _ in 0..4 {
+            assert_eq!(
+                fixture.open(|tables| {
+                    break_filter_checksum(&mut tables[20]);
+                    set_root(&mut tables[31], block_pointer_at(ManifestFixture::CAPACITY));
+                }),
+                Err(checksum_mismatch)
+            );
+            assert_eq!(
+                fixture.open(|tables| {
+                    set_root(&mut tables[19], block_pointer_at(ManifestFixture::CAPACITY));
+                    break_filter_checksum(&mut tables[20]);
+                }),
+                Err(unallocated)
+            );
+            assert_eq!(
+                fixture.open(|tables| {
+                    break_filter_checksum(&mut tables[11]);
+                    break_index_bounds(&mut tables[12]);
+                }),
+                Err(checksum_mismatch)
+            );
+            assert_eq!(
+                fixture.open(|tables| {
+                    break_index_bounds(&mut tables[12]);
+                    break_filter_checksum(&mut tables[12]);
+                }),
+                Err(bounds_mismatch)
+            );
+            assert_eq!(
+                fixture.open(|tables| {
+                    break_index_bounds(&mut tables[12]);
+                    tables[12].filter_blocks = tables[10].filter_blocks.clone();
+                }),
+                Err(bounds_mismatch)
+            );
+        }
+        fixture.open(|_| {}).unwrap();
+    }
+
+    #[test]
+    fn manifest_blocks_are_claimed_once_up_to_the_last_grid_address() {
+        let capacity = 3;
+        let mut free_set = crate::grid::FreeSet::new(capacity);
+        while free_set.acquire().is_some() {}
+        let mut claimed = crate::grid::BlockAddressSet::new(capacity);
+        let mut claim = |raw| {
+            let address = crate::grid::BlockAddress::new(raw).unwrap();
+            super::claim_manifest_block(&free_set, &mut claimed, address)
+        };
+        assert_eq!(claim(capacity), Ok(()));
+        assert_eq!(
+            claim(capacity),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::ManifestDuplicateBlock
+            ))
+        );
+        assert_eq!(
+            claim(capacity + 1),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::ManifestUnallocatedBlock
+            ))
+        );
+    }
+
+    #[test]
+    fn manifest_read_workers_are_bounded_and_skip_small_manifests() {
+        let min = super::MANIFEST_READ_PARALLEL_BLOCKS_MIN;
+        for (block_count, parallelism, expected) in [
+            (0, 8, 1),
+            (min - 1, 8, 1),
+            (min, 0, 1),
+            (min, 1, 1),
+            (min, 8, 8),
+            (min, 1_000, super::PREFETCH_IN_FLIGHT_MAX),
+        ] {
+            assert_eq!(
+                super::manifest_read_worker_count(block_count, parallelism),
+                expected,
+                "{block_count} blocks, parallelism {parallelism}"
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_reads_hold_at_most_one_window_of_payloads() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(crate::storage::FileId::UtxoGrid, 8);
+        let kind = crate::grid::UserBlockKind::Filter;
+        let pointer = grid.write_block(&mut storage, kind, b"window").unwrap();
+        let window = super::MANIFEST_READ_WINDOW_BLOCKS_MAX;
+        let reads = vec![crate::grid::BlockRead { pointer, kind }; window + 1];
+
+        let reader = grid.as_reader(&storage);
+        let mut payloads = super::read_manifest_blocks(&reader, &reads);
+        storage.trace_block_reads();
+        for _ in 0..window {
+            assert_eq!(payloads.next(), Some(Ok(b"window".to_vec())));
+        }
+        assert_eq!(storage.take_block_reads().len(), window);
+        storage.trace_block_reads();
+        assert_eq!(payloads.next(), Some(Ok(b"window".to_vec())));
+        assert_eq!(storage.take_block_reads().len(), 1);
+        assert_eq!(payloads.next(), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_posix_forest_open_against_sequential_reads() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let table_count = 512u64;
+        let rounds = 7;
+        let dir = std::env::temp_dir().join(format!("elo-forest-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut storage = crate::storage::PosixStorage::open(&dir).unwrap();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 1 << 14);
+        let mut manifest = super::LevelManifest::empty();
+        manifest.next_table_id = table_count;
+        for id in 0..table_count {
+            let table = make_sorted_table(1_000_000 + id * 10_000, 1_000, 120, false);
+            let mut writer = grid.as_writer(&mut storage);
+            let meta = super::write_table_meta_to_grid(&mut writer, id, &table).unwrap();
+            assert!(meta.is_indexed());
+            std::sync::Arc::make_mut(&mut manifest.levels[0]).push(meta);
+        }
+        let payload = manifest.encode_payload().unwrap();
+        let mut writer = grid.as_writer(&mut storage);
+        let (root, _) = super::write_manifest_payload_to_grid(&mut writer, &payload).unwrap();
+        let prepared = grid.prepare_checkpoint(&mut storage, Some(root)).unwrap();
+        crate::storage::Storage::sync(&mut storage, file).unwrap();
+
+        let reader = grid.as_reader(&storage);
+        let mut sequential_times = Vec::new();
+        let mut open_times = Vec::new();
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            for meta in manifest.levels[0].iter() {
+                let index = super::read_verified_table_index(
+                    &reader,
+                    meta.root(),
+                    meta.data_block_count(),
+                    meta.entry_count,
+                    meta.min_key,
+                    meta.max_key,
+                )
+                .unwrap();
+                assert_eq!(&index, table_index(meta));
+                let mut bytes = Vec::new();
+                for batch in meta
+                    .filter_blocks
+                    .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
+                {
+                    let kind = crate::grid::UserBlockKind::Filter;
+                    let payloads = grid.read_blocks(&storage, batch, kind).unwrap();
+                    bytes.extend(payloads.concat());
+                }
+                assert_eq!(super::BinaryFuse8::decode(&bytes).unwrap(), meta.filter);
+            }
+            sequential_times.push(start.elapsed());
+
+            let start = std::time::Instant::now();
+            let opened = super::ExternalCoinForest::open(
+                &storage,
+                file,
+                prepared.checkpoint(),
+                super::ForestConfig::for_chain(super::DEFAULT_NURSERY_BYTES_BUDGET),
+            )
+            .unwrap();
+            open_times.push(start.elapsed());
+            assert_eq!(opened.manifest.table_count() as u64, table_count);
+        }
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+        sequential_times.sort_unstable();
+        open_times.sort_unstable();
+        eprintln!(
+            "forest open: tables={table_count} parallelism={:?} sequential min={:?} median={:?} | open min={:?} median={:?}",
+            std::thread::available_parallelism(),
+            sequential_times[0],
+            sequential_times[rounds / 2],
+            open_times[0],
+            open_times[rounds / 2],
+        );
+        assert!(open_times[rounds / 2] < sequential_times[rounds / 2]);
     }
 }

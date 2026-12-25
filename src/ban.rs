@@ -83,6 +83,34 @@ impl Subnet {
         }))
     }
 
+    pub(crate) const fn loopback_v4() -> Subnet {
+        Subnet(Range::Ipv4 {
+            network: u32::from_be_bytes([127, 0, 0, 0]),
+            prefix: 8,
+        })
+    }
+
+    pub(crate) const fn loopback_v6() -> Subnet {
+        Subnet(Range::Ipv6 {
+            network: 1,
+            prefix: IPV6_BITS,
+        })
+    }
+
+    pub(crate) fn parse_ip_or_cidr(text: &str) -> Option<Subnet> {
+        match text.split_once('/') {
+            Some((address, mask)) => Subnet::parse(address, mask),
+            None => {
+                let address = text.parse::<std::net::IpAddr>().ok()?.to_canonical();
+                Some(Subnet::host(crate::net::NetAddr::from(address)))
+            }
+        }
+    }
+
+    pub(crate) fn contains_ip(self, ip: std::net::IpAddr) -> bool {
+        self.contains(crate::net::NetAddr::from(ip))
+    }
+
     pub(crate) fn contains(self, address: crate::net::NetAddr) -> bool {
         match (self.0, address.canonical()) {
             (Range::Ipv4 { network, prefix }, crate::net::NetAddr::V4(ip)) => {

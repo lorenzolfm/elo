@@ -8,6 +8,9 @@ const CUT_MARK: &str = "...";
 
 const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback address";
 
+const RPC_REST_EXPOSED_REASON: &str =
+    "cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address";
+
 const ONION_BOOTSTRAP_REASON: &str = "DNS and clearnet fixed seeds are unavailable under --onlynet onion; pass --peer, --connect, or a populated addrman.dat";
 
 const CUSTOM_SIGNET_BOOTSTRAP_REASON: &str =
@@ -69,6 +72,7 @@ pub enum PeerCacheWarning<'a> {
     AddrManSave(&'a std::io::Error),
     AddrManReset,
     AnchorsReset,
+    MempoolReset,
 }
 
 #[derive(Clone, Copy)]
@@ -168,9 +172,11 @@ pub enum Event<'a> {
     Rpc {
         address: std::net::SocketAddr,
         cookie: Option<&'a std::path::Path>,
+        rest: bool,
     },
     RpcExposed {
         address: std::net::SocketAddr,
+        rest: bool,
     },
     RpcFailure {
         kind: crate::rpc::Failure,
@@ -472,15 +478,27 @@ impl Event<'_> {
                 line.field("tip_age_s", tip_age_secs);
             }
             Event::Metrics { address } => line.field("address", address),
-            Event::Rpc { address, cookie } => {
+            Event::Rpc {
+                address,
+                cookie,
+                rest,
+            } => {
                 line.field("address", address);
                 if let Some(cookie) = cookie {
                     line.field("cookie", cookie.display());
                 }
+                if rest {
+                    line.field("rest", true);
+                }
             }
-            Event::RpcExposed { address } => {
+            Event::RpcExposed { address, rest } => {
                 line.field("address", address);
-                line.field("reason", RPC_EXPOSED_REASON);
+                if rest {
+                    line.field("rest", true);
+                    line.field("reason", RPC_REST_EXPOSED_REASON);
+                } else {
+                    line.field("reason", RPC_EXPOSED_REASON);
+                }
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
@@ -568,6 +586,7 @@ impl Event<'_> {
                     PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
                     PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
                     PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::MempoolReset => ("mempool.dat", "reset", &"corrupt"),
                 };
                 line.field("file", file);
                 line.field("action", action);
@@ -1045,6 +1064,7 @@ mod tests {
                 super::Event::Rpc {
                     address: PEER,
                     cookie: Some(std::path::Path::new("/var/lib/elo/regtest/.cookie")),
+                    rest: false,
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie",
             ),
@@ -1052,6 +1072,7 @@ mod tests {
                 super::Event::Rpc {
                     address: PEER,
                     cookie: Some(std::path::Path::new("/var/lib/my elo/.cookie")),
+                    rest: false,
                 },
                 "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
             ),
@@ -1059,20 +1080,53 @@ mod tests {
                 super::Event::Rpc {
                     address: PEER,
                     cookie: None,
+                    rest: false,
                 },
                 "level=info event=rpc address=127.0.0.1:18444",
             ),
             (
+                super::Event::Rpc {
+                    address: PEER,
+                    cookie: None,
+                    rest: true,
+                },
+                "level=info event=rpc address=127.0.0.1:18444 rest=true",
+            ),
+            (
+                super::Event::Rpc {
+                    address: PEER,
+                    cookie: Some(std::path::Path::new("/var/lib/elo/regtest/.cookie")),
+                    rest: true,
+                },
+                "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie rest=true",
+            ),
+            (
                 super::Event::RpcExposed {
                     address: std::net::SocketAddr::from(([0, 0, 0, 0], 8332)),
+                    rest: false,
                 },
                 "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
             ),
             (
                 super::Event::RpcExposed {
                     address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 18443)),
+                    rest: false,
                 },
                 "level=warn event=rpc_exposed address=[::]:18443 reason=\"cleartext HTTP Basic auth on non-loopback address\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 8332)),
+                    rest: true,
+                },
+                "level=warn event=rpc_exposed address=0.0.0.0:8332 rest=true reason=\"cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address\"",
+            ),
+            (
+                super::Event::RpcExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 18443)),
+                    rest: true,
+                },
+                "level=warn event=rpc_exposed address=[::]:18443 rest=true reason=\"cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address\"",
             ),
             (
                 super::Event::RpcFailure {
@@ -1114,6 +1168,10 @@ mod tests {
             (
                 super::Event::PeerCache(super::PeerCacheWarning::AnchorsReset),
                 "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::MempoolReset),
+                "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {

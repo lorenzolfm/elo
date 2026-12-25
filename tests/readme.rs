@@ -541,11 +541,17 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-blockfilterindex",
     "--no-txindex",
     "--no-rest",
+    "--no-rpc-whitelist-default",
     "--no-v1",
     "--embedded-asmap",
 ];
 
-const RESET_SETTINGS: &[&str] = &["no-asmap = false", "no-proxy = true", "no-onion = true"];
+const RESET_SETTINGS: &[&str] = &[
+    "no-asmap = false",
+    "no-proxy = true",
+    "no-onion = true",
+    "no-rpc-auth = true",
+];
 
 fn check_config_parity(
     reference: &str,
@@ -1501,7 +1507,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_cli_parity(&reference, &main_rs, &swapped).is_err());
 
     let missing_event = reference.replacen(
-        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |\n",
+        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |\n",
         "",
         1,
     );

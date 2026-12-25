@@ -24,7 +24,7 @@ Options:
       Disable automatic loading of <datadir>/elo.toml. Mutually exclusive with --conf.
       The skipped file is not protected from replacement by --rpc-cookie.
   --datadir <path>
-      Store chain state, blocks, undo data, address table, and anchors under <path>/<network>/.
+      Store chain state, blocks, undo data, mempool, address table, and anchors under <path>/<network>/.
       Default: in-memory only.
   --blockfilterindex
       Enable BIP157/158 basic block filter index. Requires --datadir.
@@ -49,6 +49,7 @@ Options:
   --rpc [<ip>:]<port>
       Serve JSON-RPC. Port alone binds 127.0.0.1:<port>.
       Requires --datadir, --rpc-cookie, or --rpc-auth.
+      Clients that are not on loopback also need --rpc-allowip.
   --rpc-cookie <path>
       Path for RPC cookie authentication file. Requires --rpc.
       Missing parent directories are created with owner-only access.
@@ -60,6 +61,27 @@ Options:
       HMAC-SHA256 of the password with <salt> as the key, in hex, as in the
       rpcauth option of Bitcoin Core. Quote the value, because a shell expands $.
       Repeatable up to 16 times. Requires --rpc.
+      Mutually exclusive with --no-rpc-auth.
+  --no-rpc-auth
+      Clear the configured RPC users (overrides config). Restores the default
+      cookie file when --rpc and --datadir are set without --rpc-cookie.
+      Mutually exclusive with --rpc-auth.
+  --rpc-allowip <ip|cidr>
+      Allow RPC and REST connections from the given IPv4/IPv6 address, CIDR
+      prefix, or netmask. Repeatable up to 64 times. Requires --rpc.
+      Replaces the default: loopback only (127.0.0.0/8 and ::1/128).
+  --rpc-whitelist <user>:<methods>
+      Restrict an RPC user (or __cookie__) to the comma-separated list of RPC
+      methods. An empty method list denies all methods for that user.
+      Repeated rules for a user add their methods. The user must have credentials.
+      Repeatable up to 64 times. Requires --rpc.
+  --rpc-whitelist-default
+      Allow RPC users without a --rpc-whitelist rule to call all methods
+      (default; overrides config). Requires --rpc.
+      Mutually exclusive with --no-rpc-whitelist-default.
+  --no-rpc-whitelist-default
+      Deny all RPC methods for users without a --rpc-whitelist rule.
+      Requires --rpc. Mutually exclusive with --rpc-whitelist-default.
   --rest
       Serve read-only chain, header and block data at GET /rest/ on the RPC port,
       without authentication. Requires --rpc. Default: off.
@@ -134,20 +156,23 @@ Options may appear before or after the network argument. Use -- to end option pa
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, rpc-auth, rest, v1, script-threads, asmap, no-asmap,
+metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip, rpc-whitelist,
+rpc-whitelist-default, rest, v1, script-threads, asmap, no-asmap,
 proxy, no-proxy, onion, no-onion, onlynet, peer, connect, signetchallenge,
 signetseednode). Set no-asmap = false to restore the embedded ASMap (the TOML
-equivalent of --embedded-asmap). Set no-proxy = true or no-onion = true to clear
-an inherited proxy or onion address (false is an error). Use a single-line or
+equivalent of --embedded-asmap). Set no-proxy = true, no-onion = true, or
+no-rpc-auth = true to clear an inherited proxy address, onion address, or
+rpc-auth list (false is an error). Use a single-line or
 multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
-values), for rpc-auth (1 to 16 entries), and for peer or connect (up to 8
-targets per section).
+values), for rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (1 to
+64 entries), and for peer or connect (up to 8 targets per section).
 An empty peer array clears inherited targets; on regtest, elo then runs
 standalone and requires rpc. A connect array must have at least one target.
 signetchallenge and signetseednode (a non-empty string array) go under [signet],
 or at top level when the network is signet. CLI flags override the active network
-section, then global settings, then built-in defaults. Each rpc-auth, onlynet,
-peer, connect, or signetseednode setting replaces the inherited list.
+section, then global settings, then built-in defaults. Each rpc-auth,
+rpc-allowip, rpc-whitelist, onlynet, peer, connect, or signetseednode setting
+replaces the inherited list.
 
 Exit codes:
   0    Clean stop (SIGINT/SIGTERM, stop RPC, --help, or --version)
@@ -216,6 +241,8 @@ struct StorageOptions {
 struct RpcOptions {
     address: std::net::SocketAddr,
     auth: elo::rpc::AuthConfig,
+    allow_list: elo::rpc::RpcAllowList,
+    whitelist: elo::rpc::RpcWhitelist,
     rest: bool,
 }
 
@@ -289,7 +316,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
-            let stop_migration = cancelled.clone();
+            let stop_opening = cancelled.clone();
             let mut opening = std::pin::pin!(
                 elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
                     options.network,
@@ -299,10 +326,15 @@ async fn run(options: Options) -> std::process::ExitCode {
                     options.mempool_bytes,
                     script_pool,
                     move |event| {
-                        if let Some(&signal) = stop_migration.get() {
+                        if let Some(&signal) = stop_opening.get() {
                             return Err(Either::First(signal));
                         }
-                        log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                        match event {
+                            elo::chain::OpenEvent::Migration(event) => {
+                                log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                            }
+                            elo::chain::OpenEvent::MempoolEntry => Ok(()),
+                        }
                     },
                 )
             );
@@ -539,13 +571,19 @@ async fn run_opened(
         })
         .map_err(RunFailure::Stdout)?;
     }
+    if chain.mempool_load_outcome() == elo::mempool_persist::LoadOutcome::Corrupt {
+        log(&elo::logging::Event::PeerCache(
+            elo::logging::PeerCacheWarning::MempoolReset,
+        ))
+        .map_err(RunFailure::Stdout)?;
+    }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
     let secret_key = elo::addrman::random_secret_key()
         .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
     let addr_rng = elo::addrman::SystemAddrRng::from_urandom()
         .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
-    let addrman_dir = addrman_dir(options);
-    let addrman = match &addrman_dir {
+    let network_dir = network_dir(options);
+    let addrman = match &network_dir {
         Some(dir) => {
             let (addrman, outcome) =
                 elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
@@ -638,11 +676,14 @@ async fn run_opened(
                     .with_indexes(index_config)
                     .with_submitter(submitter)
                     .with_peer_controller(peer_controller)
+                    .with_allow_list(rpc_options.allow_list.clone())
+                    .with_whitelist(rpc_options.whitelist.clone())
                     .with_rest(rpc_options.rest)
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
                 rpc_options.auth.cookie(),
+                rpc_options.rest,
             ))
         }
     };
@@ -655,9 +696,14 @@ async fn run_opened(
     };
     let rpc = match rpc {
         None => None,
-        Some((server, rpc_listener, address, cookie)) => {
-            log(&elo::logging::Event::Rpc { address, cookie }).map_err(RunFailure::Stdout)?;
-            if let Some(event) = rpc_exposed_event(address) {
+        Some((server, rpc_listener, address, cookie, rest)) => {
+            log(&elo::logging::Event::Rpc {
+                address,
+                cookie,
+                rest,
+            })
+            .map_err(RunFailure::Stdout)?;
+            if let Some(event) = rpc_exposed_event(address, rest) {
                 log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
@@ -702,7 +748,7 @@ async fn run_opened(
         &metrics,
         &rpc_peers,
         &rpc_stale_tip,
-        addrman_dir,
+        network_dir,
     )
     .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
     .with_submissions(submissions)
@@ -796,7 +842,7 @@ async fn run_opened(
     }
 }
 
-fn addrman_dir(options: &Options) -> Option<std::path::PathBuf> {
+fn network_dir(options: &Options) -> Option<std::path::PathBuf> {
     options
         .storage
         .as_ref()
@@ -1055,6 +1101,15 @@ enum ParseError {
     InvalidRpcAuth,
     TooManyRpcAuth,
     RpcAuthRequiresRpc,
+    InvalidRpcAllowIp(String),
+    TooManyRpcAllowIp,
+    RpcAllowIpRequiresRpc,
+    InvalidRpcWhitelist,
+    UnknownRpcWhitelistMethod(String),
+    UnknownRpcWhitelistUser(String),
+    TooManyRpcWhitelist,
+    RpcWhitelistRequiresRpc,
+    RpcWhitelistDefaultRequiresRpc(&'static str),
     RestRequiresRpc,
     RequiresDatadir(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
@@ -1157,6 +1212,40 @@ impl std::fmt::Display for ParseError {
                 elo::rpc::RPC_AUTH_MAX
             ),
             ParseError::RpcAuthRequiresRpc => write!(f, "'--rpc-auth' requires '--rpc'"),
+            ParseError::InvalidRpcAllowIp(value) => write!(
+                f,
+                "invalid value '{value}' for '--rpc-allowip' (expected {})",
+                elo::rpc::RPC_ALLOWIP_FORMAT
+            ),
+            ParseError::TooManyRpcAllowIp => write!(
+                f,
+                "too many '--rpc-allowip' arguments (maximum {})",
+                elo::rpc::RPC_ALLOWIP_MAX
+            ),
+            ParseError::RpcAllowIpRequiresRpc => write!(f, "'--rpc-allowip' requires '--rpc'"),
+            ParseError::InvalidRpcWhitelist => write!(
+                f,
+                "invalid value for '--rpc-whitelist' (expected {})",
+                elo::rpc::RPC_WHITELIST_FORMAT
+            ),
+            ParseError::UnknownRpcWhitelistMethod(method) => {
+                write!(f, "unknown RPC method '{method}' for '--rpc-whitelist'")
+            }
+            ParseError::UnknownRpcWhitelistUser(user) => write!(
+                f,
+                "unknown RPC user '{user}' for '--rpc-whitelist' (expected a user of '--rpc-auth', or __cookie__ with a cookie file)"
+            ),
+            ParseError::TooManyRpcWhitelist => write!(
+                f,
+                "too many '--rpc-whitelist' arguments (maximum {})",
+                elo::rpc::RPC_WHITELIST_MAX
+            ),
+            ParseError::RpcWhitelistRequiresRpc => {
+                write!(f, "'--rpc-whitelist' requires '--rpc'")
+            }
+            ParseError::RpcWhitelistDefaultRequiresRpc(flag) => {
+                write!(f, "'{flag}' requires '--rpc'")
+            }
             ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
             ParseError::CookieOverwritesConfig(path) => {
@@ -1191,11 +1280,14 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-fn rpc_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Event<'static>> {
+fn rpc_exposed_event(
+    address: std::net::SocketAddr,
+    rest: bool,
+) -> Option<elo::logging::Event<'static>> {
     if address.ip().to_canonical().is_loopback() {
         None
     } else {
-        Some(elo::logging::Event::RpcExposed { address })
+        Some(elo::logging::Event::RpcExposed { address, rest })
     }
 }
 
@@ -1567,7 +1659,7 @@ fn cookie_overwrites_config(
 }
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
-    use elo::config::{AsmapConfig, ConfigErrorKind, ProxySetting};
+    use elo::config::{AsmapConfig, ConfigErrorKind, ProxySetting, RpcAuthSetting};
     use std::os::unix::ffi::OsStrExt;
 
     let mut conf = None;
@@ -1579,7 +1671,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut metrics = None;
     let mut rpc_address = None;
     let mut rpc_cookie = None;
-    let mut rpc_auth: Option<Vec<elo::rpc::RpcAuth>> = None;
+    let mut rpc_auth: Option<RpcAuthSetting> = None;
+    let mut rpc_allowip: Option<Vec<elo::rpc::RpcAllowIp>> = None;
+    let mut rpc_whitelist: Option<Vec<elo::rpc::RpcWhitelistEntry>> = None;
+    let mut rpc_whitelist_default = None;
     let mut rest = None;
     let mut force_v1 = None;
     let mut script_threads = None;
@@ -1717,8 +1812,17 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
                     }
                     b"--rpc-auth" => {
+                        let mut users = match rpc_auth.take() {
+                            None => Vec::new(),
+                            Some(RpcAuthSetting::Users(users)) => users,
+                            Some(RpcAuthSetting::Disabled) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--rpc-auth",
+                                    "--no-rpc-auth",
+                                ));
+                            }
+                        };
                         let value = take_value("--rpc-auth", inline, args, &mut index)?;
-                        let users = rpc_auth.get_or_insert_default();
                         if users.len() == elo::rpc::RPC_AUTH_MAX {
                             return Err(ParseError::TooManyRpcAuth);
                         }
@@ -1727,6 +1831,66 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             .and_then(elo::rpc::RpcAuth::parse)
                             .ok_or(ParseError::InvalidRpcAuth)?;
                         users.push(user);
+                        rpc_auth = Some(RpcAuthSetting::Users(users));
+                    }
+                    b"--no-rpc-auth" => {
+                        if inline.is_some() {
+                            return Err(ParseError::UnexpectedValue("--no-rpc-auth"));
+                        }
+                        match rpc_auth {
+                            Some(RpcAuthSetting::Disabled) => {
+                                return Err(ParseError::DuplicateFlag("--no-rpc-auth"));
+                            }
+                            Some(RpcAuthSetting::Users(_)) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--rpc-auth",
+                                    "--no-rpc-auth",
+                                ));
+                            }
+                            None => {
+                                rpc_auth = Some(RpcAuthSetting::Disabled);
+                            }
+                        }
+                    }
+                    b"--rpc-allowip" => {
+                        let value = take_value("--rpc-allowip", inline, args, &mut index)?;
+                        let subnets = rpc_allowip.get_or_insert_default();
+                        if subnets.len() == elo::rpc::RPC_ALLOWIP_MAX {
+                            return Err(ParseError::TooManyRpcAllowIp);
+                        }
+                        let subnet = value
+                            .to_str()
+                            .and_then(elo::rpc::RpcAllowIp::parse)
+                            .ok_or_else(|| {
+                                ParseError::InvalidRpcAllowIp(value.to_string_lossy().into_owned())
+                            })?;
+                        subnets.push(subnet);
+                    }
+                    b"--rpc-whitelist" => {
+                        let value = take_value("--rpc-whitelist", inline, args, &mut index)?;
+                        let entries = rpc_whitelist.get_or_insert_default();
+                        if entries.len() == elo::rpc::RPC_WHITELIST_MAX {
+                            return Err(ParseError::TooManyRpcWhitelist);
+                        }
+                        let text = value.to_str().ok_or(ParseError::InvalidRpcWhitelist)?;
+                        let entry =
+                            elo::rpc::RpcWhitelistEntry::parse(text).map_err(|err| match err {
+                                elo::rpc::RpcWhitelistParseError::Format => {
+                                    ParseError::InvalidRpcWhitelist
+                                }
+                                elo::rpc::RpcWhitelistParseError::UnknownMethod(method) => {
+                                    ParseError::UnknownRpcWhitelistMethod(method)
+                                }
+                            })?;
+                        entries.push(entry);
+                    }
+                    b"--rpc-whitelist-default" | b"--no-rpc-whitelist-default" => {
+                        rpc_whitelist_default = Some(parse_switch(
+                            name,
+                            inline,
+                            rpc_whitelist_default,
+                            ["--rpc-whitelist-default", "--no-rpc-whitelist-default"],
+                        )?);
                     }
                     b"--rest" | b"--no-rest" => {
                         rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
@@ -1942,6 +2106,9 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     let mut rpc_auth = rpc_auth.map(|users| (users, OptionSource::Cli));
+    let mut rpc_allowip = rpc_allowip.map(|subnets| (subnets, OptionSource::Cli));
+    let mut rpc_whitelist = rpc_whitelist.map(|entries| (entries, OptionSource::Cli));
+    let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
     let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
@@ -1982,6 +2149,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         rpc_auth = rpc_auth.or_else(|| {
             section
                 .rpc_auth
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        rpc_allowip = rpc_allowip.or_else(|| {
+            section
+                .rpc_allowip
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        rpc_whitelist = rpc_whitelist.or_else(|| {
+            section
+                .rpc_whitelist
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        rpc_whitelist_default = rpc_whitelist_default.or_else(|| {
+            section
+                .rpc_whitelist_default
                 .map(|entry| (entry.value, source(entry.line)))
         });
         rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
@@ -2063,6 +2245,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
         None
     };
+    let rpc_auth = rpc_auth.and_then(|(setting, source)| match setting {
+        RpcAuthSetting::Users(users) => Some((users, source)),
+        RpcAuthSetting::Disabled => None,
+    });
     let rpc = match (rpc_address, rpc_cookie, rpc_auth) {
         (Some((address, rpc_source)), cookie, users) => {
             let cookie = match (cookie, &users, &storage) {
@@ -2090,9 +2276,30 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     ConfigErrorKind::RpcRequiresCredentials,
                 ));
             };
+            let allow_list = match rpc_allowip {
+                Some((subnets, _)) => elo::rpc::RpcAllowList::new(subnets),
+                None => elo::rpc::RpcAllowList::loopback(),
+            };
+            let whitelist_entries = match rpc_whitelist {
+                Some((entries, source)) => {
+                    if let Some(entry) = entries.iter().find(|entry| !auth.has_user(entry.user())) {
+                        let user = entry.user().to_owned();
+                        return Err(source.error(
+                            ParseError::UnknownRpcWhitelistUser(user.clone()),
+                            ConfigErrorKind::UnknownRpcWhitelistUser(user),
+                        ));
+                    }
+                    entries
+                }
+                None => Vec::new(),
+            };
+            let default_allow = rpc_whitelist_default.is_none_or(|(flag, _)| flag);
+            let whitelist = elo::rpc::RpcWhitelist::new(&whitelist_entries, default_allow);
             Some(RpcOptions {
                 address,
                 auth,
+                allow_list,
+                whitelist,
                 rest: rest.is_some_and(|(enabled, _)| enabled),
             })
         }
@@ -2109,6 +2316,29 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             ));
         }
         (None, None, None) => {
+            if let Some((_, source)) = rpc_allowip {
+                return Err(source.error(
+                    ParseError::RpcAllowIpRequiresRpc,
+                    ConfigErrorKind::RpcAllowIpRequiresRpc,
+                ));
+            }
+            if let Some((_, source)) = rpc_whitelist {
+                return Err(source.error(
+                    ParseError::RpcWhitelistRequiresRpc,
+                    ConfigErrorKind::RpcWhitelistRequiresRpc,
+                ));
+            }
+            if let Some((enabled, source)) = rpc_whitelist_default {
+                let flag = if enabled {
+                    "--rpc-whitelist-default"
+                } else {
+                    "--no-rpc-whitelist-default"
+                };
+                return Err(source.error(
+                    ParseError::RpcWhitelistDefaultRequiresRpc(flag),
+                    ConfigErrorKind::RpcWhitelistDefaultRequiresRpc,
+                ));
+            }
             if let Some((true, source)) = rest {
                 return Err(source.error(
                     ParseError::RestRequiresRpc,
@@ -2799,6 +3029,8 @@ mod tests {
             Some(super::RpcOptions {
                 address: localhost(18443),
                 auth: std::path::PathBuf::from("/tmp/elo/regtest/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -2810,6 +3042,8 @@ mod tests {
             Some(super::RpcOptions {
                 address: localhost(8332),
                 auth: std::path::PathBuf::from("/tmp/elo/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -2829,6 +3063,8 @@ mod tests {
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 18443)),
                 auth: std::path::PathBuf::from("/tmp/custom.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -3005,6 +3241,53 @@ mod tests {
                 line: Some(2),
                 kind: elo::config::ConfigErrorKind::RpcAuthRequiresRpc,
             }))
+        );
+        let cleared = parse_options(&["--conf", conf_str, "--no-rpc-auth", "mainnet"]).unwrap();
+        assert_eq!(cleared.rpc, None);
+
+        std::fs::write(
+            &conf_path,
+            format!(
+                "rpc-auth = ['{alice}']\n[testnet4]\nrpc = 0\ndatadir = '{}'\nno-rpc-auth = true\n[signet]\nno-rpc-auth = true\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            auth(&["--conf", conf_str, "testnet4"]),
+            Ok(rpc_auth(
+                Some(dir.join("testnet4").join(".cookie").to_str().unwrap()),
+                &[]
+            ))
+        );
+        assert_eq!(
+            parse_options(&["--conf", conf_str, "signet"]).unwrap().rpc,
+            None
+        );
+
+        std::fs::write(&conf_path, format!("rpc = 0\nrpc-auth = ['{alice}']\n")).unwrap();
+        assert_eq!(
+            auth(&[
+                "--conf",
+                conf_str,
+                "--datadir",
+                dir.to_str().unwrap(),
+                "--no-rpc-auth",
+                "mainnet",
+            ]),
+            Ok(rpc_auth(Some(dir.join(".cookie").to_str().unwrap()), &[]))
+        );
+        assert_eq!(
+            parse_result(&["--conf", conf_str, "--no-rpc-auth", "mainnet"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: conf_path.clone(),
+                line: Some(1),
+                kind: elo::config::ConfigErrorKind::RpcRequiresCredentials,
+            }))
+        );
+        assert_eq!(
+            parse_options(&["--no-rpc-auth", "mainnet"]).unwrap().rpc,
+            None
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -3404,6 +3687,8 @@ mod tests {
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 auth: std::path::PathBuf::from("/tmp/elo/regtest/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -3421,41 +3706,29 @@ mod tests {
 
     #[test]
     fn rpc_exposure_warning_excludes_native_and_mapped_loopback() {
-        let mapped_loopback = "[::ffff:127.0.0.1]:8332".parse().unwrap();
-        assert!(super::rpc_exposed_event(mapped_loopback).is_none());
-        let mapped_external = "[::ffff:192.0.2.1]:8332".parse().unwrap();
-        assert!(matches!(
-            super::rpc_exposed_event(mapped_external),
-            Some(elo::logging::Event::RpcExposed { address }) if address == mapped_external
-        ));
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from(([127, 0, 0, 1], 8332))).is_none()
-        );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from((
-                std::net::Ipv6Addr::LOCALHOST,
-                8332
-            )))
-            .is_none()
-        );
-        let exposed =
-            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332))).unwrap();
-        let mut exposed_line = Vec::new();
-        exposed.write(&mut exposed_line).unwrap();
-        assert_eq!(
-            String::from_utf8(exposed_line).unwrap(),
-            "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"\n"
-        );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from((
-                std::net::Ipv6Addr::UNSPECIFIED,
-                8332
-            )))
-            .is_some()
-        );
-        assert!(
-            super::rpc_exposed_event(std::net::SocketAddr::from(([192, 0, 2, 1], 8332))).is_some()
-        );
+        for rest in [false, true] {
+            for loopback in ["127.0.0.1:8332", "[::1]:8332", "[::ffff:127.0.0.1]:8332"] {
+                let event = super::rpc_exposed_event(loopback.parse().unwrap(), rest);
+                assert!(event.is_none(), "{loopback}");
+            }
+            for exposed in [
+                "0.0.0.0:8332",
+                "[::]:8332",
+                "192.0.2.1:8332",
+                "[::ffff:192.0.2.1]:8332",
+            ] {
+                let exposed = exposed.parse().unwrap();
+                let event = super::rpc_exposed_event(exposed, rest);
+                let Some(elo::logging::Event::RpcExposed {
+                    address,
+                    rest: rest_logged,
+                }) = event
+                else {
+                    panic!("no warning for {exposed}");
+                };
+                assert_eq!((address, rest_logged), (exposed, rest));
+            }
+        }
     }
 
     #[test]
@@ -3519,6 +3792,8 @@ mod tests {
             "--metrics",
             "--rpc",
             "--rpc-cookie",
+            "--rpc-auth",
+            "--no-rpc-auth",
             "<datadir>/.cookie on mainnet",
             "<datadir>/<network>/.cookie",
             "--v1",
@@ -3617,17 +3892,17 @@ mod tests {
     }
 
     #[test]
-    fn anchors_and_addrman_dirs_follow_datadir_and_peer_mode() {
+    fn anchors_and_network_dirs_follow_datadir_and_peer_mode() {
         let with_seeds = parse_options(&["--datadir", "/tmp/elo", "testnet4"]).unwrap();
         let expected = std::path::PathBuf::from("/tmp/elo")
             .join(elo::chainparams::Network::Testnet4.dir_name());
         assert_eq!(super::anchors_dir(&with_seeds), Some(expected.clone()));
-        assert_eq!(super::addrman_dir(&with_seeds), Some(expected.clone()));
+        assert_eq!(super::network_dir(&with_seeds), Some(expected.clone()));
 
         let with_peer =
             parse_options(&["--datadir", "/tmp/elo", "--peer", "127.0.0.1", "testnet4"]).unwrap();
         assert_eq!(super::anchors_dir(&with_peer), Some(expected.clone()));
-        assert_eq!(super::addrman_dir(&with_peer), Some(expected.clone()));
+        assert_eq!(super::network_dir(&with_peer), Some(expected.clone()));
 
         let with_connect = parse_options(&[
             "--datadir",
@@ -3638,11 +3913,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(super::anchors_dir(&with_connect), None);
-        assert_eq!(super::addrman_dir(&with_connect), Some(expected));
+        assert_eq!(super::network_dir(&with_connect), Some(expected));
 
         let no_datadir = parse_options(&["testnet4"]).unwrap();
         assert_eq!(super::anchors_dir(&no_datadir), None);
-        assert_eq!(super::addrman_dir(&no_datadir), None);
+        assert_eq!(super::network_dir(&no_datadir), None);
     }
 
     type Lines = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
@@ -4604,6 +4879,8 @@ no-asmap = false
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 auth: std::path::PathBuf::from("/run/elo/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -4713,6 +4990,8 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8442)),
                 auth: std::path::PathBuf::from("/from/cli/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -4914,6 +5193,8 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 auth: std::path::PathBuf::from("/var/lib/elo/.cookie").into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -5175,6 +5456,8 @@ no-asmap = true
             Some(super::RpcOptions {
                 address: std::net::SocketAddr::from(([127, 0, 0, 1], 8332)),
                 auth: conf_path.clone().into(),
+                allow_list: elo::rpc::RpcAllowList::default(),
+                whitelist: elo::rpc::RpcWhitelist::default(),
                 rest: false,
             })
         );
@@ -5201,6 +5484,8 @@ no-asmap = true
             ("--no-proxy=", "--no-proxy"),
             ("--no-onion=true", "--no-onion"),
             ("--no-onion=", "--no-onion"),
+            ("--no-rpc-auth=true", "--no-rpc-auth"),
+            ("--no-rpc-auth=", "--no-rpc-auth"),
         ] {
             assert_eq!(
                 parse_result(&[arg, "mainnet"]),
@@ -5218,6 +5503,7 @@ no-asmap = true
             "--embedded-asmap",
             "--no-proxy",
             "--no-onion",
+            "--no-rpc-auth",
         ] {
             assert_eq!(
                 parse_result(&[flag, flag, "mainnet"]),
@@ -5312,6 +5598,20 @@ no-asmap = true
             assert_eq!(
                 parse_result(args),
                 Err(super::ParseError::ConflictingFlags(first, second))
+            );
+        }
+
+        let alice = rpc_auth_entry("alice");
+        for args in [
+            &["--rpc-auth", alice.as_str(), "--no-rpc-auth", "mainnet"][..],
+            &["--no-rpc-auth", "--rpc-auth", alice.as_str(), "mainnet"][..],
+        ] {
+            assert_eq!(
+                parse_result(args),
+                Err(super::ParseError::ConflictingFlags(
+                    "--rpc-auth",
+                    "--no-rpc-auth"
+                ))
             );
         }
     }
@@ -5682,7 +5982,7 @@ peer = [
             options.rpc.as_ref().unwrap().auth.cookie().unwrap(),
             directory.join(".cookie")
         );
-        assert_eq!(super::addrman_dir(&options).as_deref(), Some(directory));
+        assert_eq!(super::network_dir(&options).as_deref(), Some(directory));
         assert_eq!(super::anchors_dir(&options).as_deref(), Some(directory));
         let seeds: Vec<String> = options
             .signet_seed_nodes
@@ -5859,5 +6159,259 @@ peer = [
         assert_eq!(warning(&["--signetseednode", "45.79.52.207"]), None);
         assert_eq!(warning(&["--peer", "127.0.0.1"]), None);
         assert_eq!(warning(&["--connect", "127.0.0.1"]), None);
+    }
+
+    #[test]
+    fn rpc_allowip_and_whitelist_flags_and_config_precedence() {
+        let alice = "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+        let options = parse_options(&[
+            "--rpc",
+            "0.0.0.0:8332",
+            "--rpc-auth",
+            alice,
+            "--rpc-allowip",
+            "10.0.0.0/24",
+            "--rpc-allowip=::1",
+            "--rpc-whitelist",
+            "alice:getblockcount,getblockchaininfo",
+            "--no-rpc-whitelist-default",
+            "mainnet",
+        ])
+        .unwrap();
+        let rpc = options.rpc.unwrap();
+        assert_eq!(
+            rpc.allow_list,
+            elo::rpc::RpcAllowList::new(vec![
+                elo::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
+                elo::rpc::RpcAllowIp::parse("::1").unwrap(),
+            ])
+        );
+        assert_eq!(
+            rpc.whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[
+                    elo::rpc::RpcWhitelistEntry::parse("alice:getblockcount,getblockchaininfo")
+                        .unwrap()
+                ],
+                false
+            )
+        );
+
+        assert_eq!(
+            parse_result(&["--rpc-allowip", "10.0.0.0/24", "mainnet"]),
+            Err(super::ParseError::RpcAllowIpRequiresRpc)
+        );
+        assert_eq!(
+            parse_result(&["--rpc-whitelist", "alice:getblockcount", "mainnet"]),
+            Err(super::ParseError::RpcWhitelistRequiresRpc)
+        );
+        assert_eq!(
+            parse_result(&["--no-rpc-whitelist-default", "mainnet"]),
+            Err(super::ParseError::RpcWhitelistDefaultRequiresRpc(
+                "--no-rpc-whitelist-default"
+            ))
+        );
+        assert_eq!(
+            parse_result(&["--rpc-whitelist-default", "mainnet"]),
+            Err(super::ParseError::RpcWhitelistDefaultRequiresRpc(
+                "--rpc-whitelist-default"
+            ))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-allowip",
+                "bad-cidr",
+                "mainnet"
+            ]),
+            Err(super::ParseError::InvalidRpcAllowIp(String::from(
+                "bad-cidr"
+            )))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist",
+                "alice:bogus",
+                "mainnet"
+            ]),
+            Err(super::ParseError::UnknownRpcWhitelistMethod(String::from(
+                "bogus"
+            )))
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist-default",
+                "--no-rpc-whitelist-default",
+                "mainnet"
+            ]),
+            Err(super::ParseError::ConflictingFlags(
+                "--rpc-whitelist-default",
+                "--no-rpc-whitelist-default"
+            ))
+        );
+
+        let dir = temp_dir("rpc-allowip-whitelist-precedence");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            format!(
+                "\
+rpc = 8332
+rpc-auth = ['{alice}']
+rpc-allowip = ['10.0.0.0/24']
+rpc-whitelist = ['alice:getblockcount']
+rpc-whitelist-default = false
+
+[main]
+rpc-allowip = ['192.168.1.0/24']
+rpc-whitelist = ['alice:getblockchaininfo']
+rpc-whitelist-default = true
+"
+            ),
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+
+        let from_global = parse_options(&["--conf", conf, "testnet4"]).unwrap();
+        assert_eq!(
+            from_global.rpc.as_ref().unwrap().allow_list,
+            elo::rpc::RpcAllowList::new(vec![elo::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap()])
+        );
+        assert_eq!(
+            from_global.rpc.as_ref().unwrap().whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                false
+            )
+        );
+
+        let from_section = parse_options(&["--conf", conf, "mainnet"]).unwrap();
+        assert_eq!(
+            from_section.rpc.as_ref().unwrap().allow_list,
+            elo::rpc::RpcAllowList::new(vec![
+                elo::rpc::RpcAllowIp::parse("192.168.1.0/24").unwrap()
+            ])
+        );
+        assert_eq!(
+            from_section.rpc.as_ref().unwrap().whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("alice:getblockchaininfo").unwrap()],
+                true
+            )
+        );
+
+        let from_cli = parse_options(&[
+            "--conf",
+            conf,
+            "--rpc-allowip",
+            "172.16.0.0/16",
+            "--rpc-whitelist",
+            "alice:uptime",
+            "--no-rpc-whitelist-default",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            from_cli.rpc.as_ref().unwrap().allow_list,
+            elo::rpc::RpcAllowList::new(vec![
+                elo::rpc::RpcAllowIp::parse("172.16.0.0/16").unwrap()
+            ])
+        );
+        assert_eq!(
+            from_cli.rpc.as_ref().unwrap().whitelist,
+            elo::rpc::RpcWhitelist::new(
+                &[elo::rpc::RpcWhitelistEntry::parse("alice:uptime").unwrap()],
+                false
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_whitelist_rule_needs_a_user_with_credentials() {
+        let alice = "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+        let unknown = |user: &str| {
+            Err(super::ParseError::UnknownRpcWhitelistUser(String::from(
+                user,
+            )))
+        };
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=alice:getblockcount",
+                "--rpc-whitelist=alcie:uptime",
+                "mainnet",
+            ]),
+            unknown("alcie")
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=__cookie__:uptime",
+                "mainnet",
+            ]),
+            unknown("__cookie__")
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-cookie=/tmp/elo/.cookie",
+                "--rpc-whitelist=alice:uptime",
+                "mainnet",
+            ]),
+            unknown("alice")
+        );
+        for args in [
+            &[
+                "--rpc=0",
+                "--datadir=/tmp/elo",
+                "--no-conf",
+                "--rpc-whitelist=__cookie__:uptime",
+                "mainnet",
+            ][..],
+            &[
+                "--rpc=0",
+                "--rpc-cookie=/tmp/elo/.cookie",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=__cookie__:uptime",
+                "--rpc-whitelist=alice:getblockcount",
+                "mainnet",
+            ][..],
+        ] {
+            assert!(parse_result(args).is_ok(), "{args:?}");
+        }
+
+        let dir = temp_dir("rpc-whitelist-unknown-user");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            format!("rpc = 8332\nrpc-auth = ['{alice}']\nrpc-whitelist = ['alcie:uptime']\n"),
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+        let error = parse_result(&["--conf", conf, "mainnet"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{conf}:3: unknown RPC user 'alcie' for 'rpc-whitelist' (expected a user of 'rpc-auth', or __cookie__ with a cookie file)"
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

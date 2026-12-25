@@ -28,6 +28,7 @@ impl std::error::Error for ChainThreadError {}
 pub enum OpenChainError {
     Spawn(std::io::Error),
     Open(crate::storage::OpenError),
+    Mempool(std::io::Error),
     ChannelClosed,
     ThreadPanicked,
 }
@@ -37,6 +38,7 @@ impl std::fmt::Display for OpenChainError {
         match self {
             OpenChainError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
             OpenChainError::Open(error) => write!(f, "{error}"),
+            OpenChainError::Mempool(error) => write!(f, "mempool: {error}"),
             OpenChainError::ThreadPanicked => write!(f, "chain thread panicked during open"),
             OpenChainError::ChannelClosed => write!(f, "chain thread stopped during open"),
         }
@@ -49,6 +51,25 @@ impl std::error::Error for OpenChainError {}
 pub enum OpenChainProgressError<E> {
     Open(OpenChainError),
     Progress(E),
+}
+
+impl<E> From<crate::chain::OpenProgressError<E>> for OpenChainProgressError<E> {
+    fn from(error: crate::chain::OpenProgressError<E>) -> OpenChainProgressError<E> {
+        match error {
+            crate::chain::OpenProgressError::Open(error) => {
+                OpenChainProgressError::Open(OpenChainError::Open(error))
+            }
+            crate::chain::OpenProgressError::Progress(error) => {
+                OpenChainProgressError::Progress(error)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenEvent {
+    Migration(crate::storage::MigrationEvent),
+    MempoolEntry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +276,11 @@ enum ChainCommand {
             Result<crate::chain::TxIndexLookupPlan, crate::chain::ReadIndexError>,
         >,
     },
+    BlockTxIndexLookupPlan {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::TxIndexLookupPlan>>,
+    },
     ResolveTxCandidates {
         epoch: crate::storage::TxIndexReadEpoch,
         candidates: Vec<crate::storage::TxCandidatePos>,
@@ -426,6 +452,7 @@ impl ChainCommand {
             | ChainCommand::FilterReadPlan { .. }
             | ChainCommand::FilterReadEpoch { .. }
             | ChainCommand::TxIndexLookupPlan { .. }
+            | ChainCommand::BlockTxIndexLookupPlan { .. }
             | ChainCommand::ResolveTxCandidates { .. }
             | ChainCommand::TxIndexReadEpoch { .. }
             | ChainCommand::PlanIndexBatch { .. }
@@ -585,6 +612,7 @@ pub struct ChainHandle {
     tx: tokio::sync::mpsc::Sender<ChainCommand>,
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+    mempool_load_outcome: crate::mempool_persist::LoadOutcome,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
 }
@@ -663,6 +691,7 @@ impl ChainOwner {
             cmd_tx,
             snapshot_rx,
             mempool_rx,
+            crate::mempool_persist::LoadOutcome::Missing,
             announcements,
             mempool_wipes,
             join,
@@ -673,6 +702,7 @@ impl ChainOwner {
         tx: tokio::sync::mpsc::Sender<ChainCommand>,
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
+        mempool_load_outcome: crate::mempool_persist::LoadOutcome,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
         mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
         join: std::thread::JoinHandle<()>,
@@ -681,6 +711,7 @@ impl ChainOwner {
             tx: tx.clone(),
             snapshot,
             mempool,
+            mempool_load_outcome,
             announcements,
             mempool_wipes,
             peers: Default::default(),
@@ -721,11 +752,11 @@ impl ChainOwner {
         nursery_bytes_budget: std::num::NonZeroUsize,
         mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
+        on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
-        let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
+        let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
@@ -739,25 +770,21 @@ impl ChainOwner {
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
-                let opened = crate::storage::PosixStorage::open(&dir)
-                    .map_err(crate::chain::OpenProgressError::Open)
-                    .and_then(|storage| {
-                        crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
-                            network,
-                            Box::new(storage),
-                            clock,
-                            crate::pow::chain_work_min(network),
-                            nursery_bytes_budget,
-                            script_pool,
-                            &mut on_migration,
-                        )
-                    });
+                let opened = open_chain_and_mempool(
+                    network,
+                    &dir,
+                    clock,
+                    nursery_bytes_budget,
+                    script_pool,
+                    &mut mempool,
+                    on_event,
+                );
                 match opened {
-                    Ok(mut inner) => {
+                    Ok((mut inner, outcome)) => {
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
-                        if open_tx.send(Ok(snapshot_rx)).is_err() {
+                        if open_tx.send(Ok((snapshot_rx, outcome))).is_err() {
                             worker.shutdown();
                             return;
                         }
@@ -777,22 +804,18 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok(snapshot)) => {
+            Ok(Ok((snapshot, outcome))) => {
                 return Ok(Self::with_handle(
                     cmd_tx,
                     snapshot,
                     mempool_rx,
+                    outcome,
                     announcements,
                     mempool_wipes,
                     join,
                 ));
             }
-            Ok(Err(crate::chain::OpenProgressError::Open(error))) => {
-                OpenChainProgressError::Open(OpenChainError::Open(error))
-            }
-            Ok(Err(crate::chain::OpenProgressError::Progress(error))) => {
-                OpenChainProgressError::Progress(error)
-            }
+            Ok(Err(error)) => error,
             Err(_) => OpenChainProgressError::Open(OpenChainError::ChannelClosed),
         };
         join.join()
@@ -870,6 +893,10 @@ impl ChainHandle {
 
     pub(crate) fn watch_mempool(&self) -> tokio::sync::watch::Receiver<crate::mempool::Stats> {
         self.mempool.clone()
+    }
+
+    pub fn mempool_load_outcome(&self) -> crate::mempool_persist::LoadOutcome {
+        self.mempool_load_outcome
     }
 
     async fn start_call<R>(
@@ -1080,6 +1107,19 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn block_tx_index_lookup_plan(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::TxIndexLookupPlan>, ChainCallError> {
+        self.call(|reply| ChainCommand::BlockTxIndexLookupPlan {
+            block_hash,
+            txid,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn resolve_tx_candidates(
         &self,
         epoch: crate::storage::TxIndexReadEpoch,
@@ -1161,48 +1201,173 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn read_indexed_transaction_in_block<T: Send + 'static>(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Clone + Send + 'static,
+    ) -> Result<crate::chain::BlockTransactionLookup<T>, ChainCallError> {
+        let lookup = retry_index_read(async || {
+            self.attempt_block_transaction_read(block_hash, txid, read_slot.clone(), render.clone())
+                .await
+        })
+        .await?;
+        Ok(lookup.unwrap_or(crate::chain::BlockTransactionLookup::Unavailable))
+    }
+
+    pub(crate) async fn indexed_block_read_plan(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<Result<crate::chain::BlockReadPlan, crate::chain::ReadIndexError>, ChainCallError>
+    {
+        retry_index_read(async || {
+            let block_hash = match self
+                .attempt_indexed_transaction_read(txid, read_slot.clone(), |indexed| {
+                    indexed.stored.block_hash
+                })
+                .await?
+            {
+                IndexReadAttempt::Settled(Ok(block_hash)) => block_hash,
+                IndexReadAttempt::Settled(Err(error)) => {
+                    return Ok(IndexReadAttempt::Settled(Err(error)));
+                }
+                IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+            };
+            Ok(match self.block_read_plan(block_hash).await? {
+                Ok(plan) => IndexReadAttempt::Settled(Ok(plan)),
+                Err(_) => IndexReadAttempt::Stale,
+            })
+        })
+        .await
+    }
+
+    async fn attempt_block_transaction_read<T: Send + 'static>(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
+    ) -> Result<
+        IndexReadAttempt<crate::chain::BlockTransactionLookup<T>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        use crate::chain::BlockTransactionLookup;
+        let Some(plan) = self.block_tx_index_lookup_plan(block_hash, txid).await? else {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                BlockTransactionLookup::Unavailable,
+            )));
+        };
+        let epoch = plan.epoch();
+        let mut candidates = match self.attempt_candidates(plan, read_slot.clone()).await? {
+            IndexReadAttempt::Settled(Ok(candidates)) => candidates,
+            IndexReadAttempt::Settled(Err(error)) => {
+                return Ok(IndexReadAttempt::Settled(Err(error)));
+            }
+            IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+        };
+        candidates.retain(|candidate| candidate.block_hash() == block_hash);
+        if candidates.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                BlockTransactionLookup::Missing,
+            )));
+        }
+        let attempt = self
+            .attempt_candidates_read(txid, epoch, candidates, read_slot, move |indexed| {
+                assert_eq!(indexed.stored.block_hash, block_hash);
+                assert_eq!(indexed.stored.txid, txid);
+                render(indexed)
+            })
+            .await?;
+        Ok(match attempt {
+            IndexReadAttempt::Settled(result) => IndexReadAttempt::Settled(result.map(|found| {
+                found.map_or(
+                    BlockTransactionLookup::Unavailable,
+                    BlockTransactionLookup::Found,
+                )
+            })),
+            IndexReadAttempt::Stale => IndexReadAttempt::Stale,
+        })
+    }
+
     async fn attempt_indexed_transaction_read<T: Send + 'static>(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
         read_slot: impl Clone + Send + 'static,
         render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
     ) -> Result<IndexReadAttempt<T, crate::chain::ReadIndexError>, ChainCallError> {
-        use crate::chain::{ReadIndexError, TxCandidatesResolution};
+        use crate::chain::ReadIndexError;
         let plan = match self.tx_index_lookup_plan(txid).await? {
             Ok(plan) => plan,
             Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
         };
         let epoch = plan.epoch();
-        let candidates =
-            match spawn_index_read(read_slot.clone(), move || plan.find_candidates()).await {
-                Ok(candidates) => candidates,
-                Err(error) => return self.settle_tx_index_error(error, epoch).await,
-            };
+        let candidates = match self.attempt_candidates(plan, read_slot.clone()).await? {
+            IndexReadAttempt::Settled(Ok(candidates)) => candidates,
+            IndexReadAttempt::Settled(Err(error)) => {
+                return Ok(IndexReadAttempt::Settled(Err(error)));
+            }
+            IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+        };
         if candidates.is_empty() {
             return Ok(IndexReadAttempt::Settled(Err(
                 ReadIndexError::TransactionNotFound,
             )));
         }
-        let resolved = match self.resolve_tx_candidates(epoch, candidates).await? {
-            Ok(TxCandidatesResolution::Ready(resolved)) => resolved,
-            Ok(TxCandidatesResolution::Stale) => return Ok(IndexReadAttempt::Stale),
-            Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+        let attempt = self
+            .attempt_candidates_read(txid, epoch, candidates, read_slot, render)
+            .await?;
+        Ok(match attempt {
+            IndexReadAttempt::Settled(result) => IndexReadAttempt::Settled(
+                result.and_then(|found| found.ok_or(ReadIndexError::TransactionNotFound)),
+            ),
+            IndexReadAttempt::Stale => IndexReadAttempt::Stale,
+        })
+    }
+
+    async fn attempt_candidates(
+        &self,
+        plan: crate::chain::TxIndexLookupPlan,
+        read_slot: impl Send + 'static,
+    ) -> Result<
+        IndexReadAttempt<Vec<crate::chain::ResolvedTxCandidate>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        use crate::chain::TxCandidatesResolution;
+        let epoch = plan.epoch();
+        let candidates = match spawn_index_read(read_slot, move || plan.find_candidates()).await {
+            Ok(candidates) => candidates,
+            Err(error) => return self.settle_tx_index_error(error, epoch).await,
         };
+        if candidates.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(Vec::new())));
+        }
+        Ok(match self.resolve_tx_candidates(epoch, candidates).await? {
+            Ok(TxCandidatesResolution::Ready(resolved)) => IndexReadAttempt::Settled(Ok(resolved)),
+            Ok(TxCandidatesResolution::Stale) => IndexReadAttempt::Stale,
+            Err(error) => IndexReadAttempt::Settled(Err(error)),
+        })
+    }
+
+    async fn attempt_candidates_read<T: Send + 'static>(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        epoch: crate::storage::TxIndexReadEpoch,
+        candidates: Vec<crate::chain::ResolvedTxCandidate>,
+        read_slot: impl Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
+    ) -> Result<IndexReadAttempt<Option<T>, crate::chain::ReadIndexError>, ChainCallError> {
+        assert!(!candidates.is_empty());
         let read = spawn_index_read(read_slot, move || {
-            let found = crate::chain::resolve_and_verify_tx_candidates(txid, &resolved)?;
+            let found = crate::chain::resolve_and_verify_tx_candidates(txid, &candidates)?;
             Ok(found.map(render))
         });
         match read.await {
-            Ok(Some(rendered)) => Ok(IndexReadAttempt::Settled(Ok(rendered))),
-            Ok(None) => {
-                if self.tx_index_read_epoch().await? == Some(epoch) {
-                    Ok(IndexReadAttempt::Settled(Err(
-                        ReadIndexError::TransactionNotFound,
-                    )))
-                } else {
-                    Ok(IndexReadAttempt::Stale)
-                }
+            Ok(None) if self.tx_index_read_epoch().await? != Some(epoch) => {
+                Ok(IndexReadAttempt::Stale)
             }
+            Ok(found) => Ok(IndexReadAttempt::Settled(Ok(found))),
             Err(error) => self.settle_tx_index_error(error, epoch).await,
         }
     }
@@ -1392,6 +1557,17 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn raw_mempool_transaction_with_coins(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<
+        Result<Option<crate::mempool_desk::RawWithCoins>, crate::chain::ReadUtxoError>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::RawWithCoins { txid, reply })
+            .await
+    }
+
     pub(crate) async fn estimate_fee(
         &self,
         target: usize,
@@ -1430,6 +1606,16 @@ impl ChainHandle {
         &self,
     ) -> Result<Vec<crate::tx_relay::Announcement>, ChainCallError> {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FindUnbroadcast { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_snapshot(
+        &self,
+    ) -> Result<
+        Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Snapshot { reply })
             .await
     }
 
@@ -1743,6 +1929,40 @@ struct PendingWindowConnect {
     failure: Option<crate::utxo::ConnectError>,
     flushed: bool,
     reply: tokio::sync::oneshot::Sender<NodeConnectBlocksOutcome>,
+}
+
+fn open_chain_and_mempool<E>(
+    network: crate::chainparams::Network,
+    dir: &std::path::Path,
+    clock: u64,
+    nursery_bytes_budget: std::num::NonZeroUsize,
+    script_pool: crate::script_pool::ScriptPool,
+    mempool: &mut crate::mempool::Mempool,
+    mut on_event: impl FnMut(OpenEvent) -> Result<(), E>,
+) -> Result<
+    (
+        crate::chain::ChainInner,
+        crate::mempool_persist::LoadOutcome,
+    ),
+    OpenChainProgressError<E>,
+> {
+    let storage =
+        crate::storage::PosixStorage::open(dir).map_err(crate::chain::OpenProgressError::Open)?;
+    let mut inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
+        network,
+        Box::new(storage),
+        clock,
+        crate::pow::chain_work_min(network),
+        nursery_bytes_budget,
+        script_pool,
+        &mut |event| on_event(OpenEvent::Migration(event)),
+    )?;
+    let (entries, outcome) = crate::mempool_persist::load(dir, network)
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?;
+    mempool.reload(&mut inner, entries, clock, || {
+        on_event(OpenEvent::MempoolEntry)
+    })?;
+    Ok((inner, outcome))
 }
 
 enum InFlightIo {
@@ -2117,6 +2337,13 @@ impl OwnerState {
             }
             ChainCommand::TxIndexLookupPlan { txid, reply } => {
                 let _ = reply.send(self.inner.tx_index_lookup_plan(txid));
+            }
+            ChainCommand::BlockTxIndexLookupPlan {
+                block_hash,
+                txid,
+                reply,
+            } => {
+                let _ = reply.send(self.inner.block_tx_index_lookup_plan(block_hash, txid));
             }
             ChainCommand::ResolveTxCandidates {
                 epoch,
@@ -2708,7 +2935,7 @@ mod tests {
                 let transaction = crate::fixtures::transaction(hex);
                 let answer = match handle.accept_transaction(transaction, 7).await.unwrap() {
                     Ok(()) => String::from("ok"),
-                    Err(crate::mempool_accept::Error::Reject(reject)) => reject.to_string(),
+                    Err(crate::mempool_accept::Error::Reject(reject)) => reject.reason(),
                     Err(error) => panic!("{error:?}"),
                 };
                 assert_eq!(answer, *expected);
@@ -3063,6 +3290,66 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_that_stops_or_fails_at_the_mempool_keeps_the_file_and_frees_the_datadir() {
+        let network = crate::chainparams::Network::Regtest;
+        let dir = temp_dir("mempool-open");
+        let path = dir.join("mempool.dat");
+        let open = |stops: bool| {
+            super::ChainOwner::open_with_nursery_bytes_and_progress(
+                network,
+                dir.clone(),
+                1_700_000_000,
+                RESPONSIVENESS_NURSERY_BYTES,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
+                crate::script_pool::ScriptPool::single_thread(),
+                move |event| {
+                    if stops && event == super::OpenEvent::MempoolEntry {
+                        Err("stopped")
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        let saved = crate::mempool_persist::SavedEntry {
+            transaction: crate::fixtures::transaction(&format!(
+                "0200000001{}0000000000ffffffff0150c3000000000000015100000000",
+                "01".repeat(32)
+            )),
+            time: 1_700_000_000,
+            unbroadcast: true,
+        };
+
+        block_on(async {
+            crate::mempool_persist::save(&dir, network, &[saved]).unwrap();
+            let file = std::fs::read(&path).unwrap();
+            assert!(matches!(
+                open(true).await,
+                Err(super::OpenChainProgressError::Progress("stopped"))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+
+            let (owner, handle) = open(false).await.unwrap();
+            assert_eq!(
+                handle.mempool_load_outcome(),
+                crate::mempool_persist::LoadOutcome::Loaded
+            );
+            owner.shutdown().await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let Err(super::OpenChainProgressError::Open(error)) = open(false).await else {
+                panic!("a directory is not a mempool file");
+            };
+            assert!(matches!(error, super::OpenChainError::Mempool(_)));
+            assert!(error.to_string().starts_with("mempool: "), "{error}");
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

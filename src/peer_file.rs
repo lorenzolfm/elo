@@ -68,6 +68,29 @@ pub(crate) fn decode(
     Ok(payload)
 }
 
+pub(crate) fn write_private(
+    dir: &std::path::Path,
+    filename: &str,
+    filename_tmp: &str,
+    encoded: &[u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    assert_ne!(filename, filename_tmp);
+    let tmp_path = dir.join(filename_tmp);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    std::io::Write::write_all(&mut file, encoded)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp_path, dir.join(filename))?;
+    std::fs::File::open(dir)?.sync_all()
+}
+
 #[cfg(test)]
 mod tests {
     const TEST_MAGIC: [u8; super::MAGIC_LEN] = *b"ELOTEST1";

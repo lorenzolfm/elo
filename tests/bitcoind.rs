@@ -16,6 +16,8 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const BITCOIND_START_ATTEMPTS: usize = 8;
 
+const MINE_BLOCKS_PER_CALL_MAX: u32 = 500;
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
@@ -161,6 +163,15 @@ impl Bitcoind {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "bitcoin-cli {command:?}: {stderr}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn mine(&self, blocks_count: u32, descriptor: &str) {
+        let mut remaining = blocks_count;
+        while remaining > 0 {
+            let batch = remaining.min(MINE_BLOCKS_PER_CALL_MAX);
+            self.cli(&["generatetodescriptor", &batch.to_string(), descriptor]);
+            remaining -= batch;
+        }
     }
 
     fn rpc(&self, command: &[&str]) -> std::process::Output {
@@ -614,7 +625,7 @@ fn branch_with_more_work_that_bitcoind_announces_takes_the_place_of_ours() {
 #[test]
 fn sync_from_bitcoind_logs_its_tip() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2001", "raw(51)"]);
+    bitcoind.mine(2001, "raw(51)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let elo = Elo::start(&bitcoind);
     let tip = elo.event("tip", SYNC_TIMEOUT);
@@ -693,10 +704,10 @@ fn reorg_that_bitcoind_announces_with_an_inv_makes_elo_ask_for_the_headers() {
 #[test]
 fn branch_that_bitcoind_sends_in_two_batches_takes_the_place_of_ours() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2101", "raw(51)"]);
+    bitcoind.mine(2101, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "2200", "raw(52)"]);
+    bitcoind.mine(2200, "raw(52)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let branch = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", branch.trim_end()]);
@@ -726,10 +737,10 @@ fn branch_that_bitcoind_sends_in_two_batches_takes_the_place_of_ours() {
 #[test]
 fn branch_below_the_margin_takes_the_place_of_ours_after_a_low_work_sync() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "3001", "raw(51)"]);
+    bitcoind.mine(3001, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "3100", "raw(52)"]);
+    bitcoind.mine(3100, "raw(52)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let branch = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", branch.trim_end()]);
@@ -761,10 +772,10 @@ fn branch_below_the_margin_takes_the_place_of_ours_after_a_low_work_sync() {
 #[test]
 fn announcement_on_a_branch_that_lost_to_ours_after_a_low_work_sync_gets_no_getheaders() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "3001", "raw(51)"]);
+    bitcoind.mine(3001, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "2950", "raw(52)"]);
+    bitcoind.mine(2950, "raw(52)");
     bitcoind.cli(&["reconsiderblock", second.trim_end()]);
     let elo = Elo::start(&bitcoind);
     let ours = elo.event("tip", SYNC_TIMEOUT);
@@ -832,7 +843,7 @@ fn announcement_before_the_answer_to_our_getheaders_keeps_the_connection() {
 #[test]
 fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_of_each_command() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2000", "raw(51)"]);
+    bitcoind.mine(2000, "raw(51)");
     let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
     let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
     let coinbase_1_txid_little_endian = reverse_hex(array_string(&block_1, "tx", 0));
@@ -2988,6 +2999,28 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         assert_eq!(string_field(&live_json, "txid"), legacy_txid);
         assert_eq!(string_field(&live_json, "blockhash"), block_103_hash);
         assert!(!live_json.contains("\"in_active_chain\""));
+        for txid in [legacy_txid, cb1_txid] {
+            let args = ["getrawtransaction", txid, "2"];
+            assert_eq!(elo_cli(&args), bitcoind.cli(&args), "{args:?}");
+        }
+        for (txid, hash) in [(legacy_txid, block_103_hash), (cb1_txid, hash_1.trim_end())] {
+            let args = ["getrawtransaction", txid, "0", hash];
+            assert_eq!(elo_cli(&args), bitcoind.cli(&args), "{args:?}");
+            let args = ["getrawtransaction", txid, "2", hash];
+            let lines = |text: &str| {
+                let mut lines: Vec<String> = text
+                    .lines()
+                    .map(|line| String::from(line.trim_end_matches(',')))
+                    .collect();
+                lines.sort_unstable();
+                lines
+            };
+            assert_eq!(
+                lines(&elo_cli(&args)),
+                lines(&bitcoind.cli(&args)),
+                "{args:?}"
+            );
+        }
         let args = ["getrawtransaction", cb1_txid, "true", hash_1.trim_end()];
         let expected = bitcoind.cli(&args);
         let actual = elo_cli(&args);
@@ -5715,7 +5748,12 @@ fn assert_stdout_failure_preserves_format(version: u32) {
             elo::chain::DEFAULT_MEMPOOL_BYTES,
             elo::script_pool::ScriptPool::new(elo::script_pool::ScriptThreads::new(1).unwrap())
                 .unwrap(),
-            move |event| elo::logging::Event::Migrate(event).write(&mut writer),
+            move |event| match event {
+                elo::chain::OpenEvent::Migration(event) => {
+                    elo::logging::Event::Migrate(event).write(&mut writer)
+                }
+                elo::chain::OpenEvent::MempoolEntry => Ok(()),
+            },
         ),
     );
     assert!(matches!(
@@ -7019,7 +7057,6 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
         &["sendrawtransaction", "00"],
         &["sendrawtransaction", &child_hex],
         &["testmempoolaccept", "[]"],
-        &["testmempoolaccept", "[\"00\"]"],
         &["estimatesmartfee", "6"],
         &["estimatesmartfee", "0"],
         &["estimatesmartfee", "1009"],
@@ -7027,6 +7064,34 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ] {
         pair.assert_same(args);
     }
+    let bad_hex = pair.elo_rpc(&["testmempoolaccept", "[\"00\"]"]);
+    assert!(!bad_hex.status.success());
+    let bad_hex_err = String::from_utf8(bad_hex.stderr).unwrap();
+    assert!(
+        bad_hex_err.contains("TX decode failed at index 0."),
+        "{bad_hex_err}"
+    );
+    assert!(!bad_hex_err.contains("00"), "{bad_hex_err}");
+
+    let (free_hex, _, _) = pair.spend(&[pair.coins[2]], 0);
+    let args = ["testmempoolaccept", &format!("[\"{free_hex}\"]")];
+    let free_test = pair.elo_cli(&args);
+    assert_eq!(free_test, pair.bitcoind.cli(&args));
+    assert!(
+        free_test.contains("min relay fee not met, 0 < "),
+        "{free_test}"
+    );
+
+    let (signed_hex, _, _) = pair.spend(&[pair.coins[2]], 1_000);
+    let unsigned_hex = signed_hex.strip_suffix("01015100000000").unwrap();
+    let wrong_script_hex = format!("{unsigned_hex}01015200000000");
+    let args = ["testmempoolaccept", &format!("[\"{wrong_script_hex}\"]")];
+    pair.assert_same(&args);
+    let wrong_script_test = pair.elo_cli(&args);
+    assert!(
+        wrong_script_test.contains("(Witness program hash mismatch)"),
+        "{wrong_script_test}"
+    );
 
     let (costly_hex, costly, _) = pair.spend(&[pair.coins[2]], 100_000_000);
     let burn = [
@@ -7035,10 +7100,7 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ];
     let (burn_hex, _) = build_raw_tx(&[pair.coins[3]], &burn);
     for args in [
-        &["sendrawtransaction", &costly_hex] as &[&str],
-        &["sendrawtransaction", &costly_hex, "0.5"],
-        &["sendrawtransaction", &costly_hex, "2"],
-        &["testmempoolaccept", &format!("[\"{costly_hex}\"]")],
+        &["sendrawtransaction", &costly_hex, "2"] as &[&str],
         &["testmempoolaccept", &format!("[\"{costly_hex}\"]"), "0"],
         &["sendrawtransaction", &burn_hex],
         &["sendrawtransaction", &burn_hex, "0.1", "0.99999999"],
@@ -7046,6 +7108,26 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ] {
         pair.assert_same(args);
     }
+    for args in [
+        &["sendrawtransaction", &costly_hex] as &[&str],
+        &["sendrawtransaction", &costly_hex, "0.5"],
+    ] {
+        let output = pair.elo_rpc(args);
+        assert_eq!(output.status.code(), pair.bitcoind.rpc(args).status.code());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("error code: -25\n"), "{stderr}");
+        assert!(stderr.contains("maxfeerate:"), "{stderr}");
+        assert!(!stderr.contains("-maxtxfee"), "{stderr}");
+    }
+    let costly_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{costly_hex}\"]")]);
+    assert!(
+        costly_test.contains(r#""reject-reason": "max-fee-exceeded""#),
+        "{costly_test}"
+    );
+    assert!(
+        costly_test.contains(r#""reject-details": ""#),
+        "{costly_test}"
+    );
     assert_eq!(pair.mempool_txids().0.len(), 2);
     pair.elo_cli(&["sendrawtransaction", &costly_hex, "0"]);
     pair.wait_for_mempools(&[&parent, &child, &costly]);
