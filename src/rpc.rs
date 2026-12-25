@@ -10726,8 +10726,7 @@ mod tests {
             );
             storage.disk().reads = Default::default();
             let reply = ok_json(post(server, Some(&basic_auth(server)), &body));
-            let block_reads = storage.disk().reads.block_calls;
-            (reply, block_reads)
+            (reply, storage.disk().reads)
         };
         let error = |reply: &crate::json::Value| {
             let error = field(reply, "error");
@@ -10766,14 +10765,22 @@ mod tests {
             crate::serialize::Encode::encode(transaction, &mut raw);
             let hex = super::hex_lower(&raw);
             let txid = transaction.txid();
-            let (reply, _) = call(&indexed, txid, 0, block_hash);
-            assert_eq!(field(&reply, "result").as_str(), Some(hex.as_str()));
-            assert_eq!(reply, call(&plain, txid, 0, block_hash).0);
-            let (reply, _) = call(&indexed, txid, 1, block_hash);
-            let result = field(&reply, "result");
-            assert_eq!(field(result, "hex").as_str(), Some(hex.as_str()));
-            assert_eq!(field(result, "in_active_chain").as_bool(), Some(true));
-            assert_eq!(reply, call(&plain, txid, 1, block_hash).0);
+            for verbosity in [0, 1] {
+                let (reply, reads) = call(&indexed, txid, verbosity, block_hash);
+                let result = field(&reply, "result");
+                if verbosity == 0 {
+                    assert_eq!(result.as_str(), Some(hex.as_str()));
+                } else {
+                    assert_eq!(field(result, "hex").as_str(), Some(hex.as_str()));
+                    assert_eq!(field(result, "in_active_chain").as_bool(), Some(true));
+                }
+                let (plain_reply, plain_reads) = call(&plain, txid, verbosity, block_hash);
+                assert_eq!(reply, plain_reply);
+                assert_eq!(
+                    reads.block_sectors < plain_reads.block_sectors,
+                    block_hash == tip_hash,
+                );
+            }
         }
 
         let target = super::ReplyTarget::Encode {
@@ -10830,7 +10837,7 @@ mod tests {
             for verbosity in [0, 1] {
                 let (reply, reads) = call(&indexed, txid, verbosity, block_hash);
                 assert_eq!(error(&reply), expected);
-                assert_eq!(reads, block_reads);
+                assert_eq!(reads.block_calls, block_reads);
                 assert_eq!(reply, call(&plain, txid, verbosity, block_hash).0);
             }
         }
@@ -10856,6 +10863,40 @@ mod tests {
         );
         for txid in [child.txid(), unknown, parent.txid()] {
             assert_eq!(error(&call(&plain, txid, 1, tip_hash).0), unreadable);
+        }
+    }
+
+    #[test]
+    fn getrawtransaction_with_a_block_hash_and_no_datadir_reads_only_the_genesis_block() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut chain = crate::chain::Chain::new(network);
+        let (block_1, _) = connect_regtest_block_1(&mut chain, network);
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let (plain, indexed) = servers_with_and_without_txindex(&chain);
+        let txid = block_1.transactions.as_ref().unwrap().first.txid();
+        for (block_hash, code, message) in [
+            (
+                block_1.header.hash(),
+                super::RPC_MISC_ERROR,
+                "Block not available (no datadir)",
+            ),
+            (
+                network.genesis().hash(),
+                super::RPC_INVALID_ADDRESS_OR_KEY,
+                "No such transaction found in the provided block.",
+            ),
+        ] {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{}",false,"{}"]}}"#,
+                crate::chain::hash_display(txid),
+                crate::chain::hash_display(block_hash),
+            );
+            for server in [&plain, &indexed] {
+                let reply = ok_json(post(server, Some(&basic_auth(server)), &body));
+                let error = field(&reply, "error");
+                assert_eq!(field(error, "code").as_i64(), Some(code));
+                assert_eq!(field(error, "message").as_str(), Some(message));
+            }
         }
     }
 
@@ -11189,6 +11230,7 @@ mod tests {
                 &mut expected_raw,
             );
 
+            let hashes_before = crate::transaction::txid_hashes();
             let super::DispatchReply::Encoded(hex_encoded) =
                 super::execute_get_raw_transaction_bytes(
                     &raw_block,
@@ -11201,6 +11243,7 @@ mod tests {
             else {
                 panic!("expected Encoded");
             };
+            assert_eq!(crate::transaction::txid_hashes() - hashes_before, index + 1);
             let hex_val = crate::json::parse(hex_encoded.as_str().as_bytes()).unwrap();
             assert_eq!(
                 hex_val.as_str(),
@@ -11279,6 +11322,24 @@ mod tests {
 
         let mut with_trailing = raw_block.clone();
         with_trailing.push(0x00);
+        let super::DispatchReply::Encoded(early_exit) = super::execute_get_raw_transaction_bytes(
+            &with_trailing,
+            &info,
+            txs[0].txid(),
+            super::Verbosity::Hex,
+            &raw_target,
+        )
+        .unwrap() else {
+            panic!("expected Encoded");
+        };
+        let mut first_raw = Vec::new();
+        crate::serialize::Encode::encode(&txs[0], &mut first_raw);
+        assert_eq!(
+            crate::json::parse(early_exit.as_str().as_bytes())
+                .unwrap()
+                .as_str(),
+            Some(super::hex_lower(&first_raw).as_str())
+        );
         let super::DispatchError::Rpc(trailing_err) = super::execute_get_raw_transaction_bytes(
             &with_trailing,
             &info,
