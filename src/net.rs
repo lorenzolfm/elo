@@ -7108,196 +7108,132 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn peer_socket_v1_buffered_coalesced_burst_and_next_conn_event_cancellation() {
-        block_on(async {
-            use tokio::io::AsyncWriteExt;
-            let network = crate::chainparams::Network::Regtest;
-            let total_messages = 300usize;
-            let mut encoder = crate::transport::PeerFraming::v1(network);
-            let mut burst = Vec::new();
-            let inv_payload = [0x33u8; 37];
-            for index in 0..total_messages {
-                if index % 2 == 0 {
-                    burst.extend_from_slice(&encoder.encode(crate::protocol::INV, &inv_payload));
-                } else {
-                    burst.extend_from_slice(
-                        &encoder.encode(crate::protocol::PING, &(index as u64).to_le_bytes()),
-                    );
-                }
-            }
-            assert!(burst.len() > super::PEER_READ_BUF_CAPACITY);
+    async fn check_buffered_burst_and_cancelled_receive(
+        socket_from: impl FnOnce(tokio::net::TcpStream) -> super::PeerSocket,
+        mut peer_framing: crate::transport::PeerFraming,
+        decoys: &[u8],
+    ) {
+        use tokio::io::AsyncWriteExt;
+        const ROUNDS_COUNT: u64 = 150;
+        let inv_payload = [0x33; 37];
+        let split_nonce = 0x1122_3344_5566_7788u64.to_le_bytes();
+        let sent_nonce = 0x99aa_bbcc_ddee_ff00u64;
 
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let peer_task = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                stream.write_all(&burst).await.unwrap();
-                let mut reader = crate::transport::PeerFraming::v1(network);
-                let first_out = reader.read_message(&mut stream).await.unwrap();
-                let second_out = reader.read_message(&mut stream).await.unwrap();
-                (first_out, second_out)
-            });
+        let mut wire = decoys.to_vec();
+        for round in 0..ROUNDS_COUNT {
+            wire.extend_from_slice(&peer_framing.encode(crate::protocol::INV, &inv_payload));
+            wire.extend_from_slice(
+                &peer_framing.encode(crate::protocol::PING, &round.to_le_bytes()),
+            );
+        }
+        assert!(wire.len() > super::PEER_READ_BUF_CAPACITY);
+        let split = peer_framing.encode(crate::protocol::PING, &split_nonce);
+        let (split_head, split_tail) = split.split_at(split.len() - 1);
+        wire.extend_from_slice(split_head);
 
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut socket = super::PeerSocket::v1(stream, network);
-            let budget = super::ReceiveBudget::new();
-            let peer = crate::peer_manager::PeerId::new(11);
-            let peer_budget = budget.register_peer(peer).await;
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer_stream, _) = listener.accept().await.unwrap();
+        peer_stream.write_all(&wire).await.unwrap();
 
-            for index in 0..total_messages {
-                if index == 10 || index == 150 {
-                    let nonce = 0x1000_0000_0000_0000u64 + index as u64;
-                    tx.send(super::OwnerToConn::Send(
-                        crate::net_processing::PeerOutbound::Ping(nonce),
-                    ))
-                    .await
-                    .unwrap();
-                    let super::ConnLoopEvent::Command(Some(super::OwnerToConn::Send(outbound))) =
-                        super::next_conn_event(&mut rx, &mut socket, &peer_budget).await
-                    else {
-                        panic!("expected outbound command before draining buffered V1 burst");
-                    };
-                    let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
-                    assert_eq!(sent_type, crate::protocol::PING);
-                }
-                let super::ConnLoopEvent::Incoming(Ok((msg, permit))) =
+        let mut socket = socket_from(stream);
+        let budget = super::ReceiveBudget::new();
+        let peer = crate::peer_manager::PeerId::new(11);
+        let peer_budget = budget.register_peer(peer).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+
+        for round in 0..ROUNDS_COUNT {
+            let ping_payload = round.to_le_bytes();
+            for (msg_type, payload) in [
+                (crate::protocol::INV, inv_payload.as_slice()),
+                (crate::protocol::PING, ping_payload.as_slice()),
+            ] {
+                let super::ConnLoopEvent::Incoming(Ok((message, permit))) =
                     super::next_conn_event(&mut rx, &mut socket, &peer_budget).await
                 else {
-                    panic!("expected V1 burst message {index}");
+                    panic!("expected a burst message in round {round}");
                 };
-                if index % 2 == 0 {
-                    assert_eq!(msg.msg_type(), crate::protocol::INV);
-                    assert_eq!(msg.payload(), inv_payload.as_slice());
-                } else {
-                    assert_eq!(msg.msg_type(), crate::protocol::PING);
-                    assert_eq!(msg.payload(), &(index as u64).to_le_bytes());
-                }
+                assert_eq!(message.msg_type(), msg_type);
+                assert_eq!(message.payload(), payload);
                 drop(permit);
             }
+        }
 
-            let (first_out, second_out) = peer_task.await.unwrap();
-            assert_eq!(first_out.msg_type(), crate::protocol::PING);
-            assert_eq!(first_out.payload(), &0x1000_0000_0000_000au64.to_le_bytes());
-            assert_eq!(second_out.msg_type(), crate::protocol::PING);
-            assert_eq!(
-                second_out.payload(),
-                &0x1000_0000_0000_0096u64.to_le_bytes()
-            );
-            assert_eq!(budget.peer_receive_bytes(peer), 0);
-            assert_eq!(budget.global_receive_bytes(), 0);
-        });
+        let outbound = {
+            let mut event =
+                std::pin::pin!(super::next_conn_event(&mut rx, &mut socket, &peer_budget));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(event.as_mut().poll(&mut cx).is_pending());
+            tx.send(super::OwnerToConn::Send(
+                crate::net_processing::PeerOutbound::Ping(sent_nonce),
+            ))
+            .await
+            .unwrap();
+            let super::ConnLoopEvent::Command(Some(super::OwnerToConn::Send(outbound))) =
+                event.await
+            else {
+                panic!("expected the command to cancel the pending receive");
+            };
+            outbound
+        };
+        assert!(matches!(
+            socket.receive_progress,
+            super::ReceiveProgress::Payload(_)
+        ));
+        assert_eq!(budget.peer_receive_bytes(peer), split.len());
+        let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
+        assert_eq!(sent_type, crate::protocol::PING);
+
+        peer_stream.write_all(split_tail).await.unwrap();
+        let super::ConnLoopEvent::Incoming(Ok((message, permit))) =
+            super::next_conn_event(&mut rx, &mut socket, &peer_budget).await
+        else {
+            panic!("expected the split message after the cancelled receive");
+        };
+        assert_eq!(message.msg_type(), crate::protocol::PING);
+        assert_eq!(message.payload(), split_nonce);
+        drop(permit);
+        assert_eq!(budget.peer_receive_bytes(peer), 0);
+        assert_eq!(budget.global_receive_bytes(), 0);
+
+        let sent = peer_framing.read_message(&mut peer_stream).await.unwrap();
+        assert_eq!(sent.msg_type(), crate::protocol::PING);
+        assert_eq!(sent.payload(), sent_nonce.to_le_bytes());
     }
 
     #[test]
-    fn peer_socket_v2_buffered_coalesced_burst_and_next_conn_event_cancellation() {
-        block_on(async {
-            use crate::bip324::{Bip324Cipher, PacketKind, Role};
-            use tokio::io::AsyncWriteExt;
-            let network = crate::chainparams::Network::Regtest;
-            let secret = [0x61u8; crate::bip324::KEY_LEN];
-            let init_cipher = Bip324Cipher::from_shared_secret(&secret, network, Role::Initiator);
-            let mut resp_cipher =
-                Bip324Cipher::from_shared_secret(&secret, network, Role::Responder);
+    fn peer_socket_v1_reads_a_buffered_burst_and_resumes_after_a_cancelled_receive() {
+        let network = crate::chainparams::Network::Regtest;
+        block_on(check_buffered_burst_and_cancelled_receive(
+            |stream| super::PeerSocket::v1(stream, network),
+            crate::transport::PeerFraming::v1(network),
+            &[],
+        ));
+    }
 
-            let total_packets = 320usize;
-            let inv_payload = [0x44u8; 37];
-            let mut burst = Vec::new();
-            let mut expected = Vec::new();
-            for index in 0..total_packets {
-                if index % 4 == 0 {
-                    let decoy_body = [0xde; 16];
-                    let mut pkt = vec![0u8; decoy_body.len() + crate::bip324::PACKET_EXPANSION];
-                    resp_cipher
-                        .encrypt(&decoy_body, &[], PacketKind::Decoy, &mut pkt)
-                        .unwrap();
-                    burst.extend_from_slice(&pkt);
-                } else if index % 2 == 1 {
-                    let mut contents = Vec::with_capacity(1 + inv_payload.len());
-                    contents.push(14);
-                    contents.extend_from_slice(&inv_payload);
-                    let mut pkt = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
-                    resp_cipher
-                        .encrypt(&contents, &[], PacketKind::Genuine, &mut pkt)
-                        .unwrap();
-                    burst.extend_from_slice(&pkt);
-                    expected.push((crate::protocol::INV, inv_payload.to_vec()));
-                } else {
-                    let nonce = (index as u64).to_le_bytes();
-                    let mut contents = Vec::with_capacity(1 + nonce.len());
-                    contents.push(18);
-                    contents.extend_from_slice(&nonce);
-                    let mut pkt = vec![0u8; contents.len() + crate::bip324::PACKET_EXPANSION];
-                    resp_cipher
-                        .encrypt(&contents, &[], PacketKind::Genuine, &mut pkt)
-                        .unwrap();
-                    burst.extend_from_slice(&pkt);
-                    expected.push((crate::protocol::PING, nonce.to_vec()));
-                }
-            }
-            assert!(burst.len() > super::PEER_READ_BUF_CAPACITY);
-
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let peer_task = tokio::spawn(async move {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                stream.write_all(&burst).await.unwrap();
-                let mut reader = crate::transport::PeerFraming::v2(Box::new(
-                    crate::transport::V2Transport::new(resp_cipher),
-                ));
-                let first_out = reader.read_message(&mut stream).await.unwrap();
-                let second_out = reader.read_message(&mut stream).await.unwrap();
-                (first_out, second_out)
-            });
-
-            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let mut socket = super::PeerSocket::v2(
-                stream,
-                Box::new(crate::transport::V2Transport::new(init_cipher)),
-            );
-            let budget = super::ReceiveBudget::new();
-            let peer = crate::peer_manager::PeerId::new(12);
-            let peer_budget = budget.register_peer(peer).await;
-            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-
-            for (index, (expected_type, expected_payload)) in expected.iter().enumerate() {
-                if index == 12 || index == 140 {
-                    let nonce = 0x2000_0000_0000_0000u64 + index as u64;
-                    tx.send(super::OwnerToConn::Send(
-                        crate::net_processing::PeerOutbound::Ping(nonce),
-                    ))
-                    .await
-                    .unwrap();
-                    let super::ConnLoopEvent::Command(Some(super::OwnerToConn::Send(outbound))) =
-                        super::next_conn_event(&mut rx, &mut socket, &peer_budget).await
-                    else {
-                        panic!("expected outbound command before draining buffered V2 burst");
-                    };
-                    let (sent_type, _) = socket.send_peer_outbound(&outbound).await.unwrap();
-                    assert_eq!(sent_type, crate::protocol::PING);
-                }
-                let super::ConnLoopEvent::Incoming(Ok((msg, permit))) =
-                    super::next_conn_event(&mut rx, &mut socket, &peer_budget).await
-                else {
-                    panic!("expected V2 burst message {index}");
-                };
-                assert_eq!(msg.msg_type(), *expected_type);
-                assert_eq!(msg.payload(), expected_payload.as_slice());
-                drop(permit);
-            }
-
-            let (first_out, second_out) = peer_task.await.unwrap();
-            assert_eq!(first_out.msg_type(), crate::protocol::PING);
-            assert_eq!(first_out.payload(), &0x2000_0000_0000_000cu64.to_le_bytes());
-            assert_eq!(second_out.msg_type(), crate::protocol::PING);
-            assert_eq!(
-                second_out.payload(),
-                &0x2000_0000_0000_008cu64.to_le_bytes()
-            );
-            assert_eq!(budget.peer_receive_bytes(peer), 0);
-            assert_eq!(budget.global_receive_bytes(), 0);
-        });
+    #[test]
+    fn peer_socket_v2_reads_a_buffered_burst_and_resumes_after_a_cancelled_receive() {
+        use crate::bip324::{Bip324Cipher, PacketKind, Role};
+        let network = crate::chainparams::Network::Regtest;
+        let cipher =
+            |role| Bip324Cipher::from_shared_secret(&[0x61; crate::bip324::KEY_LEN], network, role);
+        let mut peer_cipher = cipher(Role::Responder);
+        let mut decoys = Vec::new();
+        for _ in 0..3 {
+            let mut decoy = [0; 16 + crate::bip324::PACKET_EXPANSION];
+            peer_cipher
+                .encrypt(&[0xde; 16], &[], PacketKind::Decoy, &mut decoy)
+                .unwrap();
+            decoys.extend_from_slice(&decoy);
+        }
+        let transport = |cipher| Box::new(crate::transport::V2Transport::new(cipher));
+        block_on(check_buffered_burst_and_cancelled_receive(
+            |stream| super::PeerSocket::v2(stream, transport(cipher(Role::Initiator))),
+            crate::transport::PeerFraming::v2(transport(peer_cipher)),
+            &decoys,
+        ));
     }
 
     #[test]
@@ -7314,6 +7250,7 @@ mod tests {
                 &0x0102_0304_0506_0708u64.to_le_bytes(),
             ));
             v1_wire.extend_from_slice(&v1_enc.encode(crate::protocol::INV, &[0xaa; 37]));
+            let v1_after_verack = v1_wire[crate::transport::MESSAGE_HEADER_SIZE..].to_vec();
 
             let v1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let v1_addr = v1_listener.local_addr().unwrap();
@@ -7325,7 +7262,7 @@ mod tests {
             let mut v1_socket = super::PeerSocket::v1(v1_stream, network);
             let v1_handshake = v1_socket.receive().await.unwrap();
             assert_eq!(v1_handshake.msg_type(), crate::protocol::VERACK);
-            assert!(!v1_socket.stream.buffer().is_empty());
+            assert_eq!(v1_socket.stream.buffer(), v1_after_verack);
 
             let budget = super::ReceiveBudget::new();
             let v1_budget = budget
@@ -7384,6 +7321,7 @@ mod tests {
             let (v2_ping, p3) = v2_socket.receive_bounded(&v2_budget).await.unwrap();
             assert_eq!(v2_ping.msg_type(), crate::protocol::PING);
             assert_eq!(v2_ping.payload(), &0x8877_6655_4433_2211u64.to_le_bytes());
+            assert_eq!(v2_socket.stream.buffer(), inv_wire);
             drop(p3);
             let (v2_inv, p4) = v2_socket.receive_bounded(&v2_budget).await.unwrap();
             assert_eq!(v2_inv.msg_type(), crate::protocol::INV);
