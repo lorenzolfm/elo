@@ -1004,6 +1004,33 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn indexed_block_read_plan(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<Result<crate::chain::BlockReadPlan, crate::chain::ReadIndexError>, ChainCallError>
+    {
+        retry_index_read(async || {
+            let block_hash = match self
+                .attempt_indexed_transaction_read(txid, read_slot.clone(), |indexed| {
+                    indexed.stored.block_hash
+                })
+                .await?
+            {
+                IndexReadAttempt::Settled(Ok(block_hash)) => block_hash,
+                IndexReadAttempt::Settled(Err(error)) => {
+                    return Ok(IndexReadAttempt::Settled(Err(error)));
+                }
+                IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+            };
+            Ok(match self.block_read_plan(block_hash).await? {
+                Ok(plan) => IndexReadAttempt::Settled(Ok(plan)),
+                Err(_) => IndexReadAttempt::Stale,
+            })
+        })
+        .await
+    }
+
     async fn attempt_indexed_transaction_read<T: Send + 'static>(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1235,17 +1262,15 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn mempool_transaction_details(
+    pub(crate) async fn raw_mempool_transaction_with_coins(
         &self,
         txid: crate::mempool::Hash,
     ) -> Result<
-        Result<Option<crate::mempool_desk::MempoolTransactionDetails>, crate::chain::ReadUtxoError>,
+        Result<Option<crate::mempool_desk::RawWithCoins>, crate::chain::ReadUtxoError>,
         ChainCallError,
     > {
-        self.call_mempool(
-            |reply| crate::mempool_desk::MempoolCommand::RawWithPrevouts { txid, reply },
-        )
-        .await
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::RawWithCoins { txid, reply })
+            .await
     }
 
     pub(crate) async fn estimate_fee(

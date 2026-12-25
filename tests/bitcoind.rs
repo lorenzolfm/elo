@@ -2999,6 +2999,26 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         assert_eq!(string_field(&live_json, "txid"), legacy_txid);
         assert_eq!(string_field(&live_json, "blockhash"), block_103_hash);
         assert!(!live_json.contains("\"in_active_chain\""));
+        for txid in [legacy_txid, cb1_txid] {
+            let args = ["getrawtransaction", txid, "2"];
+            assert_eq!(elo_cli(&args), bitcoind.cli(&args), "{args:?}");
+        }
+        for (txid, hash) in [(legacy_txid, block_103_hash), (cb1_txid, hash_1.trim_end())] {
+            let args = ["getrawtransaction", txid, "2", hash];
+            let lines = |text: &str| {
+                let mut lines: Vec<String> = text
+                    .lines()
+                    .map(|line| String::from(line.trim_end_matches(',')))
+                    .collect();
+                lines.sort_unstable();
+                lines
+            };
+            assert_eq!(
+                lines(&elo_cli(&args)),
+                lines(&bitcoind.cli(&args)),
+                "{args:?}"
+            );
+        }
         let args = ["getrawtransaction", cb1_txid, "true", hash_1.trim_end()];
         let expected = bitcoind.cli(&args);
         let actual = elo_cli(&args);

@@ -718,10 +718,16 @@ and `synced: false` until it rewinds to an active block.
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
 the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
-`in_active_chain` only when a block hash was supplied. With verbosity 2, confirmed transactions
-read the block undo data (subject to the same 4 MiB limit, returning error `-1` if exceeded) and
-mempool transactions resolve inputs from the mempool and UTXO set to include `fee` and
-`vin[].prevout`. Coinbase transactions have no `fee` and no `prevout`.
+`in_active_chain` only when a block hash was supplied.
+
+With verbosity 2, `getrawtransaction` adds the `fee`, the `prevout` of each input, and the `asm`,
+`desc` and `address` of the scripts. A coinbase transaction has no `fee` and no `prevout`. For a
+confirmed transaction, elo reads the undo data of the block, and the 4 MiB limit of `getblock`
+below applies. For a mempool transaction, elo reads the mempool and the UTXO set, and an output of
+another mempool transaction has `height` 0. Bitcoin Core adds no `fee` and no `prevout` to a
+mempool transaction. During a chain reorganization, an output that a mempool transaction spends
+can be absent until elo connects the new blocks. The request then gets error `-32603`. Send it
+again later. Another verbosity gets error `-8`.
 
 `getblock` with verbosity 2 or 3 also reads the undo data of the block, for the fees and for the
 outputs that its inputs spend. The scripts of these outputs can be much larger than the block. If

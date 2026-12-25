@@ -116,6 +116,9 @@ pub(super) fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError 
             String::from("The UTXO set on disk changed during the scan. Try again.")
         }
         ReadUtxoError::ScanTaskFailed => String::from("Unable to read UTXO set"),
+        ReadUtxoError::MissingDuringReorg => String::from(
+            "An output that the transaction spends is not available during a chain reorganization. Try again.",
+        ),
         ReadUtxoError::Storage(error) => format!("Unable to read UTXO set: {error}"),
     };
     super::RpcError::new(super::RPC_INTERNAL_ERROR, message)
