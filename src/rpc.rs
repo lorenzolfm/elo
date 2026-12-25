@@ -2044,7 +2044,6 @@ impl Server {
             }
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
-            RpcMethod::GetTxOutSetInfo => self.get_tx_out_set_info(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
@@ -2082,7 +2081,7 @@ impl Server {
                 require_no_params(params)?;
                 self.uptime()
             }
-            RpcMethod::Wait(_) => {
+            RpcMethod::Wait(_) | RpcMethod::GetTxOutSetInfo => {
                 return Err(RpcError::new(
                     RPC_INVALID_REQUEST,
                     format!("{} is not available in a batch", method.help().name),
