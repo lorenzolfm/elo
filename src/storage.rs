@@ -6015,19 +6015,6 @@ struct StagedBlocks {
 }
 
 impl StagedBlocks {
-    fn empty() -> StagedBlocks {
-        let staged = StagedBlocks {
-            cursor: BlockCursor::EMPTY.staged_cursor(),
-            metas: Vec::new(),
-            touched_blk_segments: Vec::new(),
-            touched_undo_segments: Vec::new(),
-            blk_sealed_bytes: SealedSegmentBytes::default(),
-            undo_sealed_bytes: SealedSegmentBytes::default(),
-        };
-        staged.assert_invariants();
-        staged
-    }
-
     fn from_storage(
         storage: &dyn Storage,
         cursor: BlockCursor,
@@ -6123,7 +6110,7 @@ pub(crate) struct HeaderCommitPlan {
     new_utxo: Option<UtxoCheckpoint>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct SealedSegmentBytes {
     sealed_bytes: Vec<u64>,
     sealed_total: u64,
@@ -7882,15 +7869,7 @@ fn finish_migration_to_v6(
         storage.remove_segments_above(SegmentKind::Undo, 0)?;
     }
 
-    let tx_indexes =
-        HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &final_superblock)?;
-
-    assert!(matches!(
-        final_superblock.state,
-        SuperblockState::Clean { .. }
-    ));
-    let staged = StagedBlocks::from_storage(storage.as_ref(), final_superblock.blocks)?;
-    let store = HeaderStore::from_verified(
+    HeaderStore::from_verified(
         storage,
         network,
         final_superblock,
@@ -7899,11 +7878,8 @@ fn finish_migration_to_v6(
             block_meta_sector_digests,
             filter_meta_sector_digests,
         },
-        tx_indexes,
-        staged,
         segment_sectors_max,
-    );
-    Ok(store)
+    )
 }
 
 #[derive(Debug)]
@@ -8220,14 +8196,40 @@ fn load_verified_store_files(
 
 impl HeaderStore {
     fn from_verified(
-        storage: Box<dyn Storage>,
+        mut storage: Box<dyn Storage>,
         network: crate::chainparams::Network,
         superblock: Superblock,
         digests: VerifiedSectorDigests,
-        tx_indexes: VerifiedTxIndexFiles,
-        staged: StagedBlocks,
         segment_sectors_max: u32,
-    ) -> Self {
+    ) -> Result<HeaderStore, OpenError> {
+        assert!(matches!(superblock.state, SuperblockState::Clean { .. }));
+        assert!(segment_sectors_max >= 1);
+        for (sector_digests, full_sectors, last_digest) in [
+            (
+                &digests.sector_digests,
+                superblock.full_sectors,
+                superblock.last_sector_digest,
+            ),
+            (
+                &digests.block_meta_sector_digests,
+                superblock.blocks.meta_full_sectors,
+                superblock.blocks.meta_last_digest,
+            ),
+            (
+                &digests.filter_meta_sector_digests,
+                superblock.filters.meta_full_sectors(),
+                superblock.filters.meta_last_digest(),
+            ),
+        ] {
+            assert_eq!(sector_digests.len() as u64, full_sectors);
+            assert_eq!(
+                sector_digests.last().copied().unwrap_or([0; DIGEST_SIZE]),
+                last_digest
+            );
+        }
+        let tx_indexes =
+            HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &superblock)?;
+        let staged = StagedBlocks::from_storage(storage.as_ref(), superblock.blocks)?;
         let store = HeaderStore {
             storage,
             network,
@@ -8268,7 +8270,7 @@ impl HeaderStore {
             cached_size_on_disk: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
         store.refresh_cached_size_on_disk();
-        store
+        Ok(store)
     }
 
     pub(crate) fn open_or_migrate(
@@ -8607,18 +8609,13 @@ impl HeaderStore {
                 }
             };
             let verified = load_verified_store_files(version, storage.as_mut(), network, &active)?;
-            let tx_indexes =
-                HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &active)?;
-            let staged = StagedBlocks::from_storage(storage.as_ref(), active.blocks)?;
             let store = HeaderStore::from_verified(
                 storage,
                 network,
                 active,
                 verified.digests,
-                tx_indexes,
-                staged,
                 segment_sectors_max,
-            );
+            )?;
             if v5_copies.iter().any(Option::is_some) {
                 return Ok(OpenedStore::LegacyV5 {
                     store: Box::new(LegacyV5Store { store }),
@@ -8786,17 +8783,13 @@ impl HeaderStore {
         write_superblock_slot(storage.as_mut(), network, &initial)?;
         let verified =
             load_verified_store_files(FormatVersion::V6, storage.as_mut(), network, &initial)?;
-        let tx_indexes =
-            HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &initial)?;
         let store = HeaderStore::from_verified(
             storage,
             network,
             initial,
             verified.digests,
-            tx_indexes,
-            StagedBlocks::empty(),
             segment_sectors_max,
-        );
+        )?;
         Ok(OpenedStore::Ready {
             store: Box::new(store),
             loaded: verified.loaded,
