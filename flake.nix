@@ -1110,36 +1110,19 @@
 
               cargo fuzz build --sanitizer none
 
-              replay_jobs="$(nproc)"
-              if (( ''${NIX_BUILD_CORES:-0} > 0 && NIX_BUILD_CORES < replay_jobs )); then
-                replay_jobs="$NIX_BUILD_CORES"
-              fi
+              release=(fuzz/target/*/release)
+              test "''${#release[@]}" -eq 1 || fail "expected one release directory, found: ''${release[*]}"
 
-              replay_target() {
-                local target="$1"
-                local binaries=(fuzz/target/*/release/"$target")
-                test "''${#binaries[@]}" -eq 1 || fail "expected one binary for $target, got ''${#binaries[@]}"
-                test -x "''${binaries[0]}" || fail "missing executable binary for $target"
-                "''${binaries[0]}" -runs=0 "fuzz/corpus/$target"
+              replay() {
+                local status=0
+                "$1/$2" -runs=0 "fuzz/corpus/$2" > "replay-$2.log" 2>&1 || status=$?
+                cat "replay-$2.log"
+                test "$status" -eq 0 || fail "target $2 failed on its corpus with status $status"
               }
-
-              (
-                running=0
-                replay_failed=0
-                for target in $targets; do
-                  replay_target "$target" &
-                  running=$((running + 1))
-                  if (( running >= replay_jobs )); then
-                    wait -n || replay_failed=1
-                    running=$((running - 1))
-                  fi
-                done
-                while (( running > 0 )); do
-                  wait -n || replay_failed=1
-                  running=$((running - 1))
-                done
-                exit "$replay_failed"
-              ) || fail "one or more fuzz corpus replays failed"
+              export -f fail replay
+              xargs --max-args=1 --max-procs="$NIX_BUILD_CORES" \
+                bash -c 'replay "$@"' replay "''${release[0]}" <<< "$targets" \
+                || fail "the targets named above failed on their corpus"
 
               lint_status=0
               wait "$lint_pid" || lint_status=$?
@@ -1150,9 +1133,7 @@
               mkdir --parents "$out/targets"
               cp --recursive fuzz/corpus "$out/corpus"
               for target in $(cargo fuzz list); do
-                binaries=(fuzz/target/*/release/"$target")
-                test "''${#binaries[@]}" -eq 1
-                cp "''${binaries[0]}" "$out/targets/"
+                cp fuzz/target/*/release/"$target" "$out/targets/"
               done
             '';
           });
