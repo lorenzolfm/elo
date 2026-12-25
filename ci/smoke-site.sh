@@ -42,6 +42,7 @@ assets=(
   "/styles.css|styles.css|text/css|$revalidated"
   "/app.js|app.js|application/javascript|$revalidated"
   "/favicon.svg|favicon.svg|image/svg+xml|$revalidated"
+  "/share.jpg|share.jpg|image/jpeg|$revalidated"
 )
 for font in archivo martian-mono; do
   assets+=("/fonts/$font.woff2|fonts/$font.woff2|font/woff2|$kept")
