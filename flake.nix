@@ -1109,9 +1109,20 @@
               lint_pid=$!
 
               cargo fuzz build --sanitizer none
-              for target in $targets; do
-                cargo fuzz run --sanitizer none "$target" -- -runs=0
-              done
+
+              release=(fuzz/target/*/release)
+              test "''${#release[@]}" -eq 1 || fail "expected one release directory, found: ''${release[*]}"
+
+              replay() {
+                local status=0
+                "$1/$2" -runs=0 "fuzz/corpus/$2" > "replay-$2.log" 2>&1 || status=$?
+                cat "replay-$2.log"
+                test "$status" -eq 0 || fail "target $2 failed on its corpus with status $status"
+              }
+              export -f fail replay
+              xargs --max-args=1 --max-procs="$NIX_BUILD_CORES" \
+                bash -c 'replay "$@"' replay "''${release[0]}" <<< "$targets" \
+                || fail "the targets named above failed on their corpus"
 
               lint_status=0
               wait "$lint_pid" || lint_status=$?
