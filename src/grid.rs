@@ -1273,10 +1273,11 @@ impl GridInner {
         file: crate::storage::FileId,
         kind: UserBlockKind,
         payload: &[u8],
-    ) -> Result<BlockPointer, GridWriteError> {
-        let Some(address) = self.free_set.peek_available() else {
-            return Err(GridWriteError::NoSpace);
-        };
+    ) -> Result<BlockPointer, crate::storage::StorageError> {
+        let address = self
+            .free_set
+            .peek_available()
+            .expect("available headroom guarantees a free block address");
         assert!(!self.free_set.is_committed(address));
         assert!(!self.free_set.is_acquired_uncommitted(address));
         let (block, pointer) = encode_block(BlockKind::User(kind), address, payload);
@@ -1291,7 +1292,7 @@ impl GridInner {
         file: crate::storage::FileId,
         blocks: &[(UserBlockKind, &[u8])],
         mut on_run_written: impl FnMut(),
-    ) -> Result<Vec<BlockPointer>, GridWriteError> {
+    ) -> Result<Vec<BlockPointer>, crate::storage::StorageError> {
         for &(_, payload) in blocks {
             assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
         }
@@ -1301,10 +1302,10 @@ impl GridInner {
         while pointers.len() < blocks.len() {
             let written = pointers.len();
             let max_run = (blocks.len() - written).min(WRITE_BATCH_BLOCKS_MAX);
-            let Some((start_address, run_len)) = self.free_set.peek_contiguous_available(max_run)
-            else {
-                return Err(GridWriteError::NoSpace);
-            };
+            let (start_address, run_len) = self
+                .free_set
+                .peek_contiguous_available(max_run)
+                .expect("available headroom guarantees a free block address");
             assert!(run_len >= 1);
             assert!(run_len <= max_run);
             let buf = run_buffers[run_len - 1].get_or_insert_with(|| {
@@ -1344,7 +1345,7 @@ impl GridInner {
         file: crate::storage::FileId,
         user_root: Option<BlockPointer>,
         check_before_write: impl FnOnce(&PreparedFreeSet),
-    ) -> Result<(PreparedFreeSet, Vec<BlockPointer>), GridCheckpointError> {
+    ) -> Result<(PreparedFreeSet, Vec<BlockPointer>), crate::storage::StorageError> {
         let block_count_max = self.free_set.block_count_max;
         if let Some(root) = user_root {
             assert!(root.address.get() <= block_count_max);
@@ -1592,7 +1593,9 @@ impl<S: crate::storage::Storage> Grid<S> {
         if inner.free_set.available_count() <= reserved_headroom {
             return Err(GridWriteError::NoSpace);
         }
-        inner.write_block(&mut self.storage, self.file, kind, payload)
+        inner
+            .write_block(&mut self.storage, self.file, kind, payload)
+            .map_err(GridWriteError::Io)
     }
 
     pub(crate) fn write_blocks(
@@ -1612,7 +1615,9 @@ impl<S: crate::storage::Storage> Grid<S> {
         {
             return Err(GridWriteError::NoSpace);
         }
-        inner.write_blocks(&mut self.storage, self.file, blocks, || {})
+        inner
+            .write_blocks(&mut self.storage, self.file, blocks, || {})
+            .map_err(GridWriteError::Io)
     }
 
     pub(crate) fn read_block_into<'a>(
@@ -2080,12 +2085,14 @@ impl ExternalGrid {
         blocks: &[(UserBlockKind, &[u8])],
     ) -> Result<Vec<BlockPointer>, GridWriteError> {
         self.check_write_capacity(blocks.len())?;
-        self.inner.write_blocks(storage, self.file, blocks, || {
-            self.mutation_epoch = self
-                .mutation_epoch
-                .checked_add(1)
-                .expect("grid mutation epoch fits in u64");
-        })
+        self.inner
+            .write_blocks(storage, self.file, blocks, || {
+                self.mutation_epoch = self
+                    .mutation_epoch
+                    .checked_add(1)
+                    .expect("grid mutation epoch fits in u64");
+            })
+            .map_err(GridWriteError::Io)
     }
 
     pub(crate) fn read_block_into<'a>(
