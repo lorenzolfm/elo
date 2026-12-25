@@ -909,6 +909,14 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
         assert!(metrics.contains(line), "{line}: {metrics}");
     }
 
+    for line in [
+        "elo_blocks_disconnected_total 0\n",
+        "elo_chain_reorgs_total{kind=\"headers\"} 0\n",
+        "elo_chain_reorgs_total{kind=\"blocks\"} 0\n",
+    ] {
+        assert!(metrics.contains(line), "{line}: {metrics}");
+    }
+
     bitcoind.cli(&["invalidateblock", block_2001_hash]);
     let block_2_hash = bitcoind.cli(&["getblockhash", "2"]);
     let block_2 = bitcoind.cli(&["getblock", block_2_hash.trim_end(), "1"]);
@@ -925,11 +933,23 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     bitcoind.cli(&["generatetodescriptor", "1", "raw(51)"]);
     let reorg_tip = elo.event("tip", SYNC_TIMEOUT);
     assert!(reorg_tip.contains(" height=2002 "), "{reorg_tip}");
+    let best = bitcoind.cli(&["getbestblockhash"]);
+    assert_eq!(
+        elo.events("reorg"),
+        [format!(
+            "level=warn event=reorg peer={peer} fork_height=2000 old_height=2001 new_height=2002 \
+             disconnected=1 old_hash={block_2001_hash} new_hash={}",
+            best.trim_end()
+        )]
+    );
     settle(&bitcoind, &elo, 0);
     let metrics = scrape(address);
     for line in [
         "elo_block_height 2002\n",
         "elo_blocks_connected_total 2003\n",
+        "elo_blocks_disconnected_total 1\n",
+        "elo_chain_reorgs_total{kind=\"headers\"} 0\n",
+        "elo_chain_reorgs_total{kind=\"blocks\"} 1\n",
         "elo_utxo_coins 2004\n",
     ] {
         assert!(metrics.contains(line), "{line}: {metrics}");
@@ -941,6 +961,9 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
     for line in [
         "elo_block_height 2002\n",
         "elo_blocks_connected_total 2003\n",
+        "elo_blocks_disconnected_total 1\n",
+        "elo_chain_reorgs_total{kind=\"headers\"} 0\n",
+        "elo_chain_reorgs_total{kind=\"blocks\"} 1\n",
         "elo_utxo_coins 2004\n",
         "elo_peer_state{state=\"wait\"} 1\n",
         "elo_reconnects_total 1\n",
