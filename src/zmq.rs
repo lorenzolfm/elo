@@ -46,6 +46,7 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
+const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 2_048);
 const _: () = assert!(LISTEN_BACKLOG as usize == SUBSCRIBERS_MAX);
 const _: () = assert!(MESSAGES_PER_POLL_MAX > 0);
 const _: () = assert!(READS_PER_POLL_MAX > 0);
@@ -1063,6 +1064,7 @@ mod tests {
 
     async fn subscribe(address: std::net::SocketAddr, prefix: &[u8]) -> tokio::net::TcpStream {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.set_nodelay(true).unwrap();
         let mut greeting = [0; super::GREETING_LENGTH];
         stream.read_exact(&mut greeting).await.unwrap();
         assert_eq!(super::parse_greeting(&greeting), Ok(()));
