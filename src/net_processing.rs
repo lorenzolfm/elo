@@ -3701,12 +3701,13 @@ fn receive_on_genesis(
 
 fn headers_on_active_chain(
     chain: &impl crate::chain::ChainAccess,
-    headers: &[crate::block::BlockHeader],
+    headers: &crate::protocol::Headers,
 ) -> bool {
     headers
         .last()
         .is_some_and(|last| chain.contains_header(last.hash()))
         && headers
+            .as_slice()
             .windows(2)
             .all(|pair| pair[1].prev == pair[0].hash())
 }
@@ -3740,7 +3741,10 @@ fn receive_announcement<C: crate::chain::ChainAccess>(
             }
         };
     }
-    let known = !full && headers_on_active_chain(chain, headers.as_slice());
+    if !full && headers_on_active_chain(chain, &headers) {
+        assert_ne!(first_prev, Some(chain.tip().hash()));
+        return Ok(AnnouncementStep::Ready(None));
+    }
     match chain.prepare_extend(headers, clock) {
         Ok(crate::chain::ChainStep::Done(())) => {
             let next = PostSyncDownload::on_tip(chain, work_min);
@@ -3751,9 +3755,9 @@ fn receive_announcement<C: crate::chain::ChainAccess>(
             commit,
             full,
         }),
-        Err(crate::chain::ExtendError::NotOnTip) => Ok(AnnouncementStep::Ready(
-            (!known).then(|| PostSyncDownload::on_tip(chain, work_min)),
-        )),
+        Err(crate::chain::ExtendError::NotOnTip) => Ok(AnnouncementStep::Ready(Some(
+            PostSyncDownload::on_tip(chain, work_min),
+        ))),
         Err(error) => Err(PeerError::Extend(error)),
     }
 }
@@ -3954,6 +3958,8 @@ pub(crate) mod fuzz {
         seed!("announce-after-sync", "PeerOpen { height: 5, synced: true }"),
         seed!("announce-full-after-sync", "PeerOpen { height: 2005, synced: true }"),
         seed!("announce-full-after-sync-headers-timeout", "PeerRefused(HeadersTimeout)"),
+        seed!("announce-known-after-sync", "PeerOpen { height: 3, synced: true }"),
+        seed!("announce-known-then-new-after-sync", "PeerOpen { height: 2, synced: false }"),
         seed!("announce-on-locator-then-branch", "PeerOpen { height: 7, synced: true }"),
         seed!("block-download-all", "PeerOpen { height: 2, synced: true }"),
         seed!("block-download-cap-and-top-up", "PeerOpen { height: 18, synced: true }"),
@@ -5629,6 +5635,7 @@ pub(crate) mod fuzz {
             prev: bitcoin_hashes::sha256d::Hash,
             headers: &[crate::block::BlockHeader],
         ) -> Result<ReceivedExpected, super::PeerError> {
+            assert!(!headers.is_empty());
             let full = headers.len() == HEADERS_FULL_COUNT;
             if let Some((hash, work, _)) = self.branch_tip
                 && hash == prev
@@ -5647,14 +5654,11 @@ pub(crate) mod fuzz {
                 self.branch_tip = Some((*last, work, self.height()));
                 return Ok(ReceivedExpected::Synced);
             }
-            if !full
-                && headers
-                    .last()
-                    .is_some_and(|last| self.chain.contains(&last.hash()))
-                && headers
-                    .windows(2)
-                    .all(|pair| pair[1].prev == pair[0].hash())
-            {
+            let hashes: Vec<_> = headers
+                .iter()
+                .map(crate::block::BlockHeader::hash)
+                .collect();
+            if !full && self.chain.windows(hashes.len()).any(|run| run == hashes) {
                 return Ok(ReceivedExpected::Synced);
             }
             self.get_headers = GetHeadersModel::Due;
