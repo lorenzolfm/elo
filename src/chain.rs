@@ -994,12 +994,12 @@ impl UtxoJob {
         let result = match work {
             UtxoWork::Checkpoint { blocks, forest } => {
                 UtxoWorkResult::Checkpoint(storage.with(|storage| {
-                    let blocks = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
-                        *blocks, storage,
-                    )?;
+                    let blocks =
+                        crate::storage::HeaderStore::write_staged_blocks(*blocks, storage)?;
                     let forest = forest
-                        .run(storage)
+                        .write(storage)
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                    let (blocks, forest) = blocks.and(forest).sync(storage)?;
                     Ok(Box::new(PreparedCheckpoint { blocks, forest }))
                 }))
             }
@@ -17346,5 +17346,111 @@ mod tests {
         }
         assert_eq!(base, chain.mining_base(clock));
         assert_eq!(chain.connected_height(), 25);
+    }
+
+    #[test]
+    fn a_checkpoint_syncs_its_files_together_and_writes_the_superblock_only_after_that() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_blocks(network, 40);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let budget = std::num::NonZeroUsize::new(1024 * 1024).unwrap();
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(shared.clone()),
+            clock,
+            budget,
+        )
+        .unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks) {
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+
+        let barrier = [
+            crate::storage::FileId::BlockSegment(0),
+            crate::storage::FileId::UndoSegment(0),
+            crate::storage::FileId::BlockMeta,
+            crate::storage::FileId::UtxoGrid,
+        ];
+        let checkpoint_ops = |chain: &super::Chain| {
+            shared.disk().clear_trace();
+            let result = chain.inner.borrow_mut().checkpoint_utxo();
+            let ops: Vec<(crate::storage::FileId, bool)> = shared
+                .disk()
+                .ops()
+                .iter()
+                .filter_map(|op| match op {
+                    crate::storage::test_support::RecordedOp::Write { file, .. } => {
+                        Some((*file, false))
+                    }
+                    crate::storage::test_support::RecordedOp::Sync { file } => Some((*file, true)),
+                    _ => None,
+                })
+                .collect();
+            (result, ops)
+        };
+
+        for failed in barrier {
+            shared.fail_next(failed, crate::storage::Operation::Sync);
+            let (result, ops) = checkpoint_ops(&chain);
+            assert!(matches!(
+                result,
+                Err(crate::storage::StorageError::Io {
+                    file,
+                    operation: crate::storage::Operation::Sync,
+                    ..
+                }) if file == failed
+            ));
+            assert!(
+                ops.iter()
+                    .all(|&(file, _)| file != crate::storage::FileId::Superblock)
+            );
+            assert!(!chain.inner.borrow().needs_recovery());
+            let crashed = super::Chain::open_with_storage_and_nursery_bytes(
+                network,
+                Box::new(crate::storage::test_support::SharedSimStorage::new(
+                    shared.disk().reboot(),
+                )),
+                clock,
+                budget,
+            )
+            .unwrap();
+            assert_eq!(crashed.blocks_connected(), 0);
+        }
+
+        let (result, ops) = checkpoint_ops(&chain);
+        result.unwrap();
+        let first_sync = ops.iter().position(|&(_, synced)| synced).unwrap();
+        let (writes, synced) = ops.split_at(first_sync);
+        assert!(writes.contains(&(crate::storage::FileId::BlockMeta, false)));
+        assert!(writes.contains(&(crate::storage::FileId::UtxoGrid, false)));
+        let (data_syncs, commit) = synced.split_at(barrier.len());
+        assert_eq!(data_syncs, barrier.map(|file| (file, true)));
+        assert_eq!(shared.disk().sync_batches(), [barrier]);
+        assert!(!commit.is_empty());
+        assert!(
+            commit
+                .iter()
+                .all(|&(file, _)| file == crate::storage::FileId::Superblock)
+        );
+        drop(chain);
+
+        let committed = super::Chain::open_with_storage_and_nursery_bytes(
+            network,
+            Box::new(crate::storage::test_support::SharedSimStorage::new(
+                shared.disk().reboot(),
+            )),
+            clock,
+            budget,
+        )
+        .unwrap();
+        assert_eq!(committed.blocks_connected(), 40);
     }
 }

@@ -1299,6 +1299,63 @@ impl GridBlockReader for OwnedGridBlockReader {
     }
 }
 
+#[derive(Debug, Default)]
+struct RunWriter {
+    buffers: [Option<crate::storage::AlignedSectorBuf>; WRITE_BATCH_BLOCKS_MAX],
+}
+
+impl RunWriter {
+    fn write<'a, S: crate::storage::Storage + ?Sized>(
+        &mut self,
+        storage: &mut S,
+        file: crate::storage::FileId,
+        start_address: BlockAddress,
+        blocks: impl ExactSizeIterator<Item = (BlockKind, &'a [u8])>,
+        pointers: &mut Vec<BlockPointer>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let run_len = blocks.len();
+        assert!(run_len >= 1);
+        assert!(run_len <= WRITE_BATCH_BLOCKS_MAX);
+        let buf = self.buffers[run_len - 1]
+            .get_or_insert_with(|| crate::storage::AlignedSectorBuf::new(run_len * BLOCK_SECTORS));
+        let (slots, remainder) = buf.as_bytes_mut().as_chunks_mut::<BLOCK_SIZE>();
+        assert!(remainder.is_empty());
+        assert_eq!(slots.len(), run_len);
+        for ((slot, (kind, payload)), address) in
+            slots.iter_mut().zip(blocks).zip(start_address.get()..)
+        {
+            let address =
+                BlockAddress::new(address).expect("contiguous address within block_count_max");
+            pointers.push(encode_block_into(slot, kind, address, payload));
+        }
+        storage.write_aligned_bytes(file, block_start_sector(start_address), buf)
+    }
+}
+
+fn write_free_set<S: crate::storage::Storage + ?Sized>(
+    storage: &mut S,
+    file: crate::storage::FileId,
+    prepared: &PreparedFreeSet,
+) -> Result<crate::storage::Unsynced<Vec<BlockPointer>>, crate::storage::StorageError> {
+    assert_eq!(prepared.new_addresses.len(), prepared.chunks.len());
+    let mut pointers = Vec::with_capacity(prepared.new_addresses.len());
+    let mut writer = RunWriter::default();
+    let mut chunks = prepared.chunks.iter();
+    let runs = prepared
+        .new_addresses
+        .chunk_by(|previous, next| previous.get() + 1 == next.get())
+        .flat_map(|contiguous| contiguous.chunks(WRITE_BATCH_BLOCKS_MAX));
+    for run in runs {
+        let blocks = chunks
+            .by_ref()
+            .take(run.len())
+            .map(|chunk| (BlockKind::FreeSet, chunk.as_slice()));
+        writer.write(storage, file, run[0], blocks, &mut pointers)?;
+    }
+    assert_eq!(pointers.len(), prepared.new_addresses.len());
+    Ok(crate::storage::Unsynced::new(pointers, vec![file]))
+}
+
 #[derive(Clone, Debug)]
 struct GridInner {
     #[cfg(any(test, fuzzing))]
@@ -1339,8 +1396,7 @@ impl GridInner {
             assert!(payload.len() <= BLOCK_PAYLOAD_MAX);
         }
         let mut pointers = Vec::with_capacity(blocks.len());
-        let mut run_buffers: [Option<crate::storage::AlignedSectorBuf>; WRITE_BATCH_BLOCKS_MAX] =
-            std::array::from_fn(|_| None);
+        let mut writer = RunWriter::default();
         while pointers.len() < blocks.len() {
             let written = pointers.len();
             let max_run = (blocks.len() - written).min(WRITE_BATCH_BLOCKS_MAX);
@@ -1350,22 +1406,16 @@ impl GridInner {
                 .expect("available headroom guarantees a free block address");
             assert!(run_len >= 1);
             assert!(run_len <= max_run);
-            let buf = run_buffers[run_len - 1].get_or_insert_with(|| {
-                crate::storage::AlignedSectorBuf::new(run_len * BLOCK_SECTORS)
-            });
-            let buf_bytes = buf.as_bytes_mut();
-            assert_eq!(buf_bytes.len(), run_len * BLOCK_SIZE);
-            for offset in 0..run_len {
-                let address = BlockAddress::new(start_address.get() + (offset as u64))
-                    .expect("contiguous address within block_count_max");
+            for address in (start_address.get()..).take(run_len) {
+                let address =
+                    BlockAddress::new(address).expect("contiguous address within block_count_max");
                 assert!(!self.free_set.is_committed(address));
                 assert!(!self.free_set.is_acquired_uncommitted(address));
-                let (kind, payload) = blocks[written + offset];
-                let slot = &mut buf_bytes[offset * BLOCK_SIZE..(offset + 1) * BLOCK_SIZE];
-                let pointer = encode_block_into(slot, BlockKind::User(kind), address, payload);
-                pointers.push(pointer);
             }
-            storage.write_aligned_bytes(file, block_start_sector(start_address), buf)?;
+            let run = blocks[written..written + run_len]
+                .iter()
+                .map(|&(kind, payload)| (BlockKind::User(kind), payload));
+            writer.write(storage, file, start_address, run, &mut pointers)?;
             for pointer in &pointers[written..] {
                 self.free_set.acquire_specific(pointer.address);
             }
@@ -1381,13 +1431,16 @@ impl GridInner {
         self.free_set.release(address);
     }
 
-    fn prepare_checkpoint_io<S: crate::storage::Storage + ?Sized>(
+    fn write_checkpoint<S: crate::storage::Storage + ?Sized>(
         &self,
         storage: &mut S,
         file: crate::storage::FileId,
         user_root: Option<BlockPointer>,
         check_before_write: impl FnOnce(&PreparedFreeSet),
-    ) -> Result<(PreparedFreeSet, Vec<BlockPointer>), crate::storage::StorageError> {
+    ) -> Result<
+        crate::storage::Unsynced<(PreparedFreeSet, Vec<BlockPointer>)>,
+        crate::storage::StorageError,
+    > {
         let block_count_max = self.free_set.block_count_max;
         if let Some(root) = user_root {
             assert!(root.address.get() <= block_count_max);
@@ -1408,14 +1461,8 @@ impl GridInner {
             let (word_index, mask) = bit_position(root.address, block_count_max);
             assert_ne!(prepared.next_committed[word_index] & mask, 0);
         }
-        let mut new_free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
-        for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
-            let (block, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
-            storage.write_aligned_bytes(file, block_start_sector(address), &block)?;
-            new_free_set_pointers.push(pointer);
-        }
-        storage.sync(file)?;
-        Ok((prepared, new_free_set_pointers))
+        let free_set_pointers = write_free_set(storage, file, &prepared)?;
+        Ok(free_set_pointers.map(|pointers| (prepared, pointers)))
     }
 
     fn is_free_set_block(&self, address: BlockAddress) -> bool {
@@ -1538,13 +1585,8 @@ impl<S: crate::storage::Storage> Grid<S> {
                 let prepared = free_set
                     .prepare_checkpoint(&[])
                     .expect("fresh grid has space for initial free set");
-                let mut free_set_pointers = Vec::with_capacity(prepared.new_addresses.len());
-                for (&address, chunk) in prepared.new_addresses.iter().zip(prepared.chunks.iter()) {
-                    let (block, pointer) = encode_block(BlockKind::FreeSet, address, chunk);
-                    storage.write_aligned_bytes(file, block_start_sector(address), &block)?;
-                    free_set_pointers.push(pointer);
-                }
-                storage.sync(file)?;
+                let free_set_pointers =
+                    write_free_set(&mut storage, file, &prepared)?.sync(&mut storage)?;
 
                 let initial_superblock = GridSuperblock {
                     sequence: 1,
@@ -1748,8 +1790,9 @@ impl<S: crate::storage::Storage> Grid<S> {
         assert!(next_sequence.is_some());
         let next_sequence = next_sequence.unwrap_or(u64::MAX);
 
-        let (prepared, new_free_set_pointers) =
-            inner.prepare_checkpoint_io(&mut self.storage, self.file, user_root, |_| {})?;
+        let (prepared, new_free_set_pointers) = inner
+            .write_checkpoint(&mut self.storage, self.file, user_root, |_| {})?
+            .sync(&mut self.storage)?;
 
         let next_superblock = GridSuperblock {
             sequence: next_sequence,
@@ -2366,28 +2409,37 @@ impl ExternalGrid {
         storage: &mut dyn crate::storage::Storage,
         user_root: Option<BlockPointer>,
     ) -> Result<PreparedGridCheckpoint, GridCheckpointError> {
+        let written = self.write_checkpoint(storage, user_root)?;
+        Ok(written.sync(storage)?)
+    }
+
+    pub(crate) fn write_checkpoint(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        user_root: Option<BlockPointer>,
+    ) -> Result<crate::storage::Unsynced<PreparedGridCheckpoint>, GridCheckpointError> {
         if self.needs_recovery {
             return Err(GridCheckpointError::NeedsRecovery);
         }
         let chunk_count =
             u64::try_from(self.inner.free_set.chunk_count()).expect("chunk count fits");
-        let (prepared, new_free_set_pointers) =
-            self.inner
-                .prepare_checkpoint_io(storage, self.file, user_root, |prepared| {
-                    assert!(prepared.next_allocated_count <= self.block_count_max - chunk_count);
-                })?;
-
-        let checkpoint = GridCheckpoint {
-            block_count_max: self.block_count_max,
-            allocated_count: prepared.next_allocated_count,
-            user_root,
-            free_set_pointers: new_free_set_pointers,
-        };
-        Ok(PreparedGridCheckpoint {
-            prepared,
-            checkpoint,
-            prepare_epoch: self.mutation_epoch,
-        })
+        let written = self
+            .inner
+            .write_checkpoint(storage, self.file, user_root, |prepared| {
+                assert!(prepared.next_allocated_count <= self.block_count_max - chunk_count);
+            })?;
+        Ok(
+            written.map(|(prepared, free_set_pointers)| PreparedGridCheckpoint {
+                checkpoint: GridCheckpoint {
+                    block_count_max: self.block_count_max,
+                    allocated_count: prepared.next_allocated_count,
+                    user_root,
+                    free_set_pointers,
+                },
+                prepared,
+                prepare_epoch: self.mutation_epoch,
+            }),
+        )
     }
 
     pub(crate) fn finish_checkpoint(&mut self, prepared: PreparedGridCheckpoint) {
@@ -6746,5 +6798,61 @@ mod tests {
             assert!(!set.insert(address), "{raw}");
         }
         assert!(set.insert(super::BlockAddress::new(2).unwrap()));
+    }
+
+    #[test]
+    fn external_grid_checkpoint_writes_one_batch_per_contiguous_free_set_run() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let capacity = 5 * super::FREE_SET_CHUNK_BITS_MAX + 1;
+        assert_eq!(super::free_set_chunk_count(capacity), 6);
+        let write = |start: u64, blocks: usize| {
+            (
+                super::block_start_sector(super::BlockAddress::new(start).unwrap()),
+                blocks,
+            )
+        };
+        let mut storage = super::sim::SimStorage::with_trace();
+        let mut grid = super::ExternalGrid::new_empty(file, capacity);
+        let payloads: Vec<(super::UserBlockKind, &[u8])> =
+            vec![(super::UserBlockKind::TableData, b"block"); 9];
+        let blocks = grid.write_blocks(&mut storage, &payloads).unwrap();
+
+        storage.trace_block_writes();
+        let first = grid
+            .prepare_checkpoint(&mut storage, Some(blocks[0]))
+            .unwrap();
+        assert_eq!(storage.block_writes(), [write(10, 4), write(14, 2)]);
+        grid.finish_checkpoint(first);
+        for address in [2, 4, 5] {
+            grid.release_block(super::BlockAddress::new(address).unwrap());
+        }
+        let second = grid
+            .prepare_checkpoint(&mut storage, Some(blocks[0]))
+            .unwrap();
+        grid.finish_checkpoint(second);
+
+        let syncs = |storage: &super::sim::SimStorage| {
+            storage
+                .ops()
+                .iter()
+                .filter(|op| matches!(op, super::sim::RecordedOp::Sync { .. }))
+                .count()
+        };
+        assert_eq!(syncs(&storage), 2);
+        storage.trace_block_writes();
+        let third = grid
+            .write_checkpoint(&mut storage, Some(blocks[0]))
+            .unwrap();
+        assert_eq!(
+            storage.block_writes(),
+            [write(2, 1), write(4, 2), write(10, 3)]
+        );
+        assert_eq!(syncs(&storage), 2);
+        let third = third.sync(&mut storage).unwrap();
+        assert_eq!(syncs(&storage), 3);
+        let checkpoint = third.checkpoint().clone();
+        grid.finish_checkpoint(third);
+        let reopened = super::ExternalGrid::open(&storage.reboot(), file, &checkpoint).unwrap();
+        assert_eq!(reopened.free_set(), grid.free_set());
     }
 }
