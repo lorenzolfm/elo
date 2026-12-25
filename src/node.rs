@@ -644,6 +644,35 @@ struct RelayEvents {
     wipes: tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe>,
 }
 
+#[derive(Debug)]
+struct Compaction {
+    state: tokio::sync::watch::Receiver<crate::chain_owner::CompactionState>,
+    is_running: bool,
+}
+
+impl Compaction {
+    fn new(chain: &crate::chain_owner::ChainHandle) -> Compaction {
+        let mut compaction = Compaction {
+            state: chain.watch_compaction(),
+            is_running: false,
+        };
+        compaction.observe_start();
+        compaction
+    }
+
+    fn observe_start(&mut self) {
+        self.is_running |= *self.state.borrow() != crate::chain_owner::CompactionState::Idle;
+    }
+
+    async fn next_state(&mut self) -> Option<crate::chain_owner::CompactionState> {
+        match self.state.changed().await {
+            Ok(()) => Some(*self.state.borrow_and_update()),
+            Err(_) if self.is_running => None,
+            Err(_) => std::future::pending().await,
+        }
+    }
+}
+
 #[derive(Default)]
 struct RpcRequests {
     submissions: Option<crate::submission::BlockSubmissions>,
@@ -663,6 +692,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     decode_pool: Option<crate::block_decode_pool::BlockDecodePool>,
     in_flight_connect:
         Option<tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>>,
+    compaction: Compaction,
     relay: crate::tx_relay::TxRelay,
     relay_events: RelayEvents,
     relay_tip: bitcoin_hashes::sha256d::Hash,
@@ -769,6 +799,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             wipes: chain.watch_mempool_wipes(),
         };
         let relay_tip = chain.snapshot().best_block_hash();
+        let compaction = Compaction::new(&chain);
         Ok(Self {
             chain,
             synced_connected_height,
@@ -778,6 +809,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             window_positions: std::collections::BTreeMap::new(),
             decode_pool: None,
             in_flight_connect: None,
+            compaction,
             relay: crate::tx_relay::TxRelay::new(now_instant.into_std()),
             relay_events,
             relay_tip,
@@ -1125,6 +1157,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 &mut self.inbox_rx,
                 &mut self.in_flight_addrman_save,
                 &mut self.in_flight_connect,
+                &mut self.compaction,
                 &mut self.relay_events,
                 &mut self.decode_pool,
                 &mut self.rpc_requests,
@@ -1140,6 +1173,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 }
                 OwnerLoopEvent::BlocksConnected(result) => {
                     if let Err(stop) = self.handle_connect_outcome(result, &mut on_log).await {
+                        return stop;
+                    }
+                }
+                OwnerLoopEvent::CompactionChanged(state) => {
+                    if let Err(stop) = self.handle_compaction_state(state, &mut on_log).await {
                         return stop;
                     }
                 }
@@ -2563,6 +2601,45 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.handle_connect_outcome(result, on_log).await
     }
 
+    async fn finish_compaction(
+        &mut self,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        while self.compaction.is_running {
+            let state = self.compaction.next_state().await;
+            self.handle_compaction_state(state, on_log).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_compaction_state(
+        &mut self,
+        state: Option<crate::chain_owner::CompactionState>,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
+        match state {
+            Some(crate::chain_owner::CompactionState::Running) => {
+                self.compaction.is_running = true;
+                Ok(())
+            }
+            Some(crate::chain_owner::CompactionState::Idle) => {
+                let was_running = std::mem::replace(&mut self.compaction.is_running, false);
+                if was_running && self.in_flight_connect.is_none() {
+                    self.resume_chain_work(false, on_log).await?;
+                }
+                Ok(())
+            }
+            Some(crate::chain_owner::CompactionState::Failed(error)) => {
+                Err(self.storage_stop(error))
+            }
+            None => Err(chain_closed_stop()),
+        }
+    }
+
+    fn is_chain_busy(&self) -> bool {
+        self.in_flight_connect.is_some() || self.compaction.is_running
+    }
+
     async fn drain_deferred_chain_work(
         &mut self,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
@@ -2570,9 +2647,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         assert!(self.in_flight_connect.is_none());
         assert!(!self.draining_deferred_chain_work);
         self.draining_deferred_chain_work = true;
+        let mut held = std::collections::VecDeque::new();
         let result = async {
             while let Some(item) = self.deferred_chain_work.pop_front() {
                 match item {
+                    DeferredChainWork::PeerMessage { .. } if self.compaction.is_running => {
+                        held.push_back(item);
+                    }
                     DeferredChainWork::PeerMessage {
                         peer_id,
                         message,
@@ -2594,6 +2675,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         .await;
         self.draining_deferred_chain_work = false;
+        assert!(result.is_err() || self.deferred_chain_work.is_empty());
+        self.deferred_chain_work.append(&mut held);
         result
     }
 
@@ -2694,12 +2777,14 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             0,
         ));
         let mut dropped_culprit = false;
+        self.compaction.observe_start();
         match outcome {
             crate::chain_owner::NodeConnectBlocksOutcome::Connected {
                 first,
                 rest,
                 connected_height,
                 tip_height,
+                unconnected,
             } => {
                 let has_deferred = !self.deferred_chain_work.is_empty();
                 let (batch, next_batch) = if has_deferred {
@@ -2708,6 +2793,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         rest,
                         connected_height,
                         tip_height,
+                        unconnected,
                     );
                     (batch, None)
                 } else {
@@ -2716,6 +2802,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         rest,
                         connected_height,
                         tip_height,
+                        unconnected,
                     )
                 };
                 self.synced_connected_height = connected_height;
@@ -2787,11 +2874,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 return Err(self.storage_stop(error));
             }
         }
+        self.resume_chain_work(dropped_culprit, on_log).await
+    }
+
+    async fn resume_chain_work(
+        &mut self,
+        dropped_culprit: bool,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+    ) -> Result<(), RunStop> {
         if !self.deferred_chain_work.is_empty() {
-            self.refresh_metrics(now_tokio.into_std());
+            self.refresh_metrics(tokio::time::Instant::now().into_std());
             self.drain_deferred_chain_work(on_log).await?;
         }
         if self.downloader.is_connect_paused()
+            && self.deferred_chain_work.is_empty()
             && let Some(next_batch) = self
                 .downloader
                 .resume_connect_batch(self.synced_connected_height)
@@ -2821,11 +2917,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .decode_pool
                 .as_ref()
                 .is_some_and(|pool| pool.in_flight_jobs() > 0)
-                || self.in_flight_connect.is_some()
+                || self.is_chain_busy()
             {
                 if let Some(rx) = self.in_flight_connect.take() {
                     let outcome = rx.await;
                     self.handle_connect_outcome(outcome, on_log).await?;
+                    continue;
+                }
+                if self.compaction.is_running {
+                    self.finish_compaction(on_log).await?;
                     continue;
                 }
                 let pool = self.decode_pool.as_mut().expect("pool has in-flight jobs");
@@ -2909,7 +3009,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
         use crate::net_processing::LocalReceive;
         let local_step = if msg_type == crate::protocol::INV
-            && self.in_flight_connect.is_some()
+            && self.is_chain_busy()
             && self.has_deferred_message(peer_id)
         {
             let mut input = message.payload();
@@ -3039,17 +3139,18 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             LocalMessageStep::Done(done) => done,
             LocalMessageStep::NeedsChain(sync, message) => {
-                if self.in_flight_connect.is_some() {
+                if self.is_chain_busy() {
                     let at_cap = self.deferred_message_count(peer_id) >= DEFERRED_PEER_MESSAGES_MAX
                         || self.deferred_chain_work.len() >= DEFERRED_CHAIN_WORK_MAX;
                     self.connected
                         .insert(peer_id, ConnectedSession { meta, sync });
                     if at_cap {
                         self.finish_single_in_flight_connect(on_log).await?;
+                        self.finish_compaction(on_log).await?;
                         if !self.connected.contains_key(&peer_id) {
                             return Ok(());
                         }
-                        if self.in_flight_connect.is_none() {
+                        if !self.is_chain_busy() {
                             return self
                                 .handle_deferred_peer_message(peer_id, message, permit, on_log)
                                 .await;
@@ -3372,6 +3473,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .await
                 {
                     Ok((applied, result)) => {
+                        self.compaction.observe_start();
                         *reorg = applied.map(|applied| self.apply_peer_reorg(applied));
                         result.map_err(crate::net::RunError::from)
                     }
@@ -3406,6 +3508,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .await
                 {
                     Ok((applied, result)) => {
+                        self.compaction.observe_start();
                         *reorg = applied.map(|applied| self.apply_peer_reorg(applied));
                         result.map_err(crate::net::RunError::from)
                     }
@@ -3446,6 +3549,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
         self.finish_single_in_flight_connect(on_log).await?;
+        self.finish_compaction(on_log).await?;
         if self.in_flight_connect.is_some() {
             submission.reply(Err(crate::submission::Reject::Inconclusive));
             return Ok(());
@@ -3462,6 +3566,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
         }
         .map_err(|crate::chain_owner::ChainCallError::Closed| chain_closed_stop())?;
+        self.compaction.observe_start();
         match submitted {
             Ok(accepted) => {
                 reply.send(Ok(()));
@@ -3622,8 +3727,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         assert!(self.deferred_chain_work.len() <= DEFERRED_CHAIN_WORK_MAX);
         if !self.draining_deferred_chain_work {
-            assert!(!self.downloader.is_connect_paused());
-            if self.in_flight_connect.is_none() {
+            assert!(!self.downloader.is_connect_paused() || self.compaction.is_running);
+            if !self.is_chain_busy() {
                 assert!(self.deferred_chain_work.is_empty());
             }
         }
@@ -4254,6 +4359,7 @@ enum OwnerLoopEvent {
             tokio::sync::oneshot::error::RecvError,
         >,
     ),
+    CompactionChanged(Option<crate::chain_owner::CompactionState>),
     BlockDecoded(
         Box<
             Result<
@@ -4312,17 +4418,24 @@ async fn next_mempool_wipe(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the owner loop waits for each event source in one place"
+)]
 async fn next_owner_event(
     inbox: &mut tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
     in_flight_save: &mut Option<AddrmanSaveHandle>,
     in_flight_connect: &mut Option<
         tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>,
     >,
+    compaction: &mut Compaction,
     relay_events: &mut RelayEvents,
     decode_pool: &mut Option<crate::block_decode_pool::BlockDecodePool>,
     rpc_requests: &mut RpcRequests,
     next_wake: tokio::time::Instant,
 ) -> OwnerLoopEvent {
+    let is_compacting = compaction.is_running;
+    let mut compacted = std::pin::pin!(compaction.next_state());
     let mut recv = std::pin::pin!(inbox.recv());
     let mut sleep = std::pin::pin!(tokio::time::sleep_until(next_wake));
     let RelayEvents {
@@ -4351,6 +4464,9 @@ async fn next_owner_event(
             let _ = in_flight_connect.take();
             return std::task::Poll::Ready(OwnerLoopEvent::BlocksConnected(result));
         }
+        if let std::task::Poll::Ready(state) = compacted.as_mut().poll(context) {
+            return std::task::Poll::Ready(OwnerLoopEvent::CompactionChanged(state));
+        }
         if let Some(pool) = decode_pool.as_mut()
             && let std::task::Poll::Ready(outcome) = pool.poll_outcome(context)
         {
@@ -4361,7 +4477,8 @@ async fn next_owner_event(
                 message.expect("owner holds inbox_tx"),
             )));
         }
-        if let Some(submitted) = submissions.as_mut()
+        if !is_compacting
+            && let Some(submitted) = submissions.as_mut()
             && let std::task::Poll::Ready(submission) = submitted.poll_next(context)
         {
             match submission {
@@ -5292,6 +5409,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -5312,6 +5430,12 @@ mod tests {
                     }
                     super::OwnerLoopEvent::AddrmanSaved(res) => {
                         node.peer_manager.mark_addrman_saved(res.unwrap());
+                    }
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node
+                            .handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
                     }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node.handle_connect_outcome(res, &mut on_log).await.unwrap();
@@ -5442,6 +5566,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -5461,6 +5586,11 @@ mod tests {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::AddrmanSaved(_) => {}
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node.handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
+                    }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node.handle_connect_outcome(res, &mut on_log).await.unwrap();
                     }
@@ -5586,6 +5716,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -5605,6 +5736,11 @@ mod tests {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::AddrmanSaved(_) => {}
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node.handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
+                    }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node.handle_connect_outcome(res, &mut on_log).await.unwrap();
                     }
@@ -5715,6 +5851,7 @@ mod tests {
                     &mut node2.inbox_rx,
                     &mut node2.in_flight_addrman_save,
                     &mut node2.in_flight_connect,
+                    &mut node2.compaction,
                     &mut node2.relay_events,
                     &mut node2.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -5737,6 +5874,12 @@ mod tests {
                         node2.handle_timers(&mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::AddrmanSaved(_) => {}
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node2
+                            .handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
+                    }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node2
                             .handle_connect_outcome(res, &mut on_log)
@@ -5825,6 +5968,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -5844,6 +5988,11 @@ mod tests {
                         node.handle_timers(&mut on_log).await.unwrap();
                     }
                     super::OwnerLoopEvent::AddrmanSaved(_) => {}
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node.handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
+                    }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node.handle_connect_outcome(res, &mut on_log).await.unwrap();
                     }
@@ -11469,6 +11618,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut super::RpcRequests::default(),
@@ -11509,6 +11659,11 @@ mod tests {
                     }
                     super::OwnerLoopEvent::AddrmanSaved(result) => {
                         node.handle_addrman_saved(result, &mut on_log).unwrap();
+                    }
+                    super::OwnerLoopEvent::CompactionChanged(state) => {
+                        node.handle_compaction_state(state, &mut on_log)
+                            .await
+                            .unwrap();
                     }
                     super::OwnerLoopEvent::BlocksConnected(res) => {
                         node.handle_connect_outcome(res, &mut on_log).await.unwrap();
@@ -12385,6 +12540,7 @@ mod tests {
                 &mut node.inbox_rx,
                 &mut node.in_flight_addrman_save,
                 &mut node.in_flight_connect,
+                &mut node.compaction,
                 &mut node.relay_events,
                 &mut node.decode_pool,
                 &mut super::RpcRequests::default(),
@@ -12405,6 +12561,11 @@ mod tests {
                 }
                 super::OwnerLoopEvent::AddrmanSaved(res) => {
                     node.handle_addrman_saved(res, &mut on_log).unwrap();
+                }
+                super::OwnerLoopEvent::CompactionChanged(state) => {
+                    node.handle_compaction_state(state, &mut on_log)
+                        .await
+                        .unwrap();
                 }
                 super::OwnerLoopEvent::BlocksConnected(res) => {
                     node.handle_connect_outcome(res, &mut on_log).await.unwrap();
@@ -14216,6 +14377,220 @@ mod tests {
     }
 
     #[test]
+    fn node_answers_peers_and_holds_chain_messages_while_a_compaction_is_paused() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let blocks = mine_regtest_chain(network.genesis(), 1, 21, 921);
+            let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+            let (storage, chain) = crate::chain_owner::test_support::chain_before_first_compaction(
+                &blocks[..20],
+                &headers[..20],
+            );
+            let compacting_height = chain.connected_height() + 1;
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [92u8; 32],
+                        network,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(92),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            node.ensure_decode_pool().unwrap();
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let peer = crate::peer_manager::PeerId::new(1);
+            let synced = make_synced_on_handle(
+                &node.chain,
+                crate::pow::chain_work_min(network),
+                crate::headerssync::Salt::new([9, 2], 0),
+                crate::fixtures::CLOCK,
+                std::time::Instant::now(),
+            )
+            .await;
+            let mut outbox = insert_synthetic_peer(
+                &mut node,
+                peer,
+                "127.0.0.162:18444".parse().unwrap(),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(synced),
+            );
+            node.tick_peer(peer, &mut on_log).await.unwrap();
+            let in_flight = node.downloader.peer_in_flight_heights(peer);
+            assert!(in_flight.starts_with(&[compacting_height, compacting_height + 1]));
+
+            let commit = storage.pause_next(
+                crate::storage::FileId::Superblock,
+                crate::storage::Operation::Sync,
+            );
+            let block_message = |height: usize| {
+                let mut payload = Vec::new();
+                blocks[height - 1].encode(&mut payload);
+                test_message(crate::protocol::BLOCK, &payload)
+            };
+            node.handle_peer_message_with_permit(
+                peer,
+                block_message(compacting_height),
+                None,
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            step_handle_node_until(&mut node, deadline, |node| node.in_flight_connect.is_some())
+                .await;
+            let held_commit = commit.wait();
+            node.handle_peer_message_with_permit(
+                peer,
+                test_message(
+                    crate::protocol::HEADERS,
+                    &encode_headers_payload(&headers[20..]),
+                ),
+                None,
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.deferred_chain_work.len(), 1);
+
+            let paused = storage.pause_next(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Sync,
+            );
+            drop(held_commit);
+            step_handle_node_until(&mut node, deadline, |node| {
+                node.synced_connected_height == compacting_height
+            })
+            .await;
+            let held_compaction = paused.wait();
+            assert!(node.in_flight_connect.is_none());
+            assert!(node.compaction.is_running);
+            assert!(node.downloader.is_connect_paused());
+            assert_eq!(node.deferred_chain_work.len(), 1);
+            assert_eq!(node.tip().height(), 20);
+
+            while outbox.try_recv().is_ok() {}
+            let nonce = 0x0102_0304_0506_0708_u64;
+            for message in [
+                block_message(compacting_height + 1),
+                test_message(crate::protocol::PING, &nonce.to_le_bytes()),
+            ] {
+                node.handle_peer_message_with_permit(peer, message, None, &mut on_log)
+                    .await
+                    .unwrap();
+            }
+            assert!(matches!(
+                outbox.try_recv(),
+                Ok(crate::net::OwnerToConn::Send(
+                    crate::net_processing::PeerOutbound::Pong(answered)
+                )) if answered == nonce
+            ));
+            step_handle_node_until(&mut node, deadline, |node| {
+                node.downloader.buffered_count() == 1
+            })
+            .await;
+            assert!(node.in_flight_connect.is_none());
+            assert_eq!(node.synced_connected_height, compacting_height);
+
+            drop(held_compaction);
+            step_handle_node_until(&mut node, deadline, |node| {
+                node.synced_connected_height == compacting_height + 1 && !node.compaction.is_running
+            })
+            .await;
+            assert_eq!(node.tip().height(), 21);
+            assert!(node.deferred_chain_work.is_empty());
+            assert!(!node.downloader.is_connect_paused());
+            node.shutdown(None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_failed_compaction_stops_the_node() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let blocks = mine_regtest_chain(network.genesis(), 1, 20, 922);
+            let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+            let (storage, chain) =
+                crate::chain_owner::test_support::chain_before_first_compaction(&blocks, &headers);
+            let height = std::num::NonZeroUsize::new(chain.connected_height() + 1).unwrap();
+            let position = chain.block_position(height).unwrap();
+            let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new(
+                        [93u8; 32],
+                        network,
+                        LoopbackOctetGroup::distinct(),
+                    ),
+                ),
+                DetRng(93),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let commit = storage.pause_next(
+                crate::storage::FileId::Superblock,
+                crate::storage::Operation::Sync,
+            );
+            let mut raw = Vec::new();
+            blocks[height.get() - 1].encode(&mut raw);
+            let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
+            let connected = node
+                .chain
+                .start_node_connect_blocks(Box::new(checked), Vec::new())
+                .await
+                .unwrap();
+            let held_commit = commit.wait();
+            storage.fail_next(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Sync,
+            );
+            drop(held_commit);
+            assert!(matches!(
+                connected.await.unwrap(),
+                crate::chain_owner::NodeConnectBlocksOutcome::Connected { .. }
+            ));
+            node.synced_connected_height = node.connected_height();
+
+            let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
+            let stop =
+                tokio::time::timeout(std::time::Duration::from_secs(10), node.run(&mut on_log))
+                    .await
+                    .expect("the node must stop");
+            assert!(matches!(stop, super::RunStop::Storage(_)));
+            node.drain_background().await;
+        });
+    }
+
+    #[test]
     fn window_positions_stay_contiguous_across_connect_partial_invalid_and_reorg() {
         runtime().block_on(async {
             let network = crate::chainparams::Network::Regtest;
@@ -15121,6 +15496,7 @@ mod tests {
                     &mut node.inbox_rx,
                     &mut node.in_flight_addrman_save,
                     &mut node.in_flight_connect,
+                    &mut node.compaction,
                     &mut node.relay_events,
                     &mut node.decode_pool,
                     &mut node.rpc_requests,
@@ -15172,6 +15548,7 @@ mod tests {
                 &mut node.inbox_rx,
                 &mut node.in_flight_addrman_save,
                 &mut node.in_flight_connect,
+                &mut node.compaction,
                 &mut node.relay_events,
                 &mut node.decode_pool,
                 &mut node.rpc_requests,

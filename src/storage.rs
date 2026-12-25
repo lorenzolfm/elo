@@ -5937,7 +5937,7 @@ pub(crate) struct StagedBlocksPrepareSnapshot {
 #[derive(Debug)]
 pub(crate) struct StagedBlocksPreparePlan {
     pub(crate) snapshot: StagedBlocksPrepareSnapshot,
-    pub(crate) storage: Box<dyn Storage>,
+    pub(crate) storage: Option<Box<dyn Storage>>,
 }
 
 #[derive(Clone, Debug)]
@@ -9381,15 +9381,12 @@ impl HeaderStore {
 
     pub(crate) fn begin_prepare_staged_blocks_for_commit(
         &self,
-    ) -> Result<Option<Box<StagedBlocksPreparePlan>>, StorageError> {
+    ) -> Result<StagedBlocksPreparePlan, StorageError> {
         self.ensure_healthy()?;
-        let Some(storage) = self.storage.block_storage() else {
-            return Ok(None);
-        };
-        Ok(Some(Box::new(StagedBlocksPreparePlan {
+        Ok(StagedBlocksPreparePlan {
             snapshot: self.staged_blocks_prepare_snapshot(),
-            storage,
-        })))
+            storage: self.storage.block_storage(),
+        })
     }
 
     pub(crate) fn prepare_staged_blocks_with_storage(
@@ -9436,6 +9433,7 @@ impl HeaderStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_staged_blocks_for_commit(
         &mut self,
     ) -> Result<PreparedBlocksCommit, StorageError> {
@@ -13451,15 +13449,103 @@ pub(crate) mod test_support {
         }
     }
 
+    const PAUSED_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    #[derive(Debug)]
+    enum ArmedAction {
+        Fail,
+        Pause(std::sync::mpsc::Sender<HeldOperation>),
+    }
+
+    #[derive(Debug)]
+    struct ArmedOperation {
+        file: super::FileId,
+        operation: super::Operation,
+        action: ArmedAction,
+    }
+
+    #[must_use]
+    #[derive(Debug)]
+    pub(crate) struct HeldOperation {
+        _release: std::sync::mpsc::Sender<()>,
+    }
+
+    #[must_use]
+    #[derive(Debug)]
+    pub(crate) struct PausedOperation(std::sync::mpsc::Receiver<HeldOperation>);
+
+    impl PausedOperation {
+        pub(crate) fn wait(self) -> HeldOperation {
+            self.0
+                .recv_timeout(PAUSED_OPERATION_TIMEOUT)
+                .expect("the storage operation starts")
+        }
+    }
+
     #[derive(Clone, Debug)]
     pub(crate) struct SharedSimStorage {
         disk: std::sync::Arc<std::sync::Mutex<SimDisk>>,
+        armed: std::sync::Arc<std::sync::Mutex<Vec<ArmedOperation>>>,
     }
 
     impl SharedSimStorage {
         pub(crate) fn new(disk: SimDisk) -> SharedSimStorage {
             SharedSimStorage {
                 disk: std::sync::Arc::new(std::sync::Mutex::new(disk)),
+                armed: std::sync::Arc::default(),
+            }
+        }
+
+        fn arm(&self, file: super::FileId, operation: super::Operation, action: ArmedAction) {
+            self.armed.lock().unwrap().push(ArmedOperation {
+                file,
+                operation,
+                action,
+            });
+        }
+
+        pub(crate) fn fail_next(&self, file: super::FileId, operation: super::Operation) {
+            self.arm(file, operation, ArmedAction::Fail);
+        }
+
+        pub(crate) fn pause_next(
+            &self,
+            file: super::FileId,
+            operation: super::Operation,
+        ) -> PausedOperation {
+            let (reached, paused) = std::sync::mpsc::channel();
+            self.arm(file, operation, ArmedAction::Pause(reached));
+            PausedOperation(paused)
+        }
+
+        fn run_armed(
+            &self,
+            file: super::FileId,
+            operation: super::Operation,
+        ) -> Result<(), super::StorageError> {
+            let action = {
+                let mut armed = self.armed.lock().unwrap();
+                let index = armed
+                    .iter()
+                    .position(|armed| armed.file == file && armed.operation == operation);
+                index.map(|index| armed.remove(index).action)
+            };
+            match action {
+                None => Ok(()),
+                Some(ArmedAction::Fail) => Err(super::StorageError::from_io(
+                    file,
+                    operation,
+                    &std::io::Error::other("injected storage error"),
+                )),
+                Some(ArmedAction::Pause(reached)) => {
+                    let (release, released) = std::sync::mpsc::channel();
+                    reached.send(HeldOperation { _release: release }).unwrap();
+                    assert_eq!(
+                        released.recv_timeout(PAUSED_OPERATION_TIMEOUT),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                    );
+                    Ok(())
+                }
             }
         }
 
@@ -13752,6 +13838,7 @@ pub(crate) mod test_support {
             start_sector: u64,
             data: &[super::Sector],
         ) -> Result<(), super::StorageError> {
+            self.run_armed(file, super::Operation::Write)?;
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(file, super::Operation::Write)?;
             disk.ops.push(RecordedOp::Write {
@@ -13771,6 +13858,7 @@ pub(crate) mod test_support {
         }
 
         fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.run_armed(file, super::Operation::Sync)?;
             let mut disk = self.disk.lock().unwrap();
             disk.maybe_fail(file, super::Operation::Sync)?;
             disk.ops.push(RecordedOp::Sync { file });

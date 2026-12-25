@@ -6032,6 +6032,7 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedForestFlush {
+    grid: crate::grid::ExternalGrid,
     prepared_grid: crate::grid::PreparedGridCheckpoint,
     next_manifest: LevelManifest,
     new_manifest_blocks: Vec<crate::grid::BlockPointer>,
@@ -6048,6 +6049,7 @@ impl PreparedForestFlush {
 #[must_use]
 #[derive(Debug)]
 pub(crate) struct PreparedForestCompaction {
+    grid: crate::grid::ExternalGrid,
     prepared_grid: crate::grid::PreparedGridCheckpoint,
     next_manifest: LevelManifest,
     new_manifest_blocks: Vec<crate::grid::BlockPointer>,
@@ -6057,6 +6059,48 @@ pub(crate) struct PreparedForestCompaction {
 impl PreparedForestCompaction {
     pub(crate) fn grid_checkpoint(&self) -> &crate::grid::GridCheckpoint {
         self.prepared_grid.checkpoint()
+    }
+}
+
+#[derive(Debug)]
+struct ForestWriter {
+    grid: crate::grid::ExternalGrid,
+    manifest: std::sync::Arc<LevelManifest>,
+    manifest_blocks: Vec<crate::grid::BlockPointer>,
+    config: ForestConfig,
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct ForestFlushJob {
+    writer: ForestWriter,
+    nursery: std::sync::Arc<Nursery>,
+    force_init: bool,
+}
+
+impl ForestFlushJob {
+    pub(crate) fn run(
+        self,
+        storage: &mut dyn crate::storage::Storage,
+    ) -> Result<Option<PreparedForestFlush>, ForestError> {
+        self.writer
+            .write_flush(storage, &self.nursery, self.force_init)
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct ForestCompactionJob {
+    writer: ForestWriter,
+    steps_max: usize,
+}
+
+impl ForestCompactionJob {
+    pub(crate) fn run(
+        self,
+        storage: &mut dyn crate::storage::Storage,
+    ) -> Result<Option<PreparedForestCompaction>, ForestError> {
+        self.writer.write_compaction(storage, self.steps_max)
     }
 }
 
@@ -6127,7 +6171,7 @@ impl CoinScan {
 #[derive(Debug)]
 pub(crate) struct ExternalCoinForest {
     grid: crate::grid::ExternalGrid,
-    nursery: Nursery,
+    nursery: std::sync::Arc<Nursery>,
     manifest: std::sync::Arc<LevelManifest>,
     manifest_blocks: Vec<crate::grid::BlockPointer>,
     config: ForestConfig,
@@ -6144,7 +6188,7 @@ impl Clone for ExternalCoinForest {
     fn clone(&self) -> ExternalCoinForest {
         ExternalCoinForest {
             grid: self.grid.clone(),
-            nursery: self.nursery.clone(),
+            nursery: std::sync::Arc::new((*self.nursery).clone()),
             manifest: std::sync::Arc::clone(&self.manifest),
             manifest_blocks: self.manifest_blocks.clone(),
             config: self.config,
@@ -6898,7 +6942,7 @@ impl ExternalCoinForest {
         assert!(block_count_max <= crate::grid::GRID_BLOCKS_MAX);
         Ok(ExternalCoinForest {
             grid: crate::grid::ExternalGrid::new_empty(file, block_count_max),
-            nursery: Nursery::new(config.nursery_bytes_budget),
+            nursery: std::sync::Arc::new(Nursery::new(config.nursery_bytes_budget)),
             manifest: std::sync::Arc::new(LevelManifest::empty()),
             manifest_blocks: Vec::new(),
             config,
@@ -6925,7 +6969,7 @@ impl ExternalCoinForest {
         assert_eq!(manifest.table_count() == 0, manifest_blocks.is_empty());
         Ok(ExternalCoinForest {
             grid,
-            nursery: Nursery::new(config.nursery_bytes_budget),
+            nursery: std::sync::Arc::new(Nursery::new(config.nursery_bytes_budget)),
             manifest: std::sync::Arc::new(manifest),
             manifest_blocks,
             config,
@@ -6945,7 +6989,12 @@ impl ExternalCoinForest {
     pub(crate) fn nursery_mut(&mut self) -> &mut Nursery {
         assert!(!self.grid.needs_recovery());
         assert!(!self.has_pending_checkpoint);
-        &mut self.nursery
+        self.unshared_nursery_mut()
+    }
+
+    fn unshared_nursery_mut(&mut self) -> &mut Nursery {
+        std::sync::Arc::get_mut(&mut self.nursery)
+            .expect("a flush job gives its nursery back before it completes")
     }
 
     pub(crate) fn needs_flush(&self) -> bool {
@@ -7144,15 +7193,52 @@ impl ExternalCoinForest {
         )
     }
 
+    fn begin_checkpoint(&mut self) -> Result<ForestWriter, ForestError> {
+        if self.grid.needs_recovery() {
+            return Err(ForestError::Checkpoint(
+                crate::grid::GridCheckpointError::NeedsRecovery,
+            ));
+        }
+        assert!(!self.has_pending_checkpoint);
+        self.has_pending_checkpoint = true;
+        Ok(ForestWriter {
+            grid: self.grid.clone(),
+            manifest: std::sync::Arc::clone(&self.manifest),
+            manifest_blocks: self.manifest_blocks.clone(),
+            config: self.config,
+        })
+    }
+
+    pub(crate) fn cancel_checkpoint(&mut self) {
+        assert!(self.has_pending_checkpoint);
+        self.has_pending_checkpoint = false;
+    }
+
+    fn cancel_unless_prepared<T>(
+        &mut self,
+        prepared: Result<Option<T>, ForestError>,
+    ) -> Result<Option<T>, ForestError> {
+        if !matches!(prepared, Ok(Some(_))) {
+            self.cancel_checkpoint();
+        }
+        prepared
+    }
+
+    pub(crate) fn begin_flush(&mut self, force_init: bool) -> Result<ForestFlushJob, ForestError> {
+        Ok(ForestFlushJob {
+            writer: self.begin_checkpoint()?,
+            nursery: std::sync::Arc::clone(&self.nursery),
+            force_init,
+        })
+    }
+
     pub(crate) fn prepare_flush_all(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
         force_init: bool,
     ) -> Result<Option<PreparedForestFlush>, ForestError> {
-        let batches = self
-            .nursery
-            .plan_flush_all(self.config.flush_bytes_max, TABLE_ENTRIES_MAX);
-        self.prepare_flush_batches(storage, batches, force_init)
+        let prepared = self.begin_flush(force_init)?.run(storage);
+        self.cancel_unless_prepared(prepared)
     }
 
     pub(crate) fn prepare_flush_with_nursery(
@@ -7161,121 +7247,20 @@ impl ExternalCoinForest {
         nursery: &Nursery,
         force_init: bool,
     ) -> Result<Option<PreparedForestFlush>, ForestError> {
-        let batches = nursery.plan_flush_all(self.config.flush_bytes_max, TABLE_ENTRIES_MAX);
-        self.prepare_flush_batches(storage, batches, force_init)
-    }
-
-    fn prepare_flush_batches(
-        &mut self,
-        storage: &mut dyn crate::storage::Storage,
-        batches: Vec<Vec<TableEntry>>,
-        force_init: bool,
-    ) -> Result<Option<PreparedForestFlush>, ForestError> {
-        if self.grid.needs_recovery() {
-            return Err(ForestError::Checkpoint(
-                crate::grid::GridCheckpointError::NeedsRecovery,
-            ));
-        }
-        assert!(!self.has_pending_checkpoint);
-        if batches.is_empty() {
-            if self.grid.free_set_pointers().is_empty() && force_init {
-                assert_eq!(self.manifest.table_count(), 0);
-                assert!(self.manifest_blocks.is_empty());
-                let prepared_grid = self.grid.prepare_checkpoint(storage, None)?;
-                self.has_pending_checkpoint = true;
-                return Ok(Some(PreparedForestFlush {
-                    prepared_grid,
-                    next_manifest: (*self.manifest).clone(),
-                    new_manifest_blocks: Vec::new(),
-                    flushed_table_bytes: 0,
-                    had_entries: false,
-                }));
-            }
-            return Ok(None);
-        }
-
-        let mut built_tables = Vec::with_capacity(batches.len());
-        for entries in batches {
-            built_tables.push(Table::build(entries)?);
-        }
-
-        let write_outcome = (|| -> Result<
-            (
-                LevelManifest,
-                crate::grid::BlockPointer,
-                Vec<crate::grid::BlockPointer>,
-                u64,
-            ),
-            ForestError,
-        > {
-            let mut next_manifest = (*self.manifest).clone();
-            let mut flushed_table_bytes: u64 = 0;
-            let mut writer = self.grid.as_writer(storage);
-            for table in &built_tables {
-                let table_id = next_manifest.next_table_id;
-                next_manifest.next_table_id = table_id
-                    .checked_add(1)
-                    .ok_or(ForestError::ManifestTooLarge)?;
-                let meta = write_table_meta_to_grid(&mut writer, table_id, table)?;
-                flushed_table_bytes = flushed_table_bytes.saturating_add(meta.byte_size);
-                std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
-            }
-            let manifest_payload = next_manifest.encode_payload()?;
-            let (new_manifest_root, new_manifest_blocks) =
-                write_manifest_payload_to_grid(&mut writer, &manifest_payload)?;
-            Ok((
-                next_manifest,
-                new_manifest_root,
-                new_manifest_blocks,
-                flushed_table_bytes,
-            ))
-        })();
-
-        let (next_manifest, new_manifest_root, new_manifest_blocks, flushed_table_bytes) =
-            match write_outcome {
-                Ok(result) => result,
-                Err(error) => {
-                    self.grid.rollback();
-                    return Err(error);
-                }
-            };
-        assert!(!new_manifest_blocks.is_empty());
-        assert_eq!(
-            next_manifest.levels[0].len(),
-            self.manifest.levels[0].len() + built_tables.len()
-        );
-
-        for old_ptr in &self.manifest_blocks {
-            self.grid.release_block(old_ptr.address);
-        }
-        let prepared_grid = match self
-            .grid
-            .prepare_checkpoint(storage, Some(new_manifest_root))
-        {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(ForestError::Checkpoint(error));
-            }
-        };
-
-        self.has_pending_checkpoint = true;
-        Ok(Some(PreparedForestFlush {
-            prepared_grid,
-            next_manifest,
-            new_manifest_blocks,
-            flushed_table_bytes,
-            had_entries: true,
-        }))
+        let prepared = self
+            .begin_checkpoint()?
+            .write_flush(storage, nursery, force_init);
+        self.cancel_unless_prepared(prepared)
     }
 
     pub(crate) fn finish_flush(&mut self, prepared: PreparedForestFlush) -> (u64, u64) {
         assert!(self.has_pending_checkpoint);
         self.has_pending_checkpoint = false;
+        self.grid = prepared.grid;
         self.grid.finish_checkpoint(prepared.prepared_grid);
         self.manifest = std::sync::Arc::new(prepared.next_manifest);
         self.manifest_blocks = prepared.new_manifest_blocks;
-        self.nursery.clear_after_flush();
+        self.unshared_nursery_mut().clear_after_flush();
         assert!(self.nursery.is_empty());
         assert_eq!(
             self.manifest.table_count() == 0,
@@ -7308,19 +7293,165 @@ impl ExternalCoinForest {
         self.prepare_compact_batch(storage, 1)
     }
 
+    pub(crate) fn begin_compaction(
+        &mut self,
+        steps_max: usize,
+    ) -> Result<ForestCompactionJob, ForestError> {
+        assert!(steps_max >= 1);
+        Ok(ForestCompactionJob {
+            writer: self.begin_checkpoint()?,
+            steps_max,
+        })
+    }
+
     pub(crate) fn prepare_compact_batch(
         &mut self,
         storage: &mut dyn crate::storage::Storage,
-        max_steps: usize,
+        steps_max: usize,
     ) -> Result<Option<PreparedForestCompaction>, ForestError> {
-        assert!(max_steps >= 1);
+        let prepared = self.begin_compaction(steps_max)?.run(storage);
+        self.cancel_unless_prepared(prepared)
+    }
+
+    pub(crate) fn finish_compact_step(
+        &mut self,
+        prepared: PreparedForestCompaction,
+    ) -> CompactionReport {
+        assert!(self.has_pending_checkpoint);
+        self.has_pending_checkpoint = false;
+        self.grid = prepared.grid;
+        self.grid.finish_checkpoint(prepared.prepared_grid);
+        self.manifest = std::sync::Arc::new(prepared.next_manifest);
+        self.manifest_blocks = prepared.new_manifest_blocks;
+        assert_eq!(
+            self.manifest.table_count() == 0,
+            self.manifest_blocks.is_empty()
+        );
+        prepared.report
+    }
+
+    pub(crate) fn prepare_reset_empty(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+    ) -> Result<Option<PreparedForestReset>, ForestError> {
         if self.grid.needs_recovery() {
             return Err(ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
             ));
         }
         assert!(!self.has_pending_checkpoint);
-        if self.needs_compaction().is_none() {
+        if self.grid.free_set_pointers().is_empty() {
+            assert!(self.manifest.table_count() == 0);
+            assert!(self.manifest_blocks.is_empty());
+            return Ok(None);
+        }
+        let pointers = collect_live_block_pointers(
+            &self.grid.as_reader(storage),
+            &self.manifest,
+            &self.manifest_blocks,
+        )?;
+        for pointer in pointers {
+            self.grid.release_block(pointer.address);
+        }
+        let prepared_grid = match self.grid.prepare_checkpoint(storage, None) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.grid.rollback();
+                return Err(ForestError::Checkpoint(error));
+            }
+        };
+        self.has_pending_checkpoint = true;
+        Ok(Some(PreparedForestReset { prepared_grid }))
+    }
+
+    pub(crate) fn finish_reset_empty(&mut self, prepared: PreparedForestReset) {
+        assert!(self.has_pending_checkpoint);
+        self.has_pending_checkpoint = false;
+        self.grid.finish_checkpoint(prepared.prepared_grid);
+        self.manifest = std::sync::Arc::new(LevelManifest::empty());
+        self.manifest_blocks.clear();
+        self.unshared_nursery_mut().clear_after_flush();
+        assert!(self.nursery.is_empty());
+        assert_eq!(self.manifest.table_count(), 0);
+        assert!(self.manifest_blocks.is_empty());
+    }
+}
+
+impl ForestWriter {
+    fn write_flush(
+        mut self,
+        storage: &mut dyn crate::storage::Storage,
+        nursery: &Nursery,
+        force_init: bool,
+    ) -> Result<Option<PreparedForestFlush>, ForestError> {
+        let batches = nursery.plan_flush_all(self.config.flush_bytes_max, TABLE_ENTRIES_MAX);
+        if batches.is_empty() {
+            if self.grid.free_set_pointers().is_empty() && force_init {
+                assert_eq!(self.manifest.table_count(), 0);
+                assert!(self.manifest_blocks.is_empty());
+                let prepared_grid = self.grid.prepare_checkpoint(storage, None)?;
+                return Ok(Some(PreparedForestFlush {
+                    grid: self.grid,
+                    prepared_grid,
+                    next_manifest: (*self.manifest).clone(),
+                    new_manifest_blocks: Vec::new(),
+                    flushed_table_bytes: 0,
+                    had_entries: false,
+                }));
+            }
+            return Ok(None);
+        }
+
+        let mut built_tables = Vec::with_capacity(batches.len());
+        for entries in batches {
+            built_tables.push(Table::build(entries)?);
+        }
+
+        let mut next_manifest = (*self.manifest).clone();
+        let mut flushed_table_bytes: u64 = 0;
+        let mut writer = self.grid.as_writer(storage);
+        for table in &built_tables {
+            let table_id = next_manifest.next_table_id;
+            next_manifest.next_table_id = table_id
+                .checked_add(1)
+                .ok_or(ForestError::ManifestTooLarge)?;
+            let meta = write_table_meta_to_grid(&mut writer, table_id, table)?;
+            flushed_table_bytes = flushed_table_bytes.saturating_add(meta.byte_size);
+            std::sync::Arc::make_mut(&mut next_manifest.levels[0]).insert(0, meta);
+        }
+        let manifest_payload = next_manifest.encode_payload()?;
+        let (new_manifest_root, new_manifest_blocks) =
+            write_manifest_payload_to_grid(&mut writer, &manifest_payload)?;
+        assert!(!new_manifest_blocks.is_empty());
+        assert_eq!(
+            next_manifest.levels[0].len(),
+            self.manifest.levels[0].len() + built_tables.len()
+        );
+
+        for old_ptr in &self.manifest_blocks {
+            self.grid.release_block(old_ptr.address);
+        }
+        let prepared_grid = self
+            .grid
+            .prepare_checkpoint(storage, Some(new_manifest_root))?;
+
+        Ok(Some(PreparedForestFlush {
+            grid: self.grid,
+            prepared_grid,
+            next_manifest,
+            new_manifest_blocks,
+            flushed_table_bytes,
+            had_entries: true,
+        }))
+    }
+
+    fn write_compaction(
+        mut self,
+        storage: &mut dyn crate::storage::Storage,
+        steps_max: usize,
+    ) -> Result<Option<PreparedForestCompaction>, ForestError> {
+        assert!(steps_max >= 1);
+        if manifest_needs_compaction(&self.manifest, &self.config).is_none() {
             return Ok(None);
         }
 
@@ -7358,7 +7489,7 @@ impl ExternalCoinForest {
             let mut total_input_bytes: u64 = 0;
             let mut total_output_bytes: u64 = 0;
 
-            for _ in 0..max_steps {
+            for _ in 0..steps_max {
                 let Some(source_level) = manifest_needs_compaction(&working_manifest, &self.config)
                 else {
                     break;
@@ -7654,13 +7785,7 @@ impl ExternalCoinForest {
             new_manifest_blocks,
             release_addresses,
             report,
-        }) = (match batch_result {
-            Ok(result) => result,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(error);
-            }
-        })
+        }) = batch_result?
         else {
             return Ok(None);
         };
@@ -7669,83 +7794,15 @@ impl ExternalCoinForest {
             self.grid.release_block(address);
         }
 
-        let prepared_grid = match self.grid.prepare_checkpoint(storage, new_manifest_root) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(ForestError::Checkpoint(error));
-            }
-        };
+        let prepared_grid = self.grid.prepare_checkpoint(storage, new_manifest_root)?;
 
-        self.has_pending_checkpoint = true;
         Ok(Some(PreparedForestCompaction {
+            grid: self.grid,
             prepared_grid,
             next_manifest: working_manifest,
             new_manifest_blocks,
             report,
         }))
-    }
-
-    pub(crate) fn finish_compact_step(
-        &mut self,
-        prepared: PreparedForestCompaction,
-    ) -> CompactionReport {
-        assert!(self.has_pending_checkpoint);
-        self.has_pending_checkpoint = false;
-        self.grid.finish_checkpoint(prepared.prepared_grid);
-        self.manifest = std::sync::Arc::new(prepared.next_manifest);
-        self.manifest_blocks = prepared.new_manifest_blocks;
-        assert_eq!(
-            self.manifest.table_count() == 0,
-            self.manifest_blocks.is_empty()
-        );
-        prepared.report
-    }
-
-    pub(crate) fn prepare_reset_empty(
-        &mut self,
-        storage: &mut dyn crate::storage::Storage,
-    ) -> Result<Option<PreparedForestReset>, ForestError> {
-        if self.grid.needs_recovery() {
-            return Err(ForestError::Checkpoint(
-                crate::grid::GridCheckpointError::NeedsRecovery,
-            ));
-        }
-        assert!(!self.has_pending_checkpoint);
-        if self.grid.free_set_pointers().is_empty() {
-            assert!(self.manifest.table_count() == 0);
-            assert!(self.manifest_blocks.is_empty());
-            return Ok(None);
-        }
-        let pointers = collect_live_block_pointers(
-            &self.grid.as_reader(storage),
-            &self.manifest,
-            &self.manifest_blocks,
-        )?;
-        for pointer in pointers {
-            self.grid.release_block(pointer.address);
-        }
-        let prepared_grid = match self.grid.prepare_checkpoint(storage, None) {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                self.grid.rollback();
-                return Err(ForestError::Checkpoint(error));
-            }
-        };
-        self.has_pending_checkpoint = true;
-        Ok(Some(PreparedForestReset { prepared_grid }))
-    }
-
-    pub(crate) fn finish_reset_empty(&mut self, prepared: PreparedForestReset) {
-        assert!(self.has_pending_checkpoint);
-        self.has_pending_checkpoint = false;
-        self.grid.finish_checkpoint(prepared.prepared_grid);
-        self.manifest = std::sync::Arc::new(LevelManifest::empty());
-        self.manifest_blocks.clear();
-        self.nursery.clear_after_flush();
-        assert!(self.nursery.is_empty());
-        assert_eq!(self.manifest.table_count(), 0);
-        assert!(self.manifest_blocks.is_empty());
     }
 }
 
