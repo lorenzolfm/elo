@@ -816,14 +816,18 @@ Bitcoin Core: an unknown `command` gives `-8`, a node address that elo cannot re
 
 `sendrawtransaction` returns the transaction id, also when the transaction is already in the
 mempool. It refuses a fee rate above `maxfeerate` (0.10 BTC/kvB by default, 0 for no limit) and an
-unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. A rule of
-the mempool gives error `-26` with the reason of Bitcoin Core, such as `min relay fee not met`, but
-without the numbers that Bitcoin Core adds to it. A transaction with a spent or unknown input gives
-error `-25`, and a confirmed one gives `-27`.
+unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. For the fee
+rate, the error gives the actual and the maximum rate. A rule of the mempool gives error `-26` with
+the reason of Bitcoin Core. A fee that is too low adds the numbers in satoshis, such as
+`min relay fee not met, 0 < 11`, or `insufficient fee, 2001 < 2000 + 11` for a replacement. elo does
+not add the text that Bitcoin Core adds to other reasons. A transaction with a spent or unknown input
+gives error `-25`, and a confirmed one gives `-27`.
 
 `testmempoolaccept` takes up to 25 transactions, parents first. It gives `allowed`, `txid`, `wtxid`,
-`vsize` and `fees`, or a `reject-reason`, and never changes the mempool. After the first refusal,
-the later results have only their ids.
+`vsize` and `fees`, or a `reject-reason`, and never changes the mempool. `reject-details` is the
+reason with the same numbers as in the error `-26`. A transaction with a spent or unknown input has no
+`reject-details`. Above `maxfeerate`, elo gives the two rates there, where Bitcoin Core gives
+nothing. After the first refusal, the later results have only their ids.
 
 `getrawmempool` has no `mempool_sequence` parameter. `estimatesmartfee` learns from the blocks that
 confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen

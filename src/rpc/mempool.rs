@@ -461,37 +461,50 @@ fn package_error(transactions: &[Transaction], txids: &[Hash]) -> Option<&'stati
     None
 }
 
+fn fee_too_high_details(tested: crate::mempool_accept::Tested, sat_per_kvb_max: u64) -> String {
+    let actual = rate_value(tested.sat_per_kvb()).to_json();
+    let max = rate_value(sat_per_kvb_max).to_json();
+    format!(
+        "Fee rate {actual} BTC/kvB exceeds maximum configured by user (maxfeerate: {max} BTC/kvB)"
+    )
+}
+
 fn test_json(
     test: Result<crate::mempool_accept::Tested, crate::mempool_accept::Reject>,
     wtxid: Hash,
     sat_per_kvb_max: u64,
 ) -> Vec<(String, crate::json::Value)> {
     use crate::mempool_accept::{Reject, Rule};
-    let refused = |reason: String| {
-        vec![
+    let refused = |reason: String, details: Option<String>| {
+        let mut entries = vec![
             (String::from("allowed"), crate::json::Value::Bool(false)),
             (
                 String::from("reject-reason"),
                 crate::json::Value::String(reason),
             ),
-        ]
+        ];
+        if let Some(details) = details {
+            entries.push((
+                String::from("reject-details"),
+                crate::json::Value::String(details),
+            ));
+        }
+        entries
     };
     let tested = match test {
         Ok(tested) => tested,
         Err(Reject::Rule(Rule::MissingInputs)) => {
-            return refused(String::from("missing-inputs"));
+            return refused(String::from("missing-inputs"), None);
         }
         Err(reject) => {
-            let mut entries = refused(reject.to_string());
-            entries.push((
-                String::from("reject-details"),
-                crate::json::Value::String(reject.to_string()),
-            ));
-            return entries;
+            return refused(reject.reason(), Some(reject.to_string()));
         }
     };
     if crate::mempool_accept::exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
-        return refused(String::from("max-fee-exceeded"));
+        return refused(
+            String::from("max-fee-exceeded"),
+            Some(fee_too_high_details(tested, sat_per_kvb_max)),
+        );
     }
     let fees = super::object([
         (
@@ -509,10 +522,7 @@ fn test_json(
 }
 
 fn mempool_error(error: &crate::mempool::Error) -> super::RpcError {
-    super::RpcError::new(
-        super::RPC_INTERNAL_ERROR,
-        format!("Mempool error: {error:?}"),
-    )
+    super::RpcError::new(super::RPC_INTERNAL_ERROR, format!("Mempool error: {error}"))
 }
 
 fn fault_error(fault: crate::mempool_accept::Fault) -> super::RpcError {
@@ -544,9 +554,12 @@ fn send_error(error: crate::mempool_accept::SendError) -> super::RpcError {
             RPC_VERIFY_ALREADY_IN_UTXO_SET,
             "Transaction outputs already in utxo set",
         ),
-        SendError::FeeTooHigh => super::RpcError::new(
+        SendError::FeeTooHigh {
+            tested,
+            sat_per_kvb_max,
+        } => super::RpcError::new(
             super::RPC_VERIFY_ERROR,
-            "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+            fee_too_high_details(tested, sat_per_kvb_max),
         ),
     }
 }
@@ -566,16 +579,18 @@ fn package_param(value: Option<&crate::json::Value>) -> Result<Vec<Transaction>,
             format!("Array must contain between 1 and {PACKAGE_COUNT_MAX} transactions."),
         ));
     }
-    let decode = |item| {
+    let decode = |(index, item)| {
         let text = super::parse_str_param(item)?;
         decode_transaction(text).ok_or_else(|| {
             super::RpcError::new(
                 super::RPC_DESERIALIZATION_ERROR,
-                format!("TX decode failed: {text} Make sure the tx has at least one input."),
+                format!(
+                    "TX decode failed at index {index}. Make sure the tx has at least one input."
+                ),
             )
         })
     };
-    items.iter().map(decode).collect()
+    items.iter().enumerate().map(decode).collect()
 }
 
 fn estimate_mode_param(
@@ -1066,7 +1081,13 @@ pub(super) mod tests {
                 "testmempoolaccept",
                 String::from(r#"[["00"]]"#),
                 -22,
-                "TX decode failed: 00 Make sure the tx has at least one input.",
+                "TX decode failed at index 0. Make sure the tx has at least one input.",
+            ),
+            (
+                "testmempoolaccept",
+                format!(r#"[["{valid}","deadbeef"]]"#),
+                -22,
+                "TX decode failed at index 1. Make sure the tx has at least one input.",
             ),
             (
                 "getmempoolentry",
@@ -1295,7 +1316,17 @@ pub(super) mod tests {
     #[test]
     fn send_keeps_both_limits_and_names_the_reason_of_a_refusal() {
         let rpc = Rpc::new();
-        let costly = hex(&spend(&[coin(0)], vec![output(COIN_VALUE / 2)]));
+        let costly_tx = spend(&[coin(0)], vec![output(COIN_VALUE / 2)]);
+        let costly_vsize = costly_tx.weight().div_ceil(4);
+        let costly_rate = super::rate_value(crate::mempool::sat_per_kvb(
+            crate::transaction::Amount::from_satoshis(COIN_VALUE / 2).unwrap(),
+            costly_vsize,
+        ))
+        .to_json();
+        let costly_message = format!(
+            "Fee rate {costly_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.10000000 BTC/kvB)"
+        );
+        let costly = hex(&costly_tx);
         let burned = crate::transaction::TxOut {
             value: 700,
             script_pubkey: vec![0x6a],
@@ -1304,18 +1335,17 @@ pub(super) mod tests {
             &[coin(1)],
             vec![output(COIN_VALUE - 10_000), burned],
         ));
-        let free = hex(&spend(&[coin(2)], vec![output(COIN_VALUE)]));
+        let free_tx = spend(&[coin(2)], vec![output(COIN_VALUE)]);
+        let free_min = crate::policy::min_relay_fee(free_tx.weight().div_ceil(4));
+        let free_message = format!("min relay fee not met, 0 < {free_min}");
+        let free = hex(&free_tx);
         let unknown = crate::transaction::OutPoint {
             txid: bitcoin_hashes::sha256d::Hash::from_byte_array([9; 32]),
             vout: 0,
         };
         let orphan = hex(&spend(&[unknown], vec![output(1_000)]));
         for (params, code, message) in [
-            (
-                format!(r#"["{costly}"]"#),
-                -25,
-                "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
-            ),
+            (format!(r#"["{costly}"]"#), -25, costly_message.as_str()),
             (
                 format!(r#"["{burn}"]"#),
                 -25,
@@ -1326,7 +1356,7 @@ pub(super) mod tests {
                 -25,
                 "Unspendable output exceeds maximum configured by user (maxburnamount)",
             ),
-            (format!(r#"["{free}"]"#), -26, "min relay fee not met"),
+            (format!(r#"["{free}"]"#), -26, free_message.as_str()),
             (
                 format!(r#"["{orphan}"]"#),
                 -25,
@@ -1339,12 +1369,26 @@ pub(super) mod tests {
             );
         }
         assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
-        for (raw, reason) in [
-            (&costly, r#""reject-reason":"max-fee-exceeded"}]"#),
-            (&orphan, r#""reject-reason":"missing-inputs"}]"#),
+        for (raw, suffix) in [
+            (
+                &costly,
+                format!(
+                    r#""reject-reason":"max-fee-exceeded","reject-details":"{costly_message}"}}]"#
+                ),
+            ),
+            (
+                &free,
+                format!(
+                    r#""reject-reason":"min relay fee not met","reject-details":"{free_message}"}}]"#
+                ),
+            ),
+            (
+                &orphan,
+                String::from(r#""reject-reason":"missing-inputs"}]"#),
+            ),
         ] {
             let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
-            assert!(tests.ends_with(reason), "{tests}");
+            assert!(tests.ends_with(&suffix), "{tests}");
         }
         rpc.result("sendrawtransaction", &format!(r#"["{costly}",0]"#));
         rpc.result("sendrawtransaction", &format!(r#"["{burn}",0,0.000007]"#));
@@ -1382,5 +1426,136 @@ pub(super) mod tests {
         assert_eq!(test(&[&parent, &child(0), &other]), (1, 1, 0, 3));
         assert_eq!(test(&[&child(1_000), &parent]), (0, 0, 2, 2));
         assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+    }
+
+    #[test]
+    fn a_refusal_has_the_reason_and_the_details_of_core() {
+        use crate::mempool_accept::{Reject, RejectDetail};
+        const SCRIPT_ERROR: &str =
+            "Script evaluated without error but finished with a false/empty top stack element";
+        let rpc = Rpc::new();
+        let initial = spend(&[coin(0)], vec![output(COIN_VALUE - 2_000)]);
+        rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&initial)));
+
+        let bumped = spend(&[coin(0)], vec![output(COIN_VALUE - 2_001)]);
+        let relay_fee = crate::policy::min_relay_fee(bumped.weight().div_ceil(4));
+        let details = format!("insufficient fee, 2001 < 2000 + {relay_fee}");
+        let bumped = hex(&bumped);
+        assert_eq!(
+            rpc.error("sendrawtransaction", &format!(r#"["{bumped}"]"#)),
+            error(-26, &details)
+        );
+        let tests = rpc.result("testmempoolaccept", &format!(r#"[["{bumped}"]]"#));
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"insufficient fee","reject-details":"{details}"}}]"#
+        );
+        assert!(tests.ends_with(&refused), "{tests}");
+
+        let policy_script = format!("mempool-script-verify-flag-failed ({SCRIPT_ERROR})");
+        let consensus_script = format!("block-script-verify-flag-failed ({SCRIPT_ERROR})");
+        for (reject, reason, details) in [
+            (
+                Reject::Detailed(RejectDetail::BelowMempoolMinFee {
+                    fee: crate::transaction::Amount::from_satoshis(100).unwrap(),
+                    fee_sats_min: 250,
+                }),
+                "mempool min fee not met",
+                "mempool min fee not met, 100 < 250",
+            ),
+            (
+                Reject::PolicyScript(crate::script::ScriptError::EvalFalse),
+                policy_script.as_str(),
+                policy_script.as_str(),
+            ),
+            (
+                Reject::ConsensusScript(crate::script::ScriptError::EvalFalse),
+                consensus_script.as_str(),
+                consensus_script.as_str(),
+            ),
+        ] {
+            let wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
+            let fields = super::test_json(Err(reject), wtxid, 10_000_000);
+            assert_eq!(
+                crate::json::Value::Object(fields).to_json(),
+                format!(
+                    r#"{{"allowed":false,"reject-reason":"{reason}","reject-details":"{details}"}}"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn mempool_errors_format_with_display() {
+        use crate::cluster_linearize::Error as ClusterError;
+        use crate::mempool::Error as MempoolError;
+        use crate::txgraph::Error as GraphError;
+
+        let cases = [
+            (
+                MempoolError::Known,
+                "Mempool error: transaction already in mempool",
+            ),
+            (
+                MempoolError::Conflict,
+                "Mempool error: transaction conflicts with mempool entry",
+            ),
+            (
+                MempoolError::ParentRemoved,
+                "Mempool error: transaction parent removed from mempool",
+            ),
+            (
+                MempoolError::Unknown,
+                "Mempool error: unknown transaction in mempool",
+            ),
+            (
+                MempoolError::Oversized,
+                "Mempool error: mempool cluster oversized",
+            ),
+            (
+                MempoolError::Graph(GraphError::Oversized),
+                "Mempool error: mempool graph: transaction graph cluster oversized",
+            ),
+            (
+                MempoolError::Graph(GraphError::UnknownTransaction),
+                "Mempool error: mempool graph: unknown transaction in graph",
+            ),
+            (
+                MempoolError::Graph(GraphError::NoStaging),
+                "Mempool error: mempool graph: no active graph staging level",
+            ),
+            (
+                MempoolError::Graph(GraphError::StagingExists),
+                "Mempool error: mempool graph: graph staging level already active",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::Full)),
+                "Mempool error: mempool graph: cluster error: cluster is full",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::FeeOutOfRange)),
+                "Mempool error: mempool graph: cluster error: cluster fee out of range",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::SizeOutOfRange)),
+                "Mempool error: mempool graph: cluster error: cluster size out of range",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::UnknownPosition)),
+                "Mempool error: mempool graph: cluster error: unknown cluster position",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::Cycle)),
+                "Mempool error: mempool graph: cluster error: dependency cycle in cluster",
+            ),
+            (
+                MempoolError::Graph(GraphError::Cluster(ClusterError::NotLinearization)),
+                "Mempool error: mempool graph: cluster error: invalid cluster linearization",
+            ),
+        ];
+        for (error, expected) in cases {
+            let rpc_error = super::mempool_error(&error);
+            assert_eq!(rpc_error.code, super::super::RPC_INTERNAL_ERROR);
+            assert_eq!(rpc_error.message, expected);
+        }
     }
 }
