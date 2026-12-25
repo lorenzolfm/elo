@@ -52,6 +52,14 @@ impl IndexName {
         }
     }
 
+    fn tip_flush(self) -> Option<TipFlush> {
+        match self {
+            Self::BlockFilter => Some(IndexFlush::run::<BlockFilterBackend>),
+            Self::Txpos => Some(IndexFlush::run::<TxposBackend>),
+            Self::Txid | Self::Electrum => None,
+        }
+    }
+
     pub(crate) const fn slot(self) -> usize {
         match self {
             IndexName::BlockFilter => 0,
@@ -1354,6 +1362,9 @@ pub(crate) type TxposConsumer = LaggingConsumer<TxposBackend>;
 pub(crate) type TxidConsumer = LaggingConsumer<TxidBackend>;
 pub(crate) type ElectrumConsumer = LaggingConsumer<ElectrumBackend>;
 
+type TipFlush =
+    fn(IndexFlush, &crate::chain::SharedHeaderStore) -> Result<(), crate::storage::StorageError>;
+
 #[derive(Clone, Copy)]
 enum IndexFlush {
     Explicit,
@@ -1568,7 +1579,7 @@ pub(crate) fn prepare_shared_batch_on_inner(
             let guard = crate::chain::lock_header_store(&store);
             consumers.iter().any(|consumer| {
                 let name = consumer.name;
-                name != IndexName::Txid && !name.buffer_is_empty(&guard)
+                name.tip_flush().is_some() && !name.buffer_is_empty(&guard)
             })
         };
         return Ok(pending.then_some(PlannedBatch(PlannedBatchKind::Flush { store, reorg_epoch })));
@@ -2402,11 +2413,8 @@ fn flush_at_tip(
     reorg_epoch: u64,
     name: IndexName,
 ) -> Result<(), IndexError> {
-    let flush = IndexFlush::AtTip { reorg_epoch };
-    match name {
-        IndexName::BlockFilter => flush.run::<BlockFilterBackend>(store)?,
-        IndexName::Txpos => flush.run::<TxposBackend>(store)?,
-        IndexName::Txid | IndexName::Electrum => {}
+    if let Some(flush) = name.tip_flush() {
+        flush(IndexFlush::AtTip { reorg_epoch }, store)?;
     }
     Ok(())
 }
@@ -4508,6 +4516,46 @@ mod tests {
             super::step_consumer(&chain, &mut current, 1),
             Ok(super::StepOutcome::Advanced { height: 1 })
         );
+    }
+
+    #[test]
+    fn tip_with_only_deferred_buffers_plans_no_batch() {
+        let network = crate::chainparams::Network::Regtest;
+        let (mut chain, _) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let blocks = mine_chain_blocks(network.genesis(), 1, 3, 1);
+        connect_blocks_on_chain(&mut chain, 1, &blocks);
+        let config = super::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+            electrumindex: true,
+        };
+        let (mut consumers, _) = chain
+            .with_store(|store| super::open_consumers_with_heights(store, config))
+            .unwrap();
+        let plan = |consumers: &[Box<dyn super::IndexConsumer>]| {
+            let states: Vec<super::ConsumerState> = consumers
+                .iter()
+                .map(|consumer| super::ConsumerState::from_consumer(consumer.as_ref()))
+                .collect();
+            chain
+                .with_inner(|inner| super::prepare_shared_batch_on_inner(inner, &states, 64))
+                .unwrap()
+        };
+
+        let planned = plan(&consumers).expect("empty indexes must plan a batch");
+        let commits = super::execute_planned_batch(
+            &mut consumers,
+            planned,
+            super::default_index_worker_count(),
+        )
+        .unwrap();
+        assert_eq!(commits.len(), super::IndexName::COUNT);
+        assert!(commits.iter().all(|progress| progress.height == 3));
+        let store = chain.shared_store().unwrap();
+        let buffers_empty = super::IndexName::ALL
+            .map(|name| name.buffer_is_empty(&crate::chain::lock_header_store(&store)));
+        assert_eq!(buffers_empty, [true, true, false, false]);
+        assert!(plan(&consumers).is_none());
     }
 
     #[test]
