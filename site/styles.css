@@ -39,11 +39,11 @@ body {
 
 a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 2px; }
 a:hover { text-decoration-thickness: 4px; }
-:focus-visible { outline: 4px solid currentColor; outline-offset: 4px; }
+:focus-visible { outline: 4px solid var(--ink, currentColor); outline-offset: 4px; }
 
-[data-field="orange"] { background: var(--orange); color: var(--black); }
-[data-field="white"] { background: var(--white); color: var(--black); }
-[data-field="blue"] { background: var(--blue); color: var(--white); }
+[data-field="orange"] { --ink: var(--black); background: var(--orange); color: var(--ink); }
+[data-field="white"] { --ink: var(--black); background: var(--white); color: var(--ink); }
+[data-field="blue"] { --ink: var(--white); background: var(--blue); color: var(--ink); }
 
 h1, h2, h3, .count, dt, .tip {
   font-family: Archivo, "Arial Black", Arial, sans-serif;
@@ -136,7 +136,6 @@ pre {
 }
 code { font: inherit; font-family: var(--mono); }
 .log { background: var(--black); color: var(--white); padding: 16px 18px; width: fit-content; max-width: 100%; }
-[data-field="white"] .log:focus-visible, [data-field="orange"] .log:focus-visible { outline-color: var(--black); }
 
 .crates { font: 600 clamp(20px, 2.3vw, 42px) / 1.25 var(--mono); font-stretch: 87%; letter-spacing: -0.04em; }
 .crates code { display: block; }
@@ -145,7 +144,6 @@ code { font: inherit; font-family: var(--mono); }
 .inside { max-width: 1100px; display: grid; gap: clamp(36px, 5vh, 60px); }
 .command { display: grid; gap: 12px; justify-items: start; }
 .command pre { background: var(--black); color: var(--white); padding: 20px 22px; max-width: 100%; }
-.command pre:focus-visible { outline-color: var(--black); }
 .command button {
   max-width: 100%;
   text-align: center;
@@ -161,7 +159,6 @@ code { font: inherit; font-family: var(--mono); }
   cursor: pointer;
 }
 .command button:hover { background: var(--black); }
-.command button:focus-visible { outline-color: var(--black); }
 .command p { max-width: 34em; }
 
 footer { padding: clamp(40px, 9vh, 110px) var(--edge) clamp(24px, 4vh, 44px); font-weight: 700; }
@@ -286,7 +283,7 @@ dd { margin: 0.9em 0 0; }
 .still #limits, .still #install { background: var(--orange) url(stills/orange.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
 .still #code { background: var(--white) url(stills/white.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
 .still #status { background: var(--blue) url(stills/status.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still footer { background: var(--black); color: var(--orange); }
+.still footer { --ink: var(--orange); background: var(--black); color: var(--ink); }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
   .still .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: none; }
