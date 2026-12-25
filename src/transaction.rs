@@ -1243,6 +1243,7 @@ impl<'a> SpendingInput<'a> {
 pub(crate) struct HashedTransaction {
     transaction: Transaction,
     txid: bitcoin_hashes::sha256d::Hash,
+    wtxid: bitcoin_hashes::sha256d::Hash,
     size_without_witness: usize,
     witness_bytes: usize,
 }
@@ -1339,7 +1340,7 @@ impl Transaction {
         engine.input(&self.version.to_le_bytes());
         self.hash_transfers(&mut engine);
         engine.input(&self.lock_time.to_le_bytes());
-        debug_assert_eq!(
+        assert_eq!(
             engine.n_bytes_hashed(),
             u64::try_from(self.size_without_witness()).expect("transaction size fits in u64")
         );
@@ -1362,7 +1363,7 @@ impl Transaction {
             input.witness.hash_into(&mut engine);
         }
         engine.input(&self.lock_time.to_le_bytes());
-        debug_assert_eq!(
+        assert_eq!(
             engine.n_bytes_hashed(),
             u64::try_from(self.size_with_witness()).expect("transaction size fits in u64")
         );
@@ -1671,29 +1672,32 @@ fn check_outputs_and_sigops(
 impl HashedTransaction {
     pub(crate) fn new(transaction: Transaction) -> HashedTransaction {
         let txid = transaction.txid();
+        let wtxid = transaction.wtxid_if_witness().unwrap_or(txid);
         let size_without_witness = transaction.size_without_witness();
         let witness_bytes = transaction.witness_bytes();
         HashedTransaction {
             transaction,
             txid,
+            wtxid,
             size_without_witness,
             witness_bytes,
         }
     }
 
-    pub(crate) fn from_span(
+    fn from_span(
         transaction: Transaction,
         span: RawTransactionSpan<'_>,
+        txid: bitcoin_hashes::sha256d::Hash,
     ) -> HashedTransaction {
-        let txid = span.txid();
+        let wtxid = span.wtxid_if_witness().unwrap_or(txid);
         let size_without_witness = span.size_without_witness();
         let witness_bytes = span.witness_bytes();
-        debug_assert_eq!(txid, transaction.txid());
         debug_assert_eq!(size_without_witness, transaction.size_without_witness());
         debug_assert_eq!(witness_bytes, transaction.witness_bytes());
         HashedTransaction {
             transaction,
             txid,
+            wtxid,
             size_without_witness,
             witness_bytes,
         }
@@ -1704,7 +1708,7 @@ impl HashedTransaction {
     }
 
     pub(crate) fn wtxid(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.transaction.wtxid_if_witness().unwrap_or(self.txid)
+        self.wtxid
     }
 
     pub(crate) fn size_without_witness(&self) -> usize {
@@ -2037,7 +2041,7 @@ impl Encode for Transaction {
 }
 
 impl Transaction {
-    pub(crate) fn decode_with_span<'a>(
+    fn decode_with_span<'a>(
         input: &mut &'a [u8],
     ) -> Result<(Self, RawTransactionSpan<'a>), crate::serialize::Error> {
         let start = *input;
@@ -2099,6 +2103,13 @@ impl Decode for Transaction {
     }
 }
 
+impl Decode for HashedTransaction {
+    fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        let (transaction, span) = Transaction::decode_with_span(input)?;
+        Ok(Self::from_span(transaction, span, span.txid()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RawTransactionSpan<'a> {
     raw: &'a [u8],
@@ -2128,11 +2139,11 @@ impl<'a> RawTransactionSpan<'a> {
         witness
     }
 
-    pub(crate) fn has_witness(self) -> bool {
+    fn has_witness(self) -> bool {
         self.transfers.is_some()
     }
 
-    pub(crate) fn wtxid_if_witness(self) -> Option<bitcoin_hashes::sha256d::Hash> {
+    fn wtxid_if_witness(self) -> Option<bitcoin_hashes::sha256d::Hash> {
         assert!(self.raw.len() >= Transaction::SIZE_MIN);
         self.has_witness()
             .then(|| bitcoin_hashes::sha256d::Hash::hash(self.raw))
@@ -2313,6 +2324,10 @@ impl SizeMin for TxOut {
 
 impl SizeMin for Transaction {
     const SIZE_MIN: usize = 4 + 1 + 1 + 4;
+}
+
+impl SizeMin for HashedTransaction {
+    const SIZE_MIN: usize = Transaction::SIZE_MIN;
 }
 
 pub(crate) fn write_vector<T: Encode>(out: &mut Vec<u8>, items: &[T]) {
@@ -3796,6 +3811,7 @@ mod tests {
 
         let mut scan_cursor = stream.as_slice();
         let mut decode_cursor = stream.as_slice();
+        let mut hashed_cursor = stream.as_slice();
         for (
             range,
             expected_txid,
@@ -3811,6 +3827,10 @@ mod tests {
                 super::Transaction::decode_with_span(&mut decode_cursor).unwrap();
             assert_eq!(decoded, expected_tx);
             assert_eq!(decoded_span, span);
+            let hashed = super::HashedTransaction::decode(&mut hashed_cursor).unwrap();
+            assert_eq!(hashed, super::HashedTransaction::new(expected_tx));
+            assert_eq!(hashed.txid(), expected_txid);
+            assert_eq!(hashed.wtxid(), expected_wtxid);
             assert_eq!(span.raw(), &stream[range]);
             assert_eq!(span.txid(), expected_txid);
             assert_eq!(span.has_witness(), expected_has_witness);
@@ -3827,6 +3847,7 @@ mod tests {
         }
         assert!(scan_cursor.is_empty());
         assert!(decode_cursor.is_empty());
+        assert!(hashed_cursor.is_empty());
     }
 
     #[test]
@@ -3858,6 +3879,11 @@ mod tests {
             let span_decode_err =
                 super::Transaction::decode_with_span(&mut span_decode_cursor).unwrap_err();
             assert_eq!(span_decode_err, decode_err);
+            let mut hashed_cursor = bytes.as_slice();
+            assert_eq!(
+                super::HashedTransaction::decode(&mut hashed_cursor),
+                Err(decode_err)
+            );
             let mut scan_cursor = bytes.as_slice();
             let scan_err = super::scan_raw(&mut scan_cursor).unwrap_err();
             assert_eq!(scan_err, decode_err);

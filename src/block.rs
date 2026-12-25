@@ -89,6 +89,19 @@ pub(crate) struct Transactions {
     pub(crate) rest: Vec<crate::transaction::Transaction>,
 }
 
+fn read_transactions<T: Decode + crate::transaction::SizeMin>(
+    input: &mut &[u8],
+) -> Result<Option<(T, Vec<T>)>, crate::serialize::Error> {
+    let count = crate::serialize::read_compact_size(input)?;
+    let Some(rest_count) = count.checked_sub(1) else {
+        return Ok(None);
+    };
+    let first = crate::transaction::read_item(input)?;
+    let rest = crate::transaction::read_items(input, rest_count)?;
+    assert_eq!(rest.len(), rest_count);
+    Ok(Some((first, rest)))
+}
+
 fn block_base_size_from_sizes(count: usize, sizes: impl Iterator<Item = usize>) -> usize {
     let transactions_size: usize = sizes.sum();
     let size = BLOCK_HEADER_SIZE + crate::serialize::compact_size_length(count) + transactions_size;
@@ -132,14 +145,6 @@ impl Transactions {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct DecodedTransactions<'a> {
-    first: crate::transaction::Transaction,
-    first_span: crate::transaction::RawTransactionSpan<'a>,
-    rest: Vec<crate::transaction::Transaction>,
-    rest_spans: Vec<crate::transaction::RawTransactionSpan<'a>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct HashedTransactions {
     first: crate::transaction::HashedTransaction,
     rest: Vec<crate::transaction::HashedTransaction>,
@@ -156,28 +161,6 @@ impl HashedTransactions {
                 .map(crate::transaction::HashedTransaction::new)
                 .collect(),
         }
-    }
-
-    fn from_decoded<'a>(
-        transactions: DecodedTransactions<'a>,
-    ) -> (
-        HashedTransactions,
-        Vec<crate::transaction::RawTransactionSpan<'a>>,
-    ) {
-        assert_eq!(transactions.rest.len(), transactions.rest_spans.len());
-        let first = crate::transaction::HashedTransaction::from_span(
-            transactions.first,
-            transactions.first_span,
-        );
-        let rest = transactions
-            .rest
-            .into_iter()
-            .zip(&transactions.rest_spans)
-            .map(|(transaction, &span)| {
-                crate::transaction::HashedTransaction::from_span(transaction, span)
-            })
-            .collect();
-        (HashedTransactions { first, rest }, transactions.rest_spans)
     }
 
     fn len(&self) -> usize {
@@ -275,31 +258,8 @@ impl MatchedHeader {
         input: &mut &'a [u8],
     ) -> Result<DownloadedBlock<'a>, crate::serialize::Error> {
         let start = *input;
-        let count = crate::serialize::read_compact_size(input)?;
-        let transactions = match count.checked_sub(1) {
-            None => None,
-            Some(rest_count) => {
-                let (first, first_span) = crate::transaction::Transaction::decode_with_span(input)?;
-                let capacity = rest_count.min(
-                    input.len()
-                        / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
-                );
-                let mut rest = Vec::with_capacity(capacity);
-                let mut rest_spans = Vec::with_capacity(capacity);
-                for _ in 0..rest_count {
-                    let (transaction, span) =
-                        crate::transaction::Transaction::decode_with_span(input)?;
-                    rest.push(transaction);
-                    rest_spans.push(span);
-                }
-                Some(DecodedTransactions {
-                    first,
-                    first_span,
-                    rest,
-                    rest_spans,
-                })
-            }
-        };
+        let transactions =
+            read_transactions(input)?.map(|(first, rest)| HashedTransactions { first, rest });
         let consumed = start.len() - input.len();
         Ok(DownloadedBlock {
             position: self.position,
@@ -314,28 +274,17 @@ impl MatchedHeader {
 pub(crate) struct DownloadedBlock<'a> {
     position: crate::chain::BlockPosition,
     header: BlockHeader,
-    transactions: Option<DecodedTransactions<'a>>,
+    transactions: Option<HashedTransactions>,
     body: &'a [u8],
 }
 
 impl DownloadedBlock<'_> {
     pub(crate) fn check(self) -> Result<CheckedBlock, CheckError> {
-        let (transactions, rest_spans) = match self.transactions {
-            None => (None, None),
-            Some(decoded) => {
-                let (hashed, spans) = HashedTransactions::from_decoded(decoded);
-                (Some(hashed), Some(spans))
-            }
-        };
-        let (checked, raw_len) = Unmutated::check_mutation_with_spans(
-            self.header,
-            transactions,
-            rest_spans.as_deref(),
-            self.position.position(),
-        )
-        .map_err(CheckError::Mutated)?
-        .check_consensus()
-        .map_err(CheckError::Invalid)?;
+        let (checked, raw_len) =
+            Unmutated::check_mutation(self.header, self.transactions, self.position.position())
+                .map_err(CheckError::Mutated)?
+                .check_consensus()
+                .map_err(CheckError::Invalid)?;
         assert_eq!(checked.header().hash(), self.position.hash());
         assert!(checked.header().time > self.position.prev_median_time_past());
         assert_eq!(raw_len, BLOCK_HEADER_SIZE + self.body.len());
@@ -473,11 +422,10 @@ impl PositionedBlock {
             transactions,
         } = self.block;
         let transactions = transactions.map(HashedTransactions::from_transactions);
-        let (checked, _) =
-            Unmutated::check_mutation_with_spans(header, transactions, None, self.position)
-                .map_err(CheckError::Mutated)?
-                .check_consensus()
-                .map_err(CheckError::Invalid)?;
+        let (checked, _) = Unmutated::check_mutation(header, transactions, self.position)
+            .map_err(CheckError::Mutated)?
+            .check_consensus()
+            .map_err(CheckError::Invalid)?;
         Ok(checked)
     }
 }
@@ -624,15 +572,8 @@ impl Block {
         header: BlockHeader,
         input: &mut &[u8],
     ) -> Result<Self, crate::serialize::Error> {
-        let count = crate::serialize::read_compact_size(input)?;
-        let transactions = match count.checked_sub(1) {
-            None => None,
-            Some(rest_count) => {
-                let first = crate::transaction::read_item(input)?;
-                let rest = crate::transaction::read_items(input, rest_count)?;
-                Some(Transactions { first, rest })
-            }
-        };
+        let transactions =
+            read_transactions(input)?.map(|(first, rest)| Transactions { first, rest });
         Ok(Self {
             header,
             transactions,
@@ -747,10 +688,9 @@ impl Block {
 }
 
 impl Unmutated {
-    fn check_mutation_with_spans(
+    fn check_mutation(
         header: BlockHeader,
         transactions: Option<HashedTransactions>,
-        rest_spans: Option<&[crate::transaction::RawTransactionSpan<'_>]>,
         position: crate::chain::Position,
     ) -> Result<Unmutated, MutationError> {
         assert_eq!(header.hash(), position.hash());
@@ -773,16 +713,12 @@ impl Unmutated {
         }
 
         let Some(transactions) = transactions else {
-            assert!(rest_spans.is_none());
             return Ok(Unmutated {
                 position,
                 header,
                 transactions: None,
             });
         };
-        if let Some(spans) = rest_spans {
-            assert_eq!(spans.len(), transactions.rest.len());
-        }
         let Some(coinbase_input) = transactions.first.transaction().coinbase_input() else {
             return if transactions
                 .iter()
@@ -808,23 +744,12 @@ impl Unmutated {
                 .witness
                 .reserved_value()
                 .ok_or(MutationError::WitnessReservedValue)?;
-            let witness_root = match rest_spans {
-                Some(spans) => witness_merkle_root(transactions.rest.iter().zip(spans).map(
-                    |(transaction, span)| {
-                        let wtxid = span
-                            .wtxid_if_witness()
-                            .unwrap_or_else(|| transaction.txid());
-                        debug_assert_eq!(wtxid, transaction.wtxid());
-                        wtxid
-                    },
-                )),
-                None => witness_merkle_root(
-                    transactions
-                        .rest
-                        .iter()
-                        .map(crate::transaction::HashedTransaction::wtxid),
-                ),
-            };
+            let witness_root = witness_merkle_root(
+                transactions
+                    .rest
+                    .iter()
+                    .map(crate::transaction::HashedTransaction::wtxid),
+            );
             let committed =
                 bitcoin_hashes::sha256d::Hash::hash([witness_root, reserved_value].as_flattened());
             return if committed.as_byte_array() == commitment {
@@ -1195,10 +1120,14 @@ pub(crate) mod fuzz {
                 |script| output_scripts.push(script),
             );
             let decoded = crate::transaction::Transaction::decode(&mut input);
+            let mut hashed_input = start;
+            let hashed = crate::transaction::HashedTransaction::decode(&mut hashed_input);
             let (span, transaction) = match (scanned, decoded) {
                 (Ok(span), Ok(transaction)) => (span, transaction),
                 (scanned, decoded) => {
-                    assert_eq!(scanned.err(), decoded.err());
+                    let error = decoded.err();
+                    assert_eq!(scanned.err(), error);
+                    assert_eq!(hashed.err(), error);
                     return;
                 }
             };
@@ -1223,6 +1152,11 @@ pub(crate) mod fuzz {
                     .iter()
                     .map(|output| output.script_pubkey.as_slice())
                     .eq(output_scripts)
+            );
+            assert_eq!(hashed_input, input);
+            assert_eq!(
+                hashed,
+                Ok(crate::transaction::HashedTransaction::new(transaction))
             );
         }
     }
