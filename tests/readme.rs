@@ -375,10 +375,14 @@ fn check_linux_notices(readme: &str, reference: &str, lib_rs: &str) -> Result<()
     Ok(())
 }
 
-fn check_fuzz_schedule_parity(readme: &str, ci_toml: &str) -> Result<(), String> {
+fn check_fuzz_schedule_parity(
+    readme: &str,
+    ci_toml: &str,
+    garimpo_toml: &str,
+) -> Result<(), String> {
     for image in ["elo-fuzz-image", "elo-mutants-image"] {
-        check_image_builds_only_on_main(ci_toml, image).map_err(|error| {
-            format!("README.md says that pushes to main build '{image}', but {error}")
+        check_image_builds_each_night(ci_toml, garimpo_toml, image).map_err(|error| {
+            format!("README.md says that Garimpo builds '{image}' each night, but {error}")
         })?;
     }
     let (_, bullet) = readme
@@ -388,17 +392,20 @@ fn check_fuzz_schedule_parity(readme: &str, ci_toml: &str) -> Result<(), String>
     let bullet = bullet.split("\n- ").next().unwrap_or("");
     let bullet: Vec<&str> = bullet.split_ascii_whitespace().collect();
     let bullet = bullet.join(" ");
+    let pull_requests = "A pull request that changes how an image is built also builds it.";
     for claim in [
-        "Every push to `main` builds `elo-fuzz-image` and `elo-mutants-image`.",
+        "Each night, Garimpo builds `elo-fuzz-image` and `elo-mutants-image` before the runs that use them.",
+        pull_requests,
         "The fuzz image build runs the `elo-fuzz` gate, which replays the committed corpora",
     ] {
         if !bullet.contains(claim) {
             return Err(format!("README.md fuzzing bullet is missing '{claim}'"));
         }
     }
-    if mentions_pull_request_checks(&bullet) {
+    let other_claims = bullet.replacen(pull_requests, "", 1);
+    if mentions_pull_request_checks(&other_claims) || other_claims.contains("push") {
         return Err(
-            "README.md says that pull requests run the fuzz corpora, but only pushes to main do"
+            "README.md says that every pull request or push runs the fuzz corpora, but only the nightly build and changes to it do"
                 .to_owned(),
         );
     }
@@ -1236,16 +1243,26 @@ fn linux_notice_checks_detect_drift() {
 fn readme_fuzz_schedule_matches_ci() {
     let readme = manifest_file("README.md");
     let ci_toml = manifest_file("ci.toml");
-    check_fuzz_schedule_parity(&readme, &ci_toml).unwrap();
+    let garimpo_toml = manifest_file("garimpo.toml");
+    check_fuzz_schedule_parity(&readme, &ci_toml, &garimpo_toml).unwrap();
 }
 
 #[test]
 fn fuzz_schedule_checks_detect_drift() {
     let readme = manifest_file("README.md");
     let ci_toml = manifest_file("ci.toml");
+    let garimpo_toml = manifest_file("garimpo.toml");
     for (from, to) in [
-        ("Every push to `main` builds", "Every PR builds"),
-        ("and\n  `elo-mutants-image`.", "."),
+        ("Each night, Garimpo builds", "Every push to `main` builds"),
+        ("and `elo-mutants-image`", ""),
+        (
+            "A pull request that changes",
+            "A pull request that never changes",
+        ),
+        (
+            "The nightly runs use",
+            "Every push to `main` replays them too. The nightly runs use",
+        ),
         (
             "The nightly runs use",
             "Every PR replays them too. The nightly runs use",
@@ -1264,31 +1281,43 @@ fn fuzz_schedule_checks_detect_drift() {
         ),
     ] {
         let stale = mutated(&readme, from, to);
-        let error = check_fuzz_schedule_parity(&stale, &ci_toml).unwrap_err();
+        let error = check_fuzz_schedule_parity(&stale, &ci_toml, &garimpo_toml).unwrap_err();
         assert!(error.contains("README.md"), "{to}: {error}");
     }
 
-    let fuzz = "fuzz runs use this image.\"\nwhen.event = [\"push\"]";
-    let fuzz_on_main = format!("{fuzz}\nwhen.branch = [\"main\"]");
-    let mutants = "mutation runs use this image.\"\nwhen.event = [\"push\"]";
-    let with_pull_requests = |step: &str| mutated(step, "\"push\"", "\"push\", \"pull_request\"");
     let fuzz_step = "[[steps]]\nname = \"elo-fuzz-image\"";
+    let fuzz = format!("{fuzz_step}\nneeds = [\"elo-test\"]\nwhen.event = [\"pull_request\"");
+    let mutants = "[[steps]]\nname = \"elo-mutants-image\"\nwhen.event = [\"pull_request\"";
     let pull_request_gate = "[[steps]]\nname = \"fuzz\"\nwhen.event = [\"pull_request\"]\ncommand = [\"nix\", \"build\", \".#elo-fuzz\"]\n";
     for (from, to) in [
-        (fuzz, with_pull_requests(fuzz)),
-        (mutants, with_pull_requests(mutants)),
-        (&fuzz_on_main, fuzz.to_owned()),
+        (fuzz.as_str(), format!("{fuzz}, \"push\"")),
+        (mutants, format!("{mutants}, \"push\"")),
+        (mutants, mutants.replace("\"pull_request\"", "\"push\"")),
         (
-            &fuzz_on_main,
-            format!("{fuzz_on_main}\nwhen.paths = [\"src/**\"]"),
+            "when.paths = [",
+            "when.branch = [\"main\"]\nwhen.paths = [".to_owned(),
         ),
+        ("  \"flake.nix\",\n", String::new()),
         (".#elo-fuzz-image", ".#elo-image".to_owned()),
         (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
     ] {
         let stale = mutated(&ci_toml, from, &to);
-        let error = check_fuzz_schedule_parity(&readme, &stale).unwrap_err();
+        let error = check_fuzz_schedule_parity(&readme, &stale, &garimpo_toml).unwrap_err();
         assert!(
             error.contains("README.md") && error.contains("ci.toml"),
+            "{to}: {error}"
+        );
+    }
+
+    for (from, to) in [
+        ("[[triggers.schedules]]", "[[triggers.disabled]]"),
+        ("cron = \"0 22 * * *\"", "cron = \"0 22 * * 1\""),
+        ("cron = \"0 22 * * *\"", "cron = \"0 * * * *\""),
+    ] {
+        let stale = mutated(&garimpo_toml, from, to);
+        let error = check_fuzz_schedule_parity(&readme, &ci_toml, &stale).unwrap_err();
+        assert!(
+            error.contains("README.md") && error.contains("garimpo.toml"),
             "{to}: {error}"
         );
     }

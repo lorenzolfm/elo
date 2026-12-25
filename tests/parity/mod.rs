@@ -142,7 +142,39 @@ fn pull_request_jobs(ci_toml: &str) -> std::collections::BTreeSet<&str> {
     jobs
 }
 
-pub(super) fn check_image_builds_only_on_main(ci_toml: &str, image: &str) -> Result<(), String> {
+const IMAGE_BUILD_PATHS: [&str; 8] = [
+    ".cargo/**",
+    "Cargo.lock",
+    "Cargo.toml",
+    "build.rs",
+    "ci.toml",
+    "flake.lock",
+    "flake.nix",
+    "rust-toolchain.toml",
+];
+
+fn has_daily_schedule(garimpo_toml: &str) -> bool {
+    garimpo_toml
+        .split("[[triggers.schedules]]")
+        .skip(1)
+        .filter_map(|schedule| schedule.split("\n[").next())
+        .flat_map(str::lines)
+        .filter_map(|line| line.strip_prefix("cron = \"")?.strip_suffix("\""))
+        .any(|cron| {
+            let fields: Vec<&str> = cron.split(' ').collect();
+            matches!(fields[..], [minute, hour, "*", "*", "*"]
+                if minute.parse::<u8>().is_ok() && hour.parse::<u8>().is_ok())
+        })
+}
+
+pub(super) fn check_image_builds_each_night(
+    ci_toml: &str,
+    garimpo_toml: &str,
+    image: &str,
+) -> Result<(), String> {
+    if !has_daily_schedule(garimpo_toml) {
+        return Err("garimpo.toml does not run ci.toml once a day".to_owned());
+    }
     let gate = image.strip_suffix("-image").expect("an image output");
     let jobs = pull_request_jobs(ci_toml);
     for output in [gate, image] {
@@ -163,10 +195,22 @@ pub(super) fn check_image_builds_only_on_main(ci_toml: &str, image: &str) -> Res
             .map(str::trim)
             .filter(|line| line.starts_with("when"))
             .collect();
-        if conditions != ["when.event = [\"push\"]", "when.branch = [\"main\"]"] {
+        if conditions
+            != [
+                "when.event = [\"pull_request\", \"schedule\", \"workflow_dispatch\"]",
+                "when.paths = [",
+            ]
+        {
             return Err(format!(
-                "a ci.toml step with '{gate}' must run on each push to main only, not on {conditions:?}"
+                "a ci.toml step with '{gate}' must run on a schedule, by hand and on pull requests that change some paths, not on {conditions:?}"
             ));
+        }
+        for path in IMAGE_BUILD_PATHS {
+            if !step.contains(&format!("\n  \"{path}\",\n")) {
+                return Err(format!(
+                    "a ci.toml step with '{gate}' does not run on a pull request that changes '{path}'"
+                ));
+            }
         }
         image_steps += usize::from(step.contains(&installable));
     }

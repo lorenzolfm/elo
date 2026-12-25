@@ -825,6 +825,8 @@ For verbose = true:
     },
     ...
   ],
+  \"relayfee\": n,                 (numeric) Minimum relay fee rate for transactions in BTC/kvB
+  \"incrementalfee\": n,           (numeric) Minimum fee rate increment for mempool limiting or replacement in BTC/kvB
   \"localaddresses\": [            (json array) List of local addresses
     ...
   ],
@@ -1869,50 +1871,22 @@ impl Server {
         stop: &std::cell::Cell<bool>,
         item_bytes_max: Option<usize>,
     ) -> BatchReply {
-        let (version, id) = match request.reply {
-            ReplyMode::V2Notification => {
-                match self
-                    .dispatch(&request.method, request.params, stop, ReplyTarget::Omit)
+        match dispatch_reply(
+            request.reply,
+            ReplyFraming::Batch,
+            item_bytes_max,
+            async |target| {
+                self.dispatch(&request.method, request.params, stop, target)
                     .await
-                {
-                    Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
-                        return BatchReply::Omitted;
-                    }
-                    Ok(DispatchReply::Encoded(_)) => {
-                        unreachable!("notification never encodes a reply");
-                    }
-                    Err(DispatchError::ResponseTooLarge) => {
-                        unreachable!("notification has no byte limit");
-                    }
-                }
-            }
-            ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
-            ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
-        };
-        let Some(item_bytes_max) = item_bytes_max else {
-            return BatchReply::TooLarge;
-        };
-        let Ok(id_json) = crate::json::Encoded::from_value(&id, item_bytes_max) else {
-            return BatchReply::TooLarge;
-        };
-        let envelope = ReplyEnvelope::batch(version, id_json);
-        let target = ReplyTarget::Encode {
-            envelope: envelope.clone(),
-            bytes_max: item_bytes_max,
-        };
-        match self
-            .dispatch(&request.method, request.params, stop, target)
-            .await
-        {
-            Ok(DispatchReply::Encoded(encoded)) => BatchReply::Encoded(encoded),
-            Ok(DispatchReply::Omitted) => {
-                unreachable!("batch reply cannot be omitted");
-            }
-            Err(DispatchError::Rpc(error)) => match envelope.encode_error(error, item_bytes_max) {
-                Ok(encoded) => BatchReply::Encoded(encoded),
-                Err(ResponseTooLarge) => BatchReply::TooLarge,
             },
-            Err(DispatchError::ResponseTooLarge) => BatchReply::TooLarge,
+        )
+        .await
+        {
+            ReplyOutcome::Omitted => BatchReply::Omitted,
+            ReplyOutcome::Result(encoded) | ReplyOutcome::Error { encoded, .. } => {
+                BatchReply::Encoded(encoded)
+            }
+            ReplyOutcome::TooLarge => BatchReply::TooLarge,
         }
     }
 
@@ -2070,7 +2044,6 @@ impl Server {
             }
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
-            RpcMethod::GetTxOutSetInfo => self.get_tx_out_set_info(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
@@ -2108,7 +2081,7 @@ impl Server {
                 require_no_params(params)?;
                 self.uptime()
             }
-            RpcMethod::Wait(_) => {
+            RpcMethod::Wait(_) | RpcMethod::GetTxOutSetInfo => {
                 return Err(RpcError::new(
                     RPC_INVALID_REQUEST,
                     format!("{} is not available in a batch", method.help().name),
@@ -2762,6 +2735,14 @@ impl Server {
             (
                 String::from("networks"),
                 crate::json::Value::Array(networks),
+            ),
+            (
+                String::from("relayfee"),
+                mempool::rate_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+            ),
+            (
+                String::from("incrementalfee"),
+                mempool::rate_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB),
             ),
             (
                 String::from("localaddresses"),
@@ -4138,7 +4119,7 @@ fn join_batch_parts(parts: Vec<crate::json::Encoded>, total_bytes: usize) -> Str
     body
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum ReplyFraming {
     Singleton,
     Batch,
@@ -4154,22 +4135,12 @@ struct ReplyEnvelope {
 }
 
 impl ReplyEnvelope {
-    fn singleton(version: JsonRpcVersion, id_json: crate::json::Encoded) -> Self {
+    fn new(version: JsonRpcVersion, framing: ReplyFraming, id_json: crate::json::Encoded) -> Self {
         let id_json = std::sync::Arc::<str>::from(id_json.into_string());
         assert!(!id_json.is_empty());
         Self {
             version,
-            framing: ReplyFraming::Singleton,
-            id_json,
-        }
-    }
-
-    fn batch(version: JsonRpcVersion, id_json: crate::json::Encoded) -> Self {
-        let id_json = std::sync::Arc::<str>::from(id_json.into_string());
-        assert!(!id_json.is_empty());
-        Self {
-            version,
-            framing: ReplyFraming::Batch,
+            framing,
             id_json,
         }
     }
@@ -4256,25 +4227,6 @@ impl ReplyEnvelope {
         crate::json::Encoded::value_reply(self.error_frame(), &error_obj, bytes_max)
             .map_err(|_| ResponseTooLarge)
     }
-
-    fn singleton_error_response(&self, error: RpcError) -> crate::http::Response {
-        assert_eq!(self.framing, ReplyFraming::Singleton);
-        let code = error.code;
-        let body = self
-            .encode_error(error, usize::MAX)
-            .expect("unlimited singleton error reply")
-            .into_string();
-        match self.version {
-            JsonRpcVersion::V2 => crate::http::Response::Ok {
-                content_type: CONTENT_TYPE_JSON,
-                body,
-            },
-            JsonRpcVersion::V1 => crate::http::Response::JsonError {
-                status: legacy_error_status(code),
-                body,
-            },
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -4328,14 +4280,27 @@ fn encode_reply(
     }
 }
 
-async fn reply_singleton(
+enum ReplyOutcome {
+    Omitted,
+    Result(crate::json::Encoded),
+    Error {
+        version: JsonRpcVersion,
+        code: i64,
+        encoded: crate::json::Encoded,
+    },
+    TooLarge,
+}
+
+async fn dispatch_reply(
     reply: ReplyMode,
+    framing: ReplyFraming,
+    bytes_max: Option<usize>,
     run: impl AsyncFnOnce(ReplyTarget) -> Result<DispatchReply, DispatchError>,
-) -> crate::http::Response {
+) -> ReplyOutcome {
     let (version, id) = match reply {
         ReplyMode::V2Notification => match run(ReplyTarget::Omit).await {
             Ok(DispatchReply::Omitted) | Err(DispatchError::Rpc(_)) => {
-                return crate::http::Response::NoContent;
+                return ReplyOutcome::Omitted;
             }
             Ok(DispatchReply::Encoded(_)) => {
                 unreachable!("notification never encodes a reply");
@@ -4347,23 +4312,61 @@ async fn reply_singleton(
         ReplyMode::V2 { id } => (JsonRpcVersion::V2, id),
         ReplyMode::V1 { id } => (JsonRpcVersion::V1, id),
     };
-    let id_json =
-        crate::json::Encoded::from_value(&id, usize::MAX).expect("unlimited singleton id");
-    let envelope = ReplyEnvelope::singleton(version, id_json);
+    let Some(bytes_max) = bytes_max else {
+        return ReplyOutcome::TooLarge;
+    };
+    let Ok(id_json) = crate::json::Encoded::from_value(&id, bytes_max) else {
+        return ReplyOutcome::TooLarge;
+    };
+    let envelope = ReplyEnvelope::new(version, framing, id_json);
     let target = ReplyTarget::Encode {
         envelope: envelope.clone(),
-        bytes_max: usize::MAX,
+        bytes_max,
     };
     match run(target).await {
-        Ok(DispatchReply::Encoded(encoded)) => crate::http::Response::Ok {
+        Ok(DispatchReply::Encoded(encoded)) => ReplyOutcome::Result(encoded),
+        Ok(DispatchReply::Omitted) => {
+            unreachable!("encoded reply cannot be omitted");
+        }
+        Err(DispatchError::Rpc(error)) => {
+            let code = error.code;
+            match envelope.encode_error(error, bytes_max) {
+                Ok(encoded) => ReplyOutcome::Error {
+                    version,
+                    code,
+                    encoded,
+                },
+                Err(ResponseTooLarge) => ReplyOutcome::TooLarge,
+            }
+        }
+        Err(DispatchError::ResponseTooLarge) => ReplyOutcome::TooLarge,
+    }
+}
+
+async fn reply_singleton(
+    reply: ReplyMode,
+    run: impl AsyncFnOnce(ReplyTarget) -> Result<DispatchReply, DispatchError>,
+) -> crate::http::Response {
+    match dispatch_reply(reply, ReplyFraming::Singleton, Some(usize::MAX), run).await {
+        ReplyOutcome::Omitted => crate::http::Response::NoContent,
+        ReplyOutcome::Result(encoded)
+        | ReplyOutcome::Error {
+            version: JsonRpcVersion::V2,
+            encoded,
+            ..
+        } => crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
             body: encoded.into_string(),
         },
-        Ok(DispatchReply::Omitted) => {
-            unreachable!("singleton reply cannot be omitted");
-        }
-        Err(DispatchError::Rpc(error)) => envelope.singleton_error_response(error),
-        Err(DispatchError::ResponseTooLarge) => {
+        ReplyOutcome::Error {
+            version: JsonRpcVersion::V1,
+            code,
+            encoded,
+        } => crate::http::Response::JsonError {
+            status: legacy_error_status(code),
+            body: encoded.into_string(),
+        },
+        ReplyOutcome::TooLarge => {
             unreachable!("singleton response has no byte limit");
         }
     }
@@ -7114,6 +7117,8 @@ mod tests {
         assert_eq!(field(net_obj, "connections").as_i64(), Some(0));
         assert_eq!(field(net_obj, "connections_in").as_i64(), Some(0));
         assert_eq!(field(net_obj, "connections_out").as_i64(), Some(0));
+        assert_eq!(field(net_obj, "relayfee").to_json(), "0.00000100");
+        assert_eq!(field(net_obj, "incrementalfee").to_json(), "0.00000100");
         assert_eq!(
             field(net_obj, "localaddresses"),
             &crate::json::Value::Array(Vec::new())
@@ -11202,6 +11207,26 @@ mod tests {
                     r#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"Method not found"},"id":9}"#,
                     "]\n"
                 )
+            );
+            assert_eq!(
+                server
+                    .handle_batch_with_limit(parse_array(&max_limit_req), max_limit_body.len())
+                    .await,
+                crate::http::Response::Ok {
+                    content_type: super::CONTENT_TYPE_JSON,
+                    body: max_limit_body.clone(),
+                }
+            );
+            assert_eq!(
+                server
+                    .handle_batch_with_limit(parse_array(&max_limit_req), max_limit_body.len() - 1)
+                    .await,
+                crate::http::Response::JsonError {
+                    status: crate::http::ErrorStatus::BadRequest,
+                    body: String::from(
+                        "{\"result\":null,\"error\":{\"code\":-32600,\"message\":\"Batch response too large\"},\"id\":null}\n"
+                    ),
+                }
             );
         });
     }

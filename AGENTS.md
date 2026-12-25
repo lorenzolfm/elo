@@ -17,7 +17,7 @@ The worker that deploys has its own Nix store and cleans it. The step has 90 min
 
 On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new PR package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
 
-Garimpo also fails the evaluation of each pull request when a job that runs on a push to `main` is not in `needs`. Give a step that must not hold back the deploy, such as the fuzz and mutants images, a reason in its `deploy_gate_exempt`.
+Garimpo also fails the evaluation of each pull request when a job that runs on a push to `main` is not in `needs`. Give a step that must not hold back the deploy a reason in its `deploy_gate_exempt`. The steps for the fuzz and mutants images do not run on a push, so they need none.
 
 Do not add `when.paths` to the step. garimpo cancels a pending run when a newer push comes and compares that push only with the previous tip, so a site-only push could hide a code change that was never deployed. `ci/deploy.sh` compares with the commit that homelab pins instead, and leaves the nodes alone when only the site changed.
 
@@ -55,7 +55,7 @@ actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
 shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images on pushes to main, independently of deploy. Building the fuzz image runs the full elo-fuzz gate.
+Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images each night and by hand (`batch-images` in `garimpo.toml`), and in pull requests that change a file in the step's `when.paths` in `ci.toml`. When an image starts to use another file to build, add it there. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.
 
 ```sh
 nix flake check

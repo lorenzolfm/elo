@@ -1360,11 +1360,27 @@ pub(crate) mod fuzz {
         }
     }
 
-    fn make_key_pair(seed: u8) -> crate::bip324::KeyPair {
-        let mut sk_bytes = [seed; crate::bip324::KEY_LEN];
-        sk_bytes[0] = (seed & 0x7f) | 1;
-        let sk = secp256k1::SecretKey::from_secret_bytes(sk_bytes).expect("valid scalar");
-        crate::bip324::KeyPair::new(sk, [seed.wrapping_add(17); crate::bip324::KEY_LEN])
+    struct Keys {
+        secret_key: secp256k1::SecretKey,
+        pubkey: [u8; crate::bip324::ELLSWIFT_PUBKEY_LEN],
+    }
+
+    impl Keys {
+        fn new(seed: u8) -> Keys {
+            let mut sk_bytes = [seed; crate::bip324::KEY_LEN];
+            sk_bytes[0] = (seed & 0x7f) | 1;
+            let secret_key =
+                secp256k1::SecretKey::from_secret_bytes(sk_bytes).expect("valid scalar");
+            let entropy = [seed.wrapping_add(17); crate::bip324::KEY_LEN];
+            Keys {
+                secret_key,
+                pubkey: crate::bip324::KeyPair::new(secret_key, entropy).pubkey(),
+            }
+        }
+
+        fn pair(&self) -> crate::bip324::KeyPair {
+            crate::bip324::KeyPair::from_parts(self.secret_key, self.pubkey)
+        }
     }
 
     fn read_session(
@@ -1492,10 +1508,10 @@ pub(crate) mod fuzz {
             .iter()
             .map(|b| std::num::NonZeroUsize::MIN.saturating_add(usize::from(*b)));
 
-        let init_kp = make_key_pair(init_seed);
+        let init_keys = Keys::new(init_seed);
         let whole_raw = read_session(
             NETWORK,
-            make_key_pair(init_seed),
+            init_keys.pair(),
             vec![0xaa; 5],
             rest,
             std::iter::empty(),
@@ -1503,7 +1519,7 @@ pub(crate) mod fuzz {
         assert_eq!(
             read_session(
                 NETWORK,
-                make_key_pair(init_seed),
+                init_keys.pair(),
                 vec![0xaa; 5],
                 rest,
                 std::iter::repeat(std::num::NonZeroUsize::MIN),
@@ -1513,7 +1529,7 @@ pub(crate) mod fuzz {
         assert_eq!(
             read_session(
                 NETWORK,
-                make_key_pair(init_seed),
+                init_keys.pair(),
                 vec![0xaa; 5],
                 rest,
                 read_sizes.clone(),
@@ -1521,11 +1537,12 @@ pub(crate) mod fuzz {
             whole_raw
         );
 
-        let resp_kp = make_key_pair(resp_seed.wrapping_add(1));
-        let init_pub = init_kp.pubkey();
-        let resp_pub = resp_kp.pubkey();
-        let mut resp_cipher =
-            resp_kp.derive_cipher(&init_pub, NETWORK, crate::bip324::Role::Responder);
+        let resp_keys = Keys::new(resp_seed.wrapping_add(1));
+        let mut resp_cipher = resp_keys.pair().derive_cipher(
+            &init_keys.pubkey,
+            NETWORK,
+            crate::bip324::Role::Responder,
+        );
 
         let garb_len = usize::from(flags & 0x3f);
         let mut resp_garbage: Vec<u8> = rest.iter().copied().take(garb_len).collect();
@@ -1537,7 +1554,7 @@ pub(crate) mod fuzz {
             resp_garbage.clear();
         }
         let mut wire = Vec::new();
-        wire.extend_from_slice(&resp_pub);
+        wire.extend_from_slice(&resp_keys.pubkey);
         wire.extend_from_slice(&resp_garbage);
         wire.extend_from_slice(term);
 
@@ -1626,7 +1643,7 @@ pub(crate) mod fuzz {
 
         let valid = read_session(
             NETWORK,
-            make_key_pair(init_seed),
+            init_keys.pair(),
             vec![0xbb; 3],
             &wire,
             read_sizes.clone(),
@@ -1638,7 +1655,7 @@ pub(crate) mod fuzz {
         assert_eq!(
             read_session(
                 NETWORK,
-                make_key_pair(init_seed),
+                init_keys.pair(),
                 vec![0xbb; 3],
                 &wire,
                 std::iter::empty()
@@ -1668,6 +1685,587 @@ pub(crate) mod fuzz {
             ),
             whole_app
         );
+
+        written_session_check(rest, flags, sizes, &init_keys, &resp_keys);
+        written_packets_check(rest, init_seed, sizes);
+        if crate::serialize::fuzz::is_sampled(data, PAYLOAD_LIMIT_ONE_IN) {
+            payload_limit_check(init_seed, usize::from(resp_seed));
+        }
+    }
+
+    const PAYLOAD_LIMIT_ONE_IN: u32 = 256;
+
+    const NETWORKS: [crate::chainparams::Network; 4] = [
+        crate::chainparams::Network::Mainnet,
+        crate::chainparams::Network::Testnet4,
+        crate::chainparams::Network::Signet,
+        crate::chainparams::Network::Regtest,
+    ];
+
+    const WRITTEN_GARBAGE_LENGTHS_COUNT: usize = super::GARBAGE_LEN_MAX + 65;
+
+    const WRITTEN_PACKETS_COUNT_MAX: usize = 8;
+
+    const LENGTH_LEN: usize = crate::bip324::LENGTH_LEN;
+
+    const LENGTH_BITS: usize = 24;
+
+    struct Packet {
+        contents: Vec<u8>,
+        message: Option<(crate::protocol::MessageType, Vec<u8>)>,
+        is_decoy: bool,
+    }
+
+    impl Packet {
+        fn wire_length(&self) -> usize {
+            self.contents.len() + crate::bip324::PACKET_EXPANSION
+        }
+
+        fn write(&self, send: &mut crate::bip324::Bip324SendCipher, aad: &[u8]) -> Vec<u8> {
+            let kind = if self.is_decoy {
+                crate::bip324::PacketKind::Decoy
+            } else {
+                crate::bip324::PacketKind::Genuine
+            };
+            let mut wire = vec![0; self.wire_length()];
+            assert_eq!(send.encrypt(&self.contents, aad, kind, &mut wire), Ok(()));
+            wire
+        }
+
+        fn expected(&self) -> Option<super::Message> {
+            let (msg_type, payload) = self.message.as_ref()?;
+            Some(super::Message {
+                msg_type: *msg_type,
+                payload: payload.clone(),
+                payload_offset: 0,
+                wire_length: self.wire_length(),
+            })
+        }
+    }
+
+    fn change_length(wire: &mut [u8], length: usize, changed: usize) {
+        let mask = (length ^ changed).to_le_bytes();
+        for (byte, mask) in wire[..LENGTH_LEN].iter_mut().zip(mask) {
+            *byte ^= mask;
+        }
+    }
+
+    fn end_after_changed_length(changed: usize, after_length_count: usize) -> V2End {
+        if changed > super::V2_CONTENTS_LEN_MAX {
+            let length = u32::try_from(changed).expect("a changed length has 24 bits");
+            return V2End::Refused {
+                error: super::Error::PacketTooLarge(length),
+                unread_count: after_length_count,
+            };
+        }
+        match after_length_count.checked_sub(changed + super::V2_CIPHERTEXT_OVERHEAD) {
+            Some(unread_count) => V2End::Refused {
+                error: super::Error::DecryptionFailed,
+                unread_count,
+            },
+            None => V2End::BytesEnded,
+        }
+    }
+
+    fn find_terminator(garbage: &[u8], sent_terminator: &[u8], terminator: &[u8]) -> Option<usize> {
+        [garbage, sent_terminator]
+            .concat()
+            .windows(terminator.len())
+            .position(|window| window == terminator)
+    }
+
+    fn written_garbage(script: &[u8], terminator: &[u8], length: usize, has_head: bool) -> Vec<u8> {
+        let mut garbage: Vec<u8> = [0]
+            .iter()
+            .chain(script)
+            .copied()
+            .cycle()
+            .take(length)
+            .collect();
+        if has_head {
+            let head_count = (terminator.len() - 1).min(length);
+            garbage[length - head_count..].copy_from_slice(&terminator[..head_count]);
+        }
+        if find_terminator(&garbage, terminator, terminator) != Some(length) {
+            garbage.clear();
+        }
+        garbage
+    }
+
+    fn written_session_check(
+        script: &[u8],
+        selector: u8,
+        sizes: &[u8],
+        init_keys: &Keys,
+        resp_keys: &Keys,
+    ) {
+        let mut cursor = script;
+        let fault = take_byte(&mut cursor) % 8;
+        let fault_byte = take_byte(&mut cursor);
+        let garbage_length = usize::from(u16::from_le_bytes([
+            take_byte(&mut cursor),
+            take_byte(&mut cursor),
+        ])) % WRITTEN_GARBAGE_LENGTHS_COUNT;
+        let network = NETWORKS[usize::from(selector) % NETWORKS.len()];
+        let decoys_count = usize::from(selector >> 2) % 4;
+
+        let (mut send, mut recv) = resp_keys
+            .pair()
+            .derive_cipher(&init_keys.pubkey, network, crate::bip324::Role::Responder)
+            .split();
+        let terminator = *send.send_garbage_terminator();
+        let garbage = written_garbage(cursor, &terminator, garbage_length, selector & 0x10 != 0);
+
+        let mut packets: Vec<Packet> = (0..decoys_count)
+            .map(|length| Packet {
+                contents: vec![fault_byte; length],
+                message: None,
+                is_decoy: true,
+            })
+            .collect();
+        packets.push(Packet {
+            contents: cursor[..cursor.len().min(usize::from(fault_byte))].to_vec(),
+            message: None,
+            is_decoy: false,
+        });
+        let handshake_packets_count = packets.len();
+        packets.push(Packet {
+            contents: super::encode_v2_contents(
+                crate::protocol::PING,
+                &[fault_byte; 8],
+                super::V2PacketLimit::Standard,
+            ),
+            message: Some((crate::protocol::PING, vec![fault_byte; 8])),
+            is_decoy: false,
+        });
+
+        let mut aad = garbage.clone();
+        let is_other_aad = fault == 0 && !aad.is_empty();
+        if is_other_aad {
+            let position = usize::from(fault_byte) % aad.len();
+            aad[position] ^= 1 << (fault_byte >> 5);
+        }
+        let mut frames = Vec::with_capacity(packets.len());
+        for packet in &packets {
+            frames.push(packet.write(&mut send, &aad));
+            aad.clear();
+        }
+        let frames_count: usize = frames.iter().map(Vec::len).sum();
+        let after_first_count = frames_count - frames[0].len();
+        let handshake_frames_count: usize =
+            frames[..handshake_packets_count].iter().map(Vec::len).sum();
+
+        let mut sent_terminator = terminator;
+        let mut planted = None;
+        match fault {
+            0 if is_other_aad => {
+                planted = Some(V2End::Refused {
+                    error: super::Error::DecryptionFailed,
+                    unread_count: after_first_count,
+                });
+            }
+            1 => {
+                let mut changed = terminator;
+                changed[usize::from(fault_byte) % terminator.len()] ^= 1 << (fault_byte >> 5);
+                if find_terminator(&garbage, &changed, &terminator).is_none() {
+                    sent_terminator = changed;
+                }
+            }
+            2 => {
+                let length = packets[0].contents.len();
+                let changed = length ^ (1 << (usize::from(fault_byte) % LENGTH_BITS));
+                change_length(&mut frames[0], length, changed);
+                planted = Some(end_after_changed_length(changed, frames_count - LENGTH_LEN));
+            }
+            3 => {
+                let ciphertext = &mut frames[0][LENGTH_LEN..];
+                let position = usize::from(fault_byte) % ciphertext.len();
+                ciphertext[position] ^= 1 << (fault_byte >> 5);
+                planted = Some(V2End::Refused {
+                    error: super::Error::DecryptionFailed,
+                    unread_count: after_first_count,
+                });
+            }
+            _ => {}
+        }
+
+        let mut stream = resp_keys.pubkey.to_vec();
+        stream.extend_from_slice(&garbage);
+        stream.extend_from_slice(&sent_terminator);
+        let packets_start = stream.len();
+        stream.extend(frames.concat());
+        let whole_count = stream.len();
+        if fault == 4 {
+            stream.truncate(whole_count.saturating_sub(usize::from(fault_byte)));
+        }
+
+        let is_found = garbage.len() <= super::GARBAGE_LEN_MAX && sent_terminator == terminator;
+        let is_ready =
+            is_found && planted.is_none() && stream.len() >= packets_start + handshake_frames_count;
+        let end = if is_found {
+            planted.unwrap_or(V2End::BytesEnded)
+        } else {
+            let scanned_count = crate::bip324::ELLSWIFT_PUBKEY_LEN + super::V2_GARBAGE_BUFFER_MAX;
+            match stream.len().checked_sub(scanned_count) {
+                Some(unread_count) => V2End::Refused {
+                    error: super::Error::MissingGarbageTerminator,
+                    unread_count,
+                },
+                None => V2End::BytesEnded,
+            }
+        };
+        let messages = if is_ready && stream.len() == whole_count {
+            packets.iter().filter_map(Packet::expected).collect()
+        } else {
+            Vec::new()
+        };
+
+        let our_garbage = vec![fault_byte; garbage_length.min(super::GARBAGE_LEN_MAX)];
+        reconnect_check(network, init_keys, &our_garbage, &stream);
+        let read_sizes = sizes
+            .iter()
+            .map(|size_byte| std::num::NonZeroUsize::MIN.saturating_add(usize::from(*size_byte)));
+        let read = read_session(
+            network,
+            init_keys.pair(),
+            our_garbage.clone(),
+            &stream,
+            read_sizes,
+        );
+        assert_eq!(read.end, end);
+        assert_eq!(read.ready, is_ready);
+        assert_eq!(read.messages, messages);
+        assert_eq!(
+            read.reply.is_some(),
+            stream.len() >= crate::bip324::ELLSWIFT_PUBKEY_LEN
+        );
+        if let Some(reply) = &read.reply {
+            let (our_terminator, version) = reply.split_at(crate::bip324::GARBAGE_TERMINATOR_LEN);
+            assert_eq!(our_terminator, recv.recv_garbage_terminator());
+            let (length, ciphertext) = version
+                .split_first_chunk()
+                .expect("a version packet holds a length");
+            assert_eq!(recv.decrypt_length(length), 0);
+            assert_eq!(
+                recv.decrypt(ciphertext, &our_garbage, &mut []),
+                Ok(crate::bip324::PacketKind::Genuine)
+            );
+        }
+    }
+
+    fn reconnect_check(
+        network: crate::chainparams::Network,
+        init_keys: &Keys,
+        garbage: &[u8],
+        stream: &[u8],
+    ) {
+        let (handshake, initial) =
+            super::V2Handshake::start(network, init_keys.pair(), garbage.to_vec());
+        assert_eq!(initial, [&init_keys.pubkey, garbage].concat());
+        assert!(handshake.should_reconnect_v1(initial.len()));
+        assert!(!handshake.should_reconnect_v1(super::MESSAGE_HEADER_SIZE - 1));
+        let Some(mut first) = stream.get(..1) else {
+            return;
+        };
+        let Ok(super::V2HandshakeStep::NeedMore(handshake)) = handshake.feed(&mut first) else {
+            panic!("one byte does not hold a public key");
+        };
+        assert!(!handshake.should_reconnect_v1(initial.len()));
+    }
+
+    fn written_packets(cursor: &mut &[u8]) -> Vec<Packet> {
+        let mut packets = Vec::new();
+        while !cursor.is_empty() && packets.len() < WRITTEN_PACKETS_COUNT_MAX {
+            let form = take_byte(cursor);
+            let id = take_byte(cursor);
+            let length = usize::from(take_byte(cursor)).min(cursor.len());
+            let (payload, rest) = cursor.split_at(length);
+            *cursor = rest;
+            let known = crate::protocol::MESSAGE_TYPES;
+            let (msg_type, _) = known[usize::from(id) % known.len()];
+            let (contents, msg_type) = match form % 4 {
+                0 => (payload.to_vec(), None),
+                1 => {
+                    let short = usize::from(id.max(1));
+                    let msg_type = super::V2_SHORT_IDS
+                        .get(short - 1)
+                        .copied()
+                        .unwrap_or(crate::protocol::MessageType::EMPTY);
+                    ([&[id.max(1)], payload].concat(), Some(msg_type))
+                }
+                2 => {
+                    let contents = [&[0], msg_type.as_bytes().as_slice(), payload].concat();
+                    (contents, Some(msg_type))
+                }
+                _ => {
+                    let limit = super::V2PacketLimit::Standard;
+                    let contents = super::encode_v2_contents(msg_type, payload, limit);
+                    (contents, Some(msg_type))
+                }
+            };
+            packets.push(Packet {
+                contents,
+                message: msg_type.map(|msg_type| (msg_type, payload.to_vec())),
+                is_decoy: msg_type.is_none(),
+            });
+        }
+        packets
+    }
+
+    fn refused_contents(fault: u8, fault_byte: u8) -> Option<(Vec<u8>, super::Error)> {
+        let position = usize::from(fault_byte) % crate::protocol::MESSAGE_TYPE_SIZE;
+        match fault {
+            0 => Some((Vec::new(), super::Error::MalformedV2Message)),
+            1 => Some((vec![0; 1 + position], super::Error::MalformedV2Message)),
+            2 => {
+                let mut raw_type = *crate::protocol::PING.as_bytes();
+                raw_type[position] = fault_byte | 0x80;
+                Some((
+                    [&[0], raw_type.as_slice()].concat(),
+                    super::Error::InvalidMessageType(raw_type),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn written_packets_check(script: &[u8], seed: u8, sizes: &[u8]) {
+        let mut cursor = script;
+        let fault = take_byte(&mut cursor) % 8;
+        let fault_index = usize::from(take_byte(&mut cursor));
+        let fault_byte = take_byte(&mut cursor);
+        let buffered_count = usize::from(take_byte(&mut cursor));
+        let mut packets = written_packets(&mut cursor);
+        if packets.is_empty() {
+            return;
+        }
+        let changed_index = fault_index % packets.len();
+        let mut planted = None;
+        if let Some((contents, error)) = refused_contents(fault, fault_byte) {
+            packets[changed_index] = Packet {
+                contents,
+                message: None,
+                is_decoy: false,
+            };
+            planted = Some(error);
+        }
+
+        let network = NETWORKS[usize::from(seed) % NETWORKS.len()];
+        let transport = |role| {
+            super::V2Transport::new(crate::bip324::Bip324Cipher::from_shared_secret(
+                &[seed; crate::bip324::KEY_LEN],
+                network,
+                role,
+            ))
+        };
+        let mut theirs = transport(crate::bip324::Role::Responder);
+        let mut frames: Vec<Vec<u8>> = packets
+            .iter()
+            .map(|packet| packet.write(&mut theirs.send, &[]))
+            .collect();
+        let after_count: usize = frames[changed_index + 1..].iter().map(Vec::len).sum();
+        let changed = &mut frames[changed_index];
+        let mut end = planted.map(|error| V2End::Refused {
+            error,
+            unread_count: after_count,
+        });
+        match fault {
+            3 | 4 => {
+                let length = packets[changed_index].contents.len();
+                let changed_length = if fault == 3 {
+                    length ^ (1 << (usize::from(fault_byte) % LENGTH_BITS))
+                } else {
+                    super::V2_CONTENTS_LEN_MAX + usize::from(fault_byte % 3)
+                };
+                change_length(changed, length, changed_length);
+                end = Some(end_after_changed_length(
+                    changed_length,
+                    changed.len() - LENGTH_LEN + after_count,
+                ));
+            }
+            5 => {
+                let ciphertext = &mut changed[LENGTH_LEN..];
+                let position = usize::from(fault_byte) % ciphertext.len();
+                ciphertext[position] ^= 1 << (fault_byte >> 5);
+                end = Some(V2End::Refused {
+                    error: super::Error::DecryptionFailed,
+                    unread_count: after_count,
+                });
+            }
+            _ => {}
+        }
+        let mut stream = frames.concat();
+        if fault == 6 {
+            stream.truncate(stream.len().saturating_sub(usize::from(fault_byte)));
+        }
+
+        let mut packets_end = 0;
+        let mut read_packets_count = 0;
+        let limit = if end.is_some() {
+            changed_index
+        } else {
+            frames.len()
+        };
+        for frame in &frames[..limit] {
+            if packets_end + frame.len() > stream.len() {
+                break;
+            }
+            packets_end += frame.len();
+            read_packets_count += 1;
+        }
+        let messages: Vec<super::Message> = packets[..read_packets_count]
+            .iter()
+            .filter_map(Packet::expected)
+            .collect();
+        let end = end.unwrap_or(V2End::BytesEnded);
+        if let V2End::Refused { error, .. } = &end {
+            assert!(!error.to_string().is_empty());
+        }
+        let expected = (messages, end);
+        let read_sizes = sizes
+            .iter()
+            .map(|size_byte| std::num::NonZeroUsize::MIN.saturating_add(usize::from(*size_byte)));
+        let ours = transport(crate::bip324::Role::Initiator);
+        assert_eq!(read_app(ours, &stream, read_sizes.clone()), expected);
+
+        let ours = transport(crate::bip324::Role::Initiator);
+        let mut framing = super::PeerFraming::v2(Box::new(ours));
+        assert_eq!(framing.session_id(), Some(*theirs.session_id()));
+        let is_closed = polled_check(
+            &mut framing,
+            &stream,
+            buffered_count,
+            fault_byte,
+            sizes,
+            &expected,
+        );
+        assert_eq!(is_closed, packets_end == stream.len());
+
+        let mut replies = Vec::new();
+        let mut reply_messages = Vec::new();
+        for message in &expected.0 {
+            let frame = framing.encode(message.msg_type(), message.payload());
+            reply_messages.push(super::Message {
+                msg_type: message.msg_type(),
+                payload: message.payload().to_vec(),
+                payload_offset: 0,
+                wire_length: frame.len(),
+            });
+            replies.extend(frame);
+        }
+        assert_eq!(
+            read_app(theirs, &replies, read_sizes),
+            (reply_messages, V2End::BytesEnded)
+        );
+    }
+
+    fn polled_check(
+        framing: &mut super::PeerFraming,
+        stream: &[u8],
+        buffered_count: usize,
+        selector: u8,
+        sizes: &[u8],
+        expected: &(Vec<super::Message>, V2End),
+    ) -> bool {
+        let (buffered, unread) = stream.split_at(buffered_count.min(stream.len()));
+        v2_transport(framing).push_unread(buffered);
+        let max_steps = 1 + usize::from(selector % 4);
+        let mut chunks = crate::net::fuzz::Chunks::new(unread, sizes);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut messages = Vec::new();
+        let error = loop {
+            match framing.poll_read_message(&mut chunks, &mut cx, max_steps) {
+                std::task::Poll::Pending => {
+                    if let Some(length) = v2_transport(framing).pending_wire_length() {
+                        assert!(length >= crate::bip324::PACKET_EXPANSION);
+                        assert!(length <= super::WIRE_MESSAGE_LEN_MAX);
+                    }
+                }
+                std::task::Poll::Ready(Ok(message)) => messages.push(message),
+                std::task::Poll::Ready(Err(error)) => break error,
+            }
+        };
+        assert_eq!(messages, expected.0);
+        let transport = v2_transport(framing);
+        let buffered_unread_count = match &transport.unread {
+            super::Unread::Empty => 0,
+            super::Unread::Buffered { bytes, pos } => bytes.len() - pos,
+        };
+        let unread_count = buffered_unread_count + chunks.unread_count();
+        match (error, &expected.1) {
+            (super::ReadError::Closed, V2End::BytesEnded) => {
+                assert_eq!(unread_count, 0);
+                assert!(transport.at_packet_boundary());
+                true
+            }
+            (super::ReadError::Truncated, V2End::BytesEnded) => {
+                assert_eq!(unread_count, 0);
+                false
+            }
+            (super::ReadError::Transport(error), refused @ V2End::Refused { .. }) => {
+                assert_eq!(
+                    V2End::Refused {
+                        error,
+                        unread_count,
+                    },
+                    *refused
+                );
+                false
+            }
+            (polled, end) => panic!("the poll gave {polled:?}, and the read gave {end:?}"),
+        }
+    }
+
+    fn v2_transport(framing: &mut super::PeerFraming) -> &mut super::V2Transport {
+        match framing {
+            super::PeerFraming::V1 { .. } => panic!("the framing is v2"),
+            super::PeerFraming::V2(transport) => transport,
+        }
+    }
+
+    fn payload_limit_check(seed: u8, extra: usize) {
+        let limit = super::PAYLOAD_LENGTH_MAX as usize;
+        let length = limit + extra % (crate::protocol::MESSAGE_TYPE_SIZE + 1);
+        let secret = [seed; crate::bip324::KEY_LEN];
+        let [mut theirs, ours] = [
+            crate::bip324::Role::Responder,
+            crate::bip324::Role::Initiator,
+        ]
+        .map(|role| {
+            super::V2Transport::new(crate::bip324::Bip324Cipher::from_shared_secret(
+                &secret, NETWORK, role,
+            ))
+        });
+        let mut contents = vec![seed; 1 + length];
+        contents[0] = 1;
+        assert!(contents.len() > limit);
+        assert!(
+            theirs
+                .try_encode(super::V2_SHORT_IDS[0], &contents)
+                .is_none()
+        );
+        let packet = Packet {
+            message: Some((super::V2_SHORT_IDS[0], contents[1..].to_vec())),
+            contents,
+            is_decoy: false,
+        };
+        let stream = packet.write(&mut theirs.send, &[]);
+        let expected = if length <= limit {
+            let messages = packet.expected().into_iter().collect();
+            (messages, V2End::BytesEnded)
+        } else {
+            let error = super::Error::TooLarge(u32::try_from(length).expect("a length fits"));
+            (
+                Vec::new(),
+                V2End::Refused {
+                    error,
+                    unread_count: 0,
+                },
+            )
+        };
+        let mut framing = super::PeerFraming::v2(Box::new(ours));
+        let is_closed = polled_check(&mut framing, &stream, extra, seed, &[], &expected);
+        assert_eq!(is_closed, length <= limit);
     }
 }
 
@@ -3071,6 +3669,17 @@ mod tests {
         input.extend_from_slice(cipher.send_garbage_terminator());
         input.extend_from_slice(&[0xaa; 16]);
         super::fuzz::v2_frame(&input);
+    }
+
+    #[test]
+    fn v2_frame_fuzz_seeds_hold_the_invariants() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/v2_frame");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            super::fuzz::v2_frame(&std::fs::read(entry.unwrap().path()).unwrap());
+            seeds += 1;
+        }
+        assert!(seeds >= 16, "{seeds}");
     }
 
     #[test]

@@ -358,7 +358,8 @@ struct UtxoForestCounters {
     compaction_bytes_total: u64,
 }
 
-pub(crate) const DEFAULT_TRACK_SPENT_BITSET: bool = cfg!(any(test, fuzzing));
+#[cfg(any(test, fuzzing))]
+pub(crate) const DEFAULT_TRACK_SPENT_BITSET: bool = true;
 
 #[cfg_attr(any(test, fuzzing), derive(Clone))]
 #[derive(Debug)]
@@ -422,10 +423,12 @@ enum CoinBackend {
     NurseryOnly {
         nursery: crate::utxo_forest::Nursery,
         undo: Vec<BlockUndo>,
+        #[cfg(any(test, fuzzing))]
         spent_bitset: Option<crate::swiftsync::SpentBitset>,
     },
     Forest {
         forest: ForestSlot,
+        #[cfg(any(test, fuzzing))]
         spent_bitset: Option<crate::swiftsync::SpentBitset>,
     },
 }
@@ -442,6 +445,7 @@ pub(crate) struct UtxoSet {
     backend: CoinBackend,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Debug)]
 pub(crate) struct BitsetDisconnect {
     pub(crate) out_range: crate::swiftsync::BlockOutRange,
@@ -449,6 +453,7 @@ pub(crate) struct BitsetDisconnect {
     pub(crate) restored_out_nums: Vec<crate::utxo_forest::OutNum>,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Debug)]
 pub(crate) enum BitsetReorg {
     ResetToGenesis,
@@ -483,6 +488,7 @@ pub(crate) struct TrialCheckpoint {
     next_out_num: u64,
     nursery: crate::utxo_forest::Nursery,
     undo_above_fork: Vec<BlockUndo>,
+    #[cfg(any(test, fuzzing))]
     spent_bitset: Option<crate::swiftsync::SpentBitset>,
 }
 
@@ -490,6 +496,7 @@ pub(crate) struct BatchBlockRollback {
     prev_hash: bitcoin_hashes::sha256d::Hash,
     prev_coins_count: u64,
     prev_next_out_num: u64,
+    #[cfg(any(test, fuzzing))]
     bitset_disconnect: Option<BitsetDisconnect>,
     nursery_undo: crate::utxo_forest::NurseryBlockUndo,
 }
@@ -797,7 +804,7 @@ impl UtxoSet {
     pub(crate) fn new_with_nursery_bytes_and_tracking(
         network: crate::chainparams::Network,
         nursery_bytes_budget: std::num::NonZeroUsize,
-        track_spent_bitset: bool,
+        #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
     ) -> UtxoSet {
         UtxoSet {
             network,
@@ -809,6 +816,7 @@ impl UtxoSet {
             backend: CoinBackend::NurseryOnly {
                 nursery: crate::utxo_forest::Nursery::new(nursery_bytes_budget.get()),
                 undo: Vec::new(),
+                #[cfg(any(test, fuzzing))]
                 spent_bitset: track_spent_bitset.then(crate::swiftsync::SpentBitset::new),
             },
         }
@@ -905,11 +913,12 @@ impl UtxoSet {
         best_block: bitcoin_hashes::sha256d::Hash,
         coins_count: u64,
         next_out_num: u64,
-        spent_bitset: Option<crate::swiftsync::SpentBitset>,
+        #[cfg(any(test, fuzzing))] spent_bitset: Option<crate::swiftsync::SpentBitset>,
         forest: crate::utxo_forest::ExternalCoinForest,
     ) -> UtxoSet {
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         assert!(coins_count <= next_out_num);
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = &spent_bitset {
             assert_eq!(bitset.len(), next_out_num);
             assert_eq!(bitset.unspent_count(), coins_count);
@@ -928,6 +937,7 @@ impl UtxoSet {
             counters: UtxoForestCounters::default(),
             backend: CoinBackend::Forest {
                 forest: ForestSlot::Resident(Box::new(forest)),
+                #[cfg(any(test, fuzzing))]
                 spent_bitset,
             },
         }
@@ -950,6 +960,7 @@ impl UtxoSet {
         self.next_out_num
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn spent_bitset(&self) -> Option<&crate::swiftsync::SpentBitset> {
         let bitset = match &self.backend {
             CoinBackend::NurseryOnly { spent_bitset, .. }
@@ -962,6 +973,7 @@ impl UtxoSet {
         bitset
     }
 
+    #[cfg(any(test, fuzzing))]
     fn spent_bitset_mut(&mut self) -> Option<&mut crate::swiftsync::SpentBitset> {
         match &mut self.backend {
             CoinBackend::NurseryOnly { spent_bitset, .. }
@@ -1115,25 +1127,29 @@ impl UtxoSet {
         best_block: bitcoin_hashes::sha256d::Hash,
         coins_count: u64,
         next_out_num: u64,
-        bitset_reorg: BitsetReorg,
+        #[cfg(any(test, fuzzing))] bitset_reorg: BitsetReorg,
     ) {
         assert!(height < self.height);
         assert!(next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         assert!(coins_count <= next_out_num);
+        if height == 0 {
+            assert_eq!(best_block, self.network.genesis().hash());
+            assert_eq!(coins_count, 0);
+            assert_eq!(next_out_num, 0);
+        }
         let CoinBackend::Forest {
             forest,
+            #[cfg(any(test, fuzzing))]
             spent_bitset,
         } = &mut self.backend
         else {
             panic!("set_tip_after_reorg requires Forest backend");
         };
         assert!(forest.nursery().is_empty());
+        #[cfg(any(test, fuzzing))]
         match bitset_reorg {
             BitsetReorg::ResetToGenesis => {
                 assert_eq!(height, 0);
-                assert_eq!(best_block, self.network.genesis().hash());
-                assert_eq!(coins_count, 0);
-                assert_eq!(next_out_num, 0);
                 if spent_bitset.is_some() {
                     *spent_bitset = Some(crate::swiftsync::SpentBitset::new());
                 }
@@ -1159,6 +1175,7 @@ impl UtxoSet {
         self.best_block = best_block;
         self.coins_count = coins_count;
         self.next_out_num = next_out_num;
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
@@ -1729,7 +1746,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = created_pairs.len() as u64;
         let spent_count = spent.len() as u64;
-        let overwritten_count = overwritten.len() as u64;
         assert!(spent_count <= coins_count_before);
         let next_coins_count = coins_count_before
             .checked_add(created_count)
@@ -1740,6 +1756,7 @@ impl UtxoSet {
             .expect("validated block output range fits in OutNum space");
         assert_eq!(out_range.end_out_num(), next_out_num);
 
+        #[cfg(any(test, fuzzing))]
         let bitset_disconnect = if self.spent_bitset().is_some() {
             let restored_out_nums: Vec<crate::utxo_forest::OutNum> = spent
                 .iter()
@@ -1760,7 +1777,7 @@ impl UtxoSet {
             );
             Some(BitsetDisconnect {
                 out_range,
-                expected_removed_unspent: created_count + overwritten_count,
+                expected_removed_unspent: created_count + overwritten.len() as u64,
                 restored_out_nums,
             })
         } else {
@@ -1803,6 +1820,7 @@ impl UtxoSet {
         assert_eq!(self.height(), height.get());
         assert_eq!(self.best_block(), block_hash);
         assert!(self.coins_count <= self.next_out_num);
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
@@ -1819,6 +1837,7 @@ impl UtxoSet {
                 prev_hash,
                 prev_coins_count: coins_count_before,
                 prev_next_out_num: first_out_num.get(),
+                #[cfg(any(test, fuzzing))]
                 bitset_disconnect,
                 nursery_undo,
             },
@@ -1842,6 +1861,7 @@ impl UtxoSet {
             next_out_num: self.next_out_num,
             nursery: self.nursery().clone(),
             undo_above_fork,
+            #[cfg(any(test, fuzzing))]
             spent_bitset: self.spent_bitset().cloned(),
         }
     }
@@ -1852,27 +1872,36 @@ impl UtxoSet {
             CoinBackend::NurseryOnly {
                 nursery,
                 undo,
+                #[cfg(any(test, fuzzing))]
                 spent_bitset,
             } => {
                 assert_eq!(undo.len(), checkpoint.fork_height);
                 undo.extend(checkpoint.undo_above_fork);
                 assert_eq!(undo.len(), checkpoint.height);
                 *nursery = checkpoint.nursery;
-                *spent_bitset = checkpoint.spent_bitset;
+                #[cfg(any(test, fuzzing))]
+                {
+                    *spent_bitset = checkpoint.spent_bitset;
+                }
             }
             CoinBackend::Forest {
                 forest,
+                #[cfg(any(test, fuzzing))]
                 spent_bitset,
             } => {
                 assert!(checkpoint.undo_above_fork.is_empty());
                 *forest.nursery_mut() = checkpoint.nursery;
-                *spent_bitset = checkpoint.spent_bitset;
+                #[cfg(any(test, fuzzing))]
+                {
+                    *spent_bitset = checkpoint.spent_bitset;
+                }
             }
         }
         self.height = checkpoint.height;
         self.best_block = checkpoint.best_block;
         self.coins_count = checkpoint.coins_count;
         self.next_out_num = checkpoint.next_out_num;
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
@@ -1886,11 +1915,13 @@ impl UtxoSet {
             CoinBackend::NurseryOnly {
                 nursery,
                 undo,
+                #[cfg(any(test, fuzzing))]
                 spent_bitset,
             } => {
                 let popped = undo.pop();
                 assert!(popped.is_some());
                 nursery.disconnect_block(rollback.nursery_undo);
+                #[cfg(any(test, fuzzing))]
                 match (spent_bitset, rollback.bitset_disconnect) {
                     (Some(bitset), Some(disconnect)) => {
                         assert_eq!(
@@ -1909,9 +1940,11 @@ impl UtxoSet {
             }
             CoinBackend::Forest {
                 forest,
+                #[cfg(any(test, fuzzing))]
                 spent_bitset,
             } => {
                 forest.nursery_mut().disconnect_block(rollback.nursery_undo);
+                #[cfg(any(test, fuzzing))]
                 match (spent_bitset, rollback.bitset_disconnect) {
                     (Some(bitset), Some(disconnect)) => {
                         assert_eq!(
@@ -1933,6 +1966,7 @@ impl UtxoSet {
         self.best_block = rollback.prev_hash;
         self.coins_count = rollback.prev_coins_count;
         self.next_out_num = rollback.prev_next_out_num;
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
@@ -1963,7 +1997,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = decoded.created.len() as u64;
         let spent_count = decoded.spent.len() as u64;
-        let overwritten_count = decoded.overwritten.len() as u64;
         let next_coins_count = self
             .coins_count
             .checked_add(spent_count)
@@ -1971,6 +2004,7 @@ impl UtxoSet {
             .expect("coins count invariant during disconnect");
         if let CoinBackend::Forest {
             forest,
+            #[cfg(any(test, fuzzing))]
             spent_bitset,
         } = &mut self.backend
         {
@@ -1979,6 +2013,7 @@ impl UtxoSet {
                 &decoded.spent,
                 &decoded.overwritten,
             );
+            #[cfg(any(test, fuzzing))]
             if let Some(bitset) = spent_bitset {
                 let removed_unspent = bitset.disconnect_block(
                     out_range,
@@ -1988,7 +2023,10 @@ impl UtxoSet {
                         .chain(&decoded.overwritten)
                         .map(|(_, coin)| coin.out_num()),
                 );
-                assert_eq!(removed_unspent, created_count + overwritten_count);
+                assert_eq!(
+                    removed_unspent,
+                    created_count + decoded.overwritten.len() as u64
+                );
             }
         }
         self.height = restored_height_max;
@@ -1996,6 +2034,7 @@ impl UtxoSet {
         self.coins_count = next_coins_count;
         self.next_out_num = first_out_num;
         assert!(self.coins_count <= self.next_out_num);
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
@@ -2025,6 +2064,7 @@ impl UtxoSet {
         let CoinBackend::NurseryOnly {
             nursery,
             undo,
+            #[cfg(any(test, fuzzing))]
             spent_bitset,
         } = &mut self.backend
         else {
@@ -2043,7 +2083,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = block_undo.created.len() as u64;
         let spent_count = block_undo.spent.len() as u64;
-        let overwritten_count = block_undo.overwritten.len() as u64;
         let restored_height_max = height_before - 1;
         for (_, coin) in &block_undo.spent {
             assert!((coin.height().get() as usize) <= restored_height_max);
@@ -2054,6 +2093,7 @@ impl UtxoSet {
             assert!(coin.out_num().get() < first_out_num);
         }
         nursery.disconnect_block(block_undo.nursery_undo);
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = spent_bitset {
             let removed_unspent = bitset.disconnect_block(
                 block_undo.out_range,
@@ -2063,7 +2103,10 @@ impl UtxoSet {
                     .chain(&block_undo.overwritten)
                     .map(|(_, coin)| coin.out_num()),
             );
-            assert_eq!(removed_unspent, created_count + overwritten_count);
+            assert_eq!(
+                removed_unspent,
+                created_count + block_undo.overwritten.len() as u64
+            );
         }
 
         self.height = restored_height_max;
@@ -2075,6 +2118,7 @@ impl UtxoSet {
         self.coins_count = next_coins_count;
 
         assert_eq!(self.height(), height_before - 1);
+        #[cfg(any(test, fuzzing))]
         if let Some(bitset) = self.spent_bitset() {
             assert_eq!(bitset.len(), self.next_out_num);
             assert_eq!(bitset.unspent_count(), self.coins_count);
