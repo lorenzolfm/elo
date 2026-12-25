@@ -1487,7 +1487,9 @@ impl Chain {
         script_hash: [u8; 32],
     ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
         let hash = bitcoin_hashes::sha256::Hash::from_byte_array(script_hash);
-        self.inner.borrow().lookup_script_hash(hash)
+        self.inner
+            .borrow()
+            .lookup_script_hash(hash, crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX)
     }
 
     pub(crate) fn open_with_storage_work_min(
@@ -3217,6 +3219,7 @@ impl ChainInner {
     pub(crate) fn lookup_script_hash(
         &self,
         target_script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
     ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(Vec::new());
@@ -3229,24 +3232,23 @@ impl ChainInner {
             return Ok(Vec::new());
         }
         let prefix = crate::txindex::script_hash_prefix(target_script_hash);
-        let candidates = match store.find_electrum_candidates(prefix) {
-            Ok(candidates) => candidates,
-            Err(crate::storage::ReadBlockError::Io(error)) => {
-                return Err(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::Storage(error),
-                ));
-            }
-            Err(crate::storage::ReadBlockError::Corrupt) => {
-                return Err(crate::index::IndexError::new(
-                    crate::index::IndexErrorKind::CorruptElectrum,
-                ));
-            }
-        };
+        let candidates = store
+            .find_electrum_candidates(prefix, candidates_max)
+            .map_err(|error| {
+                crate::index::IndexError::new(match error {
+                    crate::storage::CandidateLookupError::Io(error) => {
+                        crate::index::IndexErrorKind::Storage(error)
+                    }
+                    crate::storage::CandidateLookupError::Corrupt => {
+                        crate::index::IndexErrorKind::CorruptElectrum
+                    }
+                    crate::storage::CandidateLookupError::TooMany => {
+                        crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max }
+                    }
+                })
+            })?;
         let mut results = Vec::new();
-        let mut block_prevout_hashes: std::collections::HashMap<
-            usize,
-            std::collections::HashMap<crate::transaction::OutPoint, bitcoin_hashes::sha256::Hash>,
-        > = std::collections::HashMap::new();
+        let mut block_prevouts: Option<BlockPrevoutScriptHashes> = None;
         for candidate in candidates {
             let tx_num = candidate.get();
             if tx_num >= txpos_tip.tx_count {
@@ -3300,17 +3302,14 @@ impl ChainInner {
                 })
                 && let Some(height_nz) = std::num::NonZeroUsize::new(height)
             {
-                let prevouts = match block_prevout_hashes.entry(height) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let map = load_block_prevout_script_hashes(store_ref, height_nz)?;
-                        entry.insert(map)
-                    }
+                let prevouts = match block_prevouts.take() {
+                    Some(prevouts) if prevouts.height == height_nz => prevouts,
+                    _ => BlockPrevoutScriptHashes::load(store_ref, height_nz)?,
                 };
-                matched = tx
-                    .inputs()
-                    .iter()
-                    .any(|input| prevouts.get(&input.previous_output) == Some(&target_script_hash));
+                matched = tx.inputs().iter().any(|input| {
+                    prevouts.script_hashes.get(&input.previous_output) == Some(&target_script_hash)
+                });
+                block_prevouts = Some(prevouts);
             }
             if matched {
                 results.push(crate::index::StoredTransaction {
@@ -6191,17 +6190,23 @@ impl TxIndexLookupPlan {
         self.plan
             .find_candidate_positions()
             .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Io(error) => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error))
-                }
-                crate::storage::TxCandidateLookupError::CorruptTxid => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid)
-                }
-                crate::storage::TxCandidateLookupError::CorruptTxpos { tx_num } => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                        tx_num,
-                    })
-                }
+                crate::storage::TxCandidateLookupError::Candidates(
+                    crate::storage::CandidateLookupError::Io(error),
+                )
+                | crate::storage::TxCandidateLookupError::Txpos {
+                    error: crate::storage::ReadBlockError::Io(error),
+                    ..
+                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
+                crate::storage::TxCandidateLookupError::Candidates(
+                    crate::storage::CandidateLookupError::Corrupt
+                    | crate::storage::CandidateLookupError::TooMany,
+                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+                crate::storage::TxCandidateLookupError::Txpos {
+                    tx_num,
+                    error: crate::storage::ReadBlockError::Corrupt,
+                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
+                    tx_num,
+                }),
             })
     }
 }
@@ -6245,84 +6250,94 @@ enum TxBlockBytesSource<F> {
     Stored(F),
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by Electrum server (#402)")
-)]
-fn load_block_prevout_script_hashes(
-    store: &crate::storage::HeaderStore,
+struct BlockPrevoutScriptHashes {
     height: std::num::NonZeroUsize,
-) -> Result<
-    std::collections::HashMap<crate::transaction::OutPoint, bitcoin_hashes::sha256::Hash>,
-    crate::index::IndexError,
-> {
-    let height_usize = height.get();
-    let (_, raw_block, raw_undo) = match store.read_block_and_undo(height) {
-        Ok(pair) => pair,
-        Err(crate::storage::ReadBlockError::Io(error)) => {
+    script_hashes:
+        std::collections::HashMap<crate::transaction::OutPoint, bitcoin_hashes::sha256::Hash>,
+}
+
+impl BlockPrevoutScriptHashes {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by Electrum server (#402)")
+    )]
+    fn load(
+        store: &crate::storage::HeaderStore,
+        height: std::num::NonZeroUsize,
+    ) -> Result<BlockPrevoutScriptHashes, crate::index::IndexError> {
+        let height_usize = height.get();
+        let (_, raw_block, raw_undo) = match store.read_block_and_undo(height) {
+            Ok(pair) => pair,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock {
+                        height: height_usize,
+                    },
+                ));
+            }
+        };
+        let mut slice = raw_block.as_slice();
+        let Ok(block) = <crate::block::Block as crate::serialize::Decode>::decode(&mut slice)
+        else {
             return Err(crate::index::IndexError::new(
-                crate::index::IndexErrorKind::Storage(error),
+                crate::index::IndexErrorKind::CorruptBlock {
+                    height: height_usize,
+                },
             ));
-        }
-        Err(crate::storage::ReadBlockError::Corrupt) => {
+        };
+        if !slice.is_empty() {
             return Err(crate::index::IndexError::new(
                 crate::index::IndexErrorKind::CorruptBlock {
                     height: height_usize,
                 },
             ));
         }
-    };
-    let mut slice = raw_block.as_slice();
-    let Ok(block) = <crate::block::Block as crate::serialize::Decode>::decode(&mut slice) else {
-        return Err(crate::index::IndexError::new(
-            crate::index::IndexErrorKind::CorruptBlock {
+        let block_height =
+            std::num::NonZeroU32::try_from(height).expect("a stored block height fits in u32");
+        let spends =
+            crate::undo::BlockSpends::from_block(block_height, &block).map_err(|error| {
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
+                    height: height_usize,
+                    error,
+                })
+            })?;
+        let undo = crate::undo::decode_undo(&spends, &raw_undo).map_err(|error| {
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
                 height: height_usize,
-            },
-        ));
-    };
-    if !slice.is_empty() {
-        return Err(crate::index::IndexError::new(
-            crate::index::IndexErrorKind::CorruptBlock {
-                height: height_usize,
-            },
-        ));
-    }
-    let block_height =
-        std::num::NonZeroU32::try_from(height).expect("a stored block height fits in u32");
-    let spends = crate::undo::BlockSpends::from_block(block_height, &block).map_err(|error| {
-        crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
-            height: height_usize,
-            error,
-        })
-    })?;
-    let undo = crate::undo::decode_undo(&spends, &raw_undo).map_err(|error| {
-        crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
-            height: height_usize,
-            error,
-        })
-    })?;
-    let transactions = block
-        .transactions
-        .as_ref()
-        .expect("connected block has transactions");
-    let mut map = std::collections::HashMap::with_capacity(undo.spent.len());
-    for (outpoint, coin) in undo.spent {
-        map.insert(
-            outpoint.outpoint(),
-            crate::txindex::script_hash(coin.script_pubkey().as_slice()),
-        );
-    }
-    for tx in transactions.iter() {
-        let txid = tx.txid();
-        for (index, output) in tx.outputs().iter().enumerate() {
-            let vout = u32::try_from(index).expect("transaction output index fits in u32");
-            map.insert(
-                crate::transaction::OutPoint { txid, vout },
-                crate::txindex::script_hash(&output.script_pubkey),
+                error,
+            })
+        })?;
+        let transactions = block
+            .transactions
+            .as_ref()
+            .expect("connected block has transactions");
+        let mut script_hashes = std::collections::HashMap::with_capacity(undo.spent.len());
+        for (outpoint, coin) in undo.spent {
+            script_hashes.insert(
+                outpoint.outpoint(),
+                crate::txindex::script_hash(coin.script_pubkey().as_slice()),
             );
         }
+        for tx in transactions.iter() {
+            let txid = tx.txid();
+            for (index, output) in tx.outputs().iter().enumerate() {
+                let vout = u32::try_from(index).expect("transaction output index fits in u32");
+                script_hashes.insert(
+                    crate::transaction::OutPoint { txid, vout },
+                    crate::txindex::script_hash(&output.script_pubkey),
+                );
+            }
+        }
+        Ok(BlockPrevoutScriptHashes {
+            height,
+            script_hashes,
+        })
     }
-    Ok(map)
 }
 
 fn decode_tx_candidate<R, B>(

@@ -2885,6 +2885,8 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         "txpos_data",
         "txid_meta",
         "txid_grid",
+        "electrum_meta",
+        "electrum_grid",
     ] {
         assert!(
             !datadir.0.join("regtest").join(name).exists(),
@@ -6267,6 +6269,8 @@ fn assert_migrates_without_replay(version: u32) {
             "txpos_data",
             "txid_meta",
             "txid_grid",
+            "electrum_meta",
+            "electrum_grid",
         ] {
             assert!(
                 !regtest_dir.join(name).exists(),

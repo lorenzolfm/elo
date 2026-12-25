@@ -520,7 +520,6 @@ pub(crate) enum TxidCorruptReason {
     IndexBlockOrder,
     FilterChunkLength,
     FilterDecode(crate::utxo_forest::FilterError),
-    TooManyCandidates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -530,6 +529,7 @@ pub(crate) enum TxidError {
     Checkpoint(crate::grid::GridCheckpointError),
     Filter(crate::utxo_forest::FilterError),
     Corrupt(TxidCorruptReason),
+    TooManyCandidates,
     ManifestTooLarge,
 }
 
@@ -1558,7 +1558,7 @@ fn scan_data_block_for_prefix(
         }
         assert_eq!(key.prefix(), prefix);
         if out.len() >= candidates_max {
-            return Err(TxidError::Corrupt(TxidCorruptReason::TooManyCandidates));
+            return Err(TxidError::TooManyCandidates);
         }
         out.push(key.tx_num());
     }
@@ -4752,10 +4752,7 @@ mod tests {
         let err = lsm
             .find_candidates(&storage, script_hash_prefix(hash_a))
             .unwrap_err();
-        assert_eq!(
-            err,
-            TxidError::Corrupt(TxidCorruptReason::TooManyCandidates)
-        );
+        assert_eq!(err, TxidError::TooManyCandidates);
 
         let hits_a = lsm
             .find_candidates_with_limit(

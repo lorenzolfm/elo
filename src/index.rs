@@ -143,6 +143,13 @@ pub(crate) enum IndexErrorKind {
         expect(dead_code, reason = "used by Electrum server (#402)")
     )]
     CorruptElectrum,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by Electrum server (#402)")
+    )]
+    ScriptHistoryTooLong {
+        candidates_max: usize,
+    },
     ChangedDuringRead,
     ReadTaskFailed,
     BatchTaskFailed,
@@ -173,6 +180,7 @@ impl IndexError {
             | IndexErrorKind::AlreadyRunning
             | IndexErrorKind::NoStore
             | IndexErrorKind::Storage(_)
+            | IndexErrorKind::ScriptHistoryTooLong { .. }
             | IndexErrorKind::ChangedDuringRead
             | IndexErrorKind::ReadTaskFailed
             | IndexErrorKind::BatchTaskFailed => false,
@@ -231,6 +239,12 @@ impl std::fmt::Display for IndexError {
                 write!(f, "stored electrum metadata at height {height} is corrupt")
             }
             IndexErrorKind::CorruptElectrum => write!(f, "stored electrum index is corrupt"),
+            IndexErrorKind::ScriptHistoryTooLong { candidates_max } => {
+                write!(
+                    f,
+                    "script history has more than {candidates_max} transactions"
+                )
+            }
             IndexErrorKind::ChangedDuringRead => {
                 write!(f, "index changed during the read, try again")
             }
@@ -1658,9 +1672,7 @@ fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -
 }
 
 struct ElectrumScan {
-    tx_output_ends: Vec<usize>,
-    intra_block_spends: Vec<(usize, usize)>,
-    inter_block_spends: Vec<(usize, crate::transaction::OutPoint)>,
+    spends: ElectrumSpends,
     created_tx_outputs:
         std::collections::HashMap<bitcoin_hashes::sha256d::Hash, std::ops::Range<usize>>,
     has_invalid_intra_outpoint: bool,
@@ -1669,9 +1681,11 @@ struct ElectrumScan {
 impl ElectrumScan {
     fn new(tx_count: usize) -> Self {
         Self {
-            tx_output_ends: Vec::with_capacity(tx_count),
-            intra_block_spends: Vec::new(),
-            inter_block_spends: Vec::new(),
+            spends: ElectrumSpends {
+                tx_output_ends: Vec::with_capacity(tx_count),
+                intra_block_spends: Vec::new(),
+                inter_block_spends: Vec::new(),
+            },
             created_tx_outputs: std::collections::HashMap::with_capacity(tx_count),
             has_invalid_intra_outpoint: false,
         }
@@ -1702,7 +1716,7 @@ impl<'a> UndoScan<'a> {
         let tx_index = self
             .electrum
             .as_ref()
-            .map_or(0, |electrum| electrum.tx_output_ends.len());
+            .map_or(0, |electrum| electrum.spends.tx_output_ends.len());
         let span = crate::transaction::scan_raw_with_inputs_and_outputs(
             input,
             |outpoint| {
@@ -1716,18 +1730,26 @@ impl<'a> UndoScan<'a> {
                             .and_then(|vout| range.start.checked_add(vout))
                             .filter(|&index| index < range.end);
                         match script_index {
-                            Some(index) => electrum.intra_block_spends.push((tx_index, index)),
+                            Some(index) => {
+                                electrum.spends.intra_block_spends.push((tx_index, index));
+                            }
                             None => electrum.has_invalid_intra_outpoint = true,
                         }
                     } else {
-                        electrum.inter_block_spends.push((tx_index, outpoint));
+                        electrum
+                            .spends
+                            .inter_block_spends
+                            .push((tx_index, outpoint));
                     }
                 }
             },
             |script| self.output_scripts.push(script),
         )?;
         if let Some(electrum) = &mut self.electrum {
-            electrum.tx_output_ends.push(self.output_scripts.len());
+            electrum
+                .spends
+                .tx_output_ends
+                .push(self.output_scripts.len());
         }
         Ok(span)
     }
@@ -1735,15 +1757,11 @@ impl<'a> UndoScan<'a> {
     fn record_created_tx(&mut self, txid: bitcoin_hashes::sha256d::Hash) {
         self.spends.create(txid);
         if let Some(electrum) = &mut self.electrum {
-            let end = *electrum
-                .tx_output_ends
+            let ends = &electrum.spends.tx_output_ends;
+            let end = *ends
                 .last()
                 .expect("scan_transaction pushes tx_output_ends before record_created_tx");
-            let start = electrum
-                .tx_output_ends
-                .len()
-                .checked_sub(2)
-                .map_or(0, |prev| electrum.tx_output_ends[prev]);
+            let start = ends.len().checked_sub(2).map_or(0, |prev| ends[prev]);
             electrum.created_tx_outputs.insert(txid, start..end);
         }
     }
@@ -1754,17 +1772,8 @@ impl<'a> UndoScan<'a> {
         height: std::num::NonZeroUsize,
     ) -> Option<UndoInputs<'a>> {
         let electrum = match self.electrum {
-            Some(electrum) => {
-                if electrum.has_invalid_intra_outpoint {
-                    return None;
-                }
-                Some(ElectrumSpends {
-                    tx_output_ends: electrum.tx_output_ends,
-                    intra_block_spends: electrum.intra_block_spends,
-                    inter_block_spends: electrum.inter_block_spends,
-                })
-            }
-            None => None,
+            Some(electrum) if electrum.has_invalid_intra_outpoint => return None,
+            electrum => electrum.map(|electrum| electrum.spends),
         };
         let block_height =
             std::num::NonZeroU32::try_from(height).expect("a stored block height fits in u32");
@@ -2464,7 +2473,8 @@ pub(crate) fn open_consumers_with_heights(
     store: &crate::storage::HeaderStore,
     config: IndexConfig,
 ) -> (Vec<Box<dyn IndexConsumer>>, IndexHeights) {
-    assert!(config.blockfilterindex || config.txindex || config.electrumindex);
+    assert!(config.blockfilterindex || config.txindex);
+    assert!(config.txindex || !config.electrumindex);
     let mut consumers = Vec::with_capacity(IndexName::COUNT);
     let mut add = |consumer: Box<dyn IndexConsumer>| {
         let height = consumer.committed_tip().map_or(0, |tip| tip.height);
@@ -2508,7 +2518,8 @@ impl IndexRunner {
         chain: crate::chain::ChainHandle,
         config: IndexConfig,
     ) -> Result<(IndexRunner, IndexHeights), IndexError> {
-        assert!(config.blockfilterindex || config.txindex || config.electrumindex);
+        assert!(config.blockfilterindex || config.txindex);
+        assert!(config.txindex || !config.electrumindex);
         let guard = chain
             .indexes
             .clone()
@@ -8573,7 +8584,7 @@ mod tests {
     #[test]
     fn electrum_index_tracks_outputs_inter_and_intra_block_spends_dedup_collisions_and_reorgs() {
         let network = crate::chainparams::Network::Regtest;
-        let (mut chain, _storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
+        let (mut chain, storage) = open_sim_chain(crate::storage::test_support::SimDisk::new());
 
         let script_a = vec![0x51, 0x01, 0xaa];
         let script_b = vec![0x51, 0x01, 0xbb];
@@ -8629,6 +8640,10 @@ mod tests {
                     value: 2_500_000_000,
                     script_pubkey: script_b.clone(),
                 },
+                crate::transaction::TxOut {
+                    value: 400_000_000,
+                    script_pubkey: script_b.clone(),
+                },
             ],
             0,
         )
@@ -8653,7 +8668,6 @@ mod tests {
             0,
         )
         .unwrap();
-        let tx2_txid = tx2.txid();
 
         let cb102 = make_coinbase(
             102,
@@ -8664,7 +8678,36 @@ mod tests {
             }],
         );
         let b102 = mine_block(prev, cb102, vec![tx1.clone(), tx2.clone()]);
+        prev = b102.header;
         blocks.push(b102);
+
+        let tx3 = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: tx1_txid,
+                    vout: 2,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 300_000_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let cb103 = make_coinbase(
+            103,
+            103,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        blocks.push(mine_block(prev, cb103, vec![tx3.clone()]));
 
         connect_blocks_on_chain(&mut chain, 1, &blocks);
 
@@ -8685,7 +8728,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(chain.electrum_height(), Some(102));
+        assert_eq!(chain.electrum_height(), Some(103));
 
         let hits_a = chain
             .read_transactions_by_script_hash(
@@ -8703,11 +8746,62 @@ mod tests {
                 *crate::txindex::script_hash(&script_b).as_byte_array(),
             )
             .unwrap();
-        assert_eq!(hits_b.len(), 2);
+        assert_eq!(hits_b.len(), 3);
         assert_eq!(hits_b[0].block_height(), 102);
         assert_eq!(hits_b[0].bytes(), encode_tx_bytes(&tx1).as_slice());
         assert_eq!(hits_b[1].block_height(), 102);
         assert_eq!(hits_b[1].bytes(), encode_tx_bytes(&tx2).as_slice());
+        assert_eq!(hits_b[2].block_height(), 103);
+        assert_eq!(hits_b[2].bytes(), encode_tx_bytes(&tx3).as_slice());
+
+        let hash_b = crate::txindex::script_hash(&script_b);
+        let prefix_b = crate::txindex::script_hash_prefix(hash_b);
+        let lookup_with_limit = |chain: &crate::chain::Chain, candidates_max: usize| {
+            chain.with_inner(|inner| inner.lookup_script_hash(hash_b, candidates_max))
+        };
+        let plan_with_limit = |chain: &crate::chain::Chain, candidates_max: usize| {
+            chain
+                .with_store(|store| store.electrum_lookup_plan(prefix_b, candidates_max))
+                .unwrap()
+                .map(|plan| plan.expect("both indexes have a tip"))
+        };
+        let assert_limits = |chain: &crate::chain::Chain| {
+            let too_long = lookup_with_limit(chain, 2).unwrap_err();
+            assert_eq!(
+                too_long.kind(),
+                super::IndexErrorKind::ScriptHistoryTooLong { candidates_max: 2 }
+            );
+            assert!(!too_long.is_corrupt());
+            assert_eq!(lookup_with_limit(chain, 3).unwrap(), hits_b);
+            let positions = plan_with_limit(chain, 3)
+                .unwrap()
+                .find_candidate_positions()
+                .unwrap();
+            let tx_nums: Vec<u64> = positions
+                .iter()
+                .map(|position| match *position {
+                    crate::storage::TxCandidatePos::Buffered { tx_num }
+                    | crate::storage::TxCandidatePos::Persisted { tx_num, .. } => tx_num,
+                })
+                .collect();
+            assert_eq!(tx_nums, [103, 104, 106]);
+        };
+        assert_limits(&chain);
+        assert_eq!(
+            plan_with_limit(&chain, 2).unwrap_err(),
+            crate::storage::CandidateLookupError::TooMany
+        );
+        chain.flush().unwrap();
+        assert_limits(&chain);
+        assert_eq!(
+            plan_with_limit(&chain, 2)
+                .unwrap()
+                .find_candidate_positions()
+                .unwrap_err(),
+            crate::storage::TxCandidateLookupError::Candidates(
+                crate::storage::CandidateLookupError::TooMany
+            )
+        );
 
         let hash_c = *crate::txindex::script_hash(&script_c).as_byte_array();
         let hits_c = chain.read_transactions_by_script_hash(hash_c).unwrap();
@@ -8722,7 +8816,15 @@ mod tests {
             .unwrap();
         assert!(colliding_hits.is_empty());
 
-        let _ = tx2_txid;
+        let mut colliding_hash_b = *hash_b.as_byte_array();
+        colliding_hash_b[31] ^= 0xff;
+        storage.disk().reads = Default::default();
+        let colliding_hits_b = chain
+            .read_transactions_by_script_hash(colliding_hash_b)
+            .unwrap();
+        assert!(colliding_hits_b.is_empty());
+        assert_eq!(storage.disk().reads.undo_calls, 2);
+
         let fork_cb102 = make_coinbase(
             102,
             9102,
@@ -8741,16 +8843,32 @@ mod tests {
             }],
         );
         let fork_b103 = mine_block(fork_b102.header, fork_cb103, Vec::new());
+        let fork_cb104 = make_coinbase(
+            104,
+            9104,
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey: vec![0x51],
+            }],
+        );
+        let fork_b104 = mine_block(fork_b103.header, fork_cb104, Vec::new());
         chain
             .extend_on_locator(
-                crate::fixtures::headers_batch(&[fork_b102.header, fork_b103.header]),
+                crate::fixtures::headers_batch(&[
+                    fork_b102.header,
+                    fork_b103.header,
+                    fork_b104.header,
+                ]),
                 crate::fixtures::CLOCK,
                 crate::pow::Work::ZERO,
             )
             .unwrap();
         let checked_102 = checked_block(&chain, 102, &fork_b102);
         let checked_103 = checked_block(&chain, 103, &fork_b103);
-        chain.connect_blocks(&checked_102, &[&checked_103]).unwrap();
+        let checked_104 = checked_block(&chain, 104, &fork_b104);
+        chain
+            .connect_blocks(&checked_102, &[&checked_103, &checked_104])
+            .unwrap();
         chain.flush().unwrap();
 
         for consumer in &mut consumers {
@@ -8759,7 +8877,7 @@ mod tests {
                 super::StepOutcome::Idle
             ) {}
         }
-        assert_eq!(chain.electrum_height(), Some(103));
+        assert_eq!(chain.electrum_height(), Some(104));
 
         let hits_a_after = chain
             .read_transactions_by_script_hash(

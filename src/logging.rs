@@ -1619,17 +1619,17 @@ mod tests {
                     txpos: 839_995,
                     txid: 839_993,
                 }),
-                electrum: None,
+                electrum: Some(839_991),
             },
         });
         assert!(with_indexes.len() <= super::LINE_LENGTH_MAX);
-        assert_eq!(with_indexes.split_whitespace().count(), 9);
+        assert_eq!(with_indexes.split_whitespace().count(), 10);
         assert!(with_indexes.split_whitespace().count() <= super::FIELDS_COUNT_MAX);
         assert_eq!(
             with_indexes,
             format!(
                 "level=info event=ready headers=840000 blocks=839995 hash={} elapsed_ms=4321 \
-                 blockfilter=839990 txpos=839995 txid=839993\n",
+                 blockfilter=839990 txpos=839995 txid=839993 electrum=839991\n",
                 crate::fixtures::BLOCK_1_HASH
             )
         );

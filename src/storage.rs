@@ -5167,16 +5167,7 @@ fn decode_superblock(
     expected_copy_index: u32,
     sectors: &[Sector; 10],
 ) -> DecodedSuperblock {
-    decode_superblock_inner(
-        network,
-        expected_copy_index,
-        &sectors[0],
-        &sectors[1],
-        &sectors[2],
-        &sectors[3],
-        Some([&sectors[4], &sectors[5], &sectors[6], &sectors[7]]),
-        Some([&sectors[8], &sectors[9]]),
-    )
+    decode_superblock_inner(network, expected_copy_index, SuperblockSectors::V7(sectors))
 }
 
 fn decode_v5_v6_superblock(
@@ -5187,12 +5178,7 @@ fn decode_v5_v6_superblock(
     decode_superblock_inner(
         network,
         expected_copy_index,
-        &sectors[0],
-        &sectors[1],
-        &sectors[2],
-        &sectors[3],
-        Some([&sectors[4], &sectors[5], &sectors[6], &sectors[7]]),
-        None,
+        SuperblockSectors::V5V6(sectors),
     )
 }
 
@@ -5204,27 +5190,52 @@ fn decode_legacy_superblock(
     decode_superblock_inner(
         network,
         expected_copy_index,
-        &sectors[0],
-        &sectors[1],
-        &sectors[2],
-        &sectors[3],
-        None,
-        None,
+        SuperblockSectors::V3V4(sectors),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum SuperblockSectors<'a> {
+    V3V4(&'a [Sector; 4]),
+    V5V6(&'a [Sector; 8]),
+    V7(&'a [Sector; 10]),
+}
+
+impl<'a> SuperblockSectors<'a> {
+    fn common(self) -> &'a [Sector; 4] {
+        let common = match self {
+            Self::V3V4(sectors) => Some(sectors),
+            Self::V5V6(sectors) => sectors.first_chunk(),
+            Self::V7(sectors) => sectors.first_chunk(),
+        };
+        common.expect("every superblock layout starts with the common sectors")
+    }
+
+    fn index_tails(self) -> Option<&'a [Sector; 4]> {
+        match self {
+            Self::V3V4(_) => None,
+            Self::V5V6(sectors) => sectors.last_chunk(),
+            Self::V7(sectors) => sectors[4..].first_chunk(),
+        }
+    }
+
+    fn electrum(self) -> Option<&'a [Sector; 2]> {
+        match self {
+            Self::V3V4(_) | Self::V5V6(_) => None,
+            Self::V7(sectors) => sectors.last_chunk(),
+        }
+    }
+}
+
 fn decode_superblock_inner(
     network: crate::chainparams::Network,
     expected_copy_index: u32,
-    meta: &Sector,
-    tail_sector: &Sector,
-    meta_tail_sector: &Sector,
-    filter_meta_tail_sector: &Sector,
-    index_tail_sectors: Option<[&Sector; 4]>,
-    electrum_sectors: Option<[&Sector; 2]>,
+    sectors: SuperblockSectors<'_>,
 ) -> DecodedSuperblock {
     assert!((expected_copy_index as usize) < SUPERBLOCK_COPIES_COUNT);
+    let [meta, tail_sector, meta_tail_sector, filter_meta_tail_sector] = sectors.common();
+    let index_tail_sectors = sectors.index_tails();
+    let electrum_sectors = sectors.electrum();
     if meta.0[0..4] != SUPERBLOCK_MAGIC {
         return DecodedSuperblock::Corrupt;
     }
@@ -7335,14 +7346,16 @@ mod tx_index_buffer {
         pub(super) fn find_prefix(
             &self,
             prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
+            candidates_max: usize,
             candidates: &mut Vec<crate::txindex::TxNum>,
-        ) -> Result<(), ReadBlockError> {
+        ) -> Result<(), super::CandidateLookupError> {
+            assert!(candidates_max >= 1);
             let low = crate::txindex::TxidKey::prefix_min(prefix);
             let high = crate::txindex::TxidKey::prefix_max(prefix);
             for &key in self.keys.range(low..=high) {
                 assert_eq!(key.prefix(), prefix);
-                if candidates.len() >= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX {
-                    return Err(ReadBlockError::Corrupt);
+                if candidates.len() >= candidates_max {
+                    return Err(super::CandidateLookupError::TooMany);
                 }
                 candidates.push(key.tx_num());
             }
@@ -7951,18 +7964,34 @@ pub(crate) enum TxCandidatePos {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TxCandidateLookupError {
+pub(crate) enum CandidateLookupError {
     Io(StorageError),
-    CorruptTxid,
-    CorruptTxpos { tx_num: u64 },
+    Corrupt,
+    TooMany,
+}
+
+impl From<crate::txindex::TxidError> for CandidateLookupError {
+    fn from(error: crate::txindex::TxidError) -> CandidateLookupError {
+        match error {
+            crate::txindex::TxidError::Grid(crate::grid::GridError::Io(error)) => {
+                CandidateLookupError::Io(error)
+            }
+            crate::txindex::TxidError::TooManyCandidates => CandidateLookupError::TooMany,
+            _ => CandidateLookupError::Corrupt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TxCandidateLookupError {
+    Candidates(CandidateLookupError),
+    Txpos { tx_num: u64, error: ReadBlockError },
 }
 
 fn txid_lookup_error(error: crate::txindex::TxidError) -> ReadBlockError {
-    match error {
-        crate::txindex::TxidError::Grid(crate::grid::GridError::Io(error)) => {
-            ReadBlockError::Io(error)
-        }
-        _ => ReadBlockError::Corrupt,
+    match CandidateLookupError::from(error) {
+        CandidateLookupError::Io(error) => ReadBlockError::Io(error),
+        CandidateLookupError::Corrupt | CandidateLookupError::TooMany => ReadBlockError::Corrupt,
     }
 }
 
@@ -7994,16 +8023,14 @@ impl StoredTxIndexLookupPlan {
         let mut candidates = match &self.txid_lsm {
             Some(lsm) => lsm
                 .find_candidates_with_limit(self.prefix, self.candidates_max)
-                .map_err(txid_lookup_error)
-                .map_err(|error| match error {
-                    ReadBlockError::Io(error) => TxCandidateLookupError::Io(error),
-                    ReadBlockError::Corrupt => TxCandidateLookupError::CorruptTxid,
-                })?,
+                .map_err(|error| TxCandidateLookupError::Candidates(error.into()))?,
             None => Vec::new(),
         };
         for &candidate in &self.buffered_txid_candidates {
             if candidates.len() >= self.candidates_max {
-                return Err(TxCandidateLookupError::CorruptTxid);
+                return Err(TxCandidateLookupError::Candidates(
+                    CandidateLookupError::TooMany,
+                ));
             }
             candidates.push(candidate);
         }
@@ -8023,10 +8050,7 @@ impl StoredTxIndexLookupPlan {
             }
             let pos = self
                 .read_persisted_tx_pos(tx_num)
-                .map_err(|error| match error {
-                    ReadBlockError::Io(error) => TxCandidateLookupError::Io(error),
-                    ReadBlockError::Corrupt => TxCandidateLookupError::CorruptTxpos { tx_num },
-                })?;
+                .map_err(|error| TxCandidateLookupError::Txpos { tx_num, error })?;
             out.push(TxCandidatePos::Persisted { tx_num, pos });
         }
         Ok(out)
@@ -8200,19 +8224,7 @@ impl LegacyV5Store {
     }
 
     pub(crate) fn finish_migration(self) -> Result<HeaderStore, OpenError> {
-        let LegacyV5Store { mut store } = self;
-        for _ in 0..SUPERBLOCK_SLOTS_COUNT {
-            let sequence = store.sequence.next()?;
-            let superblock = store.clean_superblock(sequence);
-            write_superblock(
-                SuperblockWrite::MigrateToV7,
-                store.storage.as_mut(),
-                store.network,
-                &superblock,
-            )?;
-            store.sequence = sequence;
-        }
-        Ok(store)
+        rewrite_superblocks_as_v7(self.store)
     }
 }
 
@@ -8227,20 +8239,23 @@ impl LegacyV6Store {
     }
 
     pub(crate) fn finish_migration(self) -> Result<HeaderStore, OpenError> {
-        let LegacyV6Store { mut store } = self;
-        for _ in 0..SUPERBLOCK_SLOTS_COUNT {
-            let sequence = store.sequence.next()?;
-            let superblock = store.clean_superblock(sequence);
-            write_superblock(
-                SuperblockWrite::MigrateToV7,
-                store.storage.as_mut(),
-                store.network,
-                &superblock,
-            )?;
-            store.sequence = sequence;
-        }
-        Ok(store)
+        rewrite_superblocks_as_v7(self.store)
     }
+}
+
+fn rewrite_superblocks_as_v7(mut store: HeaderStore) -> Result<HeaderStore, OpenError> {
+    for _ in 0..SUPERBLOCK_SLOTS_COUNT {
+        let sequence = store.sequence.next()?;
+        let superblock = store.clean_superblock(sequence);
+        write_superblock(
+            SuperblockWrite::MigrateToV7,
+            store.storage.as_mut(),
+            store.network,
+            &superblock,
+        )?;
+        store.sequence = sequence;
+    }
+    Ok(store)
 }
 
 enum MigrationBlocks {
@@ -12840,7 +12855,8 @@ impl HeaderStore {
     pub(crate) fn electrum_lookup_plan(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
-    ) -> Result<Option<StoredTxIndexLookupPlan>, ReadBlockError> {
+        candidates_max: usize,
+    ) -> Result<Option<StoredTxIndexLookupPlan>, CandidateLookupError> {
         let Some(txpos_tip) = self.txpos_tip() else {
             return Ok(None);
         };
@@ -12848,13 +12864,13 @@ impl HeaderStore {
             return Ok(None);
         }
         if self.needs_recovery {
-            return Err(ReadBlockError::Io(StorageError::needs_recovery()));
+            return Err(CandidateLookupError::Io(StorageError::needs_recovery()));
         }
         self.electrum_buffer
             .assert_invariants(self.electrum.tx_count());
         let mut buffered_txid_candidates = Vec::new();
         self.electrum_buffer
-            .find_prefix(prefix, &mut buffered_txid_candidates)?;
+            .find_prefix(prefix, candidates_max, &mut buffered_txid_candidates)?;
         let reader = self.storage.index_sector_reader();
         let txid_lsm = match &self.electrum_lsm {
             Some(lsm) => {
@@ -12876,7 +12892,7 @@ impl HeaderStore {
             txpos_data_tail: std::sync::Arc::clone(&self.txpos_data_tail),
             buffered_txid_candidates,
             txid_lsm,
-            candidates_max: crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
+            candidates_max,
         }))
     }
 
@@ -12887,28 +12903,25 @@ impl HeaderStore {
     pub(crate) fn find_electrum_candidates(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
-    ) -> Result<Vec<crate::txindex::TxNum>, ReadBlockError> {
+        candidates_max: usize,
+    ) -> Result<Vec<crate::txindex::TxNum>, CandidateLookupError> {
         if self.needs_recovery {
-            return Err(ReadBlockError::Io(StorageError::needs_recovery()));
+            return Err(CandidateLookupError::Io(StorageError::needs_recovery()));
         }
         self.electrum_buffer
             .assert_invariants(self.electrum.tx_count());
         let mut candidates = match &self.electrum_lsm {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
-                lsm.find_candidates_with_limit(
-                    self.storage.as_ref(),
-                    prefix,
-                    crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX,
-                )
-                .map_err(txid_lookup_error)?
+                lsm.find_candidates_with_limit(self.storage.as_ref(), prefix, candidates_max)?
             }
             None => Vec::new(),
         };
-        self.electrum_buffer.find_prefix(prefix, &mut candidates)?;
+        self.electrum_buffer
+            .find_prefix(prefix, candidates_max, &mut candidates)?;
         candidates.sort_unstable();
         candidates.dedup();
-        assert!(candidates.len() <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
+        assert!(candidates.len() <= candidates_max);
         Ok(candidates)
     }
 
@@ -15269,6 +15282,8 @@ pub(crate) mod test_support {
         disk.durable_bytes_mut(super::FileId::TxposData).clear();
         disk.durable_bytes_mut(super::FileId::TxidMeta).clear();
         disk.durable_bytes_mut(super::FileId::TxidGrid).clear();
+        disk.durable_bytes_mut(super::FileId::ElectrumMeta).clear();
+        disk.durable_bytes_mut(super::FileId::ElectrumGrid).clear();
         let header_digests = rewrite_chained_file_v5_to_legacy(
             target,
             disk,
@@ -15431,32 +15446,7 @@ pub(crate) mod test_support {
     ) -> Vec<u32> {
         let mut versions = Vec::new();
         let bytes = disk.durable_bytes(super::FileId::Superblock);
-        let v7_copy_bytes = (super::SUPERBLOCK_COPY_SECTORS as usize) * super::SECTOR_SIZE;
         let v5_v6_copy_bytes = (super::V5_V6_SUPERBLOCK_COPY_SECTORS as usize) * super::SECTOR_SIZE;
-        let legacy_len = super::SUPERBLOCK_COPIES_COUNT * v5_v6_copy_bytes;
-        if bytes.len() == legacy_len {
-            for copy_index in 0..super::SUPERBLOCK_COPIES_COUNT as u32 {
-                let start = (copy_index as usize) * v5_v6_copy_bytes;
-                let mut sectors = [super::Sector::ZERO; 8];
-                for (sector, chunk) in sectors.iter_mut().zip(
-                    bytes[start..start + v5_v6_copy_bytes]
-                        .as_chunks::<{ super::SECTOR_SIZE }>()
-                        .0,
-                ) {
-                    sector.0 = *chunk;
-                }
-                match super::decode_v5_v6_superblock(network, copy_index, &sectors) {
-                    super::DecodedSuperblock::LegacyV5(_) => {
-                        versions.push(super::LEGACY_V5_FORMAT_VERSION);
-                    }
-                    super::DecodedSuperblock::LegacyV6(_) => {
-                        versions.push(super::LEGACY_V6_FORMAT_VERSION);
-                    }
-                    _ => {}
-                }
-            }
-            return versions;
-        }
         for copy_index in 0..super::SUPERBLOCK_COPIES_COUNT as u32 {
             if let Some(sectors) = superblock_copy_sectors(disk, copy_index)
                 && matches!(
@@ -15486,12 +15476,11 @@ pub(crate) mod test_support {
                     _ => {}
                 }
             }
-            let _ = v7_copy_bytes;
         }
         versions
     }
 
-    fn downgrade_sim_disk_to_v5_or_v6(
+    pub(super) fn downgrade_sim_disk_to_v5_or_v6(
         version: super::FormatVersion,
         disk: &mut SimDisk,
         network: crate::chainparams::Network,
@@ -15518,6 +15507,8 @@ pub(crate) mod test_support {
             }
         }
         *disk.durable_bytes_mut(super::FileId::Superblock) = legacy_sb_bytes;
+        disk.durable_bytes_mut(super::FileId::ElectrumMeta).clear();
+        disk.durable_bytes_mut(super::FileId::ElectrumGrid).clear();
     }
 
     pub(crate) fn downgrade_sim_disk_to_v5(
@@ -22737,7 +22728,7 @@ mod tests {
                     | super::OpenedStore::LegacyV4 { .. }
                     | super::OpenedStore::LegacyV5 { .. }
                     | super::OpenedStore::LegacyV6 { .. } => {
-                        panic!("already migrated to v6")
+                        panic!("already migrated to v7")
                     }
                 }
 
@@ -22796,7 +22787,7 @@ mod tests {
                             | super::OpenedStore::LegacyV4 { .. }
                             | super::OpenedStore::LegacyV5 { .. }
                             | super::OpenedStore::LegacyV6 { .. } => {
-                                panic!("must be v6 after recovery at operation {op_index}")
+                                panic!("must be v7 after recovery at operation {op_index}")
                             }
                         }
                     }
@@ -23067,7 +23058,7 @@ mod tests {
             | super::OpenedStore::LegacyV4 { .. }
             | super::OpenedStore::LegacyV5 { .. }
             | super::OpenedStore::LegacyV6 { .. } => {
-                panic!("must be v6")
+                panic!("must be v7")
             }
         }
 
@@ -23333,7 +23324,7 @@ mod tests {
             | super::OpenedStore::LegacyV4 { .. }
             | super::OpenedStore::LegacyV5 { .. }
             | super::OpenedStore::LegacyV6 { .. } => {
-                panic!("must be v6")
+                panic!("must be v7")
             }
         }
 
@@ -24402,7 +24393,7 @@ mod tests {
                 | super::OpenedStore::LegacyV4 { .. }
                 | super::OpenedStore::LegacyV5 { .. }
                 | super::OpenedStore::LegacyV6 { .. } => {
-                    panic!("already migrated to v6")
+                    panic!("already migrated to v7")
                 }
             }
 
@@ -24470,7 +24461,7 @@ mod tests {
                         | super::OpenedStore::LegacyV4 { .. }
                         | super::OpenedStore::LegacyV5 { .. }
                         | super::OpenedStore::LegacyV6 { .. } => {
-                            panic!("must be v6 after recovery at operation {op_index}")
+                            panic!("must be v7 after recovery at operation {op_index}")
                         }
                     }
                 }
@@ -24632,7 +24623,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_v5_survives_every_crash_and_torn_write_and_leaves_only_format_6() {
+    fn migrate_v5_and_v6_survive_every_crash_and_torn_write_and_leave_only_format_7() {
         let network = crate::chainparams::Network::Regtest;
         let headers = regtest_chain_headers(2 * super::HEADERS_PER_SECTOR + 5);
         let blocks_count = super::BLOCK_METAS_PER_SECTOR + 4;
@@ -24664,7 +24655,36 @@ mod tests {
             assert_eq!(store.utxo_checkpoint(), &utxo);
         };
 
-        for commits_count in [1, 2] {
+        let finish = |opened: super::OpenedStore| match opened {
+            super::OpenedStore::LegacyV5 { store, loaded } => {
+                assert_eq!(store.blocks_height(), blocks_count);
+                let store = store.finish_migration().unwrap();
+                (Some(super::FormatVersion::V5), store, loaded)
+            }
+            super::OpenedStore::LegacyV6 { store, loaded } => {
+                assert_eq!(store.blocks_height(), blocks_count);
+                let store = store.finish_migration().unwrap();
+                (Some(super::FormatVersion::V6), store, loaded)
+            }
+            super::OpenedStore::Ready {
+                store,
+                loaded,
+                recovered_migration,
+            } => {
+                assert_eq!(recovered_migration, None);
+                (None, *store, loaded)
+            }
+            super::OpenedStore::LegacyV3 { .. } | super::OpenedStore::LegacyV4 { .. } => {
+                panic!("a format 5 or 6 store never opens as an older format")
+            }
+        };
+
+        for (source, source_version, commits_count) in [
+            (super::FormatVersion::V5, super::LEGACY_V5_FORMAT_VERSION, 1),
+            (super::FormatVersion::V5, super::LEGACY_V5_FORMAT_VERSION, 2),
+            (super::FormatVersion::V6, super::LEGACY_V6_FORMAT_VERSION, 1),
+            (super::FormatVersion::V6, super::LEGACY_V6_FORMAT_VERSION, 2),
+        ] {
             let (opened, shared) = open(super::test_support::SimDisk::new());
             let super::OpenedStore::Ready { mut store, .. } = opened else {
                 panic!("a new store has the current format");
@@ -24701,24 +24721,21 @@ mod tests {
             let sequence_before = store.sequence.get();
             assert_eq!(sequence_before % 2 == 0, commits_count % 2 == 0);
             drop(store);
-            let mut v5_disk = shared.disk().reboot();
-            super::test_support::downgrade_sim_disk_to_v5(&mut v5_disk, network);
+            let mut source_disk = shared.disk().reboot();
+            super::test_support::downgrade_sim_disk_to_v5_or_v6(source, &mut source_disk, network);
             assert_eq!(
-                super::test_support::superblock_format_versions(&v5_disk, network),
-                [super::LEGACY_V5_FORMAT_VERSION; super::SUPERBLOCK_COPIES_COUNT]
+                super::test_support::superblock_format_versions(&source_disk, network),
+                [source_version; super::SUPERBLOCK_COPIES_COUNT]
             );
 
-            let (opened, shared) = open(v5_disk.clone());
+            let (opened, shared) = open(source_disk.clone());
             assert!(shared.disk().ops().iter().all(|op| !matches!(
                 op,
                 super::test_support::RecordedOp::Write { .. }
                     | super::test_support::RecordedOp::Truncate { .. }
             )));
-            let super::OpenedStore::LegacyV5 { store, loaded } = opened else {
-                panic!("expected LegacyV5");
-            };
-            assert_eq!(store.blocks_height(), blocks_count);
-            let store = store.finish_migration().unwrap();
+            let (migrated_from, store, loaded) = finish(opened);
+            assert_eq!(migrated_from, Some(source));
             assert_kept(&store, &loaded);
             assert_eq!(store.sequence.get(), sequence_before + 2);
             drop(store);
@@ -24734,34 +24751,19 @@ mod tests {
                 let candidates = if op_index == ops.len() {
                     vec![shared.disk().reboot()]
                 } else {
-                    migration_crash_candidates(&v5_disk, &ops, op_index)
+                    migration_crash_candidates(&source_disk, &ops, op_index)
                 };
                 for disk in candidates {
                     let (opened, crashed) = open(disk);
-                    match opened {
-                        super::OpenedStore::LegacyV5 { store, loaded } => {
-                            resumed += 1;
-                            assert_kept(&store.finish_migration().unwrap(), &loaded);
-                        }
-                        super::OpenedStore::Ready {
-                            store,
-                            loaded,
-                            recovered_migration,
-                        } => {
-                            assert_eq!(recovered_migration, None);
-                            assert_kept(&store, &loaded);
-                        }
-                        super::OpenedStore::LegacyV3 { .. }
-                        | super::OpenedStore::LegacyV4 { .. }
-                        | super::OpenedStore::LegacyV6 { .. } => {
-                            panic!("a format 5 store never opens as an older format")
-                        }
-                    }
+                    let (resumed_from, store, loaded) = finish(opened);
+                    assert!(resumed_from.is_none_or(|version| version == source));
+                    resumed += usize::from(resumed_from.is_some());
+                    assert_kept(&store, &loaded);
                     let recovered = crashed.disk().reboot();
                     assert!(
                         super::test_support::superblock_format_versions(&recovered, network)
                             .iter()
-                            .all(|&version| version != super::LEGACY_V5_FORMAT_VERSION)
+                            .all(|&version| version != source_version)
                     );
                     let (opened, _) = open(recovered);
                     let super::OpenedStore::Ready { store, loaded, .. } = opened else {
@@ -25052,7 +25054,7 @@ mod tests {
             | super::OpenedStore::LegacyV4 { .. }
             | super::OpenedStore::LegacyV5 { .. }
             | super::OpenedStore::LegacyV6 { .. } => {
-                panic!("must be v6")
+                panic!("must be v7")
             }
         }
 
@@ -31075,6 +31077,7 @@ mod tests {
 
     #[test]
     fn electrum_append_buffer_flush_reopen_truncate_and_v6_migration() {
+        const CANDIDATES_MAX: usize = crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX;
         let network = crate::chainparams::Network::Regtest;
         let headers = regtest_chain_headers(4);
         let shared =
@@ -31145,7 +31148,9 @@ mod tests {
         assert_eq!(store.electrum_tip().unwrap().height, 1);
         assert_eq!(store.electrum_count(), 2);
         assert_eq!(
-            store.find_electrum_candidates(key0.prefix()).unwrap(),
+            store
+                .find_electrum_candidates(key0.prefix(), CANDIDATES_MAX)
+                .unwrap(),
             vec![key0.tx_num()]
         );
         store.flush_electrum().unwrap();
@@ -31165,7 +31170,9 @@ mod tests {
             .unwrap();
         store.flush_electrum().unwrap();
         assert_eq!(
-            store.find_electrum_candidates(key0.prefix()).unwrap(),
+            store
+                .find_electrum_candidates(key0.prefix(), CANDIDATES_MAX)
+                .unwrap(),
             vec![key0.tx_num(), key2.tx_num()]
         );
         drop(store);
@@ -31179,20 +31186,30 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.electrum_tip().unwrap().height, 3);
         assert_eq!(
-            reopened.find_electrum_candidates(key0.prefix()).unwrap(),
+            reopened
+                .find_electrum_candidates(key0.prefix(), CANDIDATES_MAX)
+                .unwrap(),
             vec![key0.tx_num(), key2.tx_num()]
         );
-        let plan = reopened.electrum_lookup_plan(key0.prefix()).unwrap();
+        let plan = reopened
+            .electrum_lookup_plan(key0.prefix(), CANDIDATES_MAX)
+            .unwrap();
         assert!(plan.is_none());
+        assert_eq!(
+            reopened.find_electrum_candidates(key0.prefix(), 1),
+            Err(super::CandidateLookupError::TooMany)
+        );
         reopened.truncate_electrum_to(2).unwrap();
         assert_eq!(reopened.electrum_tip().unwrap().height, 1);
         assert_eq!(
-            reopened.find_electrum_candidates(key0.prefix()).unwrap(),
+            reopened
+                .find_electrum_candidates(key0.prefix(), CANDIDATES_MAX)
+                .unwrap(),
             vec![key0.tx_num()]
         );
         assert!(
             reopened
-                .find_electrum_candidates(key3.prefix())
+                .find_electrum_candidates(key3.prefix(), CANDIDATES_MAX)
                 .unwrap()
                 .is_empty()
         );
