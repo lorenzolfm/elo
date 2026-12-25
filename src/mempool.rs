@@ -993,72 +993,37 @@ impl ChangeSet<'_> {
         self.entry(txid).is_some()
     }
 
-    pub(crate) fn is_committed(&self, txid: Hash) -> bool {
-        self.kept(self.pool.entries.id(txid)).is_some()
-    }
-
-    pub(crate) fn unconfirmed_parents(&self, transaction: &UnconfirmedTransaction) -> Vec<&Entry> {
-        let mut seen = std::collections::BTreeSet::new();
-        transaction
-            .inputs()
-            .filter(|outpoint| seen.insert(outpoint.txid))
-            .filter_map(|outpoint| self.entry(outpoint.txid))
-            .collect()
-    }
-
-    pub(crate) fn unconfirmed_children(&self, txid: Hash) -> Vec<&Entry> {
-        let ids: std::collections::BTreeSet<TxId> = self
-            .pool
+    fn child_ids(&self, txid: Hash) -> std::collections::BTreeSet<TxId> {
+        self.pool
             .entries
             .spenders(txid)
             .filter(|id| !self.removed.contains(id))
             .chain(self.added.spenders(txid))
-            .collect();
-        ids.into_iter()
-            .filter_map(|id| {
-                self.added
-                    .by_id
-                    .get(&id)
-                    .map(Box::as_ref)
-                    .or_else(|| self.pool.entry(id))
-            })
             .collect()
     }
 
-    pub(crate) fn ancestor_count(&self, txid: Hash) -> usize {
-        if self.entry(txid).is_none() {
-            return 0;
-        }
-        let mut visited = std::collections::BTreeSet::from([txid]);
-        let mut todo = vec![txid];
-        while let Some(current) = todo.pop() {
-            let Some(entry) = self.entry(current) else {
-                continue;
-            };
-            for outpoint in entry.transaction.inputs() {
-                if self.entry(outpoint.txid).is_some() && visited.insert(outpoint.txid) {
-                    todo.push(outpoint.txid);
-                }
-            }
-        }
-        visited.len()
+    pub(crate) fn unconfirmed_parents(
+        &self,
+        transaction: &crate::transaction::CheckedRegularTransaction,
+    ) -> Vec<&Entry> {
+        let txids: std::collections::BTreeSet<Hash> = transaction
+            .inputs()
+            .map(|input| input.previous_output().outpoint().txid)
+            .collect();
+        txids
+            .into_iter()
+            .filter_map(|txid| self.entry(txid))
+            .collect()
     }
 
-    pub(crate) fn descendant_count(&self, txid: Hash) -> usize {
-        if self.entry(txid).is_none() {
-            return 0;
-        }
-        let mut visited = std::collections::BTreeSet::from([txid]);
-        let mut todo = vec![txid];
-        while let Some(current) = todo.pop() {
-            for child in self.unconfirmed_children(current) {
-                let child_txid = child.transaction.txid();
-                if visited.insert(child_txid) {
-                    todo.push(child_txid);
-                }
-            }
-        }
-        visited.len()
+    pub(crate) fn unconfirmed_children(&self, txid: Hash) -> Vec<&Entry> {
+        self.child_ids(txid)
+            .into_iter()
+            .filter_map(|id| match self.added.by_id.get(&id) {
+                Some(entry) => Some(&**entry),
+                None => self.pool.entry(id),
+            })
+            .collect()
     }
 
     pub(crate) fn has_wtxid(&self, wtxid: Hash) -> bool {
@@ -1161,11 +1126,7 @@ impl ChangeSet<'_> {
                 (None, None) => {}
             }
         }
-        let children: std::collections::BTreeSet<TxId> = pool
-            .spenders(txid)
-            .filter(|child| !self.removed.contains(child))
-            .chain(self.added.spenders(txid))
-            .collect();
+        let children = self.child_ids(txid);
         let id = self
             .pool
             .graph
@@ -2367,55 +2328,34 @@ mod tests {
     }
 
     #[test]
-    fn change_set_queries_cover_committed_removed_and_staged_entries() {
+    fn a_change_set_finds_the_parents_and_children_that_it_keeps() {
         let mut pool = pool(1_000_000);
         let root = spend(&[(txid(1), 0)], 2, 0);
         let child = spend(&[(root.txid(), 0)], 1, 0);
+        let sibling = spend(&[(root.txid(), 1)], 1, 0);
+        let both = entry(spend(&[(child.txid(), 0), (root.txid(), 1)], 1, 0), 0, 0, 0);
         add(&mut pool, &root, 1);
         add(&mut pool, &child, 1);
 
-        let sibling = spend(&[(root.txid(), 1)], 1, 0);
-        let grandchild = spend(&[(child.txid(), 0)], 1, 0);
-        let sibling_unconfirmed = super::UnconfirmedTransaction::new(sibling.clone()).unwrap();
-        let grandchild_unconfirmed =
-            super::UnconfirmedTransaction::new(grandchild.clone()).unwrap();
-
+        let txids = |entries: Vec<&super::Entry>| -> std::collections::BTreeSet<super::Hash> {
+            let txids = entries.iter().map(|entry| entry.transaction.txid());
+            txids.collect()
+        };
         let mut changes = pool.change_set().unwrap();
-        assert!(changes.is_committed(root.txid()));
-        assert!(changes.is_committed(child.txid()));
-        assert!(!changes.is_committed(sibling.txid()));
-        assert_eq!(changes.ancestor_count(txid(99)), 0);
-        assert_eq!(changes.descendant_count(txid(99)), 0);
-        assert_eq!(changes.ancestor_count(root.txid()), 1);
-        assert_eq!(changes.ancestor_count(child.txid()), 2);
-        assert_eq!(changes.descendant_count(root.txid()), 2);
-        assert_eq!(changes.descendant_count(child.txid()), 1);
-        assert_eq!(changes.unconfirmed_parents(&sibling_unconfirmed).len(), 1);
-        assert_eq!(changes.unconfirmed_children(root.txid()).len(), 1);
+        let parents = |changes: &super::ChangeSet<'_>| {
+            txids(changes.unconfirmed_parents(both.transaction.checked()))
+        };
+        let children =
+            |changes: &super::ChangeSet<'_>| txids(changes.unconfirmed_children(root.txid()));
+        assert_eq!(parents(&changes), [root.txid(), child.txid()].into());
+        assert_eq!(children(&changes), [child.txid()].into());
 
         changes.add(entry(sibling.clone(), 100, 0, 2)).unwrap();
-        assert!(!changes.is_committed(sibling.txid()));
-        assert_eq!(changes.unconfirmed_children(root.txid()).len(), 2);
-        assert_eq!(changes.descendant_count(root.txid()), 3);
-        assert_eq!(changes.ancestor_count(sibling.txid()), 2);
+        assert_eq!(children(&changes), [child.txid(), sibling.txid()].into());
 
-        changes.add(entry(grandchild.clone(), 100, 0, 2)).unwrap();
-        assert_eq!(
-            changes.unconfirmed_parents(&grandchild_unconfirmed).len(),
-            1
-        );
-        assert_eq!(changes.ancestor_count(grandchild.txid()), 3);
-        assert_eq!(changes.descendant_count(root.txid()), 4);
-        assert_eq!(changes.descendant_count(child.txid()), 2);
-
-        drop(changes);
-        let mut changes = pool.change_set().unwrap();
         changes.remove(child.txid()).unwrap();
-        assert!(!changes.is_committed(child.txid()));
-        assert_eq!(changes.unconfirmed_children(root.txid()).len(), 0);
-        assert_eq!(changes.descendant_count(root.txid()), 1);
-        assert_eq!(changes.ancestor_count(child.txid()), 0);
-        assert_eq!(changes.descendant_count(child.txid()), 0);
+        assert_eq!(parents(&changes), [root.txid()].into());
+        assert_eq!(children(&changes), [sibling.txid()].into());
         drop(changes);
         pool.assert_consistent();
     }

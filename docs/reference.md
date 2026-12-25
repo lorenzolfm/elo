@@ -838,7 +838,10 @@ gives error `-25`, and a confirmed one gives `-27`.
 `vsize` and `fees`, or a `reject-reason`, and never changes the mempool. `reject-details` is the
 reason with the same numbers as in the error `-26`. A transaction with a spent or unknown input has no
 `reject-details`. Above `maxfeerate`, elo gives the two rates there, where Bitcoin Core gives
-nothing. After the first refusal, the later results have only their ids.
+nothing. After the first refusal, the later results have only their ids. A parent without a fee that
+has dust is allowed when a later transaction in the list spends the dust and pays the minimum fee for
+both. Bitcoin Core refuses that parent with `min relay fee not met`. `sendrawtransaction` refuses it
+too.
 
 `getrawmempool` has no `mempool_sequence` parameter. `estimatesmartfee` learns from the blocks that
 confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
@@ -953,9 +956,20 @@ than all of them and their descendants, plus the incremental relay fee for its o
 most 100 clusters, and make the fee rate diagram of the mempool strictly better. No opt-in signal is
 necessary.
 
+A version 3 (TRUC, BIP431) transaction has at most 10,000 virtual bytes. It has at most 1 unconfirmed
+parent and 1 unconfirmed child, both also of version 3, and a child has at most 1,000 virtual bytes. A
+second child can replace the first under the rules above, also when they spend different outputs. A
+transaction that breaks one of these rules gets `TRUC-violation`.
+
+A transaction can have 1 output below the dust limit only when it pays no fee, or else it gets `dust`.
+Each transaction that spends an output of an unconfirmed transaction must spend its dust too, or else
+it gets `missing-ephemeral-spends`. elo takes no packages, so a transaction without a fee enters the
+mempool only after a reorganization.
+
 When a block connects, elo removes its transactions from the mempool, and each transaction that
 conflicts with them. After a reorganization, it puts the transactions of the old branch back when
-they are still valid. elo cannot put back the transactions of a block that it connected before the
+they are still valid, also without a fee, and without a check of the TRUC rules and of the spent dust.
+elo cannot put back the transactions of a block that it connected before the
 last restart.
 
 With `--datadir`, a clean stop (a signal or the `stop` RPC) writes the mempool to

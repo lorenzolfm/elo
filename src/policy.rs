@@ -4,13 +4,9 @@ const STANDARD_TX_VERSION_MAX: u32 = 3;
 
 pub(crate) const TRUC_VERSION: u32 = 3;
 
-pub(crate) const TRUC_MAX_VSIZE: usize = 10_000;
+pub(crate) const TRUC_VSIZE_MAX: usize = 10_000;
 
-pub(crate) const TRUC_CHILD_MAX_VSIZE: usize = 1_000;
-
-pub(crate) const TRUC_ANCESTOR_LIMIT: usize = 2;
-
-pub(crate) const TRUC_DESCENDANT_LIMIT: usize = 2;
+pub(crate) const TRUC_CHILD_VSIZE_MAX: usize = 1_000;
 
 pub(crate) const STANDARD_TX_WEIGHT_MAX: usize = 400_000;
 
@@ -67,11 +63,9 @@ const OP_RESERVED: u8 = crate::script::OP_1_OFFSET;
 const _: () = assert!(STANDARD_TX_VERSION_MIN <= STANDARD_TX_VERSION_MAX);
 const _: () = assert!(TRUC_VERSION >= STANDARD_TX_VERSION_MIN);
 const _: () = assert!(TRUC_VERSION <= STANDARD_TX_VERSION_MAX);
-const _: () = assert!(TRUC_CHILD_MAX_VSIZE <= TRUC_MAX_VSIZE);
+const _: () = assert!(TRUC_CHILD_VSIZE_MAX <= TRUC_VSIZE_MAX);
 const _: () =
-    assert!(TRUC_MAX_VSIZE * crate::transaction::WITNESS_SCALE_FACTOR <= STANDARD_TX_WEIGHT_MAX);
-const _: () = assert!(TRUC_ANCESTOR_LIMIT == 2);
-const _: () = assert!(TRUC_DESCENDANT_LIMIT == 2);
+    assert!(TRUC_VSIZE_MAX * crate::transaction::WITNESS_SCALE_FACTOR <= STANDARD_TX_WEIGHT_MAX);
 const _: () = assert!(STANDARD_TX_WEIGHT_MAX <= crate::transaction::BLOCK_WEIGHT_MAX);
 const _: () = assert!(
     OP_RETURN_RELAY_MAX * crate::transaction::WITNESS_SCALE_FACTOR == STANDARD_TX_WEIGHT_MAX
@@ -243,7 +237,7 @@ fn dust_threshold(output: &crate::transaction::TxOut) -> i64 {
     dust_threshold_script(output.script_pubkey.as_slice())
 }
 
-pub(crate) fn is_dust(output: &crate::transaction::TxOut) -> bool {
+fn is_dust(output: &crate::transaction::TxOut) -> bool {
     output.value < dust_threshold(output)
 }
 
