@@ -13467,9 +13467,10 @@ mod tests {
                 for block in &peer_blocks {
                     by_hash.insert(block.header.hash(), block);
                 }
-                let mut sent = 0usize;
-                while sent < peer_blocks.len() {
-                    let payload = read_until_command(&mut stream, crate::protocol::GETDATA).await;
+                while let Ok((command, payload)) = read_v1_frame(&mut stream).await {
+                    if command != crate::protocol::GETDATA {
+                        continue;
+                    }
                     let mut slice = payload.as_slice();
                     let count = usize::from(slice[0]);
                     slice = &slice[1..];
@@ -13484,11 +13485,9 @@ mod tests {
                             write_v1_frame(&mut stream, network, crate::protocol::BLOCK, &raw)
                                 .await
                                 .unwrap();
-                            sent += 1;
                         }
                     }
                 }
-                stream
             });
 
             let mut on_log = |_: &crate::logging::Event<'_>| Ok(());
@@ -13509,7 +13508,7 @@ mod tests {
             assert!(forest.compaction_bytes_total > 0, "{forest:?}");
 
             handle_node.shutdown(None).await.unwrap();
-            let _ = peer_task.await.unwrap();
+            peer_task.await.unwrap();
             owner.shutdown().await.unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         });
