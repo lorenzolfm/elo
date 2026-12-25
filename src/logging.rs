@@ -172,6 +172,18 @@ pub enum Event<'a> {
         name: &'static str,
         height: usize,
     },
+    MempoolWipe {
+        evicted: u64,
+        height: usize,
+        reason: &'a dyn std::fmt::Display,
+    },
+    MempoolError {
+        kind: &'static str,
+        reason: &'a dyn std::fmt::Display,
+    },
+    RelayLag {
+        skipped: u64,
+    },
     Migrate(crate::storage::MigrationEvent),
     #[cfg(test)]
     ProofFailed {
@@ -248,6 +260,9 @@ impl Event<'_> {
             Event::RpcExposed { .. } => "rpc_exposed",
             Event::RpcFailure { .. } => "rpc_failure",
             Event::Index { .. } => "index",
+            Event::MempoolWipe { .. } => "mempool_wipe",
+            Event::MempoolError { .. } => "mempool_error",
+            Event::RelayLag { .. } => "relay_lag",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
             Event::ProofFailed { .. } => "proof_failed",
@@ -279,6 +294,9 @@ impl Event<'_> {
             | Event::StaleTip { .. }
             | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
+            | Event::MempoolWipe { .. }
+            | Event::MempoolError { .. }
+            | Event::RelayLag { .. }
             | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
             #[cfg(test)]
@@ -443,6 +461,20 @@ impl Event<'_> {
                 line.field("name", name);
                 line.field("height", height);
             }
+            Event::MempoolWipe {
+                evicted,
+                height,
+                reason,
+            } => {
+                line.field("evicted", evicted);
+                line.field("height", height);
+                line.field("reason", reason);
+            }
+            Event::MempoolError { kind, reason } => {
+                line.field("kind", kind);
+                line.field("reason", reason);
+            }
+            Event::RelayLag { skipped } => line.field("skipped", skipped),
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
                     from,
@@ -1545,5 +1577,33 @@ mod tests {
             );
             assert!(warning.len() <= super::LINE_LENGTH_MAX);
         }
+    }
+
+    #[test]
+    fn mempool_fault_and_relay_lag_events_format_at_warn_within_limits() {
+        let wipe = line(super::Event::MempoolWipe {
+            evicted: 42,
+            height: 850_000,
+            reason: &"mempool cluster oversized",
+        });
+        assert_eq!(
+            wipe,
+            "level=warn event=mempool_wipe evicted=42 height=850000 reason=\"mempool cluster oversized\"\n"
+        );
+        assert!(wipe.len() <= super::LINE_LENGTH_MAX);
+
+        let error = line(super::Event::MempoolError {
+            kind: "storage",
+            reason: &"utxo_grid: truncated",
+        });
+        assert_eq!(
+            error,
+            "level=warn event=mempool_error kind=storage reason=\"utxo_grid: truncated\"\n"
+        );
+        assert!(error.len() <= super::LINE_LENGTH_MAX);
+
+        let lag = line(super::Event::RelayLag { skipped: 123 });
+        assert_eq!(lag, "level=warn event=relay_lag skipped=123\n");
+        assert!(lag.len() <= super::LINE_LENGTH_MAX);
     }
 }

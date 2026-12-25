@@ -226,6 +226,19 @@ pub(crate) enum Error {
     NotLinearization,
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Full => f.write_str("cluster is full"),
+            Error::FeeOutOfRange => f.write_str("cluster fee out of range"),
+            Error::SizeOutOfRange => f.write_str("cluster size out of range"),
+            Error::UnknownPosition => f.write_str("unknown cluster position"),
+            Error::Cycle => f.write_str("dependency cycle in cluster"),
+            Error::NotLinearization => f.write_str("invalid cluster linearization"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Entry {
     feerate: FeeFrac,

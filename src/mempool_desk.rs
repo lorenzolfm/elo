@@ -8,6 +8,10 @@ pub(crate) type Tests = Vec<Result<crate::mempool_accept::Tested, crate::mempool
 
 const ANNOUNCEMENTS_MAX: usize = 4_096;
 
+const MEMPOOL_WIPES_MAX: usize = 64;
+
+const _: () = assert!(MEMPOOL_WIPES_MAX >= 1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CoinView {
     Chain,
@@ -38,7 +42,7 @@ pub(crate) enum MempoolCommand {
     Test {
         transactions: Vec<crate::transaction::Transaction>,
         clock: u64,
-        reply: Reply<Result<Tests, crate::mempool_accept::Error>>,
+        reply: Reply<Result<Tests, crate::mempool_accept::Fault>>,
     },
     Info {
         clock: u64,
@@ -72,8 +76,8 @@ pub(crate) enum MempoolCommand {
         entries: Vec<crate::protocol::TxEntry>,
         reply: Reply<Served>,
     },
-    AnnounceUnbroadcast {
-        reply: Reply<()>,
+    FindUnbroadcast {
+        reply: Reply<Vec<crate::tx_relay::Announcement>>,
     },
     Unspent {
         outpoint: crate::transaction::NonNullOutPoint,
@@ -84,6 +88,10 @@ pub(crate) enum MempoolCommand {
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
     tokio::sync::broadcast::Sender::new(ANNOUNCEMENTS_MAX)
+}
+
+pub(crate) fn mempool_wipes() -> tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe> {
+    tokio::sync::broadcast::Sender::new(MEMPOOL_WIPES_MAX)
 }
 
 pub(crate) struct MempoolDesk {
@@ -105,8 +113,12 @@ impl MempoolDesk {
         }
     }
 
-    pub(crate) fn follow(&mut self, chain: &mut crate::chain::ChainInner, clock: u64) {
-        self.follower.follow(chain, &mut self.mempool, clock);
+    pub(crate) fn follow(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        clock: u64,
+    ) -> Option<crate::mempool_follow::Wipe> {
+        self.follower.follow(chain, &mut self.mempool, clock)
     }
 
     fn announce(&self, txid: Hash) {
@@ -216,13 +228,14 @@ impl MempoolDesk {
                 let served = entries.into_iter().map(|entry| self.serve(entry)).collect();
                 let _ = reply.send(served);
             }
-            MempoolCommand::AnnounceUnbroadcast { reply } => {
-                for entry in self.mempool.unbroadcast() {
-                    let _ = self
-                        .announcements
-                        .send(crate::tx_relay::Announcement::of(entry));
-                }
-                let _ = reply.send(());
+            MempoolCommand::FindUnbroadcast { reply } => {
+                let unbroadcast = self
+                    .mempool
+                    .unbroadcast()
+                    .take(crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX)
+                    .map(crate::tx_relay::Announcement::of)
+                    .collect();
+                let _ = reply.send(unbroadcast);
             }
             MempoolCommand::Unspent {
                 outpoint,

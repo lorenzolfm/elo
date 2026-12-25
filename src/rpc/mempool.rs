@@ -515,6 +515,16 @@ fn mempool_error(error: &crate::mempool::Error) -> super::RpcError {
     )
 }
 
+fn fault_error(fault: crate::mempool_accept::Fault) -> super::RpcError {
+    use crate::mempool_accept::Fault;
+    match fault {
+        Fault::Storage(error) => {
+            super::RpcError::new(super::RPC_INTERNAL_ERROR, format!("Storage error: {error}"))
+        }
+        Fault::Mempool(error) => mempool_error(&error),
+    }
+}
+
 fn accept_error(error: crate::mempool_accept::Error) -> super::RpcError {
     use crate::mempool_accept::{Error, Reject, Rule};
     match error {
@@ -522,10 +532,7 @@ fn accept_error(error: crate::mempool_accept::Error) -> super::RpcError {
             super::RpcError::new(super::RPC_VERIFY_ERROR, reject.to_string())
         }
         Error::Reject(reject) => super::RpcError::new(RPC_VERIFY_REJECTED, reject.to_string()),
-        Error::Storage(error) => {
-            super::RpcError::new(super::RPC_INTERNAL_ERROR, format!("Storage error: {error}"))
-        }
-        Error::Mempool(error) => mempool_error(&error),
+        Error::Fault(fault) => fault_error(fault),
     }
 }
 
@@ -756,7 +763,7 @@ impl super::Server {
                 .test_transactions(transactions, crate::net::clock())
                 .await
                 .map_err(super::chain_unavailable)?
-                .map_err(accept_error)?,
+                .map_err(fault_error)?,
         };
         let mut tests = tests.into_iter();
         let mut results = Vec::with_capacity(txids.len());

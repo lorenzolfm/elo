@@ -87,6 +87,19 @@ impl From<crate::txgraph::Error> for Error {
     }
 }
 
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Known => f.write_str("transaction already in mempool"),
+            Error::Conflict => f.write_str("transaction conflicts with mempool entry"),
+            Error::ParentRemoved => f.write_str("transaction parent removed from mempool"),
+            Error::Unknown => f.write_str("unknown transaction in mempool"),
+            Error::Oversized => f.write_str("mempool cluster oversized"),
+            Error::Graph(error) => write!(f, "mempool graph: {error}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InvalidTransaction {
     Coinbase,
@@ -436,6 +449,13 @@ pub(crate) struct Evictions {
     pub(crate) replaced: u64,
     pub(crate) conflict: u64,
     pub(crate) reorg: u64,
+    pub(crate) fault: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Errors {
+    pub(crate) sync: u64,
+    pub(crate) accept: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -446,6 +466,7 @@ pub(crate) struct Stats {
     pub(crate) evictions: Evictions,
     pub(crate) accepts: u64,
     pub(crate) rejects: crate::mempool_accept::Rejects,
+    pub(crate) errors: Errors,
 }
 
 impl Stats {
@@ -459,9 +480,11 @@ impl Stats {
             replaced: 0,
             conflict: 0,
             reorg: 0,
+            fault: 0,
         },
         accepts: 0,
         rejects: crate::mempool_accept::Rejects::NONE,
+        errors: Errors { sync: 0, accept: 0 },
     };
 }
 
@@ -496,6 +519,7 @@ pub(crate) struct Mempool {
     evictions: Evictions,
     accepts: u64,
     rejects: crate::mempool_accept::Rejects,
+    errors: Errors,
     stats: tokio::sync::watch::Sender<Stats>,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
@@ -558,6 +582,7 @@ impl Mempool {
             evictions: Evictions::default(),
             accepts: 0,
             rejects: crate::mempool_accept::Rejects::NONE,
+            errors: Errors::default(),
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
@@ -699,11 +724,12 @@ impl Mempool {
         }
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear_on_fault(&mut self) -> u64 {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
         let evicted = self.evict(ids);
-        self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
+        self.evictions.fault = self.evictions.fault.saturating_add(evicted);
         self.publish();
+        evicted
     }
 
     pub(crate) fn track_fee(&mut self, txid: Hash) {
@@ -894,6 +920,7 @@ impl Mempool {
             evictions: self.evictions,
             accepts: self.accepts,
             rejects: self.rejects,
+            errors: self.errors,
         };
         self.stats.send_replace(stats);
     }
@@ -905,6 +932,16 @@ impl Mempool {
 
     pub(crate) fn count_reject(&mut self, reject: crate::mempool_accept::Reject) {
         self.rejects.count(reject);
+        self.publish();
+    }
+
+    pub(crate) fn count_sync_error(&mut self) {
+        self.errors.sync = self.errors.sync.saturating_add(1);
+        self.publish();
+    }
+
+    pub(crate) fn count_accept_error(&mut self) {
+        self.errors.accept = self.errors.accept.saturating_add(1);
         self.publish();
     }
 }
@@ -1196,6 +1233,7 @@ pub(crate) mod support {
                     evictions: self.evictions,
                     accepts: self.accepts,
                     rejects: self.rejects,
+                    errors: self.errors,
                 }
             );
         }
@@ -2257,6 +2295,23 @@ mod tests {
             }
             support::mempool(&data);
         }
+    }
+
+    #[test]
+    fn clear_on_fault_counts_only_fault_evictions() {
+        let mut pool = pool(10_000_000);
+        let first = spend(&[(txid(1), 0)], 1, 0);
+        let second = spend(&[(txid(2), 0)], 1, 0);
+        add(&mut pool, &first, 1_000);
+        add(&mut pool, &second, 1_000);
+        assert_eq!(pool.clear_on_fault(), 2);
+        let stats = *pool.watch_stats().borrow();
+        assert_eq!(stats.transactions, 0);
+        let expected = super::Evictions {
+            fault: 2,
+            ..super::Evictions::default()
+        };
+        assert_eq!(stats.evictions, expected);
     }
 
     #[test]

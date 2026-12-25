@@ -404,6 +404,9 @@ level=info event=stop signal=SIGTERM
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
+| `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
+| `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
+| `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
 | `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
@@ -447,9 +450,11 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_transactions` | gauge | The unconfirmed transactions in the mempool |
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
-| `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, `replaced` for a replacement, `conflict` for a transaction in a block that spends the same output, or `reorg` for a transaction that the new chain makes invalid. The descendants of a transaction leave with it and count too |
+| `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, `replaced` for a replacement, `conflict` for a transaction in a block that spends the same output, `reorg` for a transaction that the new chain makes invalid, or `fault` for an internal fault while following the chain. The descendants of a transaction leave with it and count too |
 | `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted |
 | `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
+| `elo_mempool_errors_total` | counter | The internal storage or mempool errors hit while syncing or accepting transactions, by `source` (`sync` or `accept`) |
+| `elo_tx_relay_lagged_announcements_total` | counter | The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
@@ -845,7 +850,7 @@ transaction that it did not ask for. Until elo has the recent blocks, it asks fo
 elo announces each accepted transaction to each peer that does not know it, in batches at random
 intervals of 2 s on average, when it pays the `feefilter` of the peer. elo sends its own `feefilter`
 too. A transaction from `sendrawtransaction` that no peer asked for is announced again every
-12 min.
+12 min, and also when the relay skipped announcements (`relay_lag`), at most once each 5 s.
 
 These limits are fixed at compile time:
 
