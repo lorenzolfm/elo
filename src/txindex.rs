@@ -335,78 +335,81 @@ pub(crate) fn decode_txpos_chunk(bytes: &[u8]) -> Result<Vec<TxPos>, TxposCodecE
     Ok(entries)
 }
 
-fn decode_tx_spans(
-    raw_block: &[u8],
-    mut on_transaction: impl FnMut(crate::transaction::Transaction, usize),
-) -> Option<(crate::block::BlockHeader, Vec<(u32, u32)>)> {
-    if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
-        return None;
-    }
-    let mut input = raw_block;
-    let header = crate::block::BlockHeader::decode(&mut input).ok()?;
-    let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
-    if !(1..=crate::block::BLOCK_TRANSACTIONS_COUNT_MAX).contains(&tx_count) {
-        return None;
-    }
-    if tx_count > input.len() / crate::transaction::Transaction::SIZE_MIN {
-        return None;
-    }
-    let mut spans = Vec::with_capacity(tx_count);
-    for _ in 0..tx_count {
-        let start = raw_block.len() - input.len();
-        let transaction = crate::transaction::read_item(&mut input).ok()?;
-        let end = raw_block.len() - input.len();
-        let offset = usize_to_u32(start);
-        let len = usize_to_u32(end - start);
-        assert!(
-            TxPos {
-                block_height: 0,
-                offset,
-                len
-            }
-            .is_valid()
-        );
-        spans.push((offset, len));
-        on_transaction(transaction, tx_count);
-    }
-    if !input.is_empty() {
-        return None;
-    }
-    assert_eq!(spans.len(), tx_count);
-    Some((header, spans))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawBlockFrame<'a> {
+    header: crate::block::BlockHeader,
+    tx_count: usize,
+    transactions: &'a [u8],
+    raw_block_size: usize,
 }
 
-pub(crate) fn decode_header_and_tx_spans(
-    raw_block: &[u8],
-) -> Option<(crate::block::BlockHeader, Vec<(u32, u32)>)> {
-    decode_tx_spans(raw_block, |_, _| {})
-}
-
-pub(crate) fn decode_block_with_tx_spans(
-    raw_block: &[u8],
-) -> Option<(crate::block::Block, Vec<(u32, u32)>)> {
-    let mut transactions: Option<crate::block::Transactions> = None;
-    let (header, spans) = decode_tx_spans(raw_block, |transaction, count| {
-        if let Some(txs) = &mut transactions {
-            txs.rest.push(transaction);
-        } else {
-            transactions = Some(crate::block::Transactions {
-                first: transaction,
-                rest: Vec::with_capacity(count - 1),
-            });
+impl<'a> RawBlockFrame<'a> {
+    pub(crate) fn open(raw_block: &'a [u8]) -> Option<RawBlockFrame<'a>> {
+        if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
+            return None;
         }
-    })?;
-    let transactions = transactions.expect("spans include the first transaction");
-    assert_eq!(transactions.len(), spans.len());
-    let block = crate::block::Block {
-        header,
-        transactions: Some(transactions),
-    };
-    Some((block, spans))
+        let mut transactions = raw_block;
+        let header = crate::block::BlockHeader::decode(&mut transactions).ok()?;
+        let tx_count = crate::serialize::read_compact_size(&mut transactions).ok()?;
+        if !(1..=crate::block::BLOCK_TRANSACTIONS_COUNT_MAX).contains(&tx_count) {
+            return None;
+        }
+        if tx_count > transactions.len() / crate::transaction::Transaction::SIZE_MIN {
+            return None;
+        }
+        Some(RawBlockFrame {
+            header,
+            tx_count,
+            transactions,
+            raw_block_size: raw_block.len(),
+        })
+    }
+
+    pub(crate) fn header(&self) -> crate::block::BlockHeader {
+        self.header
+    }
+
+    pub(crate) fn tx_count(&self) -> usize {
+        self.tx_count
+    }
+
+    pub(crate) fn scan(
+        self,
+        mut scan_transaction: impl FnMut(
+            &mut &'a [u8],
+        ) -> Result<
+            crate::transaction::RawTransactionSpan<'a>,
+            crate::serialize::Error,
+        >,
+    ) -> Option<Vec<(u32, u32)>> {
+        let mut input = self.transactions;
+        let mut spans = Vec::with_capacity(self.tx_count);
+        for _ in 0..self.tx_count {
+            let start = self.raw_block_size - input.len();
+            let span = scan_transaction(&mut input).ok()?;
+            assert_eq!(start + span.raw().len(), self.raw_block_size - input.len());
+            let offset = usize_to_u32(start);
+            let len = usize_to_u32(span.raw().len());
+            assert!(
+                TxPos {
+                    block_height: 0,
+                    offset,
+                    len
+                }
+                .is_valid()
+            );
+            spans.push((offset, len));
+        }
+        if !input.is_empty() {
+            return None;
+        }
+        assert_eq!(spans.len(), self.tx_count);
+        Some(spans)
+    }
 }
 
 pub(crate) fn tx_spans_from_raw_block(raw_block: &[u8]) -> Option<Vec<(u32, u32)>> {
-    decode_header_and_tx_spans(raw_block).map(|(_, spans)| spans)
+    RawBlockFrame::open(raw_block)?.scan(crate::transaction::scan_raw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2205,16 +2208,13 @@ mod tests {
     }
 
     #[test]
-    fn decode_block_with_tx_spans_matches_block_decode_and_spans() {
+    fn raw_block_frame_matches_block_decode_and_rejects_malformed() {
         let genesis = crate::chainparams::Network::Regtest.genesis_block_bytes();
         let expected_block = crate::block::Block::decode_exact(&genesis).unwrap();
         let expected_spans = tx_spans_from_raw_block(&genesis).unwrap();
-        let (decoded_block, spans) = decode_block_with_tx_spans(&genesis).unwrap();
-        assert_eq!(decoded_block, expected_block);
-        assert_eq!(spans, expected_spans);
-        let (header, header_spans) = decode_header_and_tx_spans(&genesis).unwrap();
-        assert_eq!(header, expected_block.header);
-        assert_eq!(header_spans, expected_spans);
+        let frame = RawBlockFrame::open(&genesis).unwrap();
+        assert_eq!(frame.header(), expected_block.header);
+        assert_eq!(frame.tx_count(), 1);
 
         let (offset, len) = expected_spans[0];
         let tx_bytes = &genesis[u32_to_usize(offset)..u32_to_usize(offset + len)];
@@ -2223,14 +2223,21 @@ mod tests {
         two_tx_block.extend_from_slice(tx_bytes);
         two_tx_block.extend_from_slice(tx_bytes);
         let expected_two_block = crate::block::Block::decode_exact(&two_tx_block).unwrap();
-        let (decoded_two_block, two_spans) = decode_block_with_tx_spans(&two_tx_block).unwrap();
-        assert_eq!(decoded_two_block, expected_two_block);
-        assert_eq!(two_spans, vec![(81, len), (81 + len, len)]);
+        let two_frame = RawBlockFrame::open(&two_tx_block).unwrap();
+        assert_eq!(two_frame.header(), expected_two_block.header);
+        assert_eq!(two_frame.tx_count(), 2);
+        let mut scanned = Vec::new();
+        let two_spans = two_frame.scan(|input| {
+            let span = crate::transaction::scan_raw(input)?;
+            scanned.push(span.raw());
+            Ok(span)
+        });
+        assert_eq!(two_spans, Some(vec![(81, len), (81 + len, len)]));
+        assert_eq!(scanned, [tx_bytes, tx_bytes]);
 
         let mut empty_tx_block = genesis[..80].to_vec();
         empty_tx_block.push(0);
-        assert_eq!(decode_block_with_tx_spans(&empty_tx_block), None);
-        assert_eq!(decode_header_and_tx_spans(&empty_tx_block), None);
+        assert_eq!(RawBlockFrame::open(&empty_tx_block), None);
 
         let mut too_many = genesis[..crate::block::BLOCK_HEADER_SIZE].to_vec();
         let count = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX + 1;
@@ -2239,17 +2246,18 @@ mod tests {
             too_many.len() + count * crate::transaction::Transaction::SIZE_MIN,
             0,
         );
-        assert_eq!(decode_header_and_tx_spans(&too_many), None);
-        assert_eq!(decode_block_with_tx_spans(&too_many), None);
+        assert_eq!(RawBlockFrame::open(&too_many), None);
 
         let mut trailing = genesis.clone();
         trailing.push(0);
-        assert_eq!(decode_block_with_tx_spans(&trailing), None);
-        assert_eq!(decode_block_with_tx_spans(&genesis[..80]), None);
+        assert_eq!(tx_spans_from_raw_block(&trailing), None);
+        assert_eq!(RawBlockFrame::open(&genesis[..80]), None);
 
-        let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
-        assert_eq!(decode_block_with_tx_spans(&oversized), None);
-        assert_eq!(decode_header_and_tx_spans(&oversized), None);
+        let mut oversized = genesis.clone();
+        oversized.resize(crate::transaction::BLOCK_WEIGHT_MAX, 0);
+        assert!(RawBlockFrame::open(&oversized).is_some());
+        oversized.push(0);
+        assert_eq!(RawBlockFrame::open(&oversized), None);
     }
 
     #[test]
@@ -2653,12 +2661,7 @@ mod tests {
         too_many_tx_block.push(2);
         too_many_tx_block.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(tx_spans_from_raw_block(&too_many_tx_block), None);
-        assert_eq!(
-            decode_tx_spans(&too_many_tx_block, |_, _| {
-                panic!("impossible count must be rejected before decoding transactions")
-            }),
-            None
-        );
+        assert_eq!(RawBlockFrame::open(&too_many_tx_block), None);
 
         let oversized = vec![0u8; crate::transaction::BLOCK_WEIGHT_MAX + 1];
         assert_eq!(tx_spans_from_raw_block(&oversized), None);

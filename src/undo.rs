@@ -138,7 +138,62 @@ impl SpendScan {
     }
 }
 
+pub(crate) struct UncheckedSpendScan {
+    scan: SpendScan,
+    has_null_outpoint: bool,
+}
+
+impl UncheckedSpendScan {
+    pub(crate) fn with_capacity(tx_count: usize) -> Self {
+        Self {
+            scan: SpendScan {
+                created_txids: std::collections::HashSet::with_capacity(tx_count),
+                outpoints: Vec::new(),
+            },
+            has_null_outpoint: false,
+        }
+    }
+
+    fn is_in_coinbase(&self) -> bool {
+        self.scan.created_txids.is_empty()
+    }
+
+    pub(crate) fn spend(&mut self, outpoint: crate::transaction::OutPoint) {
+        if self.is_in_coinbase() {
+            return;
+        }
+        match crate::transaction::NonNullOutPoint::new(outpoint) {
+            Some(outpoint) => self.scan.spend(outpoint),
+            None => self.has_null_outpoint = true,
+        }
+    }
+
+    pub(crate) fn create(&mut self, txid: bitcoin_hashes::sha256d::Hash) {
+        self.scan.create(txid);
+    }
+
+    pub(crate) fn finish(
+        self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        block_height: std::num::NonZeroU32,
+    ) -> Result<BlockSpends, UndoError> {
+        assert!(!self.is_in_coinbase());
+        if self.has_null_outpoint {
+            return Err(UndoError::NullOutPoint);
+        }
+        Ok(BlockSpends {
+            block_hash,
+            block_height,
+            outpoints: self.scan.outpoints,
+        })
+    }
+}
+
 impl BlockSpends {
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
     pub(crate) fn from_checked(block: &crate::block::CheckedBlock) -> Option<BlockSpends> {
         let position = block.position();
         let mut scan = SpendScan::default();
@@ -164,22 +219,14 @@ impl BlockSpends {
             .transactions
             .as_ref()
             .ok_or(UndoError::MissingTransactions)?;
-        let mut scan = SpendScan::default();
-        scan.create(transactions.first.txid());
-        for transaction in &transactions.rest {
+        let mut scan = UncheckedSpendScan::with_capacity(transactions.len());
+        for transaction in transactions.iter() {
             for input in transaction.inputs() {
-                scan.spend(
-                    crate::transaction::NonNullOutPoint::new(input.previous_output)
-                        .ok_or(UndoError::NullOutPoint)?,
-                );
+                scan.spend(input.previous_output);
             }
             scan.create(transaction.txid());
         }
-        Ok(BlockSpends {
-            block_hash: block.header.hash(),
-            block_height,
-            outpoints: scan.outpoints,
-        })
+        scan.finish(block.header.hash(), block_height)
     }
 }
 

@@ -1099,7 +1099,13 @@ pub(crate) mod fuzz {
         for _ in 0..count {
             let start = input;
             let mut scan_input = start;
-            let scanned = crate::transaction::scan_raw(&mut scan_input);
+            let mut previous_outputs = Vec::new();
+            let mut output_scripts = Vec::new();
+            let scanned = crate::transaction::scan_raw_with_inputs_and_outputs(
+                &mut scan_input,
+                |outpoint| previous_outputs.push(outpoint),
+                |script| output_scripts.push(script),
+            );
             let decoded = crate::transaction::Transaction::decode(&mut input);
             let (span, transaction) = match (scanned, decoded) {
                 (Ok(span), Ok(transaction)) => (span, transaction),
@@ -1116,6 +1122,20 @@ pub(crate) mod fuzz {
                 transaction.size_without_witness()
             );
             assert_eq!(span.witness_bytes(), transaction.witness_bytes());
+            assert!(
+                transaction
+                    .inputs()
+                    .iter()
+                    .map(|input| input.previous_output)
+                    .eq(previous_outputs)
+            );
+            assert!(
+                transaction
+                    .outputs()
+                    .iter()
+                    .map(|output| output.script_pubkey.as_slice())
+                    .eq(output_scripts)
+            );
         }
     }
 
