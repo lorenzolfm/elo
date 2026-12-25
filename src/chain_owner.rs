@@ -2111,10 +2111,7 @@ mod tests {
                 let transaction = crate::fixtures::transaction(hex);
                 let answer = match handle.accept_transaction(transaction, 7).await.unwrap() {
                     Ok(()) => String::from("ok"),
-                    Err(crate::mempool_accept::Error::Reject(
-                        crate::mempool_accept::Reject::Detailed(detail),
-                    )) => String::from(detail.rule().name()),
-                    Err(crate::mempool_accept::Error::Reject(reject)) => reject.to_string(),
+                    Err(crate::mempool_accept::Error::Reject(reject)) => reject.reason(),
                     Err(error) => panic!("{error:?}"),
                 };
                 assert_eq!(answer, *expected);

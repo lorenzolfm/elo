@@ -1180,14 +1180,14 @@ elo_mempool_rejects_total{reason=\"bad-txns-in-belowout\"} 0
 elo_mempool_rejects_total{reason=\"bad-txns-nonstandard-inputs\"} 0
 elo_mempool_rejects_total{reason=\"bad-witness-nonstandard\"} 0
 elo_mempool_rejects_total{reason=\"bad-txns-too-many-sigops\"} 0
-elo_mempool_rejects_total{reason=\"mempool min fee not met\"} 0
-elo_mempool_rejects_total{reason=\"min relay fee not met\"} 0
 elo_mempool_rejects_total{reason=\"too many potential replacements\"} 0
-elo_mempool_rejects_total{reason=\"insufficient fee\"} 0
 elo_mempool_rejects_total{reason=\"bad-txns-spends-conflicting-tx\"} 0
 elo_mempool_rejects_total{reason=\"too-large-cluster\"} 0
 elo_mempool_rejects_total{reason=\"replacement-failed\"} 0
 elo_mempool_rejects_total{reason=\"mempool full\"} 0
+elo_mempool_rejects_total{reason=\"mempool min fee not met\"} 0
+elo_mempool_rejects_total{reason=\"min relay fee not met\"} 0
+elo_mempool_rejects_total{reason=\"insufficient fee\"} 0
 elo_mempool_rejects_total{reason=\"mempool-script-verify-flag-failed\"} 0
 elo_mempool_rejects_total{reason=\"block-script-verify-flag-failed\"} 0
 # HELP elo_mempool_errors_total The internal storage or mempool errors hit while syncing or accepting transactions, by source.

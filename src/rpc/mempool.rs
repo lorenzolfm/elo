@@ -461,12 +461,8 @@ fn package_error(transactions: &[Transaction], txids: &[Hash]) -> Option<&'stati
     None
 }
 
-fn fee_too_high_details(
-    fee: crate::transaction::Amount,
-    virtual_size: usize,
-    sat_per_kvb_max: u64,
-) -> String {
-    let actual = rate_value(crate::mempool::sat_per_kvb(fee, virtual_size)).to_json();
+fn fee_too_high_details(tested: crate::mempool_accept::Tested, sat_per_kvb_max: u64) -> String {
+    let actual = rate_value(tested.sat_per_kvb()).to_json();
     let max = rate_value(sat_per_kvb_max).to_json();
     format!(
         "Fee rate {actual} BTC/kvB exceeds maximum configured by user (maxfeerate: {max} BTC/kvB)"
@@ -501,18 +497,13 @@ fn test_json(
             return refused(String::from("missing-inputs"), None);
         }
         Err(reject) => {
-            let details = reject.has_details().then(|| reject.to_string());
-            return refused(String::from(reject.reason()), details);
+            return refused(reject.reason(), Some(reject.to_string()));
         }
     };
     if crate::mempool_accept::exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
         return refused(
             String::from("max-fee-exceeded"),
-            Some(fee_too_high_details(
-                tested.fee,
-                tested.virtual_size,
-                sat_per_kvb_max,
-            )),
+            Some(fee_too_high_details(tested, sat_per_kvb_max)),
         );
     }
     let fees = super::object([
@@ -564,12 +555,11 @@ fn send_error(error: crate::mempool_accept::SendError) -> super::RpcError {
             "Transaction outputs already in utxo set",
         ),
         SendError::FeeTooHigh {
-            fee,
-            virtual_size,
+            tested,
             sat_per_kvb_max,
         } => super::RpcError::new(
             super::RPC_VERIFY_ERROR,
-            fee_too_high_details(fee, virtual_size, sat_per_kvb_max),
+            fee_too_high_details(tested, sat_per_kvb_max),
         ),
     }
 }
@@ -1248,7 +1238,7 @@ pub(super) mod tests {
         assert_eq!(
             tests,
             format!(
-                r#"[{{"txid":"{id}","wtxid":"{wtxid}","allowed":false,"reject-reason":"txn-already-in-mempool"}}]"#
+                r#"[{{"txid":"{id}","wtxid":"{wtxid}","allowed":false,"reject-reason":"txn-already-in-mempool","reject-details":"txn-already-in-mempool"}}]"#
             )
         );
     }
@@ -1439,72 +1429,59 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn replacement_fee_and_script_rejections_emit_structured_details() {
+    fn a_refusal_has_the_reason_and_the_details_of_core() {
+        use crate::mempool_accept::{Reject, RejectDetail};
+        const SCRIPT_ERROR: &str =
+            "Script evaluated without error but finished with a false/empty top stack element";
         let rpc = Rpc::new();
         let initial = spend(&[coin(0)], vec![output(COIN_VALUE - 2_000)]);
         rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&initial)));
 
-        let low_rbf = spend(&[coin(0)], vec![output(COIN_VALUE - 2_001)]);
-        let rbf_min = crate::policy::fee_at_rate(
-            crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB,
-            low_rbf.weight().div_ceil(4),
-        );
-        let rbf_message = format!("insufficient fee, 2001 < 2000 + {rbf_min}");
-        let rbf_hex = hex(&low_rbf);
+        let bumped = spend(&[coin(0)], vec![output(COIN_VALUE - 2_001)]);
+        let relay_fee = crate::policy::min_relay_fee(bumped.weight().div_ceil(4));
+        let details = format!("insufficient fee, 2001 < 2000 + {relay_fee}");
+        let bumped = hex(&bumped);
         assert_eq!(
-            rpc.error("sendrawtransaction", &format!(r#"["{rbf_hex}"]"#)),
-            error(-26, &rbf_message)
+            rpc.error("sendrawtransaction", &format!(r#"["{bumped}"]"#)),
+            error(-26, &details)
         );
-        let rbf_test = rpc.result("testmempoolaccept", &format!(r#"[["{rbf_hex}"]]"#));
-        assert!(
-            rbf_test.ends_with(&format!(
-                r#""reject-reason":"insufficient fee","reject-details":"{rbf_message}"}}]"#
-            )),
-            "{rbf_test}"
+        let tests = rpc.result("testmempoolaccept", &format!(r#"[["{bumped}"]]"#));
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"insufficient fee","reject-details":"{details}"}}]"#
         );
+        assert!(tests.ends_with(&refused), "{tests}");
 
-        let wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
-        let script_fields = super::test_json(
-            Err(crate::mempool_accept::Reject::PolicyScript(
-                crate::script::ScriptError::EvalFalse,
-            )),
-            wtxid,
-            10_000_000,
-        );
-        let script_json = crate::json::Value::Object(script_fields).to_json();
-        assert_eq!(
-            script_json,
-            r#"{"allowed":false,"reject-reason":"mempool-script-verify-flag-failed","reject-details":"mempool-script-verify-flag-failed (Script evaluated without error but finished with a false/empty top stack element)"}"#
-        );
-
-        let consensus_fields = super::test_json(
-            Err(crate::mempool_accept::Reject::ConsensusScript(
-                crate::script::ScriptError::EvalFalse,
-            )),
-            wtxid,
-            10_000_000,
-        );
-        let consensus_json = crate::json::Value::Object(consensus_fields).to_json();
-        assert_eq!(
-            consensus_json,
-            r#"{"allowed":false,"reject-reason":"block-script-verify-flag-failed","reject-details":"block-script-verify-flag-failed (Script evaluated without error but finished with a false/empty top stack element)"}"#
-        );
-
-        let mempool_min_fields = super::test_json(
-            Err(crate::mempool_accept::Reject::Detailed(
-                crate::mempool_accept::RejectDetail::BelowMempoolMinFee {
-                    fee_sats: 100,
-                    min_fee_sats: 250,
-                },
-            )),
-            wtxid,
-            10_000_000,
-        );
-        let mempool_min_json = crate::json::Value::Object(mempool_min_fields).to_json();
-        assert_eq!(
-            mempool_min_json,
-            r#"{"allowed":false,"reject-reason":"mempool min fee not met","reject-details":"mempool min fee not met, 100 < 250"}"#
-        );
+        let policy_script = format!("mempool-script-verify-flag-failed ({SCRIPT_ERROR})");
+        let consensus_script = format!("block-script-verify-flag-failed ({SCRIPT_ERROR})");
+        for (reject, reason, details) in [
+            (
+                Reject::Detailed(RejectDetail::BelowMempoolMinFee {
+                    fee: crate::transaction::Amount::from_satoshis(100).unwrap(),
+                    fee_sats_min: 250,
+                }),
+                "mempool min fee not met",
+                "mempool min fee not met, 100 < 250",
+            ),
+            (
+                Reject::PolicyScript(crate::script::ScriptError::EvalFalse),
+                policy_script.as_str(),
+                policy_script.as_str(),
+            ),
+            (
+                Reject::ConsensusScript(crate::script::ScriptError::EvalFalse),
+                consensus_script.as_str(),
+                consensus_script.as_str(),
+            ),
+        ] {
+            let wtxid = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
+            let fields = super::test_json(Err(reject), wtxid, 10_000_000);
+            assert_eq!(
+                crate::json::Value::Object(fields).to_json(),
+                format!(
+                    r#"{{"allowed":false,"reject-reason":"{reason}","reject-details":"{details}"}}"#
+                )
+            );
+        }
     }
 
     #[test]

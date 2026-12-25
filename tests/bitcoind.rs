@@ -7045,6 +7045,7 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     for args in [
         &["getrawtransaction", &child] as &[&str],
         &["getrawtransaction", &child, "1"],
+        &["testmempoolaccept", &format!("[\"{child_hex}\"]")],
         &["getmempoolentry", &"00".repeat(32)],
         &["sendrawtransaction", "00"],
         &["sendrawtransaction", &child_hex],
@@ -7056,12 +7057,6 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     ] {
         pair.assert_same(args);
     }
-    let known = pair.elo_cli(&["testmempoolaccept", &format!("[\"{child_hex}\"]")]);
-    assert!(
-        known.contains(r#""reject-reason": "txn-already-in-mempool""#),
-        "{known}"
-    );
-    assert!(!known.contains("reject-details"), "{known}");
     let bad_hex = pair.elo_rpc(&["testmempoolaccept", "[\"00\"]"]);
     assert!(!bad_hex.status.success());
     let bad_hex_err = String::from_utf8(bad_hex.stderr).unwrap();
@@ -7070,6 +7065,26 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
         "{bad_hex_err}"
     );
     assert!(!bad_hex_err.contains("00"), "{bad_hex_err}");
+
+    let (free_hex, _, _) = pair.spend(&[pair.coins[2]], 0);
+    let args = ["testmempoolaccept", &format!("[\"{free_hex}\"]")];
+    let free_test = pair.elo_cli(&args);
+    assert_eq!(free_test, pair.bitcoind.cli(&args));
+    assert!(
+        free_test.contains("min relay fee not met, 0 < "),
+        "{free_test}"
+    );
+
+    let (signed_hex, _, _) = pair.spend(&[pair.coins[2]], 1_000);
+    let unsigned_hex = signed_hex.strip_suffix("01015100000000").unwrap();
+    let wrong_script_hex = format!("{unsigned_hex}01015200000000");
+    let args = ["testmempoolaccept", &format!("[\"{wrong_script_hex}\"]")];
+    pair.assert_same(&args);
+    let wrong_script_test = pair.elo_cli(&args);
+    assert!(
+        wrong_script_test.contains("(Witness program hash mismatch)"),
+        "{wrong_script_test}"
+    );
 
     let (costly_hex, costly, _) = pair.spend(&[pair.coins[2]], 100_000_000);
     let burn = [
@@ -7091,8 +7106,9 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
         &["sendrawtransaction", &costly_hex, "0.5"],
     ] {
         let output = pair.elo_rpc(args);
-        assert!(!output.status.success());
+        assert_eq!(output.status.code(), pair.bitcoind.rpc(args).status.code());
         let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.starts_with("error code: -25\n"), "{stderr}");
         assert!(stderr.contains("maxfeerate:"), "{stderr}");
         assert!(!stderr.contains("-maxtxfee"), "{stderr}");
     }
@@ -7298,15 +7314,9 @@ fn replacements_get_the_answers_of_bitcoind() {
     let (no_relay_fee, _, _) = pair.spend(&[pair.coins[0]], 2_001);
     let (spends_conflict, _, _) = pair.spend(&[pair.coins[0], first_coin], 9_000);
     let (accepted_hex, accepted, _) = pair.spend(&[pair.coins[0], pair.coins[1]], 9_000);
-    for hex in [&same_fees, &no_relay_fee, &accepted_hex] {
+    for hex in [&same_fees, &no_relay_fee, &spends_conflict, &accepted_hex] {
         pair.assert_same(&["testmempoolaccept", &format!("[\"{hex}\"]")]);
     }
-    let conflict_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{spends_conflict}\"]")]);
-    assert!(
-        conflict_test.contains(r#""reject-reason": "bad-txns-spends-conflicting-tx""#),
-        "{conflict_test}"
-    );
-    assert!(!conflict_test.contains("reject-details"), "{conflict_test}");
     for hex in [&same_fees, &no_relay_fee, &spends_conflict] {
         pair.assert_same(&["sendrawtransaction", hex]);
     }
@@ -7345,15 +7355,7 @@ fn blocks_and_reorgs_change_the_mempool_as_in_bitcoind() {
     pair.wait_for_mempools(&[&child, &other]);
     pair.assert_same(&["getmempoolentry", &loser]);
     pair.assert_same(&["sendrawtransaction", &parent_hex]);
-    let confirmed_test = pair.elo_cli(&["testmempoolaccept", &format!("[\"{parent_hex}\"]")]);
-    assert!(
-        confirmed_test.contains(r#""reject-reason": "txn-already-known""#),
-        "{confirmed_test}"
-    );
-    assert!(
-        !confirmed_test.contains("reject-details"),
-        "{confirmed_test}"
-    );
+    pair.assert_same(&["testmempoolaccept", &format!("[\"{parent_hex}\"]")]);
 
     let tip = pair.bitcoind.cli(&["getbestblockhash"]);
     pair.bitcoind.cli(&["invalidateblock", tip.trim_end()]);
