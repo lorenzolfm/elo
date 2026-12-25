@@ -212,6 +212,17 @@ pub(crate) struct ActiveIndexHeights {
     pub(crate) txid: Option<usize>,
 }
 
+impl ActiveIndexHeights {
+    fn up_to(self, height_max: usize) -> ActiveIndexHeights {
+        let clamp = |height: Option<usize>| height.map(|height| height.min(height_max));
+        ActiveIndexHeights {
+            blockfilter: clamp(self.blockfilter),
+            txpos: clamp(self.txpos),
+            txid: clamp(self.txid),
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProduceHintsError {
@@ -619,8 +630,26 @@ pub(crate) struct ChainInner {
     blocks_connected: u64,
     work_min: crate::pow::Work,
     store: StoreState,
+    utxo_io: UtxoIo,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
     connect_log: Option<Vec<LoggedBlock>>,
+}
+
+#[derive(Debug, Default)]
+enum UtxoIo {
+    #[default]
+    Idle,
+    CheckpointReady(Option<UncommittedBatch>),
+    CheckpointRunning(Option<UncommittedBatch>),
+    CompactionReady,
+    CompactionRunning,
+}
+
+#[derive(Debug)]
+struct UncommittedBatch {
+    connected_before: usize,
+    rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
+    logged: Vec<LoggedBlock>,
 }
 
 #[derive(Clone, Debug)]
@@ -880,6 +909,102 @@ impl StoreCommit {
             store: inner.store,
             result,
         }
+    }
+}
+
+#[derive(Debug)]
+enum UtxoJobStorage {
+    Detached(Box<dyn crate::storage::Storage>),
+    Locked(SharedHeaderStore),
+}
+
+impl UtxoJobStorage {
+    fn new(
+        detached: Option<Box<dyn crate::storage::Storage>>,
+        store: &SharedHeaderStore,
+    ) -> UtxoJobStorage {
+        detached.map_or_else(
+            || UtxoJobStorage::Locked(std::sync::Arc::clone(store)),
+            UtxoJobStorage::Detached,
+        )
+    }
+
+    fn with<T>(self, write: impl FnOnce(&mut dyn crate::storage::Storage) -> T) -> T {
+        match self {
+            UtxoJobStorage::Detached(mut storage) => write(storage.as_mut()),
+            UtxoJobStorage::Locked(store) => write(lock_header_store(&store).storage_mut()),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum UtxoWork {
+    Checkpoint {
+        blocks: Box<crate::storage::StagedBlocksPrepareSnapshot>,
+        forest: crate::utxo_forest::ForestFlushJob,
+    },
+    Compaction(crate::utxo_forest::ForestCompactionJob),
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct UtxoJob {
+    chain_id: ChainId,
+    storage: UtxoJobStorage,
+    work: UtxoWork,
+}
+
+#[derive(Debug)]
+struct PreparedCheckpoint {
+    blocks: crate::storage::PreparedBlocksCommit,
+    forest: Option<crate::utxo_forest::PreparedForestFlush>,
+}
+
+#[derive(Debug)]
+enum UtxoWorkResult {
+    Checkpoint(Result<Box<PreparedCheckpoint>, crate::storage::StorageError>),
+    Compaction(
+        Result<
+            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
+            crate::storage::StorageError,
+        >,
+    ),
+}
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct CompletedUtxoJob {
+    chain_id: ChainId,
+    result: UtxoWorkResult,
+}
+
+impl UtxoJob {
+    pub(crate) fn run(self) -> CompletedUtxoJob {
+        let UtxoJob {
+            chain_id,
+            storage,
+            work,
+        } = self;
+        let result = match work {
+            UtxoWork::Checkpoint { blocks, forest } => {
+                UtxoWorkResult::Checkpoint(storage.with(|storage| {
+                    let blocks = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
+                        *blocks, storage,
+                    )?;
+                    let forest = forest
+                        .run(storage)
+                        .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                    Ok(Box::new(PreparedCheckpoint { blocks, forest }))
+                }))
+            }
+            UtxoWork::Compaction(forest) => UtxoWorkResult::Compaction(
+                storage
+                    .with(|storage| forest.run(storage))
+                    .map(|prepared| prepared.map(Box::new))
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error),
+            ),
+        };
+        CompletedUtxoJob { chain_id, result }
     }
 }
 
@@ -1490,9 +1615,10 @@ impl Chain {
         token: PendingCommitToken<T>,
         completed: CompletedStoreCommit,
     ) -> Result<T, ExtendError> {
-        self.inner
-            .borrow_mut()
-            .finish_header_commit(token, completed)
+        let mut inner = self.inner.borrow_mut();
+        let outcome = inner.finish_header_commit(token, completed)?;
+        inner.run_utxo_jobs().map_err(ExtendError::Storage)?;
+        Ok(outcome)
     }
 
     pub(crate) fn extend(
@@ -1672,7 +1798,15 @@ impl Chain {
         first: &crate::block::CheckedBlock,
         rest: Vec<(crate::block::CheckedBlock, crate::p2p_bounds::PeerId)>,
     ) -> crate::chain_owner::NodeConnectBlocksOutcome {
-        crate::chain_owner::connect_window_blocks(&mut self.inner.borrow_mut(), first, rest)
+        let mut inner = self.inner.borrow_mut();
+        let outcome = crate::chain_owner::connect_window_blocks(&mut inner, first, rest);
+        match inner.run_utxo_jobs() {
+            Ok(()) => outcome,
+            Err(error) => crate::chain_owner::NodeConnectBlocksOutcome::Storage {
+                error,
+                connected_height: inner.connected_height(),
+            },
+        }
     }
 
     pub fn tip(&self) -> Tip {
@@ -2525,6 +2659,7 @@ impl ChainInner {
             blocks_connected: 0,
             work_min,
             store: StoreState::Memory,
+            utxo_io: UtxoIo::Idle,
             snapshot_tx: None,
             connect_log: None,
         }
@@ -2536,7 +2671,12 @@ impl ChainInner {
 
     pub(crate) fn publish_snapshot(&self) {
         if let Some(tx) = &self.snapshot_tx {
-            let snapshot = self.snapshot();
+            let snapshot = if self.has_uncommitted_batch() {
+                let published = *tx.borrow();
+                self.refresh_storage_metrics(published)
+            } else {
+                self.snapshot()
+            };
             tx.send_if_modified(|previous| {
                 if *previous == snapshot {
                     return false;
@@ -2547,7 +2687,29 @@ impl ChainInner {
         }
     }
 
+    fn storage_metrics(&self) -> (u64, ActiveIndexHeights) {
+        match &self.store {
+            StoreState::Persistent(store) => {
+                let guard = lock_header_store(store);
+                (store.size_on_disk(), self.active_indexes(&guard))
+            }
+            StoreState::Memory | StoreState::CommitInFlight => Default::default(),
+        }
+    }
+
+    fn refresh_storage_metrics(&self, published: ChainSnapshot) -> ChainSnapshot {
+        let (size_on_disk, indexes) = self.storage_metrics();
+        let connected_height = published.utxo.height();
+        assert!(connected_height <= self.connected_height());
+        ChainSnapshot {
+            size_on_disk,
+            indexes: indexes.up_to(connected_height),
+            ..published
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> ChainSnapshot {
+        assert!(!self.has_uncommitted_batch());
         let blocks = self.connected_height();
         assert!(self.blocks_connected >= u64::try_from(blocks).expect("usize fits in u64"));
         let header = *self.header_at(blocks);
@@ -2556,13 +2718,7 @@ impl ChainInner {
             unreachable!("a header of the chain has bits with no target");
         };
         let best_block_median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
-        let (size_on_disk, indexes) = match &self.store {
-            StoreState::Persistent(store) => {
-                let guard = lock_header_store(store);
-                (store.size_on_disk(), self.active_indexes(&guard))
-            }
-            StoreState::Memory | StoreState::CommitInFlight => Default::default(),
-        };
+        let (size_on_disk, indexes) = self.storage_metrics();
         ChainSnapshot {
             indexes,
             chain_id: self.id,
@@ -2974,6 +3130,7 @@ impl ChainInner {
         work_min: crate::pow::Work,
     ) -> Result<Option<StoreCommit>, crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         if self.work < work_min {
             assert_eq!(self.utxo.height(), 0);
             assert_eq!(self.blocks_connected, 0);
@@ -3069,6 +3226,7 @@ impl ChainInner {
         clock: u64,
     ) -> Result<ChainStep<()>, ExtendError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         let Some(first) = headers.first() else {
             return Ok(ChainStep::Done(()));
         };
@@ -3085,6 +3243,7 @@ impl ChainInner {
         work_min: crate::pow::Work,
     ) -> Result<Option<ExtendStep>, ExtendError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         let Some(first) = headers.first() else {
             return Ok(Some(ExtendStep::Done(Extended::Kept)));
         };
@@ -3147,6 +3306,7 @@ impl ChainInner {
         work_min: crate::pow::Work,
     ) -> Result<ExtendStep, ExtendError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         assert!(branch.fork_height < self.below_tip.len());
         let fork_hash = self.header_at(branch.fork_height).hash();
         match &branch.above_fork {
@@ -3606,6 +3766,7 @@ impl ChainInner {
         assert_eq!(token.chain_id, self.id);
         assert_eq!(completed.chain_id, self.id);
         assert_eq!(completed.kind, CommitKind::Headers);
+        assert!(self.can_change());
         lock_header_store(&completed.store).set_commit_in_flight(false);
         self.store = StoreState::Persistent(completed.store);
         if let Err(error) = completed.result {
@@ -3630,7 +3791,7 @@ impl ChainInner {
             self.publish_snapshot();
         }
         if should_compact_after_reorg {
-            self.maybe_compact().map_err(ExtendError::Storage)?;
+            self.utxo_io = UtxoIo::CompactionReady;
         }
         Ok(token.outcome)
     }
@@ -4399,132 +4560,302 @@ impl ChainInner {
                 .is_some_and(crate::utxo_forest::ExternalCoinForest::needs_recovery)
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
+    fn can_change(&self) -> bool {
+        matches!(self.utxo_io, UtxoIo::Idle | UtxoIo::CompactionReady)
+    }
+
+    pub(crate) fn has_uncommitted_batch(&self) -> bool {
+        matches!(
+            self.utxo_io,
+            UtxoIo::CheckpointReady(Some(_)) | UtxoIo::CheckpointRunning(Some(_))
+        )
+    }
+
+    pub(crate) fn is_compacting(&self) -> bool {
+        matches!(self.utxo_io, UtxoIo::CompactionRunning)
+    }
+
+    pub(crate) fn request_checkpoint(&mut self) {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
-        self.checkpoint_utxo()?;
-        self.publish_snapshot();
-        self.maybe_compact()?;
-        if let StoreState::Persistent(store) = &self.store {
-            crate::index::flush_indexes(store)?;
+        assert!(self.can_change());
+        self.utxo_io = UtxoIo::CheckpointReady(None);
+    }
+
+    pub(crate) fn flush_indexes(&self) -> Result<(), crate::storage::StorageError> {
+        match &self.store {
+            StoreState::Persistent(store) => crate::index::flush_indexes(store),
+            StoreState::Memory | StoreState::CommitInFlight => Ok(()),
+        }
+    }
+
+    pub(crate) fn start_utxo_job(
+        &mut self,
+    ) -> Result<Option<UtxoJob>, crate::storage::StorageError> {
+        match std::mem::take(&mut self.utxo_io) {
+            UtxoIo::Idle => Ok(None),
+            UtxoIo::CheckpointReady(batch) => match self.begin_checkpoint() {
+                Ok(Some(job)) => {
+                    self.utxo_io = UtxoIo::CheckpointRunning(batch);
+                    Ok(Some(job))
+                }
+                Ok(None) => {
+                    self.accept_batch(batch);
+                    self.publish_snapshot();
+                    self.begin_compaction()
+                }
+                Err(error) => {
+                    self.drop_batch(batch);
+                    Err(error)
+                }
+            },
+            UtxoIo::CompactionReady => self.begin_compaction(),
+            UtxoIo::CheckpointRunning(_) | UtxoIo::CompactionRunning => {
+                unreachable!("the chain runs one UTXO job at a time")
+            }
+        }
+    }
+
+    pub(crate) fn finish_utxo_job(
+        &mut self,
+        completed: CompletedUtxoJob,
+    ) -> Result<(), crate::storage::StorageError> {
+        assert_eq!(completed.chain_id, self.id);
+        match (std::mem::take(&mut self.utxo_io), completed.result) {
+            (UtxoIo::CheckpointRunning(batch), UtxoWorkResult::Checkpoint(prepared)) => {
+                if let Err(error) = self.commit_checkpoint(prepared) {
+                    self.drop_batch(batch);
+                    return Err(error);
+                }
+                self.accept_batch(batch);
+                self.publish_snapshot();
+                self.utxo_io = UtxoIo::CompactionReady;
+                Ok(())
+            }
+            (UtxoIo::CompactionRunning, UtxoWorkResult::Compaction(prepared)) => {
+                self.commit_compaction(prepared)
+            }
+            (state, result) => unreachable!("{result:?} does not complete {state:?}"),
+        }
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn run_utxo_jobs(&mut self) -> Result<(), crate::storage::StorageError> {
+        while let Some(job) = self.start_utxo_job()? {
+            self.finish_utxo_job(job.run())?;
         }
         Ok(())
     }
 
-    fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
+    #[cfg(test)]
+    pub(crate) fn flush(&mut self) -> Result<(), crate::storage::StorageError> {
+        self.request_checkpoint();
+        self.run_utxo_jobs()?;
+        self.flush_indexes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn checkpoint_utxo(&mut self) -> Result<(), crate::storage::StorageError> {
+        assert!(self.can_change());
+        match self.begin_checkpoint()? {
+            Some(job) => {
+                self.utxo_io = UtxoIo::CheckpointRunning(None);
+                let result = self.finish_utxo_job(job.run());
+                self.utxo_io = UtxoIo::Idle;
+                result
+            }
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
+        assert!(self.can_change());
+        self.utxo_io = UtxoIo::CompactionReady;
+        self.run_utxo_jobs()
+    }
+
+    fn ensure_healthy(&self) -> Result<(), crate::storage::StorageError> {
         if self.needs_recovery() {
             return Err(crate::utxo_forest::ForestError::Checkpoint(
                 crate::grid::GridCheckpointError::NeedsRecovery,
             )
             .to_storage_error());
         }
+        Ok(())
+    }
+
+    fn begin_checkpoint(&mut self) -> Result<Option<UtxoJob>, crate::storage::StorageError> {
+        self.ensure_healthy()?;
         let StoreState::Persistent(store) = &self.store else {
-            return Ok(());
+            return Ok(None);
         };
-        let plan = {
+        let crate::storage::StagedBlocksPreparePlan { snapshot, storage } = {
             let store = lock_header_store(store);
             assert_eq!(store.staged_blocks_height(), self.utxo.height());
             assert_eq!(store.staged_next_out_num(), self.utxo.next_out_num());
             if store.staged_blocks_height() == store.blocks_height() {
                 assert!(self.utxo.nursery().is_empty());
-                return Ok(());
+                return Ok(None);
             }
             assert!(store.staged_blocks_height() > store.blocks_height());
             store.begin_prepare_staged_blocks_for_commit()?
         };
-        let Some(forest) = self.utxo.forest_mut() else {
-            panic!("persistent store has a forest");
+        let storage = UtxoJobStorage::new(storage, store);
+        let forest = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest")
+            .begin_flush(true)
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        Ok(Some(UtxoJob {
+            chain_id: self.id,
+            storage,
+            work: UtxoWork::Checkpoint {
+                blocks: Box::new(snapshot),
+                forest,
+            },
+        }))
+    }
+
+    fn commit_checkpoint(
+        &mut self,
+        prepared: Result<Box<PreparedCheckpoint>, crate::storage::StorageError>,
+    ) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &self.store else {
+            unreachable!("a checkpoint runs with a persistent store");
         };
-        let (prepared_blocks, prepared_forest) = if let Some(plan) = plan {
-            let crate::storage::StagedBlocksPreparePlan {
-                snapshot,
-                mut storage,
-            } = *plan;
-            let prepared_blocks = crate::storage::HeaderStore::prepare_staged_blocks_with_storage(
-                snapshot,
-                storage.as_mut(),
-            )?;
-            (
-                prepared_blocks,
-                forest.prepare_flush_all(storage.as_mut(), true),
-            )
-        } else {
-            let mut store = lock_header_store(store);
-            let prepared_blocks = store.prepare_staged_blocks_for_commit()?;
-            (
-                prepared_blocks,
-                forest.prepare_flush_all(store.storage_mut(), true),
-            )
+        let coins_count = self.utxo.coins_count();
+        let forest = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest");
+        let PreparedCheckpoint {
+            blocks,
+            forest: prepared_forest,
+        } = match prepared {
+            Ok(prepared) => *prepared,
+            Err(error) => {
+                forest.cancel_checkpoint();
+                return Err(error);
+            }
         };
-        let prepared_forest =
-            prepared_forest.map_err(crate::utxo_forest::ForestError::to_storage_error)?;
         let mut store = lock_header_store(store);
         let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-            coins_count: self.utxo.coins_count(),
+            coins_count,
             grid: prepared_forest
                 .as_ref()
                 .map(|flush| flush.grid_checkpoint().clone())
                 .or_else(|| store.utxo_checkpoint().grid.clone()),
         };
-        if let Err(error) = store.commit_prepared_blocks_and_utxo(prepared_blocks, utxo_checkpoint)
-        {
-            if let Some(forest) = self.utxo.forest_mut() {
-                forest.mark_needs_recovery();
-            }
+        if let Err(error) = store.commit_prepared_blocks_and_utxo(blocks, utxo_checkpoint) {
+            forest.mark_needs_recovery();
             return Err(error);
         }
-        if let Some(flush) = prepared_forest
-            && let Some(forest) = self.utxo.forest_mut()
-        {
+        if let Some(flush) = prepared_forest {
             let (flushes, flush_bytes) = forest.finish_flush(flush);
             self.utxo.record_flush(flushes, flush_bytes);
+        } else {
+            forest.cancel_checkpoint();
         }
         assert_eq!(store.blocks_height(), self.utxo.height());
         assert!(self.utxo.nursery().is_empty());
         Ok(())
     }
 
-    fn maybe_compact(&mut self) -> Result<(), crate::storage::StorageError> {
-        let StoreState::Persistent(store) = &self.store else {
-            return Ok(());
+    fn accept_batch(&mut self, batch: Option<UncommittedBatch>) {
+        let Some(batch) = batch else {
+            return;
         };
-        let height = self.utxo.height();
-        let coins_count = self.utxo.coins_count();
-        assert!(self.utxo.nursery().is_empty());
+        assert_eq!(
+            batch.connected_before + batch.rollbacks.len(),
+            self.utxo.height()
+        );
+        self.log_connected(batch.logged);
+        self.blocks_connected = self
+            .blocks_connected
+            .saturating_add(u64::try_from(batch.rollbacks.len()).expect("usize fits in u64"));
+        assert!(
+            self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
+        );
+    }
+
+    fn drop_batch(&mut self, batch: Option<UncommittedBatch>) {
+        if self.needs_recovery() {
+            self.accept_batch(batch);
+            return;
+        }
+        let Some(batch) = batch else {
+            return;
+        };
+        if let StoreState::Persistent(store) = &self.store {
+            lock_header_store(store).discard_staged_blocks_to(batch.connected_before);
+        }
+        self.rollback_batch(batch.rollbacks);
+        assert_eq!(self.utxo.height(), batch.connected_before);
+    }
+
+    fn begin_compaction(&mut self) -> Result<Option<UtxoJob>, crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(None);
+        };
         let forest = self
             .utxo
             .forest_mut()
             .expect("persistent store has a forest");
-        let needs_compaction = forest.needs_compaction().is_some();
-        let utxo_storage = {
-            let store = lock_header_store(store);
-            assert_eq!(store.staged_blocks_height(), store.blocks_height());
-            assert_eq!(height, store.blocks_height());
-            assert_eq!(coins_count, store.utxo_checkpoint().coins_count);
-            if !needs_compaction {
+        if forest.needs_compaction().is_none() {
+            return Ok(None);
+        }
+        let detached = lock_header_store(store).storage().utxo_grid_storage();
+        let storage = UtxoJobStorage::new(detached, store);
+        let work = forest
+            .begin_compaction(COMPACTION_STEPS_PER_CHECKPOINT_MAX)
+            .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+        self.utxo_io = UtxoIo::CompactionRunning;
+        Ok(Some(UtxoJob {
+            chain_id: self.id,
+            storage,
+            work: UtxoWork::Compaction(work),
+        }))
+    }
+
+    fn commit_compaction(
+        &mut self,
+        prepared: Result<
+            Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
+            crate::storage::StorageError,
+        >,
+    ) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &self.store else {
+            unreachable!("a compaction runs with a persistent store");
+        };
+        let forest = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest");
+        let prepared = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                forest.cancel_checkpoint();
                 return Ok(());
             }
-            store.storage().utxo_grid_storage()
+            Err(error) => {
+                forest.cancel_checkpoint();
+                return Err(error);
+            }
         };
-        let prepared = if let Some(mut storage) = utxo_storage {
-            forest.prepare_compact_batch(storage.as_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
-        } else {
+        let result = {
             let mut store = lock_header_store(store);
-            forest.prepare_compact_batch(store.storage_mut(), COMPACTION_STEPS_PER_CHECKPOINT_MAX)
-        }
-        .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
-        let Some(prepared) = prepared else {
-            return Ok(());
+            let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+                coins_count: store.utxo_checkpoint().coins_count,
+                grid: Some(prepared.grid_checkpoint().clone()),
+            };
+            store.commit_utxo_only(utxo_checkpoint)
         };
-        let utxo_checkpoint = crate::storage::UtxoCheckpoint {
-            coins_count,
-            grid: Some(prepared.grid_checkpoint().clone()),
-        };
-        let result = lock_header_store(store).commit_utxo_only(utxo_checkpoint);
         if let Err(error) = result {
             forest.mark_needs_recovery();
             return Err(error);
         }
-        let report = forest.finish_compact_step(prepared);
+        let report = forest.finish_compact_step(*prepared);
         self.utxo.record_compaction(report.output_bytes);
         self.publish_snapshot();
         Ok(())
@@ -4548,6 +4879,22 @@ impl ChainInner {
 
     #[cfg(any(test, fuzzing))]
     pub(crate) fn connect_blocks_indexed(
+        &mut self,
+        first: &crate::block::CheckedBlock,
+        rest: &[&crate::block::CheckedBlock],
+    ) -> Result<
+        (
+            crate::utxo::ConnectedBlock,
+            Vec<crate::utxo::ConnectedBlock>,
+        ),
+        ConnectBlocksError,
+    > {
+        let connected = self.connect_whole_batch(first, rest)?;
+        self.run_utxo_jobs().map_err(ConnectBlocksError::Storage)?;
+        Ok(connected)
+    }
+
+    pub(crate) fn connect_whole_batch(
         &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
@@ -4667,6 +5014,7 @@ impl ChainInner {
         &mut self,
     ) -> Result<usize, crate::storage::StorageError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         let connected_height = self.connected_height();
         let dropped = self.below_tip.len() - connected_height;
         if dropped == 0 {
@@ -4724,7 +5072,9 @@ impl ChainInner {
         blocks: &[&crate::block::CheckedBlock],
     ) -> Result<crate::transaction::Amount, ConnectBlocksError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         assert_eq!(headers.len(), blocks.len());
+        self.ensure_healthy().map_err(ConnectBlocksError::Storage)?;
         let connected_before = self.utxo.height();
         let tip_before = self.tip();
         let connected_work_before = self.connected_work;
@@ -4823,6 +5173,7 @@ impl ChainInner {
         stop_on_flush: bool,
     ) -> Result<ConnectedBatch, ConnectBlocksError> {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
         let connected_before = self.utxo.height();
         let has_store = matches!(self.store, StoreState::Persistent(_));
         let total_blocks = 1 + rest.len();
@@ -5001,6 +5352,8 @@ impl ChainInner {
         ConnectBlocksError,
     > {
         assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
+        self.ensure_healthy().map_err(ConnectBlocksError::Storage)?;
         let connected_before = self.utxo.height();
         let ConnectedBatch {
             first: first_connected,
@@ -5067,48 +5420,33 @@ impl ChainInner {
             }
             assert_eq!(self.utxo.next_out_num(), staged_next_out_num);
         }
-        const { assert!(usize::BITS <= u64::BITS) };
-        let count = (1 + connected_rest_len) as u64;
-        let mut flushed = false;
+        let batch = UncommittedBatch {
+            connected_before,
+            rollbacks,
+            logged: if self.connect_log.is_some() {
+                std::iter::once(first)
+                    .chain(rest[..connected_rest_len].iter().copied())
+                    .map(LoggedBlock::new)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+        };
         if self.utxo.needs_flush() {
-            if let Err(error) = self.checkpoint_utxo() {
-                if self.needs_recovery() {
-                    self.log_connected(first, &rest[..connected_rest_len]);
-                    self.blocks_connected = self.blocks_connected.saturating_add(count);
-                    assert!(self.blocks_connected >= self.utxo.height() as u64);
-                } else {
-                    if let StoreState::Persistent(store) = &self.store {
-                        lock_header_store(store).discard_staged_blocks_to(connected_before);
-                    }
-                    self.rollback_batch(rollbacks);
-                    assert_eq!(self.utxo.height(), connected_before);
-                }
-                return Err(ConnectBlocksError::Storage(error));
-            }
-            flushed = true;
-        }
-        self.log_connected(first, &rest[..connected_rest_len]);
-        self.blocks_connected = self.blocks_connected.saturating_add(count);
-        assert!(
-            self.blocks_connected >= u64::try_from(self.utxo.height()).expect("usize fits in u64")
-        );
-        self.publish_snapshot();
-        if flushed {
-            self.maybe_compact().map_err(ConnectBlocksError::Storage)?;
+            self.utxo_io = UtxoIo::CheckpointReady(Some(batch));
+        } else {
+            self.accept_batch(Some(batch));
+            self.publish_snapshot();
         }
         Ok((first_connected, rest_connected))
     }
 
-    fn log_connected(
-        &mut self,
-        first: &crate::block::CheckedBlock,
-        rest: &[&crate::block::CheckedBlock],
-    ) {
-        if let Some(log) = &mut self.connect_log {
-            let first_height = first.position().height().get();
-            while log.pop_if(|block| block.height >= first_height).is_some() {}
-            log.push(LoggedBlock::new(first));
-            log.extend(rest.iter().map(|block| LoggedBlock::new(block)));
+    fn log_connected(&mut self, connected: Vec<LoggedBlock>) {
+        if let Some(log) = &mut self.connect_log
+            && let Some(first) = connected.first()
+        {
+            while log.pop_if(|block| block.height >= first.height).is_some() {}
+            log.extend(connected);
         }
     }
 
@@ -6554,6 +6892,7 @@ mod tests {
             blocks_connected: 0,
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
+            utxo_io: super::UtxoIo::Idle,
             snapshot_tx: None,
             connect_log: None,
         })
@@ -14400,6 +14739,7 @@ mod tests {
             .fail_superblock_write
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(sb_crash_inner.maybe_compact().is_err());
+        assert!(sb_crash_inner.utxo.forest_mut().unwrap().needs_recovery());
         sb_crash_gated
             .fail_superblock_write
             .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -15431,6 +15771,7 @@ mod tests {
             .borrow_mut()
             .connect_blocks_indexed_up_to_flush(&checked_flush_batch[0], &flush_rest_refs)
             .unwrap();
+        flush_chain.inner.borrow_mut().run_utxo_jobs().unwrap();
         let flushes_after = flush_chain
             .inner
             .borrow()

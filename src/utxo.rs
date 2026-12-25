@@ -436,6 +436,7 @@ pub(crate) struct TrialCheckpoint {
     spent_bitset: Option<crate::swiftsync::SpentBitset>,
 }
 
+#[derive(Debug)]
 pub(crate) struct BatchBlockRollback {
     prev_hash: bitcoin_hashes::sha256d::Hash,
     prev_coins_count: u64,

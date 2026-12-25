@@ -1805,10 +1805,12 @@ impl Server {
                     .header_info(hash)
                     .await
                     .map_err(chain_unavailable)?;
-                let is_connected = info.is_some_and(|info| {
+                let best = self.best_block();
+                let is_published = info.is_some_and(|info| {
                     matches!(info.status, crate::chain::HeaderStatus::Connected { .. })
+                        && info.height <= best.height
                 });
-                is_connected.then(|| self.best_block())
+                is_published.then_some(best)
             }
         })
     }
@@ -5959,6 +5961,77 @@ mod tests {
             field(error, "message").as_str(),
             Some("waitforblockheight is not available in a batch")
         );
+    }
+
+    #[test]
+    fn waitforblock_answers_with_the_block_only_after_its_checkpoint_commits() {
+        let (_, block) = chain_with_connected_block();
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain_owner::test_support::open_sim_chain(&storage),
+        );
+        chain.extend(&[block.header]);
+        let server = start_server(&chain, temp_cookie("wait-checkpoint")).unwrap();
+        let hash = crate::chain::hash_display(block.header.hash()).to_string();
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let body = format!(r#"{{"id":1,"method":"waitforblock","params":["{hash}"]}}"#);
+        let mut raw = Vec::new();
+        crate::serialize::Encode::encode(&block, &mut raw);
+        chain.block_on(async {
+            let position = chain
+                .handle
+                .block_position(std::num::NonZeroUsize::MIN)
+                .await
+                .unwrap()
+                .unwrap();
+            let checked = crate::block::CheckedBlock::decode_raw(position, &raw).unwrap();
+            let checkpoint = storage.pause_next(
+                crate::storage::FileId::BlockSegment(0),
+                crate::storage::Operation::Sync,
+            );
+            let connected = chain
+                .handle
+                .start_node_connect_blocks(Box::new(checked), Vec::new())
+                .await
+                .unwrap();
+            let held_checkpoint = checkpoint.wait();
+            let info = chain.handle.header_info(block.header.hash()).await.unwrap();
+            assert!(matches!(
+                info.unwrap().status,
+                crate::chain::HeaderStatus::Connected { .. }
+            ));
+            assert_eq!(server.best_block().height, 0);
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("a block with a running checkpoint waits");
+            };
+            drop(held_checkpoint);
+            let crate::http::Response::Ok { body, .. } = wait.reply.await else {
+                panic!("the wait ends with the block");
+            };
+            assert_eq!(
+                body,
+                format!(
+                    "{{\"result\":{{\"hash\":\"{hash}\",\"height\":1}},\"error\":null,\"id\":1}}\n"
+                )
+            );
+            assert!(matches!(
+                connected.await.unwrap(),
+                crate::chain_owner::NodeConnectBlocksOutcome::Connected { .. }
+            ));
+        });
     }
 
     #[test]

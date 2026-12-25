@@ -304,23 +304,20 @@ fn connect(
     chain: &mut crate::chain::ChainInner,
     blocks: &[&crate::block::CheckedBlock],
 ) -> Result<Vec<crate::utxo::ConnectedBlock>, SubmitError> {
-    let mut connected = Vec::with_capacity(blocks.len());
-    while let Some((first, rest)) = blocks[connected.len()..].split_first() {
-        match chain.connect_blocks_indexed_up_to_flush(first, rest) {
-            Ok((step_first, step_rest)) => {
-                connected.push(step_first);
-                connected.extend(step_rest);
-            }
-            Err(crate::chain::ConnectBlocksError::Block { error, .. }) => {
-                unreachable!("a block that passed its trial does not connect: {error:?}");
-            }
-            Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-                return Err(SubmitError::Storage(error));
-            }
+    let Some((first, rest)) = blocks.split_first() else {
+        return Ok(Vec::new());
+    };
+    match chain.connect_whole_batch(first, rest) {
+        Ok((first, rest)) => {
+            let connected: Vec<_> = std::iter::once(first).chain(rest).collect();
+            assert_eq!(connected.len(), blocks.len());
+            Ok(connected)
         }
+        Err(crate::chain::ConnectBlocksError::Block { error, .. }) => {
+            unreachable!("a block that passed its trial does not connect: {error:?}");
+        }
+        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
     }
-    assert_eq!(connected.len(), blocks.len());
-    Ok(connected)
 }
 
 fn commit_and_connect(
