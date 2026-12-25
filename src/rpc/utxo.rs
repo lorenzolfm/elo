@@ -499,64 +499,8 @@ mod tests {
                 finish(start(notification).await).await,
                 crate::http::Response::NoContent
             ));
-            let crate::http::Answer::Reply(batch) = start(&format!("[{}]", body("[]"))).await
-            else {
-                panic!("a batch never waits");
-            };
-            let batch = ok_json(batch);
-            let crate::json::Value::Array(replies) = &batch else {
-                panic!("a batch gets an array");
-            };
-            assert_eq!(replies.len(), 1);
-            let batch_error = field(&replies[0], "error");
-            assert_eq!(
-                field(batch_error, "code").as_i64(),
-                Some(super::super::RPC_INVALID_REQUEST)
-            );
-            assert_eq!(
-                field(batch_error, "message").as_str(),
-                Some("gettxoutsetinfo is not available in a batch")
-            );
-            assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
 
             let scan_slot = chain.handle.utxo_scans.lock().await;
-            let best_hash = crate::chain::hash_display(block.header.hash()).to_string();
-            let mixed = format!(
-                r#"[{{"jsonrpc":"2.0","id":1,"method":"getbestblockhash","params":[]}},{},{notification}]"#,
-                body("[]")
-            );
-            let crate::http::Answer::Reply(mixed_reply) = start(&mixed).await else {
-                panic!("a batch never waits");
-            };
-            let mixed_reply = ok_json(mixed_reply);
-            let crate::json::Value::Array(mixed_replies) = &mixed_reply else {
-                panic!("a batch gets an array");
-            };
-            assert_eq!(mixed_replies.len(), 2);
-            assert_eq!(
-                field(&mixed_replies[0], "result").as_str(),
-                Some(best_hash.as_str())
-            );
-            let mixed_error = field(&mixed_replies[1], "error");
-            assert_eq!(
-                field(mixed_error, "code").as_i64(),
-                Some(super::super::RPC_INVALID_REQUEST)
-            );
-            assert_eq!(
-                field(mixed_error, "message").as_str(),
-                Some("gettxoutsetinfo is not available in a batch")
-            );
-            let crate::http::Answer::Reply(notification_batch) =
-                start(&format!("[{notification}]")).await
-            else {
-                panic!("a batch never waits");
-            };
-            assert!(matches!(
-                notification_batch,
-                crate::http::Response::NoContent
-            ));
-            assert_eq!(server.waits.available_permits(), crate::http::WAITS_MAX);
-
             let mut waits = Vec::new();
             for _ in 0..crate::http::WAITS_MAX {
                 let crate::http::Answer::Wait(mut wait) = start(&body("[]")).await else {
@@ -571,6 +515,26 @@ mod tests {
             };
             let refused = field(&ok_json(refused), "error").to_json();
             assert!(refused.contains("Too many wait requests"), "{refused}");
+
+            let batch = async |items: &str| {
+                let crate::http::Answer::Reply(reply) = start(&format!("[{items}]")).await else {
+                    panic!("a batch never waits");
+                };
+                reply
+            };
+            assert_eq!(
+                batch(notification).await,
+                crate::http::Response::NoContent
+            );
+            let best_block = r#"{"jsonrpc":"2.0","id":2,"method":"getbestblockhash"}"#;
+            let mixed = format!("{},{notification},{best_block}", body("[]"));
+            assert_eq!(
+                ok_json(batch(&mixed).await).to_json(),
+                format!(
+                    r#"[{{"jsonrpc":"2.0","error":{{"code":-32600,"message":"gettxoutsetinfo is not available in a batch"}},"id":1}},{{"jsonrpc":"2.0","result":"{}","id":2}}]"#,
+                    crate::chain::hash_display(block.header.hash())
+                )
+            );
 
             server.stop();
             let assert_refused = async |answer| {
