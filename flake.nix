@@ -246,9 +246,12 @@
               BITCOIND = bitcoind;
               BITCOIN_CLI = bitcoinCli;
               preCheck = ''
+                minimum=8
                 threads="$(nproc)"
-                if (( ''${NIX_BUILD_CORES:-0} > 0 && NIX_BUILD_CORES < threads )); then
-                  threads="$NIX_BUILD_CORES"
+                limit="''${NIX_BUILD_CORES:-0}"
+                if (( limit > 0 )); then
+                  limit="$(( limit > minimum ? limit : minimum ))"
+                  threads="$(( limit < threads ? limit : threads ))"
                 fi
                 export NEXTEST_TEST_THREADS="$threads"
                 echo "elo-test: NIX_BUILD_CORES=''${NIX_BUILD_CORES:-} nproc=$(nproc) test threads=$NEXTEST_TEST_THREADS"
