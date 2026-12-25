@@ -3297,22 +3297,22 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         .map_err(RunStop::Stdout)
     }
 
-    fn apply_peer_reorgs(&mut self, reorgs: Vec<(usize, usize)>) -> Option<Reorg> {
+    fn apply_peer_reorg(&mut self, reorg: crate::chain_owner::AppliedReorg) -> Reorg {
         assert!(self.in_flight_connect.is_none());
-        let connected_before = self.synced_connected_height;
-        let mut lowest_fork = None;
-        for (fork_height, connected_height) in reorgs {
-            self.downloader.reorg(fork_height, connected_height);
-            self.synced_connected_height = connected_height;
-            self.window_positions
-                .retain(|&height, _| height <= fork_height);
-            lowest_fork =
-                Some(lowest_fork.map_or(fork_height, |previous: usize| previous.min(fork_height)));
-        }
-        lowest_fork.map(|fork_height| Reorg {
+        let crate::chain_owner::AppliedReorg {
             fork_height,
-            disconnected: connected_before - self.synced_connected_height,
-        })
+            connected_height,
+        } = reorg;
+        assert!(connected_height <= self.synced_connected_height);
+        let disconnected = self.synced_connected_height - connected_height;
+        self.downloader.reorg(fork_height, connected_height);
+        self.synced_connected_height = connected_height;
+        self.window_positions
+            .retain(|&height, _| height <= fork_height);
+        Reorg {
+            fork_height,
+            disconnected,
+        }
     }
 
     async fn execute_chain_peer_message(
@@ -3348,8 +3348,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .node_syncing_receive(state, message, clock_secs, now)
                     .await
                 {
-                    Ok((reorgs, result)) => {
-                        *reorg = self.apply_peer_reorgs(reorgs);
+                    Ok((applied, result)) => {
+                        *reorg = applied.map(|applied| self.apply_peer_reorg(applied));
                         result.map_err(crate::net::RunError::from)
                     }
                     Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -3382,8 +3382,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     .node_synced_receive_non_block(state, message, clock_secs, now)
                     .await
                 {
-                    Ok((reorgs, result)) => {
-                        *reorg = self.apply_peer_reorgs(reorgs);
+                    Ok((applied, result)) => {
+                        *reorg = applied.map(|applied| self.apply_peer_reorg(applied));
                         result.map_err(crate::net::RunError::from)
                     }
                     Err(crate::chain_owner::ChainCallError::Closed) => {
@@ -3468,6 +3468,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.synced_connected_height = self.connected_height();
         if let Some(fork_height) = accepted.fork_height {
             self.rewind_peers_to(fork_height);
+            assert!(fork_height <= connected_before);
             let reorg = Reorg {
                 fork_height,
                 disconnected: connected_before - fork_height,
@@ -10872,6 +10873,89 @@ mod tests {
                 ]
             );
             node.shutdown(None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_reorg_line_that_fails_to_write_stops_the_node_and_aborts_the_peer_task() {
+        runtime().block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let branch_a = mine_regtest_chain(network.genesis(), 1, 1, 721);
+            let branch_b = mine_regtest_chain(network.genesis(), 1, 2, 722);
+            let clock = u64::from(branch_b[1].header.time);
+
+            let chain = crate::chain_owner::test_support::TestChain::new(network);
+            chain
+                .handle
+                .extend_headers(crate::fixtures::headers_batch(&[branch_a[0].header]), clock)
+                .await
+                .unwrap()
+                .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_stale_tip = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let mut node = new_test_node(
+                &chain,
+                crate::peer_manager::PeerManager::new(
+                    mode.build_policy(Vec::new()).unwrap(),
+                    crate::addrman::AddrMan::new([72; 32], network, LoopbackOctetGroup::distinct()),
+                ),
+                DetRng(720),
+                &mode,
+                crate::net::Transport::V1Only,
+                &metrics,
+                &rpc_peers,
+                &rpc_stale_tip,
+                None,
+            );
+            let id = crate::peer_manager::PeerId::new(1);
+            let synced = make_synced_on_handle(
+                &node.chain,
+                crate::pow::chain_work_min(network),
+                crate::headerssync::Salt::new([7, 0], 0),
+                clock,
+                std::time::Instant::now(),
+            )
+            .await;
+            let _rx = insert_synthetic_peer(
+                &mut node,
+                id,
+                "127.0.0.172:18444".parse().unwrap(),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Synced(synced),
+            );
+            let (task_guard, task_end) = tokio::sync::oneshot::channel::<()>();
+            let meta = &mut node.connected.get_mut(&id).unwrap().meta;
+            meta.handle.abort();
+            meta.handle = tokio::spawn(async move {
+                let _guard = task_guard;
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+
+            let mut on_log = |event: &crate::logging::Event<'_>| match event {
+                crate::logging::Event::Reorg { .. } => {
+                    Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+                }
+                _ => Ok(()),
+            };
+            let payload = encode_headers_payload(&[branch_b[0].header, branch_b[1].header]);
+            let headers = || test_message(crate::protocol::HEADERS, &payload);
+            node.handle_peer_message(id, headers(), &mut on_log)
+                .await
+                .unwrap();
+            assert_reorg_counters(&metrics, 0, 0, 0);
+            let stop = node
+                .handle_peer_message(id, headers(), &mut on_log)
+                .await
+                .unwrap_err();
+            assert!(matches!(stop, super::RunStop::Stdout(_)));
+            assert_reorg_counters(&metrics, 1, 0, 0);
+            assert!(task_end.await.is_err());
         });
     }
 

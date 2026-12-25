@@ -90,19 +90,28 @@ type NodeWaitingReceiveResult = Result<
     crate::net_processing::PeerError,
 >;
 
+pub(crate) struct AppliedReorg {
+    pub(crate) fork_height: usize,
+    pub(crate) connected_height: usize,
+}
+
 struct RecordReorg {
-    reorgs: Vec<(usize, usize)>,
+    reorg: Option<AppliedReorg>,
 }
 
 impl RecordReorg {
     fn new() -> Self {
-        Self { reorgs: Vec::new() }
+        Self { reorg: None }
     }
 }
 
 impl crate::net_processing::BlockReorg for RecordReorg {
     fn reorg(&mut self, fork_height: usize, connected_height: usize) {
-        self.reorgs.push((fork_height, connected_height));
+        assert!(self.reorg.is_none());
+        self.reorg = Some(AppliedReorg {
+            fork_height,
+            connected_height,
+        });
     }
 }
 
@@ -132,7 +141,7 @@ pub(crate) enum NodeConnectBlocksOutcome {
 }
 
 type NodeSyncingReceiveResult = (
-    Vec<(usize, usize)>,
+    Option<AppliedReorg>,
     Result<
         (
             crate::net_processing::SyncingStateReceived,
@@ -143,7 +152,7 @@ type NodeSyncingReceiveResult = (
 );
 
 type NodeSyncedReceiveNonBlockResult = (
-    Vec<(usize, usize)>,
+    Option<AppliedReorg>,
     Result<
         (
             crate::net_processing::SyncedState,
@@ -1745,13 +1754,14 @@ fn owner_loop(
                 reply,
             } => {
                 let is_headers = message.msg_type() == crate::protocol::HEADERS;
-                let mut reorg = RecordReorg::new();
+                let mut recorder = RecordReorg::new();
                 let received =
-                    match state.receive_step(&mut inner, Some(&mut reorg), &message, clock, now) {
+                    match state.receive_step(&mut inner, Some(&mut recorder), &message, clock, now)
+                    {
                         Ok(crate::net_processing::SyncingStateStep::Done(received)) => Ok(received),
                         Ok(crate::net_processing::SyncingStateStep::Commit(pending, commit)) => {
                             let completed = commit.run();
-                            pending.finish(&mut inner, Some(&mut reorg), completed)
+                            pending.finish(&mut inner, Some(&mut recorder), completed)
                         }
                         Err(error) => Err(error),
                     };
@@ -1767,7 +1777,7 @@ fn owner_loop(
                     };
                     (received, progress)
                 });
-                let _ = reply.send((reorg.reorgs, result));
+                let _ = reply.send((recorder.reorg, result));
             }
             ChainCommand::NodeSyncedReceiveNonBlock {
                 state,
@@ -1776,21 +1786,25 @@ fn owner_loop(
                 now,
                 reply,
             } => {
-                let mut reorg = RecordReorg::new();
-                let result = match state
-                    .receive_step_non_block(&mut inner, &mut reorg, &message, clock, now)
-                {
+                let mut recorder = RecordReorg::new();
+                let result = match state.receive_step_non_block(
+                    &mut inner,
+                    &mut recorder,
+                    &message,
+                    clock,
+                    now,
+                ) {
                     Ok(crate::net_processing::SyncedStateStep::Done(next, received)) => {
                         Ok((next, received))
                     }
                     Ok(crate::net_processing::SyncedStateStep::Commit(pending, commit)) => {
                         let completed = commit.run();
-                        pending.finish(&mut inner, &mut reorg, completed)
+                        pending.finish(&mut inner, &mut recorder, completed)
                     }
                     Err(error) => Err(error),
                 };
                 inner.publish_snapshot();
-                let _ = reply.send((reorg.reorgs, result));
+                let _ = reply.send((recorder.reorg, result));
             }
             ChainCommand::NodeConnectBlocks { first, rest, reply } => {
                 #[cfg(test)]
