@@ -391,10 +391,10 @@ impl Publisher {
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
     ) {
-        let was_full = self.subscribers.len() == SUBSCRIBERS_MAX;
+        let count_before = self.subscribers.len();
         self.subscribers
             .retain_mut(|subscriber| subscriber.poll(context, metrics).is_ok());
-        if was_full && self.subscribers.len() < SUBSCRIBERS_MAX {
+        if count_before == SUBSCRIBERS_MAX && self.subscribers.len() != count_before {
             context.waker().wake_by_ref();
         }
         for topic in Topic::ALL {
@@ -1275,17 +1275,14 @@ mod tests {
     #[test]
     fn session_bounds_the_pongs_that_a_client_does_not_read() {
         let mut session = active_session();
-        let ping = command(b"\x04PING", b"\0\x000123456789abcdef");
+        let ping = command(b"\x04PING", b"\0\x00123456789");
         session.receive(&ping).unwrap();
-        let pong_length = command(b"\x04PONG", b"0123456789abcdef").len();
-        assert_eq!(session.output.len(), pong_length);
+        assert_eq!(session.output, command(b"\x04PONG", b"123456789"));
+        assert_eq!(super::PONG_BACKLOG_LENGTH_MAX % session.output.len(), 0);
         for _ in 0..1_000 {
             session.receive(&ping).unwrap();
         }
-        assert_eq!(
-            session.output.len(),
-            super::PONG_BACKLOG_LENGTH_MAX.next_multiple_of(pong_length)
-        );
+        assert_eq!(session.output.len(), super::PONG_BACKLOG_LENGTH_MAX);
     }
 
     #[test]
@@ -1481,7 +1478,9 @@ mod tests {
                 assert_eq!(metric(metrics, "subscribers", "rawblock"), 1);
 
                 let kept = count - 25;
-                assert!(kept > u32::try_from(super::SUBSCRIBER_QUEUE_CAPACITY).unwrap());
+                let sent = metric(metrics, "messages_sent_total", "rawblock");
+                let unsent = usize::try_from(u64::from(kept) - sent).unwrap();
+                assert_eq!(unsent, super::SUBSCRIBER_QUEUE_CAPACITY + 1);
                 for sequence in 0..kept {
                     assert_eq!(read_message(&mut subscriber).await.2, sequence);
                 }
