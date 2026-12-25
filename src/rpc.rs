@@ -85,14 +85,7 @@ const RPC_VERIFY_ERROR: i64 = -25;
 
 const STOP_RESULT: &str = "elo stopping";
 
-const fn client_version(major: u64, minor: u64, patch: u64) -> u64 {
-    assert!(minor < 100);
-    assert!(patch < 100);
-    assert!(major <= (u64::MAX - 9_999) / 10_000);
-    major * 10_000 + minor * 100 + patch
-}
-
-const CLIENT_VERSION: u64 = client_version(23, 0, 0);
+const CORE_COMPATIBILITY_VERSION: u64 = 230_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HelpCategory {
@@ -780,7 +773,7 @@ For verbose = true:
                 args: &[],
                 result: "\
 {
-  \"version\": n,                  (numeric) The server version
+  \"version\": n,                  (numeric) The compatible Bitcoin Core version, not the elo version
   \"subversion\": \"str\",           (string) The server subversion string
   \"protocolversion\": n,          (numeric) The protocol version
   \"localservices\": \"hex\",        (string) The services offered to the network
@@ -2699,7 +2692,7 @@ impl Server {
         crate::json::Value::Object(vec![
             (
                 String::from("version"),
-                crate::json::Value::unsigned(CLIENT_VERSION),
+                crate::json::Value::unsigned(CORE_COMPATIBILITY_VERSION),
             ),
             (
                 String::from("subversion"),
@@ -7403,12 +7396,7 @@ mod tests {
     }
 
     #[test]
-    fn helpers_classify_networks_sanitize_subver_and_encode_versions() {
-        assert_eq!(super::client_version(31, 1, 2), 310_102);
-        assert_eq!(super::client_version(23, 0, 0), 230_000);
-        assert_eq!(super::client_version(0, 1, 0), 100);
-        assert_eq!(super::CLIENT_VERSION, 230_000);
-
+    fn helpers_classify_networks_and_sanitize_subver() {
         let addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
         let version = crate::protocol::Version {
             version: 70016,

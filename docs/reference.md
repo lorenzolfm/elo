@@ -670,8 +670,8 @@ Blocks that spend only standard outputs stay below the limit, and verbosity 0 an
 the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
 `prevout`.
 
-`getnetworkinfo` reports `version` `230000` for Bitcoin Core compatibility, while `subversion`
-reports the `elo` crate version.
+In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
+such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
 
 ### Waiting for blocks
 
