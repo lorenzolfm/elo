@@ -1,5 +1,3 @@
-use crate::serialize::Decode;
-
 pub(crate) const BATCH_BLOCKS_MAX: usize = 64;
 
 pub const INDEX_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -290,39 +288,45 @@ pub(crate) enum BlockInput {
 }
 
 #[derive(Debug)]
-pub(crate) struct ConnectedBlock {
+pub(crate) struct ConnectedBlock<'a> {
     height: std::num::NonZeroUsize,
     block_hash: bitcoin_hashes::sha256d::Hash,
-    data: BlockData,
+    tx_spans: Vec<(u32, u32)>,
+    txids: Option<Vec<bitcoin_hashes::sha256d::Hash>>,
+    filter: Option<FilterInputs<'a>>,
 }
 
 #[derive(Debug)]
-struct BlockData {
-    tx_spans: Option<Vec<(u32, u32)>>,
-    txids: Option<Vec<bitcoin_hashes::sha256d::Hash>>,
-    filter: Option<Result<crate::blockfilter::BasicFilter, crate::undo::UndoError>>,
+struct FilterInputs<'a> {
+    spends: Result<crate::undo::BlockSpends, crate::undo::UndoError>,
+    output_scripts: Vec<&'a [u8]>,
+    raw_undo: &'a [u8],
 }
 
-impl ConnectedBlock {
-    fn tx_spans(&self) -> &[(u32, u32)] {
-        let Some(spans) = self.data.tx_spans.as_deref() else {
-            unreachable!("consumer requires spans");
-        };
-        spans
-    }
-
+impl ConnectedBlock<'_> {
     fn txids(&self) -> &[bitcoin_hashes::sha256d::Hash] {
-        let Some(txids) = self.data.txids.as_deref() else {
+        let Some(txids) = self.txids.as_deref() else {
             unreachable!("consumer requires txids");
         };
         txids
     }
 
-    fn filter(&self) -> Result<&crate::blockfilter::BasicFilter, crate::undo::UndoError> {
-        let Some(filter) = &self.data.filter else {
-            unreachable!("consumer requires filter");
+    fn filter(&self) -> &FilterInputs<'_> {
+        let Some(filter) = &self.filter else {
+            unreachable!("consumer requires filter inputs");
         };
-        filter.as_ref().map_err(|&error| error)
+        filter
+    }
+}
+
+impl FilterInputs<'_> {
+    fn build(&self) -> Result<crate::blockfilter::BasicFilter, crate::undo::UndoError> {
+        let spends = self.spends.as_ref().map_err(|&error| error)?;
+        crate::blockfilter::BasicFilter::from_output_scripts_and_undo(
+            spends,
+            self.output_scripts.iter().copied(),
+            self.raw_undo,
+        )
     }
 }
 
@@ -357,7 +361,7 @@ pub(crate) trait IndexConsumer: Send {
 
     fn on_genesis(&mut self, network: crate::chainparams::Network) -> Result<(), IndexError>;
 
-    fn on_connect(&mut self, block: &ConnectedBlock) -> Result<(), IndexError>;
+    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError>;
 
     fn on_disconnect(&mut self, block: DisconnectedBlock) -> Result<(), IndexError>;
 
@@ -445,7 +449,7 @@ pub(crate) trait IndexBackend: Send {
     ) -> (Self::Payload, Self::State);
 
     fn build_block(
-        block: &ConnectedBlock,
+        block: &ConnectedBlock<'_>,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError>;
 
@@ -584,7 +588,7 @@ impl<B: IndexBackend> IndexConsumer for LaggingConsumer<B> {
         Ok(())
     }
 
-    fn on_connect(&mut self, block: &ConnectedBlock) -> Result<(), IndexError> {
+    fn on_connect(&mut self, block: &ConnectedBlock<'_>) -> Result<(), IndexError> {
         let prev = self
             .effective_tip()
             .expect("on_genesis runs before on_connect");
@@ -753,18 +757,15 @@ impl IndexBackend for BlockFilterBackend {
     }
 
     fn build_block(
-        block: &ConnectedBlock,
+        block: &ConnectedBlock<'_>,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
-        let filter = block
-            .filter()
-            .map_err(|error| {
-                IndexError::new(IndexErrorKind::CorruptUndo {
-                    height: block.height.get(),
-                    error,
-                })
-            })?
-            .clone();
+        let filter = block.filter().build().map_err(|error| {
+            IndexError::new(IndexErrorKind::CorruptUndo {
+                height: block.height.get(),
+                error,
+            })
+        })?;
         assert_eq!(filter.block_hash(), block.block_hash);
         Ok(crate::storage::PendingFilter::new(filter, prev_state))
     }
@@ -871,13 +872,13 @@ impl IndexBackend for TxposBackend {
     }
 
     fn build_block(
-        block: &ConnectedBlock,
+        block: &ConnectedBlock<'_>,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
         let height = block.height.get();
         let block_height = u32::try_from(height).expect("block height fits in u32");
-        let spans = block.tx_spans();
-        let positions: Vec<crate::txindex::TxPos> = spans
+        let positions: Vec<crate::txindex::TxPos> = block
+            .tx_spans
             .iter()
             .map(|&(offset, len)| crate::txindex::TxPos {
                 block_height,
@@ -990,7 +991,7 @@ impl IndexBackend for TxidBackend {
     }
 
     fn build_block(
-        block: &ConnectedBlock,
+        block: &ConnectedBlock<'_>,
         prev_state: Self::State,
     ) -> Result<(Self::Payload, Self::State), IndexError> {
         let txids = block.txids();
@@ -1350,9 +1351,49 @@ fn store_snapshot_stale(store: &crate::storage::HeaderStore, reorg_epoch: u64) -
     store.is_commit_in_flight() || store.needs_recovery() || store.reorg_epoch() != reorg_epoch
 }
 
+struct FilterScan<'a> {
+    spends: crate::undo::UncheckedSpendScan,
+    output_scripts: Vec<&'a [u8]>,
+    raw_undo: &'a [u8],
+}
+
+impl<'a> FilterScan<'a> {
+    fn new(tx_count: usize, raw_undo: &'a [u8]) -> Self {
+        Self {
+            spends: crate::undo::UncheckedSpendScan::with_capacity(tx_count),
+            output_scripts: Vec::with_capacity(tx_count),
+            raw_undo,
+        }
+    }
+
+    fn scan_transaction(
+        &mut self,
+        input: &mut &'a [u8],
+    ) -> Result<crate::transaction::RawTransactionSpan<'a>, crate::serialize::Error> {
+        crate::transaction::scan_raw_with_inputs_and_outputs(
+            input,
+            |outpoint| self.spends.spend(outpoint),
+            |script| self.output_scripts.push(script),
+        )
+    }
+
+    fn finish(
+        self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        height: std::num::NonZeroUsize,
+    ) -> FilterInputs<'a> {
+        let block_height =
+            std::num::NonZeroU32::try_from(height).expect("a stored block height fits in u32");
+        FilterInputs {
+            spends: self.spends.finish(block_hash, block_height),
+            output_scripts: self.output_scripts,
+            raw_undo: self.raw_undo,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BatchInputs {
-    spans: bool,
     txids: bool,
     filter: bool,
 }
@@ -1362,162 +1403,64 @@ impl BatchInputs {
         assert!(!consumers.is_empty());
         assert!(consumers.len() <= IndexName::COUNT);
         let mut inputs = Self {
-            spans: false,
             txids: false,
             filter: false,
         };
         for consumer in consumers {
             match consumer.input() {
-                BlockInput::TxSpans => inputs.spans = true,
+                BlockInput::TxSpans => {}
                 BlockInput::Txids => inputs.txids = true,
                 BlockInput::Filter => inputs.filter = true,
             }
         }
-        assert!(inputs.spans || inputs.txids || inputs.filter);
         inputs
     }
 
-    fn decode(
+    fn scan<'a>(
         self,
         height: std::num::NonZeroUsize,
         expected_hash: bitcoin_hashes::sha256d::Hash,
         expected_count: u32,
-        raw_block: &[u8],
-        raw_undo: Option<&[u8]>,
-    ) -> Option<ConnectedBlock> {
-        assert!(self.spans || self.txids || self.filter);
+        raw_block: &'a [u8],
+        raw_undo: Option<&'a [u8]>,
+    ) -> Option<ConnectedBlock<'a>> {
         assert_eq!(self.filter, raw_undo.is_some());
-        if raw_block.len() > crate::transaction::BLOCK_WEIGHT_MAX {
-            return None;
-        }
-        let mut input = raw_block;
-        let header = crate::block::BlockHeader::decode(&mut input).ok()?;
-        if header.hash() != expected_hash {
-            return None;
-        }
-        let tx_count = crate::serialize::read_compact_size(&mut input).ok()?;
-        let expected_tx_count = usize::try_from(expected_count).ok()?;
-        if !(1..=crate::block::BLOCK_TRANSACTIONS_COUNT_MAX).contains(&tx_count) {
-            return None;
-        }
-        if tx_count != expected_tx_count {
-            return None;
-        }
-        if tx_count
-            > input.len()
-                / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
+        let frame = crate::txindex::RawBlockFrame::open(raw_block)?;
+        let tx_count = frame.tx_count();
+        if tx_count != usize::try_from(expected_count).ok()?
+            || frame.header().hash() != expected_hash
         {
             return None;
         }
 
-        let mut tx_spans = self.spans.then(|| Vec::with_capacity(tx_count));
         let mut txids = self.txids.then(|| Vec::with_capacity(tx_count));
-        let mut output_scripts: Vec<&[u8]> = if self.filter {
-            Vec::with_capacity(tx_count)
-        } else {
-            Vec::new()
-        };
-        let mut spend_scan = self
-            .filter
-            .then(|| crate::undo::SpendScan::with_capacity(tx_count));
-        let mut spend_error: Option<crate::undo::UndoError> = None;
-
-        for tx_index in 0..tx_count {
-            let start = raw_block.len() - input.len();
-            let span = if self.filter {
-                let is_coinbase = tx_index == 0;
-                crate::transaction::scan_raw_with_inputs_and_outputs(
-                    &mut input,
-                    |outpoint| {
-                        if !is_coinbase {
-                            if let Some(non_null) =
-                                crate::transaction::NonNullOutPoint::new(outpoint)
-                            {
-                                if let Some(scan) = &mut spend_scan {
-                                    scan.spend(non_null);
-                                }
-                            } else {
-                                spend_error.get_or_insert(crate::undo::UndoError::NullOutPoint);
-                            }
-                        }
-                    },
-                    |script| {
-                        if let Some(&first) = script.first()
-                            && first != crate::script::OP_RETURN
-                        {
-                            output_scripts.push(script);
-                        }
-                    },
-                )
-                .ok()?
-            } else {
-                crate::transaction::scan_raw(&mut input).ok()?
+        let mut filter = raw_undo.map(|raw_undo| FilterScan::new(tx_count, raw_undo));
+        let tx_spans = frame.scan(|input| {
+            let span = match &mut filter {
+                Some(filter) => filter.scan_transaction(input)?,
+                None => crate::transaction::scan_raw(input)?,
             };
-
-            if let Some(spans) = &mut tx_spans {
-                let offset = u32::try_from(start).expect("block offset fits in u32");
-                let len = u32::try_from(span.raw().len()).expect("transaction length fits in u32");
-                assert!(
-                    crate::txindex::TxPos {
-                        block_height: 0,
-                        offset,
-                        len,
-                    }
-                    .is_valid()
-                );
-                spans.push((offset, len));
-            }
-
-            if self.txids || self.filter {
+            if txids.is_some() || filter.is_some() {
                 let txid = span.txid();
-                if let Some(ids) = &mut txids {
-                    ids.push(txid);
+                if let Some(txids) = &mut txids {
+                    txids.push(txid);
                 }
-                if let Some(scan) = &mut spend_scan {
-                    scan.create(txid);
+                if let Some(filter) = &mut filter {
+                    filter.spends.create(txid);
                 }
             }
+            Ok(span)
+        })?;
+        if let Some(txids) = &txids {
+            assert_eq!(txids.len(), tx_spans.len());
         }
-
-        if !input.is_empty() {
-            return None;
-        }
-        if let Some(spans) = &tx_spans {
-            assert_eq!(spans.len(), tx_count);
-        }
-        if let Some(ids) = &txids {
-            assert_eq!(ids.len(), tx_count);
-        }
-
-        let filter = match (spend_scan, raw_undo) {
-            (Some(scan), Some(undo)) => {
-                let block_height = std::num::NonZeroU32::try_from(height)
-                    .expect("a stored block height fits in u32");
-                let built = match spend_error {
-                    Some(error) => Err(error),
-                    None => {
-                        let spends = scan.finish(expected_hash, block_height);
-                        crate::blockfilter::BasicFilter::from_output_scripts_and_undo(
-                            &spends,
-                            output_scripts,
-                            undo,
-                        )
-                    }
-                };
-                Some(built)
-            }
-            (None, None) => None,
-            _ => unreachable!("filter input requires undo bytes"),
-        };
 
         Some(ConnectedBlock {
             height,
             block_hash: expected_hash,
-            data: BlockData {
-                tx_spans,
-                txids,
-                filter,
-            },
+            tx_spans,
+            txids,
+            filter: filter.map(|filter| filter.finish(expected_hash, height)),
         })
     }
 }
@@ -1750,7 +1693,7 @@ fn execute_shared_batch_inner(
                                 }));
                             }
                         };
-                        let Some(connected) = inputs.decode(
+                        let Some(connected) = inputs.scan(
                             height_nz,
                             expected_hash,
                             meta.tx_count,
@@ -2510,7 +2453,10 @@ mod tests {
             Ok(())
         }
 
-        fn on_connect(&mut self, block: &super::ConnectedBlock) -> Result<(), super::IndexError> {
+        fn on_connect(
+            &mut self,
+            block: &super::ConnectedBlock<'_>,
+        ) -> Result<(), super::IndexError> {
             if self.pending_hashes.is_empty() {
                 self.pending_hashes = self.committed.clone();
             }
@@ -2519,7 +2465,7 @@ mod tests {
             self.events.push(RecordedEvent::Connect {
                 height: block.height.get(),
                 block_hash: block.block_hash,
-                undo_non_empty: block.filter().is_ok(),
+                undo_non_empty: !block.filter().raw_undo.is_empty(),
             });
             Ok(())
         }
@@ -3877,6 +3823,25 @@ mod tests {
         .unwrap()
     }
 
+    const BATCH_INPUTS: [super::BatchInputs; 4] = [
+        super::BatchInputs {
+            txids: false,
+            filter: false,
+        },
+        super::BatchInputs {
+            txids: false,
+            filter: true,
+        },
+        super::BatchInputs {
+            txids: true,
+            filter: false,
+        },
+        super::BatchInputs {
+            txids: true,
+            filter: true,
+        },
+    ];
+
     #[test]
     fn batch_inputs_reject_mismatched_hash_count_and_trailing_bytes() {
         let network = crate::chainparams::Network::Regtest;
@@ -3887,48 +3852,12 @@ mod tests {
         let wrong_hash = crate::chainparams::Network::Mainnet.genesis().hash();
         let height = std::num::NonZeroUsize::MIN;
         let empty_undo = crate::undo::encode_undo(hash, &[], &[]);
-        for inputs in [
-            super::BatchInputs {
-                spans: true,
-                txids: false,
-                filter: false,
-            },
-            super::BatchInputs {
-                spans: false,
-                txids: true,
-                filter: false,
-            },
-            super::BatchInputs {
-                spans: true,
-                txids: true,
-                filter: false,
-            },
-            super::BatchInputs {
-                spans: false,
-                txids: false,
-                filter: true,
-            },
-            super::BatchInputs {
-                spans: true,
-                txids: false,
-                filter: true,
-            },
-            super::BatchInputs {
-                spans: false,
-                txids: true,
-                filter: true,
-            },
-            super::BatchInputs {
-                spans: true,
-                txids: true,
-                filter: true,
-            },
-        ] {
+        for inputs in BATCH_INPUTS {
             let undo = inputs.filter.then_some(empty_undo.as_slice());
-            assert!(inputs.decode(height, hash, 1, &raw, undo).is_some());
-            assert!(inputs.decode(height, wrong_hash, 1, &raw, undo).is_none());
-            assert!(inputs.decode(height, hash, 2, &raw, undo).is_none());
-            assert!(inputs.decode(height, hash, 1, &trailing, undo).is_none());
+            assert!(inputs.scan(height, hash, 1, &raw, undo).is_some());
+            assert!(inputs.scan(height, wrong_hash, 1, &raw, undo).is_none());
+            assert!(inputs.scan(height, hash, 2, &raw, undo).is_none());
+            assert!(inputs.scan(height, hash, 1, &trailing, undo).is_none());
         }
     }
 
@@ -7628,84 +7557,70 @@ mod tests {
         let decoded_txs = decoded_block.transactions.as_ref().unwrap();
         let expected_txids: Vec<bitcoin_hashes::sha256d::Hash> =
             decoded_txs.iter().map(|tx| tx.txid()).collect();
-        let expected_spans = crate::txindex::tx_spans_from_raw_block(&raw_block).unwrap();
+        let mut offset = u32::try_from(crate::block::BLOCK_HEADER_SIZE + 1).unwrap();
+        let mut expected_positions = Vec::new();
+        for tx in decoded_txs.iter() {
+            let mut encoded = Vec::new();
+            tx.encode(&mut encoded);
+            let len = u32::try_from(encoded.len()).unwrap();
+            expected_positions.push(crate::txindex::TxPos {
+                block_height: 10,
+                offset,
+                len,
+            });
+            offset += len;
+        }
+        let expected_keys: Vec<crate::txindex::TxidKey> = (10..)
+            .zip(&expected_txids)
+            .map(|(tx_num, &txid)| {
+                crate::txindex::TxidKey::from_txid(
+                    txid,
+                    crate::txindex::TxNum::new(tx_num).unwrap(),
+                )
+            })
+            .collect();
         let expected_filter = crate::blockfilter::BasicFilter::from_block_and_undo(
             height_u32,
             &decoded_block,
             &raw_undo,
         )
         .unwrap();
+        let (expected_pending, expected_header) = crate::storage::PendingFilter::new(
+            expected_filter,
+            crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+        );
 
-        for spans in [false, true] {
-            for txids in [false, true] {
-                for filter in [false, true] {
-                    if !spans && !txids && !filter {
-                        continue;
-                    }
-                    let inputs = super::BatchInputs {
-                        spans,
-                        txids,
-                        filter,
-                    };
-                    let undo = filter.then_some(raw_undo.as_slice());
-                    let connected = inputs
-                        .decode(height, block_hash, 4, &raw_block, undo)
+        for inputs in BATCH_INPUTS {
+            let undo = inputs.filter.then_some(raw_undo.as_slice());
+            let connected = inputs
+                .scan(height, block_hash, 4, &raw_block, undo)
+                .unwrap();
+
+            let (positions, next_count) =
+                <super::TxposBackend as super::IndexBackend>::build_block(&connected, 10).unwrap();
+            assert_eq!(next_count, 14);
+            assert_eq!(positions, expected_positions);
+
+            assert_eq!(connected.txids.is_some(), inputs.txids);
+            if inputs.txids {
+                assert_eq!(connected.txids(), expected_txids.as_slice());
+                let (keys, next_count) =
+                    <super::TxidBackend as super::IndexBackend>::build_block(&connected, 10)
                         .unwrap();
+                assert_eq!(next_count, 14);
+                assert_eq!(keys, expected_keys);
+            }
 
-                    if spans {
-                        assert_eq!(connected.tx_spans(), expected_spans.as_slice());
-                        let (positions, next_count) =
-                            <super::TxposBackend as super::IndexBackend>::build_block(
-                                &connected, 10,
-                            )
-                            .unwrap();
-                        assert_eq!(next_count, 14);
-                        assert_eq!(positions.len(), expected_spans.len());
-                        for (pos, &(offset, len)) in positions.iter().zip(expected_spans.iter()) {
-                            assert_eq!(pos.block_height, 10);
-                            assert_eq!(pos.offset, offset);
-                            assert_eq!(pos.len, len);
-                        }
-                    }
-                    if txids {
-                        assert_eq!(connected.txids(), expected_txids.as_slice());
-                        let (keys, next_count) =
-                            <super::TxidBackend as super::IndexBackend>::build_block(
-                                &connected, 10,
-                            )
-                            .unwrap();
-                        assert_eq!(next_count, 14);
-                        let expected_keys: Vec<crate::txindex::TxidKey> = expected_txids
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &txid)| {
-                                crate::txindex::TxidKey::from_txid(
-                                    txid,
-                                    crate::txindex::TxNum::new(10 + i as u64).unwrap(),
-                                )
-                            })
-                            .collect();
-                        assert_eq!(keys, expected_keys);
-                    }
-                    if filter {
-                        let built_filter = connected.filter().unwrap();
-                        assert_eq!(built_filter.as_bytes(), expected_filter.as_bytes());
-                        assert_eq!(built_filter.block_hash(), expected_filter.block_hash());
-                        let (pending, header) =
-                            <super::BlockFilterBackend as super::IndexBackend>::build_block(
-                                &connected,
-                                crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
-                            )
-                            .unwrap();
-                        let (expected_pending, expected_header) =
-                            crate::storage::PendingFilter::new(
-                                expected_filter.clone(),
-                                crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
-                            );
-                        assert_eq!(header, expected_header);
-                        assert_eq!(pending.record(), expected_pending.record());
-                    }
-                }
+            assert_eq!(connected.filter.is_some(), inputs.filter);
+            if inputs.filter {
+                let (pending, header) =
+                    <super::BlockFilterBackend as super::IndexBackend>::build_block(
+                        &connected,
+                        crate::blockfilter::GENESIS_PREV_FILTER_HEADER,
+                    )
+                    .unwrap();
+                assert_eq!(header, expected_header);
+                assert_eq!(pending.record(), expected_pending.record());
             }
         }
     }
@@ -7721,14 +7636,13 @@ mod tests {
         let empty_undo = crate::undo::encode_undo(genesis_hash, &[], &[]);
 
         let all_inputs = super::BatchInputs {
-            spans: true,
             txids: true,
             filter: true,
         };
 
         assert!(
             all_inputs
-                .decode(
+                .scan(
                     height,
                     genesis_hash,
                     1,
@@ -7739,7 +7653,7 @@ mod tests {
         );
         assert!(
             all_inputs
-                .decode(
+                .scan(
                     height,
                     genesis_hash,
                     1,
@@ -7753,7 +7667,7 @@ mod tests {
         oversized[..80].copy_from_slice(&genesis_raw[..80]);
         assert!(
             all_inputs
-                .decode(height, genesis_hash, 1, &oversized, Some(&empty_undo))
+                .scan(height, genesis_hash, 1, &oversized, Some(&empty_undo))
                 .is_none()
         );
 
@@ -7761,7 +7675,7 @@ mod tests {
         zero_tx.push(0);
         assert!(
             all_inputs
-                .decode(height, genesis_hash, 0, &zero_tx, Some(&empty_undo))
+                .scan(height, genesis_hash, 0, &zero_tx, Some(&empty_undo))
                 .is_none()
         );
 
@@ -7770,7 +7684,7 @@ mod tests {
         crate::serialize::write_compact_size(&mut too_many, over_limit);
         assert!(
             all_inputs
-                .decode(
+                .scan(
                     height,
                     genesis_hash,
                     u32::try_from(over_limit).unwrap(),
@@ -7791,7 +7705,7 @@ mod tests {
         ]);
         assert!(
             all_inputs
-                .decode(
+                .scan(
                     height,
                     genesis_hash,
                     1,
@@ -7812,7 +7726,7 @@ mod tests {
         ]);
         assert!(
             all_inputs
-                .decode(
+                .scan(
                     height,
                     genesis_hash,
                     1,
@@ -7855,7 +7769,7 @@ mod tests {
         let null_undo = crate::undo::encode_undo(null_hash, &[], &[]);
 
         let connected = all_inputs
-            .decode(height, null_hash, 2, &null_raw, Some(&null_undo))
+            .scan(height, null_hash, 2, &null_raw, Some(&null_undo))
             .unwrap();
         let Err(err) = <super::BlockFilterBackend as super::IndexBackend>::build_block(
             &connected,
@@ -7875,7 +7789,7 @@ mod tests {
         null_trailing.push(0);
         assert!(
             all_inputs
-                .decode(height, null_hash, 2, &null_trailing, Some(&null_undo))
+                .scan(height, null_hash, 2, &null_trailing, Some(&null_undo))
                 .is_none()
         );
     }
@@ -7991,7 +7905,6 @@ mod tests {
         }
 
         let inputs = super::BatchInputs {
-            spans: true,
             txids: true,
             filter: true,
         };
@@ -8008,7 +7921,7 @@ mod tests {
             let mut filter_state = crate::blockfilter::GENESIS_PREV_FILTER_HEADER;
             for item in &raw_blocks {
                 let connected = inputs
-                    .decode(
+                    .scan(
                         item.height,
                         item.hash,
                         item.tx_count,
@@ -8036,12 +7949,7 @@ mod tests {
                 txid_state = next_txid;
                 filter_state = next_filter;
                 if run == 0 {
-                    unified_checksum.push((
-                        positions,
-                        keys,
-                        connected.filter().unwrap().as_bytes().to_vec(),
-                        next_filter,
-                    ));
+                    unified_checksum.push((positions, keys, next_filter));
                 }
             }
             unified_times.push(start.elapsed());
@@ -8078,12 +7986,11 @@ mod tests {
                     &item.raw_undo,
                 )
                 .unwrap();
-                let filter_bytes = filter.as_bytes().to_vec();
                 let (_pending_filter, next_filter) =
                     crate::storage::PendingFilter::new(filter, filter_state);
                 filter_state = next_filter;
                 if run == 0 {
-                    legacy_checksum.push((positions, keys, filter_bytes, next_filter));
+                    legacy_checksum.push((positions, keys, next_filter));
                 }
             }
             assert_eq!(txpos_state, (BLOCK_COUNT * TXS_PER_BLOCK) as u64);

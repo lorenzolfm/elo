@@ -2217,17 +2217,10 @@ pub(crate) fn scan_raw_with_inputs_and_outputs<'a>(
     Ok(RawTransactionSpan { raw, transfers })
 }
 
-pub(crate) fn scan_raw_with_outputs<'a>(
-    input: &mut &'a [u8],
-    on_output: impl FnMut(&'a [u8]),
-) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
-    scan_raw_with_inputs_and_outputs(input, |_| {}, on_output)
-}
-
 pub(crate) fn scan_raw<'a>(
     input: &mut &'a [u8],
 ) -> Result<RawTransactionSpan<'a>, crate::serialize::Error> {
-    scan_raw_with_outputs(input, |_| {})
+    scan_raw_with_inputs_and_outputs(input, |_| {}, |_| {})
 }
 
 pub(crate) trait SizeMin {
@@ -3765,7 +3758,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_raw_with_outputs_and_inputs_matches_decoded_transactions() {
+    fn scan_raw_with_inputs_and_outputs_matches_decoded_transactions() {
         let legacy = super::Transaction::new(
             1,
             vec![super::TxIn {
@@ -3837,37 +3830,28 @@ mod tests {
             let mut raw = Vec::new();
             tx.encode(&mut raw);
 
-            let mut out_only_cursor = raw.as_slice();
-            let mut out_only_scripts = Vec::new();
-            let span_out = super::scan_raw_with_outputs(&mut out_only_cursor, |script| {
-                out_only_scripts.push(script);
-            })
+            let mut cursor = raw.as_slice();
+            let mut scanned_inputs = Vec::new();
+            let mut scanned_outputs = Vec::new();
+            let span = super::scan_raw_with_inputs_and_outputs(
+                &mut cursor,
+                |outpoint| scanned_inputs.push(outpoint),
+                |script| scanned_outputs.push(script),
+            )
             .unwrap();
-            assert!(out_only_cursor.is_empty());
-            assert_eq!(span_out.raw(), raw.as_slice());
-            assert_eq!(span_out.txid(), tx.txid());
+            assert!(cursor.is_empty());
+            assert_eq!(span.raw(), raw.as_slice());
+            assert_eq!(span.txid(), tx.txid());
+            assert_eq!(super::scan_raw(&mut raw.as_slice()), Ok(span));
 
+            let expected_inputs: Vec<super::OutPoint> =
+                tx.inputs().iter().map(|i| i.previous_output).collect();
+            assert_eq!(scanned_inputs, expected_inputs);
             let expected_outputs: Vec<&[u8]> = tx
                 .outputs()
                 .iter()
                 .map(|o| o.script_pubkey.as_slice())
                 .collect();
-            assert_eq!(out_only_scripts, expected_outputs);
-
-            let mut io_cursor = raw.as_slice();
-            let mut scanned_inputs = Vec::new();
-            let mut scanned_outputs = Vec::new();
-            let span_io = super::scan_raw_with_inputs_and_outputs(
-                &mut io_cursor,
-                |outpoint| scanned_inputs.push(outpoint),
-                |script| scanned_outputs.push(script),
-            )
-            .unwrap();
-            assert!(io_cursor.is_empty());
-            assert_eq!(span_io, span_out);
-            let expected_inputs: Vec<super::OutPoint> =
-                tx.inputs().iter().map(|i| i.previous_output).collect();
-            assert_eq!(scanned_inputs, expected_inputs);
             assert_eq!(scanned_outputs, expected_outputs);
         }
     }

@@ -292,25 +292,21 @@ impl BasicFilter {
         block: &'a crate::block::Block,
         spent_scripts: impl IntoIterator<Item = &'a [u8]>,
     ) -> BasicFilter {
-        let mut elements = std::collections::HashSet::new();
-        if let Some(transactions) = &block.transactions {
-            for transaction in std::iter::once(&transactions.first).chain(&transactions.rest) {
-                for output in transaction.outputs() {
-                    let script = output.script_pubkey.as_slice();
-                    if let Some(&first) = script.first()
-                        && first != crate::script::OP_RETURN
-                    {
-                        elements.insert(script);
-                    }
-                }
-            }
-        }
-        for script in spent_scripts {
-            if !script.is_empty() {
-                elements.insert(script);
-            }
-        }
-        BasicFilter::from_unique_elements(block.header.hash(), &elements)
+        BasicFilter::from_scripts(
+            block.header.hash(),
+            BasicFilter::output_scripts(block),
+            spent_scripts,
+        )
+    }
+
+    #[cfg(any(test, fuzzing))]
+    fn output_scripts(block: &crate::block::Block) -> impl Iterator<Item = &[u8]> {
+        block
+            .transactions
+            .iter()
+            .flat_map(crate::block::Transactions::iter)
+            .flat_map(crate::transaction::Transaction::outputs)
+            .map(|output| output.script_pubkey.as_slice())
     }
 
     #[cfg(any(test, fuzzing))]
@@ -320,13 +316,7 @@ impl BasicFilter {
         undo: &[u8],
     ) -> Result<BasicFilter, crate::undo::UndoError> {
         let spends = crate::undo::BlockSpends::from_block(block_height, block)?;
-        let undo = crate::undo::decode_undo(&spends, undo)?;
-        Ok(BasicFilter::from_block(
-            block,
-            undo.spent
-                .iter()
-                .map(|(_, coin)| coin.script_pubkey().as_slice()),
-        ))
+        BasicFilter::from_output_scripts_and_undo(&spends, BasicFilter::output_scripts(block), undo)
     }
 
     pub(crate) fn from_output_scripts_and_undo<'a>(
@@ -335,7 +325,22 @@ impl BasicFilter {
         undo: &[u8],
     ) -> Result<BasicFilter, crate::undo::UndoError> {
         let undo = crate::undo::decode_undo(spends, undo)?;
-        let mut elements = std::collections::HashSet::with_capacity(undo.spent.len());
+        Ok(BasicFilter::from_scripts(
+            spends.block_hash(),
+            output_scripts,
+            undo.spent
+                .iter()
+                .map(|(_, coin)| coin.script_pubkey().as_slice()),
+        ))
+    }
+
+    fn from_scripts<'output, 'spent>(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        output_scripts: impl IntoIterator<Item = &'output [u8]>,
+        spent_scripts: impl IntoIterator<Item = &'spent [u8]>,
+    ) -> BasicFilter {
+        let output_scripts = output_scripts.into_iter();
+        let mut elements = std::collections::HashSet::with_capacity(output_scripts.size_hint().0);
         for script in output_scripts {
             if let Some(&first) = script.first()
                 && first != crate::script::OP_RETURN
@@ -343,16 +348,12 @@ impl BasicFilter {
                 elements.insert(script);
             }
         }
-        for (_, coin) in &undo.spent {
-            let script = coin.script_pubkey().as_slice();
+        for script in spent_scripts {
             if !script.is_empty() {
                 elements.insert(script);
             }
         }
-        Ok(BasicFilter::from_unique_elements(
-            spends.block_hash(),
-            &elements,
-        ))
+        BasicFilter::from_unique_elements(block_hash, &elements)
     }
 
     pub(crate) fn from_elements<'a>(
@@ -1506,26 +1507,6 @@ mod tests {
             &undo_101,
         )
         .unwrap();
-        let spends_101 = crate::undo::BlockSpends::from_block(
-            std::num::NonZeroU32::new(101).unwrap(),
-            &block_101,
-        )
-        .unwrap();
-        let raw_output_scripts: Vec<&[u8]> = block_101
-            .transactions
-            .as_ref()
-            .unwrap()
-            .iter()
-            .flat_map(|tx| tx.outputs().iter().map(|out| out.script_pubkey.as_slice()))
-            .collect();
-        let from_scripts_and_undo = super::BasicFilter::from_output_scripts_and_undo(
-            &spends_101,
-            raw_output_scripts,
-            &undo_101,
-        )
-        .unwrap();
-        assert_eq!(from_scripts_and_undo, from_undo);
-        assert_eq!(from_scripts_and_undo.as_bytes(), from_undo.as_bytes());
         let from_explicit = super::BasicFilter::from_block(
             &block_101,
             [initial_script.as_slice(), intra_script.as_slice()],
