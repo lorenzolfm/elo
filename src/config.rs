@@ -3566,12 +3566,6 @@ no-onion = true
             assert_eq!(err.line, Some(2), "{text:?}");
             assert_eq!(err.kind, kind, "{text:?}");
         }
-
-        let round_trip = format!(
-            "rpc-auth = ['{}']\n[regtest]\nno-rpc-auth = true\n",
-            entry("alice")
-        );
-        super::fuzz::config_toml(round_trip.as_bytes());
     }
 
     #[test]

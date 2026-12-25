@@ -290,8 +290,9 @@ automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
 Supported TOML keys match the 27 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, `rest`,
-`v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`, `no-onion`, `onlynet`,
+`rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`,
+`rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
+`no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,

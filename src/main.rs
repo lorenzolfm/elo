@@ -161,8 +161,8 @@ rpc-whitelist-default, rest, v1, script-threads, asmap, no-asmap,
 proxy, no-proxy, onion, no-onion, onlynet, peer, connect, signetchallenge,
 signetseednode). Set no-asmap = false to restore the embedded ASMap (the TOML
 equivalent of --embedded-asmap). Set no-proxy = true, no-onion = true, or
-no-rpc-auth = true to clear an inherited proxy, onion address, or rpc-auth list
-(false is an error). Use a single-line or
+no-rpc-auth = true to clear an inherited proxy address, onion address, or
+rpc-auth list (false is an error). Use a single-line or
 multi-line string array for onlynet (non-empty, distinct ipv4, ipv6, or onion
 values), for rpc-auth (1 to 16 entries), for rpc-allowip or rpc-whitelist (1 to
 64 entries), and for peer or connect (up to 8 targets per section).
@@ -1792,33 +1792,26 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
                     }
                     b"--rpc-auth" => {
-                        if matches!(rpc_auth, Some(RpcAuthSetting::Disabled)) {
-                            return Err(ParseError::ConflictingFlags(
-                                "--rpc-auth",
-                                "--no-rpc-auth",
-                            ));
-                        }
+                        let mut users = match rpc_auth.take() {
+                            None => Vec::new(),
+                            Some(RpcAuthSetting::Users(users)) => users,
+                            Some(RpcAuthSetting::Disabled) => {
+                                return Err(ParseError::ConflictingFlags(
+                                    "--rpc-auth",
+                                    "--no-rpc-auth",
+                                ));
+                            }
+                        };
                         let value = take_value("--rpc-auth", inline, args, &mut index)?;
-                        match &mut rpc_auth {
-                            Some(RpcAuthSetting::Users(users)) => {
-                                if users.len() == elo::rpc::RPC_AUTH_MAX {
-                                    return Err(ParseError::TooManyRpcAuth);
-                                }
-                                let user = value
-                                    .to_str()
-                                    .and_then(elo::rpc::RpcAuth::parse)
-                                    .ok_or(ParseError::InvalidRpcAuth)?;
-                                users.push(user);
-                            }
-                            None => {
-                                let user = value
-                                    .to_str()
-                                    .and_then(elo::rpc::RpcAuth::parse)
-                                    .ok_or(ParseError::InvalidRpcAuth)?;
-                                rpc_auth = Some(RpcAuthSetting::Users(vec![user]));
-                            }
-                            Some(RpcAuthSetting::Disabled) => unreachable!(),
+                        if users.len() == elo::rpc::RPC_AUTH_MAX {
+                            return Err(ParseError::TooManyRpcAuth);
                         }
+                        let user = value
+                            .to_str()
+                            .and_then(elo::rpc::RpcAuth::parse)
+                            .ok_or(ParseError::InvalidRpcAuth)?;
+                        users.push(user);
+                        rpc_auth = Some(RpcAuthSetting::Users(users));
                     }
                     b"--no-rpc-auth" => {
                         if inline.is_some() {
