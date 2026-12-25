@@ -243,6 +243,18 @@ pub struct Section {
 }
 
 impl Section {
+    pub fn seed_nodes_for(
+        &self,
+        signet: Option<&crate::chainparams::SignetConfig>,
+    ) -> Option<Spanned<Vec<crate::net::SeedNode>>> {
+        let own_signet = self.signet.as_ref().map(|entry| &entry.value);
+        if crate::chainparams::SignetConfig::same_challenge(signet, own_signet) {
+            self.signet_seed_nodes.clone()
+        } else {
+            None
+        }
+    }
+
     fn check_signet_keys(
         &self,
         network: crate::chainparams::Network,
@@ -843,14 +855,9 @@ impl Config {
             .signet
             .clone()
             .or_else(|| self.global.signet.clone());
-        let inherit_global_seeds = crate::chainparams::SignetConfig::same_challenge(
-            signet.as_ref().map(|entry| &entry.value),
-            self.global.signet.as_ref().map(|entry| &entry.value),
-        );
         let signet_seed_nodes = specific.signet_seed_nodes.clone().or_else(|| {
-            inherit_global_seeds
-                .then(|| self.global.signet_seed_nodes.clone())
-                .flatten()
+            self.global
+                .seed_nodes_for(signet.as_ref().map(|entry| &entry.value))
         });
         Section {
             datadir: specific
@@ -2057,6 +2064,13 @@ pub(crate) mod fuzz {
         out
     }
 
+    fn challenge(signet: &Option<super::Spanned<crate::chainparams::SignetConfig>>) -> &[u8] {
+        match signet {
+            Some(entry) => entry.value.challenge().as_slice(),
+            None => &crate::chainparams::SIGNET_CHALLENGE_DEFAULT,
+        }
+    }
+
     fn exercise(text: &str, path: &std::path::Path) {
         let parsed = super::Config::parse(text, path);
         if text.len() > super::MAX_CONFIG_BYTES {
@@ -2148,18 +2162,14 @@ pub(crate) mod fuzz {
                         .clone()
                         .or_else(|| config.global.signet.clone());
                     assert_eq!(resolved.signet, expected_signet);
-                    let inherit_global_seeds = crate::chainparams::SignetConfig::same_challenge(
-                        expected_signet.as_ref().map(|entry| &entry.value),
-                        config.global.signet.as_ref().map(|entry| &entry.value),
-                    );
-                    assert_eq!(
-                        resolved.signet_seed_nodes,
-                        specific.signet_seed_nodes.clone().or_else(|| {
-                            inherit_global_seeds
-                                .then(|| config.global.signet_seed_nodes.clone())
-                                .flatten()
-                        })
-                    );
+                    let expected_seed_nodes = if specific.signet_seed_nodes.is_some() {
+                        &specific.signet_seed_nodes
+                    } else if challenge(&expected_signet) == challenge(&config.global.signet) {
+                        &config.global.signet_seed_nodes
+                    } else {
+                        &None
+                    };
+                    assert_eq!(&resolved.signet_seed_nodes, expected_seed_nodes);
                 }
                 let canonical = serialize_canonical(&config);
                 if canonical.len() <= super::MAX_CONFIG_BYTES {

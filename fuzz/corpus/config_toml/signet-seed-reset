@@ -1,0 +1,5 @@
+signetchallenge = '512102f7561d208dd9ae99bf497273e16f389bdbd6c4742ddb8e6b216e64fa2928ad8f51ae'
+signetseednode = ['45.79.52.207', 'seed.example.org:39000']
+
+[signet]
+signetseednode = []

@@ -1625,11 +1625,6 @@ enum SignetChallengeOption {
     Default,
 }
 
-enum SignetSeedNodesOption {
-    Nodes(Vec<elo::net::SeedNode>),
-    Cleared,
-}
-
 fn parse_peer_targets(
     flag: &'static str,
     raw: &[&std::ffi::OsStr],
@@ -1706,7 +1701,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut onlynet: Option<elo::net::AllowedNetworks> = None;
     let mut peer_flag: Option<(PeerFlagKind, Vec<&std::ffi::OsStr>)> = None;
     let mut signet_challenge: Option<SignetChallengeOption> = None;
-    let mut signet_seed_nodes: Option<SignetSeedNodesOption> = None;
+    let mut signet_seed_nodes: Option<Vec<elo::net::SeedNode>> = None;
     let mut positionals: Vec<&std::ffi::OsStr> = Vec::new();
     let mut after_double_dash = false;
     let mut index = 0;
@@ -2092,43 +2087,37 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             }
                         }
                     }
-                    b"--signetseednode" => match &mut signet_seed_nodes {
-                        Some(SignetSeedNodesOption::Cleared) => {
+                    b"--signetseednode" => {
+                        if signet_seed_nodes.as_ref().is_some_and(Vec::is_empty) {
                             return Err(ParseError::ConflictingFlags(
                                 "--signetseednode",
                                 "--no-signetseednode",
                             ));
                         }
-                        Some(SignetSeedNodesOption::Nodes(seeds)) => {
-                            let value = take_value("--signetseednode", inline, args, &mut index)?;
-                            if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
-                                return Err(ParseError::TooManySeedNodes);
-                            }
-                            parse_signet_seed_node(value, seeds)?;
+                        let value = take_value("--signetseednode", inline, args, &mut index)?;
+                        let seeds = signet_seed_nodes.get_or_insert_default();
+                        if seeds.len() == elo::seeds::SIGNET_SEED_NODES_MAX {
+                            return Err(ParseError::TooManySeedNodes);
                         }
-                        None => {
-                            let value = take_value("--signetseednode", inline, args, &mut index)?;
-                            let mut seeds = Vec::new();
-                            parse_signet_seed_node(value, &mut seeds)?;
-                            signet_seed_nodes = Some(SignetSeedNodesOption::Nodes(seeds));
-                        }
-                    },
+                        parse_signet_seed_node(value, seeds)?;
+                        assert!(!seeds.is_empty());
+                    }
                     b"--no-signetseednode" => {
                         if inline.is_some() {
                             return Err(ParseError::UnexpectedValue("--no-signetseednode"));
                         }
-                        match signet_seed_nodes {
-                            Some(SignetSeedNodesOption::Cleared) => {
+                        match signet_seed_nodes.as_deref() {
+                            Some([]) => {
                                 return Err(ParseError::DuplicateFlag("--no-signetseednode"));
                             }
-                            Some(SignetSeedNodesOption::Nodes(_)) => {
+                            Some([_, ..]) => {
                                 return Err(ParseError::ConflictingFlags(
                                     "--signetseednode",
                                     "--no-signetseednode",
                                 ));
                             }
                             None => {
-                                signet_seed_nodes = Some(SignetSeedNodesOption::Cleared);
+                                signet_seed_nodes = Some(Vec::new());
                             }
                         }
                     }
@@ -2200,6 +2189,24 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     if let Some((config, _)) = &loaded {
         let section = config.for_network(network);
         let source = |line| OptionSource::Config(config, line);
+        signet_seed_nodes = signet_seed_nodes.or_else(|| {
+            match &signet_challenge {
+                Some((SignetChallengeOption::Challenge(signet), _)) => {
+                    section.seed_nodes_for(Some(signet))
+                }
+                Some((SignetChallengeOption::Default, _)) => section.seed_nodes_for(None),
+                None => section.signet_seed_nodes.clone(),
+            }
+            .map(|entry| (entry.value, source(entry.line)))
+        });
+        signet_challenge = signet_challenge.or_else(|| {
+            section.signet.map(|entry| {
+                (
+                    SignetChallengeOption::Challenge(entry.value),
+                    source(entry.line),
+                )
+            })
+        });
         datadir = datadir.or_else(|| {
             section
                 .datadir
@@ -2267,33 +2274,6 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         config_peers = section.peers.map(|entry| (config, entry));
-        let section_signet = section.signet.as_ref().map(|entry| &entry.value);
-        let effective_signet = match &signet_challenge {
-            Some((SignetChallengeOption::Challenge(signet), _)) => Some(signet),
-            Some((SignetChallengeOption::Default, _)) => None,
-            None => section_signet,
-        };
-        let inherit_config_seeds =
-            elo::chainparams::SignetConfig::same_challenge(effective_signet, section_signet);
-        signet_challenge = signet_challenge.or_else(|| {
-            section.signet.map(|entry| {
-                (
-                    SignetChallengeOption::Challenge(entry.value),
-                    source(entry.line),
-                )
-            })
-        });
-        signet_seed_nodes = signet_seed_nodes.or_else(|| {
-            inherit_config_seeds
-                .then_some(section.signet_seed_nodes)
-                .flatten()
-                .map(|entry| {
-                    (
-                        SignetSeedNodesOption::Nodes(entry.value),
-                        source(entry.line),
-                    )
-                })
-        });
     }
     if network != elo::chainparams::Network::Signet {
         if let Some((option, source)) = signet_challenge {
@@ -2306,10 +2286,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 ConfigErrorKind::SignetOnly("signetchallenge"),
             ));
         }
-        if let Some((option, source)) = signet_seed_nodes {
-            let flag = match option {
-                SignetSeedNodesOption::Nodes(_) => "--signetseednode",
-                SignetSeedNodesOption::Cleared => "--no-signetseednode",
+        if let Some((seeds, source)) = signet_seed_nodes {
+            let flag = if seeds.is_empty() {
+                "--no-signetseednode"
+            } else {
+                "--signetseednode"
             };
             return Err(source.error(
                 ParseError::SignetOnly(flag),
@@ -2503,13 +2484,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     validate_peer_proxy_compatibility(&peers, proxy_config, peers_source, onlynet_source)?;
     let signet_seed_nodes = match signet_seed_nodes {
-        Some((SignetSeedNodesOption::Nodes(seeds), source)) => {
+        Some((seeds, source)) => {
             if peers.is_automatic() {
                 validate_seed_proxy_compatibility(&seeds, proxy_config, source, onlynet_source)?;
             }
             seeds
         }
-        Some((SignetSeedNodesOption::Cleared, _)) | None => Vec::new(),
+        None => Vec::new(),
     };
     if !proxy_config.has_reachable_network() {
         return Err(onlynet_source.error(

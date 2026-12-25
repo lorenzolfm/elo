@@ -83,7 +83,7 @@ impl SignetConfig {
         &self.challenge
     }
 
-    pub fn same_challenge(left: Option<&Self>, right: Option<&Self>) -> bool {
+    pub(crate) fn same_challenge(left: Option<&Self>, right: Option<&Self>) -> bool {
         let left = left.map_or(SIGNET_CHALLENGE_DEFAULT.as_slice(), |config| {
             config.challenge.as_slice()
         });
