@@ -9249,6 +9249,44 @@ mod tests {
                 .is_none()
         );
 
+        let spend = |previous_output: crate::transaction::OutPoint| {
+            crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output,
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+        let parent = spend(crate::transaction::OutPoint {
+            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+            vout: 0,
+        });
+        for (vout, scans) in [(0, true), (1, false)] {
+            let child = spend(crate::transaction::OutPoint {
+                txid: parent.txid(),
+                vout,
+            });
+            let coinbase = make_coinbase(1, 1, Vec::new());
+            let block = mine_block(network.genesis(), coinbase, vec![parent.clone(), child]);
+            let mut raw = Vec::new();
+            block.encode(&mut raw);
+            assert_eq!(
+                all_inputs
+                    .scan(height, block.header.hash(), 3, &raw, Some(&empty_undo))
+                    .is_some(),
+                scans
+            );
+        }
+
         let mut invalid_witness_flag_block = genesis_raw[..80].to_vec();
         invalid_witness_flag_block.push(1);
         invalid_witness_flag_block.extend_from_slice(&[
