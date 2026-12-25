@@ -793,6 +793,35 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     )
 }
 
+fn check_text_spacing_guardrails(css: &str) -> Result<(), String> {
+    for (selector, property) in [
+        ("body", "overflow"),
+        ("body", "overflow-x"),
+        ("dt", "white-space"),
+        (".live .stage", "overflow-x"),
+        (".live .stage", "overflow-y"),
+    ] {
+        if let Some(value) = css_base_property(css, selector, property) {
+            return Err(format!(
+                "site/styles.css {selector} must not declare '{property}', got '{value}'"
+            ));
+        }
+    }
+    check_css_base_declarations(
+        css,
+        &[
+            (".live .stage", "overflow", "auto"),
+            (".live .steps > .now", "position", "relative"),
+            (".live .steps > .now", "max-height", "none"),
+            (".live .steps > .now", "overflow", "visible"),
+            (".count", "overflow-wrap", "anywhere"),
+            (".tip span", "overflow-wrap", "anywhere"),
+            (".crates", "overflow-wrap", "anywhere"),
+            ("dt", "overflow-wrap", "break-word"),
+        ],
+    )
+}
+
 fn palette_luminance(css: &str, color: &str) -> Result<f64, String> {
     let name = color
         .strip_prefix("var(")
@@ -831,6 +860,7 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
             "4px solid var(--ink, currentColor)",
         ),
         (":focus-visible", "outline-offset", "4px"),
+        (".live .stage:focus-visible", "outline-offset", "-4px"),
         (".skip:focus-visible", "outline-color", "var(--black)"),
         (
             ".skip:focus-visible",
@@ -845,7 +875,7 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
         .count();
     if css.matches("outline").count() != outlines {
         return Err(
-            "site/styles.css sets an outline outside :focus-visible and .skip:focus-visible"
+            "site/styles.css sets an outline outside the :focus-visible rules checked here"
                 .to_owned(),
         );
     }
@@ -1012,6 +1042,50 @@ fn site_reflow_checks_detect_drift() {
 }
 
 #[test]
+fn site_text_spacing_avoids_clipping() {
+    let css = manifest_file("site/styles.css");
+    check_text_spacing_guardrails(&css).unwrap();
+}
+
+#[test]
+fn site_text_spacing_checks_detect_drift() {
+    let css = manifest_file("site/styles.css");
+    for (from, to) in [
+        ("overflow: auto;", "overflow: hidden;"),
+        ("overflow: auto;", ""),
+        ("position: relative; inset: auto;", "inset: auto;"),
+        ("max-height: none;", ""),
+        ("overflow: visible;", ""),
+        ("overflow-wrap: break-word; margin-left", "margin-left"),
+        (
+            "letter-spacing: -0.04em; overflow-wrap: anywhere;",
+            "letter-spacing: -0.04em;",
+        ),
+        ("tabular-nums;\n  overflow-wrap: anywhere;", "tabular-nums;"),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_text_spacing_guardrails(&drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        "body { overflow-x: clip; }",
+        "body { overflow: hidden; }",
+        "dt { white-space: nowrap; }",
+        ".live .stage { overflow-x: clip; }",
+        ".live .stage { overflow-y: hidden; }",
+    ] {
+        let overridden = format!("{css} {extra}");
+        assert!(
+            check_text_spacing_guardrails(&overridden).is_err(),
+            "{extra}"
+        );
+    }
+}
+
+#[test]
 fn site_focus_outlines_have_high_contrast() {
     let html = manifest_file("site/index.html");
     let css = manifest_file("site/styles.css");
@@ -1026,6 +1100,7 @@ fn site_focus_outline_contrast_detects_drift() {
     for (from, to) in [
         ("var(--ink, currentColor)", "currentColor"),
         ("outline-offset: 4px;", ""),
+        ("outline-offset: -4px;", ""),
         ("outline-color: var(--black);", ""),
         ("box-shadow: 0 0 0 4px var(--white);", ""),
         ("--ink: var(--white);", "--ink: var(--black);"),
