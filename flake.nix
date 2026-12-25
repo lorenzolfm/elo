@@ -1227,34 +1227,13 @@
 
         mutantsVendor = craneLib.vendorCargoDeps {inherit src;};
 
-        mutantsSrc = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./.cargo/mutants.toml
-            ./.config/nextest.toml
-            ./Cargo.toml
-            ./Cargo.lock
-            ./build.rs
-            ./README.md
-            ./ci.toml
-            ./docs/reference.md
-            ./src
-            ./tests
-            ./data/ip_asn.dat
-            ./site/index.html
-            ./site/styles.css
-            ./fuzz/Cargo.toml
-            ./fuzz/corpus
-          ];
-        };
-
         mutantsWorkspace =
           pkgs.runCommand "elo-mutants-workspace" {
             nativeBuildInputs = mutantsTools;
           } ''
             mkdir --parents "$out/workspace"
             cd "$out/workspace"
-            cp --recursive --no-preserve=mode ${mutantsSrc}/. .
+            cp --recursive --no-preserve=mode ${testSrc}/. .
             cp ${mutantsVendor}/config.toml .cargo/config.toml
             export HOME="$TMPDIR" CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$TMPDIR/target"
             cargo metadata --offline --locked --format-version 1 > /dev/null
