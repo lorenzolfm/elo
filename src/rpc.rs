@@ -825,6 +825,8 @@ For verbose = true:
     },
     ...
   ],
+  \"relayfee\": n,                 (numeric) Minimum relay fee rate for transactions in BTC/kvB
+  \"incrementalfee\": n,           (numeric) Minimum fee rate increment for mempool limiting or replacement in BTC/kvB
   \"localaddresses\": [            (json array) List of local addresses
     ...
   ],
@@ -2734,6 +2736,14 @@ impl Server {
             (
                 String::from("networks"),
                 crate::json::Value::Array(networks),
+            ),
+            (
+                String::from("relayfee"),
+                mempool::rate_value(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB),
+            ),
+            (
+                String::from("incrementalfee"),
+                mempool::rate_value(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB),
             ),
             (
                 String::from("localaddresses"),
@@ -7108,6 +7118,8 @@ mod tests {
         assert_eq!(field(net_obj, "connections").as_i64(), Some(0));
         assert_eq!(field(net_obj, "connections_in").as_i64(), Some(0));
         assert_eq!(field(net_obj, "connections_out").as_i64(), Some(0));
+        assert_eq!(field(net_obj, "relayfee").to_json(), "0.00000100");
+        assert_eq!(field(net_obj, "incrementalfee").to_json(), "0.00000100");
         assert_eq!(
             field(net_obj, "localaddresses"),
             &crate::json::Value::Array(Vec::new())

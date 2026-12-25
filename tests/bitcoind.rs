@@ -771,9 +771,11 @@ fn announcement_on_a_branch_that_lost_to_ours_after_a_low_work_sync_gets_no_geth
     let expected = format!("level=info event=tip peer={} height=3001 ", bitcoind.peer);
     assert!(ours.starts_with(&expected), "{ours}");
 
+    elo.process.signal("STOP");
     bitcoind.cli(&["-named", "disconnectnode", "nodeid=0"]);
-    elo.event("end", END_TIMEOUT);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
+    elo.process.signal("CONT");
+    elo.event("end", END_TIMEOUT);
 
     assert_eq!(elo.event("tip", RECONNECT_TIMEOUT), ours);
     settle(&bitcoind, &elo, 1);
@@ -3755,6 +3757,8 @@ fn rpc_block_chaintips_peer_network_uptime_and_help_match_bitcoind() {
         "networkactive",
         "connections",
         "timeoffset",
+        "relayfee",
+        "incrementalfee",
     ] {
         assert_eq!(
             raw_field(&elo_net, key),
