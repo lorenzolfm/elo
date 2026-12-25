@@ -2197,13 +2197,10 @@ impl<'a> IdentifiedRawTransaction<'a> {
 
     pub(crate) fn decode(self) -> HashedTransaction {
         let mut input = self.raw;
-        let transaction =
-            Transaction::decode(&mut input).expect("validated raw transaction span decodes");
+        let (transaction, span) = Transaction::decode_with_span(&mut input)
+            .expect("validated raw transaction span decodes");
         assert!(input.is_empty());
-        HashedTransaction {
-            transaction,
-            txid: self.txid,
-        }
+        HashedTransaction::from_span(transaction, span, self.txid)
     }
 }
 
