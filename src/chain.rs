@@ -16177,6 +16177,14 @@ mod tests {
         network: crate::chainparams::Network,
         count: usize,
     ) -> Vec<crate::block::Block> {
+        coinbase_branch(network, count, 0)
+    }
+
+    fn coinbase_branch(
+        network: crate::chainparams::Network,
+        count: usize,
+        salt: u32,
+    ) -> Vec<crate::block::Block> {
         let mut blocks = Vec::new();
         let mut prev = network.genesis();
         for height in 1..=count {
@@ -16184,7 +16192,7 @@ mod tests {
                 crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
                     .as_slice()
                     .to_vec();
-            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+            script_sig.extend_from_slice(&(salt + height as u32).to_le_bytes());
             let coinbase = crate::transaction::Transaction::new(
                 1,
                 vec![crate::transaction::TxIn {
@@ -17258,57 +17266,6 @@ mod tests {
     fn zmq_gets_each_connected_block_in_order_after_the_initial_download() {
         use crate::serialize::Encode;
 
-        fn mine(prev: crate::block::BlockHeader, height: usize, tag: u8) -> crate::block::Block {
-            let height = std::num::NonZeroUsize::new(height).unwrap();
-            let mut script_sig = crate::block::encode_bip34_height(height)
-                .as_slice()
-                .to_vec();
-            script_sig.push(tag);
-            let coinbase = crate::transaction::Transaction::new(
-                1,
-                vec![crate::transaction::TxIn {
-                    previous_output: crate::transaction::OutPoint {
-                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
-                        vout: u32::MAX,
-                    },
-                    script_sig,
-                    sequence: u32::MAX,
-                    witness: crate::transaction::Witness::default(),
-                }],
-                vec![crate::transaction::TxOut {
-                    value: 5_000_000_000,
-                    script_pubkey: vec![0x51],
-                }],
-                0,
-            )
-            .unwrap();
-            let merkle_root = crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash;
-            crate::block::Block {
-                header: crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                    version: crate::fixtures::HEADER_VERSION,
-                    prev: prev.hash(),
-                    merkle_root,
-                    time: prev.time + 1,
-                    ..prev
-                }),
-                transactions: Some(crate::block::Transactions {
-                    first: coinbase,
-                    rest: Vec::new(),
-                }),
-            }
-        }
-
-        fn branch(tag: u8, length: usize) -> Vec<crate::block::Block> {
-            let mut prev = crate::chainparams::Network::Regtest.genesis();
-            (1..=length)
-                .map(|height| {
-                    let block = mine(prev, height, tag);
-                    prev = block.header;
-                    block
-                })
-                .collect()
-        }
-
         fn clock_with_block_2_at_the_tip_age_limit() -> u64 {
             let genesis = crate::chainparams::Network::Regtest.genesis();
             u64::from(genesis.time) + 2 + super::IBD_TIP_AGE_SECONDS_MAX
@@ -17320,25 +17277,21 @@ mod tests {
             raw
         }
 
-        let stale = branch(1, 2);
-        let best = branch(2, 3);
+        let network = crate::chainparams::Network::Regtest;
+        let stale = coinbase_branch(network, 2, 0);
+        let best = coinbase_branch(network, 3, 1_000);
         let headers = |blocks: &[crate::block::Block]| -> Vec<crate::block::BlockHeader> {
             blocks.iter().map(|block| block.header).collect()
-        };
-        let checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
-            let height = std::num::NonZeroUsize::new(height).unwrap();
-            let position = chain.block_position(height).unwrap();
-            crate::block::CheckedBlock::decode_raw(position, &raw(block)).unwrap()
         };
         let (sender, mut published) =
             crate::zmq::test_support::channel(clock_with_block_2_at_the_tip_age_limit);
         let mut chain = regtest_with(&headers(&stale));
         chain.inner.borrow_mut().attach_zmq(sender);
 
-        let first = checked(&chain, 1, &stale[0]);
+        let first = decode_checked(&chain, 1, &stale[0]);
         chain.connect_blocks(&first, &[]).unwrap();
         assert_eq!(published.take(), None);
-        let second = checked(&chain, 2, &stale[1]);
+        let second = decode_checked(&chain, 2, &stale[1]);
         chain.connect_blocks(&second, &[]).unwrap();
 
         assert_eq!(
@@ -17348,10 +17301,10 @@ mod tests {
                 fork_height: 0,
             })
         );
-        let first = checked(&chain, 1, &best[0]);
+        let first = decode_checked(&chain, 1, &best[0]);
         chain.connect_blocks(&first, &[]).unwrap();
-        let second = checked(&chain, 2, &best[1]);
-        let third = checked(&chain, 3, &best[2]);
+        let second = decode_checked(&chain, 2, &best[1]);
+        let third = decode_checked(&chain, 3, &best[2]);
         chain.connect_blocks(&second, &[&third]).unwrap();
 
         for (sequence, block) in [&stale[1], &best[0], &best[1], &best[2]]

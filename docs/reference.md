@@ -146,9 +146,10 @@ smaller. To make them all smaller, sync again into an empty datadir. An older el
 refuses a datadir of a newer format, so make a copy first if you may have to go
 back.
 
-For `--metrics`, `--rpc`, `--zmqpubrawblock`, and `--zmqpubhashblock`, a port alone or `localhost:<port>` binds
-`127.0.0.1:<port>` without a DNS lookup. With `--rpc [<ip>:]<port>`, elo serves
-JSON-RPC and requires `--datadir`, `--rpc-cookie <path>` or `--rpc-auth`.
+For `--metrics`, `--rpc`, `--zmqpubrawblock`, and `--zmqpubhashblock`, a port
+alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
+With `--rpc [<ip>:]<port>`, elo serves JSON-RPC and requires `--datadir`,
+`--rpc-cookie <path>` or `--rpc-auth`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
 and `<datadir>/<network>/.cookie` on `testnet4`, `signet`, and `regtest`. On a
 [custom signet](#custom-signet), `<network>` is `signet_<magic>`.
@@ -320,9 +321,9 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes`, `mempool-bytes` and `script-threads`. A port alone can be an integer
-for `metrics`, `rpc`, `zmqpubrawblock`, and `zmqpubhashblock`. Set `no-asmap = false` in a section to restore the embedded
-ASMap (the TOML equivalent of `--embedded-asmap`) when a global setting specifies
-`asmap` or `no-asmap = true`.
+for `metrics`, `rpc`, `zmqpubrawblock`, and `zmqpubhashblock`. Set `no-asmap = false`
+in a section to restore the embedded ASMap (the TOML equivalent of `--embedded-asmap`)
+when a global setting specifies `asmap` or `no-asmap = true`.
 
 For `proxy` and `onion`, use a quoted `<ip>:<port>` or `localhost:<port>` string
 (`localhost:<port>` resolves to `127.0.0.1:<port>` without a DNS lookup; bare ports,
@@ -1126,10 +1127,10 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and
-`v2_frame`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in
-`elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add a seed for each
-outcome that is missing.
+`mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo`,
+`v2_frame` and `zmq`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These
+tests run in `elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add
+a seed for each outcome that is missing.
 
 Each day, the `batch-images` workflow pushes the targets of the gate at the tip of `main` to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation

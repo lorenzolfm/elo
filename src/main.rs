@@ -164,7 +164,8 @@ Options:
   -V, --version
       Print version information and exit.
 
-For --metrics, --rpc, --zmqpubrawblock, and --zmqpubhashblock, localhost:<port> binds 127.0.0.1:<port>.
+For --metrics, --rpc, --zmqpubrawblock, and --zmqpubhashblock, localhost:<port>
+binds 127.0.0.1:<port>.
 For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
