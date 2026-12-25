@@ -716,8 +716,9 @@ During a reorganization, an index whose tip has left the active chain reports he
 and `synced: false` until it rewinds to an active block.
 
 `getrawtransaction` looks in the mempool first, and then in the transaction index. It excludes
-the genesis coinbase. With a block hash, it searches the
-specified connected block even when `--txindex` is disabled. Verbose results include
+the genesis coinbase. With a block hash, it searches only the specified connected block, even when
+`--txindex` is disabled. For verbosity 0 and 1, when the transaction index covers that block, elo
+reads only the transaction. If not, it reads the full block. Verbose results include
 `in_active_chain` only when a block hash was supplied.
 
 With verbosity 2, `getrawtransaction` adds the `fee`, the `prevout` of each input, and the `asm`,

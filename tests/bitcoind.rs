@@ -3004,6 +3004,8 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
             assert_eq!(elo_cli(&args), bitcoind.cli(&args), "{args:?}");
         }
         for (txid, hash) in [(legacy_txid, block_103_hash), (cb1_txid, hash_1.trim_end())] {
+            let args = ["getrawtransaction", txid, "0", hash];
+            assert_eq!(elo_cli(&args), bitcoind.cli(&args), "{args:?}");
             let args = ["getrawtransaction", txid, "2", hash];
             let lines = |text: &str| {
                 let mut lines: Vec<String> = text
