@@ -207,6 +207,12 @@ fn text<'a>(object: &'a str, field: &str) -> &'a str {
     rest.split('"').next().unwrap()
 }
 
+fn rpc_line(log: &[String]) -> &str {
+    log.iter()
+        .find(|line| line.starts_with("level=info event=rpc "))
+        .unwrap()
+}
+
 fn assert_dialed_nothing(log: &[String]) {
     for line in log {
         for event in ["seed", "dial", "end", "bootstrap", "peer_cache", "panic"] {
@@ -439,12 +445,16 @@ fn rest_and_getblock_serve_blocks_with_their_spent_outputs_and_rest_is_off_by_de
         head.starts_with("HTTP/1.1 405 Method Not Allowed\r\nAllow: GET\r\n"),
         "{head}"
     );
-    elo.stop();
+    let log = elo.stop();
+    let line = rpc_line(&log);
+    assert!(line.ends_with(" rest=true"), "{line}");
 
     let elo = Elo::start(&datadir, &[]);
     let (head, _) = elo.request("GET", "/rest/chaininfo.json");
     assert!(head.starts_with("HTTP/1.1 404 Not Found\r\n"), "{head}");
-    elo.stop();
+    let log = elo.stop();
+    let line = rpc_line(&log);
+    assert!(!line.contains(" rest="), "{line}");
 }
 
 #[test]

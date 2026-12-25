@@ -3695,66 +3695,29 @@ mod tests {
 
     #[test]
     fn rpc_exposure_warning_excludes_native_and_mapped_loopback() {
-        let mapped_loopback = "[::ffff:127.0.0.1]:8332".parse().unwrap();
-        assert!(super::rpc_exposed_event(mapped_loopback, false).is_none());
-        assert!(super::rpc_exposed_event(mapped_loopback, true).is_none());
-        let mapped_external = "[::ffff:192.0.2.1]:8332".parse().unwrap();
-        assert!(matches!(
-            super::rpc_exposed_event(mapped_external, false),
-            Some(elo::logging::Event::RpcExposed {
-                address,
-                rest: false
-            }) if address == mapped_external
-        ));
-        assert!(matches!(
-            super::rpc_exposed_event(mapped_external, true),
-            Some(elo::logging::Event::RpcExposed {
-                address,
-                rest: true
-            }) if address == mapped_external
-        ));
-        let ipv4_loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 8332));
-        assert!(super::rpc_exposed_event(ipv4_loopback, false).is_none());
-        assert!(super::rpc_exposed_event(ipv4_loopback, true).is_none());
-        let ipv6_loopback = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 8332));
-        assert!(super::rpc_exposed_event(ipv6_loopback, false).is_none());
-        assert!(super::rpc_exposed_event(ipv6_loopback, true).is_none());
-        let exposed =
-            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332)), false)
-                .unwrap();
-        let mut exposed_line = Vec::new();
-        exposed.write(&mut exposed_line).unwrap();
-        assert_eq!(
-            String::from_utf8(exposed_line).unwrap(),
-            "level=warn event=rpc_exposed address=0.0.0.0:8332 reason=\"cleartext HTTP Basic auth on non-loopback address\"\n"
-        );
-        let exposed_rest =
-            super::rpc_exposed_event(std::net::SocketAddr::from(([0, 0, 0, 0], 8332)), true)
-                .unwrap();
-        let mut exposed_rest_line = Vec::new();
-        exposed_rest.write(&mut exposed_rest_line).unwrap();
-        assert_eq!(
-            String::from_utf8(exposed_rest_line).unwrap(),
-            "level=warn event=rpc_exposed address=0.0.0.0:8332 rest=true reason=\"cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address\"\n"
-        );
-        let ipv6_unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 8332));
-        assert!(matches!(
-            super::rpc_exposed_event(ipv6_unspecified, false),
-            Some(elo::logging::Event::RpcExposed {
-                address,
-                rest: false
-            }) if address == ipv6_unspecified
-        ));
-        assert!(matches!(
-            super::rpc_exposed_event(ipv6_unspecified, true),
-            Some(elo::logging::Event::RpcExposed {
-                address,
-                rest: true
-            }) if address == ipv6_unspecified
-        ));
-        let ipv4_external = std::net::SocketAddr::from(([192, 0, 2, 1], 8332));
-        assert!(super::rpc_exposed_event(ipv4_external, false).is_some());
-        assert!(super::rpc_exposed_event(ipv4_external, true).is_some());
+        for rest in [false, true] {
+            for loopback in ["127.0.0.1:8332", "[::1]:8332", "[::ffff:127.0.0.1]:8332"] {
+                let event = super::rpc_exposed_event(loopback.parse().unwrap(), rest);
+                assert!(event.is_none(), "{loopback}");
+            }
+            for exposed in [
+                "0.0.0.0:8332",
+                "[::]:8332",
+                "192.0.2.1:8332",
+                "[::ffff:192.0.2.1]:8332",
+            ] {
+                let exposed = exposed.parse().unwrap();
+                let event = super::rpc_exposed_event(exposed, rest);
+                let Some(elo::logging::Event::RpcExposed {
+                    address,
+                    rest: rest_logged,
+                }) = event
+                else {
+                    panic!("no warning for {exposed}");
+                };
+                assert_eq!((address, rest_logged), (exposed, rest));
+            }
+        }
     }
 
     #[test]

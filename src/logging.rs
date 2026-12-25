@@ -491,16 +491,13 @@ impl Event<'_> {
                 }
             }
             Event::RpcExposed { address, rest } => {
-                let reason = if rest {
-                    RPC_REST_EXPOSED_REASON
-                } else {
-                    RPC_EXPOSED_REASON
-                };
                 line.field("address", address);
                 if rest {
                     line.field("rest", true);
+                    line.field("reason", RPC_REST_EXPOSED_REASON);
+                } else {
+                    line.field("reason", RPC_EXPOSED_REASON);
                 }
-                line.field("reason", reason);
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Index { name, height } => {
