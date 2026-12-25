@@ -4448,32 +4448,14 @@ fn encode_superblock_grid_checkpoint(
     assert!(grid.free_set_pointers.len() <= max_pointers);
     out[0..8].copy_from_slice(&grid.block_count_max.to_le_bytes());
     out[8..16].copy_from_slice(&grid.allocated_count.to_le_bytes());
-    if let Some(root) = grid.user_root {
-        assert!(root.address.get() <= grid.block_count_max);
-        assert!(
-            !grid
-                .free_set_pointers
-                .iter()
-                .any(|pointer| pointer.address == root.address)
-        );
-        out[16..24].copy_from_slice(&root.address.get().to_le_bytes());
-        out[24..56].copy_from_slice(&root.checksum);
-    }
     let free_set_count =
         u32::try_from(grid.free_set_pointers.len()).expect("free set pointers fit in u32");
     out[56..60].copy_from_slice(&free_set_count.to_le_bytes());
-    for (index, pointer) in grid.free_set_pointers.iter().enumerate() {
-        assert!(pointer.address.get() <= grid.block_count_max);
-        assert!(
-            !grid.free_set_pointers[..index]
-                .iter()
-                .any(|existing| existing.address == pointer.address)
-        );
-        let offset = SUPERBLOCK_GRID_HEADER_SIZE + index * crate::grid::BLOCK_POINTER_SIZE;
-        out[offset..offset + 8].copy_from_slice(&pointer.address.get().to_le_bytes());
-        out[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]
-            .copy_from_slice(&pointer.checksum);
-    }
+    let (header, free_set_out) = out.split_at_mut(SUPERBLOCK_GRID_HEADER_SIZE);
+    let user_root_out = header[16..56]
+        .as_mut_array()
+        .expect("the user root field holds one block pointer");
+    grid.encode_pointers(user_root_out, free_set_out);
 }
 
 fn encode_superblock_utxo(meta: &mut Sector, utxo: &UtxoCheckpoint) {
@@ -4738,7 +4720,6 @@ fn decode_superblock_grid_checkpoint(
     bytes: &[u8],
     block_count_max_limit: u64,
     max_pointers: usize,
-    require_user_root: bool,
 ) -> Option<Option<crate::grid::GridCheckpoint>> {
     assert_eq!(
         bytes.len(),
@@ -4755,72 +4736,14 @@ fn decode_superblock_grid_checkpoint(
         }
         return Some(None);
     }
-    if !(crate::grid::GRID_BLOCKS_MIN..=block_count_max_limit).contains(&block_count_max) {
-        return None;
-    }
-    let allocated_count = u64::from_le_bytes(read_array(&bytes[8..16]));
-    let root_raw_addr = u64::from_le_bytes(read_array(&bytes[16..24]));
-    let root_checksum = read_array::<DIGEST_SIZE>(&bytes[24..56]);
-    let free_set_count = u32::from_le_bytes(read_array(&bytes[56..60])) as usize;
-    let expected_chunks = crate::grid::free_set_chunk_count(block_count_max);
-    assert!(expected_chunks <= max_pointers);
-    if free_set_count != expected_chunks {
-        return None;
-    }
-    let user_root = if root_raw_addr == 0 {
-        if require_user_root || root_checksum != [0; DIGEST_SIZE] {
-            return None;
-        }
-        None
-    } else {
-        let address = crate::grid::BlockAddress::new(root_raw_addr)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        Some(crate::grid::BlockPointer {
-            address,
-            checksum: root_checksum,
-        })
-    };
-    let min_allocated = (expected_chunks as u64) + u64::from(user_root.is_some());
-    let max_allocated = block_count_max - (expected_chunks as u64);
-    if allocated_count < min_allocated || allocated_count > max_allocated {
-        return None;
-    }
-    let mut free_set_pointers = Vec::with_capacity(expected_chunks);
-    for index in 0..expected_chunks {
-        let offset = SUPERBLOCK_GRID_HEADER_SIZE + index * crate::grid::BLOCK_POINTER_SIZE;
-        let raw_address = u64::from_le_bytes(read_array(&bytes[offset..offset + 8]));
-        let checksum =
-            read_array::<DIGEST_SIZE>(&bytes[offset + 8..offset + crate::grid::BLOCK_POINTER_SIZE]);
-        let address = crate::grid::BlockAddress::new(raw_address)?;
-        if address.get() > block_count_max {
-            return None;
-        }
-        if let Some(root) = user_root
-            && root.address == address
-        {
-            return None;
-        }
-        if free_set_pointers
-            .iter()
-            .any(|existing: &crate::grid::BlockPointer| existing.address == address)
-        {
-            return None;
-        }
-        free_set_pointers.push(crate::grid::BlockPointer { address, checksum });
-    }
-    let unused_start =
-        SUPERBLOCK_GRID_HEADER_SIZE + expected_chunks * crate::grid::BLOCK_POINTER_SIZE;
-    if !bytes[unused_start..].iter().all(|&byte| byte == 0) {
-        return None;
-    }
-    Some(Some(crate::grid::GridCheckpoint {
+    let raw = crate::grid::RawGridCheckpoint {
         block_count_max,
-        allocated_count,
-        user_root,
-        free_set_pointers,
-    }))
+        allocated_count: u64::from_le_bytes(read_array(&bytes[8..16])),
+        free_set_count: u32::from_le_bytes(read_array(&bytes[56..60])),
+        user_root: read_array(&bytes[16..56]),
+        free_set_pointers: &bytes[SUPERBLOCK_GRID_HEADER_SIZE..],
+    };
+    crate::grid::GridCheckpoint::decode(raw, block_count_max_limit).map(Some)
 }
 
 fn decode_superblock(
@@ -4965,7 +4888,6 @@ fn decode_superblock_inner(
         &meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_TXPOS_OFFSET],
         crate::grid::GRID_BLOCKS_MAX,
         crate::grid::FREE_SET_POINTERS_MAX,
-        false,
     ) else {
         return DecodedSuperblock::Corrupt;
     };
@@ -5407,10 +5329,12 @@ fn decode_superblock_inner(
                 &meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_USED_SIZE],
                 TXID_GRID_SUPERBLOCK_BLOCKS_MAX,
                 crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX,
-                true,
             ) else {
                 return DecodedSuperblock::Corrupt;
             };
+            if grid.user_root.is_none() {
+                return DecodedSuperblock::Corrupt;
+            }
             if let Some(last) = txid_meta_tail.last()
                 && (last.block_hash != txid_tip_block_hash || last.end_tx_num != tx_count.get())
             {
