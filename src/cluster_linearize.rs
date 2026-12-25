@@ -2241,7 +2241,7 @@ mod support {
                 0..=3 => {
                     let sizes_count = u64::from(super::SIZE_MAX.unsigned_abs()) + 2;
                     let size = read_varint(input).unwrap_or(1) % sizes_count;
-                    let size = i32::try_from(size).unwrap_or(0);
+                    let size = i32::try_from(size).expect("a size is at most SIZE_MAX + 1");
                     let feerate = FeeFrac::new(read_fee(input), size);
                     assert_eq!(
                         depgraph.add_transaction(feerate),

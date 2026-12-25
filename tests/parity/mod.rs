@@ -142,10 +142,11 @@ fn pull_request_jobs(ci_toml: &str) -> std::collections::BTreeSet<&str> {
     jobs
 }
 
-const IMAGE_BUILD_PATHS: [&str; 7] = [
+const IMAGE_BUILD_PATHS: [&str; 8] = [
     ".cargo/**",
     "Cargo.lock",
     "Cargo.toml",
+    "build.rs",
     "ci.toml",
     "flake.lock",
     "flake.nix",

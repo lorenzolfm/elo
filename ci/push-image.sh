@@ -41,7 +41,7 @@ if [[ ! $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]; then
   exit 1
 fi
 retry login
-git fetch --quiet --no-tags origin refs/heads/main
+retry git fetch --quiet --no-tags origin refs/heads/main
 if ! is_ancestor "$GITHUB_SHA" FETCH_HEAD; then
   echo "$GITHUB_SHA is not on main" >&2
   exit 1

@@ -2238,11 +2238,11 @@ pub(crate) mod fuzz {
         });
         let mut contents = vec![seed; 1 + length];
         contents[0] = 1;
-        assert_eq!(
+        assert!(contents.len() > limit);
+        assert!(
             theirs
                 .try_encode(super::V2_SHORT_IDS[0], &contents)
-                .is_some(),
-            contents.len() <= limit
+                .is_none()
         );
         let packet = Packet {
             message: Some((super::V2_SHORT_IDS[0], contents[1..].to_vec())),
