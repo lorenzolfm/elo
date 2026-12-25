@@ -803,20 +803,20 @@ pub(super) mod tests {
     const COIN_VALUE: i64 = 10_000_000;
 
     pub(in crate::rpc) struct Rpc {
-        _chain: crate::chain_owner::test_support::TestChain,
+        chain: crate::chain_owner::test_support::TestChain,
         pub(in crate::rpc) server: super::super::Server,
     }
 
     impl Rpc {
         pub(in crate::rpc) fn new() -> Rpc {
-            let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            Rpc::on(crate::chain_owner::test_support::TestChain::from_inner(
                 crate::mempool_accept::support::core_chain(),
-            );
+            ))
+        }
+
+        fn on(chain: crate::chain_owner::test_support::TestChain) -> Rpc {
             let server = start_server(&chain, temp_cookie("mempool")).unwrap();
-            Rpc {
-                _chain: chain,
-                server,
-            }
+            Rpc { chain, server }
         }
 
         fn reply(&self, method: &str, params: &str) -> crate::json::Value {
@@ -1172,6 +1172,47 @@ pub(super) mod tests {
             rpc.result("getrawtransaction", &format!(r#"["{id}"]"#)),
             format!("\"{raw}\"")
         );
+        let parent_v2 = rpc.result("getrawtransaction", &format!(r#"["{id}",2]"#));
+        assert!(parent_v2.contains(r#""fee":0.00001000,"#), "{parent_v2}");
+        assert!(
+            parent_v2.contains(r#""prevout":{"generated":false,"height":101,"value":0.10000000,"#),
+            "{parent_v2}"
+        );
+        assert!(!parent_v2.contains("\"blockhash\":"), "{parent_v2}");
+        assert!(!parent_v2.contains("\"confirmations\":"), "{parent_v2}");
+        assert!(!parent_v2.contains("\"in_active_chain\":"), "{parent_v2}");
+
+        let unconfirmed = crate::transaction::OutPoint {
+            txid: transaction.txid(),
+            vout: 0,
+        };
+        let child = spend(
+            &[coin(1), unconfirmed],
+            vec![output(2 * COIN_VALUE - 3_000)],
+        );
+        let (child_raw, child_id) = (hex(&child), txid(&child));
+        assert_eq!(
+            rpc.result("sendrawtransaction", &format!(r#"["{child_raw}"]"#)),
+            format!("\"{child_id}\"")
+        );
+        let child_v2 = rpc.result("getrawtransaction", &format!(r#"["{child_id}",2]"#));
+        assert!(child_v2.contains(r#""fee":0.00002000,"#), "{child_v2}");
+        let prevouts: Vec<&str> = child_v2
+            .split(r#""prevout":"#)
+            .skip(1)
+            .filter_map(|rest| rest.split_once(r#""scriptPubKey""#))
+            .map(|(prevout, _)| prevout)
+            .collect();
+        assert_eq!(
+            prevouts,
+            [
+                r#"{"generated":false,"height":101,"value":0.10000000,"#,
+                r#"{"generated":false,"height":0,"value":0.09999000,"#,
+            ]
+        );
+        assert!(!child_v2.contains("\"blockhash\":"), "{child_v2}");
+        assert!(!child_v2.contains("\"confirmations\":"), "{child_v2}");
+        assert!(!child_v2.contains("\"in_active_chain\":"), "{child_v2}");
         let tests = rpc.result("testmempoolaccept", &format!(r#"[["{raw}"]]"#));
         assert_eq!(
             tests,
@@ -1179,6 +1220,76 @@ pub(super) mod tests {
                 r#"[{{"txid":"{id}","wtxid":"{wtxid}","allowed":false,"reject-reason":"txn-already-in-mempool","reject-details":"txn-already-in-mempool"}}]"#
             )
         );
+    }
+
+    #[test]
+    fn verbosity_2_reports_an_output_that_an_open_reorganization_took_away() {
+        use crate::submission::support::{NETWORK, block_on, clock};
+        let rpc = Rpc::on(crate::chain_owner::test_support::TestChain::new(NETWORK));
+        let mut blocks: Vec<crate::block::Block> = Vec::new();
+        for height in 1..=101 {
+            let prev = blocks
+                .last()
+                .map_or(NETWORK.genesis(), |block| block.header);
+            blocks.push(block_on(prev, height, 0, 0, Vec::new()));
+        }
+        let fork = blocks[100].header;
+        let coinbase = blocks[0].transactions.as_ref().unwrap().first.txid();
+        let parent_input = crate::transaction::TxIn {
+            previous_output: crate::transaction::OutPoint {
+                txid: coinbase,
+                vout: 0,
+            },
+            script_sig: Vec::new(),
+            sequence: u32::MAX,
+            witness: witness(&[]),
+        };
+        let parent =
+            super::Transaction::new(2, vec![parent_input], vec![output(COIN_VALUE)], 0).unwrap();
+        blocks.push(block_on(fork, 102, 0, 0, vec![parent.clone()]));
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        rpc.chain.extend_at(&headers, clock());
+        rpc.chain.connect_range(1, &blocks);
+
+        let spent = crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout: 0,
+        };
+        let child = spend(&[spent], vec![output(COIN_VALUE - 1_000)]);
+        let (raw, id) = (hex(&child), txid(&child));
+        rpc.result("sendrawtransaction", &format!(r#"["{raw}"]"#));
+        let details = format!(r#"["{id}",2]"#);
+        let before = rpc.result("getrawtransaction", &details);
+        assert!(before.contains(r#""height":102,"#), "{before}");
+
+        let replaced = block_on(fork, 102, 1, 0, vec![parent]);
+        let longer = block_on(replaced.header, 103, 1, 0, Vec::new());
+        let branch = crate::fixtures::headers_batch(&[replaced.header, longer.header]);
+        let extended = rpc.chain.block_on(rpc.chain.handle.extend_on_locator(
+            branch,
+            clock(),
+            crate::pow::Work::ZERO,
+        ));
+        assert!(matches!(
+            extended.unwrap().unwrap(),
+            Some(crate::chain::Extended::Reorged {
+                fork_height: 101,
+                ..
+            })
+        ));
+        assert_eq!(
+            rpc.result("getrawtransaction", &format!(r#"["{id}",0]"#)),
+            format!("\"{raw}\"")
+        );
+        assert_eq!(
+            rpc.error("getrawtransaction", &details),
+            error(
+                -32603,
+                "An output that the transaction spends is not available during a chain reorganization. Try again."
+            )
+        );
+        rpc.chain.connect_range(102, &[replaced, longer]);
+        assert_eq!(rpc.result("getrawtransaction", &details), before);
     }
 
     #[test]

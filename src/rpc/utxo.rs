@@ -108,7 +108,7 @@ fn output_index_param(value: Option<&crate::json::Value>) -> Result<u32, super::
         .map_err(|_| super::RpcError::new(super::RPC_MISC_ERROR, "JSON integer out of range"))
 }
 
-fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
+pub(super) fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
     use crate::chain::ReadUtxoError;
     let message = match error {
         ReadUtxoError::CommitInFlight => String::from("Storage commit in flight"),
@@ -116,6 +116,9 @@ fn read_error(error: crate::chain::ReadUtxoError) -> super::RpcError {
             String::from("The UTXO set on disk changed during the scan. Try again.")
         }
         ReadUtxoError::ScanTaskFailed => String::from("Unable to read UTXO set"),
+        ReadUtxoError::MissingDuringReorg => String::from(
+            "An output that the transaction spends is not available during a chain reorganization. Try again.",
+        ),
         ReadUtxoError::Storage(error) => format!("Unable to read UTXO set: {error}"),
     };
     super::RpcError::new(super::RPC_INTERNAL_ERROR, message)

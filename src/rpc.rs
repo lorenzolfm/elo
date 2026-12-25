@@ -299,7 +299,7 @@ const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
         aliases: &["verbose"],
         arg_type: "boolean or numeric",
         requirement: Requirement::Optional { default: "false" },
-        description: "false or 0 for hex-encoded data, true or 1 for a JSON object",
+        description: "false or 0 for hex-encoded data, true or 1 for a JSON object, 2 for a JSON object with the fee and the output that each input spends",
     },
     HelpArg {
         name: "blockhash",
@@ -859,7 +859,7 @@ For verbose = true:
                 category: HelpCategory::Rawtransactions,
                 name: "getrawtransaction",
                 synopsis: "getrawtransaction \"txid\" ( verbosity \"blockhash\" )",
-                description: "Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash.",
+                description: "Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash.",
                 args: &GET_RAW_TRANSACTION_ARGS,
                 result: "\
 For verbosity = false or 0:
@@ -886,6 +886,24 @@ For verbosity = true or 1:
   \"confirmations\": n,              (numeric, optional) The confirmations
   \"time\": n,                       (numeric, optional) The block time in UNIX epoch seconds
   \"blocktime\": n                   (numeric, optional) The block time in UNIX epoch seconds
+}
+
+For verbosity = 2:
+{
+  ...,                             The same fields as for verbosity = 1, with asm, desc and address in the scripts
+  \"vin\": [
+    {
+      ...,
+      \"prevout\": {               (json object, optional) The output that the input spends. Absent for a coinbase transaction
+        \"generated\": true,       (boolean) Whether a coinbase transaction created the output
+        \"height\": n,             (numeric) The height of the block that created the output, or 0 for a mempool parent
+        \"value\": n,              (numeric) The value in BTC
+        \"scriptPubKey\": { ... }  (json object) The scriptPubKey of the spent output
+      }
+    },
+    ...
+  ],
+  \"fee\": n                         (numeric, optional) The fee in BTC. Absent for a coinbase transaction
 }",
             },
         }
@@ -2625,7 +2643,7 @@ impl Server {
         let [txid_value, verbosity_value, blockhash_value] =
             take_params(params, &GET_RAW_TRANSACTION_ARGS)?;
         let txid = require_hash_param(txid_value.as_ref(), "txid")?;
-        let verbosity = parse_verbosity(verbosity_value.as_ref())?;
+        let verbosity = parse_transaction_verbosity(verbosity_value.as_ref())?;
         let blockhash = optional_str_param(blockhash_value.as_ref())?
             .map(parse_display_hash)
             .transpose()?;
@@ -2640,20 +2658,49 @@ impl Server {
         }
         if let Some(blockhash) = blockhash {
             return self
-                .with_block(blockhash, move |plan| {
-                    execute_get_raw_transaction(plan, txid, verbosity, &target)
+                .with_block(blockhash, move |plan| match verbosity {
+                    RawTransactionVerbosity::Summary(verbosity) => {
+                        execute_get_raw_transaction(plan, txid, verbosity, &target)
+                    }
+                    RawTransactionVerbosity::FeeAndPrevouts => {
+                        let source = TransactionSource::Explicit;
+                        execute_get_raw_transaction_details(&plan, network, txid, source, target)
+                    }
                 })
                 .await;
         }
 
-        let unconfirmed = self
-            .chain
-            .raw_mempool_transaction(txid)
-            .await
-            .map_err(chain_unavailable)?;
-        if let Some(raw) = unconfirmed {
-            return run_blocking(move || encode_mempool_transaction(&raw, verbosity, &target))
-                .await?;
+        match verbosity {
+            RawTransactionVerbosity::Summary(verbosity) => {
+                let unconfirmed = self
+                    .chain
+                    .raw_mempool_transaction(txid)
+                    .await
+                    .map_err(chain_unavailable)?;
+                if let Some(raw) = unconfirmed {
+                    return run_blocking(move || {
+                        encode_mempool_transaction(&raw, verbosity, &target)
+                    })
+                    .await?;
+                }
+            }
+            RawTransactionVerbosity::FeeAndPrevouts => {
+                let unconfirmed = self
+                    .chain
+                    .raw_mempool_transaction_with_coins(txid)
+                    .await
+                    .map_err(chain_unavailable)?
+                    .map_err(utxo::read_error)?;
+                if let Some(transaction) = unconfirmed {
+                    return run_blocking(move || {
+                        let value =
+                            block_details::mempool_transaction_json(transaction, network)
+                                .map_err(|message| RpcError::new(RPC_INTERNAL_ERROR, message))?;
+                        encode_reply(&value, target)
+                    })
+                    .await?;
+                }
+            }
         }
 
         if !self.indexes.txindex {
@@ -2664,13 +2711,30 @@ impl Server {
             .into());
         }
         let read_slot = self.index_read_slot().await;
-        self.chain
-            .read_indexed_transaction(txid, read_slot, move |indexed| {
-                encode_indexed_transaction(&indexed, verbosity, &target)
-            })
-            .await
-            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
-            .map_err(index_error)?
+        match verbosity {
+            RawTransactionVerbosity::Summary(verbosity) => self
+                .chain
+                .read_indexed_transaction(txid, read_slot, move |indexed| {
+                    encode_indexed_transaction(&indexed, verbosity, &target)
+                })
+                .await
+                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+                .map_err(index_error)?,
+            RawTransactionVerbosity::FeeAndPrevouts => {
+                let plan = self
+                    .chain
+                    .indexed_block_read_plan(txid, std::sync::Arc::clone(&read_slot))
+                    .await
+                    .map_err(chain_unavailable)?
+                    .map_err(index_error)?;
+                run_blocking(move || {
+                    let _read_slot = read_slot;
+                    let source = TransactionSource::Indexed;
+                    execute_get_raw_transaction_details(&plan, network, txid, source, target)
+                })
+                .await?
+            }
+        }
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -2996,6 +3060,12 @@ enum Verbosity {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawTransactionVerbosity {
+    Summary(Verbosity),
+    FeeAndPrevouts,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlockVerbosity {
     Summary(Verbosity),
     Transactions(block_details::TransactionDetails),
@@ -3016,13 +3086,16 @@ fn verbosity_level(value: Option<&crate::json::Value>) -> Result<Option<i64>, Rp
     })
 }
 
-fn parse_verbosity(value: Option<&crate::json::Value>) -> Result<Verbosity, RpcError> {
+fn parse_transaction_verbosity(
+    value: Option<&crate::json::Value>,
+) -> Result<RawTransactionVerbosity, RpcError> {
     match verbosity_level(value)? {
-        None | Some(0) => Ok(Verbosity::Hex),
-        Some(1) => Ok(Verbosity::Json),
+        None | Some(0) => Ok(RawTransactionVerbosity::Summary(Verbosity::Hex)),
+        Some(1) => Ok(RawTransactionVerbosity::Summary(Verbosity::Json)),
+        Some(2) => Ok(RawTransactionVerbosity::FeeAndPrevouts),
         Some(_) => Err(RpcError::new(
             RPC_INVALID_PARAMETER,
-            "Verbosity must be 0 or 1",
+            "Verbosity must be 0, 1 or 2",
         )),
     }
 }
@@ -3280,6 +3353,20 @@ struct TransactionLocation {
     confirmations: std::num::NonZeroU64,
 }
 
+impl TransactionLocation {
+    fn in_block(info: &crate::chain::HeaderInfo, source: TransactionSource) -> TransactionLocation {
+        let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
+            unreachable!("block_read_plan only returns connected blocks");
+        };
+        TransactionLocation {
+            source,
+            hash: info.hash,
+            time: info.header.time,
+            confirmations,
+        }
+    }
+}
+
 pub(crate) fn transaction_head_fields(
     hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
@@ -3409,17 +3496,21 @@ fn transaction_json(
             crate::json::Value::String(hex_lower(raw_tx)),
         ),
     ]);
-    let Some(TransactionLocation {
+    if let Some(location) = location {
+        fields.extend(location_fields(location));
+    }
+    crate::json::Value::Object(fields)
+}
+
+fn location_fields(location: TransactionLocation) -> Vec<(String, crate::json::Value)> {
+    let TransactionLocation {
         source,
         hash,
         time,
         confirmations,
-    }) = location
-    else {
-        return crate::json::Value::Object(fields);
-    };
+    } = location;
     let block_time = u64::from(time);
-    fields.extend([
+    let mut fields = vec![
         (
             String::from("blockhash"),
             crate::json::Value::String(crate::chain::hash_display(hash).to_string()),
@@ -3436,14 +3527,15 @@ fn transaction_json(
             String::from("blocktime"),
             crate::json::Value::unsigned(block_time),
         ),
-    ]);
-    if matches!(source, TransactionSource::Explicit) {
-        fields.push((
+    ];
+    match source {
+        TransactionSource::Explicit => fields.push((
             String::from("in_active_chain"),
             crate::json::Value::Bool(true),
-        ));
+        )),
+        TransactionSource::Indexed => {}
     }
-    crate::json::Value::Object(fields)
+    fields
 }
 
 fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcError {
@@ -3506,19 +3598,8 @@ fn execute_get_raw_transaction_bytes(
             assert!(tx_input.is_empty());
             let hashed = crate::transaction::HashedTransaction::new(tx);
             assert_eq!(hashed.txid(), txid);
-            let crate::chain::HeaderStatus::Connected { confirmations, .. } = info.status else {
-                unreachable!("block_read_plan only returns connected blocks");
-            };
-            let value = transaction_json(
-                &hashed,
-                raw_tx,
-                Some(TransactionLocation {
-                    source: TransactionSource::Explicit,
-                    hash: info.hash,
-                    time: info.header.time,
-                    confirmations,
-                }),
-            );
+            let location = TransactionLocation::in_block(info, TransactionSource::Explicit);
+            let value = transaction_json(&hashed, raw_tx, Some(location));
             envelope.encode_value(&value, *bytes_max)?
         }
     };
@@ -3533,6 +3614,33 @@ fn execute_get_raw_transaction(
 ) -> Result<DispatchReply, DispatchError> {
     let raw_block = plan.read_raw().map_err(read_stored_block_error)?;
     execute_get_raw_transaction_bytes(&raw_block, &plan.info(), txid, verbosity, target)
+}
+
+fn execute_get_raw_transaction_details(
+    plan: &crate::chain::BlockReadPlan,
+    network: crate::chainparams::Network,
+    txid: bitcoin_hashes::sha256d::Hash,
+    source: TransactionSource,
+    target: ReplyTarget,
+) -> Result<DispatchReply, DispatchError> {
+    let block = block_details::BlockWithSpent::read(plan, network)
+        .map_err(read_stored_block_error)?
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_MISC_ERROR,
+                "The outputs that the block spends are too large for verbosity 2",
+            )
+        })?;
+    let value = block
+        .transaction_json(txid, source)
+        .map_err(|message| RpcError::new(RPC_INTERNAL_ERROR, message))?
+        .ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_ADDRESS_OR_KEY,
+                "No such transaction found in the provided block.",
+            )
+        })?;
+    encode_reply(&value, target)
 }
 
 fn execute_get_block_bytes(
@@ -9551,12 +9659,49 @@ mod tests {
             Some(super::RPC_INVALID_ADDRESS_OR_KEY)
         );
 
+        let tx_v2_indexed = call_on(&format!(
+            r#"{{"jsonrpc":"2.0","id":18,"method":"getrawtransaction","params":["{cb_txid}",2]}}"#
+        ));
+        let tx_v2_indexed_res = field(&tx_v2_indexed, "result");
+        assert!(!has_field(tx_v2_indexed_res, "in_active_chain"));
+        assert!(!has_field(tx_v2_indexed_res, "fee"));
+        assert_eq!(field(tx_v2_indexed_res, "confirmations").as_i64(), Some(1));
+        assert_eq!(
+            field(tx_v2_indexed_res, "blockhash").as_str(),
+            Some(block1_hash.as_str())
+        );
+        assert!(
+            !tx_v2_indexed_res.to_json().contains("\"prevout\":"),
+            "{}",
+            tx_v2_indexed_res.to_json()
+        );
+
+        let tx_v2_explicit = call_off(&format!(
+            r#"{{"jsonrpc":"2.0","id":18,"method":"getrawtransaction","params":["{cb_txid}",2,"{block1_hash}"]}}"#
+        ));
+        let tx_v2_explicit_res = field(&tx_v2_explicit, "result");
+        assert_eq!(
+            field(tx_v2_explicit_res, "in_active_chain").as_bool(),
+            Some(true)
+        );
+        assert!(!has_field(tx_v2_explicit_res, "fee"));
+        assert_eq!(field(tx_v2_explicit_res, "confirmations").as_i64(), Some(1));
+        assert!(
+            !tx_v2_explicit_res.to_json().contains("\"prevout\":"),
+            "{}",
+            tx_v2_explicit_res.to_json()
+        );
+
         let bad_verbosity = call_on(&format!(
-            r#"{{"jsonrpc":"2.0","id":19,"method":"getrawtransaction","params":["{cb_txid}",2]}}"#
+            r#"{{"jsonrpc":"2.0","id":19,"method":"getrawtransaction","params":["{cb_txid}",3]}}"#
         ));
         assert_eq!(
             field(field(&bad_verbosity, "error"), "code").as_i64(),
             Some(super::RPC_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            field(field(&bad_verbosity, "error"), "message").as_str(),
+            Some("Verbosity must be 0, 1 or 2")
         );
 
         let bad_verbosity_type = call_on(&format!(

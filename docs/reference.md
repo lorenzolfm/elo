@@ -702,7 +702,7 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
-| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0) or a JSON object (verbosity 1). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
@@ -719,6 +719,15 @@ and `synced: false` until it rewinds to an active block.
 the genesis coinbase. With a block hash, it searches the
 specified connected block even when `--txindex` is disabled. Verbose results include
 `in_active_chain` only when a block hash was supplied.
+
+With verbosity 2, `getrawtransaction` adds the `fee`, the `prevout` of each input, and the `asm`,
+`desc` and `address` of the scripts. A coinbase transaction has no `fee` and no `prevout`. For a
+confirmed transaction, elo reads the undo data of the block, and the 4 MiB limit of `getblock`
+below applies. For a mempool transaction, elo reads the mempool and the UTXO set, and an output of
+another mempool transaction has `height` 0. Bitcoin Core adds no `fee` and no `prevout` to a
+mempool transaction. During a chain reorganization, an output that a mempool transaction spends
+can be absent until elo connects the new blocks. The request then gets error `-32603`. Send it
+again later. Another verbosity gets error `-8`.
 
 `getblock` with verbosity 2 or 3 also reads the undo data of the block, for the fees and for the
 outputs that its inputs spend. The scripts of these outputs can be much larger than the block. If

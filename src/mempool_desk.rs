@@ -27,6 +27,13 @@ pub(crate) struct UnspentOutput {
     pub(crate) is_coinbase: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawWithCoins {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) fee: crate::transaction::Amount,
+    pub(crate) coins: Vec<crate::mempool::Coin>,
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -61,6 +68,10 @@ pub(crate) enum MempoolCommand {
     Raw {
         txid: Hash,
         reply: Reply<Option<Vec<u8>>>,
+    },
+    RawWithCoins {
+        txid: Hash,
+        reply: Reply<Result<Option<RawWithCoins>, crate::chain::ReadUtxoError>>,
     },
     EstimateFee {
         target: usize,
@@ -212,6 +223,9 @@ impl MempoolDesk {
                 });
                 let _ = reply.send(raw);
             }
+            MempoolCommand::RawWithCoins { txid, reply } => {
+                let _ = reply.send(self.raw_with_coins(txid, chain));
+            }
             MempoolCommand::EstimateFee {
                 target,
                 mode,
@@ -286,6 +300,27 @@ impl MempoolDesk {
             value: coin.value(),
             script_pubkey: coin.script_pubkey().as_slice().to_vec(),
             is_coinbase: coin.is_coinbase(),
+        }))
+    }
+
+    fn raw_with_coins(
+        &self,
+        txid: Hash,
+        chain: &crate::chain::ChainInner,
+    ) -> Result<Option<RawWithCoins>, crate::chain::ReadUtxoError> {
+        let Some(entry) = self.mempool.get(txid) else {
+            return Ok(None);
+        };
+        let unconfirmed = |outpoint| self.mempool.unconfirmed_coin(outpoint);
+        let transaction = entry.transaction.checked();
+        let coins = crate::mempool_accept::find_coins(unconfirmed, chain, transaction)?
+            .ok_or(crate::chain::ReadUtxoError::MissingDuringReorg)?;
+        Ok(Some(RawWithCoins {
+            raw: entry
+                .transaction
+                .encoded(crate::protocol::TxEncoding::Witness),
+            fee: entry.fee,
+            coins,
         }))
     }
 

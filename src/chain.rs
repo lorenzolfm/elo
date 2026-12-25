@@ -178,6 +178,7 @@ pub(crate) enum ReadUtxoError {
     CommitInFlight,
     ChangedDuringScan,
     ScanTaskFailed,
+    MissingDuringReorg,
     Storage(crate::storage::StorageError),
 }
 

@@ -349,6 +349,30 @@ fn generateblock_confirms_raw_transactions_with_fees_and_a_witness() {
         assert!(std::time::Instant::now() < deadline, "{reply}");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    let indexed_v2 = elo.result("getrawtransaction", &format!(r#"["{txid}",2]"#));
+    assert!(indexed_v2.contains(r#""fee":0.00010000,"#), "{indexed_v2}");
+    assert!(
+        indexed_v2.contains(r#""prevout":{"generated":true,"height":1,"value":50.00000000,"#),
+        "{indexed_v2}"
+    );
+    assert!(
+        indexed_v2.contains(&format!(r#""blockhash":"{hash}""#)),
+        "{indexed_v2}"
+    );
+    assert!(!indexed_v2.contains("\"in_active_chain\":"), "{indexed_v2}");
+    let explicit_v2 = elo.result("getrawtransaction", &format!(r#"["{txid}",2,"{hash}"]"#));
+    assert!(
+        explicit_v2.contains(r#""fee":0.00010000,"#),
+        "{explicit_v2}"
+    );
+    assert!(
+        explicit_v2.contains(r#""prevout":{"generated":true,"height":1,"value":50.00000000,"#),
+        "{explicit_v2}"
+    );
+    assert!(
+        explicit_v2.contains(r#""in_active_chain":true"#),
+        "{explicit_v2}"
+    );
     let again = elo.call("generateblock", &format!(r#"["raw(51)",["{parent}"]]"#));
     assert!(again.contains("bad-txns-BIP30"), "{again}");
     let child = spend(&txid, 4_999_990_000, "");
@@ -499,6 +523,17 @@ fn rest_and_getblock_serve_block_json_until_the_spent_scripts_are_too_large() {
     let (head, body) = elo.request("GET", &format!("/rest/block/{hash}.json"));
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
     assert!(body.len() > FUNDINGS_SERVED * OUTPUTS * script_length);
+    let served_txid = elo.transaction_id(&hash, 1);
+    let served_tx = elo.result(
+        "getrawtransaction",
+        &format!(r#"["{served_txid}",2,"{hash}"]"#),
+    );
+    assert!(served_tx.contains("\"fee\":"), "{served_tx}");
+    assert!(served_tx.contains("\"prevout\":"), "{served_tx}");
+    assert!(
+        served_tx.contains("\"in_active_chain\":true"),
+        "{served_tx}"
+    );
 
     let hash = spend_outputs_of(refused);
     let (head, body) = elo.request("GET", &format!("/rest/block/{hash}.json"));
@@ -521,6 +556,20 @@ fn rest_and_getblock_serve_block_json_until_the_spent_scripts_are_too_large() {
             r#"{"jsonrpc":"2.0","error":{"code":-1,"message":"The outputs that the block spends are too large for verbosity 2 or 3"},"id":1}"#
         );
     }
+    let refused_txid = elo.transaction_id(&hash, 1);
+    for verbosity in [0, 1] {
+        elo.result(
+            "getrawtransaction",
+            &format!(r#"["{refused_txid}",{verbosity},"{hash}"]"#),
+        );
+    }
+    assert_eq!(
+        elo.call(
+            "getrawtransaction",
+            &format!(r#"["{refused_txid}",2,"{hash}"]"#)
+        ),
+        r#"{"jsonrpc":"2.0","error":{"code":-1,"message":"The outputs that the block spends are too large for verbosity 2"},"id":1}"#
+    );
     elo.stop();
 }
 

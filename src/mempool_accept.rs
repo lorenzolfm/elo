@@ -497,7 +497,7 @@ fn check_unknown(
     Ok(())
 }
 
-fn find_coins(
+pub(crate) fn find_coins(
     unconfirmed: impl Fn(crate::transaction::NonNullOutPoint) -> crate::mempool::UnconfirmedCoin,
     chain: &crate::chain::ChainInner,
     transaction: &crate::transaction::CheckedRegularTransaction,
