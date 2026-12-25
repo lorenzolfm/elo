@@ -24,12 +24,16 @@ const HINTSFILE_HEADER_SIZE: usize = 9;
 #[cfg(any(test, fuzzing))]
 const HINTSFILE_HEIGHT_MAX: u32 = 2_000_000;
 
+#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_WORDS: usize = 512;
 
+#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS: usize = SPENT_BITSET_PAGE_WORDS * (u64::BITS as usize);
 
+#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS_U32: u32 = SPENT_BITSET_PAGE_BITS as u32;
 
+#[cfg(any(test, fuzzing))]
 const SPENT_BITSET_PAGE_BITS_U64: u64 = SPENT_BITSET_PAGE_BITS as u64;
 
 #[cfg(any(test, fuzzing))]
@@ -40,8 +44,11 @@ const _: () = assert!(ELIAS_FANO_COUNT_MAX > crate::transaction::TX_OUTPUTS_COUN
 const _: () = assert!(ELIAS_FANO_COUNT_MAX <= (usize::MAX / 3) / 64);
 #[cfg(any(test, fuzzing))]
 const _: () = assert!(ELIAS_FANO_LOW_WIDTH_MAX < u64::BITS);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SPENT_BITSET_PAGE_WORDS * size_of::<u64>() == 4096);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SPENT_BITSET_PAGE_BITS == 32_768);
+#[cfg(any(test, fuzzing))]
 const _: () = assert!(SPENT_BITSET_PAGE_BITS_U32 as usize == SPENT_BITSET_PAGE_BITS);
 
 #[cfg(any(test, fuzzing))]
@@ -716,6 +723,7 @@ impl BlockOutRange {
         self.first_out_num
     }
 
+    #[cfg(any(test, fuzzing))]
     pub fn out_count(self) -> std::num::NonZeroU32 {
         self.out_count
     }
@@ -730,24 +738,28 @@ impl BlockOutRange {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageSpend {
     Retained,
     Evict,
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageTruncate {
     Retained { removed: u32 },
     Evict { removed: u32 },
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BitsetPage {
     words: [u64; SPENT_BITSET_PAGE_WORDS],
     unspent_count: std::num::NonZeroU32,
 }
 
+#[cfg(any(test, fuzzing))]
 impl BitsetPage {
     fn with_single_unspent(local_bit: usize) -> Box<BitsetPage> {
         assert!(local_bit < SPENT_BITSET_PAGE_BITS);
@@ -820,6 +832,7 @@ impl BitsetPage {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpentBitset {
     len: u64,
@@ -827,6 +840,7 @@ pub struct SpentBitset {
     pages: std::collections::BTreeMap<u64, Box<BitsetPage>>,
 }
 
+#[cfg(any(test, fuzzing))]
 impl SpentBitset {
     pub fn new() -> SpentBitset {
         SpentBitset {
@@ -836,7 +850,6 @@ impl SpentBitset {
         }
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn all_spent(len: u64) -> SpentBitset {
         assert!(len <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
         SpentBitset {
@@ -867,7 +880,6 @@ impl SpentBitset {
         self.len - self.unspent_count
     }
 
-    #[cfg(any(test, fuzzing))]
     pub fn is_spent(&self, out_num: u64) -> bool {
         assert!(out_num < self.len);
         let page_index = out_num / SPENT_BITSET_PAGE_BITS_U64;
@@ -1016,7 +1028,6 @@ impl SpentBitset {
         removed_unspent
     }
 
-    #[cfg(any(test, fuzzing))]
     pub fn unspent_offsets_in_block(&self, block: BlockOutRange, out: &mut Vec<u64>) {
         let first_out_num = block.first_out_num();
         let end = block.end_out_num();
