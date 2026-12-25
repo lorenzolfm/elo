@@ -357,14 +357,6 @@ impl AddrEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SelectedAddr {
-    pub addr: crate::net::NetSocketAddr,
-    pub services: u64,
-    pub last_try: Option<u64>,
-    pub from_tried: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeError {
     TooShort,
     TooLarge,
@@ -1366,15 +1358,10 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         new_only: bool,
         now: u64,
         rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
-        self.select_filtered(
-            0,
-            new_only,
-            now,
-            rng,
-            crate::net::AllowedNetworks::ALL,
-            |_| true,
-        )
+    ) -> Option<crate::net::NetSocketAddr> {
+        self.select_filtered(new_only, now, rng, crate::net::AllowedNetworks::ALL, |_| {
+            true
+        })
     }
 
     pub fn select_reachable(
@@ -1384,46 +1371,18 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         now: u64,
         rng: &mut impl AddrRng,
         allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
-    ) -> Option<SelectedAddr> {
-        self.select_filtered(
-            0,
-            new_only,
-            now,
-            rng,
-            proxy.reachable_networks(),
-            allow_socket,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn select_with_services(
-        &self,
-        required_services: u64,
-        new_only: bool,
-        now: u64,
-        rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
-        assert!(required_services != 0);
-        assert!(is_acceptable_services(required_services));
-        self.select_filtered(
-            required_services,
-            new_only,
-            now,
-            rng,
-            crate::net::AllowedNetworks::ALL,
-            |_| true,
-        )
+    ) -> Option<crate::net::NetSocketAddr> {
+        self.select_filtered(new_only, now, rng, proxy.reachable_networks(), allow_socket)
     }
 
     fn select_filtered(
         &self,
-        required_services: u64,
         new_only: bool,
         now: u64,
         rng: &mut impl AddrRng,
         allowed_networks: crate::net::AllowedNetworks,
         allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
-    ) -> Option<SelectedAddr> {
+    ) -> Option<crate::net::NetSocketAddr> {
         let allowed_new = self.new_table.entry_count_allowed(allowed_networks);
         let allowed_tried = if new_only {
             0
@@ -1439,11 +1398,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         };
         let both_tables = tables.len() == 2;
 
-        let service_matches = |entry: &AddrEntry| -> bool {
-            is_acceptable_services(entry.services)
-                && (entry.services & required_services) == required_services
-        };
-
         let mut ineligible_hits = 0_usize;
         for &initial_table in tables {
             let mut search_tried = initial_table;
@@ -1453,18 +1407,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 let bucket = pick_index(rng.next_u64(), table.bucket_count());
                 let start_pos = pick_index(rng.next_u64(), BUCKET_SIZE);
                 if let Some(entry) =
-                    self.find_in_bucket(table, bucket, start_pos, allowed_networks, service_matches)
+                    self.find_in_bucket(table, bucket, start_pos, allowed_networks, |_| true)
                 {
                     let threshold =
                         entry.chance_scaled(now).saturating_mul(chance_factor_pct) / 100;
                     if (rng.next_u64() % CHANCE_SCALE) < threshold {
                         if allow_socket(entry.addr) {
-                            return Some(SelectedAddr {
-                                addr: entry.addr,
-                                services: entry.services,
-                                last_try: entry.last_try,
-                                from_tried: search_tried,
-                            });
+                            return Some(entry.addr);
                         }
                         ineligible_hits += 1;
                         if ineligible_hits >= SELECT_INELIGIBLE_MAX {
@@ -1486,16 +1435,9 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             for offset in 0..bucket_count {
                 let bucket = (start_bucket + offset) % bucket_count;
                 if let Some(entry) =
-                    self.find_in_bucket(table, bucket, 0, allowed_networks, |entry| {
-                        service_matches(entry) && allow_socket(entry.addr)
-                    })
+                    self.find_in_bucket(table, bucket, 0, allowed_networks, &allow_socket)
                 {
-                    return Some(SelectedAddr {
-                        addr: entry.addr,
-                        services: entry.services,
-                        last_try: entry.last_try,
-                        from_tried: initial_table,
-                    });
+                    return Some(entry.addr);
                 }
             }
         }
@@ -1506,7 +1448,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     pub(crate) fn select_tried_collision(
         &mut self,
         rng: &mut impl AddrRng,
-    ) -> Option<SelectedAddr> {
+    ) -> Option<crate::net::NetSocketAddr> {
         let count = self.tried_collisions.len();
         if count == 0 {
             return None;
@@ -1523,12 +1465,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
         let old_id = self.tried_table.slot(bucket, pos)?;
         let old_entry = self.entries.get(&old_id)?;
-        Some(SelectedAddr {
-            addr: old_entry.addr,
-            services: old_entry.services,
-            last_try: old_entry.last_try,
-            from_tried: true,
-        })
+        Some(old_entry.addr)
     }
 
     pub fn resolve_collisions(&mut self, now: u64) {
@@ -1633,7 +1570,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         bucket: usize,
         start_pos: usize,
         allowed_networks: crate::net::AllowedNetworks,
-        matches: impl Fn(&AddrEntry) -> bool,
+        allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
     ) -> Option<&AddrEntry> {
         assert!(start_pos < BUCKET_SIZE);
         let start_shift = u32::try_from(start_pos).expect("start_pos fits in u32");
@@ -1646,7 +1583,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let id = table.slot(bucket, pos).expect("mask bit matches slot");
             let entry = self.entries.get(&id).expect("slot id matches entries");
             assert!(allowed_networks.allows_net_addr(entry.addr.addr()));
-            if matches(entry) {
+            if allow_socket(entry.addr) {
                 return Some(entry);
             }
             rotated &= rotated - 1;
@@ -2377,11 +2314,10 @@ mod tests {
         let mut new_picks = 0_usize;
         for _ in 0..200 {
             let pick = am.select(false, now + 10_000, &mut rng).unwrap();
-            if pick.from_tried {
-                assert_eq!(pick.addr, a1);
+            if pick == a1 {
                 tried_picks += 1;
             } else {
-                assert_eq!(pick.addr, a2);
+                assert_eq!(pick, a2);
                 new_picks += 1;
             }
         }
@@ -2389,17 +2325,14 @@ mod tests {
         assert!(new_picks > 60);
 
         for _ in 0..20 {
-            let pick = am.select(true, now + 10_000, &mut rng).unwrap();
-            assert!(!pick.from_tried);
-            assert_eq!(pick.addr, a2);
+            assert_eq!(am.select(true, now + 10_000, &mut rng), Some(a2));
         }
 
         assert!(am.good(a2, true, now + 100));
         assert_eq!(am.new_len(), 0);
         assert_eq!(am.tried_len(), 2);
         assert_eq!(am.select(true, now + 10_000, &mut rng), None);
-        let only_tried = am.select(false, now + 10_000, &mut rng).unwrap();
-        assert!(only_tried.from_tried);
+        assert!(am.select(false, now + 10_000, &mut rng).is_some());
 
         assert_invariants(&am);
     }
@@ -2444,9 +2377,7 @@ mod tests {
         assert!(am_keep.add(collider, 1, t0 + 1, src, 0, t0 + 1, &mut rng));
         assert!(!am_keep.good(collider, true, t0 + 2));
         assert_eq!(am_keep.tried_collisions_len(), 1);
-        let selected_old = am_keep.select_tried_collision(&mut rng).unwrap();
-        assert_eq!(selected_old.addr, base_addr);
-        assert!(selected_old.from_tried);
+        assert_eq!(am_keep.select_tried_collision(&mut rng), Some(base_addr));
 
         am_keep.resolve_collisions(t0 + super::REPLACEMENT_SECS - 1);
         assert_eq!(am_keep.tried_collisions_len(), 0);
@@ -2538,12 +2469,12 @@ mod tests {
                 }
                 7 => {
                     if let Some(pick) = am.select((step % 2) == 0, now, &mut rng) {
-                        am.attempt(pick.addr, true, now);
+                        am.attempt(pick, true, now);
                     }
                 }
                 8 => {
                     if let Some(pick) = am.select_tried_collision(&mut rng) {
-                        am.attempt(pick.addr, true, now);
+                        am.attempt(pick, true, now);
                     }
                 }
                 _ => {
@@ -2807,7 +2738,7 @@ mod tests {
         let mut penalized_picks = 0_usize;
         for _ in 0..200 {
             let pick = am.select(true, now + 100, &mut rng).unwrap();
-            if pick.addr == fresh {
+            if pick == fresh {
                 fresh_picks += 1;
             } else {
                 penalized_picks += 1;
@@ -2826,7 +2757,7 @@ mod tests {
         let fallback_pick = only_penalized
             .select(true, now + 100, &mut stuck_rng)
             .unwrap();
-        assert_eq!(fallback_pick.addr, penalized);
+        assert_eq!(fallback_pick, penalized);
 
         let mut am_cap = super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
         let base_addr = v4_addr(81, 1, 0, 1, 8333);
@@ -2995,17 +2926,12 @@ mod tests {
         assert_eq!(am.get(a2).unwrap().attempts, 1);
 
         let mut pick_tried_rng = ConstRng(0);
-        assert!(
-            am.select(false, now + 10_000, &mut pick_tried_rng)
-                .unwrap()
-                .from_tried
+        assert_eq!(
+            am.select(false, now + 10_000, &mut pick_tried_rng),
+            Some(a1)
         );
         let mut pick_new_rng = ConstRng(1);
-        assert!(
-            !am.select(false, now + 10_000, &mut pick_new_rng)
-                .unwrap()
-                .from_tried
-        );
+        assert_eq!(am.select(false, now + 10_000, &mut pick_new_rng), Some(a2));
 
         let mut am_same_bucket =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
@@ -3045,8 +2971,7 @@ mod tests {
         assert_eq!(
             am_same_bucket
                 .select(true, now + 10_000, &mut seq_p1)
-                .unwrap()
-                .addr,
+                .unwrap(),
             s_addr1
         );
         let mut seq_p2 = SeqRng::new(
@@ -3060,8 +2985,7 @@ mod tests {
         assert_eq!(
             am_same_bucket
                 .select(true, now + 10_000, &mut seq_p2)
-                .unwrap()
-                .addr,
+                .unwrap(),
             s_addr2
         );
 
@@ -3082,8 +3006,7 @@ mod tests {
         assert_eq!(
             am_chance
                 .select(true, now + 10_000, &mut seq_factor)
-                .unwrap()
-                .addr,
+                .unwrap(),
             s_addr1
         );
         assert_eq!(seq_factor.idx, 6);
@@ -3093,10 +3016,7 @@ mod tests {
             super::CHANCE_SCALE - 1,
         );
         assert_eq!(
-            am_chance
-                .select(true, now + 10_000, &mut seq_mod)
-                .unwrap()
-                .addr,
+            am_chance.select(true, now + 10_000, &mut seq_mod).unwrap(),
             s_addr1
         );
         assert_eq!(seq_mod.idx, 3);
@@ -3141,10 +3061,7 @@ mod tests {
             .push(u64::try_from(super::NEW_BUCKET_COUNT).unwrap() + u64::try_from(fb_b2).unwrap());
         let mut seq_fb = SeqRng::new(fb_values, 0);
         assert_eq!(
-            am_fallback
-                .select(true, now + 10_000, &mut seq_fb)
-                .unwrap()
-                .addr,
+            am_fallback.select(true, now + 10_000, &mut seq_fb).unwrap(),
             fb2
         );
 
@@ -3919,7 +3836,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_all_service_bits_spam_in_add_set_services_decode_and_select() {
+    fn rejects_all_service_bits_spam_in_add_set_services_and_decode() {
         let mut am = super::AddrMan::new(
             [0x42; 32],
             crate::chainparams::Network::Mainnet,
@@ -3931,7 +3848,6 @@ mod tests {
         let spam_addr = std::net::SocketAddr::from(([45, 1, 1, 10], 8333));
         let plain_addr = std::net::SocketAddr::from(([45, 1, 1, 11], 8333));
         let utreexo_addr = std::net::SocketAddr::from(([45, 1, 1, 12], 8333));
-        let utreexo_tried = std::net::SocketAddr::from(([45, 1, 1, 13], 8333));
 
         assert!(!super::is_acceptable_services(u64::MAX));
         assert!(super::is_acceptable_services(
@@ -3961,49 +3877,6 @@ mod tests {
         let utreexo_bits = crate::protocol::ServiceFlags::NETWORK_WITNESS.bits()
             | crate::protocol::ServiceFlags::UTREEXO.bits();
         assert!(am.add(utreexo_addr, utreexo_bits, now, source, 0, now, &mut rng));
-        assert!(am.add(utreexo_tried, utreexo_bits, now, source, 0, now, &mut rng));
-        assert!(am.good(utreexo_tried, false, now));
-
-        for _ in 0..32 {
-            let selected = am
-                .select_with_services(
-                    crate::protocol::ServiceFlags::UTREEXO.bits(),
-                    false,
-                    now,
-                    &mut rng,
-                )
-                .expect("utreexo peer exists");
-            assert!(
-                selected.addr == utreexo_addr || selected.addr == utreexo_tried,
-                "unexpected peer {:?}",
-                selected.addr
-            );
-            assert_ne!(selected.services, u64::MAX);
-            assert_ne!(selected.addr, plain_addr);
-        }
-
-        for _ in 0..16 {
-            let new_only = am
-                .select_with_services(
-                    crate::protocol::ServiceFlags::UTREEXO.bits(),
-                    true,
-                    now,
-                    &mut rng,
-                )
-                .expect("new utreexo peer exists");
-            assert_eq!(new_only.addr, utreexo_addr);
-            assert!(!new_only.from_tried);
-        }
-
-        assert!(
-            am.select_with_services(
-                crate::protocol::ServiceFlags::UTREEXO_ARCHIVE.bits(),
-                false,
-                now,
-                &mut rng,
-            )
-            .is_none()
-        );
 
         let mut encoded = am.encode();
         let needle = utreexo_bits.to_le_bytes();
@@ -4404,8 +4277,7 @@ mod tests {
                 addr == v6_only
             })
             .unwrap();
-        assert_eq!(picked_v6.addr, v6_only);
-        assert!(!picked_v6.from_tried);
+        assert_eq!(picked_v6, v6_only);
 
         assert!(am.good(v6_only, false, now));
         assert!(am.good(tor_only, false, now + 1));
@@ -4423,8 +4295,7 @@ mod tests {
         let picked_v6_tried = am
             .select_reachable(proxy_ipv6_only, false, now + 1, &mut rng, |_| true)
             .unwrap();
-        assert_eq!(picked_v6_tried.addr, v6_only);
-        assert!(picked_v6_tried.from_tried);
+        assert_eq!(picked_v6_tried, v6_only);
 
         let v6_group = crate::netgroup::GroupMapper::group_net(&mapper, v6_only.addr());
         let v6_bucket = super::tried_bucket(&secret, v6_only, v6_group);
@@ -4620,7 +4491,7 @@ mod tests {
                 calls.get() == super::SELECT_INELIGIBLE_MAX
             },
         );
-        assert_eq!(selected.unwrap().addr, addr);
+        assert_eq!(selected.unwrap(), addr);
         assert_eq!(calls.get(), super::SELECT_INELIGIBLE_MAX);
     }
 
@@ -4646,18 +4517,16 @@ mod tests {
             crate::netgroup::GroupMapper::group_net(&mapper, source.into()),
         ))
         .unwrap();
-        for (draws, rejected, expected, from_tried) in [
+        for (draws, rejected, expected) in [
             (
                 vec![0, tried_bucket, 0, 0, 1, new_bucket, 0, 0],
                 tried_addr,
                 new_addr,
-                false,
             ),
             (
                 vec![1, new_bucket, 0, 0, 0, tried_bucket, 0, 0],
                 new_addr,
                 tried_addr,
-                true,
             ),
         ] {
             let mut rng = SeqRng::new(draws, u64::MAX);
@@ -4670,8 +4539,7 @@ mod tests {
                     |addr| addr != rejected,
                 )
                 .unwrap();
-            assert_eq!(selected.addr, expected);
-            assert_eq!(selected.from_tried, from_tried);
+            assert_eq!(selected, expected);
             assert_eq!(rng.idx, rng.values.len());
         }
     }
@@ -4719,8 +4587,7 @@ mod tests {
                 |_| true,
             )
             .unwrap();
-        assert_eq!(selected.addr, addr);
-        assert!(selected.from_tried);
+        assert_eq!(selected, addr);
         assert_eq!(rng.idx, rng.values.len());
     }
 

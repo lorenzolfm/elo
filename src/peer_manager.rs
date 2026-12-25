@@ -730,17 +730,15 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return None;
         }
         self.addrman.resolve_collisions(now_secs);
-        if let Some(selected) = self.addrman.select_tried_collision(rng)
-            && self.is_feeler_candidate_eligible(selected.addr)
+        if let Some(addr) = self.addrman.select_tried_collision(rng)
+            && self.is_feeler_candidate_eligible(addr)
         {
-            return Some(selected.addr);
+            return Some(addr);
         }
-        let selected = self
-            .addrman
+        self.addrman
             .select_reachable(self.proxy, true, now_secs, rng, |addr| {
                 self.is_feeler_candidate_eligible(addr)
-            })?;
-        Some(selected.addr)
+            })
     }
 
     pub fn peer(&self, peer: PeerId) -> Option<ConnectedPeer> {
@@ -1868,12 +1866,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         now_secs: u64,
         rng: &mut impl crate::addrman::AddrRng,
     ) -> Option<crate::net::NetSocketAddr> {
-        let selected = self
-            .addrman
+        self.addrman
             .select_reachable(self.proxy, false, now_secs, rng, |addr| {
                 self.is_automatic_candidate_eligible(addr)
-            })?;
-        Some(canonical_socket(selected.addr))
+            })
+            .map(canonical_socket)
     }
 
     fn start_automatic_dial(
