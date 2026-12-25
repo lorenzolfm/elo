@@ -17,6 +17,7 @@ const RADIANS = Math.PI / 180;
 const CAMERA = 2.1;
 const CHAIN_RISE = 0.33;
 const CAPTION_GAP = 0.005;
+const FOCUS_GAP = 40;
 const LOWEST = -1.06;
 const DEPTH = 0;
 const SHADE = 1;
@@ -675,6 +676,12 @@ const drawMark = () => {
   gl.disable(gl.BLEND);
 };
 
+const rewindStage = (steps, step) => {
+  const stage = steps.parentElement;
+  const focused = step.querySelector(":focus");
+  stage.scrollTop = focused ? steps.offsetTop + focused.offsetTop + focused.offsetHeight + FOCUS_GAP - stage.clientHeight : 0;
+};
+
 const setSteps = (scroll) => {
   for (const { element, top, end, length } of layout.spans) {
     const entering = (top - scroll) / layout.height;
@@ -684,11 +691,13 @@ const setSteps = (scroll) => {
     const p = (scroll - top) / length;
     for (const group of element.querySelectorAll(".steps, .mark")) {
       const steps = [...group.children];
-      const current = steps.findLastIndex((step) => p >= Number(step.dataset.step));
+      const current = Math.max(steps.findLastIndex((step) => p >= Number(step.dataset.step)), 0);
+      const changed = !steps[current].classList.contains("now");
       steps.forEach((step, i) => {
-        step.classList.toggle("now", i === Math.max(current, 0));
+        step.classList.toggle("now", i === current);
         step.classList.toggle("past", i < current);
       });
+      if (changed && group.classList.contains("steps")) rewindStage(group, steps[current]);
     }
   }
 };
@@ -819,7 +828,7 @@ const begin = () => {
   }
   addEventListener("error", goStill);
   remeasure();
-  addEventListener("scroll", request, { passive: true });
+  addEventListener("scroll", request, { passive: true, capture: true });
   addEventListener("resize", remeasure);
   document.fonts.ready.then(remeasure);
   canvas.addEventListener("webglcontextlost", goStill);

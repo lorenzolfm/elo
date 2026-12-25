@@ -794,18 +794,32 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
 }
 
 fn check_text_spacing_guardrails(css: &str) -> Result<(), String> {
-    for (selector, property, forbidden) in [
-        ("body", "overflow-x", "clip"),
-        ("dt", "white-space", "nowrap"),
-        (".live .stage", "overflow", "clip"),
+    for (selector, property) in [
+        ("body", "overflow"),
+        ("body", "overflow-x"),
+        ("dt", "white-space"),
+        (".live .stage", "overflow-x"),
+        (".live .stage", "overflow-y"),
     ] {
-        if css_base_property(css, selector, property) == Some(forbidden) {
+        if let Some(value) = css_base_property(css, selector, property) {
             return Err(format!(
-                "site/styles.css {selector} must not declare '{property}: {forbidden}'"
+                "site/styles.css {selector} must not declare '{property}', got '{value}'"
             ));
         }
     }
-    check_css_base_declarations(css, &[(".live .stage", "overflow-y", "auto")])
+    check_css_base_declarations(
+        css,
+        &[
+            (".live .stage", "overflow", "auto"),
+            (".live .steps > .now", "position", "relative"),
+            (".live .steps > .now", "max-height", "none"),
+            (".live .steps > .now", "overflow", "visible"),
+            (".count", "overflow-wrap", "anywhere"),
+            (".tip span", "overflow-wrap", "anywhere"),
+            (".crates", "overflow-wrap", "anywhere"),
+            ("dt", "overflow-wrap", "break-word"),
+        ],
+    )
 }
 
 fn palette_luminance(css: &str, color: &str) -> Result<f64, String> {
@@ -846,6 +860,7 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
             "4px solid var(--ink, currentColor)",
         ),
         (":focus-visible", "outline-offset", "4px"),
+        (".live .stage:focus-visible", "outline-offset", "-4px"),
         (".skip:focus-visible", "outline-color", "var(--black)"),
         (
             ".skip:focus-visible",
@@ -860,7 +875,7 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
         .count();
     if css.matches("outline").count() != outlines {
         return Err(
-            "site/styles.css sets an outline outside :focus-visible and .skip:focus-visible"
+            "site/styles.css sets an outline outside the :focus-visible rules checked here"
                 .to_owned(),
         );
     }
@@ -1034,28 +1049,39 @@ fn site_text_spacing_avoids_clipping() {
 
 #[test]
 fn site_text_spacing_checks_detect_drift() {
-    let css = "body { font-stretch: 100%; }
-               dt { overflow-wrap: break-word; }
-               .live .stage { min-height: 100svh; overflow-y: auto; overflow-x: visible; }";
-    check_text_spacing_guardrails(css).unwrap();
-
+    let css = manifest_file("site/styles.css");
     for (from, to) in [
+        ("overflow: auto;", "overflow: hidden;"),
+        ("overflow: auto;", ""),
+        ("position: relative; inset: auto;", "inset: auto;"),
+        ("max-height: none;", ""),
+        ("overflow: visible;", ""),
+        ("overflow-wrap: break-word; margin-left", "margin-left"),
         (
-            "body { font-stretch: 100%; }",
-            "body { font-stretch: 100%; overflow-x: clip; }",
+            "letter-spacing: -0.04em; overflow-wrap: anywhere;",
+            "letter-spacing: -0.04em;",
         ),
-        (
-            "dt { overflow-wrap: break-word; }",
-            "dt { overflow-wrap: break-word; white-space: nowrap; }",
-        ),
-        (
-            "overflow-y: auto; overflow-x: visible;",
-            "overflow: clip; overflow-y: auto;",
-        ),
-        ("overflow-y: auto;", ""),
+        ("tabular-nums;\n  overflow-wrap: anywhere;", "tabular-nums;"),
     ] {
-        let drifted = mutated(css, from, to);
-        assert!(check_text_spacing_guardrails(&drifted).is_err(), "{to}");
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_text_spacing_guardrails(&drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        "body { overflow-x: clip; }",
+        "body { overflow: hidden; }",
+        "dt { white-space: nowrap; }",
+        ".live .stage { overflow-x: clip; }",
+        ".live .stage { overflow-y: hidden; }",
+    ] {
+        let overridden = format!("{css} {extra}");
+        assert!(
+            check_text_spacing_guardrails(&overridden).is_err(),
+            "{extra}"
+        );
     }
 }
 
@@ -1074,6 +1100,7 @@ fn site_focus_outline_contrast_detects_drift() {
     for (from, to) in [
         ("var(--ink, currentColor)", "currentColor"),
         ("outline-offset: 4px;", ""),
+        ("outline-offset: -4px;", ""),
         ("outline-color: var(--black);", ""),
         ("box-shadow: 0 0 0 4px var(--white);", ""),
         ("--ink: var(--white);", "--ink: var(--black);"),
