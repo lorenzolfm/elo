@@ -909,9 +909,16 @@ nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 ```
 
 On x86_64 Linux, `nix flake check` also smoke-tests the elo image and the site container.
-On pushes to `main`, Garimpo builds `elo-fuzz-image` (which runs the `elo-fuzz` gate) and
-`elo-mutants-image`. A failure in either build fails the run. The deploy waits only for the
-PR gates. GitHub Actions smoke-tests and publishes both images for the nightly runs.
+A push to `main` does not build `elo-fuzz-image` (which runs the `elo-fuzz` gate) or
+`elo-mutants-image`. Garimpo builds both at 22:00 America/Sao_Paulo each day, from the
+`batch-images` schedule in `garimpo.toml`. It also builds an image in a manual run, and in a pull
+request that changes one of its `when.paths` in `ci.toml`. At 22:41, the `batch-images` workflow
+of GitHub Actions builds both again, smoke-tests them and publishes them. The fuzz runs start at
+01:00 and the mutation runs at 02:00. To publish by hand:
+
+```sh
+gh workflow run batch-images.yaml --repo lorenzolfm/elo
+```
 
 Garimpo runs the flake checks on pull requests. Merging into `main` requires
 `garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
@@ -990,12 +997,12 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest` and `utxo`. The seeds of
-`mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
+`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and `v2_frame`. The
+seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
 change that breaks the seeds fails on its pull request. Then add a seed for each outcome that is
 missing.
 
-Each commit on `main` also pushes the targets of the gate to GHCR, as
+Each day, the `batch-images` workflow pushes the targets of the gate at the tip of `main` to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
 and the commit SHA in the `org.opencontainers.image.revision` label. To verify a published image:
 

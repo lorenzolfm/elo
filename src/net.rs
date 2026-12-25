@@ -3495,10 +3495,24 @@ pub(crate) mod fuzz {
         polled_check(&stream, selector, sizes, &expected);
     }
 
-    struct Chunks<'a> {
+    pub(crate) struct Chunks<'a> {
         unread: &'a [u8],
         sizes: std::iter::Copied<std::slice::Iter<'a, u8>>,
         is_ready: bool,
+    }
+
+    impl<'a> Chunks<'a> {
+        pub(crate) fn new(unread: &'a [u8], sizes: &'a [u8]) -> Chunks<'a> {
+            Chunks {
+                unread,
+                sizes: sizes.iter().copied(),
+                is_ready: false,
+            }
+        }
+
+        pub(crate) fn unread_count(&self) -> usize {
+            self.unread.len()
+        }
     }
 
     impl tokio::io::AsyncRead for Chunks<'_> {
@@ -3527,11 +3541,7 @@ pub(crate) mod fuzz {
     fn polled_check(stream: &[u8], selector: u8, sizes: &[u8], expected: &FrameRead) {
         let max_steps = 1 + usize::from(selector % 4);
         let mut framing = crate::transport::PeerFraming::v1(NETWORK);
-        let mut chunks = Chunks {
-            unread: stream,
-            sizes: sizes.iter().copied(),
-            is_ready: false,
-        };
+        let mut chunks = Chunks::new(stream, sizes);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut messages = Vec::new();
         let error = loop {
@@ -3558,7 +3568,7 @@ pub(crate) mod fuzz {
                 },
             ) => {
                 assert_eq!(polled, *error);
-                assert_eq!(chunks.unread.len(), *unread_count);
+                assert_eq!(chunks.unread_count(), *unread_count);
             }
             (polled, end) => panic!("the poll gave {polled:?}, and the read gave {end:?}"),
         }

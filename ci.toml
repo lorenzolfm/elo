@@ -29,16 +29,36 @@ command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
 name = "elo-fuzz-image"
-deploy_gate_exempt = "Only the nightly fuzz runs use this image."
-when.event = ["push"]
-when.branch = ["main"]
+needs = ["elo-test"]
+when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.paths = [
+  ".cargo/**",
+  "Cargo.lock",
+  "Cargo.toml",
+  "build.rs",
+  "ci.toml",
+  "flake.lock",
+  "flake.nix",
+  "fuzz/**",
+  "rust-toolchain.toml",
+]
 arch = "x86_64-linux"
 command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-fuzz-image"]
 
 [[steps]]
 name = "elo-mutants-image"
-deploy_gate_exempt = "Only the mutation runs use this image."
-when.event = ["push"]
-when.branch = ["main"]
+when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.paths = [
+  ".cargo/**",
+  ".config/nextest.toml",
+  "Cargo.lock",
+  "Cargo.toml",
+  "build.rs",
+  "ci.toml",
+  "flake.lock",
+  "flake.nix",
+  "fuzz/garimpo-job-run.sh",
+  "rust-toolchain.toml",
+]
 arch = "x86_64-linux"
 command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-mutants-image"]

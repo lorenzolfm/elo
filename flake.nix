@@ -515,10 +515,13 @@
               assert type(project["description"]) is str and project["description"].strip()
 
               triggers = garimpo["triggers"]
-              assert set(triggers) == {"on_push", "on_pull_request", "branches"}
+              assert set(triggers) == {"on_push", "on_pull_request", "branches", "schedules"}
               assert triggers["on_push"] is False
               assert triggers["on_pull_request"] is False
               assert triggers["branches"] == ["main"]
+              assert triggers["schedules"] == [
+                  {"name": "batch-images", "cron": "0 22 * * *", "time_zone": "America/Sao_Paulo"}
+              ]
 
               cargo_bins = [entry["name"] for entry in cargo.get("bin", [])]
               assert cargo_bins, "fuzz/Cargo.toml defines no targets"
@@ -1033,7 +1036,6 @@
             first_target="$(cargo fuzz list | head --lines=1)"
             test -n "$first_target"
             cargo fuzz build --sanitizer none "$first_target"
-            RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib --no-run
           '';
           preInstall = ''
             rm target/.rustc_info.json fuzz/target/.rustc_info.json
@@ -1058,11 +1060,14 @@
             '';
             buildPhaseCargoCommand = ''
               cargo fmt --manifest-path fuzz/Cargo.toml --check
-              RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
-              RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
-                --locked -- --deny warnings
 
               fail() { echo "elo-fuzz: $1" >&2; exit 1; }
+
+              fuzzing_lines="$(grep --recursive --line-number --word-regexp fuzzing src build.rs)"
+              only_fuzzing="$(sed --regexp-extended 's/any\((\w+, )*test, fuzzing\)//g' <<< "$fuzzing_lines")"
+              if grep --word-regexp fuzzing <<< "$only_fuzzing"; then
+                fail "elo-test must build the code of these lines too, so write any(test, fuzzing)"
+              fi
 
               corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
               test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
@@ -1093,10 +1098,25 @@
 
               for target in $targets; do
                 test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
+              done
+
+              lint() {
+                RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
+                RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
+                  --locked -- --deny warnings
+              }
+              lint > lint.log 2>&1 &
+              lint_pid=$!
+
+              cargo fuzz build --sanitizer none
+              for target in $targets; do
                 cargo fuzz run --sanitizer none "$target" -- -runs=0
               done
 
-              RUSTFLAGS="--cfg fuzzing" cargo test --locked --lib
+              lint_status=0
+              wait "$lint_pid" || lint_status=$?
+              cat lint.log
+              test "$lint_status" -eq 0 || fail "clippy failed"
             '';
             installPhaseCommand = ''
               mkdir --parents "$out/targets"
@@ -1130,18 +1150,20 @@
           kept = [pkgs.stdenv.cc.libc.out pkgs.stdenv.cc.cc.lib];
         in
           pkgs.runCommand "elo-fuzz-targets" {
-            nativeBuildInputs = [pkgs.removeReferencesTo];
             allowedReferences = kept;
           } ''
             cp --recursive --no-preserve=mode ${elo-fuzz} "$out"
             chmod +x "$out"/targets/*
-            for path in $(grep --binary-files=text --only-matching --no-filename --extended-regexp \
-              "$NIX_STORE/[0-9a-z]{32}-[^/[:cntrl:]]*" "$out"/targets/* | sort --unique); do
-              case " ${toString kept} " in
-                *" $path "*) ;;
-                *) remove-references-to -t "$path" "$out"/targets/* ;;
-              esac
-            done
+            grep --binary-files=text --only-matching --no-filename --extended-regexp \
+              "$NIX_STORE/[0-9a-z]{32}-" "$out"/targets/* | sort --unique > references
+            for path in ${toString kept}; do
+              echo "''${path:0:''${#NIX_STORE}+34}"
+            done > kept
+            grep --fixed-strings --line-regexp --invert-match --file=kept references \
+              | sed "s|^$NIX_STORE/\(.*\)-$|s/\1/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/g|" > scrub.sed
+            test -s scrub.sed
+            printf '%s\0' "$out"/targets/* \
+              | xargs --null --max-args=1 --max-procs="$NIX_BUILD_CORES" sed --in-place --file=scrub.sed
 
             for target in "$out"/targets/*; do
               "$target" -help=1 2>&1 | tail --lines=1
@@ -1205,34 +1227,13 @@
 
         mutantsVendor = craneLib.vendorCargoDeps {inherit src;};
 
-        mutantsSrc = pkgs.lib.fileset.toSource {
-          root = ./.;
-          fileset = pkgs.lib.fileset.unions [
-            ./.cargo/mutants.toml
-            ./.config/nextest.toml
-            ./Cargo.toml
-            ./Cargo.lock
-            ./build.rs
-            ./README.md
-            ./ci.toml
-            ./docs/reference.md
-            ./src
-            ./tests
-            ./data/ip_asn.dat
-            ./site/index.html
-            ./site/styles.css
-            ./fuzz/Cargo.toml
-            ./fuzz/corpus
-          ];
-        };
-
         mutantsWorkspace =
           pkgs.runCommand "elo-mutants-workspace" {
             nativeBuildInputs = mutantsTools;
           } ''
             mkdir --parents "$out/workspace"
             cd "$out/workspace"
-            cp --recursive --no-preserve=mode ${mutantsSrc}/. .
+            cp --recursive --no-preserve=mode ${testSrc}/. .
             cp ${mutantsVendor}/config.toml .cargo/config.toml
             export HOME="$TMPDIR" CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$TMPDIR/target"
             cargo metadata --offline --locked --format-version 1 > /dev/null
