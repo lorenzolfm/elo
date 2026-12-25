@@ -5043,6 +5043,17 @@ mod tests {
     }
 
     #[test]
+    fn grid_release_rejects_free_set_block() {
+        let file = crate::storage::FileId::Reorg;
+        let mut grid = super::Grid::open(super::sim::SimStorage::new(), file, 8).unwrap();
+        let free_set_address = grid.free_set_pointers()[0].address;
+        let released = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            grid.release_block(free_set_address);
+        }));
+        assert!(released.is_err());
+    }
+
+    #[test]
     fn mirrored_superblock_survives_bitrot_and_heals_damaged_mirror() {
         let file = crate::storage::FileId::Reorg;
         let capacity = 16u64;
