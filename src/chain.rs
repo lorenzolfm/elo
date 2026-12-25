@@ -732,12 +732,73 @@ pub(crate) enum ConnectBlocksStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecentTimes {
+    times: [u32; MEDIAN_TIME_HEADERS_COUNT_MAX],
+    count: usize,
+}
+
+impl RecentTimes {
+    #[cfg(any(test, fuzzing))]
+    #[cfg_attr(false, mutants::skip)]
+    pub(crate) fn single(time: u32) -> RecentTimes {
+        let mut times = [0; MEDIAN_TIME_HEADERS_COUNT_MAX];
+        times[0] = time;
+        RecentTimes { times, count: 1 }
+    }
+
+    pub(crate) fn push(&mut self, time: u32) {
+        assert!(self.count >= 1);
+        assert!(self.count <= MEDIAN_TIME_HEADERS_COUNT_MAX);
+        if self.count < MEDIAN_TIME_HEADERS_COUNT_MAX {
+            self.times[self.count] = time;
+            self.count += 1;
+        } else {
+            self.times.copy_within(1.., 0);
+            self.times[MEDIAN_TIME_HEADERS_COUNT_MAX - 1] = time;
+        }
+        assert!(self.count <= MEDIAN_TIME_HEADERS_COUNT_MAX);
+    }
+
+    pub(crate) fn median_time_past(self) -> u32 {
+        assert!(self.count >= 1);
+        assert!(self.count <= MEDIAN_TIME_HEADERS_COUNT_MAX);
+        let mut sorted = self.times;
+        let window = &mut sorted[..self.count];
+        window.sort_unstable();
+        window[self.count / 2]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MiningBase {
     pub(crate) network: crate::chainparams::Network,
     pub(crate) height: std::num::NonZeroUsize,
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) time: u32,
     pub(crate) bits: u32,
+    pub(crate) recent_times: RecentTimes,
+}
+
+impl MiningBase {
+    pub(crate) fn advance_regtest(
+        self,
+        header: &crate::block::BlockHeader,
+        clock: u64,
+    ) -> MiningBase {
+        assert_eq!(self.network, crate::chainparams::Network::Regtest);
+        assert_eq!(header.prev, self.prev_hash);
+        assert_eq!(header.bits, self.bits);
+        let mut recent_times = self.recent_times;
+        recent_times.push(header.time);
+        let time_min = recent_times.median_time_past().saturating_add(1);
+        MiningBase {
+            height: self.height.saturating_add(1),
+            prev_hash: header.hash(),
+            time: time_min.max(u32::try_from(clock).unwrap_or(u32::MAX)),
+            recent_times,
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4825,7 +4886,8 @@ impl ChainInner {
             batch: &[],
         };
         let height = std::num::NonZeroUsize::MIN.saturating_add(connected_height);
-        let time_min = ancestors
+        let recent_times = ancestors.recent_times();
+        let time_min = recent_times
             .median_time_past()
             .saturating_add(1)
             .max(crate::pow::timewarp_time_min(self.network(), ancestors));
@@ -4838,6 +4900,7 @@ impl ChainInner {
             prev_hash: prev.hash(),
             time,
             bits,
+            recent_times,
         }
     }
 
@@ -6146,19 +6209,20 @@ impl<'a> Ancestors<'a> {
         }
     }
 
-    fn median_time_past(self) -> u32 {
+    fn recent_times(self) -> RecentTimes {
         let height_above = self.height_above();
-        let times_count = height_above.min(MEDIAN_TIME_HEADERS_COUNT_MAX);
-        assert!(times_count >= 1);
-        let height_first = height_above - times_count;
-        let mut times_buffer = [0; MEDIAN_TIME_HEADERS_COUNT_MAX];
-        let times = &mut times_buffer[..times_count];
-        for (index, time) in times.iter_mut().enumerate() {
+        let count = height_above.min(MEDIAN_TIME_HEADERS_COUNT_MAX);
+        assert!(count >= 1);
+        let height_first = height_above - count;
+        let mut times = [0; MEDIAN_TIME_HEADERS_COUNT_MAX];
+        for (index, time) in times[..count].iter_mut().enumerate() {
             *time = self.at(height_first + index).time;
         }
-        times.sort_unstable();
-        let middle_index = times_count / 2;
-        times[middle_index]
+        RecentTimes { times, count }
+    }
+
+    fn median_time_past(self) -> u32 {
+        self.recent_times().median_time_past()
     }
 }
 
@@ -17071,5 +17135,29 @@ mod tests {
             trailing_err,
             crate::index::IndexErrorKind::CorruptBlock { height: 1 }
         );
+    }
+
+    #[test]
+    fn mining_base_advance_regtest_matches_chain_mining_base_across_median_window() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut chain = super::ChainInner::new_with_config(
+            network,
+            crate::script_pool::ScriptPool::single_thread(),
+        );
+        let mut pool = crate::submission::BlockPool::default();
+        let clock = u64::from(network.genesis().time) + 1_000_000;
+        let mut base = chain.mining_base(clock);
+        for step in 0..25 {
+            assert_eq!(base, chain.mining_base(clock), "step {step}");
+            let mut tries = 10_000;
+            let block = crate::mining::Template::new(base, vec![0x51], Vec::new())
+                .mine(crate::transaction::Amount::ZERO, &mut tries)
+                .unwrap();
+            let raw = crate::mining::encode_block(&block);
+            crate::submission::submit(&mut chain, &mut pool, &raw, clock).unwrap();
+            base = base.advance_regtest(&block.header, clock);
+        }
+        assert_eq!(base, chain.mining_base(clock));
+        assert_eq!(chain.connected_height(), 25);
     }
 }

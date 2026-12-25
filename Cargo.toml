@@ -17,5 +17,8 @@ bitcoin_hashes = { version = "1.2.0", default-features = false }
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
 
+[profile.dev.package.bitcoin_hashes]
+opt-level = 3
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }

@@ -35,6 +35,8 @@ const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 
 const GENERATE_BLOCKS_MAX: usize = 1_000;
 
+const _: () = assert!(GENERATE_BLOCKS_MAX <= crate::submission::BRANCH_BLOCKS_MAX);
+
 const GENERATE_TRIES_DEFAULT: u64 = 1_000_000;
 
 const GENERATE_TRIES_MAX: u64 = 10_000_000;
@@ -2199,7 +2201,8 @@ impl Server {
             crate::mining::encode_block(&block)
         })
         .await?;
-        Ok(match self.submit(raw).await? {
+        let payload = crate::submission::SubmissionPayload::Block(raw);
+        Ok(match self.submit(payload).await? {
             Ok(()) => crate::json::Value::Null,
             Err(reject) => crate::json::Value::String(reject.to_string()),
         })
@@ -2216,7 +2219,7 @@ impl Server {
             })?;
         let address = address_value
             .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: address"))?;
-        let mut tries = match tries_value.filter(|value| !value.is_null()) {
+        let tries = match tries_value.filter(|value| !value.is_null()) {
             None => GENERATE_TRIES_DEFAULT,
             Some(value) => bounded_integer_param(&value, "maxtries", GENERATE_TRIES_MAX)?,
         };
@@ -2224,25 +2227,38 @@ impl Server {
             .ok_or_else(|| RpcError::new(RPC_INVALID_ADDRESS_OR_KEY, "Error: Invalid address"))?;
 
         let _generating = self.generating.lock().await;
-        let mut hashes = Vec::new();
-        for _ in 0..blocks_count {
-            let base = self.mining_base().await?;
-            let template = crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
-            let (mined, tries_left) = run_blocking(move || {
-                let mut tries = tries;
-                let mined = template.mine(crate::transaction::Amount::ZERO, &mut tries);
-                (mined, tries)
-            })
+        let clock = crate::net::clock();
+        let base = self.mining_base_at(clock).await?;
+        let blocks_count =
+            usize::try_from(blocks_count).expect("nblocks is at most GENERATE_BLOCKS_MAX");
+        assert!(blocks_count <= GENERATE_BLOCKS_MAX);
+        let mined = run_blocking(move || {
+            let mut base = base;
+            let mut tries = tries;
+            let mut raw_blocks = Vec::with_capacity(blocks_count);
+            let mut hashes = Vec::with_capacity(blocks_count);
+            for _ in 0..blocks_count {
+                let template =
+                    crate::mining::Template::new(base, script_pubkey.clone(), Vec::new());
+                let Some(block) = template.mine(crate::transaction::Amount::ZERO, &mut tries)
+                else {
+                    break;
+                };
+                base = base.advance_regtest(&block.header, clock);
+                hashes.push(crate::json::Value::String(
+                    crate::chain::hash_display(block.header.hash()).to_string(),
+                ));
+                raw_blocks.push(crate::mining::encode_block(&block));
+            }
+            assert_eq!(raw_blocks.len(), hashes.len());
+            crate::submission::RawBranch::new(raw_blocks).map(|branch| (branch, hashes))
+        })
+        .await?;
+        let Some((branch, hashes)) = mined else {
+            return Ok(crate::json::Value::Array(Vec::new()));
+        };
+        self.submit_generated(crate::submission::SubmissionPayload::Branch(branch))
             .await?;
-            tries = tries_left;
-            let Some(block) = mined else {
-                break;
-            };
-            self.submit_generated(&block).await?;
-            hashes.push(crate::json::Value::String(
-                crate::chain::hash_display(block.header.hash()).to_string(),
-            ));
-        }
         Ok(crate::json::Value::Array(hashes))
     }
 
@@ -2288,7 +2304,9 @@ impl Server {
         let hash = crate::chain::hash_display(block.header.hash()).to_string();
         let mut entries = vec![(String::from("hash"), crate::json::Value::String(hash))];
         if submit {
-            self.submit_generated(&block).await?;
+            let raw = crate::mining::encode_block(&block);
+            self.submit_generated(crate::submission::SubmissionPayload::Block(raw))
+                .await?;
         } else {
             entries.push((
                 String::from("hex"),
@@ -2339,8 +2357,12 @@ impl Server {
     }
 
     async fn mining_base(&self) -> Result<crate::chain::MiningBase, RpcError> {
+        self.mining_base_at(crate::net::clock()).await
+    }
+
+    async fn mining_base_at(&self, clock: u64) -> Result<crate::chain::MiningBase, RpcError> {
         self.chain
-            .mining_base(crate::net::clock())
+            .mining_base(clock)
             .await
             .map_err(chain_unavailable)
     }
@@ -2368,21 +2390,25 @@ impl Server {
         }
     }
 
-    async fn submit(&self, raw: Vec<u8>) -> Result<crate::submission::SubmitReply, RpcError> {
+    async fn submit(
+        &self,
+        payload: crate::submission::SubmissionPayload,
+    ) -> Result<crate::submission::SubmitReply, RpcError> {
         let unavailable = || RpcError::new(RPC_INTERNAL_ERROR, "Block submission is unavailable");
         let submitter = self.submitter.as_ref().ok_or_else(unavailable)?;
-        submitter.submit(raw).await.ok_or_else(unavailable)
+        submitter.submit(payload).await.ok_or_else(unavailable)
     }
 
-    async fn submit_generated(&self, block: &crate::block::Block) -> Result<(), RpcError> {
-        self.submit(crate::mining::encode_block(block))
-            .await?
-            .map_err(|reject| {
-                RpcError::new(
-                    RPC_INTERNAL_ERROR,
-                    format!("ProcessNewBlock, block not accepted: {reject}"),
-                )
-            })
+    async fn submit_generated(
+        &self,
+        payload: crate::submission::SubmissionPayload,
+    ) -> Result<(), RpcError> {
+        self.submit(payload).await?.map_err(|reject| {
+            RpcError::new(
+                RPC_INTERNAL_ERROR,
+                format!("ProcessNewBlock, block not accepted: {reject}"),
+            )
+        })
     }
 
     async fn get_block_header(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -11890,7 +11916,7 @@ mod tests {
     fn a_standalone_node_has_no_peer_warning() {
         let chain =
             crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
-        let now = std::time::Instant::now() + std::time::Duration::from_secs(3_600);
+        let now = std::time::Instant::now() + std::time::Duration::from_hours(1);
         let server = start_server(&chain, temp_cookie("standalone")).unwrap();
         assert_eq!(server.warnings_at(&[], now).len(), 1);
         let server = server.with_standalone(true);

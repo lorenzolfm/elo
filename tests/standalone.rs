@@ -576,3 +576,77 @@ fn wait_rpcs_follow_new_blocks_and_a_reorganization_and_end_on_a_stop_and_a_sign
     elo.terminate();
     assert_eq!(Elo::reply(wait), expected);
 }
+
+#[test]
+fn generatetoaddress_commits_1000_blocks_in_one_call_persists_tip_and_returns_partial_prefix_on_maxtries()
+ {
+    let datadir = TempDir::new("generate-batch");
+    let elo = Elo::start(&datadir, &[]);
+
+    let partial_reply = elo.result(
+        "generatetoaddress",
+        &format!(r#"[200,"{}",20]"#, ADDRESSES[0].0),
+    );
+    let partial_hashes: Vec<String> = partial_reply
+        .split('"')
+        .filter(|part| part.len() == 64)
+        .map(String::from)
+        .collect();
+    assert!(
+        !partial_hashes.is_empty() && partial_hashes.len() < 200,
+        "{partial_reply}"
+    );
+    let partial_count = partial_hashes.len();
+    assert!(
+        elo.result("getblockcount", "[]")
+            .contains(&format!("\"result\":{partial_count}"))
+    );
+    assert_eq!(
+        text(&elo.result("getbestblockhash", "[]"), "result"),
+        partial_hashes.last().unwrap()
+    );
+
+    let batch_hashes = elo.generate(1_000, ADDRESSES[1].0);
+    let total_height = partial_count + 1_000;
+    assert!(
+        elo.result("getblockcount", "[]")
+            .contains(&format!("\"result\":{total_height}"))
+    );
+    assert_eq!(
+        text(&elo.result("getbestblockhash", "[]"), "result"),
+        batch_hashes.last().unwrap()
+    );
+    assert_eq!(
+        text(
+            &elo.result("getblockhash", &format!("[{}]", partial_count + 1)),
+            "result"
+        ),
+        batch_hashes[0]
+    );
+    assert_eq!(
+        text(
+            &elo.result("getblockhash", &format!("[{}]", partial_count + 500)),
+            "result"
+        ),
+        batch_hashes[499]
+    );
+    assert_eq!(
+        text(
+            &elo.result("getblockhash", &format!("[{total_height}]")),
+            "result"
+        ),
+        batch_hashes[999]
+    );
+    elo.stop();
+
+    let elo = Elo::start(&datadir, &[]);
+    assert!(
+        elo.result("getblockcount", "[]")
+            .contains(&format!("\"result\":{total_height}"))
+    );
+    assert_eq!(
+        text(&elo.result("getbestblockhash", "[]"), "result"),
+        batch_hashes[999]
+    );
+    elo.stop();
+}
