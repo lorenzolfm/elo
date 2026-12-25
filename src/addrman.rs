@@ -1702,22 +1702,9 @@ const fn slot_bit(pos: usize) -> u64 {
 }
 
 fn write_encoded(dir: &std::path::Path, encoded: &[u8]) -> Result<(), std::io::Error> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     assert!(encoded.len() >= FILE_BYTES_MIN, "{}", encoded.len());
     assert!(encoded.len() <= FILE_BYTES_MAX, "{}", encoded.len());
-    let tmp_path = dir.join(FILENAME_TMP);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    std::io::Write::write_all(&mut file, encoded)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, dir.join(FILENAME))?;
-    std::fs::File::open(dir)?.sync_all()
+    crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, encoded)
 }
 
 fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {

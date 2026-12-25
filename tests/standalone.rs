@@ -637,6 +637,128 @@ fn wait_rpcs_follow_new_blocks_and_a_reorganization_and_end_on_a_stop_and_a_sign
 }
 
 #[test]
+fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
+    let entry_time = |entry: &str| -> u64 {
+        let (_, rest) = entry.split_once("\"time\":").unwrap();
+        rest.split([',', '}']).next().unwrap().parse().unwrap()
+    };
+    let spend_p2wsh = |txid: &str, value: u64| -> String {
+        let value = reversed(&format!("{value:016x}"));
+        let script = "2200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+        format!(
+            "02000000000101{}0000000000ffffffff01{value}{script}01015100000000",
+            reversed(txid)
+        )
+    };
+
+    let datadir = TempDir::new("mempool-persist");
+    let mempool_path = datadir.0.join("regtest").join("mempool.dat");
+    let mempool_tmp = datadir.0.join("regtest").join("mempool.dat.tmp");
+
+    let elo = Elo::start(&datadir, &[]);
+    let funded = elo.generate(2, WITNESS_TRUE);
+    elo.generate(100, ADDRESSES[0].0);
+    let coinbase_a = elo.transaction_id(&funded[0], 0);
+    let coinbase_b = elo.transaction_id(&funded[1], 0);
+
+    let parent_hex = spend_p2wsh(&coinbase_a, 4_999_990_000);
+    let parent_txid = String::from(text(
+        &elo.result("sendrawtransaction", &format!(r#"["{parent_hex}"]"#)),
+        "result",
+    ));
+    let child_hex = spend_p2wsh(&parent_txid, 4_999_980_000);
+    let child_txid = String::from(text(
+        &elo.result("sendrawtransaction", &format!(r#"["{child_hex}"]"#)),
+        "result",
+    ));
+    let other_hex = spend_p2wsh(&coinbase_b, 4_999_990_000);
+    let other_txid = String::from(text(
+        &elo.result("sendrawtransaction", &format!(r#"["{other_hex}"]"#)),
+        "result",
+    ));
+
+    let parent_entry = elo.result("getmempoolentry", &format!(r#"["{parent_txid}"]"#));
+    let child_entry = elo.result("getmempoolentry", &format!(r#"["{child_txid}"]"#));
+    let other_entry = elo.result("getmempoolentry", &format!(r#"["{other_txid}"]"#));
+    let parent_time = entry_time(&parent_entry);
+    let child_time = entry_time(&child_entry);
+    let other_time = entry_time(&other_entry);
+    assert!(
+        parent_entry.contains("\"unbroadcast\":true"),
+        "{parent_entry}"
+    );
+    assert!(
+        child_entry.contains("\"unbroadcast\":true"),
+        "{child_entry}"
+    );
+    assert!(
+        other_entry.contains("\"unbroadcast\":true"),
+        "{other_entry}"
+    );
+
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+    assert!(mempool_path.exists());
+    assert!(!mempool_tmp.exists());
+    let saved_with_all = std::fs::read(&mempool_path).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_secs(1));
+
+    let elo = Elo::start(&datadir, &[]);
+    let info = elo.result("getmempoolinfo", "[]");
+    assert!(info.contains("\"size\":3,"), "{info}");
+    assert!(info.contains("\"unbroadcastcount\":3"), "{info}");
+    let raw = elo.result("getrawmempool", "[]");
+    assert!(raw.contains(&parent_txid), "{raw}");
+    assert!(raw.contains(&child_txid), "{raw}");
+    assert!(raw.contains(&other_txid), "{raw}");
+
+    let reloaded_parent = elo.result("getmempoolentry", &format!(r#"["{parent_txid}"]"#));
+    let reloaded_child = elo.result("getmempoolentry", &format!(r#"["{child_txid}"]"#));
+    let reloaded_other = elo.result("getmempoolentry", &format!(r#"["{other_txid}"]"#));
+    assert_eq!(entry_time(&reloaded_parent), parent_time);
+    assert_eq!(entry_time(&reloaded_child), child_time);
+    assert_eq!(entry_time(&reloaded_other), other_time);
+    assert!(reloaded_parent.contains("\"unbroadcast\":true"));
+    assert!(reloaded_child.contains("\"unbroadcast\":true"));
+    assert!(reloaded_other.contains("\"unbroadcast\":true"));
+
+    elo.result("generateblock", &format!(r#"["raw(51)",["{other_txid}"]]"#));
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+
+    std::fs::write(&mempool_path, &saved_with_all).unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let info = elo.result("getmempoolinfo", "[]");
+    assert!(info.contains("\"size\":2,"), "{info}");
+    assert!(info.contains("\"unbroadcastcount\":2"), "{info}");
+    let raw = elo.result("getrawmempool", "[]");
+    assert!(raw.contains(&parent_txid), "{raw}");
+    assert!(raw.contains(&child_txid), "{raw}");
+    assert!(!raw.contains(&other_txid), "{raw}");
+    let reloaded_parent = elo.result("getmempoolentry", &format!(r#"["{parent_txid}"]"#));
+    let reloaded_child = elo.result("getmempoolentry", &format!(r#"["{child_txid}"]"#));
+    assert_eq!(entry_time(&reloaded_parent), parent_time);
+    assert_eq!(entry_time(&reloaded_child), child_time);
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+
+    std::fs::write(&mempool_path, b"corrupt-mempool-file").unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let info = elo.result("getmempoolinfo", "[]");
+    assert!(info.contains("\"size\":0,"), "{info}");
+    let raw = elo.result("getrawmempool", "[]");
+    assert!(raw.contains("\"result\":[]"), "{raw}");
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line == "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt"
+        }),
+        "{log:?}"
+    );
+}
+
+#[test]
 fn generatetoaddress_commits_1000_blocks_in_one_call_persists_tip_and_returns_partial_prefix_on_maxtries()
  {
     let datadir = TempDir::new("generate-batch");

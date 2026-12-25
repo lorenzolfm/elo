@@ -350,6 +350,7 @@ pub enum ShutdownError {
     ChainClosed,
     Anchors(std::io::Error),
     AddrMan(std::io::Error),
+    Mempool(std::io::Error),
     Stdout(std::io::Error),
 }
 
@@ -360,6 +361,7 @@ impl std::fmt::Display for ShutdownError {
             ShutdownError::ChainClosed => write!(f, "chain owner closed"),
             ShutdownError::Anchors(error) => write!(f, "anchors: {error}"),
             ShutdownError::AddrMan(error) => write!(f, "addrman: {error}"),
+            ShutdownError::Mempool(error) => write!(f, "mempool: {error}"),
             ShutdownError::Stdout(error) => write!(f, "stdout: {error}"),
         }
     }
@@ -689,7 +691,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     inbox_tx: tokio::sync::mpsc::Sender<crate::net::ConnToOwner>,
     inbox_rx: tokio::sync::mpsc::Receiver<crate::net::ConnToOwner>,
     receive_budget: crate::net::ReceiveBudget,
-    addrman_dir: Option<std::path::PathBuf>,
+    network_dir: Option<std::path::PathBuf>,
     in_flight_addrman_save: Option<AddrmanSaveHandle>,
     next_addrman_save: Option<tokio::time::Instant>,
     next_manager_tick: tokio::time::Instant,
@@ -722,7 +724,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         metrics: &'a crate::metrics::Metrics,
         rpc_peers: &'a RpcPeers,
         rpc_stale_tip: &'a RpcStaleTip,
-        addrman_dir: Option<std::path::PathBuf>,
+        network_dir: Option<std::path::PathBuf>,
     ) -> Result<Node<'a, G, R>, tokio::sync::TryLockError> {
         let peers_guard = chain.peers.clone().try_lock_owned()?;
         let network = chain.network();
@@ -757,7 +759,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         let (inbox_tx, inbox_rx) = tokio::sync::mpsc::channel(crate::net::OWNER_INBOX_CAPACITY);
         let receive_budget = crate::net::ReceiveBudget::new();
-        let next_addrman_save = addrman_dir
+        let next_addrman_save = network_dir
             .as_ref()
             .map(|_| now_instant + crate::addrman::SAVE_INTERVAL);
         let synced_connected_height = chain.snapshot().block_count();
@@ -804,7 +806,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             inbox_tx,
             inbox_rx,
             receive_budget,
-            addrman_dir,
+            network_dir,
             in_flight_addrman_save: None,
             next_addrman_save,
             next_manager_tick: now_instant,
@@ -996,7 +998,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             return Err(error);
         }
-        if anchors_dir.is_some() || self.addrman_dir.is_some() {
+        if anchors_dir.is_some() || self.network_dir.is_some() {
             on_phase(crate::logging::StopPhase::PeerCache);
         }
         if let Some(dir) = anchors_dir {
@@ -1023,7 +1025,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         } else {
             Ok(())
         };
-        if let Some(dir) = &self.addrman_dir
+        if let Some(dir) = &self.network_dir
             && let Some(snapshot) = self.peer_manager.addrman().snapshot_if_dirty()
         {
             let dir = dir.clone();
@@ -1032,6 +1034,27 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 .expect("addrman save task panicked")
                 .map_err(ShutdownError::AddrMan)?;
             self.peer_manager.mark_addrman_saved(saved);
+        }
+        if let Some(dir) = &self.network_dir {
+            let entries = match self.chain.mempool_snapshot().await {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(error)) => {
+                    return Err(ShutdownError::Mempool(std::io::Error::other(
+                        error.to_string(),
+                    )));
+                }
+                Err(crate::chain_owner::ChainCallError::Closed) => {
+                    return Err(ShutdownError::ChainClosed);
+                }
+            };
+            let dir = dir.clone();
+            let network = self.chain.network();
+            tokio::task::spawn_blocking(move || {
+                crate::mempool_persist::save(&dir, network, &entries)
+            })
+            .await
+            .expect("mempool save task panicked")
+            .map_err(ShutdownError::Mempool)?;
         }
         warning.map_err(ShutdownError::Stdout)
     }
@@ -4194,7 +4217,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if self.in_flight_addrman_save.is_none()
             && let Some(save_at) = self.next_addrman_save
             && now >= save_at
-            && let Some(dir) = &self.addrman_dir
+            && let Some(dir) = &self.network_dir
         {
             if let Some(snapshot) = self.peer_manager.addrman().snapshot_if_dirty() {
                 let save_dir = dir.clone();
@@ -4400,7 +4423,7 @@ mod tests {
         metrics: &'a crate::metrics::Metrics,
         rpc_peers: &'a super::RpcPeers,
         rpc_stale_tip: &'a super::RpcStaleTip,
-        addrman_dir: Option<std::path::PathBuf>,
+        network_dir: Option<std::path::PathBuf>,
     ) -> super::Node<'a, G, R> {
         super::Node::new_with_handle(
             chain.handle.clone(),
@@ -4412,7 +4435,7 @@ mod tests {
             metrics,
             rpc_peers,
             rpc_stale_tip,
-            addrman_dir,
+            network_dir,
         )
         .unwrap()
     }

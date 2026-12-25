@@ -676,6 +676,7 @@ fn check_and_stage(
     changes: &mut crate::mempool::ChangeSet<'_>,
     chain: &mut crate::chain::ChainInner,
     transaction: crate::transaction::Transaction,
+    entry_time: u64,
     now: u64,
     fee_floor: FeeFloor,
     replacement: Replacement,
@@ -716,7 +717,7 @@ fn check_and_stage(
         transaction,
         fee,
         sigops_cost,
-        time: now,
+        time: entry_time,
         height: next.height.get() - 1,
         spends_coinbase: coins.iter().any(is_coinbase),
         lock_points,
@@ -754,7 +755,7 @@ impl crate::mempool::Mempool {
         now: u64,
     ) -> Result<(), Error> {
         let txid = transaction.txid();
-        let result = self.check_and_add(chain, transaction, now, FeeFloor::Enforced);
+        let result = self.check_and_add(chain, transaction, now, now, FeeFloor::Enforced);
         match result {
             Ok(()) => {
                 if chain.is_current(now) {
@@ -772,16 +773,61 @@ impl crate::mempool::Mempool {
         &mut self,
         chain: &mut crate::chain::ChainInner,
         transaction: crate::transaction::Transaction,
+        entry_time: u64,
         now: u64,
         fee_floor: FeeFloor,
     ) -> Result<(), Error> {
         let txid = transaction.txid();
         let mut changes = self.change_set()?;
         let allowed = Replacement::Allowed;
-        check_and_stage(&mut changes, chain, transaction, now, fee_floor, allowed)?;
+        check_and_stage(
+            &mut changes,
+            chain,
+            transaction,
+            entry_time,
+            now,
+            fee_floor,
+            allowed,
+        )?;
         changes.commit(now)?;
         if self.get(txid).is_none() {
             return Err(Rule::MempoolFull.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reload<E>(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        entries: Vec<crate::mempool_persist::SavedEntry>,
+        now: u64,
+        mut on_entry: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), crate::chain::OpenProgressError<E>> {
+        let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
+        for saved in entries {
+            on_entry().map_err(crate::chain::OpenProgressError::Progress)?;
+            if saved.time < cutoff {
+                continue;
+            }
+            let txid = saved.transaction.txid();
+            match self.check_and_add(
+                chain,
+                saved.transaction,
+                saved.time,
+                now,
+                FeeFloor::Enforced,
+            ) {
+                Ok(()) => {
+                    if saved.unbroadcast {
+                        self.mark_unbroadcast(txid);
+                    }
+                }
+                Err(Error::Reject(_)) => {}
+                Err(Error::Fault(Fault::Mempool(_))) => self.count_accept_error(),
+                Err(Error::Fault(Fault::Storage(error))) => {
+                    return Err(crate::storage::OpenError::Io(error).into());
+                }
+            }
         }
         Ok(())
     }
@@ -806,6 +852,7 @@ impl crate::mempool::Mempool {
                 &mut changes,
                 chain,
                 transaction,
+                now,
                 now,
                 fee_floor,
                 replacement,
@@ -877,8 +924,13 @@ impl crate::mempool::Mempool {
         transaction: &crate::transaction::CheckedRegularTransaction,
         now: u64,
     ) -> Result<(), Fault> {
-        let restored =
-            self.check_and_add(chain, transaction.to_transaction(), now, FeeFloor::Bypassed);
+        let restored = self.check_and_add(
+            chain,
+            transaction.to_transaction(),
+            now,
+            now,
+            FeeFloor::Bypassed,
+        );
         match restored {
             Ok(())
             | Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => Ok(()),
@@ -2606,8 +2658,26 @@ mod tests {
             .disk()
             .set_fail_once_at(0, std::io::ErrorKind::Other);
         let capped_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
+        let saved = crate::mempool_persist::SavedEntry {
+            transaction: capped_tx.clone(),
+            time: 0,
+            unbroadcast: false,
+        };
         let result = pool.send(&mut chain, capped_tx, u64::MAX, 0);
         storage.disk().clear_fail();
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        let reloaded = pool.reload(&mut chain, vec![saved], 0, || {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        storage.disk().clear_fail();
+        assert!(matches!(
+            reloaded,
+            Err(crate::chain::OpenProgressError::Open(
+                crate::storage::OpenError::Io(_)
+            ))
+        ));
         assert!(matches!(
             result,
             Err(super::SendError::Accept(super::Error::Fault(
@@ -2704,6 +2774,99 @@ mod tests {
             reject.to_string(),
             format!("mempool min fee not met, 1000 < {fee_sats_min}")
         );
+    }
+
+    #[test]
+    fn reload_preserves_times_and_unbroadcast_and_skips_expired_and_rejected() {
+        let mut chain = chain_with(&[VALUE, VALUE, VALUE]);
+        let now = 2_000_000;
+        let parent_time = now - 500;
+        let child_time = now - 200;
+        let oldest_time = now - crate::mempool::EXPIRY_SECS;
+        let expired_time = oldest_time - 1;
+
+        let parent = spend(&[confirmed(1)], &[VALUE - 2_000]);
+        let parent_txid = parent.txid();
+        let child = spend(&[output_of(&parent)], &[VALUE - 4_000]);
+        let child_txid = child.txid();
+        let expired = spend(&[confirmed(2)], &[VALUE - 2_000]);
+        let expired_txid = expired.txid();
+        let missing = spend(&[confirmed(99)], &[VALUE - 2_000]);
+        let missing_txid = missing.txid();
+        let valid_after = spend(&[confirmed(3)], &[VALUE - 2_000]);
+        let valid_after_txid = valid_after.txid();
+
+        let entries = vec![
+            crate::mempool_persist::SavedEntry {
+                transaction: parent,
+                time: parent_time,
+                unbroadcast: true,
+            },
+            crate::mempool_persist::SavedEntry {
+                transaction: child,
+                time: child_time,
+                unbroadcast: false,
+            },
+            crate::mempool_persist::SavedEntry {
+                transaction: expired,
+                time: expired_time,
+                unbroadcast: true,
+            },
+            crate::mempool_persist::SavedEntry {
+                transaction: missing,
+                time: now - 100,
+                unbroadcast: false,
+            },
+            crate::mempool_persist::SavedEntry {
+                transaction: valid_after,
+                time: oldest_time,
+                unbroadcast: true,
+            },
+        ];
+
+        let mut pool = crate::mempool::Mempool::new(crate::mempool::DEFAULT_MEMPOOL_BYTES, 1);
+        let stopped = pool.reload(&mut chain, entries.clone(), now, || Err("stopped"));
+        assert!(matches!(
+            stopped,
+            Err(crate::chain::OpenProgressError::Progress("stopped"))
+        ));
+        assert_eq!(pool.info(now).total.count, 0);
+
+        let mut visited = 0;
+        let count_entry = || {
+            visited += 1;
+            Ok::<(), std::convert::Infallible>(())
+        };
+        pool.reload(&mut chain, entries.clone(), now, count_entry)
+            .unwrap();
+        assert_eq!(visited, entries.len());
+        assert_eq!(pool.info(now).total.count, 3);
+
+        assert_eq!(pool.get(parent_txid).unwrap().time, parent_time);
+        assert_eq!(pool.get(child_txid).unwrap().time, child_time);
+        assert!(pool.get(expired_txid).is_none());
+        assert!(pool.get(missing_txid).is_none());
+        assert_eq!(pool.get(valid_after_txid).unwrap().time, oldest_time);
+
+        assert!(pool.describe(parent_txid).unwrap().unwrap().is_unbroadcast);
+        assert!(!pool.describe(child_txid).unwrap().unwrap().is_unbroadcast);
+        assert!(
+            pool.describe(valid_after_txid)
+                .unwrap()
+                .unwrap()
+                .is_unbroadcast
+        );
+
+        let snapshot = pool.snapshot_for_persist().unwrap();
+        let parent_pos = snapshot
+            .iter()
+            .position(|entry| entry.transaction.txid() == parent_txid)
+            .unwrap();
+        let child_pos = snapshot
+            .iter()
+            .position(|entry| entry.transaction.txid() == child_txid)
+            .unwrap();
+        assert!(parent_pos < child_pos);
     }
 
     #[test]
