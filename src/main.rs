@@ -49,6 +49,7 @@ Options:
   --rpc [<ip>:]<port>
       Serve JSON-RPC. Port alone binds 127.0.0.1:<port>.
       Requires --datadir, --rpc-cookie, or --rpc-auth.
+      Clients that are not on loopback also need --rpc-allowip.
   --rpc-cookie <path>
       Path for RPC cookie authentication file. Requires --rpc.
       Missing parent directories are created with owner-only access.
@@ -63,10 +64,11 @@ Options:
   --rpc-allowip <ip|cidr>
       Allow RPC and REST connections from the given IPv4/IPv6 address, CIDR
       prefix, or netmask. Repeatable up to 64 times. Requires --rpc.
-      Default: loopback only (127.0.0.1/8 and ::1/128).
+      Replaces the default: loopback only (127.0.0.0/8 and ::1/128).
   --rpc-whitelist <user>:<methods>
       Restrict an RPC user (or __cookie__) to the comma-separated list of RPC
       methods. An empty method list denies all methods for that user.
+      Repeated rules for a user add their methods. The user must have credentials.
       Repeatable up to 64 times. Requires --rpc.
   --rpc-whitelist-default
       Allow RPC users without a --rpc-whitelist rule to call all methods
@@ -1081,6 +1083,7 @@ enum ParseError {
     RpcAllowIpRequiresRpc,
     InvalidRpcWhitelist,
     UnknownRpcWhitelistMethod(String),
+    UnknownRpcWhitelistUser(String),
     TooManyRpcWhitelist,
     RpcWhitelistRequiresRpc,
     RpcWhitelistDefaultRequiresRpc(&'static str),
@@ -1205,6 +1208,10 @@ impl std::fmt::Display for ParseError {
             ParseError::UnknownRpcWhitelistMethod(method) => {
                 write!(f, "unknown RPC method '{method}' for '--rpc-whitelist'")
             }
+            ParseError::UnknownRpcWhitelistUser(user) => write!(
+                f,
+                "unknown RPC user '{user}' for '--rpc-whitelist' (expected a user of '--rpc-auth', or __cookie__ with a cookie file)"
+            ),
             ParseError::TooManyRpcWhitelist => write!(
                 f,
                 "too many '--rpc-whitelist' arguments (maximum {})",
@@ -2211,13 +2218,22 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 ));
             };
             let allow_list = match rpc_allowip {
-                Some((subnets, _)) => match elo::rpc::RpcAllowList::new(subnets) {
-                    Some(list) => list,
-                    None => unreachable!("parsed rpc-allowip list is non-empty"),
-                },
+                Some((subnets, _)) => elo::rpc::RpcAllowList::new(subnets),
                 None => elo::rpc::RpcAllowList::loopback(),
             };
-            let whitelist_entries = rpc_whitelist.map_or_else(Vec::new, |(entries, _)| entries);
+            let whitelist_entries = match rpc_whitelist {
+                Some((entries, source)) => {
+                    if let Some(entry) = entries.iter().find(|entry| !auth.has_user(entry.user())) {
+                        let user = entry.user().to_owned();
+                        return Err(source.error(
+                            ParseError::UnknownRpcWhitelistUser(user.clone()),
+                            ConfigErrorKind::UnknownRpcWhitelistUser(user),
+                        ));
+                    }
+                    entries
+                }
+                None => Vec::new(),
+            };
             let default_allow = rpc_whitelist_default.is_none_or(|(flag, _)| flag);
             let whitelist = elo::rpc::RpcWhitelist::new(&whitelist_entries, default_allow);
             Some(RpcOptions {
@@ -6056,7 +6072,6 @@ peer = [
                 elo::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
                 elo::rpc::RpcAllowIp::parse("::1").unwrap(),
             ])
-            .unwrap()
         );
         assert_eq!(
             rpc.whitelist,
@@ -6159,7 +6174,6 @@ rpc-whitelist-default = true
         assert_eq!(
             from_global.rpc.as_ref().unwrap().allow_list,
             elo::rpc::RpcAllowList::new(vec![elo::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap()])
-                .unwrap()
         );
         assert_eq!(
             from_global.rpc.as_ref().unwrap().whitelist,
@@ -6175,7 +6189,6 @@ rpc-whitelist-default = true
             elo::rpc::RpcAllowList::new(vec![
                 elo::rpc::RpcAllowIp::parse("192.168.1.0/24").unwrap()
             ])
-            .unwrap()
         );
         assert_eq!(
             from_section.rpc.as_ref().unwrap().whitelist,
@@ -6201,13 +6214,89 @@ rpc-whitelist-default = true
             elo::rpc::RpcAllowList::new(vec![
                 elo::rpc::RpcAllowIp::parse("172.16.0.0/16").unwrap()
             ])
-            .unwrap()
         );
         assert_eq!(
             from_cli.rpc.as_ref().unwrap().whitelist,
             elo::rpc::RpcWhitelist::new(
                 &[elo::rpc::RpcWhitelistEntry::parse("alice:uptime").unwrap()],
                 false
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_whitelist_rule_needs_a_user_with_credentials() {
+        let alice = "alice:salt$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e";
+        let unknown = |user: &str| {
+            Err(super::ParseError::UnknownRpcWhitelistUser(String::from(
+                user,
+            )))
+        };
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=alice:getblockcount",
+                "--rpc-whitelist=alcie:uptime",
+                "mainnet",
+            ]),
+            unknown("alcie")
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=__cookie__:uptime",
+                "mainnet",
+            ]),
+            unknown("__cookie__")
+        );
+        assert_eq!(
+            parse_result(&[
+                "--rpc=0",
+                "--rpc-cookie=/tmp/elo/.cookie",
+                "--rpc-whitelist=alice:uptime",
+                "mainnet",
+            ]),
+            unknown("alice")
+        );
+        for args in [
+            &[
+                "--rpc=0",
+                "--datadir=/tmp/elo",
+                "--no-conf",
+                "--rpc-whitelist=__cookie__:uptime",
+                "mainnet",
+            ][..],
+            &[
+                "--rpc=0",
+                "--rpc-cookie=/tmp/elo/.cookie",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist=__cookie__:uptime",
+                "--rpc-whitelist=alice:getblockcount",
+                "mainnet",
+            ][..],
+        ] {
+            assert!(parse_result(args).is_ok(), "{args:?}");
+        }
+
+        let dir = temp_dir("rpc-whitelist-unknown-user");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            format!("rpc = 8332\nrpc-auth = ['{alice}']\nrpc-whitelist = ['alcie:uptime']\n"),
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+        let error = parse_result(&["--conf", conf, "mainnet"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{conf}:3: unknown RPC user 'alcie' for 'rpc-whitelist' (expected a user of 'rpc-auth', or __cookie__ with a cookie file)"
             )
         );
         std::fs::remove_dir_all(&dir).unwrap();

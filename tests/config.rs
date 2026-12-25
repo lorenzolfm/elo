@@ -654,6 +654,18 @@ fn invalid_rpc_allowip_and_whitelist_options_exit_with_code_2() {
             ][..],
             "unknown RPC method 'nonexistent' for '--rpc-whitelist'",
         ),
+        (
+            &[
+                "--rpc",
+                "0",
+                "--rpc-auth",
+                alice,
+                "--rpc-whitelist",
+                "alcie:getblockcount",
+                "mainnet",
+            ][..],
+            "unknown RPC user 'alcie' for '--rpc-whitelist'",
+        ),
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
             .args(args)

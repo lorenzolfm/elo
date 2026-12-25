@@ -335,6 +335,7 @@ pub enum ConfigErrorKind {
     RpcAllowIpRequiresRpc,
     InvalidRpcWhitelist,
     UnknownRpcWhitelistMethod(String),
+    UnknownRpcWhitelistUser(String),
     TooManyRpcWhitelist,
     RpcWhitelistRequiresRpc,
     RpcWhitelistDefaultRequiresRpc,
@@ -493,6 +494,11 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "unknown RPC method '{}' for 'rpc-whitelist'",
                 method.escape_debug()
+            ),
+            ConfigErrorKind::UnknownRpcWhitelistUser(user) => write!(
+                f,
+                "unknown RPC user '{}' for 'rpc-whitelist' (expected a user of 'rpc-auth', or __cookie__ with a cookie file)",
+                user.escape_debug()
             ),
             ConfigErrorKind::TooManyRpcWhitelist => write!(
                 f,

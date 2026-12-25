@@ -452,18 +452,6 @@ impl RpcMethod {
         None
     }
 
-    const fn bit_for_name(name: &str) -> Option<u64> {
-        const _: () = assert!(RpcMethod::ALL.len() <= u64::BITS as usize);
-        let mut index = 0;
-        while index < RpcMethod::ALL.len() {
-            if str_eq(RpcMethod::ALL[index].help().name, name) {
-                return Some(1_u64 << index);
-            }
-            index += 1;
-        }
-        None
-    }
-
     const fn help(self) -> HelpEntry {
         match self {
             RpcMethod::Wait(WaitMethod::NewBlock) => HelpEntry {

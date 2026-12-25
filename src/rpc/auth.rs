@@ -17,6 +17,7 @@ const HASH_BYTES: usize = 32;
 
 const _: () = assert!(RPC_ALLOWIP_MAX > 0);
 const _: () = assert!(RPC_WHITELIST_MAX > 0);
+const _: () = assert!(super::RpcMethod::ALL.len() <= u64::BITS as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcAllowIp(crate::ban::Subnet);
@@ -52,12 +53,10 @@ impl RpcAllowList {
         }
     }
 
-    pub fn new(entries: Vec<RpcAllowIp>) -> Option<RpcAllowList> {
+    pub fn new(entries: Vec<RpcAllowIp>) -> RpcAllowList {
+        assert!(!entries.is_empty());
         assert!(entries.len() <= RPC_ALLOWIP_MAX);
-        if entries.is_empty() {
-            return None;
-        }
-        Some(RpcAllowList { entries })
+        RpcAllowList { entries }
     }
 
     pub fn allows(&self, ip: std::net::IpAddr) -> bool {
@@ -77,12 +76,20 @@ struct MethodSet(u64);
 impl MethodSet {
     const EMPTY: MethodSet = MethodSet(0);
 
-    fn insert(&mut self, bit: u64) {
-        self.0 |= bit;
+    fn bit(method: super::RpcMethod) -> u64 {
+        let index = super::RpcMethod::ALL
+            .iter()
+            .position(|known| *known == method)
+            .expect("RpcMethod::ALL has each method");
+        1_u64 << index
     }
 
-    fn contains(self, bit: u64) -> bool {
-        self.0 & bit != 0
+    fn insert(&mut self, method: super::RpcMethod) {
+        self.0 |= MethodSet::bit(method);
+    }
+
+    fn contains(self, method: super::RpcMethod) -> bool {
+        self.0 & MethodSet::bit(method) != 0
     }
 
     fn union(self, other: MethodSet) -> MethodSet {
@@ -116,10 +123,10 @@ impl RpcWhitelistEntry {
                 if name.is_empty() {
                     return Err(RpcWhitelistParseError::Format);
                 }
-                let Some(bit) = super::RpcMethod::bit_for_name(name) else {
+                let Some(method) = super::RpcMethod::parse(name) else {
                     return Err(RpcWhitelistParseError::UnknownMethod(name.to_owned()));
                 };
-                methods.insert(bit);
+                methods.insert(method);
             }
         }
         Ok(RpcWhitelistEntry {
@@ -128,21 +135,19 @@ impl RpcWhitelistEntry {
         })
     }
 
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
     #[cfg(any(test, fuzzing))]
     #[cfg_attr(false, mutants::skip)]
     pub(crate) fn to_text(&self) -> String {
-        let mut out = format!("{}:", self.user);
-        let mut first = true;
-        for (index, method) in super::RpcMethod::ALL.iter().enumerate() {
-            if self.methods.contains(1_u64 << index) {
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                out.push_str(method.help().name);
-            }
-        }
-        out
+        let names: Vec<&str> = super::RpcMethod::ALL
+            .iter()
+            .filter(|method| self.methods.contains(**method))
+            .map(|method| method.help().name)
+            .collect();
+        format!("{}:{}", self.user, names.join(","))
     }
 }
 
@@ -171,7 +176,7 @@ impl RpcWhitelist {
     pub(super) fn allows(&self, user: &str, method: &str) -> bool {
         match self.rules.get(user) {
             Some(allowed) => {
-                super::RpcMethod::bit_for_name(method).is_some_and(|bit| allowed.contains(bit))
+                super::RpcMethod::parse(method).is_some_and(|method| allowed.contains(method))
             }
             None => self.default_allow,
         }
@@ -258,6 +263,13 @@ impl AuthConfig {
 
     pub fn cookie(&self) -> Option<&std::path::Path> {
         self.cookie.as_deref()
+    }
+
+    pub fn has_user(&self, user: &str) -> bool {
+        if self.cookie.is_some() && user == super::COOKIE_USER {
+            return true;
+        }
+        self.users.iter().any(|entry| entry.user == user)
     }
 }
 
@@ -377,6 +389,25 @@ mod tests {
     }
 
     #[test]
+    fn a_configuration_has_the_cookie_user_only_with_a_cookie() {
+        let path = std::path::PathBuf::from("/tmp/elo/.cookie");
+        let cookie = super::AuthConfig::from(path.clone());
+        assert!(cookie.has_user("__cookie__"));
+        assert!(!cookie.has_user("alice"));
+        let alice = super::AuthConfig::new(None, users(&[ALICE])).unwrap();
+        assert!(alice.has_user("alice"));
+        assert!(!alice.has_user("__cookie__"));
+        assert!(!alice.has_user("bob"));
+        let both = super::AuthConfig::new(Some(path), users(&[ALICE, BOB])).unwrap();
+        for user in ["__cookie__", "alice", "bob"] {
+            assert!(both.has_user(user), "{user}");
+        }
+        for user in ["", "Alice", "alice ", "carol"] {
+            assert!(!both.has_user(user), "{user}");
+        }
+    }
+
+    #[test]
     fn a_server_without_a_cookie_accepts_each_user_with_the_password() {
         let regtest = crate::chainparams::Network::Regtest;
         let chain = crate::chain_owner::test_support::TestChain::new(regtest);
@@ -440,14 +471,12 @@ mod tests {
             assert!(!loopback.allows(ip.parse().unwrap()), "{ip}");
         }
 
-        assert_eq!(super::RpcAllowList::new(Vec::new()), None);
         let lan = super::RpcAllowList::new(vec![
             super::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
             super::RpcAllowIp::parse("192.168.10.0/255.255.255.0").unwrap(),
             super::RpcAllowIp::parse("2001:db8::/32").unwrap(),
             super::RpcAllowIp::parse("::ffff:172.16.0.5").unwrap(),
-        ])
-        .unwrap();
+        ]);
         for ip in [
             "10.0.0.1",
             "10.0.0.255",
@@ -538,6 +567,25 @@ mod tests {
                 "notamethod"
             )))
         );
+    }
+
+    #[test]
+    fn a_rule_allows_only_the_method_that_it_names() {
+        for method in crate::rpc::RpcMethod::ALL {
+            let name = method.help().name;
+            let text = format!("alice:{name}");
+            let entry = super::RpcWhitelistEntry::parse(&text).unwrap();
+            assert_eq!(entry.user(), "alice");
+            assert_eq!(entry.to_text(), text);
+            let whitelist = super::RpcWhitelist::new(&[entry], true);
+            for other in crate::rpc::RpcMethod::ALL {
+                assert_eq!(
+                    whitelist.allows("alice", other.help().name),
+                    other == method,
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -669,8 +717,7 @@ mod tests {
         let chain = crate::chain_owner::test_support::TestChain::new(regtest);
         let config = super::AuthConfig::new(None, users(&[ALICE])).unwrap();
         let lan_only =
-            super::RpcAllowList::new(vec![super::RpcAllowIp::parse("10.0.0.0/24").unwrap()])
-                .unwrap();
+            super::RpcAllowList::new(vec![super::RpcAllowIp::parse("10.0.0.0/24").unwrap()]);
         let server = crate::rpc::tests::start_server(&chain, config)
             .unwrap()
             .with_rest(true)

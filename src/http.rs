@@ -3475,4 +3475,46 @@ mod tests {
             .await;
         });
     }
+
+    #[test]
+    fn disallowed_peers_that_fill_the_refusals_do_not_block_an_allowed_peer() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let is_allowed = std::cell::Cell::new(false);
+            let serve = super::serve_until_async(
+                listener,
+                default_config(),
+                |_| is_allowed.get(),
+                |_| super::HeadDecision::ReadBody(0),
+                async |request| super::Answer::Reply(answer(request)),
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                || false,
+            );
+            let check = async {
+                let start = std::time::Instant::now();
+                let mut refused = Vec::new();
+                for _ in 0..super::REFUSALS_MAX {
+                    let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let reply = reply_line(&mut client).await;
+                    assert!(reply.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{reply}");
+                    refused.push(client);
+                }
+                let mut closed = tokio::net::TcpStream::connect(address).await.unwrap();
+                assert_eq!(reply_line(&mut closed).await, "");
+                is_allowed.set(true);
+                let mut allowed = connect_and_send(address, "/allowed").await;
+                let reply = reply_line(&mut allowed).await;
+                assert!(reply.ends_with("\r\n\r\nGET /allowed"), "{reply}");
+                assert!(start.elapsed() < super::REFUSAL_TIMEOUT);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+        });
+    }
 }
