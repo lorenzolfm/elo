@@ -396,6 +396,7 @@ level=info event=stop signal=SIGTERM
 | `v2_fallback` | `warn` | `peer`: BIP324 v2 handshake triggered a plaintext v1 retry, even if the retry failed |
 | `sync` | `info` | `peer` `phase` `height`: progress of the header sync, at most one line each 5 s and one line at each change of `phase`. `phase` is `presync`, `redownload` or `headers` |
 | `tip` | `info` | `peer` `height` `hash` `work` |
+| `reorg` | `warn` | `peer` `fork_height` `old_height` `new_height` `disconnected` `old_hash` `new_hash`: elo left its header chain above `fork_height` for a branch with more work (no `peer` for a block from RPC). `disconnected` is the number of blocks that left the UTXO set, and is 0 when only headers changed. One line for each reorg, before the `tip` and `block` lines of the new branch |
 | `block` | `info` | `peer` `height` `hash` `transactions`: a block passed all checks and connected to the UTXO set (no `peer` for a block from RPC), at most one line each 5 s while behind the header tip and every block at the tip |
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
@@ -441,6 +442,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_header_low_work_download` | gauge | 1 for the download of a low-work sync that runs, and 0 for each other. The `download` label is `presync` or `redownload`. Both are 0 when no such download runs |
 | `elo_block_height` | gauge | The height of the highest block connected to the UTXO set, or 0 at genesis |
 | `elo_blocks_connected_total` | counter | The blocks that passed all checks and connected to the UTXO set |
+| `elo_blocks_disconnected_total` | counter | The blocks that a reorg disconnected from the UTXO set |
+| `elo_chain_reorgs_total` | counter | The reorgs of the header chain. The `kind` label is `blocks` for a reorg that disconnected one or more blocks from the UTXO set, or `headers` for a reorg that disconnected none |
 | `elo_blocks_in_flight` | gauge | The requested blocks currently in flight from the peer |
 | `elo_utxo_coins` | gauge | The unspent transaction outputs in the UTXO set |
 | `elo_utxo_nursery_bytes` | gauge | The estimated bytes held in the UTXO nursery |
@@ -516,10 +519,13 @@ genesis if it is below the minimum work, and then the chain height goes to 0.
 to the UTXO set, or a reorg disconnects blocks back to the fork. A single `block` message can also
 connect buffered blocks above it, and `elo_blocks_connected_total` adds each block that connected.
 On a reorg, `elo_block_height` goes down to the fork if it was above it, `elo_utxo_coins` reflects
-the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go down. The counter
-does not go back to 0 at a reconnect, and the connected blocks and UTXO set stay with the chain.
-With `--datadir`, elo replays stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and
-`elo_blocks_connected_total` start at the replayed state.
+the UTXO set after the disconnect, and `elo_blocks_connected_total` does not go down. The new branch
+can connect before the next scrape, so a scrape can miss the lower height. To see each reorg, use
+`elo_chain_reorgs_total` and `elo_blocks_disconnected_total`, for example with an alert on
+`increase(elo_chain_reorgs_total{kind="blocks"}[5m]) > 0`. The three counters do not go back to 0 at
+a reconnect, and the connected blocks and UTXO set stay with the chain. With `--datadir`, elo replays
+stored blocks on start, so `elo_block_height`, `elo_utxo_coins` and `elo_blocks_connected_total`
+start at the replayed state. The two reorg counters start at 0.
 
 ## RPC
 

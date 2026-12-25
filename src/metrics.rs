@@ -57,6 +57,16 @@ const BLOCKS_CONNECTED: Definition = Definition::counter(
     "The blocks that passed all checks and connected to the UTXO set.",
 );
 
+const BLOCKS_DISCONNECTED: Definition = Definition::counter(
+    "elo_blocks_disconnected_total",
+    "The blocks that a reorg disconnected from the UTXO set.",
+);
+
+const CHAIN_REORGS: Definition = Definition::counter(
+    "elo_chain_reorgs_total",
+    "The reorgs of the header chain, by kind: blocks if the reorg disconnected blocks from the UTXO set, or headers if it did not.",
+);
+
 const BLOCKS_IN_FLIGHT: Definition = Definition::gauge(
     "elo_blocks_in_flight",
     "The requested blocks currently in flight from the peer.",
@@ -260,6 +270,9 @@ pub struct Metrics {
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     tx_relay_lagged_announcements: std::cell::Cell<u64>,
     indexes: crate::index::IndexConfig,
+    blocks_disconnected: std::cell::Cell<u64>,
+    header_reorgs: std::cell::Cell<u64>,
+    block_reorgs: std::cell::Cell<u64>,
     #[cfg(test)]
     utreexo_blocks_waiting_proof: std::cell::Cell<u64>,
     peer: std::cell::Cell<PeerState>,
@@ -417,6 +430,9 @@ impl Metrics {
             mempool: handle.watch_mempool(),
             tx_relay_lagged_announcements: std::cell::Cell::new(0),
             indexes,
+            blocks_disconnected: std::cell::Cell::new(0),
+            header_reorgs: std::cell::Cell::new(0),
+            block_reorgs: std::cell::Cell::new(0),
             #[cfg(test)]
             utreexo_blocks_waiting_proof: std::cell::Cell::new(0),
             peer: std::cell::Cell::new(PeerState::Dial),
@@ -504,6 +520,18 @@ impl Metrics {
         );
         self.progress.set(progress);
         self.synced();
+    }
+
+    pub(crate) fn record_reorg(&self, disconnected: usize) {
+        let reorgs = if disconnected == 0 {
+            &self.header_reorgs
+        } else {
+            &self.block_reorgs
+        };
+        reorgs.set(reorgs.get().saturating_add(1));
+        let disconnected = u64::try_from(disconnected).expect("usize fits in u64");
+        self.blocks_disconnected
+            .set(self.blocks_disconnected.get().saturating_add(disconnected));
     }
 
     #[cfg(test)]
@@ -679,6 +707,15 @@ impl Metrics {
         text.family(BLOCK_HEIGHT).sample(utxo.height());
         text.family(BLOCKS_CONNECTED)
             .sample(progress.blocks_connected());
+        text.family(BLOCKS_DISCONNECTED)
+            .sample(self.blocks_disconnected.get());
+        let mut family = text.family(CHAIN_REORGS);
+        for (kind, reorgs) in [
+            ("headers", &self.header_reorgs),
+            ("blocks", &self.block_reorgs),
+        ] {
+            family.sample_labelled("kind", kind, reorgs.get());
+        }
         text.family(BLOCKS_IN_FLIGHT)
             .sample(progress.blocks_in_flight());
         text.family(UTXO_COINS).sample(utxo.coins_count());
@@ -1066,6 +1103,13 @@ elo_block_height 0
 # HELP elo_blocks_connected_total The blocks that passed all checks and connected to the UTXO set.
 # TYPE elo_blocks_connected_total counter
 elo_blocks_connected_total 0
+# HELP elo_blocks_disconnected_total The blocks that a reorg disconnected from the UTXO set.
+# TYPE elo_blocks_disconnected_total counter
+elo_blocks_disconnected_total 0
+# HELP elo_chain_reorgs_total The reorgs of the header chain, by kind: blocks if the reorg disconnected blocks from the UTXO set, or headers if it did not.
+# TYPE elo_chain_reorgs_total counter
+elo_chain_reorgs_total{kind=\"headers\"} 0
+elo_chain_reorgs_total{kind=\"blocks\"} 0
 # HELP elo_blocks_in_flight The requested blocks currently in flight from the peer.
 # TYPE elo_blocks_in_flight gauge
 elo_blocks_in_flight 0
@@ -2311,6 +2355,46 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
         }
         let later = metrics.text_at(now, 44_200);
         assert!(later.contains("elo_mempool_min_fee_rate 2500\n"), "{later}");
+    }
+
+    #[test]
+    fn a_reorg_counts_by_kind_and_the_counters_stay_at_their_maximum() {
+        let metrics = metrics();
+        let samples = |headers: u64, blocks: u64, disconnected: u64| {
+            [
+                format!("elo_blocks_disconnected_total {disconnected}\n"),
+                format!(
+                    "elo_chain_reorgs_total{{kind=\"headers\"}} {headers}\n\
+                     elo_chain_reorgs_total{{kind=\"blocks\"}} {blocks}\n"
+                ),
+            ]
+        };
+        for (disconnected, expected) in [
+            (0, samples(1, 0, 0)),
+            (1, samples(1, 1, 1)),
+            (0, samples(2, 1, 1)),
+            (6, samples(2, 2, 7)),
+        ] {
+            metrics.record_reorg(disconnected);
+            metrics.record_reconnect();
+            let text = metrics.text();
+            for sample in expected {
+                assert!(text.contains(&sample), "{sample}: {text}");
+            }
+        }
+        for counter in [
+            &metrics.header_reorgs,
+            &metrics.block_reorgs,
+            &metrics.blocks_disconnected,
+        ] {
+            counter.set(u64::MAX);
+        }
+        metrics.record_reorg(0);
+        metrics.record_reorg(1);
+        let text = metrics.text();
+        for sample in samples(u64::MAX, u64::MAX, u64::MAX) {
+            assert!(text.contains(&sample), "{sample}: {text}");
+        }
     }
 
     #[test]
