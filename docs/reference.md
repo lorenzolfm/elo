@@ -126,7 +126,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash>] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -155,6 +155,14 @@ existing directory permissions unchanged.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
 is also set.
+`--rpc-allowip <ip|cidr>` allows RPC and REST connections from the given IPv4/IPv6 address,
+CIDR prefix, or netmask (repeatable up to 64 times; requires `--rpc`). It replaces the
+default list, which has only loopback.
+`--rpc-whitelist <user>:<methods>` restricts an RPC user (or `__cookie__`) to a
+comma-separated list of known RPC methods (repeatable up to 64 times; requires `--rpc`).
+`--no-rpc-whitelist-default` denies all RPC methods to users without a whitelist rule,
+while `--rpc-whitelist-default` restores the default of allowing all methods (overrides
+configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
 elo verifies every script of every block. `--v1` forces the
@@ -279,10 +287,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 23 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 26 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `nursery-bytes`, `mempool-bytes`, `metrics`, `rpc`, `rpc-cookie`,
-`rpc-auth`, `rest`, `v1`, `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`,
-`onion`, `no-onion`, `onlynet`,
+`rpc-auth`, `rpc-allowip`, `rpc-whitelist`, `rpc-whitelist-default`, `rest`, `v1`,
+`script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`, `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
 `connect`), placed at top level for global defaults or under `[main]`, `[testnet4]`, `[signet]`, and
 `[regtest]` table sections. CLI arguments override the active network section,
@@ -335,6 +343,12 @@ an error. CLI `--signetseednode` replaces the entire configured list.
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
 configured list. An error message about an entry does not show the entry, because it can
 hold a password by mistake.
+
+`rpc-allowip` takes a non-empty array of up to 64 IP/CIDR/netmask entries in the format of
+`--rpc-allowip`. `rpc-whitelist` takes a non-empty array of up to 64 `<user>:<methods>`
+entries in the format of `--rpc-whitelist`. `rpc-whitelist-default` takes a boolean
+(default `true`). For both `rpc-allowip` and `rpc-whitelist`, the active network's list
+replaces the global list, and the CLI flag replaces the entire configured list.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
@@ -583,7 +597,36 @@ bitcoin-cli -rpcport=8332 -rpcuser=alice -stdinrpcpass getblockcount
 ```
 
 With `--rpc-auth`, elo does not write the default cookie file. To accept the cookie too, add
-`--rpc-cookie <path>`. Every user can call every method.
+`--rpc-cookie <path>`.
+
+### Access control
+
+By default, elo answers only clients on loopback (`127.0.0.0/8` and `::1`), also when `--rpc` has
+another address. `--rpc-allowip` replaces this list. To keep local clients, which Bitcoin Core
+always allows, add `127.0.0.1` and `::1`:
+
+```sh
+elo --rpc 0.0.0.0:8332 --rpc-auth 'alice:<salt>$<hash>' --rpc-allowip 10.0.0.0/24 --rpc-allowip 127.0.0.1 mainnet
+```
+
+elo checks the address before it reads the request, for JSON-RPC and for [REST](#rest). Another
+client gets `403`, or a closed connection when elo already refuses 8 others.
+
+By default, each user can call every method. `--rpc-whitelist 'alice:getblockcount,uptime'` limits
+a user to the methods in the list, and `alice:` denies every method. `--no-rpc-whitelist-default`
+denies every method to the users without a rule. A denied call gets `403`. A batch with a denied
+call also gets `403`, and elo runs none of its calls. A rule does not limit REST, which has no users.
+
+The user of a rule is a user of `--rpc-auth`, or `__cookie__` when elo writes a cookie file. Another
+name is an error, because a rule with a misspelled name leaves the real user without a limit.
+
+Two rules differ from those of Bitcoin Core. Look at them before you copy its settings:
+
+- `rpc-whitelist-default` has the opposite meaning of `rpcwhitelistdefault`: `true` allows every
+  method to a user without a rule, and `false` denies it. In Bitcoin Core, one `rpcwhitelist` also
+  denies every method to the users without one. In elo, that needs `--no-rpc-whitelist-default`.
+- Two rules for the same user add their methods. Bitcoin Core allows only the methods that are in
+  both.
 
 ### Requests
 
@@ -809,8 +852,9 @@ With `--rest`, elo also answers `GET /rest/...` on the RPC address. The interfac
 off by default. Without the flag, these paths get `404`. The paths, the status codes, the bodies and
 the errors are those of `bitcoind -rest`.
 
-REST needs no credentials: each client that can connect to the RPC address can read the chain. Keep
-the address on loopback. A web page in a browser on the same computer can also send requests to it.
+REST needs no credentials: each client that [`--rpc-allowip`](#access-control) allows can read the
+chain, and by default these are the clients on loopback. Keep the address on loopback. A web page in
+a browser on the same computer can also send requests to it.
 
 ```sh
 elo --datadir /path/to/datadir --rpc 8332 --rest mainnet

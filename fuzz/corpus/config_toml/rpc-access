@@ -1,0 +1,14 @@
+rpc = "0.0.0.0:8332"
+rpc-auth = ['alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e']
+rpc-allowip = [
+  "10.0.0.0/24", # lan
+  '192.168.10.0/255.255.255.0',
+  "::ffff:172.16.0.5",
+  '2001:db8::/32',
+]
+rpc-whitelist = ['alice:uptime,getblockcount', "alice:stop", '__cookie__:']
+rpc-whitelist-default = false
+[regtest]
+rpc-allowip = ["::1"]
+rpc-whitelist = ['alice:waitfornewblock']
+rpc-whitelist-default = true
