@@ -149,7 +149,7 @@ pub(super) const GET_MEMPOOL_INFO_HELP: super::HelpEntry = super::HelpEntry {
     args: &[],
     result: "\
 {
-  \"loaded\": true,                 (boolean) Always true: the mempool starts empty
+  \"loaded\": true,                 (boolean) Always true: elo loads the mempool before it serves RPC
   \"size\": n,                      (numeric) The transaction count
   \"bytes\": n,                     (numeric) The sum of the virtual transaction sizes
   \"usage\": n,                     (numeric) The memory in use, in bytes

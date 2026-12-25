@@ -316,7 +316,7 @@ async fn run(options: Options) -> std::process::ExitCode {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
-            let stop_migration = cancelled.clone();
+            let stop_opening = cancelled.clone();
             let mut opening = std::pin::pin!(
                 elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
                     options.network,
@@ -326,10 +326,15 @@ async fn run(options: Options) -> std::process::ExitCode {
                     options.mempool_bytes,
                     script_pool,
                     move |event| {
-                        if let Some(&signal) = stop_migration.get() {
+                        if let Some(&signal) = stop_opening.get() {
                             return Err(Either::First(signal));
                         }
-                        log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                        match event {
+                            elo::chain::OpenEvent::Migration(event) => {
+                                log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
+                            }
+                            elo::chain::OpenEvent::MempoolEntry => Ok(()),
+                        }
                     },
                 )
             );
@@ -577,8 +582,8 @@ async fn run_opened(
         .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
     let addr_rng = elo::addrman::SystemAddrRng::from_urandom()
         .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;
-    let addrman_dir = addrman_dir(options);
-    let addrman = match &addrman_dir {
+    let network_dir = network_dir(options);
+    let addrman = match &network_dir {
         Some(dir) => {
             let (addrman, outcome) =
                 elo::addrman::AddrMan::load(dir, options.network, net_group, secret_key)
@@ -743,7 +748,7 @@ async fn run_opened(
         &metrics,
         &rpc_peers,
         &rpc_stale_tip,
-        addrman_dir,
+        network_dir,
     )
     .map_err(|_| RunFailure::Fatal(String::from("chain already has an active peer manager")))?
     .with_submissions(submissions)
@@ -837,7 +842,7 @@ async fn run_opened(
     }
 }
 
-fn addrman_dir(options: &Options) -> Option<std::path::PathBuf> {
+fn network_dir(options: &Options) -> Option<std::path::PathBuf> {
     options
         .storage
         .as_ref()
@@ -3887,17 +3892,17 @@ mod tests {
     }
 
     #[test]
-    fn anchors_and_addrman_dirs_follow_datadir_and_peer_mode() {
+    fn anchors_and_network_dirs_follow_datadir_and_peer_mode() {
         let with_seeds = parse_options(&["--datadir", "/tmp/elo", "testnet4"]).unwrap();
         let expected = std::path::PathBuf::from("/tmp/elo")
             .join(elo::chainparams::Network::Testnet4.dir_name());
         assert_eq!(super::anchors_dir(&with_seeds), Some(expected.clone()));
-        assert_eq!(super::addrman_dir(&with_seeds), Some(expected.clone()));
+        assert_eq!(super::network_dir(&with_seeds), Some(expected.clone()));
 
         let with_peer =
             parse_options(&["--datadir", "/tmp/elo", "--peer", "127.0.0.1", "testnet4"]).unwrap();
         assert_eq!(super::anchors_dir(&with_peer), Some(expected.clone()));
-        assert_eq!(super::addrman_dir(&with_peer), Some(expected.clone()));
+        assert_eq!(super::network_dir(&with_peer), Some(expected.clone()));
 
         let with_connect = parse_options(&[
             "--datadir",
@@ -3908,11 +3913,11 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(super::anchors_dir(&with_connect), None);
-        assert_eq!(super::addrman_dir(&with_connect), Some(expected));
+        assert_eq!(super::network_dir(&with_connect), Some(expected));
 
         let no_datadir = parse_options(&["testnet4"]).unwrap();
         assert_eq!(super::anchors_dir(&no_datadir), None);
-        assert_eq!(super::addrman_dir(&no_datadir), None);
+        assert_eq!(super::network_dir(&no_datadir), None);
     }
 
     type Lines = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
@@ -5977,7 +5982,7 @@ peer = [
             options.rpc.as_ref().unwrap().auth.cookie().unwrap(),
             directory.join(".cookie")
         );
-        assert_eq!(super::addrman_dir(&options).as_deref(), Some(directory));
+        assert_eq!(super::network_dir(&options).as_deref(), Some(directory));
         assert_eq!(super::anchors_dir(&options).as_deref(), Some(directory));
         let seeds: Vec<String> = options
             .signet_seed_nodes

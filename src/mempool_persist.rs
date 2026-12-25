@@ -1,3 +1,5 @@
+use crate::serialize::Encode;
+
 const FILENAME: &str = "mempool.dat";
 const FILENAME_TMP: &str = "mempool.dat.tmp";
 
@@ -16,9 +18,9 @@ const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
 const _: () = assert!(ENTRY_HEADER_BYTES == 13);
 const _: () = assert!(FILE_BYTES_MIN == 48);
-const _: () = assert!(TX_BYTES_MAX <= u32::MAX as usize);
-const _: () = assert!(FILE_BYTES_MIN < FILE_BYTES_MAX);
-const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
+const _: () = assert!(FILE_BYTES_MIN + ENTRY_HEADER_BYTES + TX_BYTES_MAX <= FILE_BYTES_MAX);
+const _: () = assert!(FILE_BYTES_MAX <= u32::MAX as usize);
+const _: () = assert!(READ_BYTES_MAX > FILE_BYTES_MAX as u64);
 const _: () = assert!(usize::BITS >= u32::BITS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,13 +57,7 @@ pub(crate) fn save(
     entries: &[SavedEntry],
 ) -> std::io::Result<()> {
     let encoded = encode(network, entries);
-    let tmp_path = dir.join(FILENAME_TMP);
-    let mut file = std::fs::File::create(&tmp_path)?;
-    std::io::Write::write_all(&mut file, &encoded)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, dir.join(FILENAME))?;
-    std::fs::File::open(dir)?.sync_all()
+    crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, &encoded)
 }
 
 pub(crate) fn load(
@@ -91,48 +87,51 @@ fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 fn encode(network: crate::chainparams::Network, entries: &[SavedEntry]) -> Vec<u8> {
+    encode_within(network, entries, FILE_BYTES_MAX)
+}
+
+fn encode_within(
+    network: crate::chainparams::Network,
+    entries: &[SavedEntry],
+    len_max: usize,
+) -> Vec<u8> {
+    assert!(len_max >= FILE_BYTES_MIN, "{len_max}");
+    assert!(len_max <= FILE_BYTES_MAX, "{len_max}");
     let mut exact_len = FILE_BYTES_MIN;
-    let mut prepared: Vec<(u64, u8, Vec<u8>)> = Vec::with_capacity(entries.len());
+    let mut count = 0;
     for entry in entries {
-        let mut raw = Vec::new();
-        crate::serialize::Encode::encode(&entry.transaction, &mut raw);
-        if raw.len() > TX_BYTES_MAX {
-            continue;
-        }
-        let Some(entry_len) = ENTRY_HEADER_BYTES.checked_add(raw.len()) else {
-            break;
-        };
-        let Some(next_len) = exact_len.checked_add(entry_len) else {
-            break;
-        };
-        if next_len > FILE_BYTES_MAX || u32::try_from(prepared.len() + 1).is_err() {
+        let tx_len = entry.transaction.size_with_witness();
+        assert!(tx_len <= TX_BYTES_MAX, "{tx_len}");
+        let next_len = exact_len + ENTRY_HEADER_BYTES + tx_len;
+        if next_len > len_max {
             break;
         }
         exact_len = next_len;
-        let flags = if entry.unbroadcast {
-            FLAG_UNBROADCAST
-        } else {
-            0
-        };
-        prepared.push((entry.time, flags, raw));
+        count += 1;
     }
-
-    assert!(exact_len >= FILE_BYTES_MIN, "{exact_len}");
-    assert!(exact_len <= FILE_BYTES_MAX, "{exact_len}");
-    let count = u32::try_from(prepared.len()).expect("entry count fits in u32");
+    assert!(exact_len <= len_max, "{exact_len}");
 
     let out = crate::peer_file::encode(FILE_MAGIC, network, exact_len, |out| {
-        out.extend_from_slice(&count.to_le_bytes());
-        for (time, flags, raw) in prepared {
-            out.extend_from_slice(&time.to_le_bytes());
-            out.push(flags);
-            let tx_len = u32::try_from(raw.len()).expect("TX_BYTES_MAX fits in u32");
-            out.extend_from_slice(&tx_len.to_le_bytes());
-            out.extend_from_slice(&raw);
+        encode_len(count, out);
+        for entry in &entries[..count] {
+            entry.time.encode(out);
+            let flags = if entry.unbroadcast {
+                FLAG_UNBROADCAST
+            } else {
+                0
+            };
+            flags.encode(out);
+            encode_len(entry.transaction.size_with_witness(), out);
+            entry.transaction.encode(out);
         }
     });
     assert_eq!(out.len(), exact_len);
     out
+}
+
+fn encode_len(len: usize, out: &mut Vec<u8>) {
+    assert!(len <= FILE_BYTES_MAX, "{len}");
+    u32::try_from(len).unwrap_or(u32::MAX).encode(out);
 }
 
 fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
@@ -145,28 +144,8 @@ fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
     }
 }
 
-fn take_u8(cursor: &mut &[u8]) -> Result<u8, DecodeError> {
-    let Some((&byte, rest)) = cursor.split_first() else {
-        return Err(DecodeError::TooShort);
-    };
-    *cursor = rest;
-    Ok(byte)
-}
-
-fn take_u32_le(cursor: &mut &[u8]) -> Result<u32, DecodeError> {
-    let Some((&bytes, rest)) = cursor.split_first_chunk::<4>() else {
-        return Err(DecodeError::TooShort);
-    };
-    *cursor = rest;
-    Ok(u32::from_le_bytes(bytes))
-}
-
-fn take_u64_le(cursor: &mut &[u8]) -> Result<u64, DecodeError> {
-    let Some((&bytes, rest)) = cursor.split_first_chunk::<8>() else {
-        return Err(DecodeError::TooShort);
-    };
-    *cursor = rest;
-    Ok(u64::from_le_bytes(bytes))
+fn take<T: crate::serialize::Decode>(cursor: &mut &[u8]) -> Result<T, DecodeError> {
+    T::decode(cursor).map_err(|_| DecodeError::TooShort)
 }
 
 fn decode(
@@ -176,19 +155,19 @@ fn decode(
     let mut cursor =
         crate::peer_file::decode(bytes, FILE_MAGIC, network, FILE_BYTES_MIN, FILE_BYTES_MAX)
             .map_err(map_envelope_error)?;
-    let count = take_u32_le(&mut cursor)? as usize;
+    let count = take::<u32>(&mut cursor)? as usize;
     if count > cursor.len() / ENTRY_HEADER_BYTES {
         return Err(DecodeError::TooShort);
     }
 
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
-        let time = take_u64_le(&mut cursor)?;
-        let flags = take_u8(&mut cursor)?;
+        let time = take(&mut cursor)?;
+        let flags: u8 = take(&mut cursor)?;
         if flags & !FLAGS_KNOWN_MASK != 0 {
             return Err(DecodeError::InvalidFlags(flags));
         }
-        let tx_len_u32 = take_u32_le(&mut cursor)?;
+        let tx_len_u32: u32 = take(&mut cursor)?;
         let tx_len = tx_len_u32 as usize;
         if tx_len > TX_BYTES_MAX {
             return Err(DecodeError::TransactionTooLarge(tx_len_u32));
@@ -218,20 +197,24 @@ fn decode(
 
 #[cfg(any(test, fuzzing))]
 pub(crate) mod fuzz {
-    pub fn mempool_persist(data: &[u8]) {
-        for network in [
-            crate::chainparams::Network::Mainnet,
-            crate::chainparams::Network::Testnet4,
-            crate::chainparams::Network::Signet,
-            crate::chainparams::Network::Regtest,
-        ] {
-            if let Ok(entries) = super::decode(network, data) {
-                let reencoded = super::encode(network, &entries);
-                let decoded = super::decode(network, &reencoded)
-                    .expect("encoded mempool.dat must decode cleanly");
-                assert_eq!(decoded, entries);
-            }
-        }
+    const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
+
+    pub fn mempool_persist(data: &[u8]) -> Option<usize> {
+        check(data);
+        let len =
+            crate::peer_file::ENVELOPE_HEADER_LEN + data.len() + crate::peer_file::CHECKSUM_LEN;
+        check(&crate::peer_file::encode(
+            super::FILE_MAGIC,
+            NETWORK,
+            len,
+            |out| out.extend_from_slice(data),
+        ))
+    }
+
+    fn check(file: &[u8]) -> Option<usize> {
+        let entries = super::decode(NETWORK, file).ok()?;
+        assert_eq!(super::encode(NETWORK, &entries), file);
+        Some(entries.len())
     }
 }
 
@@ -330,6 +313,11 @@ mod tests {
             decoded[1].transaction.inputs()[0].previous_output.txid,
             decoded[0].transaction.txid()
         );
+
+        let len = encoded.len();
+        assert_eq!(super::encode_within(net, &entries, len), encoded);
+        let first_only = super::encode_within(net, &entries, len - 1);
+        assert_eq!(super::decode(net, &first_only).unwrap(), entries[..1]);
     }
 
     #[test]
@@ -449,6 +437,19 @@ mod tests {
     }
 
     #[test]
+    fn fuzz_seeds_reach_each_outcome_past_the_checksum() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/mempool_persist");
+        let counts: std::collections::BTreeSet<Option<usize>> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|seed| std::fs::read(seed.unwrap().path()).unwrap())
+            .map(|data| super::fuzz::mempool_persist(&data))
+            .collect();
+        for expected in [None, Some(0), Some(1), Some(2)] {
+            assert!(counts.contains(&expected), "{expected:?}: {counts:?}");
+        }
+    }
+
+    #[test]
     fn save_and_load_handle_missing_valid_corrupt_and_directory_errors() {
         let dir = temp_dir("io");
         let net = crate::chainparams::Network::Regtest;
@@ -465,7 +466,9 @@ mod tests {
             unbroadcast: true,
         }];
         super::save(&dir, net, &entries).unwrap();
-        assert!(path.exists());
+        let metadata = std::fs::metadata(&path).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+        assert_eq!(mode & 0o777, 0o600);
         assert!(!dir.join(super::FILENAME_TMP).exists());
         assert_eq!(
             super::load(&dir, net).unwrap(),
@@ -488,9 +491,6 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(super::load(&dir, net).is_err());
         std::fs::remove_dir(&path).unwrap();
-
-        super::fuzz::mempool_persist(&super::encode(net, &entries));
-        super::fuzz::mempool_persist(b"not-a-valid-file");
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(super::save(&dir, net, &entries).is_err());

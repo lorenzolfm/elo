@@ -1,4 +1,6 @@
-pub use crate::chain_owner::{ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError};
+pub use crate::chain_owner::{
+    ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError, OpenEvent,
+};
 
 const MEDIAN_TIME_HEADERS_COUNT_MAX: usize = 11;
 

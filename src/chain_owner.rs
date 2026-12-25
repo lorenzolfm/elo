@@ -48,6 +48,25 @@ pub enum OpenChainProgressError<E> {
     Progress(E),
 }
 
+impl<E> From<crate::chain::OpenProgressError<E>> for OpenChainProgressError<E> {
+    fn from(error: crate::chain::OpenProgressError<E>) -> OpenChainProgressError<E> {
+        match error {
+            crate::chain::OpenProgressError::Open(error) => {
+                OpenChainProgressError::Open(OpenChainError::Open(error))
+            }
+            crate::chain::OpenProgressError::Progress(error) => {
+                OpenChainProgressError::Progress(error)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenEvent {
+    Migration(crate::storage::MigrationEvent),
+    MempoolEntry,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChainCallError {
     Closed,
@@ -582,7 +601,7 @@ impl ChainOwner {
         nursery_bytes_budget: std::num::NonZeroUsize,
         mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
-        mut on_migration: impl FnMut(crate::storage::MigrationEvent) -> Result<(), E> + Send + 'static,
+        on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
@@ -595,42 +614,17 @@ impl ChainOwner {
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
-                let opened = crate::storage::PosixStorage::open(&dir)
-                    .map_err(crate::chain::OpenProgressError::Open)
-                    .and_then(|storage| {
-                        crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
-                            network,
-                            Box::new(storage),
-                            clock,
-                            crate::pow::chain_work_min(network),
-                            nursery_bytes_budget,
-                            script_pool,
-                            &mut on_migration,
-                        )
-                    });
+                let opened = open_chain_and_mempool(
+                    network,
+                    &dir,
+                    clock,
+                    nursery_bytes_budget,
+                    script_pool,
+                    &mut mempool,
+                    on_event,
+                );
                 match opened {
-                    Ok(mut inner) => {
-                        let outcome = match crate::mempool_persist::load(&dir, network) {
-                            Ok((entries, outcome)) => {
-                                match mempool.reload(&mut inner, entries, clock) {
-                                    Ok(()) => outcome,
-                                    Err(error) => {
-                                        let _ = open_tx.send(Err(OpenChainProgressError::Open(
-                                            OpenChainError::Open(crate::storage::OpenError::Io(
-                                                error,
-                                            )),
-                                        )));
-                                        return;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                let _ = open_tx.send(Err(OpenChainProgressError::Open(
-                                    OpenChainError::Mempool(error),
-                                )));
-                                return;
-                            }
-                        };
+                    Ok((mut inner, outcome)) => {
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
@@ -644,13 +638,8 @@ impl ChainOwner {
                         );
                         owner_loop(inner, desk, owner_wipes, cmd_rx);
                     }
-                    Err(crate::chain::OpenProgressError::Open(error)) => {
-                        let _ = open_tx.send(Err(OpenChainProgressError::Open(
-                            OpenChainError::Open(error),
-                        )));
-                    }
-                    Err(crate::chain::OpenProgressError::Progress(error)) => {
-                        let _ = open_tx.send(Err(OpenChainProgressError::Progress(error)));
+                    Err(error) => {
+                        let _ = open_tx.send(Err(error));
                     }
                 }
             })
@@ -1772,6 +1761,40 @@ pub(crate) fn connect_window_blocks(
     }
 }
 
+fn open_chain_and_mempool<E>(
+    network: crate::chainparams::Network,
+    dir: &std::path::Path,
+    clock: u64,
+    nursery_bytes_budget: std::num::NonZeroUsize,
+    script_pool: crate::script_pool::ScriptPool,
+    mempool: &mut crate::mempool::Mempool,
+    mut on_event: impl FnMut(OpenEvent) -> Result<(), E>,
+) -> Result<
+    (
+        crate::chain::ChainInner,
+        crate::mempool_persist::LoadOutcome,
+    ),
+    OpenChainProgressError<E>,
+> {
+    let storage =
+        crate::storage::PosixStorage::open(dir).map_err(crate::chain::OpenProgressError::Open)?;
+    let mut inner = crate::chain::ChainInner::open_with_storage_work_min_and_nursery(
+        network,
+        Box::new(storage),
+        clock,
+        crate::pow::chain_work_min(network),
+        nursery_bytes_budget,
+        script_pool,
+        &mut |event| on_event(OpenEvent::Migration(event)),
+    )?;
+    let (entries, outcome) = crate::mempool_persist::load(dir, network)
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?;
+    mempool.reload(&mut inner, entries, clock, || {
+        on_event(OpenEvent::MempoolEntry)
+    })?;
+    Ok((inner, outcome))
+}
+
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut desk: crate::mempool_desk::MempoolDesk,
@@ -2631,6 +2654,66 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_open_that_stops_or_fails_at_the_mempool_keeps_the_file_and_frees_the_datadir() {
+        let network = crate::chainparams::Network::Regtest;
+        let dir = temp_dir("mempool-open");
+        let path = dir.join("mempool.dat");
+        let open = |stops: bool| {
+            super::ChainOwner::open_with_nursery_bytes_and_progress(
+                network,
+                dir.clone(),
+                1_700_000_000,
+                RESPONSIVENESS_NURSERY_BYTES,
+                crate::mempool::DEFAULT_MEMPOOL_BYTES,
+                crate::script_pool::ScriptPool::single_thread(),
+                move |event| {
+                    if stops && event == super::OpenEvent::MempoolEntry {
+                        Err("stopped")
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+        };
+        let saved = crate::mempool_persist::SavedEntry {
+            transaction: crate::fixtures::transaction(&format!(
+                "0200000001{}0000000000ffffffff0150c3000000000000015100000000",
+                "01".repeat(32)
+            )),
+            time: 1_700_000_000,
+            unbroadcast: true,
+        };
+
+        block_on(async {
+            crate::mempool_persist::save(&dir, network, &[saved]).unwrap();
+            let file = std::fs::read(&path).unwrap();
+            assert!(matches!(
+                open(true).await,
+                Err(super::OpenChainProgressError::Progress("stopped"))
+            ));
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+
+            let (owner, handle) = open(false).await.unwrap();
+            assert_eq!(
+                handle.mempool_load_outcome(),
+                crate::mempool_persist::LoadOutcome::Loaded
+            );
+            owner.shutdown().await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), file);
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let Err(super::OpenChainProgressError::Open(error)) = open(false).await else {
+                panic!("a directory is not a mempool file");
+            };
+            assert!(matches!(error, super::OpenChainError::Mempool(_)));
+            assert!(error.to_string().starts_with("mempool: "), "{error}");
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

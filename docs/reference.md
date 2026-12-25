@@ -173,7 +173,7 @@ v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
 `--blockfilterindex`, `--txindex`, and `--nursery-bytes <bytes>` require `--datadir`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
-A restart empties the mempool. See [Transaction relay](#transaction-relay).
+With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex` and `--no-txindex` disable those indexes when enabled in
 configuration. `--script-threads <count>` sets the script verification thread count,
 and `--asmap <path>`, `--no-asmap`, or `--embedded-asmap` selects a custom ASMap,
@@ -258,7 +258,7 @@ elo --datadir /tmp/elo-data --signetchallenge <hex> --signetseednode <host[:port
 
 elo derives the P2P magic from the challenge: the first 4 bytes of the double
 SHA-256 of the script with its compact-size length. This magic goes into the v1
-frames, the BIP324 handshake, the block storage, `addrman.dat` and `anchors.dat`.
+frames, the BIP324 handshake, the block storage, `addrman.dat`, `anchors.dat` and `mempool.dat`.
 The state of a custom signet is in `<datadir>/signet_<magic>/`, with the magic in
 8 hex digits. The challenge of the global signet selects the global signet, with
 its directory `<datadir>/signet/`.
@@ -383,7 +383,7 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat` at a start or its write at a stop hits an I/O fault, or the
+of `addrman.dat` or `mempool.dat` at a start or its write at a stop hits an I/O fault, or the
 read or delete of `anchors.dat` at a start or its write at a stop fails. elo
 also exits with 1 when the peer that you name is on a different network
 (wrong magic), has a protocol version that is too old, or does not serve
@@ -408,7 +408,7 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
 | `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |
@@ -430,9 +430,9 @@ level=info event=stop signal=SIGTERM
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat` or `anchors.dat` at startup (`action=reset`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat` or `mempool.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat` and `addrman.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat` and `mempool.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -475,8 +475,8 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_bytes` | gauge | The estimated bytes that the mempool holds in memory: the transactions, their indexes and the transaction graph. At most `--mempool-bytes` |
 | `elo_mempool_min_fee_rate` | gauge | The rolling minimum fee rate in satoshis per 1000 virtual bytes. An eviction for size raises it. After the next block it halves every 12 h, or faster when the mempool is less than half full. 0 when no eviction for size holds it up |
 | `elo_mempool_evictions_total` | counter | The transactions evicted from the mempool, by `cause`: `size` for the byte bound, `expiry` for 336 h in the mempool, `replaced` for a replacement, `conflict` for a transaction in a block that spends the same output, `reorg` for a transaction that the new chain makes invalid, or `fault` for an internal fault while following the chain. The descendants of a transaction leave with it and count too |
-| `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted |
-| `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
+| `elo_mempool_accepts_total` | counter | The transactions that the mempool accepted, without those from `mempool.dat` |
+| `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, without those from `mempool.dat`, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
 | `elo_mempool_errors_total` | counter | The internal storage or mempool errors hit while syncing or accepting transactions, by `source` (`sync` or `accept`) |
 | `elo_tx_relay_lagged_announcements_total` | counter | The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel |
 | `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
@@ -948,7 +948,19 @@ conflicts with them. After a reorganization, it puts the transactions of the old
 they are still valid. elo cannot put back the transactions of a block that it connected before the
 last restart.
 
-elo does not relay packages (BIP331), and does not write the mempool to disk.
+With `--datadir`, a clean stop (a signal or the `stop` RPC) writes the mempool to
+`<path>/<network>/mempool.dat`, in a checksummed format of elo that Bitcoin Core cannot read. Only the
+owner can read the file, because it shows which transactions came from `sendrawtransaction`. It is at
+most 300 MB, and the transactions with the lowest fee rates are left out above that. A crash or a
+signal before elo is ready does not change the file.
+
+On the next start, before it is ready, elo checks each transaction in the file again with the rules
+for a new transaction. It drops those that are confirmed, invalid, below the minimum fee rate or older
+than 336 h. The others keep their time of entry, and elo announces those that no peer asked for again.
+A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
+unless the file is missing. Without `--datadir`, a restart empties the mempool.
+
+elo does not relay packages (BIP331).
 
 ## Build
 
@@ -1078,10 +1090,10 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
 Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and `v2_frame`. The
-seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in `elo-test`, so a rule
-change that breaks the seeds fails on its pull request. Then add a seed for each outcome that is
-missing.
+`mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo` and
+`v2_frame`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These tests run in
+`elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add a seed for each
+outcome that is missing.
 
 Each day, the `batch-images` workflow pushes the targets of the gate at the tip of `main` to GHCR, as
 `ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation

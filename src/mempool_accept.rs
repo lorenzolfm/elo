@@ -796,14 +796,16 @@ impl crate::mempool::Mempool {
         Ok(())
     }
 
-    pub(crate) fn reload(
+    pub(crate) fn reload<E>(
         &mut self,
         chain: &mut crate::chain::ChainInner,
         entries: Vec<crate::mempool_persist::SavedEntry>,
         now: u64,
-    ) -> Result<(), crate::storage::StorageError> {
+        mut on_entry: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), crate::chain::OpenProgressError<E>> {
         let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
         for saved in entries {
+            on_entry().map_err(crate::chain::OpenProgressError::Progress)?;
             if saved.time < cutoff {
                 continue;
             }
@@ -820,8 +822,11 @@ impl crate::mempool::Mempool {
                         self.mark_unbroadcast(txid);
                     }
                 }
-                Err(Error::Reject(_) | Error::Fault(Fault::Mempool(_))) => {}
-                Err(Error::Fault(Fault::Storage(error))) => return Err(error),
+                Err(Error::Reject(_)) => {}
+                Err(Error::Fault(Fault::Mempool(_))) => self.count_accept_error(),
+                Err(Error::Fault(Fault::Storage(error))) => {
+                    return Err(crate::storage::OpenError::Io(error).into());
+                }
             }
         }
         Ok(())
@@ -2653,8 +2658,26 @@ mod tests {
             .disk()
             .set_fail_once_at(0, std::io::ErrorKind::Other);
         let capped_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
+        let saved = crate::mempool_persist::SavedEntry {
+            transaction: capped_tx.clone(),
+            time: 0,
+            unbroadcast: false,
+        };
         let result = pool.send(&mut chain, capped_tx, u64::MAX, 0);
         storage.disk().clear_fail();
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        let reloaded = pool.reload(&mut chain, vec![saved], 0, || {
+            Ok::<(), std::convert::Infallible>(())
+        });
+        storage.disk().clear_fail();
+        assert!(matches!(
+            reloaded,
+            Err(crate::chain::OpenProgressError::Open(
+                crate::storage::OpenError::Io(_)
+            ))
+        ));
         assert!(matches!(
             result,
             Err(super::SendError::Accept(super::Error::Fault(
@@ -2759,7 +2782,8 @@ mod tests {
         let now = 2_000_000;
         let parent_time = now - 500;
         let child_time = now - 200;
-        let expired_time = now - crate::mempool::EXPIRY_SECS - 1;
+        let oldest_time = now - crate::mempool::EXPIRY_SECS;
+        let expired_time = oldest_time - 1;
 
         let parent = spend(&[confirmed(1)], &[VALUE - 2_000]);
         let parent_txid = parent.txid();
@@ -2795,19 +2819,34 @@ mod tests {
             },
             crate::mempool_persist::SavedEntry {
                 transaction: valid_after,
-                time: now - 50,
+                time: oldest_time,
                 unbroadcast: true,
             },
         ];
 
         let mut pool = crate::mempool::Mempool::new(crate::mempool::DEFAULT_MEMPOOL_BYTES, 1);
-        pool.reload(&mut chain, entries, now).unwrap();
+        let stopped = pool.reload(&mut chain, entries.clone(), now, || Err("stopped"));
+        assert!(matches!(
+            stopped,
+            Err(crate::chain::OpenProgressError::Progress("stopped"))
+        ));
+        assert_eq!(pool.info(now).total.count, 0);
+
+        let mut visited = 0;
+        let count_entry = || {
+            visited += 1;
+            Ok::<(), std::convert::Infallible>(())
+        };
+        pool.reload(&mut chain, entries.clone(), now, count_entry)
+            .unwrap();
+        assert_eq!(visited, entries.len());
+        assert_eq!(pool.info(now).total.count, 3);
 
         assert_eq!(pool.get(parent_txid).unwrap().time, parent_time);
         assert_eq!(pool.get(child_txid).unwrap().time, child_time);
         assert!(pool.get(expired_txid).is_none());
         assert!(pool.get(missing_txid).is_none());
-        assert_eq!(pool.get(valid_after_txid).unwrap().time, now - 50);
+        assert_eq!(pool.get(valid_after_txid).unwrap().time, oldest_time);
 
         assert!(pool.describe(parent_txid).unwrap().unwrap().is_unbroadcast);
         assert!(!pool.describe(child_txid).unwrap().unwrap().is_unbroadcast);
