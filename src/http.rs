@@ -631,8 +631,8 @@ async fn exchange<'a>(
             Ok(Ok(Exchanged::Replied(Connection::Close))) => return Ok(()),
             Ok(Ok(Exchanged::Refused)) => {
                 phase.set(ExchangePhase::Idle);
-                let unread_body = read_until_closed(stream, REFUSAL_READS_MAX);
-                drop(tokio::time::timeout(REFUSAL_TIMEOUT, unread_body).await);
+                let unread = read_until_closed(stream, REFUSAL_READS_MAX);
+                drop(tokio::time::timeout(REFUSAL_TIMEOUT, unread).await);
                 return Ok(());
             }
             Ok(Ok(Exchanged::Waits(wait))) => {
@@ -3523,84 +3523,51 @@ mod tests {
 
     #[test]
     fn early_error_replies_drain_unread_bytes_and_reclaim_the_idle_slot() {
-        block_on(async {
-            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
-            let address = listener.local_addr().unwrap();
-            let config = super::Config {
-                body_length_max: 8,
-                exchanges_max: 1,
-                overflow_policy: super::OverflowPolicy::RejectBusy,
-                ..default_config()
-            };
-            let serve = super::serve_until(
-                listener,
-                config,
-                answer,
-                |failure| -> Result<(), super::Failure> { Err(failure) },
-                || false,
-            );
-            let check = async {
-                let unread = "a".repeat(256 * 1024);
-                let cases = [
-                    (
-                        format!(
-                            "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{unread}",
-                            unread.len()
-                        ),
-                        super::Response::PayloadTooLarge,
-                    ),
-                    (
-                        format!(
-                            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{unread}\r\n0\r\n\r\n",
-                            unread.len()
-                        ),
-                        super::Response::PayloadTooLarge,
-                    ),
-                    (
-                        format!(
-                            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n{unread}"
-                        ),
-                        super::Response::BadRequest,
-                    ),
-                    (
-                        format!(
-                            "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n{unread}"
-                        ),
-                        super::Response::BadRequest,
-                    ),
-                    (
-                        format!("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n{unread}"),
-                        super::Response::NotImplemented,
-                    ),
-                    (
-                        format!("GET / HTTP/1.1\r\nA: {unread}\r\n\r\n"),
-                        super::Response::RequestHeaderFieldsTooLarge,
-                    ),
-                ];
-                let mut open = Vec::new();
-                for (request, expected) in cases {
-                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-                    stream.write_all(request.as_bytes()).await.unwrap();
-                    let mut reply = Vec::new();
-                    stream.read_to_end(&mut reply).await.unwrap();
-                    assert_eq!(
-                        String::from_utf8_lossy(&reply),
-                        String::from_utf8_lossy(&expected.bytes(super::Connection::Close))
-                    );
-                    open.push(stream);
-                }
-                let ok = scrape(address).await;
-                assert!(ok.starts_with("HTTP/1.1 200 OK\r\n"), "{ok}");
-                assert!(ok.ends_with("\r\n\r\nGET /"), "{ok}");
-                drop(open);
-            };
-            let mut serve = std::pin::pin!(serve);
-            let mut check = std::pin::pin!(check);
-            std::future::poll_fn(|context| {
-                assert!(serve.as_mut().poll(context).is_pending());
-                check.as_mut().poll(context)
-            })
-            .await;
+        let unread = vec![b'a'; 256 * 1024];
+        let ((), failures) = served_busy(1, async |address| {
+            let mut open = Vec::new();
+            for (sent, expected) in [
+                (
+                    "POST / HTTP/1.1\r\nContent-Length: 524288\r\n\r\n",
+                    super::Response::PayloadTooLarge,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n80000\r\n",
+                    super::Response::PayloadTooLarge,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
+                    super::Response::BadRequest,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                    super::Response::BadRequest,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+                    super::Response::NotImplemented,
+                ),
+                (
+                    "GET / HTTP/1.1\r\nA: ",
+                    super::Response::RequestHeaderFieldsTooLarge,
+                ),
+            ] {
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                client.write_all(sent.as_bytes()).await.unwrap();
+                client.write_all(&unread).await.unwrap();
+                client.readable().await.unwrap();
+                client.write_all(&unread).await.expect(sent);
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&received),
+                    String::from_utf8_lossy(&expected.bytes(super::Connection::Close)),
+                    "{sent:?}"
+                );
+                open.push(client);
+            }
+            assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
         });
+        assert_eq!(failures, []);
     }
 }
