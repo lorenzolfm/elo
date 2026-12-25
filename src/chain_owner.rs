@@ -291,6 +291,13 @@ enum ChainCommand {
             Result<crate::submission::Accepted, crate::submission::SubmitError>,
         >,
     },
+    SubmitBranch {
+        branch: crate::submission::RawBranch,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::submission::Accepted, crate::submission::SubmitError>,
+        >,
+    },
     Mempool(crate::mempool_desk::MempoolCommand),
     NodeNewSyncing {
         work_min: crate::pow::Work,
@@ -1104,6 +1111,20 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn submit_branch(
+        &self,
+        branch: crate::submission::RawBranch,
+        clock: u64,
+    ) -> Result<Result<crate::submission::Accepted, crate::submission::SubmitError>, ChainCallError>
+    {
+        self.call(|reply| ChainCommand::SubmitBranch {
+            branch,
+            clock,
+            reply,
+        })
+        .await
+    }
+
     async fn call_mempool<R>(
         &self,
         make_command: impl FnOnce(
@@ -1645,6 +1666,16 @@ fn owner_loop(
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
                 let result = crate::submission::submit(&mut inner, &mut block_pool, &raw, clock);
+                inner.publish_snapshot();
+                let _ = reply.send(result);
+            }
+            ChainCommand::SubmitBranch {
+                branch,
+                clock,
+                reply,
+            } => {
+                let result =
+                    crate::submission::submit_branch(&mut inner, &mut block_pool, &branch, clock);
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }

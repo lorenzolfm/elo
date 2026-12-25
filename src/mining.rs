@@ -152,6 +152,7 @@ mod tests {
                 prev_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([3; 32]),
                 time: 1_700_000_000,
                 bits: EASY_BITS,
+                recent_times: crate::chain::RecentTimes::single(1_699_999_999),
             },
             vec![0x51],
             Vec::new(),

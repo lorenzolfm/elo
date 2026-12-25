@@ -769,8 +769,9 @@ and make no block. Both take a regtest address: P2WPKH, P2WSH, P2TR (`bcrt1...`)
 and no descriptor checksum.
 
 `generatetoaddress` makes up to 1,000 blocks in one call and tries up to `maxtries` nonces in
-total (1,000,000 by default, at most 10,000,000). When the tries run out, it returns the hashes of
-the blocks it made.
+total (1,000,000 by default, at most 10,000,000). It mines the blocks in memory and commits them
+as one branch; when the tries run out, it commits and returns the hashes of the blocks it made,
+and when submission is rejected, it commits no block and returns an error.
 
 `generateblock` takes raw transactions in hex or the ids of mempool transactions, in block order.
 An id that is not in the mempool returns error `-5`. The coinbase takes the subsidy and the
