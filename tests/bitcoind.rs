@@ -16,6 +16,8 @@ const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const BITCOIND_START_ATTEMPTS: usize = 8;
 
+const MINE_BLOCKS_PER_CALL_MAX: u32 = 500;
+
 struct TempDir(std::path::PathBuf);
 
 impl Drop for TempDir {
@@ -161,6 +163,15 @@ impl Bitcoind {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "bitcoin-cli {command:?}: {stderr}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn mine(&self, blocks_count: u32, descriptor: &str) {
+        let mut remaining = blocks_count;
+        while remaining > 0 {
+            let batch = remaining.min(MINE_BLOCKS_PER_CALL_MAX);
+            self.cli(&["generatetodescriptor", &batch.to_string(), descriptor]);
+            remaining -= batch;
+        }
     }
 
     fn rpc(&self, command: &[&str]) -> std::process::Output {
@@ -614,7 +625,7 @@ fn branch_with_more_work_that_bitcoind_announces_takes_the_place_of_ours() {
 #[test]
 fn sync_from_bitcoind_logs_its_tip() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2001", "raw(51)"]);
+    bitcoind.mine(2001, "raw(51)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let elo = Elo::start(&bitcoind);
     let tip = elo.event("tip", SYNC_TIMEOUT);
@@ -693,10 +704,10 @@ fn reorg_that_bitcoind_announces_with_an_inv_makes_elo_ask_for_the_headers() {
 #[test]
 fn branch_that_bitcoind_sends_in_two_batches_takes_the_place_of_ours() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2101", "raw(51)"]);
+    bitcoind.mine(2101, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "2200", "raw(52)"]);
+    bitcoind.mine(2200, "raw(52)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let branch = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", branch.trim_end()]);
@@ -726,10 +737,10 @@ fn branch_that_bitcoind_sends_in_two_batches_takes_the_place_of_ours() {
 #[test]
 fn branch_below_the_margin_takes_the_place_of_ours_after_a_low_work_sync() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "3001", "raw(51)"]);
+    bitcoind.mine(3001, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "3100", "raw(52)"]);
+    bitcoind.mine(3100, "raw(52)");
     let best = bitcoind.cli(&["getbestblockhash"]);
     let branch = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", branch.trim_end()]);
@@ -761,10 +772,10 @@ fn branch_below_the_margin_takes_the_place_of_ours_after_a_low_work_sync() {
 #[test]
 fn announcement_on_a_branch_that_lost_to_ours_after_a_low_work_sync_gets_no_getheaders() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "3001", "raw(51)"]);
+    bitcoind.mine(3001, "raw(51)");
     let second = bitcoind.cli(&["getblockhash", "2"]);
     bitcoind.cli(&["invalidateblock", second.trim_end()]);
-    bitcoind.cli(&["generatetodescriptor", "2950", "raw(52)"]);
+    bitcoind.mine(2950, "raw(52)");
     bitcoind.cli(&["reconsiderblock", second.trim_end()]);
     let elo = Elo::start(&bitcoind);
     let ours = elo.event("tip", SYNC_TIMEOUT);
@@ -832,7 +843,7 @@ fn announcement_before_the_answer_to_our_getheaders_keeps_the_connection() {
 #[test]
 fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_of_each_command() {
     let bitcoind = Bitcoind::start();
-    bitcoind.cli(&["generatetodescriptor", "2000", "raw(51)"]);
+    bitcoind.mine(2000, "raw(51)");
     let block_1_hash = bitcoind.cli(&["getblockhash", "1"]);
     let block_1 = bitcoind.cli(&["getblock", block_1_hash.trim_end(), "1"]);
     let coinbase_1_txid_little_endian = reverse_hex(array_string(&block_1, "tx", 0));
