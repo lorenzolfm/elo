@@ -2640,6 +2640,13 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         self.in_flight_connect.is_some() || self.compaction.is_running
     }
 
+    fn next_ready_chain_work(&mut self) -> Option<DeferredChainWork> {
+        let index = self.deferred_chain_work.iter().position(|item| {
+            !self.compaction.is_running || matches!(item, DeferredChainWork::PeerLocatorTick { .. })
+        })?;
+        self.deferred_chain_work.remove(index)
+    }
+
     async fn drain_deferred_chain_work(
         &mut self,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
@@ -2647,13 +2654,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         assert!(self.in_flight_connect.is_none());
         assert!(!self.draining_deferred_chain_work);
         self.draining_deferred_chain_work = true;
-        let mut held = std::collections::VecDeque::new();
         let result = async {
-            while let Some(item) = self.deferred_chain_work.pop_front() {
+            while let Some(item) = self.next_ready_chain_work() {
                 match item {
-                    DeferredChainWork::PeerMessage { .. } if self.compaction.is_running => {
-                        held.push_back(item);
-                    }
                     DeferredChainWork::PeerMessage {
                         peer_id,
                         message,
@@ -2675,8 +2678,9 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         }
         .await;
         self.draining_deferred_chain_work = false;
-        assert!(result.is_err() || self.deferred_chain_work.is_empty());
-        self.deferred_chain_work.append(&mut held);
+        if result.is_ok() && !self.compaction.is_running {
+            assert!(self.deferred_chain_work.is_empty());
+        }
         result
     }
 
@@ -14436,6 +14440,17 @@ mod tests {
             let in_flight = node.downloader.peer_in_flight_heights(peer);
             assert!(in_flight.starts_with(&[compacting_height, compacting_height + 1]));
 
+            let lost = crate::peer_manager::PeerId::new(2);
+            let syncing = node
+                .chain
+                .node_new_syncing(
+                    crate::pow::chain_work_min(network),
+                    crate::headerssync::Salt::new([9, 3], 0),
+                    0,
+                )
+                .await
+                .unwrap();
+
             let commit = storage.pause_next(
                 crate::storage::FileId::Superblock,
                 crate::storage::Operation::Sync,
@@ -14470,6 +14485,27 @@ mod tests {
             .unwrap();
             assert_eq!(node.deferred_chain_work.len(), 1);
 
+            let lost_outbox = insert_synthetic_peer(
+                &mut node,
+                lost,
+                "127.0.0.163:18444".parse().unwrap(),
+                crate::peer_manager::PeerRole::OutboundFull,
+                None,
+                super::PeerSync::Syncing(syncing),
+            );
+            drop(lost_outbox);
+            node.handle_peer_message_with_permit(
+                lost,
+                test_message(crate::protocol::HEADERS, &[0]),
+                None,
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            node.tick_peer(lost, &mut on_log).await.unwrap();
+            assert_eq!(node.deferred_message_count(lost), 1);
+            assert!(node.has_deferred_locator_tick(lost));
+
             let paused = storage.pause_next(
                 crate::storage::FileId::UtxoGrid,
                 crate::storage::Operation::Sync,
@@ -14483,6 +14519,8 @@ mod tests {
             assert!(node.in_flight_connect.is_none());
             assert!(node.compaction.is_running);
             assert!(node.downloader.is_connect_paused());
+            assert!(!node.connected.contains_key(&lost));
+            assert_eq!(node.deferred_message_count(peer), 1);
             assert_eq!(node.deferred_chain_work.len(), 1);
             assert_eq!(node.tip().height(), 20);
 
