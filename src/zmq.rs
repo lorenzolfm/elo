@@ -1549,6 +1549,57 @@ mod tests {
     }
 
     #[test]
+    fn a_full_publisher_wakes_itself_only_when_a_slot_is_free() {
+        #[derive(Default)]
+        struct Wakes(std::sync::atomic::AtomicUsize);
+
+        impl std::task::Wake for Wakes {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        run(with_metrics(async |metrics| {
+            let (_sender, mut publisher, address) = bind_both();
+            let mut poll_wakes = || {
+                let wakes = std::sync::Arc::new(Wakes::default());
+                let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
+                publisher.poll(&mut std::task::Context::from_waker(&waker), metrics);
+                let wakes = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
+                (publisher.subscribers.len(), wakes)
+            };
+            let mut clients = Vec::new();
+            for count in 1..=super::SUBSCRIBERS_MAX {
+                clients.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                while poll_wakes().0 < count {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert_eq!(poll_wakes(), (super::SUBSCRIBERS_MAX, 0));
+            drop(clients.pop());
+            loop {
+                match poll_wakes() {
+                    (super::SUBSCRIBERS_MAX, wakes) => assert_eq!(wakes, 0),
+                    (count, wakes) => {
+                        assert_eq!((count, wakes), (super::SUBSCRIBERS_MAX - 1, 1));
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            drop(clients.pop());
+            loop {
+                let (count, wakes) = poll_wakes();
+                assert_eq!(wakes, 0);
+                if count == super::SUBSCRIBERS_MAX - 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    #[test]
     fn accepts_again_after_the_wait_for_an_accept_error() {
         run(with_metrics(async |metrics| {
             let (_sender, mut publisher, address) = bind_both();
