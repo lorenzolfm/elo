@@ -333,27 +333,19 @@ async fn run(options: Options) -> std::process::ExitCode {
         return exit_stdout(error);
     }
     let open_started = std::time::Instant::now();
-    let (zmq_events_tx, zmq_events_rx) =
-        if options.zmqpubrawblock.is_some() || options.zmqpubhashblock.is_some() {
-            let (tx, rx) = elo::zmq::block_event_channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
     let (chain_owner, chain) = match &options.storage {
         Some(storage) => {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
             let stop_opening = cancelled.clone();
             let mut opening = std::pin::pin!(
-                elo::chain::ChainOwner::open_with_nursery_bytes_progress_and_block_events(
+                elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
                     options.network,
                     network_dir.clone(),
                     clock(),
                     storage.nursery_bytes,
                     options.mempool_bytes,
                     script_pool,
-                    zmq_events_tx,
                     move |event| {
                         if let Some(&signal) = stop_opening.get() {
                             return Err(Either::First(signal));
@@ -397,11 +389,10 @@ async fn run(options: Options) -> std::process::ExitCode {
                 }
             }
         }
-        None => match elo::chain::ChainOwner::spawn_with_config_and_block_events(
+        None => match elo::chain::ChainOwner::spawn_with_config(
             options.network,
             options.mempool_bytes,
             script_pool,
-            zmq_events_tx,
         ) {
             Ok(opened) => opened,
             Err(error) => return exit(&format_args!("chain: {error}")),
@@ -411,7 +402,6 @@ async fn run(options: Options) -> std::process::ExitCode {
         &options,
         asmap,
         chain,
-        zmq_events_rx,
         &mut signals,
         &stopping,
         started,
@@ -539,12 +529,10 @@ impl std::fmt::Display for RunFailure {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_opened(
     options: &Options,
     asmap: Option<(elo::asmap::Asmap, elo::logging::AsmapSource<'_>)>,
     chain: elo::chain::ChainHandle,
-    zmq_events: Option<tokio::sync::mpsc::Receiver<elo::zmq::BlockEvent>>,
     signals: &mut Signals,
     stopping: &Stopping<impl Fn(&elo::logging::Event<'_>)>,
     started: std::time::Instant,
@@ -664,13 +652,22 @@ async fn run_opened(
                 .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
         })
         .transpose()?;
-    let zmq_endpoints = elo::zmq::plan_endpoints(options.zmqpubrawblock, options.zmqpubhashblock)
-        .into_iter()
-        .map(|config| {
-            elo::zmq::BoundEndpoint::bind(config)
-                .map_err(|error| RunFailure::Fatal(format!("zmq: {}: {error}", config.address)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let zmq_addresses = elo::zmq::Addresses {
+        rawblock: options.zmqpubrawblock,
+        hashblock: options.zmqpubhashblock,
+    };
+    let zmq_publisher = match elo::zmq::bind(zmq_addresses, clock)
+        .map_err(|error| RunFailure::Fatal(format!("zmq: {error}")))?
+    {
+        Some((sender, publisher)) => {
+            chain
+                .attach_zmq(sender)
+                .await
+                .map_err(|error| RunFailure::Fatal(format!("chain: {error}")))?;
+            Some(publisher)
+        }
+        None => None,
+    };
     let anchors_outcome = anchor_removal
         .commit_with_outcome()
         .map_err(|error| RunFailure::Fatal(format!("anchors: {error}")))?;
@@ -749,19 +746,11 @@ async fn run_opened(
             Some((server, rpc_listener))
         }
     };
-    for endpoint in &zmq_endpoints {
-        for topic in elo::zmq::Topic::ALL {
-            if endpoint.topics().contains(topic) {
-                log(&elo::logging::Event::Zmq {
-                    topic: topic.name(),
-                    address: endpoint.address(),
-                })
-                .map_err(RunFailure::Stdout)?;
-            }
+    if let Some(publisher) = &zmq_publisher {
+        for (topic, address) in publisher.addresses() {
+            log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
         }
     }
-    let zmq_publisher =
-        (!zmq_endpoints.is_empty()).then(|| elo::zmq::Publisher::new(zmq_endpoints));
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
@@ -770,8 +759,8 @@ async fn run_opened(
         }
     };
     let zmq_serve = async {
-        match zmq_publisher.zip(zmq_events) {
-            Some((publisher, events)) => publisher.serve(events, &metrics).await,
+        match zmq_publisher {
+            Some(publisher) => publisher.serve(&metrics).await,
             None => std::future::pending().await,
         }
     };

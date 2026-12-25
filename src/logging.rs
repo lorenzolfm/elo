@@ -182,7 +182,7 @@ pub enum Event<'a> {
         kind: crate::rpc::Failure,
     },
     Zmq {
-        topic: &'static str,
+        topic: crate::zmq::Topic,
         address: std::net::SocketAddr,
     },
     Index {
@@ -508,7 +508,7 @@ impl Event<'_> {
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
             Event::Zmq { topic, address } => {
-                line.field("topic", topic);
+                line.field("topic", topic.name());
                 line.field("address", address);
             }
             Event::Index { name, height } => {

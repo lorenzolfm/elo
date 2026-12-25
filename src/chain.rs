@@ -471,8 +471,12 @@ impl ChainSnapshot {
     }
 
     pub(crate) fn is_initial_download(self, clock: u64) -> bool {
-        self.connected_work < self.work_min
-            || u64::from(self.best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX)
+        is_initial_download(
+            self.connected_work,
+            self.work_min,
+            self.best_block_time,
+            clock,
+        )
     }
 
     pub(crate) fn blockchain_info(self, clock: u64) -> BlockchainInfo {
@@ -632,7 +636,7 @@ pub(crate) struct ChainInner {
     store: StoreState,
     utxo_io: UtxoIo,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
-    block_events_tx: Option<tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>>,
+    zmq_sender: Option<crate::zmq::MessageSender>,
     connect_log: Option<Vec<LoggedBlock>>,
 }
 
@@ -651,7 +655,7 @@ struct UncommittedBatch {
     connected_before: usize,
     rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
     logged: Vec<LoggedBlock>,
-    block_events: Vec<crate::zmq::BlockEvent>,
+    zmq_bodies: Vec<crate::zmq::BlockBody>,
 }
 
 #[derive(Clone, Debug)]
@@ -2663,7 +2667,7 @@ impl ChainInner {
             store: StoreState::Memory,
             utxo_io: UtxoIo::Idle,
             snapshot_tx: None,
-            block_events_tx: None,
+            zmq_sender: None,
             connect_log: None,
         }
     }
@@ -2672,28 +2676,29 @@ impl ChainInner {
         self.snapshot_tx = Some(tx);
     }
 
-    pub(crate) fn attach_block_events_sender(
-        &mut self,
-        tx: tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>,
-    ) {
-        self.block_events_tx = Some(tx);
+    pub(crate) fn attach_zmq(&mut self, sender: crate::zmq::MessageSender) {
+        self.zmq_sender = Some(sender);
     }
 
-    fn block_events(
-        &self,
+    fn zmq_bodies(
+        &mut self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
-    ) -> Vec<crate::zmq::BlockEvent> {
-        if self.block_events_tx.is_none() {
+    ) -> Vec<crate::zmq::BlockBody> {
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
+        let Some(sender) = &mut self.zmq_sender else {
             return Vec::new();
-        }
-        std::iter::once(first)
-            .chain(rest.iter().copied())
-            .map(|block| crate::zmq::BlockEvent {
-                hash: block.position().hash(),
-                raw: std::sync::Arc::from(block.raw()),
-            })
-            .collect()
+        };
+        let is_initial_download = is_initial_download(
+            self.connected_work,
+            self.work_min,
+            best_block.time,
+            sender.clock(),
+        );
+        sender.block_bodies(
+            std::iter::once(first).chain(rest.iter().copied()),
+            is_initial_download,
+        )
     }
 
     pub(crate) fn publish_snapshot(&self) {
@@ -4788,16 +4793,14 @@ impl ChainInner {
     }
 
     fn publish_batch(&mut self, mut batch: Option<UncommittedBatch>) {
-        let block_events = match &mut batch {
-            Some(batch) => std::mem::take(&mut batch.block_events),
+        let zmq_bodies = match &mut batch {
+            Some(batch) => std::mem::take(&mut batch.zmq_bodies),
             None => Vec::new(),
         };
         self.accept_batch(batch);
         self.publish_snapshot();
-        if let Some(tx) = &self.block_events_tx {
-            for event in block_events {
-                let _ = tx.try_send(event);
-            }
+        if let Some(sender) = &mut self.zmq_sender {
+            sender.send_all(zmq_bodies);
         }
     }
 
@@ -5470,7 +5473,7 @@ impl ChainInner {
             } else {
                 Vec::new()
             },
-            block_events: self.block_events(first, &rest[..connected_rest_len]),
+            zmq_bodies: self.zmq_bodies(first, &rest[..connected_rest_len]),
         };
         if self.utxo.needs_flush() {
             self.utxo_io = UtxoIo::CheckpointReady(Some(batch));
@@ -6205,6 +6208,16 @@ pub(crate) fn resolve_and_verify_tx_candidates(
     Ok(None)
 }
 
+fn is_initial_download(
+    connected_work: crate::pow::Work,
+    work_min: crate::pow::Work,
+    best_block_time: u32,
+    clock: u64,
+) -> bool {
+    connected_work < work_min
+        || u64::from(best_block_time) < clock.saturating_sub(IBD_TIP_AGE_SECONDS_MAX)
+}
+
 fn header_at<'a>(
     below_tip: &'a [crate::block::BlockHeader],
     tip: &'a crate::block::BlockHeader,
@@ -6933,7 +6946,7 @@ mod tests {
             store: super::StoreState::Memory,
             utxo_io: super::UtxoIo::Idle,
             snapshot_tx: None,
-            block_events_tx: None,
+            zmq_sender: None,
             connect_log: None,
         })
     }
@@ -17242,17 +17255,15 @@ mod tests {
     }
 
     #[test]
-    fn block_events_emit_in_connect_order_across_reorg() {
+    fn zmq_gets_each_connected_block_in_order_after_the_initial_download() {
         use crate::serialize::Encode;
 
-        let regtest = crate::chainparams::Network::Regtest;
-        let genesis = regtest.genesis();
-        let make_raw_block = |height: usize, prev: crate::block::BlockHeader, tag: u32| {
-            let mut script_sig =
-                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
-                    .as_slice()
-                    .to_vec();
-            script_sig.extend_from_slice(&tag.to_le_bytes());
+        fn mine(prev: crate::block::BlockHeader, height: usize, tag: u8) -> crate::block::Block {
+            let height = std::num::NonZeroUsize::new(height).unwrap();
+            let mut script_sig = crate::block::encode_bip34_height(height)
+                .as_slice()
+                .to_vec();
+            script_sig.push(tag);
             let coinbase = crate::transaction::Transaction::new(
                 1,
                 vec![crate::transaction::TxIn {
@@ -17271,70 +17282,93 @@ mod tests {
                 0,
             )
             .unwrap();
-            let txids = vec![coinbase.txid().to_byte_array()];
-            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
-                version: crate::fixtures::HEADER_VERSION,
-                prev: prev.hash(),
-                merkle_root: crate::merkle::root(txids).hash,
-                time: prev.time + 1,
-                ..genesis
-            });
-            let block = crate::block::Block {
-                header,
+            let merkle_root = crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash;
+            crate::block::Block {
+                header: crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root,
+                    time: prev.time + 1,
+                    ..prev
+                }),
                 transactions: Some(crate::block::Transactions {
                     first: coinbase,
                     rest: Vec::new(),
                 }),
-            };
+            }
+        }
+
+        fn branch(tag: u8, length: usize) -> Vec<crate::block::Block> {
+            let mut prev = crate::chainparams::Network::Regtest.genesis();
+            (1..=length)
+                .map(|height| {
+                    let block = mine(prev, height, tag);
+                    prev = block.header;
+                    block
+                })
+                .collect()
+        }
+
+        fn clock_with_block_2_at_the_tip_age_limit() -> u64 {
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            u64::from(genesis.time) + 2 + super::IBD_TIP_AGE_SECONDS_MAX
+        }
+
+        fn raw(block: &crate::block::Block) -> Vec<u8> {
             let mut raw = Vec::new();
             block.encode(&mut raw);
-            (header, raw)
+            raw
+        }
+
+        let stale = branch(1, 2);
+        let best = branch(2, 3);
+        let headers = |blocks: &[crate::block::Block]| -> Vec<crate::block::BlockHeader> {
+            blocks.iter().map(|block| block.header).collect()
         };
+        let checked = |chain: &super::Chain, height: usize, block: &crate::block::Block| {
+            let height = std::num::NonZeroUsize::new(height).unwrap();
+            let position = chain.block_position(height).unwrap();
+            crate::block::CheckedBlock::decode_raw(position, &raw(block)).unwrap()
+        };
+        let (sender, mut published) =
+            crate::zmq::test_support::channel(clock_with_block_2_at_the_tip_age_limit);
+        let mut chain = regtest_with(&headers(&stale));
+        chain.inner.borrow_mut().attach_zmq(sender);
 
-        let (h1a, raw1a) = make_raw_block(1, genesis, 1);
-        let (h1b, raw1b) = make_raw_block(1, genesis, 2);
-        let (h2b, raw2b) = make_raw_block(2, h1b, 3);
-
-        let mut chain = regtest_with(&[h1a]);
-        let (tx, mut rx) = crate::zmq::block_event_channel();
-        chain.inner.borrow_mut().attach_block_events_sender(tx);
-
-        let pos1a = chain
-            .block_position(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
-        let checked1a = crate::block::CheckedBlock::decode_raw(pos1a, &raw1a).unwrap();
-        chain.connect_blocks(&checked1a, &[]).unwrap();
-
-        let event1a = rx.try_recv().unwrap();
-        assert_eq!(event1a.hash, h1a.hash());
-        assert_eq!(event1a.raw.as_ref(), raw1a.as_slice());
+        let first = checked(&chain, 1, &stale[0]);
+        chain.connect_blocks(&first, &[]).unwrap();
+        assert_eq!(published.take(), None);
+        let second = checked(&chain, 2, &stale[1]);
+        chain.connect_blocks(&second, &[]).unwrap();
 
         assert_eq!(
-            on_locator(&mut chain, &[h1b, h2b]),
+            on_locator(&mut chain, &headers(&best)),
             Ok(super::Extended::Reorged {
                 full: false,
                 fork_height: 0,
             })
         );
+        let first = checked(&chain, 1, &best[0]);
+        chain.connect_blocks(&first, &[]).unwrap();
+        let second = checked(&chain, 2, &best[1]);
+        let third = checked(&chain, 3, &best[2]);
+        chain.connect_blocks(&second, &[&third]).unwrap();
 
-        let pos1b = chain
-            .block_position(std::num::NonZeroUsize::new(1).unwrap())
-            .unwrap();
-        let pos2b = chain
-            .block_position(std::num::NonZeroUsize::new(2).unwrap())
-            .unwrap();
-        let checked1b = crate::block::CheckedBlock::decode_raw(pos1b, &raw1b).unwrap();
-        let checked2b = crate::block::CheckedBlock::decode_raw(pos2b, &raw2b).unwrap();
-        chain.connect_blocks(&checked1b, &[&checked2b]).unwrap();
-
-        let event1b = rx.try_recv().unwrap();
-        assert_eq!(event1b.hash, h1b.hash());
-        assert_eq!(event1b.raw.as_ref(), raw1b.as_slice());
-
-        let event2b = rx.try_recv().unwrap();
-        assert_eq!(event2b.hash, h2b.hash());
-        assert_eq!(event2b.raw.as_ref(), raw2b.as_slice());
-        assert!(rx.try_recv().is_err());
+        for (sequence, block) in [&stale[1], &best[0], &best[1], &best[2]]
+            .into_iter()
+            .enumerate()
+        {
+            let sequence = u32::try_from(sequence).unwrap();
+            let mut hash = block.header.hash().to_byte_array();
+            hash.reverse();
+            for (topic, body) in [
+                (crate::zmq::Topic::RawBlock, raw(block)),
+                (crate::zmq::Topic::HashBlock, hash.to_vec()),
+            ] {
+                assert_eq!(published.take(), Some((topic, body, sequence)));
+            }
+        }
+        assert_eq!(published.take(), None);
     }
 
     #[test]

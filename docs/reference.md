@@ -171,6 +171,10 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--zmqpubrawblock [<ip>:]<port>` and `--zmqpubhashblock [<ip>:]<port>` publish connected
 blocks over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame messages (`topic`, `body`, and
 4-byte little-endian sequence per topic), sharing one listener when both bind the same address.
+As in Bitcoin Core, elo publishes nothing during the initial block download: it starts when the
+tip has the minimum work and is at most 24 h old. elo serves up to 64 subscribers at a time and
+keeps up to 1,000 messages for each one. It drops the newest messages above that, so a gap in the
+sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
@@ -519,7 +523,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
 | `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock` or `hashblock`) |
 | `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock` or `hashblock`) |
-| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages dropped for slow subscribers, by `topic` (`rawblock` or `hashblock`) |
+| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock` or `hashblock`) |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 
 The tip moves when the `tip` line does: at the end of a sync, and then with each new tip. A received

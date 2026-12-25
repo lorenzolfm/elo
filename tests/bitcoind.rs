@@ -7434,7 +7434,7 @@ fn fee_estimates_match_bitcoind() {
 }
 
 #[test]
-fn zmq_publishes_rawblock_and_hashblock_for_mined_blocks() {
+fn zmq_publishes_each_block_that_bitcoind_mines_after_the_initial_download() {
     use std::io::{Read, Write};
 
     fn zmtp_greeting() -> [u8; 64] {
@@ -7502,6 +7502,8 @@ fn zmq_publishes_rawblock_and_hashblock_for_mined_blocks() {
         stream
             .write_all(&zmtp_command(b"SUBSCRIBE", prefix))
             .unwrap();
+        stream.write_all(&zmtp_command(b"PING", b"\0\0")).unwrap();
+        assert_eq!(zmtp_read_frame(&mut stream), (0x04, b"\x04PONG".to_vec()));
         stream
     }
 
@@ -7527,6 +7529,14 @@ fn zmq_publishes_rawblock_and_hashblock_for_mined_blocks() {
     }
 
     let bitcoind = Bitcoind::start();
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 24 * 60 * 60;
+    bitcoind.cli(&["setmocktime", &two_days_ago.to_string()]);
+    bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
+    bitcoind.cli(&["setmocktime", "0"]);
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
             .arg("--peer")
@@ -7570,14 +7580,13 @@ fn zmq_publishes_rawblock_and_hashblock_for_mined_blocks() {
                 _ => {}
             }
         }
-        if line.contains("event=tip ") {
+        if line.contains("event=block ") && line.contains(" height=2 ") {
             synced = true;
         }
     }
 
     let mut raw_client = zmtp_connect(raw_addr.as_deref().unwrap(), b"rawblock");
     let mut hash_client = zmtp_connect(hash_addr.as_deref().unwrap(), b"hashblock");
-    std::thread::sleep(std::time::Duration::from_millis(100));
 
     let mined = bitcoind.cli(&["generatetodescriptor", "3", WITNESS_OP_TRUE]);
     let hashes: Vec<String> = mined

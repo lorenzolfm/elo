@@ -316,6 +316,10 @@ enum ChainCommand {
         work_min: crate::pow::Work,
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    AttachZmq {
+        sender: crate::zmq::MessageSender,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     DropUnconnectedHeaders {
         reply: tokio::sync::oneshot::Sender<Result<usize, crate::storage::StorageError>>,
     },
@@ -472,6 +476,7 @@ impl ChainCommand {
             | ChainCommand::OpenIndexes { .. }
             | ChainCommand::PlanIndexBatch { .. }
             | ChainCommand::PublishSnapshot { .. }
+            | ChainCommand::AttachZmq { .. }
             | ChainCommand::NodeNewSyncing { .. }
             | ChainCommand::NodeWaitingIntoSyncing { .. }
             | ChainCommand::NodeWaitingReceive { .. }
@@ -596,40 +601,23 @@ impl ChainOwner {
         mempool_bytes: std::num::NonZeroUsize,
         script_pool: crate::script_pool::ScriptPool,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
-        Self::spawn_with_config_and_block_events(network, mempool_bytes, script_pool, None)
-    }
-
-    pub fn spawn_with_config_and_block_events(
-        network: crate::chainparams::Network,
-        mempool_bytes: std::num::NonZeroUsize,
-        script_pool: crate::script_pool::ScriptPool,
-        block_events: Option<tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>>,
-    ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
         let inner = crate::chain::ChainInner::new_with_config(network, script_pool);
-        Self::spawn(inner, mempool_bytes, block_events)
+        Self::spawn(inner, mempool_bytes)
     }
 
     #[cfg(test)]
     pub(crate) fn spawn_from_chain(chain: crate::chain::Chain) -> (ChainOwner, ChainHandle) {
-        Self::spawn(
-            chain.into_inner(),
-            crate::mempool::DEFAULT_MEMPOOL_BYTES,
-            None,
-        )
-        .expect("spawn test chain thread")
+        Self::spawn(chain.into_inner(), crate::mempool::DEFAULT_MEMPOOL_BYTES)
+            .expect("spawn test chain thread")
     }
 
     fn spawn(
         mut inner: crate::chain::ChainInner,
         mempool_bytes: std::num::NonZeroUsize,
-        block_events: Option<tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>>,
     ) -> Result<(ChainOwner, ChainHandle), ChainThreadError> {
         let initial = inner.snapshot();
         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
         inner.attach_snapshot_sender(snapshot_tx);
-        if let Some(tx) = block_events {
-            inner.attach_block_events_sender(tx);
-        }
         let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
@@ -721,30 +709,6 @@ impl ChainOwner {
         script_pool: crate::script_pool::ScriptPool,
         on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
-        Self::open_with_nursery_bytes_progress_and_block_events(
-            network,
-            dir,
-            clock,
-            nursery_bytes_budget,
-            mempool_bytes,
-            script_pool,
-            None,
-            on_event,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn open_with_nursery_bytes_progress_and_block_events<E: Send + 'static>(
-        network: crate::chainparams::Network,
-        dir: std::path::PathBuf,
-        clock: u64,
-        nursery_bytes_budget: std::num::NonZeroUsize,
-        mempool_bytes: std::num::NonZeroUsize,
-        script_pool: crate::script_pool::ScriptPool,
-        block_events: Option<tokio::sync::mpsc::Sender<crate::zmq::BlockEvent>>,
-        on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
-    ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
@@ -773,9 +737,6 @@ impl ChainOwner {
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
-                        if let Some(tx) = block_events {
-                            inner.attach_block_events_sender(tx);
-                        }
                         if open_tx.send(Ok((snapshot_rx, outcome))).is_err() {
                             return;
                         }
@@ -1408,6 +1369,14 @@ impl ChainHandle {
         work_min: crate::pow::Work,
     ) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
         self.call(|reply| ChainCommand::RestartIfBelow { work_min, reply })
+            .await
+    }
+
+    pub async fn attach_zmq(
+        &self,
+        sender: crate::zmq::MessageSender,
+    ) -> Result<(), ChainCallError> {
+        self.call(|reply| ChainCommand::AttachZmq { sender, reply })
             .await
     }
 
@@ -2312,6 +2281,10 @@ impl Owner {
                 inner.publish_snapshot();
                 let _ = reply.send(result);
             }
+            ChainCommand::AttachZmq { sender, reply } => {
+                inner.attach_zmq(sender);
+                let _ = reply.send(());
+            }
             ChainCommand::DropUnconnectedHeaders { reply } => {
                 let _ = reply.send(inner.drop_unconnected_headers());
             }
@@ -2586,8 +2559,7 @@ pub(crate) mod test_support {
 
         pub(crate) fn from_inner(chain: crate::chain::ChainInner) -> Self {
             let (owner, handle) =
-                super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES, None)
-                    .unwrap();
+                super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES).unwrap();
             Self {
                 owner: Some(owner),
                 handle,
@@ -2758,7 +2730,7 @@ mod tests {
         let threads = crate::script_pool::ScriptThreads::new(4).unwrap();
         *chain.script_pool() = crate::script_pool::ScriptPool::new(threads).unwrap();
         let (owner, handle) =
-            super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES, None).unwrap();
+            super::ChainOwner::spawn(chain, crate::mempool::DEFAULT_MEMPOOL_BYTES).unwrap();
         block_on(async {
             for (_, hex, expected) in transactions {
                 let transaction = crate::fixtures::transaction(hex);
@@ -4644,6 +4616,49 @@ mod tests {
             let reopened = reopened_after_power_loss(&sim.storage);
             assert_eq!(reopened.connected_height(), sim.next_height);
         }
+    }
+
+    #[test]
+    fn zmq_gets_a_block_only_after_its_checkpoint_commits() {
+        let mut sim = SimOwner::before_first_compaction();
+        block_on(async {
+            let (sender, mut published) = crate::zmq::test_support::channel(|| 0);
+            sim.handle.attach_zmq(sender).await.unwrap();
+            sim.storage.fail_next(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Sync,
+            );
+            let failed = sim.start_connect(sim.next_height).await;
+            assert!(matches!(
+                failed.await.unwrap(),
+                super::NodeConnectBlocksOutcome::Storage { .. }
+            ));
+            assert_eq!(published.take(), None);
+
+            let paused = sim.storage.pause_next(
+                crate::storage::FileId::BlockSegment(0),
+                crate::storage::Operation::Sync,
+            );
+            let outcome = sim.start_connect(sim.next_height).await;
+            let held = paused.wait();
+            assert_eq!(published.take(), None);
+            drop(held);
+            assert_connected(&outcome.await.unwrap(), sim.next_height);
+
+            let mut hash = sim.blocks[sim.next_height - 1]
+                .header
+                .hash()
+                .to_byte_array();
+            hash.reverse();
+            let (topic, _, sequence) = published.take().unwrap();
+            assert_eq!((topic, sequence), (crate::zmq::Topic::RawBlock, 0));
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashBlock, hash.to_vec(), 0))
+            );
+            assert_eq!(published.take(), None);
+            sim.shutdown().await.unwrap();
+        });
     }
 
     #[test]

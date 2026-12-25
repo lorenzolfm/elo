@@ -273,7 +273,7 @@ const ZMQ_MESSAGES_SENT: Definition = Definition::counter(
 
 const ZMQ_MESSAGES_DROPPED: Definition = Definition::counter(
     "elo_zmq_messages_dropped_total",
-    "The ZMQ messages dropped for slow subscribers, by topic.",
+    "The ZMQ messages that subscribers lost because a queue was full, by topic.",
 );
 
 #[derive(Debug)]
@@ -310,7 +310,7 @@ pub struct Metrics {
     rpc_io_failures: std::cell::Cell<u64>,
     rpc_timeout_failures: std::cell::Cell<u64>,
     rpc_busy_failures: std::cell::Cell<u64>,
-    zmq_subscribers: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
+    zmq_subscribers: [std::cell::Cell<usize>; crate::zmq::Topic::ALL.len()],
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
 }
@@ -639,14 +639,8 @@ impl Metrics {
         self.sent.count(msg_type, wire_length);
     }
 
-    pub(crate) fn zmq_subscriber_added(&self, topic: crate::zmq::Topic) {
-        let gauge = &self.zmq_subscribers[topic.index()];
-        gauge.set(gauge.get().saturating_add(1));
-    }
-
-    pub(crate) fn zmq_subscriber_removed(&self, topic: crate::zmq::Topic) {
-        let gauge = &self.zmq_subscribers[topic.index()];
-        gauge.set(gauge.get().saturating_sub(1));
+    pub(crate) fn set_zmq_subscribers(&self, topic: crate::zmq::Topic, count: usize) {
+        self.zmq_subscribers[topic.index()].set(count);
     }
 
     pub(crate) fn zmq_message_sent(&self, topic: crate::zmq::Topic) {
@@ -654,24 +648,9 @@ impl Metrics {
         counter.set(counter.get().saturating_add(1));
     }
 
-    pub(crate) fn zmq_message_dropped(&self, topic: crate::zmq::Topic) {
+    pub(crate) fn zmq_messages_dropped(&self, topic: crate::zmq::Topic, count: u32) {
         let counter = &self.zmq_messages_dropped[topic.index()];
-        counter.set(counter.get().saturating_add(1));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn zmq_subscribers(&self, topic: crate::zmq::Topic) -> u64 {
-        self.zmq_subscribers[topic.index()].get()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn zmq_messages_sent(&self, topic: crate::zmq::Topic) -> u64 {
-        self.zmq_messages_sent[topic.index()].get()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn zmq_messages_dropped(&self, topic: crate::zmq::Topic) -> u64 {
-        self.zmq_messages_dropped[topic.index()].get()
+        counter.set(counter.get().saturating_add(u64::from(count)));
     }
 
     pub fn listen(
@@ -1387,7 +1366,7 @@ elo_zmq_subscribers{topic=\"hashblock\"} 0
 # TYPE elo_zmq_messages_sent_total counter
 elo_zmq_messages_sent_total{topic=\"rawblock\"} 0
 elo_zmq_messages_sent_total{topic=\"hashblock\"} 0
-# HELP elo_zmq_messages_dropped_total The ZMQ messages dropped for slow subscribers, by topic.
+# HELP elo_zmq_messages_dropped_total The ZMQ messages that subscribers lost because a queue was full, by topic.
 # TYPE elo_zmq_messages_dropped_total counter
 elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0
 elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
@@ -1624,6 +1603,29 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
             "elo_peer_state{{state=\"dial\"}} {dial}\nelo_peer_state{{state=\"sync\"}} {sync}\n\
              elo_peer_state{{state=\"synced\"}} {synced}\nelo_peer_state{{state=\"wait\"}} {wait}\n"
         )
+    }
+
+    #[test]
+    fn text_has_the_zmq_subscribers_and_messages_of_each_topic() {
+        let metrics = metrics();
+        metrics.set_zmq_subscribers(crate::zmq::Topic::RawBlock, 3);
+        metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 4);
+        metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 2);
+        metrics.zmq_message_sent(crate::zmq::Topic::RawBlock);
+        metrics.zmq_message_sent(crate::zmq::Topic::RawBlock);
+        metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 5);
+        metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 1);
+        let text = metrics.text();
+        for line in [
+            "elo_zmq_subscribers{topic=\"rawblock\"} 3\n",
+            "elo_zmq_subscribers{topic=\"hashblock\"} 2\n",
+            "elo_zmq_messages_sent_total{topic=\"rawblock\"} 2\n",
+            "elo_zmq_messages_sent_total{topic=\"hashblock\"} 0\n",
+            "elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0\n",
+            "elo_zmq_messages_dropped_total{topic=\"hashblock\"} 6\n",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
     }
 
     #[test]

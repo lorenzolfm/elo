@@ -272,13 +272,17 @@ pub(crate) fn listen_with_backlog(
     address: std::net::SocketAddr,
     backlog: u32,
 ) -> Result<tokio::net::TcpListener, std::io::Error> {
+    bind(address)?.listen(backlog)
+}
+
+pub(crate) fn bind(address: std::net::SocketAddr) -> Result<tokio::net::TcpSocket, std::io::Error> {
     let socket = match address {
         std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
     socket.set_reuseaddr(true)?;
     socket.bind(address)?;
-    socket.listen(backlog)
+    Ok(socket)
 }
 
 pub(crate) async fn serve(
