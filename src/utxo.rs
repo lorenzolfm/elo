@@ -453,6 +453,14 @@ pub(crate) struct DecodedBlockDisconnect {
     pub(crate) overwritten: crate::undo::UndoCoins,
 }
 
+struct BlockDisconnect<'a> {
+    tip: DisconnectTip,
+    out_range: crate::swiftsync::BlockOutRange,
+    created: &'a [crate::transaction::NonNullOutPoint],
+    spent: &'a [crate::undo::UndoCoin],
+    overwritten: &'a [crate::undo::UndoCoin],
+}
+
 pub(crate) fn decode_block_disconnect(
     block: &crate::block::CheckedBlock,
     raw_undo: &[u8],
@@ -1892,64 +1900,56 @@ impl UtxoSet {
         }
     }
 
-    pub(crate) fn disconnect_decoded_in_nursery(
+    fn disconnect_block_with(
         &mut self,
-        decoded: &DecodedBlockDisconnect,
-        prev_hash: bitcoin_hashes::sha256d::Hash,
-        out_range: crate::swiftsync::BlockOutRange,
+        block: BlockDisconnect<'_>,
+        rollback_nursery: impl FnOnce(&mut crate::utxo_forest::Nursery),
     ) {
-        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        let BlockDisconnect {
+            tip,
+            out_range,
+            created,
+            spent,
+            overwritten,
+        } = block;
         let height_before = self.height;
         assert!(height_before >= 1);
-        assert_eq!(self.best_block, decoded.block_hash);
+        assert_eq!(self.best_block, tip.block_hash);
         let first_out_num = out_range.first_out_num();
         assert_eq!(out_range.end_out_num(), self.next_out_num);
         let restored_height_max = height_before - 1;
-        for (_, coin) in &decoded.spent {
-            assert!((coin.height().get() as usize) <= restored_height_max);
-            assert!(coin.out_num().get() < first_out_num);
-        }
-        for (_, coin) in &decoded.overwritten {
+        for (_, coin) in spent.iter().chain(overwritten) {
             assert!((coin.height().get() as usize) <= restored_height_max);
             assert!(coin.out_num().get() < first_out_num);
         }
         const { assert!(usize::BITS <= u64::BITS) };
-        let created_count = decoded.created.len() as u64;
-        let spent_count = decoded.spent.len() as u64;
-        let next_coins_count = self
+        let created_count = created.len() as u64;
+        let spent_count = spent.len() as u64;
+        let Some(next_coins_count) = self
             .coins_count
             .checked_add(spent_count)
             .and_then(|total| total.checked_sub(created_count))
-            .expect("coins count invariant during disconnect");
-        if let CoinBackend::Forest {
-            forest,
-            #[cfg(any(test, fuzzing))]
-            spent_bitset,
-        } = &mut self.backend
-        {
-            forest.nursery_mut().disconnect_undo_delta(
-                &decoded.created,
-                &decoded.spent,
-                &decoded.overwritten,
+        else {
+            panic!("coins count invariant during disconnect");
+        };
+        let nursery = match &mut self.backend {
+            CoinBackend::NurseryOnly { nursery, .. } => nursery,
+            CoinBackend::Forest { forest, .. } => forest.nursery_mut(),
+        };
+        rollback_nursery(nursery);
+        #[cfg(any(test, fuzzing))]
+        if let Some(bitset) = self.spent_bitset_mut() {
+            let removed_unspent = bitset.disconnect_block(
+                out_range,
+                spent
+                    .iter()
+                    .chain(overwritten)
+                    .map(|(_, coin)| coin.out_num()),
             );
-            #[cfg(any(test, fuzzing))]
-            if let Some(bitset) = spent_bitset {
-                let removed_unspent = bitset.disconnect_block(
-                    out_range,
-                    decoded
-                        .spent
-                        .iter()
-                        .chain(&decoded.overwritten)
-                        .map(|(_, coin)| coin.out_num()),
-                );
-                assert_eq!(
-                    removed_unspent,
-                    created_count + decoded.overwritten.len() as u64
-                );
-            }
+            assert_eq!(removed_unspent, created_count + overwritten.len() as u64);
         }
         self.height = restored_height_max;
-        self.best_block = prev_hash;
+        self.best_block = tip.prev_hash;
         self.coins_count = next_coins_count;
         self.next_out_num = first_out_num;
         assert!(self.coins_count <= self.next_out_num);
@@ -1965,6 +1965,34 @@ impl UtxoSet {
         }
     }
 
+    pub(crate) fn disconnect_decoded_in_nursery(
+        &mut self,
+        decoded: &DecodedBlockDisconnect,
+        prev_hash: bitcoin_hashes::sha256d::Hash,
+        out_range: crate::swiftsync::BlockOutRange,
+    ) {
+        assert!(matches!(self.backend, CoinBackend::Forest { .. }));
+        self.disconnect_block_with(
+            BlockDisconnect {
+                tip: DisconnectTip {
+                    block_hash: decoded.block_hash,
+                    prev_hash,
+                },
+                out_range,
+                created: &decoded.created,
+                spent: &decoded.spent,
+                overwritten: &decoded.overwritten,
+            },
+            |nursery| {
+                nursery.disconnect_undo_delta(
+                    &decoded.created,
+                    &decoded.spent,
+                    &decoded.overwritten,
+                );
+            },
+        );
+    }
+
     #[cfg(any(test, fuzzing))]
     pub(crate) fn encode_tip_undo(&self) -> Vec<u8> {
         let CoinBackend::NurseryOnly { undo, .. } = &self.backend else {
@@ -1977,80 +2005,24 @@ impl UtxoSet {
     }
 
     pub(crate) fn disconnect_tip(&mut self, expected: DisconnectTip) {
-        let height_before = self.height();
-        let coins_count_before = self.coins_count;
-        assert!(matches!(self.backend, CoinBackend::NurseryOnly { .. }));
-        let CoinBackend::NurseryOnly {
-            nursery,
-            undo,
-            #[cfg(any(test, fuzzing))]
-            spent_bitset,
-        } = &mut self.backend
-        else {
-            return;
+        let CoinBackend::NurseryOnly { undo, .. } = &mut self.backend else {
+            panic!("disconnect_tip is only for NurseryOnly sets");
         };
-        let block_undo = undo.pop();
-        assert!(block_undo.is_some());
-        let Some(block_undo) = block_undo else {
-            return;
+        let Some(block_undo) = undo.pop() else {
+            panic!("cannot disconnect tip at genesis");
         };
         assert_eq!(block_undo.block_hash, expected.block_hash);
         assert_eq!(block_undo.prev_hash, expected.prev_hash);
-        let first_out_num = block_undo.out_range.first_out_num();
-        assert_eq!(self.next_out_num, block_undo.out_range.end_out_num());
-
-        const { assert!(usize::BITS <= u64::BITS) };
-        let created_count = block_undo.created.len() as u64;
-        let spent_count = block_undo.spent.len() as u64;
-        let restored_height_max = height_before - 1;
-        for (_, coin) in &block_undo.spent {
-            assert!((coin.height().get() as usize) <= restored_height_max);
-            assert!(coin.out_num().get() < first_out_num);
-        }
-        for (_, coin) in &block_undo.overwritten {
-            assert!((coin.height().get() as usize) <= restored_height_max);
-            assert!(coin.out_num().get() < first_out_num);
-        }
-        nursery.disconnect_block(block_undo.nursery_undo);
-        #[cfg(any(test, fuzzing))]
-        if let Some(bitset) = spent_bitset {
-            let removed_unspent = bitset.disconnect_block(
-                block_undo.out_range,
-                block_undo
-                    .spent
-                    .iter()
-                    .chain(&block_undo.overwritten)
-                    .map(|(_, coin)| coin.out_num()),
-            );
-            assert_eq!(
-                removed_unspent,
-                created_count + block_undo.overwritten.len() as u64
-            );
-        }
-
-        self.height = restored_height_max;
-        self.best_block = block_undo.prev_hash;
-        self.next_out_num = first_out_num;
-        let next_coins_count = coins_count_before
-            .saturating_add(spent_count)
-            .saturating_sub(created_count);
-        self.coins_count = next_coins_count;
-
-        assert_eq!(self.height(), height_before - 1);
-        #[cfg(any(test, fuzzing))]
-        if let Some(bitset) = self.spent_bitset() {
-            assert_eq!(bitset.len(), self.next_out_num);
-            assert_eq!(bitset.unspent_count(), self.coins_count);
-        }
-        if self.height == 0 {
-            assert_eq!(self.coins_count, 0);
-            assert_eq!(self.next_out_num, 0);
-        }
-        assert_eq!(
-            self.coins_count + created_count,
-            coins_count_before + spent_count
+        self.disconnect_block_with(
+            BlockDisconnect {
+                tip: expected,
+                out_range: block_undo.out_range,
+                created: &block_undo.created,
+                spent: &block_undo.spent,
+                overwritten: &block_undo.overwritten,
+            },
+            |nursery| nursery.disconnect_block(block_undo.nursery_undo),
         );
-        assert_eq!(self.best_block(), expected.prev_hash);
     }
 }
 

@@ -1189,56 +1189,75 @@ impl Nursery {
                 assert_eq!(replaced.generation, undo.generation_applied);
                 assert!(!matches!(replaced.state, NurseryState::Tombstone));
             }
+            assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+            #[cfg(debug_assertions)]
+            self.assert_bytes_consistent();
         } else {
-            let restore_generation = self.generation;
-            for item in undo.created {
-                let next_slot = match self.entries.get(&item.outpoint) {
-                    Some(slot) => match slot.state {
-                        NurseryState::Fresh(_) => None,
-                        NurseryState::Dirty(_) => Some(NurserySlot {
-                            state: NurseryState::Tombstone,
-                            generation: restore_generation,
-                        }),
-                        NurseryState::Tombstone => {
-                            panic!("disconnected created coin was already tombstoned")
-                        }
-                    },
-                    None => Some(NurserySlot {
+            self.disconnect_post_flush(
+                undo.created.into_iter().map(|item| item.outpoint),
+                undo.spent
+                    .into_iter()
+                    .map(|item| (item.outpoint, item.previous_coin)),
+                undo.overwritten
+                    .into_iter()
+                    .map(|item| (item.outpoint, item.previous_coin)),
+            );
+        }
+    }
+
+    fn disconnect_post_flush(
+        &mut self,
+        created: impl IntoIterator<Item = crate::transaction::NonNullOutPoint>,
+        spent: impl IntoIterator<Item = (crate::transaction::NonNullOutPoint, ForestCoin)>,
+        overwritten: impl IntoIterator<Item = (crate::transaction::NonNullOutPoint, ForestCoin)>,
+    ) {
+        let restore_generation = self.generation;
+        for outpoint in created {
+            let next_slot = match self.entries.get(&outpoint) {
+                Some(slot) => match slot.state {
+                    NurseryState::Fresh(_) => None,
+                    NurseryState::Dirty(_) => Some(NurserySlot {
                         state: NurseryState::Tombstone,
                         generation: restore_generation,
                     }),
-                };
-                let replaced = self.set_slot(item.outpoint, next_slot);
-                if let Some(slot) = replaced {
-                    assert!(!matches!(slot.state, NurseryState::Tombstone));
-                }
-            }
-            for item in undo.spent {
-                let replaced = self.set_slot(
-                    item.outpoint,
-                    Some(NurserySlot {
-                        state: NurseryState::Dirty(item.previous_coin),
-                        generation: restore_generation,
-                    }),
-                );
-                if let Some(slot) = replaced {
-                    assert!(matches!(slot.state, NurseryState::Tombstone));
-                }
-            }
-            for item in undo.overwritten {
-                let replaced = self.set_slot(
-                    item.outpoint,
-                    Some(NurserySlot {
-                        state: NurseryState::Dirty(item.previous_coin),
-                        generation: restore_generation,
-                    }),
-                );
-                if let Some(slot) = replaced {
-                    assert!(!matches!(slot.state, NurseryState::Tombstone));
-                }
+                    NurseryState::Tombstone => {
+                        panic!("disconnected created coin was already tombstoned")
+                    }
+                },
+                None => Some(NurserySlot {
+                    state: NurseryState::Tombstone,
+                    generation: restore_generation,
+                }),
+            };
+            let replaced = self.set_slot(outpoint, next_slot);
+            if let Some(slot) = replaced {
+                assert!(!matches!(slot.state, NurseryState::Tombstone));
             }
         }
-
+        for (outpoint, previous_coin) in spent {
+            let replaced = self.set_slot(
+                outpoint,
+                Some(NurserySlot {
+                    state: NurseryState::Dirty(previous_coin),
+                    generation: restore_generation,
+                }),
+            );
+            if let Some(slot) = replaced {
+                assert!(matches!(slot.state, NurseryState::Tombstone));
+            }
+        }
+        for (outpoint, previous_coin) in overwritten {
+            let replaced = self.set_slot(
+                outpoint,
+                Some(NurserySlot {
+                    state: NurseryState::Dirty(previous_coin),
+                    generation: restore_generation,
+                }),
+            );
+            if let Some(slot) = replaced {
+                assert!(!matches!(slot.state, NurseryState::Tombstone));
+            }
+        }
         assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
         #[cfg(debug_assertions)]
         self.assert_bytes_consistent();
@@ -1260,53 +1279,11 @@ impl Nursery {
         for (outpoint, _) in overwritten {
             assert!(seen.insert(*outpoint));
         }
-        let restore_generation = self.generation;
-        for &outpoint in created {
-            let next_slot = match self.entries.get(&outpoint) {
-                Some(slot) => match slot.state {
-                    NurseryState::Fresh(_) => None,
-                    NurseryState::Dirty(_) => Some(NurserySlot {
-                        state: NurseryState::Tombstone,
-                        generation: restore_generation,
-                    }),
-                    NurseryState::Tombstone => {
-                        panic!("disconnect_undo_delta created outpoint was tombstoned")
-                    }
-                },
-                None => Some(NurserySlot {
-                    state: NurseryState::Tombstone,
-                    generation: restore_generation,
-                }),
-            };
-            let _ = self.set_slot(outpoint, next_slot);
-        }
-        for (outpoint, previous_coin) in spent {
-            let replaced = self.set_slot(
-                *outpoint,
-                Some(NurserySlot {
-                    state: NurseryState::Dirty(previous_coin.clone()),
-                    generation: restore_generation,
-                }),
-            );
-            if let Some(slot) = replaced {
-                assert!(matches!(slot.state, NurseryState::Tombstone));
-            }
-        }
-        for (outpoint, previous_coin) in overwritten {
-            let replaced = self.set_slot(
-                *outpoint,
-                Some(NurserySlot {
-                    state: NurseryState::Dirty(previous_coin.clone()),
-                    generation: restore_generation,
-                }),
-            );
-            if let Some(slot) = replaced {
-                assert!(!matches!(slot.state, NurseryState::Tombstone));
-            }
-        }
-        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
-        #[cfg(debug_assertions)]
-        self.assert_bytes_consistent();
+        self.disconnect_post_flush(
+            created.iter().copied(),
+            spent.iter().cloned(),
+            overwritten.iter().cloned(),
+        );
     }
 
     fn plan_flush_all(&self, flush_bytes_max: usize, entries_max: u32) -> Vec<Vec<TableEntry>> {
@@ -9043,6 +9020,197 @@ mod tests {
         let mut nursery = super::Nursery::new(1_000);
         nursery.bytes_used = 1;
         nursery.assert_bytes_consistent();
+    }
+
+    #[test]
+    fn nursery_disconnect_undo_delta_restores_created_spent_and_overwritten_slots() {
+        let op_fresh = make_outpoint(110, 0);
+        let op_dirty = make_outpoint(111, 0);
+        let op_absent_created = make_outpoint(112, 0);
+        let op_spent_tombstone = make_outpoint(113, 0);
+        let op_spent_absent = make_outpoint(114, 0);
+        let op_overwritten_live = make_outpoint(115, 0);
+        let op_overwritten_absent = make_outpoint(116, 0);
+
+        let coin_fresh = make_coin(100, vec![0x51], 3, false, 110);
+        let coin_dirty_v1 = make_coin(200, vec![0x52], 1, true, 111);
+        let coin_dirty_v2 = make_coin(250, vec![0x52, 0x52], 3, true, 112);
+        let coin_absent_created = make_coin(300, vec![0x53], 2, false, 113);
+        let coin_spent_tombstone = make_coin(400, vec![0x54], 1, false, 114);
+        let coin_spent_absent = make_coin(500, vec![0x55], 1, false, 115);
+        let coin_overwritten_live_prev = make_coin(600, vec![0x56], 1, true, 116);
+        let coin_overwritten_live_next = make_coin(650, vec![0x56, 0x56], 3, true, 117);
+        let coin_overwritten_absent_prev = make_coin(700, vec![0x57], 1, true, 118);
+        let coin_overwritten_absent_next = make_coin(750, vec![0x57, 0x57], 2, true, 119);
+
+        let mut nursery = super::Nursery::new(10_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![
+                (op_dirty, coin_dirty_v1.clone()),
+                (op_spent_tombstone, coin_spent_tombstone.clone()),
+                (op_spent_absent, coin_spent_absent.clone()),
+                (op_overwritten_live, coin_overwritten_live_prev.clone()),
+                (op_overwritten_absent, coin_overwritten_absent_prev.clone()),
+            ],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op_absent_created, coin_absent_created)],
+            spent: vec![(op_spent_absent, coin_spent_absent.clone())],
+            overwritten: vec![super::OverwrittenCoin {
+                outpoint: op_overwritten_absent,
+                previous: coin_overwritten_absent_prev.clone(),
+                replacement: coin_overwritten_absent_next,
+            }],
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op_fresh, coin_fresh)],
+            spent: vec![(op_spent_tombstone, coin_spent_tombstone.clone())],
+            overwritten: vec![
+                super::OverwrittenCoin {
+                    outpoint: op_dirty,
+                    previous: coin_dirty_v1,
+                    replacement: coin_dirty_v2,
+                },
+                super::OverwrittenCoin {
+                    outpoint: op_overwritten_live,
+                    previous: coin_overwritten_live_prev.clone(),
+                    replacement: coin_overwritten_live_next,
+                },
+            ],
+        });
+        let generation_before = nursery.generation();
+
+        nursery.disconnect_undo_delta(
+            &[op_fresh, op_dirty, op_absent_created],
+            &[
+                (op_spent_tombstone, coin_spent_tombstone.clone()),
+                (op_spent_absent, coin_spent_absent.clone()),
+            ],
+            &[
+                (op_overwritten_live, coin_overwritten_live_prev.clone()),
+                (op_overwritten_absent, coin_overwritten_absent_prev.clone()),
+            ],
+        );
+
+        assert_eq!(nursery.generation(), generation_before);
+        assert_eq!(nursery.get(op_fresh), super::NurseryLookup::Miss);
+        assert_eq!(nursery.get(op_dirty), super::NurseryLookup::Spent);
+        assert_eq!(nursery.get(op_absent_created), super::NurseryLookup::Spent);
+        assert_eq!(
+            nursery.get(op_spent_tombstone),
+            super::NurseryLookup::Coin(&coin_spent_tombstone)
+        );
+        assert_eq!(
+            nursery.get(op_spent_absent),
+            super::NurseryLookup::Coin(&coin_spent_absent)
+        );
+        assert_eq!(
+            nursery.get(op_overwritten_live),
+            super::NurseryLookup::Coin(&coin_overwritten_live_prev)
+        );
+        assert_eq!(
+            nursery.get(op_overwritten_absent),
+            super::NurseryLookup::Coin(&coin_overwritten_absent_prev)
+        );
+        assert_eq!(nursery.len(), 6);
+        nursery.assert_bytes_consistent();
+
+        let mut fresh_only = super::Nursery::new(10_000);
+        let _ = fresh_only.apply_block(super::BlockChanges {
+            created: vec![(op_fresh, make_coin(10, vec![0x51], 1, false, 120))],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        fresh_only.disconnect_undo_delta(&[op_fresh], &[], &[]);
+        assert!(fresh_only.is_empty());
+        assert_eq!(fresh_only.bytes_used(), 0);
+        fresh_only.assert_bytes_consistent();
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_duplicate_created_outpoint() {
+        let op = make_outpoint(120, 0);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[op, op], &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(*outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_created_and_spent_overlap() {
+        let op = make_outpoint(121, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 121);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[op], &[(op, coin)], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "seen.insert(*outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_spent_and_overwritten_overlap() {
+        let op = make_outpoint(122, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 122);
+        let mut nursery = super::Nursery::new(1_000);
+        nursery.disconnect_undo_delta(&[], &[(op, coin.clone())], &[(op, coin)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "disconnected created coin was already tombstoned")]
+    fn nursery_disconnect_undo_delta_panics_on_tombstoned_created_outpoint() {
+        let op = make_outpoint(123, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 123);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(op, coin)],
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[op], &[], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed: matches!(slot.state, NurseryState::Tombstone)")]
+    fn nursery_disconnect_undo_delta_panics_on_live_spent_outpoint() {
+        let op = make_outpoint(124, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 124);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[], &[(op, coin)], &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed: !matches!(slot.state, NurseryState::Tombstone)")]
+    fn nursery_disconnect_undo_delta_panics_on_tombstoned_overwritten_outpoint() {
+        let op = make_outpoint(125, 0);
+        let coin = make_coin(100, vec![0x51], 1, false, 125);
+        let mut nursery = super::Nursery::new(1_000);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: vec![(op, coin.clone())],
+            spent: Vec::new(),
+            overwritten: Vec::new(),
+        });
+        let _ = nursery.take_flush_batch(usize::MAX);
+        let _ = nursery.apply_block(super::BlockChanges {
+            created: Vec::new(),
+            spent: vec![(op, coin.clone())],
+            overwritten: Vec::new(),
+        });
+        nursery.disconnect_undo_delta(&[], &[], &[(op, coin)]);
     }
 
     #[test]
