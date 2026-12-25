@@ -1090,6 +1090,15 @@ enum PostSyncState {
 }
 
 #[derive(Debug)]
+enum PostSyncTick {
+    Outstanding {
+        sent: std::time::Instant,
+        get_headers: Option<crate::protocol::GetHeaders>,
+    },
+    Synced(crate::chain::Tip),
+}
+
+#[derive(Debug)]
 enum Answer<D> {
     Next(Option<D>),
     Skipped(D),
@@ -1943,46 +1952,13 @@ impl SyncingState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<SyncingLocalTick, PeerError> {
-        if matches!(self.sync, InitialSync::Due(_)) {
-            return Ok(SyncingLocalTick::NeedsChain(self));
+        match self.sync {
+            InitialSync::Due(_) => Ok(SyncingLocalTick::NeedsChain(self)),
+            InitialSync::Outstanding { sent, .. } => {
+                let (state, outbound, wake) = self.tick_outstanding(sent, None, now, nonce)?;
+                Ok(SyncingLocalTick::Done(state, outbound, wake))
+            }
         }
-        let SyncingState {
-            mut activity,
-            sync,
-            sync_timer,
-            work_min,
-            salt,
-            branch_tip,
-            best,
-        } = self;
-        let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
-        activity.ping = ping;
-        let (sync_timer, sync_wake) = sync_timer.tick(now)?;
-        let InitialSync::Outstanding { sent, .. } = sync else {
-            unreachable!("due initial sync requires chain locator");
-        };
-        assert!(sent <= now);
-        let timeout = sent + HEADERS_TIMEOUT;
-        if now >= timeout {
-            return Err(PeerError::HeadersTimeout);
-        }
-        let wake = timeout.min(ping_wake).min(sync_wake);
-        assert!(wake > now);
-        let outbound = SyncingOutbound {
-            ping: ping_nonce,
-            get_headers: None,
-            stall: ping_stall,
-        };
-        let state = SyncingState {
-            activity,
-            sync,
-            sync_timer,
-            work_min,
-            salt,
-            branch_tip,
-            best,
-        };
-        Ok(SyncingLocalTick::Done(state, outbound, wake))
     }
 
     pub(crate) fn tick(
@@ -1991,59 +1967,57 @@ impl SyncingState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<(SyncingState, SyncingOutbound, std::time::Instant), PeerError> {
-        match self.tick_local(now, nonce)? {
-            SyncingLocalTick::Done(state, outbound, wake) => Ok((state, outbound, wake)),
-            SyncingLocalTick::NeedsChain(state) => {
-                let SyncingState {
-                    mut activity,
-                    sync,
-                    sync_timer,
-                    work_min,
-                    salt,
-                    branch_tip,
-                    best,
-                } = state;
-                let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
-                activity.ping = ping;
-                let (sync_timer, sync_wake) = sync_timer.tick(now)?;
-                let InitialSync::Due(download) = sync else {
-                    unreachable!("local tick already handled outstanding initial sync");
-                };
+        match self.sync {
+            InitialSync::Due(download) => {
+                let tip = chain.tip();
                 let locator =
                     if matches!(download, InitialDownload::PostSync(PostSyncDownload::Chain))
-                        && is_behind(best, chain.tip())
+                        && is_behind(self.best, tip)
                     {
                         locator_below_tip(chain)
                     } else {
                         download.locator(chain)
                     };
                 let get_headers = crate::protocol::GetHeaders::new(locator);
-                let sync = InitialSync::Outstanding {
-                    download,
-                    sent: now,
-                    tip: chain.tip().hash(),
-                };
-                let headers_wake = now + HEADERS_TIMEOUT;
-                let wake = headers_wake.min(ping_wake).min(sync_wake);
-                assert!(!matches!(sync, InitialSync::Due(_)));
-                assert!(wake > now);
-                let outbound = SyncingOutbound {
-                    ping: ping_nonce,
-                    get_headers: Some(get_headers),
-                    stall: ping_stall,
-                };
                 let state = SyncingState {
-                    activity,
-                    sync,
-                    sync_timer,
-                    work_min,
-                    salt,
-                    branch_tip,
-                    best,
+                    sync: InitialSync::Outstanding {
+                        download,
+                        sent: now,
+                        tip: tip.hash(),
+                    },
+                    ..self
                 };
-                Ok((state, outbound, wake))
+                state.tick_outstanding(now, Some(get_headers), now, nonce)
             }
+            InitialSync::Outstanding { sent, .. } => self.tick_outstanding(sent, None, now, nonce),
         }
+    }
+
+    fn tick_outstanding(
+        mut self,
+        headers_sent: std::time::Instant,
+        get_headers: Option<crate::protocol::GetHeaders>,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Result<(SyncingState, SyncingOutbound, std::time::Instant), PeerError> {
+        assert!(!matches!(self.sync, InitialSync::Due(_)));
+        assert!(headers_sent <= now);
+        let (ping, ping_nonce, ping_wake, ping_stall) = self.activity.ping.tick(now, nonce)?;
+        self.activity.ping = ping;
+        let (sync_timer, sync_wake) = self.sync_timer.tick(now)?;
+        self.sync_timer = sync_timer;
+        let headers_wake = headers_sent + HEADERS_TIMEOUT;
+        if now >= headers_wake {
+            return Err(PeerError::HeadersTimeout);
+        }
+        let wake = headers_wake.min(ping_wake).min(sync_wake);
+        assert!(wake > now);
+        let outbound = SyncingOutbound {
+            ping: ping_nonce,
+            get_headers,
+            stall: ping_stall,
+        };
+        Ok((self, outbound, wake))
     }
 }
 
@@ -2362,179 +2336,139 @@ impl SyncedState {
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<SyncedLocalTick, PeerError> {
-        let synced = matches!(self.sync, PostSyncState::Synced);
-        if matches!(self.sync, PostSyncState::Due(_)) {
-            return Ok(SyncedLocalTick::NeedsChain(self));
-        }
-        let chain_tick = self.chain_sync.tick(now, tip, synced);
-        if matches!(chain_tick, Ok((_, true, _))) {
-            return Ok(SyncedLocalTick::NeedsChain(self));
-        }
-        let SyncedState {
-            mut activity,
-            sync,
-            send_headers,
-            work_min,
-            salt,
-            branch_tip,
-            chain_sync: _,
-        } = self;
-        let mut stalls = StallWarnings::default();
-        let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
-        activity.ping = ping;
-        if let Some(stall) = ping_stall {
-            stalls.push(stall);
-        }
-        let (chain_sync, ask, chain_sync_stall) = chain_tick?;
-        assert!(!ask);
-        if let Some(stall) = chain_sync_stall {
-            stalls.push(stall);
-        }
-        let (sync, send_headers, action, sync_wake) = match sync {
-            PostSyncState::Due(_) => unreachable!("due post-sync requires chain locator"),
-            PostSyncState::Outstanding { sent, .. } => {
-                assert!(sent <= now);
-                let headers_wake = sent + HEADERS_TIMEOUT;
-                if now >= headers_wake {
-                    return Err(PeerError::HeadersTimeout);
-                }
-                (sync, send_headers, SyncedAction::None, Some(headers_wake))
-            }
-            PostSyncState::Synced => {
-                assert!(tip.work() >= work_min);
-                let (send_headers, action) = send_headers.request(None)?;
-                (PostSyncState::Synced, send_headers, action, None)
-            }
+        let chain_tick = self.chain_sync.tick(now, tip, self.is_synced());
+        let ask = matches!(chain_tick, Ok((_, true, _)));
+        let sync_tick = match self.sync {
+            PostSyncState::Due(_) => return Ok(SyncedLocalTick::NeedsChain(self)),
+            PostSyncState::Synced if ask => return Ok(SyncedLocalTick::NeedsChain(self)),
+            PostSyncState::Outstanding { sent, .. } => PostSyncTick::Outstanding {
+                sent,
+                get_headers: None,
+            },
+            PostSyncState::Synced => PostSyncTick::Synced(tip),
         };
-        let wake = sync_wake.map_or(ping_wake, |sync_wake| sync_wake.min(ping_wake));
-        let wake = chain_sync
-            .wake(now)
-            .map_or(wake, |chain_sync_wake| chain_sync_wake.min(wake));
-        assert!(!matches!(sync, PostSyncState::Due(_)));
-        assert!(wake > now);
-        let outbound = SyncedOutbound {
-            ping: ping_nonce,
-            action,
-            stalls,
-        };
-        let state = SyncedState {
-            activity,
-            sync,
-            send_headers,
-            work_min,
-            salt,
-            branch_tip,
-            chain_sync,
-        };
+        let blocks = None::<(&crate::chain::ChainInner, &mut Blocks)>;
+        let (state, outbound, wake) =
+            self.tick_post_sync(chain_tick, sync_tick, blocks, now, nonce)?;
         Ok(SyncedLocalTick::Done(state, outbound, wake))
     }
 
     pub(crate) fn tick(
-        self,
+        mut self,
         chain: &impl crate::chain::ChainAccess,
-        mut blocks: Option<&mut Blocks>,
+        blocks: Option<&mut Blocks>,
         now: std::time::Instant,
         nonce: u64,
     ) -> Result<(SyncedState, SyncedOutbound, std::time::Instant), PeerError> {
-        let SyncedState {
-            mut activity,
-            sync,
-            send_headers,
-            work_min,
-            salt,
-            branch_tip,
-            chain_sync,
-        } = self;
+        let tip = chain.tip();
+        let chain_tick = self.chain_sync.tick(now, tip, self.is_synced());
+        let ask = matches!(chain_tick, Ok((_, true, _)));
+        let request = |download: PostSyncDownload, locator: Vec<bitcoin_hashes::sha256d::Hash>| {
+            let sync = PostSyncState::Outstanding {
+                download,
+                sent: now,
+                tip: tip.hash(),
+            };
+            let sync_tick = PostSyncTick::Outstanding {
+                sent: now,
+                get_headers: Some(crate::protocol::GetHeaders::new(locator)),
+            };
+            (sync, sync_tick)
+        };
+        let (sync, sync_tick) = match self.sync {
+            PostSyncState::Due(download) => {
+                let locator = download.locator(chain);
+                request(download, locator)
+            }
+            PostSyncState::Synced if ask => {
+                request(PostSyncDownload::Chain, locator_below_tip(chain))
+            }
+            PostSyncState::Outstanding { sent, .. } => (
+                self.sync,
+                PostSyncTick::Outstanding {
+                    sent,
+                    get_headers: None,
+                },
+            ),
+            PostSyncState::Synced => (PostSyncState::Synced, PostSyncTick::Synced(tip)),
+        };
+        self.sync = sync;
+        let blocks = blocks.map(|blocks| (chain, blocks));
+        self.tick_post_sync(chain_tick, sync_tick, blocks, now, nonce)
+    }
+
+    fn tick_post_sync(
+        mut self,
+        chain_tick: Result<(ChainSync, bool, Option<StallWarning>), PeerError>,
+        sync_tick: PostSyncTick,
+        mut blocks: Option<(&impl crate::chain::ChainAccess, &mut Blocks)>,
+        now: std::time::Instant,
+        nonce: u64,
+    ) -> Result<(SyncedState, SyncedOutbound, std::time::Instant), PeerError> {
+        assert!(!matches!(self.sync, PostSyncState::Due(_)));
+        assert_eq!(
+            self.is_synced(),
+            matches!(sync_tick, PostSyncTick::Synced(_))
+        );
         let mut stalls = StallWarnings::default();
-        let (ping, ping_nonce, ping_wake, ping_stall) = activity.ping.tick(now, nonce)?;
-        activity.ping = ping;
+        let (ping, ping_nonce, ping_wake, ping_stall) = self.activity.ping.tick(now, nonce)?;
+        self.activity.ping = ping;
         if let Some(stall) = ping_stall {
             stalls.push(stall);
         }
-        let synced = matches!(sync, PostSyncState::Synced);
-        let (chain_sync, ask, chain_sync_stall) = chain_sync.tick(now, chain.tip(), synced)?;
+        let (chain_sync, ask, chain_sync_stall) = chain_tick?;
+        if ask {
+            assert!(matches!(
+                sync_tick,
+                PostSyncTick::Outstanding {
+                    get_headers: Some(_),
+                    ..
+                }
+            ));
+        }
+        self.chain_sync = chain_sync;
         if let Some(stall) = chain_sync_stall {
             stalls.push(stall);
         }
-        let (sync, locator) = match sync {
-            PostSyncState::Synced if ask => (
-                PostSyncState::Due(PostSyncDownload::Chain),
-                Some(locator_below_tip(chain)),
-            ),
-            sync => (sync, None),
-        };
-        let (sync, send_headers, action, sync_wake, block_stall) = match sync {
-            PostSyncState::Due(download) => {
-                let locator = locator.unwrap_or_else(|| download.locator(chain));
-                let get_headers = crate::protocol::GetHeaders::new(locator);
-                let (blocks_wake, block_stall) = match blocks.as_deref_mut() {
-                    Some(blocks) => blocks.tick_waiting(now, chain)?,
-                    None => (None, None),
-                };
-                let headers_wake = now + HEADERS_TIMEOUT;
-                let wake =
-                    blocks_wake.map_or(headers_wake, |blocks_wake| blocks_wake.min(headers_wake));
-                (
-                    PostSyncState::Outstanding {
-                        download,
-                        sent: now,
-                        tip: chain.tip().hash(),
-                    },
-                    send_headers,
-                    SyncedAction::GetHeaders(get_headers),
-                    Some(wake),
-                    block_stall,
-                )
-            }
-            PostSyncState::Outstanding { sent, .. } => {
+        let (action, sync_wake, block_stall) = match sync_tick {
+            PostSyncTick::Outstanding { sent, get_headers } => {
                 assert!(sent <= now);
                 let headers_wake = sent + HEADERS_TIMEOUT;
                 if now >= headers_wake {
                     return Err(PeerError::HeadersTimeout);
                 }
-                let (blocks_wake, block_stall) = match blocks.as_deref_mut() {
-                    Some(blocks) => blocks.tick_waiting(now, chain)?,
+                let (blocks_wake, block_stall) = match &mut blocks {
+                    Some((chain, blocks)) => blocks.tick_waiting(now, *chain)?,
                     None => (None, None),
                 };
                 let wake =
                     blocks_wake.map_or(headers_wake, |blocks_wake| blocks_wake.min(headers_wake));
-                (
-                    sync,
-                    send_headers,
-                    SyncedAction::None,
-                    Some(wake),
-                    block_stall,
-                )
+                let action = get_headers.map_or(SyncedAction::None, SyncedAction::GetHeaders);
+                (action, Some(wake), block_stall)
             }
-            PostSyncState::Synced => {
-                assert!(chain.tip().work() >= work_min);
+            PostSyncTick::Synced(tip) => {
+                assert!(tip.work() >= self.work_min);
                 let (get_data, blocks_wake, block_stall) = match &mut blocks {
-                    Some(blocks) => blocks.tick_request(now, chain)?,
+                    Some((chain, blocks)) => blocks.tick_request(now, *chain)?,
                     None => (None, None, None),
                 };
-                let (send_headers, action) = send_headers.request(get_data)?;
-                (
-                    PostSyncState::Synced,
-                    send_headers,
-                    action,
-                    blocks_wake,
-                    block_stall,
-                )
+                let (send_headers, action) = self.send_headers.request(get_data)?;
+                self.send_headers = send_headers;
+                (action, blocks_wake, block_stall)
             }
         };
         if let Some(stall) = block_stall {
             stalls.push(stall);
         }
         let wake = sync_wake.map_or(ping_wake, |sync_wake| sync_wake.min(ping_wake));
-        let wake = chain_sync
+        let wake = self
+            .chain_sync
             .wake(now)
             .map_or(wake, |chain_sync_wake| chain_sync_wake.min(wake));
-        assert!(!matches!(sync, PostSyncState::Due(_)));
         #[cfg(any(test, fuzzing))]
         assert!(
             blocks
-                .as_deref()
-                .and_then(|blocks| blocks.window.as_ref())
+                .and_then(|(_, blocks)| blocks.window.as_ref())
                 .is_none_or(|window| !matches!(window.timer, BlockTimer::Reset))
         );
         assert!(wake > now);
@@ -2543,16 +2477,7 @@ impl SyncedState {
             action,
             stalls,
         };
-        let state = SyncedState {
-            activity,
-            sync,
-            send_headers,
-            work_min,
-            salt,
-            branch_tip,
-            chain_sync,
-        };
-        Ok((state, outbound, wake))
+        Ok((self, outbound, wake))
     }
 }
 
@@ -10602,6 +10527,128 @@ mod tests {
         else {
             panic!("synced locator-due tick should require chain");
         };
+    }
+
+    #[test]
+    fn synced_tick_local_chain_sync_ask_preserves_ping_state() {
+        let headers = crate::fixtures::headers_on_genesis(4);
+        let mut chain = regtest_with(&headers[..3]);
+        let start = std::time::Instant::now();
+        let (syncing, _) = ask_for_headers(syncing_on(&chain), &chain, start);
+        let synced = sync_with(syncing, &mut chain, &headers[..3], start);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers[3..]),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let tip = chain.tip();
+
+        let super::SyncedLocalTick::Done(synced, outbound, _) =
+            synced.tick_local(tip, start, 10).unwrap()
+        else {
+            panic!("initial behind tick should run locally");
+        };
+        assert_eq!(outbound.ping, None);
+
+        let ask_at = start + super::CHAIN_SYNC_TIMEOUT;
+        let super::SyncedLocalTick::NeedsChain(synced) =
+            synced.tick_local(tip, ask_at, 11).unwrap()
+        else {
+            panic!("chain sync ask should require chain");
+        };
+        let (_, outbound, _) = synced.tick(&chain, None, ask_at, 12).unwrap();
+        assert_eq!(outbound.ping, Some(12));
+        assert!(matches!(
+            outbound.action,
+            super::SyncedAction::GetHeaders(_)
+        ));
+    }
+
+    #[test]
+    fn synced_tick_ping_timeout_precedes_chain_sync_timeout() {
+        let headers = crate::fixtures::headers_on_genesis(4);
+        let start = std::time::Instant::now();
+        let ask_at = start + super::CHAIN_SYNC_TIMEOUT;
+        let both_expired = ask_at + super::PING_TIMEOUT;
+
+        let setup_behind_asked = || {
+            let mut chain = regtest_with(&headers[..3]);
+            let (syncing, _) = ask_for_headers(syncing_on(&chain), &chain, start);
+            let synced = sync_with(syncing, &mut chain, &headers[..3], start);
+            chain
+                .extend(
+                    crate::fixtures::headers_batch(&headers[3..]),
+                    crate::fixtures::CLOCK,
+                )
+                .unwrap();
+            let (synced, _, _) = synced.tick(&chain, None, start, 10).unwrap();
+            let (synced, outbound, _) = synced.tick(&chain, None, ask_at, 11).unwrap();
+            assert_eq!(outbound.ping, Some(11));
+            assert!(matches!(
+                outbound.action,
+                super::SyncedAction::GetHeaders(_)
+            ));
+            let empty = headers_message(&[]);
+            let mut blocks = super::Blocks::new();
+            let super::SyncedStateStep::Done(synced, super::SyncedReceived::Tip(_)) = synced
+                .receive_step_non_block(
+                    &mut chain,
+                    &mut blocks,
+                    &empty,
+                    crate::fixtures::CLOCK,
+                    ask_at,
+                )
+                .unwrap()
+            else {
+                panic!("empty headers should return peer to synced while chain_sync remains asked");
+            };
+            (chain, synced)
+        };
+
+        let (chain, synced_local) = setup_behind_asked();
+        assert_eq!(
+            synced_local
+                .tick_local(chain.tip(), both_expired, 12)
+                .unwrap_err(),
+            super::PeerError::PingTimeout
+        );
+
+        let (chain, synced_chain) = setup_behind_asked();
+        assert_eq!(
+            synced_chain
+                .tick(&chain, None, both_expired, 12)
+                .unwrap_err(),
+            super::PeerError::PingTimeout
+        );
+
+        let (chain, synced_ponged_local) = setup_behind_asked();
+        let super::LocalReceive::NoReply(synced_ponged_local) = synced_ponged_local
+            .receive_local_non_block(&pong(11), ask_at)
+            .unwrap()
+        else {
+            panic!("matching pong should clear ping locally");
+        };
+        assert_eq!(
+            synced_ponged_local
+                .tick_local(chain.tip(), both_expired, 12)
+                .unwrap_err(),
+            super::PeerError::ChainSyncTimeout
+        );
+
+        let (chain, synced_ponged_chain) = setup_behind_asked();
+        let super::LocalReceive::NoReply(synced_ponged_chain) = synced_ponged_chain
+            .receive_local_non_block(&pong(11), ask_at)
+            .unwrap()
+        else {
+            panic!("matching pong should clear ping locally");
+        };
+        assert_eq!(
+            synced_ponged_chain
+                .tick(&chain, None, both_expired, 12)
+                .unwrap_err(),
+            super::PeerError::ChainSyncTimeout
+        );
     }
 
     fn regtest_with(headers: &[crate::block::BlockHeader]) -> crate::chain::Chain {
