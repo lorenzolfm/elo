@@ -1375,6 +1375,10 @@ mod support {
 
     pub(super) const EXHAUSTIVE_TX_MAX: usize = 8;
 
+    const FEE_CHANGES_COUNT_MAX: u64 = 3;
+
+    const OPERATIONS_COUNT_MAX: usize = 128;
+
     const OPTIMAL_COSTS: [u64; 65] = [
         0, 0, 545, 928, 1633, 2647, 4065, 5598, 8258, 9505, 11471, 14137, 19553, 20460, 26191,
         28397, 32599, 41631, 47419, 56329, 57767, 72196, 63652, 95366, 96537, 115653, 125407,
@@ -1856,6 +1860,424 @@ mod support {
             );
             assert_eq!(shuffled, before);
         }
+
+        match flags >> 3 & 7 {
+            1 => selected_check(&depgraph, &optimal.linearization, rng_seed, &mut input),
+            2 => appended_check(&depgraph, &optimal_chunking, rng_seed),
+            3 => changed_fees_check(
+                &mut depgraph,
+                optimal.linearization,
+                max_cost,
+                rng_seed,
+                &mut input,
+            ),
+            4 => moved_leaf_check(&mut depgraph, &read, &mut input),
+            5 => tree_check(&depgraph, rng_seed, &mut input),
+            6 => operations_check(&mut input),
+            _ => {}
+        }
+    }
+
+    fn linearize_whole(
+        depgraph: &DepGraph,
+        rng_seed: u64,
+        order: impl Fn(usize, usize) -> std::cmp::Ordering,
+    ) -> Vec<usize> {
+        let max_cost = max_optimal_cost(depgraph.tx_count()) + 1;
+        let result = super::linearize(depgraph, max_cost, rng_seed, order, &[]);
+        assert!(result.optimal);
+        assert!(depgraph.is_topological(&result.linearization));
+        result.linearization
+    }
+
+    fn assert_selected(depgraph: &DepGraph, selected: &DepGraph, order: &[usize]) {
+        assert_eq!(selected.positions(), TxSet::fill(order.len()));
+        for (position, &index) in order.iter().enumerate() {
+            assert_eq!(selected.fee_rate(position), depgraph.fee_rate(index));
+            for (other_position, &other) in order.iter().enumerate() {
+                assert_eq!(
+                    selected.ancestors(position).contains(other_position),
+                    depgraph.ancestors(index).contains(other)
+                );
+                assert_eq!(
+                    selected.descendants(position).contains(other_position),
+                    depgraph.descendants(index).contains(other)
+                );
+            }
+        }
+    }
+
+    fn selected_check(depgraph: &DepGraph, optimal: &[usize], rng_seed: u64, input: &mut &[u8]) {
+        let order = read_linearization(depgraph, input, false);
+        let selected = depgraph.select(&order);
+        assert_selected(depgraph, &selected, &order);
+        let linearization = linearize_whole(&selected, rng_seed.rotate_left(7), |a, b| {
+            order[a].cmp(&order[b])
+        });
+        let mapped: Vec<usize> = linearization.iter().map(|&at| order[at]).collect();
+        assert_eq!(mapped, optimal);
+
+        let ascending: Vec<usize> = depgraph.positions().into_iter().collect();
+        let mut positions: Vec<usize> = (0..order.len()).collect();
+        positions.sort_unstable_by_key(|&position| order[position]);
+        assert_eq!(selected.select(&positions), depgraph.select(&ascending));
+    }
+
+    fn appended_check(depgraph: &DepGraph, optimal_chunking: &[FeeFrac], rng_seed: u64) {
+        let mut joined = DepGraph::new();
+        let mut members: Vec<usize> = Vec::new();
+        let mut chunking: Vec<FeeFrac> = Vec::new();
+        let mut todo = depgraph.positions();
+        while !todo.is_empty() {
+            let component = depgraph.connected_component(todo);
+            assert!(!component.is_empty() && component.is_subset_of(todo));
+            todo -= component;
+            let indexes: Vec<usize> = component.into_iter().collect();
+            let part = depgraph.select(&indexes);
+            assert_eq!(part.connected_component(part.positions()), part.positions());
+            let linearization = linearize_whole(&part, rng_seed, index_order);
+            let part_chunking = super::chunk_linearization(&part, &linearization);
+            assert_compare(&part_chunking, optimal_chunking);
+            chunking.extend(part_chunking);
+            assert_eq!(joined.append(&part), Ok(()));
+            members.extend(indexes);
+        }
+        assert_selected(depgraph, &joined, &members);
+        let mut whole_chunking = optimal_chunking.to_vec();
+        for chunks in [&mut chunking, &mut whole_chunking] {
+            chunks.sort_by(|a, b| b.chunk_cmp(*a));
+        }
+        assert_eq!(chunking, whole_chunking);
+
+        let once = joined.clone();
+        let result = joined.append(&once);
+        if members.len() * 2 <= super::CLUSTER_COUNT_MAX {
+            assert_eq!(result, Ok(()));
+            members.extend_from_within(..);
+            assert_eq!(joined.positions(), TxSet::fill(members.len()));
+            let count = once.tx_count();
+            for start in [0, count] {
+                let positions: Vec<usize> = (start..start + count).collect();
+                assert_eq!(joined.select(&positions), once);
+                for (index, &position) in positions.iter().enumerate() {
+                    assert_eq!(
+                        joined.ancestors(position).count(),
+                        once.ancestors(index).count()
+                    );
+                    assert_eq!(
+                        joined.descendants(position).count(),
+                        once.descendants(index).count()
+                    );
+                }
+            }
+        } else {
+            assert_eq!(result, Err(super::Error::Full));
+            assert_eq!(joined, once);
+        }
+
+        let mut single = DepGraph::new();
+        assert_eq!(single.add_transaction(FeeFrac::new(1, 1)), Ok(0));
+        for position in joined.tx_count()..super::CLUSTER_COUNT_MAX {
+            assert_eq!(joined.append(&single), Ok(()));
+            assert_eq!(joined.ancestors(position), TxSet::singleton(position));
+        }
+        assert_eq!(joined.positions(), TxSet::fill(super::CLUSTER_COUNT_MAX));
+        assert_eq!(joined.append(&single), Err(super::Error::Full));
+    }
+
+    fn read_fee(input: &mut &[u8]) -> i64 {
+        let coded = unsigned_to_signed(read_varint(input).unwrap_or(0) & FEE_MASK);
+        coded.clamp(-super::FEE_MAX - 1, super::FEE_MAX + 1)
+    }
+
+    fn changed_fees_check(
+        depgraph: &mut DepGraph,
+        mut linearization: Vec<usize>,
+        max_cost: u64,
+        rng_seed: u64,
+        input: &mut &[u8],
+    ) {
+        for round in 0..FEE_CHANGES_COUNT_MAX {
+            let index = usize::from(read_u8(input).unwrap_or(0)) % (super::CLUSTER_COUNT_MAX + 1);
+            let fee = read_fee(input);
+            let before = depgraph.clone();
+            let result = depgraph.set_fee(index, fee);
+            if fee.abs() > super::FEE_MAX {
+                assert_eq!(result, Err(super::Error::FeeOutOfRange));
+                assert_eq!(*depgraph, before);
+                continue;
+            }
+            if !depgraph.positions().contains(index) {
+                assert_eq!(result, Err(super::Error::UnknownPosition));
+                assert_eq!(*depgraph, before);
+                continue;
+            }
+            assert_eq!(result, Ok(()));
+            assert_eq!(depgraph.fee_rate(index).fee, fee);
+            assert_eq!(depgraph.fee_rate(index).size, before.fee_rate(index).size);
+            assert_eq!(depgraph.set_fee(index, before.fee_rate(index).fee), Ok(()));
+            assert_eq!(*depgraph, before);
+            assert_eq!(depgraph.set_fee(index, fee), Ok(()));
+
+            let seed = rng_seed.wrapping_add(round);
+            let result = super::linearize(depgraph, max_cost, seed, index_order, &linearization);
+            assert!(depgraph.is_topological(&result.linearization));
+            let optimal = linearize_whole(depgraph, seed.reverse_bits(), index_order);
+            if result.optimal {
+                assert_eq!(result.linearization, optimal);
+            }
+            let [old, new, best] = [&linearization, &result.linearization, &optimal]
+                .map(|order| super::chunk_linearization(depgraph, order));
+            assert!(assert_compare(&new, &old).is_some_and(std::cmp::Ordering::is_ge));
+            assert!(assert_compare(&best, &new).is_some_and(std::cmp::Ordering::is_ge));
+            linearization = result.linearization;
+        }
+    }
+
+    fn moved_leaf_check(depgraph: &mut DepGraph, linearization: &[usize], input: &mut &[u8]) {
+        let leaves: Vec<usize> = linearization
+            .iter()
+            .copied()
+            .filter(|&index| depgraph.descendants(index) == TxSet::singleton(index))
+            .collect();
+        let pick = usize::from(read_u8(input).unwrap_or(0));
+        let Some(&leaf) = leaves.get(pick % leaves.len().max(1)) else {
+            assert!(linearization.is_empty());
+            return;
+        };
+        let old_chunking = super::chunk_linearization(depgraph, linearization);
+        let mut moved: Vec<usize> = linearization
+            .iter()
+            .copied()
+            .filter(|&index| index != leaf)
+            .collect();
+        moved.push(leaf);
+        let fee = depgraph.fee_rate(leaf).fee + read_fee(input).abs();
+        assert_eq!(depgraph.set_fee(leaf, fee.min(super::FEE_MAX)), Ok(()));
+        assert_eq!(super::post_linearize(depgraph, &mut moved), Ok(()));
+        assert!(depgraph.is_topological(&moved));
+        let moved_chunking = super::chunk_linearization(depgraph, &moved);
+        assert!(
+            assert_compare(&moved_chunking, &old_chunking).is_some_and(std::cmp::Ordering::is_ge)
+        );
+    }
+
+    fn tree_check(depgraph: &DepGraph, rng_seed: u64, input: &mut &[u8]) {
+        let is_reversed = read_u8(input).unwrap_or(0) & 1 == 1;
+        let positions: Vec<usize> = depgraph.positions().into_iter().collect();
+        let compact = depgraph.select(&positions);
+        let mut tree = DepGraph::new();
+        for index in compact.positions() {
+            assert_eq!(tree.add_transaction(compact.fee_rate(index)), Ok(index));
+        }
+        let mut has_child = TxSet::EMPTY;
+        for child in compact.positions() {
+            for parent in compact.reduced_parents(child) {
+                let is_kept = if is_reversed {
+                    !has_child.contains(parent)
+                } else {
+                    tree.ancestors(child) == TxSet::singleton(child)
+                };
+                if is_kept {
+                    has_child.insert(parent);
+                    let result = tree.add_dependencies(TxSet::singleton(parent), child);
+                    assert_eq!(result, Ok(()));
+                }
+            }
+        }
+        let mut linearization = read_linearization(&tree, input, true);
+        assert_eq!(super::post_linearize(&tree, &mut linearization), Ok(()));
+        let post_chunking = super::chunk_linearization(&tree, &linearization);
+        let optimal = linearize_whole(&tree, rng_seed, index_order);
+        let optimal_chunking = super::chunk_linearization(&tree, &optimal);
+        assert_eq!(
+            assert_compare(&post_chunking, &optimal_chunking),
+            Some(std::cmp::Ordering::Equal)
+        );
+    }
+
+    #[derive(Default)]
+    struct Model {
+        parents: Vec<Vec<usize>>,
+        nodes: std::collections::BTreeMap<usize, (usize, FeeFrac)>,
+    }
+
+    impl Model {
+        fn positions(&self) -> TxSet {
+            let mut positions = TxSet::EMPTY;
+            for &position in self.nodes.keys() {
+                positions.insert(position);
+            }
+            positions
+        }
+
+        fn ancestors(&self, position: usize) -> TxSet {
+            let Some(&(start, _)) = self.nodes.get(&position) else {
+                return TxSet::EMPTY;
+            };
+            let mut is_seen = vec![false; self.parents.len()];
+            let mut todo = vec![start];
+            while let Some(node) = todo.pop() {
+                if !is_seen[node] {
+                    is_seen[node] = true;
+                    todo.extend(&self.parents[node]);
+                }
+            }
+            let mut ancestors = TxSet::EMPTY;
+            for (&position, &(node, _)) in &self.nodes {
+                if is_seen[node] {
+                    ancestors.insert(position);
+                }
+            }
+            ancestors
+        }
+
+        fn add_transaction(&mut self, feerate: FeeFrac) -> Result<usize, super::Error> {
+            if feerate.size < 1 || feerate.size > super::SIZE_MAX {
+                return Err(super::Error::SizeOutOfRange);
+            }
+            if feerate.fee.abs() > super::FEE_MAX {
+                return Err(super::Error::FeeOutOfRange);
+            }
+            let position = (0..super::CLUSTER_COUNT_MAX)
+                .find(|position| !self.nodes.contains_key(position))
+                .ok_or(super::Error::Full)?;
+            self.nodes.insert(position, (self.parents.len(), feerate));
+            self.parents.push(Vec::new());
+            Ok(position)
+        }
+
+        fn add_dependencies(&mut self, parents: TxSet, child: usize) -> Result<(), super::Error> {
+            let positions = self.positions();
+            let Some(&(child_node, _)) = self.nodes.get(&child) else {
+                return Err(super::Error::UnknownPosition);
+            };
+            if !(parents - positions).is_empty() {
+                return Err(super::Error::UnknownPosition);
+            }
+            if parents
+                .into_iter()
+                .any(|parent| self.ancestors(parent).contains(child))
+            {
+                return Err(super::Error::Cycle);
+            }
+            for parent in parents {
+                let (parent_node, _) = self.nodes[&parent];
+                self.parents[child_node].push(parent_node);
+            }
+            Ok(())
+        }
+
+        fn set_fee(&mut self, position: usize, fee: i64) -> Result<(), super::Error> {
+            if fee.abs() > super::FEE_MAX {
+                return Err(super::Error::FeeOutOfRange);
+            }
+            let (_, feerate) = self
+                .nodes
+                .get_mut(&position)
+                .ok_or(super::Error::UnknownPosition)?;
+            feerate.fee = fee;
+            Ok(())
+        }
+
+        fn check(&self, depgraph: &DepGraph) {
+            let positions = self.positions();
+            assert_eq!(depgraph.positions(), positions);
+            assert_eq!(depgraph.tx_count(), self.nodes.len());
+            let ancestors: Vec<TxSet> = (0..super::CLUSTER_COUNT_MAX)
+                .map(|position| self.ancestors(position))
+                .collect();
+            let mut sum = FeeFrac::EMPTY;
+            for (&position, &(_, feerate)) in &self.nodes {
+                sum += feerate;
+                assert_eq!(depgraph.fee_rate(position), feerate);
+                assert_eq!(depgraph.ancestors(position), ancestors[position]);
+                assert_eq!(
+                    depgraph.descendants(position),
+                    descendants_of(&ancestors, position)
+                );
+                let above = ancestors[position] - TxSet::singleton(position);
+                let mut reduced = TxSet::EMPTY;
+                for parent in above {
+                    let below = descendants_of(&ancestors, parent) - TxSet::singleton(parent);
+                    if !below.overlaps(above) {
+                        reduced.insert(parent);
+                    }
+                }
+                assert_eq!(depgraph.reduced_parents(position), reduced);
+            }
+            assert_eq!(depgraph.set_fee_rate(positions), sum);
+            let mut order: Vec<usize> = positions.into_iter().collect();
+            order.sort_by_key(|&position| ancestors[position].count());
+            assert!(depgraph.is_topological(&order));
+            order.reverse();
+            let has_dependency = positions
+                .into_iter()
+                .any(|position| ancestors[position].count() > 1);
+            assert_eq!(depgraph.is_topological(&order), !has_dependency);
+        }
+    }
+
+    fn descendants_of(ancestors: &[TxSet], position: usize) -> TxSet {
+        let mut descendants = TxSet::EMPTY;
+        for (other, set) in ancestors.iter().enumerate() {
+            if set.contains(position) {
+                descendants.insert(other);
+            }
+        }
+        descendants
+    }
+
+    fn operations_check(input: &mut &[u8]) {
+        let mut depgraph = DepGraph::new();
+        let mut model = Model::default();
+        for _ in 0..OPERATIONS_COUNT_MAX {
+            let Some(operation) = read_u8(input) else {
+                break;
+            };
+            let position =
+                usize::from(read_u8(input).unwrap_or(0)) % (super::CLUSTER_COUNT_MAX + 1);
+            match operation % 8 {
+                0..=3 => {
+                    let sizes_count = u64::from(super::SIZE_MAX.unsigned_abs()) + 2;
+                    let size = read_varint(input).unwrap_or(1) % sizes_count;
+                    let size = i32::try_from(size).unwrap_or(0);
+                    let feerate = FeeFrac::new(read_fee(input), size);
+                    assert_eq!(
+                        depgraph.add_transaction(feerate),
+                        model.add_transaction(feerate)
+                    );
+                }
+                4 | 5 => {
+                    let mut parents = TxSet(read_u64(input).unwrap_or(0));
+                    if operation & 0x80 == 0 {
+                        parents = parents & model.positions();
+                    }
+                    let before = depgraph.clone();
+                    let result = depgraph.add_dependencies(parents, position);
+                    assert_eq!(result, model.add_dependencies(parents, position));
+                    if result.is_err() {
+                        assert_eq!(depgraph, before);
+                    }
+                }
+                6 => {
+                    model.check(&depgraph);
+                    let removed = TxSet(read_u64(input).unwrap_or(0));
+                    depgraph.remove_transactions(removed);
+                    for position in removed {
+                        model.nodes.remove(&position);
+                    }
+                }
+                _ => {
+                    let fee = read_fee(input);
+                    assert_eq!(
+                        depgraph.set_fee(position, fee),
+                        model.set_fee(position, fee)
+                    );
+                }
+            }
+        }
+        model.check(&depgraph);
     }
 }
 
@@ -2490,7 +2912,7 @@ mod tests {
             support::cluster_linearize(&std::fs::read(entry.unwrap().path()).unwrap());
             seeds += 1;
         }
-        assert!(seeds >= 8, "{seeds}");
+        assert!(seeds >= 24, "{seeds}");
     }
 
     #[test]

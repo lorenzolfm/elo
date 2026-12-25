@@ -924,7 +924,7 @@ impl KeyPair {
         Self { secret_key, pubkey }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_parts(
         secret_key: secp256k1::SecretKey,
         pubkey: [u8; ELLSWIFT_PUBKEY_LEN],
