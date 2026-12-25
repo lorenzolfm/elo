@@ -4451,14 +4451,11 @@ fn encode_superblock_grid_checkpoint(
     let free_set_count =
         u32::try_from(grid.free_set_pointers.len()).expect("free set pointers fit in u32");
     out[56..60].copy_from_slice(&free_set_count.to_le_bytes());
-    let (header, pointer_bytes) = out.split_at_mut(SUPERBLOCK_GRID_HEADER_SIZE);
-    crate::grid::encode_checkpoint_pointers(
-        grid.block_count_max,
-        grid.user_root,
-        &grid.free_set_pointers,
-        &mut header[16..56],
-        pointer_bytes,
-    );
+    let (header, free_set_out) = out.split_at_mut(SUPERBLOCK_GRID_HEADER_SIZE);
+    let user_root_out = header[16..56]
+        .as_mut_array()
+        .expect("the user root field holds one block pointer");
+    grid.encode_pointers(user_root_out, free_set_out);
 }
 
 fn encode_superblock_utxo(meta: &mut Sector, utxo: &UtxoCheckpoint) {
@@ -4723,7 +4720,6 @@ fn decode_superblock_grid_checkpoint(
     bytes: &[u8],
     block_count_max_limit: u64,
     max_pointers: usize,
-    require_user_root: bool,
 ) -> Option<Option<crate::grid::GridCheckpoint>> {
     assert_eq!(
         bytes.len(),
@@ -4740,18 +4736,14 @@ fn decode_superblock_grid_checkpoint(
         }
         return Some(None);
     }
-    let allocated_count = u64::from_le_bytes(read_array(&bytes[8..16]));
-    let free_set_count = u32::from_le_bytes(read_array(&bytes[56..60])) as usize;
-    crate::grid::decode_checkpoint(
+    let raw = crate::grid::RawGridCheckpoint {
         block_count_max,
-        block_count_max_limit,
-        allocated_count,
-        free_set_count,
-        &bytes[16..56],
-        &bytes[SUPERBLOCK_GRID_HEADER_SIZE..],
-        require_user_root,
-    )
-    .map(Some)
+        allocated_count: u64::from_le_bytes(read_array(&bytes[8..16])),
+        free_set_count: u32::from_le_bytes(read_array(&bytes[56..60])),
+        user_root: read_array(&bytes[16..56]),
+        free_set_pointers: &bytes[SUPERBLOCK_GRID_HEADER_SIZE..],
+    };
+    crate::grid::GridCheckpoint::decode(raw, block_count_max_limit).map(Some)
 }
 
 fn decode_superblock(
@@ -4896,7 +4888,6 @@ fn decode_superblock_inner(
         &meta.0[SUPERBLOCK_UTXO_OFFSET + 8..SUPERBLOCK_TXPOS_OFFSET],
         crate::grid::GRID_BLOCKS_MAX,
         crate::grid::FREE_SET_POINTERS_MAX,
-        false,
     ) else {
         return DecodedSuperblock::Corrupt;
     };
@@ -5338,10 +5329,12 @@ fn decode_superblock_inner(
                 &meta.0[SUPERBLOCK_TXID_OFFSET + 128..SUPERBLOCK_USED_SIZE],
                 TXID_GRID_SUPERBLOCK_BLOCKS_MAX,
                 crate::txindex::TXID_GRID_FREE_SET_POINTERS_MAX,
-                true,
             ) else {
                 return DecodedSuperblock::Corrupt;
             };
+            if grid.user_root.is_none() {
+                return DecodedSuperblock::Corrupt;
+            }
             if let Some(last) = txid_meta_tail.last()
                 && (last.block_hash != txid_tip_block_hash || last.end_tx_num != tx_count.get())
             {
