@@ -359,7 +359,7 @@ struct UtxoForestCounters {
 }
 
 #[cfg(any(test, fuzzing))]
-pub(crate) const DEFAULT_TRACK_SPENT_BITSET: bool = cfg!(any(test, fuzzing));
+pub(crate) const DEFAULT_TRACK_SPENT_BITSET: bool = true;
 
 #[cfg_attr(any(test, fuzzing), derive(Clone))]
 #[derive(Debug)]
@@ -1665,8 +1665,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = created_pairs.len() as u64;
         let spent_count = spent.len() as u64;
-        #[cfg(any(test, fuzzing))]
-        let overwritten_count = overwritten.len() as u64;
         assert!(spent_count <= coins_count_before);
         let next_coins_count = coins_count_before
             .checked_add(created_count)
@@ -1698,7 +1696,7 @@ impl UtxoSet {
             );
             Some(BitsetDisconnect {
                 out_range,
-                expected_removed_unspent: created_count + overwritten_count,
+                expected_removed_unspent: created_count + overwritten.len() as u64,
                 restored_out_nums,
             })
         } else {
@@ -1918,8 +1916,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = decoded.created.len() as u64;
         let spent_count = decoded.spent.len() as u64;
-        #[cfg(any(test, fuzzing))]
-        let overwritten_count = decoded.overwritten.len() as u64;
         let next_coins_count = self
             .coins_count
             .checked_add(spent_count)
@@ -1946,7 +1942,10 @@ impl UtxoSet {
                         .chain(&decoded.overwritten)
                         .map(|(_, coin)| coin.out_num()),
                 );
-                assert_eq!(removed_unspent, created_count + overwritten_count);
+                assert_eq!(
+                    removed_unspent,
+                    created_count + decoded.overwritten.len() as u64
+                );
             }
         }
         self.height = restored_height_max;
@@ -2003,8 +2002,6 @@ impl UtxoSet {
         const { assert!(usize::BITS <= u64::BITS) };
         let created_count = block_undo.created.len() as u64;
         let spent_count = block_undo.spent.len() as u64;
-        #[cfg(any(test, fuzzing))]
-        let overwritten_count = block_undo.overwritten.len() as u64;
         let restored_height_max = height_before - 1;
         for (_, coin) in &block_undo.spent {
             assert!((coin.height().get() as usize) <= restored_height_max);
@@ -2025,7 +2022,10 @@ impl UtxoSet {
                     .chain(&block_undo.overwritten)
                     .map(|(_, coin)| coin.out_num()),
             );
-            assert_eq!(removed_unspent, created_count + overwritten_count);
+            assert_eq!(
+                removed_unspent,
+                created_count + block_undo.overwritten.len() as u64
+            );
         }
 
         self.height = restored_height_max;
