@@ -12983,7 +12983,7 @@ impl HeaderStore {
             Some(existing) => existing.clone(),
             None => crate::txindex::TxidLsm::new_empty(
                 FileId::ElectrumGrid,
-                crate::txindex::TXID_GRID_BLOCKS_MAX,
+                crate::txindex::ELECTRUM_GRID_BLOCKS_MAX,
                 crate::txindex::TxidLsmConfig::DEFAULT,
             ),
         };
@@ -31185,6 +31185,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened.electrum_tip().unwrap().height, 3);
+        assert_eq!(
+            reopened.electrum.grid().unwrap().block_count_max,
+            crate::txindex::ELECTRUM_GRID_BLOCKS_MAX
+        );
         assert_eq!(
             reopened
                 .find_electrum_candidates(key0.prefix(), CANDIDATES_MAX)

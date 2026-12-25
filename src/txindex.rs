@@ -20,6 +20,9 @@ pub(crate) const TXID_GRID_FREE_SET_POINTERS_MAX: usize = 8;
 
 pub(crate) const TXID_GRID_BLOCKS_MAX: u64 = 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX;
 
+pub(crate) const ELECTRUM_GRID_BLOCKS_MAX: u64 =
+    (TXID_GRID_FREE_SET_POINTERS_MAX as u64) * crate::grid::FREE_SET_CHUNK_BITS_MAX;
+
 const TXID_LSM_LEVELS: usize = 7;
 
 const TXID_LSM_LAST_LEVEL: usize = TXID_LSM_LEVELS - 1;
@@ -111,6 +114,8 @@ const _: () = assert!(TXID_KEY_BYTES == 13);
 const _: () = assert!(TXID_GRID_FREE_SET_POINTERS_MAX <= crate::grid::FREE_SET_POINTERS_MAX);
 const _: () = assert!(TXID_GRID_BLOCKS_MAX >= crate::grid::GRID_BLOCKS_MIN);
 const _: () = assert!(TXID_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
+const _: () = assert!(ELECTRUM_GRID_BLOCKS_MAX == 4 * TXID_GRID_BLOCKS_MAX);
+const _: () = assert!(ELECTRUM_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
 const _: () = assert!(
     TXID_GRID_BLOCKS_MAX
         <= (TXID_GRID_FREE_SET_POINTERS_MAX as u64) * crate::grid::FREE_SET_CHUNK_BITS_MAX
