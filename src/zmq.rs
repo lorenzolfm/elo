@@ -434,7 +434,6 @@ struct Subscriber {
     stream: tokio::net::TcpStream,
     topics: TopicSet,
     session: Session,
-    subscribed: [bool; Topic::ALL.len()],
     handshake_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
     write: Option<Write>,
     queue: std::collections::VecDeque<Message>,
@@ -446,7 +445,6 @@ impl Subscriber {
             stream,
             topics,
             session: Session::new(),
-            subscribed: [false; Topic::ALL.len()],
             handshake_deadline: Box::pin(tokio::time::sleep(HANDSHAKE_TIMEOUT)),
             write: None,
             queue: std::collections::VecDeque::new(),
@@ -454,7 +452,7 @@ impl Subscriber {
     }
 
     fn is_subscribed(&self, topic: Topic) -> bool {
-        self.subscribed[topic.index()]
+        self.topics.contains(topic) && self.session.is_subscribed(topic)
     }
 
     fn poll(
@@ -478,9 +476,6 @@ impl Subscriber {
             match std::pin::Pin::new(&mut self.stream).poll_read(context, &mut buffer) {
                 std::task::Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {
                     self.session.receive(buffer.filled()).map_err(|_| Closed)?;
-                    for topic in self.topics.iter() {
-                        self.subscribed[topic.index()] = self.session.is_subscribed(topic);
-                    }
                 }
                 std::task::Poll::Ready(Ok(()) | Err(_)) => return Err(Closed),
                 std::task::Poll::Pending => return Ok(()),
@@ -1418,6 +1413,40 @@ mod tests {
     }
 
     #[test]
+    fn a_subscriber_gets_only_the_topics_of_its_endpoint() {
+        run(with_metrics(async |metrics| {
+            let (mut sender, publisher) = super::bind(
+                super::Addresses {
+                    rawblock: Some(LOCALHOST),
+                    hashblock: Some(LOCALHOST),
+                },
+                || 0,
+            )
+            .unwrap()
+            .unwrap();
+            let addresses: Vec<_> = publisher.addresses().collect();
+            serve_during(publisher, metrics, async {
+                for (topic, address) in addresses {
+                    let mut subscriber = subscribe(address, b"").await;
+                    for other in super::Topic::ALL {
+                        let count = u64::from(other == topic);
+                        assert_eq!(metric(metrics, "subscribers", other.name()), count);
+                        sender.send(other, body(0x77, 32));
+                    }
+                    let (name, _, _) = read_message(&mut subscriber).await;
+                    assert_eq!(name, topic.name());
+                    ping(&mut subscriber).await;
+                    drop(subscriber);
+                    while metric(metrics, "subscribers", topic.name()) != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await;
+        }));
+    }
+
+    #[test]
     fn a_subscriber_that_reads_gets_every_message_of_a_full_channel() {
         run(with_metrics(async |metrics| {
             let (mut sender, publisher, address) = bind_both();
@@ -1617,10 +1646,15 @@ mod tests {
 
     #[test]
     fn fuzz_entry_point_takes_the_seeds_and_a_full_session() {
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/zmq");
+        let mut seeds = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            super::fuzz::zmq(&std::fs::read(entry.unwrap().path()).unwrap());
+            seeds += 1;
+        }
+        assert!(seeds >= 2, "{seeds}");
         super::fuzz::zmq(&[]);
         super::fuzz::zmq(&[0xFF; 128]);
-        super::fuzz::zmq(include_bytes!("../fuzz/corpus/zmq/handshake_subscribe"));
-        super::fuzz::zmq(include_bytes!("../fuzz/corpus/zmq/invalid_greeting"));
         let mut session = super::encode_greeting().to_vec();
         session.extend_from_slice(READY_SUB);
         session.extend_from_slice(&command(b"\x09SUBSCRIBE", b"rawblock"));
