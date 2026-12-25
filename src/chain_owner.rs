@@ -453,6 +453,7 @@ pub struct ChainHandle {
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
 }
 
 #[derive(Debug)]
@@ -488,13 +489,15 @@ impl ChainOwner {
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
+        let mempool_wipes = crate::mempool_desk::mempool_wipes();
+        let owner_wipes = mempool_wipes.clone();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
                 let desk =
                     crate::mempool_desk::MempoolDesk::new(mempool, &mut inner, owner_announcements);
-                owner_loop(inner, desk, cmd_rx);
+                owner_loop(inner, desk, owner_wipes, cmd_rx);
             })
             .map_err(ChainThreadError::Spawn)?;
         Ok(Self::with_handle(
@@ -502,6 +505,7 @@ impl ChainOwner {
             snapshot_rx,
             mempool_rx,
             announcements,
+            mempool_wipes,
             join,
         ))
     }
@@ -511,6 +515,7 @@ impl ChainOwner {
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+        mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
         let handle = ChainHandle {
@@ -518,6 +523,7 @@ impl ChainOwner {
             snapshot,
             mempool,
             announcements,
+            mempool_wipes,
             peers: Default::default(),
             indexes: Default::default(),
             utxo_scans: Default::default(),
@@ -564,6 +570,8 @@ impl ChainOwner {
         let mempool_rx = mempool.watch_stats();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
+        let mempool_wipes = crate::mempool_desk::mempool_wipes();
+        let owner_wipes = mempool_wipes.clone();
         let join = std::thread::Builder::new()
             .name(String::from(CHAIN_THREAD_NAME))
             .spawn(move || {
@@ -593,7 +601,7 @@ impl ChainOwner {
                             &mut inner,
                             owner_announcements,
                         );
-                        owner_loop(inner, desk, cmd_rx);
+                        owner_loop(inner, desk, owner_wipes, cmd_rx);
                     }
                     Err(error) => {
                         let _ = open_tx.send(Err(error));
@@ -609,6 +617,7 @@ impl ChainOwner {
                     snapshot,
                     mempool_rx,
                     announcements,
+                    mempool_wipes,
                     join,
                 ));
             }
@@ -1168,7 +1177,7 @@ impl ChainHandle {
         &self,
         transactions: Vec<crate::transaction::Transaction>,
         clock: u64,
-    ) -> Result<Result<crate::mempool_desk::Tests, crate::mempool_accept::Error>, ChainCallError>
+    ) -> Result<Result<crate::mempool_desk::Tests, crate::mempool_accept::Fault>, ChainCallError>
     {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Test {
             transactions,
@@ -1251,17 +1260,37 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn announce_unbroadcast(&self) -> Result<(), ChainCallError> {
-        self.call_mempool(
-            |reply| crate::mempool_desk::MempoolCommand::AnnounceUnbroadcast { reply },
-        )
-        .await
+    pub(crate) async fn unbroadcast_transactions(
+        &self,
+    ) -> Result<Vec<crate::tx_relay::Announcement>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FindUnbroadcast { reply })
+            .await
     }
 
     pub(crate) fn watch_announcements(
         &self,
     ) -> tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement> {
         self.announcements.subscribe()
+    }
+
+    pub(crate) fn watch_mempool_wipes(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::mempool_follow::Wipe> {
+        self.mempool_wipes.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announcements_sender(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
+        self.announcements.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mempool_wipes_sender(
+        &self,
+    ) -> tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe> {
+        self.mempool_wipes.clone()
     }
 
     pub(crate) async fn node_new_syncing(
@@ -1541,6 +1570,7 @@ pub(crate) fn connect_window_blocks(
 fn owner_loop(
     mut inner: crate::chain::ChainInner,
     mut desk: crate::mempool_desk::MempoolDesk,
+    mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
     mut rx: tokio::sync::mpsc::Receiver<ChainCommand>,
 ) {
     #[cfg(test)]
@@ -1890,7 +1920,9 @@ fn owner_loop(
                 break;
             }
         }
-        desk.follow(&mut inner, crate::net::clock());
+        if let Some(wipe) = desk.follow(&mut inner, crate::net::clock()) {
+            let _ = mempool_wipes.send(wipe);
+        }
     }
 }
 
@@ -2045,6 +2077,41 @@ mod tests {
         );
         drop(handle);
         drop(owner);
+    }
+
+    #[test]
+    fn finding_unbroadcast_transactions_keeps_the_queued_announcements() {
+        let transactions = &crate::fixtures::mempool_accept::TRANSACTIONS;
+        let (_, hex, _) = transactions
+            .iter()
+            .find(|(_, _, expected)| *expected == "ok")
+            .unwrap();
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let transaction = crate::fixtures::transaction(hex);
+            let txid = transaction.txid();
+            let sent = chain.handle.send_transaction(transaction, 0, 7).await;
+            assert_eq!(sent.unwrap(), Ok(crate::mempool_accept::Sent::Accepted));
+            let mut announcements = chain.handle.watch_announcements();
+            let sender = chain.handle.announcements_sender();
+            let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
+            let live = crate::tx_relay::Announcement {
+                txid: hash,
+                wtxid: hash,
+                fee_sats: 1_000,
+                virtual_size: 200,
+            };
+            for _ in 0..4_096 {
+                assert!(sender.send(live).is_ok());
+            }
+            let unbroadcast = chain.handle.unbroadcast_transactions().await.unwrap();
+            let txids: Vec<_> = unbroadcast.iter().map(|found| found.txid).collect();
+            assert_eq!(txids, [txid]);
+            for _ in 0..4_096 {
+                assert_eq!(announcements.try_recv(), Ok(live));
+            }
+        });
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {

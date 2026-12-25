@@ -156,10 +156,45 @@ impl Rejects {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Error {
-    Reject(Reject),
+pub(crate) enum Fault {
     Storage(crate::storage::StorageError),
     Mempool(crate::mempool::Error),
+}
+
+impl Fault {
+    pub(crate) const fn kind(self) -> &'static str {
+        match self {
+            Fault::Storage(_) => "storage",
+            Fault::Mempool(_) => "mempool",
+        }
+    }
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Fault::Storage(error) => write!(f, "{error}"),
+            Fault::Mempool(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<crate::storage::StorageError> for Fault {
+    fn from(error: crate::storage::StorageError) -> Fault {
+        Fault::Storage(error)
+    }
+}
+
+impl From<crate::mempool::Error> for Fault {
+    fn from(error: crate::mempool::Error) -> Fault {
+        Fault::Mempool(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Reject(Reject),
+    Fault(Fault),
 }
 
 impl From<Rule> for Error {
@@ -176,13 +211,13 @@ impl From<Reject> for Error {
 
 impl From<crate::storage::StorageError> for Error {
     fn from(error: crate::storage::StorageError) -> Error {
-        Error::Storage(error)
+        Error::Fault(error.into())
     }
 }
 
 impl From<crate::mempool::Error> for Error {
     fn from(error: crate::mempool::Error) -> Error {
-        Error::Mempool(error)
+        Error::Fault(error.into())
     }
 }
 
@@ -533,7 +568,7 @@ fn stage(
     }
     changes.add(entry).map_err(|error| match error {
         crate::mempool::Error::ParentRemoved => Rule::SpendsConflict.into(),
-        error => Error::Mempool(error),
+        error => Error::from(error),
     })?;
     if changes.is_oversized() {
         return Err(Rule::ClusterTooLarge.into());
@@ -635,7 +670,7 @@ impl crate::mempool::Mempool {
                 self.count_accept();
             }
             Err(Error::Reject(reject)) => self.count_reject(reject),
-            Err(Error::Storage(_) | Error::Mempool(_)) => {}
+            Err(Error::Fault(_)) => self.count_accept_error(),
         }
         result
     }
@@ -663,7 +698,7 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         transactions: Vec<crate::transaction::Transaction>,
         now: u64,
-    ) -> Result<Vec<Result<Tested, Reject>>, Error> {
+    ) -> Result<Vec<Result<Tested, Reject>>, Fault> {
         assert!(!transactions.is_empty());
         let replacement = if transactions.len() == 1 {
             Replacement::Allowed
@@ -688,10 +723,15 @@ impl crate::mempool::Mempool {
                     results.push(Err(reject));
                     break;
                 }
-                Err(error) => return Err(error),
+                Err(Error::Fault(fault)) => return Err(fault),
             }
         }
         Ok(results)
+    }
+
+    fn send_fault(&mut self, fault: Fault) -> SendError {
+        self.count_accept_error();
+        SendError::Accept(Error::Fault(fault))
     }
 
     pub(crate) fn send(
@@ -709,7 +749,7 @@ impl crate::mempool::Mempool {
         if sat_per_kvb_max > 0 {
             let tested = self
                 .test_accept(chain, vec![transaction.clone()], now)
-                .map_err(SendError::Accept)?;
+                .map_err(|fault| self.send_fault(fault))?;
             if let Some(Ok(Tested { fee, virtual_size })) = tested.first()
                 && exceeds_fee_rate(*fee, *virtual_size, sat_per_kvb_max)
             {
@@ -724,7 +764,7 @@ impl crate::mempool::Mempool {
             Err(Error::Reject(Reject::Rule(Rule::Confirmed))) => Err(SendError::Confirmed),
             Err(error @ Error::Reject(Reject::Rule(Rule::MissingInputs))) => {
                 let has_coin = has_confirmed_output(chain, txid, outputs_count)
-                    .map_err(|error| SendError::Accept(error.into()))?;
+                    .map_err(|error| self.send_fault(error.into()))?;
                 Err(if has_coin {
                     SendError::Confirmed
                 } else {
@@ -740,7 +780,7 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         transaction: &crate::transaction::CheckedRegularTransaction,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fault> {
         let restored =
             self.check_and_add(chain, transaction.to_transaction(), now, FeeFloor::Bypassed);
         match restored {
@@ -750,7 +790,7 @@ impl crate::mempool::Mempool {
                 let spenders = self.spenders(transaction.txid());
                 Ok(self.evict_unspendable(&spenders)?)
             }
-            Err(error) => Err(error),
+            Err(Error::Fault(fault)) => Err(fault),
         }
     }
 
@@ -759,7 +799,7 @@ impl crate::mempool::Mempool {
         chain: &crate::chain::ChainInner,
         coins_check: CoinsCheck,
         now: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<(), Fault> {
         let next = NextBlock::on(chain);
         let mut invalid = Vec::new();
         let mut moved = Vec::new();
@@ -2455,10 +2495,30 @@ mod tests {
         let io_err_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
         let result = pool.accept(&mut chain, io_err_tx, 0);
         storage.disk().clear_fail();
-        assert!(matches!(result, Err(super::Error::Storage(_))));
+        assert!(matches!(
+            result,
+            Err(super::Error::Fault(super::Fault::Storage(_)))
+        ));
         let stats_after = *pool.watch_stats().borrow();
         assert_eq!(stats_after.accepts, stats_before.accepts);
         assert_eq!(stats_after.rejects, stats_before.rejects);
+        assert_eq!(stats_after.errors.accept, stats_before.errors.accept + 1);
+        assert_eq!(stats_after.errors.sync, stats_before.errors.sync);
+
+        storage
+            .disk()
+            .set_fail_once_at(0, std::io::ErrorKind::Other);
+        let capped_tx = spend(&[make_outpoint(44), make_outpoint(45)], &[VALUE - 2_000]);
+        let result = pool.send(&mut chain, capped_tx, u64::MAX, 0);
+        storage.disk().clear_fail();
+        assert!(matches!(
+            result,
+            Err(super::SendError::Accept(super::Error::Fault(
+                super::Fault::Storage(_)
+            )))
+        ));
+        let stats_capped = *pool.watch_stats().borrow();
+        assert_eq!(stats_capped.errors.accept, stats_after.errors.accept + 1);
 
         let nursery_only_tx = spend(&[nursery_live_3], &[VALUE - 2_000]);
         let locks_before = chain.persistent_lock_count();

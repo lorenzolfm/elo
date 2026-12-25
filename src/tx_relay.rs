@@ -24,7 +24,10 @@ const SERVE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
 const UNBROADCAST_INTERVAL: std::time::Duration = std::time::Duration::from_mins(12);
 
+const LAG_UNBROADCAST_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
+
 const _: () = assert!(INV_COUNT_TARGET <= crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
+const _: () = assert!(LAG_UNBROADCAST_COOLDOWN.as_secs() < UNBROADCAST_INTERVAL.as_secs());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -137,8 +140,7 @@ impl Job {
                 JobDone::Served { peer, transactions }
             }
             Job::AnnounceUnbroadcast => {
-                chain.announce_unbroadcast().await?;
-                JobDone::AnnouncedUnbroadcast
+                JobDone::FoundUnbroadcast(chain.unbroadcast_transactions().await?)
             }
         })
     }
@@ -157,7 +159,7 @@ pub(crate) enum JobDone {
         peer: PeerId,
         transactions: crate::mempool_desk::Served,
     },
-    AnnouncedUnbroadcast,
+    FoundUnbroadcast(Vec<Announcement>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -359,6 +361,7 @@ pub(crate) struct TxRelay {
     accept_queue: std::collections::VecDeque<Box<Received>>,
     fee_filter_rates: Vec<u64>,
     next_unbroadcast: Instant,
+    last_unbroadcast: Option<Instant>,
     last_served: Option<PeerId>,
     last_requested: Option<PeerId>,
 }
@@ -392,9 +395,17 @@ impl TxRelay {
             accept_queue: std::collections::VecDeque::new(),
             fee_filter_rates,
             next_unbroadcast: now + UNBROADCAST_INTERVAL,
+            last_unbroadcast: None,
             last_served: None,
             last_requested: None,
         }
+    }
+
+    pub(crate) fn schedule_unbroadcast(&mut self, now: Instant) {
+        let earliest = self
+            .last_unbroadcast
+            .map_or(now, |last| now.max(last + LAG_UNBROADCAST_COOLDOWN));
+        self.next_unbroadcast = self.next_unbroadcast.min(earliest);
     }
 
     pub(crate) fn add_peer(&mut self, id: PeerId, id_kind: IdKind, now: Instant) {
@@ -589,6 +600,7 @@ impl TxRelay {
             });
         }
         if now >= self.next_unbroadcast && !self.peers.is_empty() {
+            self.last_unbroadcast = Some(now);
             self.next_unbroadcast = now + UNBROADCAST_INTERVAL;
             return Some(Job::AnnounceUnbroadcast);
         }
@@ -643,7 +655,11 @@ impl TxRelay {
         None
     }
 
-    pub(crate) fn finish_job(&mut self, done: JobDone, now: Instant) -> Vec<(PeerId, Outbound)> {
+    pub(crate) fn finish_job(
+        &mut self,
+        done: JobDone,
+        now: Instant,
+    ) -> Result<Vec<(PeerId, Outbound)>, crate::mempool_accept::Fault> {
         match done {
             JobDone::FoundUnknown {
                 peer: id,
@@ -651,7 +667,7 @@ impl TxRelay {
                 unknown,
             } => {
                 let Some(peer) = self.peers.get_mut(&id) else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 for hash in hashes {
                     if !unknown.contains(&hash) && peer.in_flight.remove(&hash).is_some() {
@@ -663,14 +679,14 @@ impl TxRelay {
                     .filter(|hash| peer.in_flight.contains_key(hash))
                     .collect();
                 if wanted.is_empty() {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 }
                 let get_data = crate::protocol::TxEntries::request(wanted.into_iter());
-                vec![(id, Outbound::GetData(get_data))]
+                Ok(vec![(id, Outbound::GetData(get_data))])
             }
             JobDone::Accepted(received, result) => {
-                self.finish_accept(*received, result, now);
-                Vec::new()
+                self.finish_accept(*received, result, now)?;
+                Ok(Vec::new())
             }
             JobDone::Served { peer, transactions } => {
                 let mut missing = Vec::new();
@@ -687,13 +703,24 @@ impl TxRelay {
                         Outbound::NotFound(crate::protocol::TxEntries::new(missing)),
                     ));
                 }
-                outbounds
+                Ok(outbounds)
             }
-            JobDone::AnnouncedUnbroadcast => Vec::new(),
+            JobDone::FoundUnbroadcast(announcements) => {
+                assert!(announcements.len() <= crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX);
+                for announcement in announcements {
+                    self.announce(announcement);
+                }
+                Ok(Vec::new())
+            }
         }
     }
 
-    fn finish_accept(&mut self, received: Received, result: AcceptResult, now: Instant) {
+    fn finish_accept(
+        &mut self,
+        received: Received,
+        result: AcceptResult,
+        now: Instant,
+    ) -> Result<(), crate::mempool_accept::Fault> {
         use crate::mempool_accept::{Error, Reject, Rule};
         self.forget(received.txid, received.wtxid);
         match result {
@@ -719,8 +746,9 @@ impl TxRelay {
                     self.reject(&received);
                 }
             }
-            Err(Error::Storage(_) | Error::Mempool(_)) => {}
+            Err(Error::Fault(fault)) => return Err(fault),
         }
+        Ok(())
     }
 
     fn reject(&mut self, received: &Received) {
@@ -864,7 +892,7 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::{Announcement, Conditions, IdKind, Job, JobDone, Outbound, PeerId, TxRelay};
-    use crate::mempool_accept::{Error, Reject, Rule};
+    use crate::mempool_accept::{Error, Fault, Reject, Rule};
     use crate::protocol::{TxEncoding, TxEntries, TxEntry, TxHash};
 
     type Instant = std::time::Instant;
@@ -951,7 +979,7 @@ mod tests {
                 };
                 let get_data = TxEntries::request(hashes.iter().copied());
                 let expected = vec![(peer, Outbound::GetData(get_data))];
-                assert_eq!(relay.finish_job(done, now), expected);
+                assert_eq!(relay.finish_job(done, now), Ok(expected));
                 Some((peer, hashes))
             }
             None => None,
@@ -981,7 +1009,7 @@ mod tests {
         };
         assert_eq!(received.transaction, *transaction);
         let done = JobDone::Accepted(received, result);
-        assert_eq!(relay.finish_job(done, now), []);
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
     }
 
     fn rule(rule: Rule) -> Result<(), Error> {
@@ -1043,7 +1071,7 @@ mod tests {
         let get_data = TxEntries::request([wtxid(2).hash()].into_iter());
         assert_eq!(
             relay.finish_job(done, now),
-            [(A, Outbound::GetData(get_data))]
+            Ok(vec![(A, Outbound::GetData(get_data))])
         );
         assert_eq!(relay.requested.len(), 1);
         assert_eq!(relay.peers[&A].in_flight.len(), 1);
@@ -1222,7 +1250,10 @@ mod tests {
         relay.rejects.insert(TxHash::Txid(hash(1)));
         let child = transaction(hash(1), 0);
         let received = super::Received::new(A, child.clone(), None);
-        relay.finish_accept(received, rule(Rule::MissingInputs), now);
+        assert_eq!(
+            relay.finish_accept(received, rule(Rule::MissingInputs), now),
+            Ok(())
+        );
         assert!(relay.orphanage.orphans.is_empty());
         assert!(relay.rejects.contains(&TxHash::Wtxid(child.wtxid())));
     }
@@ -1294,7 +1325,7 @@ mod tests {
         let mut is_remembered = |transaction: &Transaction, reason| {
             relay.tip_changed();
             let received = super::Received::new(A, transaction.clone(), None);
-            relay.finish_accept(received, rule(reason), now);
+            assert_eq!(relay.finish_accept(received, rule(reason), now), Ok(()));
             [
                 TxHash::Txid(transaction.txid()),
                 TxHash::Wtxid(transaction.wtxid()),
@@ -1367,10 +1398,10 @@ mod tests {
         let done = JobDone::Served { peer, transactions };
         assert_eq!(
             relay.finish_job(done, now),
-            [
+            Ok(vec![
                 (A, Outbound::Tx(vec![5])),
                 (A, Outbound::NotFound(TxEntries::new(vec![hidden]))),
-            ]
+            ])
         );
         invs(&mut relay, now + MINUTE);
         relay.receive_get_data(A, vec![hidden]);
@@ -1392,6 +1423,72 @@ mod tests {
             assert!(matches!(job, Some(Job::AnnounceUnbroadcast)));
             assert!(relay.next_job(&conditions(due), |_| true).is_none());
         }
+    }
+
+    #[test]
+    fn lag_schedules_immediate_unbroadcast_and_respects_cooldown() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.tick(&conditions(now), || u64::MAX);
+        assert!(relay.next_job(&conditions(now), |_| true).is_none());
+
+        relay.schedule_unbroadcast(now);
+        assert!(matches!(
+            relay.next_job(&conditions(now), |_| true),
+            Some(Job::AnnounceUnbroadcast)
+        ));
+
+        let soon = now + std::time::Duration::from_secs(1);
+        relay.schedule_unbroadcast(soon);
+        relay.schedule_unbroadcast(soon + std::time::Duration::from_millis(100));
+        assert!(relay.next_job(&conditions(soon), |_| true).is_none());
+        let after_cooldown = now + super::LAG_UNBROADCAST_COOLDOWN;
+        assert_eq!(relay.next_wake(soon, false), Some(after_cooldown));
+        assert!(matches!(
+            relay.next_job(&conditions(after_cooldown), |_| true),
+            Some(Job::AnnounceUnbroadcast)
+        ));
+    }
+
+    #[test]
+    fn an_accept_fault_surfaces_without_rejecting_the_transaction() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let faults = [
+            Fault::Storage(crate::storage::StorageError::NeedsRecovery),
+            Fault::Mempool(crate::mempool::Error::Oversized),
+        ];
+        for (tag, fault) in (1..).zip(faults) {
+            let transaction = transaction(hash(9), tag);
+            let entry = TxEntry::Wtxid(transaction.wtxid());
+            relay.receive_inv(A, &[entry], now);
+            assert!(request(&mut relay, now).is_some());
+            relay.receive_transaction(A, transaction, None);
+            let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
+                panic!("missing accept job");
+            };
+            let done = JobDone::Accepted(received, Err(Error::Fault(fault)));
+            assert_eq!(relay.finish_job(done, now), Err(fault));
+            assert!(!relay.rejects.contains(&entry.hash()));
+        }
+        assert_eq!(faults.map(Fault::kind), ["storage", "mempool"]);
+    }
+
+    #[test]
+    fn unbroadcast_transactions_are_announced_to_the_peers_that_lack_them() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.receive_inv(A, &[wtxid(1)], now);
+        let unbroadcast = [1, 2].map(|tag| Announcement {
+            txid: hash(tag),
+            wtxid: hash(tag),
+            fee_sats: 1_000,
+            virtual_size: 200,
+        });
+        let done = JobDone::FoundUnbroadcast(unbroadcast.to_vec());
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
+        assert_eq!(relay.peers[&A].announce_queue, [unbroadcast[1]]);
+        assert_eq!(relay.peers[&B].announce_queue, unbroadcast);
     }
 
     #[test]
