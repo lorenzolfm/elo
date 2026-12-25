@@ -1189,6 +1189,9 @@ impl Nursery {
                 assert_eq!(replaced.generation, undo.generation_applied);
                 assert!(!matches!(replaced.state, NurseryState::Tombstone));
             }
+            assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
+            #[cfg(debug_assertions)]
+            self.assert_bytes_consistent();
         } else {
             self.disconnect_post_flush(
                 undo.created.into_iter().map(|item| item.outpoint),
@@ -1199,12 +1202,7 @@ impl Nursery {
                     .into_iter()
                     .map(|item| (item.outpoint, item.previous_coin)),
             );
-            return;
         }
-
-        assert_eq!(self.entries.is_empty(), self.bytes_used == 0);
-        #[cfg(debug_assertions)]
-        self.assert_bytes_consistent();
     }
 
     fn disconnect_post_flush(
@@ -9136,7 +9134,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "seen.insert(outpoint)")]
     fn nursery_disconnect_undo_delta_panics_on_duplicate_created_outpoint() {
         let op = make_outpoint(120, 0);
         let mut nursery = super::Nursery::new(1_000);
@@ -9144,7 +9142,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "seen.insert(*outpoint)")]
     fn nursery_disconnect_undo_delta_panics_on_created_and_spent_overlap() {
         let op = make_outpoint(121, 0);
         let coin = make_coin(100, vec![0x51], 1, false, 121);
@@ -9153,8 +9151,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
-    fn nursery_disconnect_undo_delta_panics_on_duplicate_overwritten_outpoint() {
+    #[should_panic(expected = "seen.insert(*outpoint)")]
+    fn nursery_disconnect_undo_delta_panics_on_spent_and_overwritten_overlap() {
         let op = make_outpoint(122, 0);
         let coin = make_coin(100, vec![0x51], 1, false, 122);
         let mut nursery = super::Nursery::new(1_000);
@@ -9162,7 +9160,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "disconnected created coin was already tombstoned")]
     fn nursery_disconnect_undo_delta_panics_on_tombstoned_created_outpoint() {
         let op = make_outpoint(123, 0);
         let coin = make_coin(100, vec![0x51], 1, false, 123);
@@ -9182,7 +9180,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: matches!(slot.state, NurseryState::Tombstone)")]
     fn nursery_disconnect_undo_delta_panics_on_live_spent_outpoint() {
         let op = make_outpoint(124, 0);
         let coin = make_coin(100, vec![0x51], 1, false, 124);
@@ -9196,7 +9194,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "assertion failed: !matches!(slot.state, NurseryState::Tombstone)")]
     fn nursery_disconnect_undo_delta_panics_on_tombstoned_overwritten_outpoint() {
         let op = make_outpoint(125, 0);
         let coin = make_coin(100, vec![0x51], 1, false, 125);

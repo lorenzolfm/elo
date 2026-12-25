@@ -453,6 +453,14 @@ pub(crate) struct DecodedBlockDisconnect {
     pub(crate) overwritten: crate::undo::UndoCoins,
 }
 
+struct BlockDisconnect<'a> {
+    tip: DisconnectTip,
+    out_range: crate::swiftsync::BlockOutRange,
+    created: &'a [crate::transaction::NonNullOutPoint],
+    spent: &'a [crate::undo::UndoCoin],
+    overwritten: &'a [crate::undo::UndoCoin],
+}
+
 pub(crate) fn decode_block_disconnect(
     block: &crate::block::CheckedBlock,
     raw_undo: &[u8],
@@ -1894,19 +1902,16 @@ impl UtxoSet {
 
     fn disconnect_block_with(
         &mut self,
-        tip: DisconnectTip,
-        out_range: crate::swiftsync::BlockOutRange,
-        created_len: usize,
-        spent: &[(
-            crate::transaction::NonNullOutPoint,
-            crate::utxo_forest::ForestCoin,
-        )],
-        overwritten: &[(
-            crate::transaction::NonNullOutPoint,
-            crate::utxo_forest::ForestCoin,
-        )],
+        block: BlockDisconnect<'_>,
         rollback_nursery: impl FnOnce(&mut crate::utxo_forest::Nursery),
     ) {
+        let BlockDisconnect {
+            tip,
+            out_range,
+            created,
+            spent,
+            overwritten,
+        } = block;
         let height_before = self.height;
         assert!(height_before >= 1);
         assert_eq!(self.best_block, tip.block_hash);
@@ -1918,7 +1923,7 @@ impl UtxoSet {
             assert!(coin.out_num().get() < first_out_num);
         }
         const { assert!(usize::BITS <= u64::BITS) };
-        let created_count = created_len as u64;
+        let created_count = created.len() as u64;
         let spent_count = spent.len() as u64;
         let Some(next_coins_count) = self
             .coins_count
@@ -1968,14 +1973,16 @@ impl UtxoSet {
     ) {
         assert!(matches!(self.backend, CoinBackend::Forest { .. }));
         self.disconnect_block_with(
-            DisconnectTip {
-                block_hash: decoded.block_hash,
-                prev_hash,
+            BlockDisconnect {
+                tip: DisconnectTip {
+                    block_hash: decoded.block_hash,
+                    prev_hash,
+                },
+                out_range,
+                created: &decoded.created,
+                spent: &decoded.spent,
+                overwritten: &decoded.overwritten,
             },
-            out_range,
-            decoded.created.len(),
-            &decoded.spent,
-            &decoded.overwritten,
             |nursery| {
                 nursery.disconnect_undo_delta(
                     &decoded.created,
@@ -2006,14 +2013,15 @@ impl UtxoSet {
         };
         assert_eq!(block_undo.block_hash, expected.block_hash);
         assert_eq!(block_undo.prev_hash, expected.prev_hash);
-        let nursery_undo = block_undo.nursery_undo;
         self.disconnect_block_with(
-            expected,
-            block_undo.out_range,
-            block_undo.created.len(),
-            &block_undo.spent,
-            &block_undo.overwritten,
-            |nursery| nursery.disconnect_block(nursery_undo),
+            BlockDisconnect {
+                tip: expected,
+                out_range: block_undo.out_range,
+                created: &block_undo.created,
+                spent: &block_undo.spent,
+                overwritten: &block_undo.overwritten,
+            },
+            |nursery| nursery.disconnect_block(block_undo.nursery_undo),
         );
     }
 }
