@@ -546,7 +546,12 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--embedded-asmap",
 ];
 
-const RESET_SETTINGS: &[&str] = &["no-asmap = false", "no-proxy = true", "no-onion = true"];
+const RESET_SETTINGS: &[&str] = &[
+    "no-asmap = false",
+    "no-proxy = true",
+    "no-onion = true",
+    "no-rpc-auth = true",
+];
 
 fn check_config_parity(
     reference: &str,

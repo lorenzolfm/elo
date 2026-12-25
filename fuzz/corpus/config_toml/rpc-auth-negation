@@ -1,0 +1,11 @@
+rpc = 8332
+rpc-auth = ["alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e"]
+
+[testnet4]
+no-rpc-auth = true
+
+[signet]
+rpc-auth = ["bob:ff$d0df5a96a55ca1acaf8b9d928c7ee4e3764a092002edd678b7f7f4746ca30969"]
+
+[regtest]
+no-rpc-auth = true
