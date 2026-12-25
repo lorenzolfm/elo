@@ -47,7 +47,9 @@ waits on the window or buffer, elo gives it a 2 s stall timeout (doubling at eac
 then disconnects it and reassigns its blocks. Unsolicited blocks are skipped (up to 16 per minute), and a mutated,
 invalid or unconnectable block or no block within 10 min ends the connection. elo puts
 those headers on its tip, as a batch of a sync, and logs the `tip` when it
-moves. After a reorg, the headers of an announcement are not on the tip of elo.
+moves. When another peer announced the same headers first, they are already on
+the chain of elo, and elo asks for nothing, unless they are a full batch.
+After a reorg, the headers of an announcement are not on the tip of elo.
 Then elo asks for the headers again, with the hashes of its tip and of the 11
 headers below it, then of headers further down in steps that double, then of
 genesis. The peer sends the headers after the highest of them on its chain.
