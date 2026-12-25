@@ -443,6 +443,16 @@ fn record_scratch_alloc() {
     });
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ALIGNED_BUF_ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn aligned_buf_allocs() -> usize {
+    ALIGNED_BUF_ALLOCS.get()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct IoScratch {
     buffer: std::sync::Mutex<Option<AlignedSectorBuf>>,
@@ -473,6 +483,8 @@ impl std::fmt::Debug for AlignedSectorBuf {
 
 impl AlignedSectorBuf {
     pub(crate) fn new(sector_count: usize) -> AlignedSectorBuf {
+        #[cfg(test)]
+        ALIGNED_BUF_ALLOCS.set(ALIGNED_BUF_ALLOCS.get() + 1);
         assert!(sector_count >= 1);
         let byte_len = sector_count
             .checked_mul(SECTOR_SIZE)

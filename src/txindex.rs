@@ -1037,7 +1037,10 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), TxidError> {
-    let raw = grid.read_block(root, crate::grid::UserBlockKind::Manifest)?;
+    let mut scratch = crate::storage::AlignedSectorBuf::new(crate::grid::BLOCK_SECTORS);
+    let raw = grid
+        .read_block_into(root, crate::grid::UserBlockKind::Manifest, &mut scratch)?
+        .to_vec();
     if raw.len() < 4 {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
     }
@@ -1073,7 +1076,8 @@ fn read_manifest_payload_from_grid<G: GridReader>(
             TxidCorruptReason::ManifestTruncated,
             TxidCorruptReason::ManifestHeader,
         )?;
-        let chunk_raw = grid.read_block(pointer, crate::grid::UserBlockKind::Manifest)?;
+        let chunk_raw =
+            grid.read_block_into(pointer, crate::grid::UserBlockKind::Manifest, &mut scratch)?;
         let Some((header, data)) = chunk_raw.split_at_checked(TXID_MANIFEST_CHUNK_HEADER_SIZE)
         else {
             return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
@@ -1100,9 +1104,58 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     Ok((payload, all_blocks))
 }
 
-fn read_table_storage_from_grid<G: GridReader>(
-    grid: &G,
+fn decode_raw_levels(
+    input: &mut &[u8],
+    next_table_id: u64,
+    levels: &mut [Vec<RawTxidTableMeta>; TXID_LSM_LEVELS],
+) -> Result<(), TxidCorruptReason> {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for (level_index, level) in levels.iter_mut().enumerate() {
+        let table_count = decode_u32(input, TxidCorruptReason::ManifestTruncated)?;
+        let mut prev_max: Option<TxidKey> = None;
+        for _ in 0..table_count {
+            let raw = decode_raw_table_meta(input)?;
+            if raw.id >= next_table_id || !seen_ids.insert(raw.id) {
+                return Err(TxidCorruptReason::ManifestTableMeta);
+            }
+            if level_index >= 1
+                && let Some(previous) = prev_max
+                && previous >= raw.min_key
+            {
+                return Err(TxidCorruptReason::ManifestLevelOrder);
+            }
+            prev_max = Some(raw.max_key);
+            level.push(raw);
+        }
+    }
+    if !input.is_empty() {
+        return Err(TxidCorruptReason::ManifestTrailingBytes);
+    }
+    if levels.iter().all(Vec::is_empty) {
+        return Err(TxidCorruptReason::ManifestHeader);
+    }
+    Ok(())
+}
+
+fn plan_manifest_reads(
+    levels: &[Vec<RawTxidTableMeta>; TXID_LSM_LEVELS],
+) -> Vec<crate::grid::BlockRead> {
+    let mut reads = Vec::new();
+    for raw in levels.iter().flatten() {
+        if let RawTxidTableStorage::Indexed { index_root, .. } = raw.storage {
+            reads.push(crate::grid::BlockRead {
+                pointer: index_root,
+                kind: crate::grid::UserBlockKind::TableIndex,
+            });
+        }
+        reads.extend(crate::utxo_forest::filter_block_reads(&raw.filter_blocks));
+    }
+    reads
+}
+
+fn decode_table_storage(
     raw: &RawTxidTableMeta,
+    payloads: &mut impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>>,
 ) -> Result<TxidTableStorage, TxidError> {
     match raw.storage {
         RawTxidTableStorage::SingleBlock { root } => Ok(TxidTableStorage::SingleBlock { root }),
@@ -1110,7 +1163,7 @@ fn read_table_storage_from_grid<G: GridReader>(
             index_root,
             data_block_count,
         } => {
-            let raw_index = grid.read_block(index_root, crate::grid::UserBlockKind::TableIndex)?;
+            let raw_index = payloads.next().expect("index root has a planned read")?;
             let index = decode_index_block(&raw_index).map_err(TxidError::Corrupt)?;
             if index.chunks.len() != u32_to_usize(data_block_count)
                 || index.entry_count != raw.entry_count.get()
@@ -1129,7 +1182,7 @@ fn read_table_storage_from_grid<G: GridReader>(
     }
 }
 
-fn load_manifest_from_grid<G: GridReader>(
+fn load_manifest_from_grid<G: GridReader + Sync>(
     grid: &G,
 ) -> Result<(TxidManifest, Vec<crate::grid::BlockPointer>), TxidError> {
     let Some(root) = grid.user_root() else {
@@ -1150,34 +1203,25 @@ fn load_manifest_from_grid<G: GridReader>(
     if version != TXID_GRID_VERSION || level_count != TXID_LSM_LEVELS {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
     }
+    let mut raw_levels: [Vec<RawTxidTableMeta>; TXID_LSM_LEVELS] =
+        std::array::from_fn(|_| Vec::new());
+    let decoded = decode_raw_levels(&mut input, next_table_id, &mut raw_levels);
+
+    let reads = plan_manifest_reads(&raw_levels);
+    let mut payloads = crate::utxo_forest::read_manifest_blocks(grid, &reads);
+
     let mut levels: [Vec<std::sync::Arc<TxidTableMeta>>; TXID_LSM_LEVELS] =
         std::array::from_fn(|_| Vec::new());
-    let mut seen_ids = std::collections::BTreeSet::new();
-    for (level_index, level_vec) in levels.iter_mut().enumerate() {
-        let table_count = u32_to_usize(decode_u32(
-            &mut input,
-            TxidCorruptReason::ManifestTruncated,
-        )?);
-        let mut prev_max: Option<TxidKey> = None;
-        for _ in 0..table_count {
-            let raw = decode_raw_table_meta(&mut input).map_err(TxidError::Corrupt)?;
-            if raw.id >= next_table_id || !seen_ids.insert(raw.id) {
-                return Err(TxidError::Corrupt(TxidCorruptReason::ManifestTableMeta));
-            }
-            if level_index >= 1
-                && let Some(previous) = prev_max
-                && previous >= raw.min_key
-            {
-                return Err(TxidError::Corrupt(TxidCorruptReason::ManifestLevelOrder));
-            }
-            prev_max = Some(raw.max_key);
-            let storage = read_table_storage_from_grid(grid, &raw)?;
-            let filter = crate::utxo_forest::read_filter_from_grid(
-                grid,
+    for (level, raw_level) in levels.iter_mut().zip(raw_levels) {
+        level.reserve(raw_level.len());
+        for raw in raw_level {
+            let storage = decode_table_storage(&raw, &mut payloads)?;
+            let filter = crate::utxo_forest::decode_filter_payloads(
                 raw.filter_len,
-                &raw.filter_blocks,
+                raw.filter_blocks.len(),
+                &mut payloads,
             )?;
-            level_vec.push(std::sync::Arc::new(TxidTableMeta {
+            level.push(std::sync::Arc::new(TxidTableMeta {
                 id: raw.id,
                 storage,
                 entry_count: raw.entry_count,
@@ -1191,17 +1235,14 @@ fn load_manifest_from_grid<G: GridReader>(
             }));
         }
     }
-    if !input.is_empty() {
-        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestTrailingBytes));
-    }
-    let manifest = TxidManifest {
-        next_table_id,
-        levels: levels.map(std::sync::Arc::new),
-    };
-    if manifest.table_count() == 0 {
-        return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
-    }
-    Ok((manifest, manifest_blocks))
+    decoded.map_err(TxidError::Corrupt)?;
+    Ok((
+        TxidManifest {
+            next_table_id,
+            levels: levels.map(std::sync::Arc::new),
+        },
+        manifest_blocks,
+    ))
 }
 
 fn write_table_to_grid<G: GridWriter>(
@@ -2330,9 +2371,9 @@ mod tests {
         next_addr: u64,
         user_root: Option<crate::grid::BlockPointer>,
         blocks: std::collections::BTreeMap<u64, (crate::grid::UserBlockKind, Vec<u8>)>,
-        reads: std::cell::RefCell<Vec<u64>>,
-        read_kinds: std::cell::RefCell<Vec<crate::grid::UserBlockKind>>,
-        read_batches: std::cell::RefCell<Vec<(crate::grid::UserBlockKind, usize)>>,
+        reads: std::sync::Mutex<Vec<u64>>,
+        read_kinds: std::sync::Mutex<Vec<crate::grid::UserBlockKind>>,
+        read_batches: std::sync::Mutex<Vec<(crate::grid::UserBlockKind, usize)>>,
         free_set: crate::grid::FreeSet,
     }
 
@@ -2342,9 +2383,9 @@ mod tests {
                 next_addr: 1,
                 user_root: None,
                 blocks: std::collections::BTreeMap::new(),
-                reads: std::cell::RefCell::new(Vec::new()),
-                read_kinds: std::cell::RefCell::new(Vec::new()),
-                read_batches: std::cell::RefCell::new(Vec::new()),
+                reads: std::sync::Mutex::new(Vec::new()),
+                read_kinds: std::sync::Mutex::new(Vec::new()),
+                read_batches: std::sync::Mutex::new(Vec::new()),
                 free_set: crate::grid::FreeSet::new(64),
             }
         }
@@ -2371,25 +2412,26 @@ mod tests {
         }
 
         fn read_count(&self) -> usize {
-            self.reads.borrow().len()
+            self.reads.lock().unwrap().len()
         }
 
         fn read_count_by_kind(&self, kind: crate::grid::UserBlockKind) -> usize {
             self.read_kinds
-                .borrow()
+                .lock()
+                .unwrap()
                 .iter()
                 .filter(|&&recorded| recorded == kind)
                 .count()
         }
 
         fn take_read_batches(&self) -> Vec<(crate::grid::UserBlockKind, usize)> {
-            std::mem::take(&mut *self.read_batches.borrow_mut())
+            std::mem::take(&mut *self.read_batches.lock().unwrap())
         }
 
         fn clear_reads(&self) {
-            self.reads.borrow_mut().clear();
-            self.read_kinds.borrow_mut().clear();
-            self.read_batches.borrow_mut().clear();
+            self.reads.lock().unwrap().clear();
+            self.read_kinds.lock().unwrap().clear();
+            self.read_batches.lock().unwrap().clear();
         }
     }
 
@@ -2410,7 +2452,7 @@ mod tests {
             expected_kind: crate::grid::UserBlockKind,
             scratch: &'a mut crate::storage::AlignedSectorBuf,
         ) -> Result<&'a [u8], crate::grid::GridError> {
-            self.read_kinds.borrow_mut().push(expected_kind);
+            self.read_kinds.lock().unwrap().push(expected_kind);
             let (kind, payload) = self.read_user_block(pointer)?;
             if kind != expected_kind {
                 return Err(crate::grid::GridError::Corrupt(
@@ -2427,7 +2469,8 @@ mod tests {
             expected_kind: crate::grid::UserBlockKind,
         ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
             self.read_batches
-                .borrow_mut()
+                .lock()
+                .unwrap()
                 .push((expected_kind, pointers.len()));
             let mut payloads = Vec::with_capacity(pointers.len());
             for &pointer in pointers {
@@ -2438,6 +2481,23 @@ mod tests {
     }
 
     impl GridReader for FakeGrid {
+        fn read_block_run(
+            &self,
+            run: &[crate::grid::BlockRead],
+            scratch: &mut crate::storage::AlignedSectorBuf,
+        ) -> Vec<Result<Vec<u8>, crate::grid::GridError>> {
+            self.read_batches
+                .lock()
+                .unwrap()
+                .push((run[0].kind, run.len()));
+            run.iter()
+                .map(|read| {
+                    self.read_block_into(read.pointer, read.kind, scratch)
+                        .map(<[u8]>::to_vec)
+                })
+                .collect()
+        }
+
         fn user_root(&self) -> Option<crate::grid::BlockPointer> {
             self.user_root
         }
@@ -2446,7 +2506,7 @@ mod tests {
             &self,
             pointer: crate::grid::BlockPointer,
         ) -> Result<(crate::grid::UserBlockKind, Vec<u8>), crate::grid::GridError> {
-            self.reads.borrow_mut().push(pointer.address.get());
+            self.reads.lock().unwrap().push(pointer.address.get());
             self.blocks
                 .get(&pointer.address.get())
                 .cloned()
@@ -4504,5 +4564,258 @@ mod tests {
 
         fake.replace_payload(index_root, encode_index_block(&orig_index));
         assert!(load_manifest_from_grid(&fake).is_ok());
+    }
+
+    struct LsmFixture {
+        storage: crate::grid::sim::SimStorage,
+        grid: crate::grid::ExternalGrid,
+        tables: Vec<TxidTableMeta>,
+    }
+
+    impl LsmFixture {
+        const FILE: crate::storage::FileId = crate::storage::FileId::TxidGrid;
+        const CAPACITY: u64 = 512;
+        const TABLES: usize = 34;
+
+        fn new() -> LsmFixture {
+            let mut storage = crate::grid::sim::SimStorage::new();
+            let mut grid = crate::grid::ExternalGrid::new_empty(Self::FILE, Self::CAPACITY);
+            let keys_per_table = TXID_DATA_KEYS_MAX + 1;
+            let tables = (0..Self::TABLES)
+                .map(|id| {
+                    let keys: Vec<TxidKey> = (0..keys_per_table)
+                        .map(|slot| {
+                            let tx_num = usize_to_u64(id * keys_per_table + slot);
+                            key(tx_num * 3 + 1, tx_num)
+                        })
+                        .collect();
+                    let mut writer = grid.as_writer(&mut storage);
+                    let meta = write_table_to_grid(&mut writer, id as u64, &keys).unwrap();
+                    assert!(meta.storage.is_indexed());
+                    assert_eq!(meta.filter_blocks.len(), 1);
+                    clone_table_meta(&meta)
+                })
+                .collect();
+            let prepared = grid.prepare_checkpoint(&mut storage, None).unwrap();
+            grid.finish_checkpoint(prepared);
+            LsmFixture {
+                storage,
+                grid,
+                tables,
+            }
+        }
+
+        fn open(&mut self, change: impl FnOnce(&mut [TxidTableMeta])) -> Result<(), TxidError> {
+            let mut tables: Vec<_> = self.tables.iter().map(clone_table_meta).collect();
+            change(&mut tables);
+            let mut manifest = TxidManifest::empty();
+            manifest.next_table_id = tables.len() as u64;
+            manifest.levels[0] =
+                std::sync::Arc::new(tables.into_iter().map(std::sync::Arc::new).collect());
+            let payload = manifest.encode_payload().unwrap();
+            let mut writer = self.grid.as_writer(&mut self.storage);
+            let (root, _) = write_manifest_to_grid(&mut writer, &payload).unwrap();
+            let prepared = self
+                .grid
+                .prepare_checkpoint(&mut self.storage, Some(root))
+                .unwrap();
+            self.storage.trace_block_reads();
+            let opened = TxidLsm::open(
+                &self.storage,
+                Self::FILE,
+                prepared.checkpoint(),
+                TxidLsmConfig::DEFAULT,
+            );
+            self.grid.rollback();
+            opened.map(|lsm| {
+                assert_eq!(lsm.manifest.next_table_id, manifest.next_table_id);
+                for (opened, written) in lsm.manifest.levels[0].iter().zip(&*manifest.levels[0]) {
+                    assert_eq!(opened.id, written.id);
+                    assert_eq!(opened.storage, written.storage);
+                    assert_eq!(opened.filter_blocks, written.filter_blocks);
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn txid_lsm_open_coalesces_blocks_of_neighbor_tables_with_one_buffer_per_worker() {
+        let mut fixture = LsmFixture::new();
+        fixture.open(|_| {}).unwrap();
+        let reads = fixture.storage.take_block_reads();
+
+        let caller = std::thread::current().id();
+        let caller_allocs: Vec<usize> = reads
+            .iter()
+            .filter(|read| read.thread == caller)
+            .map(|read| read.thread_buf_allocs)
+            .collect();
+        let free_set_manifest_and_worker_bufs = 3;
+        assert!(
+            caller_allocs.iter().max().unwrap() - caller_allocs.iter().min().unwrap()
+                < free_set_manifest_and_worker_bufs
+        );
+        assert!(
+            reads
+                .iter()
+                .all(|read| read.thread == caller || read.thread_buf_allocs == 1)
+        );
+
+        for [table, next] in fixture.tables.array_windows() {
+            let index_root = table.storage.root().address;
+            let next_filter = next.filter_blocks[0].address;
+            assert_eq!(next_filter.get(), index_root.get() + 1);
+            assert!(
+                reads
+                    .iter()
+                    .any(|read| read.start == index_root && read.blocks == 2)
+            );
+        }
+        let free_set_and_manifest_reads = 2;
+        assert_eq!(
+            reads.len(),
+            LsmFixture::TABLES + 1 + free_set_and_manifest_reads
+        );
+    }
+
+    #[test]
+    fn txid_lsm_open_reports_the_first_fault_in_manifest_order() {
+        type Change = fn(&mut [TxidTableMeta]);
+        let grid_corrupt = |reason| TxidError::Grid(crate::grid::GridError::Corrupt(reason));
+        let checksum_mismatch = grid_corrupt(crate::grid::GridCorruptReason::BlockChecksumMismatch);
+        let truncated = grid_corrupt(crate::grid::GridCorruptReason::BlockTruncated);
+        let out_of_bounds = grid_corrupt(crate::grid::GridCorruptReason::AddressOutOfBounds);
+        let index_header = TxidError::Corrupt(TxidCorruptReason::IndexBlockHeader);
+        let data_order = TxidError::Corrupt(TxidCorruptReason::DataBlockOrder);
+        let table_meta = TxidError::Corrupt(TxidCorruptReason::ManifestTableMeta);
+
+        let mut fixture = LsmFixture::new();
+        let faults: [(&str, TxidError, Change); 9] = [
+            ("filter checksum", checksum_mismatch, |tables| {
+                tables[20].filter_blocks[0].checksum[0] ^= 1;
+            }),
+            ("index checksum", checksum_mismatch, |tables| {
+                let TxidTableStorage::Indexed { index_root, .. } = &mut tables[20].storage else {
+                    panic!("expected indexed table");
+                };
+                index_root.checksum[0] ^= 1;
+            }),
+            ("filter block past the file", truncated, |tables| {
+                tables[20].filter_blocks[0].address =
+                    crate::grid::BlockAddress::new(LsmFixture::CAPACITY).unwrap();
+            }),
+            ("filter block past the grid", out_of_bounds, |tables| {
+                tables[20].filter_blocks[0].address =
+                    crate::grid::BlockAddress::new(LsmFixture::CAPACITY + 1).unwrap();
+            }),
+            ("index maximum key", index_header, |tables| {
+                let tx_num = tables[12].max_tx_num - 1;
+                tables[12].max_key = key(tx_num * 3 + 1, tx_num);
+            }),
+            ("index minimum key", data_order, |tables| {
+                let tx_num = tables[12].min_tx_num + 1;
+                tables[12].min_key = key(tx_num * 3 + 1, tx_num);
+            }),
+            ("repeated table id", table_meta, |tables| {
+                tables[9].id = tables[3].id;
+            }),
+            ("filter before table id", checksum_mismatch, |tables| {
+                tables[5].filter_blocks[0].checksum[0] ^= 1;
+                tables[9].id = tables[3].id;
+            }),
+            ("table id before filter", table_meta, |tables| {
+                tables[9].id = tables[3].id;
+                tables[20].filter_blocks[0].checksum[0] ^= 1;
+            }),
+        ];
+        for (name, expected, change) in faults {
+            assert_eq!(fixture.open(change), Err(expected), "{name}");
+        }
+
+        fixture
+            .open(|tables| tables[20].filter_blocks = tables[8].filter_blocks.clone())
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_posix_txid_lsm_open_against_sequential_reads() {
+        let file = crate::storage::FileId::TxidGrid;
+        let table_count = 512u64;
+        let keys_per_table = 40_000u64;
+        let rounds = 7;
+        let dir = std::env::temp_dir().join(format!("elo-txid-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut storage = crate::storage::PosixStorage::open(&dir).unwrap();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 1 << 14);
+        let mut manifest = TxidManifest::empty();
+        manifest.next_table_id = table_count;
+        for id in 0..table_count {
+            let keys: Vec<TxidKey> = (0..keys_per_table)
+                .map(|slot| key(id * keys_per_table + slot, id * keys_per_table + slot))
+                .collect();
+            let mut writer = grid.as_writer(&mut storage);
+            let meta = write_table_to_grid(&mut writer, id, &keys).unwrap();
+            assert!(meta.storage.is_indexed());
+            std::sync::Arc::make_mut(&mut manifest.levels[1]).push(meta);
+        }
+        let payload = manifest.encode_payload().unwrap();
+        let mut writer = grid.as_writer(&mut storage);
+        let (root, _) = write_manifest_to_grid(&mut writer, &payload).unwrap();
+        let prepared = grid.prepare_checkpoint(&mut storage, Some(root)).unwrap();
+        crate::storage::Storage::sync(&mut storage, file).unwrap();
+
+        let reader = grid.as_reader(&storage);
+        let mut sequential_times = Vec::new();
+        let mut open_times = Vec::new();
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            for meta in manifest.levels[1].iter() {
+                let TxidTableStorage::Indexed { index_root, chunks } = &meta.storage else {
+                    panic!("expected indexed table");
+                };
+                let raw_index = reader
+                    .read_block(*index_root, crate::grid::UserBlockKind::TableIndex)
+                    .unwrap();
+                assert_eq!(&decode_index_block(&raw_index).unwrap().chunks, chunks);
+                let mut bytes = Vec::new();
+                for batch in meta
+                    .filter_blocks
+                    .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
+                {
+                    let kind = crate::grid::UserBlockKind::Filter;
+                    bytes.extend(reader.read_blocks(batch, kind).unwrap().concat());
+                }
+                assert_eq!(
+                    crate::utxo_forest::BinaryFuse8::decode(&bytes).unwrap(),
+                    meta.filter
+                );
+            }
+            sequential_times.push(start.elapsed());
+
+            let start = std::time::Instant::now();
+            let opened = TxidLsm::open(
+                &storage,
+                file,
+                prepared.checkpoint(),
+                TxidLsmConfig::DEFAULT,
+            )
+            .unwrap();
+            open_times.push(start.elapsed());
+            assert_eq!(opened.manifest.table_count() as u64, table_count);
+        }
+        drop(storage);
+        std::fs::remove_dir_all(&dir).unwrap();
+        sequential_times.sort_unstable();
+        open_times.sort_unstable();
+        eprintln!(
+            "txid lsm open: tables={table_count} parallelism={:?} sequential min={:?} median={:?} | open min={:?} median={:?}",
+            std::thread::available_parallelism(),
+            sequential_times[0],
+            sequential_times[rounds / 2],
+            open_times[0],
+            open_times[rounds / 2],
+        );
+        assert!(open_times[rounds / 2] < sequential_times[rounds / 2]);
     }
 }
