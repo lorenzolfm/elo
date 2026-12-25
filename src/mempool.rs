@@ -724,14 +724,6 @@ impl Mempool {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn clear(&mut self) {
-        let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
-        let evicted = self.evict(ids);
-        self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
-        self.publish();
-    }
-
     pub(crate) fn clear_on_fault(&mut self) -> u64 {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
         let evicted = self.evict(ids);
@@ -2306,7 +2298,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_on_fault_counts_fault_evictions_separately_from_reorg() {
+    fn clear_on_fault_counts_only_fault_evictions() {
         let mut pool = pool(10_000_000);
         let first = spend(&[(txid(1), 0)], 1, 0);
         let second = spend(&[(txid(2), 0)], 1, 0);
@@ -2315,15 +2307,11 @@ mod tests {
         assert_eq!(pool.clear_on_fault(), 2);
         let stats = *pool.watch_stats().borrow();
         assert_eq!(stats.transactions, 0);
-        assert_eq!(stats.evictions.fault, 2);
-        assert_eq!(stats.evictions.reorg, 0);
-
-        add(&mut pool, &first, 1_000);
-        pool.clear();
-        let stats = *pool.watch_stats().borrow();
-        assert_eq!(stats.transactions, 0);
-        assert_eq!(stats.evictions.fault, 2);
-        assert_eq!(stats.evictions.reorg, 1);
+        let expected = super::Evictions {
+            fault: 2,
+            ..super::Evictions::default()
+        };
+        assert_eq!(stats.evictions, expected);
     }
 
     #[test]

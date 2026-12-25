@@ -63,7 +63,7 @@ impl Reorg {
 pub(crate) struct Wipe {
     pub(crate) evicted: u64,
     pub(crate) height: usize,
-    pub(crate) error: crate::mempool_accept::Error,
+    pub(crate) fault: crate::mempool_accept::Fault,
 }
 
 #[derive(Debug)]
@@ -102,14 +102,14 @@ impl MempoolFollower {
     ) -> Option<Wipe> {
         match self.sync(chain, mempool, now) {
             Ok(()) => None,
-            Err(error) => {
+            Err(fault) => {
                 self.reorg = None;
                 mempool.count_sync_error();
                 let evicted = mempool.clear_on_fault();
                 Some(Wipe {
                     evicted,
                     height: self.height,
-                    error,
+                    fault,
                 })
             }
         }
@@ -120,7 +120,7 @@ impl MempoolFollower {
         chain: &mut crate::chain::ChainInner,
         mempool: &mut crate::mempool::Mempool,
         now: u64,
-    ) -> Result<(), crate::mempool_accept::Error> {
+    ) -> Result<(), crate::mempool_accept::Fault> {
         let connected = chain.take_connected();
         let fork_height = match connected.first() {
             Some(first) => first.height - 1,
@@ -466,8 +466,8 @@ mod tests {
         assert_eq!(wipe.evicted, before_count);
         assert_eq!(wipe.height, height + 1);
         assert!(matches!(
-            wipe.error,
-            crate::mempool_accept::Error::Mempool(_)
+            wipe.fault,
+            crate::mempool_accept::Fault::Mempool(_)
         ));
         let stats = *node.mempool.watch_stats().borrow();
         assert_eq!(stats.evictions.fault, before_count);

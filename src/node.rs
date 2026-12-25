@@ -617,17 +617,17 @@ type RelayJob = std::pin::Pin<
     >,
 >;
 
-const MEMPOOL_ERROR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const RELAY_WARNING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Default)]
-struct MempoolErrorThrottle {
+struct RelayWarningThrottle {
     last: Option<tokio::time::Instant>,
 }
 
-impl MempoolErrorThrottle {
+impl RelayWarningThrottle {
     fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
         let emit = self.last.is_none_or(|last_time| {
-            now.saturating_duration_since(last_time) >= MEMPOOL_ERROR_LOG_INTERVAL
+            now.saturating_duration_since(last_time) >= RELAY_WARNING_INTERVAL
         });
         if emit {
             self.last = Some(now);
@@ -664,7 +664,8 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     relay: crate::tx_relay::TxRelay,
     relay_events: RelayEvents,
     relay_tip: bitcoin_hashes::sha256d::Hash,
-    mempool_error_throttle: MempoolErrorThrottle,
+    mempool_error_throttle: RelayWarningThrottle,
+    relay_lag_throttle: RelayWarningThrottle,
     deferred_chain_work: std::collections::VecDeque<DeferredChainWork>,
     draining_deferred_chain_work: bool,
     pending_schedule: bool,
@@ -778,7 +779,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             relay: crate::tx_relay::TxRelay::new(now_instant.into_std()),
             relay_events,
             relay_tip,
-            mempool_error_throttle: MempoolErrorThrottle::default(),
+            mempool_error_throttle: RelayWarningThrottle::default(),
+            relay_lag_throttle: RelayWarningThrottle::default(),
             deferred_chain_work: std::collections::VecDeque::new(),
             draining_deferred_chain_work: false,
             pending_schedule: false,
@@ -1696,41 +1698,44 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         event: RelayEvent,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<(), RunStop> {
-        let now_instant = tokio::time::Instant::now();
-        let now = now_instant.into_std();
-        let done = match event {
+        let now = tokio::time::Instant::now();
+        match event {
             RelayEvent::Announced(announcement) => {
                 self.relay.announce(announcement);
-                return Ok(());
+                Ok(())
             }
             RelayEvent::AnnouncementsLagged(skipped) => {
                 self.metrics.record_tx_relay_lagged_announcements(skipped);
-                self.relay.schedule_unbroadcast(now);
-                on_log(&crate::logging::Event::RelayLag { skipped }).map_err(RunStop::Stdout)?;
-                return Ok(());
+                self.relay.schedule_unbroadcast(now.into_std());
+                if self.relay_lag_throttle.should_emit(now) {
+                    on_log(&crate::logging::Event::RelayLag { skipped })
+                        .map_err(RunStop::Stdout)?;
+                }
+                Ok(())
             }
-            RelayEvent::MempoolWiped(wipe) => {
-                on_log(&crate::logging::Event::MempoolWipe {
-                    evicted: wipe.evicted,
-                    height: wipe.height,
-                    reason: &wipe.error,
-                })
-                .map_err(RunStop::Stdout)?;
-                return Ok(());
-            }
-            RelayEvent::JobDone(done) => done.map_err(|_| chain_closed_stop())?,
-        };
-        let outcome = self.relay.finish_job(done, now);
-        if let Some(fault) = outcome.accept_fault
-            && self.mempool_error_throttle.should_emit(now_instant)
-        {
-            on_log(&crate::logging::Event::MempoolError {
-                kind: fault.kind(),
-                reason: &fault,
+            RelayEvent::MempoolWiped(wipe) => on_log(&crate::logging::Event::MempoolWipe {
+                evicted: wipe.evicted,
+                height: wipe.height,
+                reason: &wipe.fault,
             })
-            .map_err(RunStop::Stdout)?;
+            .map_err(RunStop::Stdout),
+            RelayEvent::JobDone(done) => {
+                let done = done.map_err(|_| chain_closed_stop())?;
+                match self.relay.finish_job(done, now.into_std()) {
+                    Ok(outbounds) => self.send_relay(outbounds, on_log).await,
+                    Err(fault) => {
+                        if self.mempool_error_throttle.should_emit(now) {
+                            on_log(&crate::logging::Event::MempoolError {
+                                kind: fault.kind(),
+                                reason: &fault,
+                            })
+                            .map_err(RunStop::Stdout)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
         }
-        self.send_relay(outcome.outbounds, on_log).await
     }
 
     async fn send_relay(
@@ -4202,11 +4207,6 @@ enum RelayEvent {
     JobDone(Result<crate::tx_relay::JobDone, crate::chain_owner::ChainCallError>),
 }
 
-enum AnnouncementRecv {
-    Announced(crate::tx_relay::Announcement),
-    Lagged(u64),
-}
-
 fn chain_closed_stop() -> RunStop {
     RunStop::Fatal(crate::net::RunError::ChainClosed.to_string())
 }
@@ -4221,11 +4221,11 @@ fn shuffle_candidates<T>(items: &mut [T], rng: &mut impl crate::addrman::AddrRng
 
 async fn next_announcement(
     announcements: &mut tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement>,
-) -> AnnouncementRecv {
+) -> RelayEvent {
     match announcements.recv().await {
-        Ok(announcement) => AnnouncementRecv::Announced(announcement),
+        Ok(announcement) => RelayEvent::Announced(announcement),
         Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-            AnnouncementRecv::Lagged(skipped)
+            RelayEvent::AnnouncementsLagged(skipped)
         }
         Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending().await,
     }
@@ -4317,12 +4317,8 @@ async fn next_owner_event(
                 RelayEvent::MempoolWiped(wipe),
             )));
         }
-        if let std::task::Poll::Ready(received) = announced.as_mut().poll(context) {
-            let relay_event = match received {
-                AnnouncementRecv::Announced(announcement) => RelayEvent::Announced(announcement),
-                AnnouncementRecv::Lagged(skipped) => RelayEvent::AnnouncementsLagged(skipped),
-            };
-            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(relay_event)));
+        if let std::task::Poll::Ready(event) = announced.as_mut().poll(context) {
+            return std::task::Poll::Ready(OwnerLoopEvent::Relay(Box::new(event)));
         }
         if let Some(running) = job.as_mut()
             && let std::task::Poll::Ready(done) = running.as_mut().poll(context)
@@ -14735,7 +14731,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_lag_logs_increments_metric_and_schedules_unbroadcast_recovery() {
+    fn a_relay_lag_is_counted_logged_once_per_interval_and_schedules_recovery() {
         runtime().block_on(async {
             let chain = crate::chain_owner::test_support::TestChain::new(
                 crate::chainparams::Network::Regtest,
@@ -14753,31 +14749,12 @@ mod tests {
             );
 
             let sender = chain.handle.announcements_sender();
-            let skipped = 15_u64;
-            for index in 0..(4_096 + skipped) {
-                let mut bytes = [0_u8; 32];
-                bytes[..8].copy_from_slice(&index.to_le_bytes());
-                let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(bytes);
-                let _ = sender.send(crate::tx_relay::Announcement {
-                    txid: hash,
-                    wtxid: hash,
-                    fee_sats: 1_000,
-                    virtual_size: 200,
-                });
-            }
-
-            let event = super::next_owner_event(
-                &mut node.inbox_rx,
-                &mut node.in_flight_addrman_save,
-                &mut node.in_flight_connect,
-                &mut node.relay_events,
-                &mut node.decode_pool,
-                &mut node.rpc_requests,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-            )
-            .await;
-            let super::OwnerLoopEvent::Relay(relay_event) = event else {
-                panic!("expected relay lag event");
+            let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
+            let announcement = crate::tx_relay::Announcement {
+                txid: hash,
+                wtxid: hash,
+                fee_sats: 1_000,
+                virtual_size: 200,
             };
             let mut lines = Vec::new();
             let mut on_log = |event: &crate::logging::Event<'_>| {
@@ -14786,17 +14763,34 @@ mod tests {
                 lines.push(String::from_utf8(buf).unwrap());
                 Ok(())
             };
-            node.handle_relay_event(*relay_event, &mut on_log)
-                .await
-                .unwrap();
+            for sent in [4_096 + 15, 7] {
+                for _ in 0..sent {
+                    assert!(sender.send(announcement).is_ok());
+                }
+                let event = super::next_owner_event(
+                    &mut node.inbox_rx,
+                    &mut node.in_flight_addrman_save,
+                    &mut node.in_flight_connect,
+                    &mut node.relay_events,
+                    &mut node.decode_pool,
+                    &mut node.rpc_requests,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+                )
+                .await;
+                let super::OwnerLoopEvent::Relay(relay_event) = event else {
+                    panic!("expected relay lag event");
+                };
+                node.handle_relay_event(*relay_event, &mut on_log)
+                    .await
+                    .unwrap();
+            }
 
-            assert_eq!(
-                lines,
-                vec![format!("level=warn event=relay_lag skipped={skipped}\n")]
+            assert_eq!(lines, ["level=warn event=relay_lag skipped=15\n"]);
+            assert!(
+                metrics
+                    .text()
+                    .contains("elo_tx_relay_lagged_announcements_total 22\n")
             );
-            assert!(metrics.text().contains(&format!(
-                "elo_tx_relay_lagged_announcements_total {skipped}\n"
-            )));
             let job = node.relay.next_job(&node.relay_conditions(), |_| true);
             assert!(matches!(
                 job,
@@ -14821,7 +14815,7 @@ mod tests {
             let _ = wipe_sender.send(crate::mempool_follow::Wipe {
                 evicted: 7,
                 height: 100,
-                error: crate::mempool_accept::Error::Mempool(crate::mempool::Error::Oversized),
+                fault: crate::mempool_accept::Fault::Mempool(crate::mempool::Error::Oversized),
             });
 
             let event = super::next_owner_event(
@@ -14896,7 +14890,7 @@ mod tests {
                 else {
                     panic!("missing find_unknown job");
                 };
-                node.relay.finish_job(
+                let requested = node.relay.finish_job(
                     crate::tx_relay::JobDone::FoundUnknown {
                         peer,
                         hashes: hashes.clone(),
@@ -14904,6 +14898,7 @@ mod tests {
                     },
                     now,
                 );
+                assert_eq!(requested.unwrap().len(), 1);
                 node.relay.receive_transaction(peer_id, tx.clone(), None);
                 let Some(crate::tx_relay::Job::Accept(received)) =
                     node.relay.next_job(&conditions, |_| true)
@@ -14913,9 +14908,7 @@ mod tests {
                 node.handle_relay_event(
                     super::RelayEvent::JobDone(Ok(crate::tx_relay::JobDone::Accepted(
                         received,
-                        Err(crate::mempool_accept::Error::Mempool(
-                            crate::mempool::Error::Oversized,
-                        )),
+                        Err(crate::mempool::Error::Oversized.into()),
                     ))),
                     &mut on_error_log,
                 )

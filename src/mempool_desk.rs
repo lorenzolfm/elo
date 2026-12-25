@@ -42,7 +42,7 @@ pub(crate) enum MempoolCommand {
     Test {
         transactions: Vec<crate::transaction::Transaction>,
         clock: u64,
-        reply: Reply<Result<Tests, crate::mempool_accept::Error>>,
+        reply: Reply<Result<Tests, crate::mempool_accept::Fault>>,
     },
     Info {
         clock: u64,
@@ -76,8 +76,8 @@ pub(crate) enum MempoolCommand {
         entries: Vec<crate::protocol::TxEntry>,
         reply: Reply<Served>,
     },
-    AnnounceUnbroadcast {
-        reply: Reply<()>,
+    FindUnbroadcast {
+        reply: Reply<Vec<crate::tx_relay::Announcement>>,
     },
     Unspent {
         outpoint: crate::transaction::NonNullOutPoint,
@@ -228,13 +228,14 @@ impl MempoolDesk {
                 let served = entries.into_iter().map(|entry| self.serve(entry)).collect();
                 let _ = reply.send(served);
             }
-            MempoolCommand::AnnounceUnbroadcast { reply } => {
-                for entry in self.mempool.unbroadcast() {
-                    let _ = self
-                        .announcements
-                        .send(crate::tx_relay::Announcement::of(entry));
-                }
-                let _ = reply.send(());
+            MempoolCommand::FindUnbroadcast { reply } => {
+                let unbroadcast = self
+                    .mempool
+                    .unbroadcast()
+                    .take(crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX)
+                    .map(crate::tx_relay::Announcement::of)
+                    .collect();
+                let _ = reply.send(unbroadcast);
             }
             MempoolCommand::Unspent {
                 outpoint,

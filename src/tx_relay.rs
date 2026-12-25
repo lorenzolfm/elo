@@ -140,8 +140,7 @@ impl Job {
                 JobDone::Served { peer, transactions }
             }
             Job::AnnounceUnbroadcast => {
-                chain.announce_unbroadcast().await?;
-                JobDone::AnnouncedUnbroadcast
+                JobDone::FoundUnbroadcast(chain.unbroadcast_transactions().await?)
             }
         })
     }
@@ -160,7 +159,7 @@ pub(crate) enum JobDone {
         peer: PeerId,
         transactions: crate::mempool_desk::Served,
     },
-    AnnouncedUnbroadcast,
+    FoundUnbroadcast(Vec<Announcement>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -351,36 +350,6 @@ pub(crate) struct Conditions {
     pub(crate) min_sat_per_kvb: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AcceptFault {
-    Storage(crate::storage::StorageError),
-    Mempool(crate::mempool::Error),
-}
-
-impl AcceptFault {
-    pub(crate) const fn kind(self) -> &'static str {
-        match self {
-            AcceptFault::Storage(_) => "storage",
-            AcceptFault::Mempool(_) => "mempool",
-        }
-    }
-}
-
-impl std::fmt::Display for AcceptFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            AcceptFault::Storage(error) => write!(f, "{error}"),
-            AcceptFault::Mempool(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct JobOutcome {
-    pub(crate) outbounds: Vec<(PeerId, Outbound)>,
-    pub(crate) accept_fault: Option<AcceptFault>,
-}
-
 pub(crate) struct TxRelay {
     peers: std::collections::BTreeMap<PeerId, Peer>,
     requested: std::collections::HashMap<crate::protocol::TxHash, Instant>,
@@ -433,14 +402,10 @@ impl TxRelay {
     }
 
     pub(crate) fn schedule_unbroadcast(&mut self, now: Instant) {
-        let earliest = match self.last_unbroadcast {
-            Some(last) => last + LAG_UNBROADCAST_COOLDOWN,
-            None => now,
-        };
-        let target = now.max(earliest);
-        if target < self.next_unbroadcast {
-            self.next_unbroadcast = target;
-        }
+        let earliest = self
+            .last_unbroadcast
+            .map_or(now, |last| now.max(last + LAG_UNBROADCAST_COOLDOWN));
+        self.next_unbroadcast = self.next_unbroadcast.min(earliest);
     }
 
     pub(crate) fn add_peer(&mut self, id: PeerId, id_kind: IdKind, now: Instant) {
@@ -690,7 +655,11 @@ impl TxRelay {
         None
     }
 
-    pub(crate) fn finish_job(&mut self, done: JobDone, now: Instant) -> JobOutcome {
+    pub(crate) fn finish_job(
+        &mut self,
+        done: JobDone,
+        now: Instant,
+    ) -> Result<Vec<(PeerId, Outbound)>, crate::mempool_accept::Fault> {
         match done {
             JobDone::FoundUnknown {
                 peer: id,
@@ -698,7 +667,7 @@ impl TxRelay {
                 unknown,
             } => {
                 let Some(peer) = self.peers.get_mut(&id) else {
-                    return JobOutcome::default();
+                    return Ok(Vec::new());
                 };
                 for hash in hashes {
                     if !unknown.contains(&hash) && peer.in_flight.remove(&hash).is_some() {
@@ -710,18 +679,15 @@ impl TxRelay {
                     .filter(|hash| peer.in_flight.contains_key(hash))
                     .collect();
                 if wanted.is_empty() {
-                    return JobOutcome::default();
+                    return Ok(Vec::new());
                 }
                 let get_data = crate::protocol::TxEntries::request(wanted.into_iter());
-                JobOutcome {
-                    outbounds: vec![(id, Outbound::GetData(get_data))],
-                    accept_fault: None,
-                }
+                Ok(vec![(id, Outbound::GetData(get_data))])
             }
-            JobDone::Accepted(received, result) => JobOutcome {
-                outbounds: Vec::new(),
-                accept_fault: self.finish_accept(*received, result, now),
-            },
+            JobDone::Accepted(received, result) => {
+                self.finish_accept(*received, result, now)?;
+                Ok(Vec::new())
+            }
             JobDone::Served { peer, transactions } => {
                 let mut missing = Vec::new();
                 let mut outbounds = Vec::with_capacity(transactions.len() + 1);
@@ -737,12 +703,15 @@ impl TxRelay {
                         Outbound::NotFound(crate::protocol::TxEntries::new(missing)),
                     ));
                 }
-                JobOutcome {
-                    outbounds,
-                    accept_fault: None,
-                }
+                Ok(outbounds)
             }
-            JobDone::AnnouncedUnbroadcast => JobOutcome::default(),
+            JobDone::FoundUnbroadcast(announcements) => {
+                assert!(announcements.len() <= crate::p2p_bounds::TX_ANNOUNCE_QUEUE_MAX);
+                for announcement in announcements {
+                    self.announce(announcement);
+                }
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -751,7 +720,7 @@ impl TxRelay {
         received: Received,
         result: AcceptResult,
         now: Instant,
-    ) -> Option<AcceptFault> {
+    ) -> Result<(), crate::mempool_accept::Fault> {
         use crate::mempool_accept::{Error, Reject, Rule};
         self.forget(received.txid, received.wtxid);
         match result {
@@ -760,13 +729,11 @@ impl TxRelay {
                 for orphan in children {
                     self.accept_queue.push_back(Box::new(orphan.received));
                 }
-                None
             }
             Err(Error::Reject(Reject::Rule(Rule::MissingInputs))) => {
                 self.keep_orphan(received, now);
-                None
             }
-            Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => None,
+            Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => {}
             Err(Error::Reject(reject)) => {
                 let may_lack_witness = !received.transaction.has_witness()
                     && matches!(
@@ -778,11 +745,10 @@ impl TxRelay {
                 if !may_lack_witness {
                     self.reject(&received);
                 }
-                None
             }
-            Err(Error::Storage(error)) => Some(AcceptFault::Storage(error)),
-            Err(Error::Mempool(error)) => Some(AcceptFault::Mempool(error)),
+            Err(Error::Fault(fault)) => return Err(fault),
         }
+        Ok(())
     }
 
     fn reject(&mut self, received: &Received) {
@@ -926,7 +892,7 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::{Announcement, Conditions, IdKind, Job, JobDone, Outbound, PeerId, TxRelay};
-    use crate::mempool_accept::{Error, Reject, Rule};
+    use crate::mempool_accept::{Error, Fault, Reject, Rule};
     use crate::protocol::{TxEncoding, TxEntries, TxEntry, TxHash};
 
     type Instant = std::time::Instant;
@@ -1013,7 +979,7 @@ mod tests {
                 };
                 let get_data = TxEntries::request(hashes.iter().copied());
                 let expected = vec![(peer, Outbound::GetData(get_data))];
-                assert_eq!(relay.finish_job(done, now).outbounds, expected);
+                assert_eq!(relay.finish_job(done, now), Ok(expected));
                 Some((peer, hashes))
             }
             None => None,
@@ -1043,9 +1009,7 @@ mod tests {
         };
         assert_eq!(received.transaction, *transaction);
         let done = JobDone::Accepted(received, result);
-        let outcome = relay.finish_job(done, now);
-        assert!(outcome.outbounds.is_empty());
-        assert_eq!(outcome.accept_fault, None);
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
     }
 
     fn rule(rule: Rule) -> Result<(), Error> {
@@ -1106,8 +1070,8 @@ mod tests {
         };
         let get_data = TxEntries::request([wtxid(2).hash()].into_iter());
         assert_eq!(
-            relay.finish_job(done, now).outbounds,
-            [(A, Outbound::GetData(get_data))]
+            relay.finish_job(done, now),
+            Ok(vec![(A, Outbound::GetData(get_data))])
         );
         assert_eq!(relay.requested.len(), 1);
         assert_eq!(relay.peers[&A].in_flight.len(), 1);
@@ -1286,7 +1250,10 @@ mod tests {
         relay.rejects.insert(TxHash::Txid(hash(1)));
         let child = transaction(hash(1), 0);
         let received = super::Received::new(A, child.clone(), None);
-        relay.finish_accept(received, rule(Rule::MissingInputs), now);
+        assert_eq!(
+            relay.finish_accept(received, rule(Rule::MissingInputs), now),
+            Ok(())
+        );
         assert!(relay.orphanage.orphans.is_empty());
         assert!(relay.rejects.contains(&TxHash::Wtxid(child.wtxid())));
     }
@@ -1358,7 +1325,7 @@ mod tests {
         let mut is_remembered = |transaction: &Transaction, reason| {
             relay.tip_changed();
             let received = super::Received::new(A, transaction.clone(), None);
-            relay.finish_accept(received, rule(reason), now);
+            assert_eq!(relay.finish_accept(received, rule(reason), now), Ok(()));
             [
                 TxHash::Txid(transaction.txid()),
                 TxHash::Wtxid(transaction.wtxid()),
@@ -1430,11 +1397,11 @@ mod tests {
         let transactions = vec![(entries[0], Some(vec![5])), (hidden, None)];
         let done = JobDone::Served { peer, transactions };
         assert_eq!(
-            relay.finish_job(done, now).outbounds,
-            [
+            relay.finish_job(done, now),
+            Ok(vec![
                 (A, Outbound::Tx(vec![5])),
                 (A, Outbound::NotFound(TxEntries::new(vec![hidden]))),
-            ]
+            ])
         );
         invs(&mut relay, now + MINUTE);
         relay.receive_get_data(A, vec![hidden]);
@@ -1484,52 +1451,44 @@ mod tests {
     }
 
     #[test]
-    fn internal_accept_errors_surface_fault_without_rejecting_tx() {
+    fn an_accept_fault_surfaces_without_rejecting_the_transaction() {
         let now = Instant::now();
         let mut relay = two_peers(now);
-        let parent = hash(9);
-        let first = transaction(parent, 1);
-        let second = transaction(parent, 2);
-        let storage_err = crate::storage::StorageError::NeedsRecovery;
-        let mempool_err = crate::mempool::Error::Oversized;
+        let faults = [
+            Fault::Storage(crate::storage::StorageError::NeedsRecovery),
+            Fault::Mempool(crate::mempool::Error::Oversized),
+        ];
+        for (tag, fault) in (1..).zip(faults) {
+            let transaction = transaction(hash(9), tag);
+            let entry = TxEntry::Wtxid(transaction.wtxid());
+            relay.receive_inv(A, &[entry], now);
+            assert!(request(&mut relay, now).is_some());
+            relay.receive_transaction(A, transaction, None);
+            let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
+                panic!("missing accept job");
+            };
+            let done = JobDone::Accepted(received, Err(Error::Fault(fault)));
+            assert_eq!(relay.finish_job(done, now), Err(fault));
+            assert!(!relay.rejects.contains(&entry.hash()));
+        }
+        assert_eq!(faults.map(Fault::kind), ["storage", "mempool"]);
+    }
 
-        let first_wtxid = TxEntry::Wtxid(first.wtxid());
-        relay.receive_inv(A, &[first_wtxid], now);
-        assert!(request(&mut relay, now).is_some());
-        relay.receive_transaction(A, first.clone(), None);
-        let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
-            panic!("missing accept job");
-        };
-        let outcome = relay.finish_job(
-            JobDone::Accepted(received, Err(Error::Storage(storage_err))),
-            now,
-        );
-        assert!(outcome.outbounds.is_empty());
-        assert_eq!(
-            outcome.accept_fault,
-            Some(super::AcceptFault::Storage(storage_err))
-        );
-        assert_eq!(outcome.accept_fault.unwrap().kind(), "storage");
-        assert!(!relay.rejects.contains(&first_wtxid.hash()));
-
-        let second_wtxid = TxEntry::Wtxid(second.wtxid());
-        relay.receive_inv(A, &[second_wtxid], now);
-        assert!(request(&mut relay, now).is_some());
-        relay.receive_transaction(A, second.clone(), None);
-        let Some(Job::Accept(received)) = relay.next_job(&conditions(now), |_| true) else {
-            panic!("missing accept job");
-        };
-        let outcome = relay.finish_job(
-            JobDone::Accepted(received, Err(Error::Mempool(mempool_err))),
-            now,
-        );
-        assert!(outcome.outbounds.is_empty());
-        assert_eq!(
-            outcome.accept_fault,
-            Some(super::AcceptFault::Mempool(mempool_err))
-        );
-        assert_eq!(outcome.accept_fault.unwrap().kind(), "mempool");
-        assert!(!relay.rejects.contains(&second_wtxid.hash()));
+    #[test]
+    fn unbroadcast_transactions_are_announced_to_the_peers_that_lack_them() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        relay.receive_inv(A, &[wtxid(1)], now);
+        let unbroadcast = [1, 2].map(|tag| Announcement {
+            txid: hash(tag),
+            wtxid: hash(tag),
+            fee_sats: 1_000,
+            virtual_size: 200,
+        });
+        let done = JobDone::FoundUnbroadcast(unbroadcast.to_vec());
+        assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
+        assert_eq!(relay.peers[&A].announce_queue, [unbroadcast[1]]);
+        assert_eq!(relay.peers[&B].announce_queue, unbroadcast);
     }
 
     #[test]

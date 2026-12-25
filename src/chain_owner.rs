@@ -1177,7 +1177,7 @@ impl ChainHandle {
         &self,
         transactions: Vec<crate::transaction::Transaction>,
         clock: u64,
-    ) -> Result<Result<crate::mempool_desk::Tests, crate::mempool_accept::Error>, ChainCallError>
+    ) -> Result<Result<crate::mempool_desk::Tests, crate::mempool_accept::Fault>, ChainCallError>
     {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Test {
             transactions,
@@ -1260,11 +1260,11 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn announce_unbroadcast(&self) -> Result<(), ChainCallError> {
-        self.call_mempool(
-            |reply| crate::mempool_desk::MempoolCommand::AnnounceUnbroadcast { reply },
-        )
-        .await
+    pub(crate) async fn unbroadcast_transactions(
+        &self,
+    ) -> Result<Vec<crate::tx_relay::Announcement>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FindUnbroadcast { reply })
+            .await
     }
 
     pub(crate) fn watch_announcements(
@@ -2077,6 +2077,41 @@ mod tests {
         );
         drop(handle);
         drop(owner);
+    }
+
+    #[test]
+    fn finding_unbroadcast_transactions_keeps_the_queued_announcements() {
+        let transactions = &crate::fixtures::mempool_accept::TRANSACTIONS;
+        let (_, hex, _) = transactions
+            .iter()
+            .find(|(_, _, expected)| *expected == "ok")
+            .unwrap();
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let transaction = crate::fixtures::transaction(hex);
+            let txid = transaction.txid();
+            let sent = chain.handle.send_transaction(transaction, 0, 7).await;
+            assert_eq!(sent.unwrap(), Ok(crate::mempool_accept::Sent::Accepted));
+            let mut announcements = chain.handle.watch_announcements();
+            let sender = chain.handle.announcements_sender();
+            let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]);
+            let live = crate::tx_relay::Announcement {
+                txid: hash,
+                wtxid: hash,
+                fee_sats: 1_000,
+                virtual_size: 200,
+            };
+            for _ in 0..4_096 {
+                assert!(sender.send(live).is_ok());
+            }
+            let unbroadcast = chain.handle.unbroadcast_transactions().await.unwrap();
+            let txids: Vec<_> = unbroadcast.iter().map(|found| found.txid).collect();
+            assert_eq!(txids, [txid]);
+            for _ in 0..4_096 {
+                assert_eq!(announcements.try_recv(), Ok(live));
+            }
+        });
     }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
