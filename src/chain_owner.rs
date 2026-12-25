@@ -2015,10 +2015,12 @@ impl Owner {
         &mut self,
         commands: &mut tokio::sync::mpsc::Receiver<ChainCommand>,
     ) -> Option<OwnerEvent> {
-        if self.running_job.is_none()
-            && let Some(command) = self.deferred.pop_front()
+        if let Some(index) = self
+            .deferred
+            .iter()
+            .position(|command| !self.must_wait(command))
         {
-            return Some(OwnerEvent::Command(command));
+            return self.deferred.remove(index).map(OwnerEvent::Command);
         }
         block_on_poll(|context| {
             if let Some(job) = &mut self.running_job
@@ -4342,6 +4344,38 @@ mod tests {
         });
         let reopened = reopened_after_power_loss(&sim.storage);
         assert_eq!(reopened.connected_height(), sim.next_height);
+    }
+
+    #[test]
+    fn a_read_that_waited_for_a_checkpoint_does_not_wait_for_the_compaction() {
+        let mut sim = SimOwner::before_first_compaction();
+        let connecting_hash = sim.blocks[sim.next_height - 1].header.hash();
+        block_on(async {
+            let handle = sim.handle.clone();
+            let (outcome, held_checkpoint) = sim.hold_connect_at(StorageStage::Checkpoint).await;
+            let mut restart = std::pin::pin!(handle.restart_if_below(crate::pow::Work::ZERO));
+            assert!(is_pending(restart.as_mut()).await);
+            let mut mining = std::pin::pin!(handle.mining_base(crate::fixtures::CLOCK));
+            assert!(is_pending(mining.as_mut()).await);
+            let commit = sim.storage.pause_next(
+                crate::storage::FileId::Superblock,
+                crate::storage::Operation::Sync,
+            );
+            drop(held_checkpoint);
+            let held_commit = commit.wait();
+            let compaction = pause_grid_sync(&sim.storage);
+            drop(held_commit);
+            let held_compaction = compaction.wait();
+            assert_connected(&outcome.await.unwrap(), sim.next_height);
+            let base = tokio::time::timeout(std::time::Duration::from_secs(10), mining)
+                .await
+                .expect("the read must not wait for the compaction");
+            assert_eq!(base.unwrap().prev_hash, connecting_hash);
+            assert!(is_pending(restart.as_mut()).await);
+            drop(held_compaction);
+            restart.await.unwrap().unwrap();
+            sim.shutdown().await.unwrap();
+        });
     }
 
     #[test]
