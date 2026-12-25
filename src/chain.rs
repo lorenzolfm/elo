@@ -2816,6 +2816,7 @@ impl ChainInner {
         if height > indexes.txpos?.min(indexes.txid?) {
             return None;
         }
+        assert!(height <= self.connected_height());
         TxIndexLookupPlan::new(&store, target_txid).ok()
     }
 

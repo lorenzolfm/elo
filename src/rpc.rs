@@ -2156,12 +2156,18 @@ impl Server {
         + Send
         + 'static,
     ) -> Result<DispatchReply, DispatchError> {
-        let permit = self
-            .block_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the block read semaphore is never closed");
+        let read_slot = self.block_read_slot().await;
+        self.with_block_in_slot(hash, read_slot, execute).await
+    }
+
+    async fn with_block_in_slot(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+        read_slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
         let plan = self
             .chain
             .block_read_plan(hash)
@@ -2169,7 +2175,7 @@ impl Server {
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _read_slot = read_slot;
             execute(plan)
         })
         .await
@@ -2615,7 +2621,7 @@ impl Server {
                 RpcError::new(RPC_MISC_ERROR, "Index is not enabled for filtertype basic").into(),
             );
         }
-        let read_slot = self.index_read_slot().await;
+        let read_slot = self.block_read_slot().await;
         self.chain
             .read_filter_by_hash(hash, read_slot, move |stored| {
                 encode_block_filter(stored, &target)
@@ -2625,7 +2631,7 @@ impl Server {
             .map_err(index_error)?
     }
 
-    async fn index_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
+    async fn block_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
         let permit = self
             .block_reads
             .clone()
@@ -2712,7 +2718,7 @@ impl Server {
             )
             .into());
         }
-        let read_slot = self.index_read_slot().await;
+        let read_slot = self.block_read_slot().await;
         match verbosity {
             RawTransactionVerbosity::Summary(verbosity) => self
                 .chain
@@ -2747,12 +2753,13 @@ impl Server {
         verbosity: Verbosity,
         target: ReplyTarget,
     ) -> Result<DispatchReply, DispatchError> {
+        let read_slot = self.block_read_slot().await;
         if self.indexes.txindex {
-            let read_slot = self.index_read_slot().await;
+            let index_slot = std::sync::Arc::clone(&read_slot);
             let index_target = target.clone();
             let lookup = self
                 .chain
-                .read_indexed_transaction_in_block(blockhash, txid, read_slot, move |indexed| {
+                .read_indexed_transaction_in_block(blockhash, txid, index_slot, move |indexed| {
                     let source = TransactionSource::Explicit;
                     encode_indexed_transaction(&indexed, source, verbosity, &index_target)
                 })
@@ -2766,7 +2773,7 @@ impl Server {
                 crate::chain::BlockTransactionLookup::Unavailable => {}
             }
         }
-        self.with_block(blockhash, move |plan| {
+        self.with_block_in_slot(blockhash, read_slot, move |plan| {
             execute_get_raw_transaction(plan, txid, verbosity, &target)
         })
         .await
@@ -3617,6 +3624,7 @@ fn execute_get_raw_transaction_bytes(
             return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
         }
     };
+    assert_eq!(transaction.txid(), txid);
     let ReplyTarget::Encode {
         envelope,
         bytes_max,
@@ -10862,12 +10870,6 @@ mod tests {
             gated.release();
             assert_eq!(read.await, BlockTransactionLookup::Unavailable);
 
-            gated.arm(true);
-            let gate = gated.clone();
-            let release = tokio::task::spawn_blocking(move || {
-                gate.wait_in_flight(1);
-                gate.release();
-            });
             let body = format!(
                 r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{}",0,"{}"]}}"#,
                 crate::chain::hash_display(txid_1),
@@ -10879,12 +10881,27 @@ mod tests {
                 authorization: Some(&auth),
                 body: body.as_bytes(),
             };
-            let reply = ok_json(answered(&server, request).await);
-            release.await.unwrap();
+            let slots_max = u32::try_from(super::BLOCK_READ_CONCURRENCY_MAX).unwrap();
+            let slots = std::sync::Arc::clone(&server.block_reads);
+            let other_reads = slots.acquire_many(slots_max - 1).await.unwrap();
+            let mut read = Box::pin(answered(&server, request));
+            hold_at_corrupt_read(&gated, read.as_mut()).await;
+            let mut queued = Box::pin(slots.acquire());
+            std::future::poll_fn(|context| {
+                assert!(queued.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            gated.release();
+            let reply = tokio::time::timeout(READ_GATE_TIMEOUT, read)
+                .await
+                .expect("the block read keeps the slot of the index read");
             assert_eq!(
-                field(&reply, "result").as_str(),
+                field(&ok_json(reply), "result").as_str(),
                 Some(expected_tx_hex.as_str())
             );
+            drop(queued.await.unwrap());
+            drop(other_reads);
             assert_eq!(
                 server.block_reads.available_permits(),
                 super::BLOCK_READ_CONCURRENCY_MAX

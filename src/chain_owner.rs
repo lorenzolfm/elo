@@ -1095,7 +1095,11 @@ impl ChainHandle {
             )));
         }
         let attempt = self
-            .attempt_candidates_read(txid, epoch, candidates, read_slot, render)
+            .attempt_candidates_read(txid, epoch, candidates, read_slot, move |indexed| {
+                assert_eq!(indexed.stored.block_hash, block_hash);
+                assert_eq!(indexed.stored.txid, txid);
+                render(indexed)
+            })
             .await?;
         Ok(match attempt {
             IndexReadAttempt::Settled(result) => IndexReadAttempt::Settled(result.map(|found| {
