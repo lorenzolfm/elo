@@ -446,6 +446,62 @@ pub(crate) enum RawBlockTransactionError {
     Empty,
 }
 
+struct RawBlockTransactions<'a> {
+    input: &'a [u8],
+    remaining: usize,
+}
+
+impl<'a> RawBlockTransactions<'a> {
+    fn new(raw_block: &'a [u8]) -> Result<RawBlockTransactions<'a>, RawBlockTransactionError> {
+        let mut input = raw_block;
+        if BlockHeader::decode(&mut input).is_err() {
+            return Err(RawBlockTransactionError::Decode);
+        }
+        let Ok(remaining) = crate::serialize::read_compact_size(&mut input) else {
+            return Err(RawBlockTransactionError::Decode);
+        };
+        if remaining == 0 {
+            return Err(if input.is_empty() {
+                RawBlockTransactionError::Empty
+            } else {
+                RawBlockTransactionError::Decode
+            });
+        }
+        Ok(RawBlockTransactions { input, remaining })
+    }
+
+    fn next_span(
+        &mut self,
+    ) -> Result<Option<crate::transaction::RawTransactionSpan<'a>>, RawBlockTransactionError> {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return if self.input.is_empty() {
+                Ok(None)
+            } else {
+                Err(RawBlockTransactionError::Decode)
+            };
+        };
+        let Ok(span) = crate::transaction::scan_raw(&mut self.input) else {
+            return Err(RawBlockTransactionError::Decode);
+        };
+        self.remaining = remaining;
+        Ok(Some(span))
+    }
+
+    fn find(
+        &mut self,
+        target: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::transaction::IdentifiedRawTransaction<'a>>, RawBlockTransactionError>
+    {
+        while let Some(span) = self.next_span()? {
+            let transaction = span.identify();
+            if transaction.txid() == target {
+                return Ok(Some(transaction));
+            }
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct BlockSummaryTransactions {
     pub(crate) first: crate::transaction::Transaction,
@@ -555,37 +611,23 @@ impl Block {
         Some(summary)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn find_raw_transaction(
         raw_block: &[u8],
         target: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Option<&[u8]>, RawBlockTransactionError> {
-        let mut input = raw_block;
-        if BlockHeader::decode(&mut input).is_err() {
-            return Err(RawBlockTransactionError::Decode);
-        }
-        let Ok(count) = crate::serialize::read_compact_size(&mut input) else {
-            return Err(RawBlockTransactionError::Decode);
-        };
-        if count == 0 {
-            return Err(if input.is_empty() {
-                RawBlockTransactionError::Empty
-            } else {
-                RawBlockTransactionError::Decode
-            });
-        }
-        let mut matched = None;
-        for _ in 0..count {
-            let Ok(span) = crate::transaction::scan_raw(&mut input) else {
-                return Err(RawBlockTransactionError::Decode);
-            };
-            if matched.is_none() && span.txid() == target {
-                matched = Some(span.raw());
-            }
-        }
-        if !input.is_empty() {
-            return Err(RawBlockTransactionError::Decode);
-        }
-        Ok(matched)
+        let mut transactions = RawBlockTransactions::new(raw_block)?;
+        let matched = transactions.find(target)?;
+        while transactions.next_span()?.is_some() {}
+        Ok(matched.map(crate::transaction::IdentifiedRawTransaction::raw))
+    }
+
+    pub(crate) fn find_stored_transaction(
+        raw_block: &[u8],
+        target: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::transaction::IdentifiedRawTransaction<'_>>, RawBlockTransactionError>
+    {
+        RawBlockTransactions::new(raw_block)?.find(target)
     }
 
     #[cfg(any(test, fuzzing))]
@@ -1103,7 +1145,13 @@ pub(crate) mod fuzz {
     }
 
     fn assert_find_matches_decode_exact(data: &[u8]) {
-        let find = |target| super::Block::find_raw_transaction(data, target);
+        let find = |target| {
+            let found = super::Block::find_raw_transaction(data, target);
+            let stored = super::Block::find_stored_transaction(data, target)
+                .map(|found| found.map(crate::transaction::IdentifiedRawTransaction::raw));
+            assert_eq!(stored, found);
+            found
+        };
         let missing = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
         let Some(block) = super::Block::decode_exact(data) else {
             assert_eq!(find(missing), Err(super::RawBlockTransactionError::Decode));
@@ -2577,6 +2625,22 @@ mod tests {
             super::Block::find_raw_transaction(&malformed_second, first_txid),
             Err(super::RawBlockTransactionError::Decode)
         );
+
+        let mut first_raw = Vec::new();
+        txs.first.encode(&mut first_raw);
+        for bytes in [&with_trailing, &malformed_second] {
+            let hashes_before = crate::transaction::txid_hashes();
+            let found = super::Block::find_stored_transaction(bytes, first_txid)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.raw(), first_raw);
+            assert_eq!(found.decode().transaction(), &txs.first);
+            assert_eq!(crate::transaction::txid_hashes() - hashes_before, 1);
+            assert_eq!(
+                super::Block::find_stored_transaction(bytes, missing),
+                Err(super::RawBlockTransactionError::Decode)
+            );
+        }
     }
 
     fn assert_scan_summary_matches_decode_exact(raw: &[u8]) {

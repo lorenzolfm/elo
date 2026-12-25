@@ -1275,6 +1275,16 @@ enum CheckedTransaction {
     Regular(CheckedRegularTransaction),
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TXID_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn txid_hashes() -> usize {
+    TXID_HASHES.get()
+}
+
 impl Transaction {
     pub(crate) fn new(
         version: u32,
@@ -1321,6 +1331,8 @@ impl Transaction {
     }
 
     pub(crate) fn txid(&self) -> bitcoin_hashes::sha256d::Hash {
+        #[cfg(test)]
+        TXID_HASHES.set(TXID_HASHES.get() + 1);
         let mut engine = bitcoin_hashes::sha256d::Hash::engine();
         engine.input(&self.version.to_le_bytes());
         self.hash_transfers(&mut engine);
@@ -2051,6 +2063,8 @@ impl<'a> RawTransactionSpan<'a> {
     }
 
     pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
+        #[cfg(test)]
+        TXID_HASHES.set(TXID_HASHES.get() + 1);
         assert!(self.raw.len() >= Transaction::SIZE_MIN);
         match self.transfers {
             None => bitcoin_hashes::sha256d::Hash::hash(self.raw),
@@ -2068,6 +2082,40 @@ impl<'a> RawTransactionSpan<'a> {
                 );
                 bitcoin_hashes::sha256d::Hash::from_engine(engine)
             }
+        }
+    }
+
+    pub(crate) fn identify(self) -> IdentifiedRawTransaction<'a> {
+        IdentifiedRawTransaction {
+            raw: self.raw,
+            txid: self.txid(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IdentifiedRawTransaction<'a> {
+    raw: &'a [u8],
+    txid: bitcoin_hashes::sha256d::Hash,
+}
+
+impl<'a> IdentifiedRawTransaction<'a> {
+    pub(crate) fn raw(self) -> &'a [u8] {
+        self.raw
+    }
+
+    pub(crate) fn txid(self) -> bitcoin_hashes::sha256d::Hash {
+        self.txid
+    }
+
+    pub(crate) fn decode(self) -> HashedTransaction {
+        let mut input = self.raw;
+        let transaction =
+            Transaction::decode(&mut input).expect("validated raw transaction span decodes");
+        assert!(input.is_empty());
+        HashedTransaction {
+            transaction,
+            txid: self.txid,
         }
     }
 }

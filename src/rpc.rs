@@ -2156,12 +2156,18 @@ impl Server {
         + Send
         + 'static,
     ) -> Result<DispatchReply, DispatchError> {
-        let permit = self
-            .block_reads
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("the block read semaphore is never closed");
+        let read_slot = self.block_read_slot().await;
+        self.with_block_in_slot(hash, read_slot, execute).await
+    }
+
+    async fn with_block_in_slot(
+        &self,
+        hash: bitcoin_hashes::sha256d::Hash,
+        read_slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
         let plan = self
             .chain
             .block_read_plan(hash)
@@ -2169,7 +2175,7 @@ impl Server {
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _read_slot = read_slot;
             execute(plan)
         })
         .await
@@ -2615,7 +2621,7 @@ impl Server {
                 RpcError::new(RPC_MISC_ERROR, "Index is not enabled for filtertype basic").into(),
             );
         }
-        let read_slot = self.index_read_slot().await;
+        let read_slot = self.block_read_slot().await;
         self.chain
             .read_filter_by_hash(hash, read_slot, move |stored| {
                 encode_block_filter(stored, &target)
@@ -2625,7 +2631,7 @@ impl Server {
             .map_err(index_error)?
     }
 
-    async fn index_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
+    async fn block_read_slot(&self) -> std::sync::Arc<tokio::sync::OwnedSemaphorePermit> {
         let permit = self
             .block_reads
             .clone()
@@ -2657,17 +2663,19 @@ impl Server {
             .into());
         }
         if let Some(blockhash) = blockhash {
-            return self
-                .with_block(blockhash, move |plan| match verbosity {
-                    RawTransactionVerbosity::Summary(verbosity) => {
-                        execute_get_raw_transaction(plan, txid, verbosity, &target)
-                    }
-                    RawTransactionVerbosity::FeeAndPrevouts => {
+            return match verbosity {
+                RawTransactionVerbosity::Summary(verbosity) => {
+                    self.get_raw_transaction_in_block(blockhash, txid, verbosity, target)
+                        .await
+                }
+                RawTransactionVerbosity::FeeAndPrevouts => {
+                    self.with_block(blockhash, move |plan| {
                         let source = TransactionSource::Explicit;
                         execute_get_raw_transaction_details(&plan, network, txid, source, target)
-                    }
-                })
-                .await;
+                    })
+                    .await
+                }
+            };
         }
 
         match verbosity {
@@ -2710,12 +2718,13 @@ impl Server {
             )
             .into());
         }
-        let read_slot = self.index_read_slot().await;
+        let read_slot = self.block_read_slot().await;
         match verbosity {
             RawTransactionVerbosity::Summary(verbosity) => self
                 .chain
                 .read_indexed_transaction(txid, read_slot, move |indexed| {
-                    encode_indexed_transaction(&indexed, verbosity, &target)
+                    let source = TransactionSource::Indexed;
+                    encode_indexed_transaction(&indexed, source, verbosity, &target)
                 })
                 .await
                 .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
@@ -2735,6 +2744,39 @@ impl Server {
                 .await?
             }
         }
+    }
+
+    async fn get_raw_transaction_in_block(
+        &self,
+        blockhash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        verbosity: Verbosity,
+        target: ReplyTarget,
+    ) -> Result<DispatchReply, DispatchError> {
+        let read_slot = self.block_read_slot().await;
+        if self.indexes.txindex {
+            let index_slot = std::sync::Arc::clone(&read_slot);
+            let index_target = target.clone();
+            let lookup = self
+                .chain
+                .read_indexed_transaction_in_block(blockhash, txid, index_slot, move |indexed| {
+                    let source = TransactionSource::Explicit;
+                    encode_indexed_transaction(&indexed, source, verbosity, &index_target)
+                })
+                .await
+                .map_err(chain_unavailable)?;
+            match lookup {
+                crate::chain::BlockTransactionLookup::Found(reply) => return reply,
+                crate::chain::BlockTransactionLookup::Missing => {
+                    return Err(transaction_not_in_block().into());
+                }
+                crate::chain::BlockTransactionLookup::Unavailable => {}
+            }
+        }
+        self.with_block_in_slot(blockhash, read_slot, move |plan| {
+            execute_get_raw_transaction(plan, txid, verbosity, &target)
+        })
+        .await
     }
 
     fn get_connection_count(&self) -> crate::json::Value {
@@ -3222,6 +3264,7 @@ fn encode_mempool_transaction(
 
 fn encode_indexed_transaction(
     indexed: &crate::chain::IndexedTransaction,
+    source: TransactionSource,
     verbosity: Verbosity,
     target: &ReplyTarget,
 ) -> Result<DispatchReply, DispatchError> {
@@ -3240,7 +3283,7 @@ fn encode_indexed_transaction(
                 &indexed.transaction,
                 bytes,
                 Some(TransactionLocation {
-                    source: TransactionSource::Indexed,
+                    source,
                     hash: indexed.stored.block_hash,
                     time: indexed.block_time,
                     confirmations: indexed.confirmations,
@@ -3555,6 +3598,13 @@ fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcErro
     }
 }
 
+fn transaction_not_in_block() -> RpcError {
+    RpcError::new(
+        RPC_INVALID_ADDRESS_OR_KEY,
+        "No such transaction found in the provided block.",
+    )
+}
+
 fn execute_get_raw_transaction_bytes(
     raw_block: &[u8],
     info: &crate::chain::HeaderInfo,
@@ -3562,15 +3612,9 @@ fn execute_get_raw_transaction_bytes(
     verbosity: Verbosity,
     target: &ReplyTarget,
 ) -> Result<DispatchReply, DispatchError> {
-    let raw_tx = match crate::block::Block::find_raw_transaction(raw_block, txid) {
-        Ok(Some(raw_tx)) => raw_tx,
-        Ok(None) => {
-            return Err(RpcError::new(
-                RPC_INVALID_ADDRESS_OR_KEY,
-                "No such transaction found in the provided block.",
-            )
-            .into());
-        }
+    let transaction = match crate::block::Block::find_stored_transaction(raw_block, txid) {
+        Ok(Some(transaction)) => transaction,
+        Ok(None) => return Err(transaction_not_in_block().into()),
         Err(crate::block::RawBlockTransactionError::Decode) => {
             return Err(
                 RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be decoded").into(),
@@ -3580,6 +3624,7 @@ fn execute_get_raw_transaction_bytes(
             return Err(RpcError::new(RPC_INTERNAL_ERROR, "Block data has no transactions").into());
         }
     };
+    assert_eq!(transaction.txid(), txid);
     let ReplyTarget::Encode {
         envelope,
         bytes_max,
@@ -3588,18 +3633,10 @@ fn execute_get_raw_transaction_bytes(
         return Ok(DispatchReply::Omitted);
     };
     let encoded = match verbosity {
-        Verbosity::Hex => envelope.encode_hex(raw_tx, *bytes_max)?,
+        Verbosity::Hex => envelope.encode_hex(transaction.raw(), *bytes_max)?,
         Verbosity::Json => {
-            let mut tx_input = raw_tx;
-            let tx = <crate::transaction::Transaction as crate::serialize::Decode>::decode(
-                &mut tx_input,
-            )
-            .expect("validated raw transaction span decodes");
-            assert!(tx_input.is_empty());
-            let hashed = crate::transaction::HashedTransaction::new(tx);
-            assert_eq!(hashed.txid(), txid);
             let location = TransactionLocation::in_block(info, TransactionSource::Explicit);
-            let value = transaction_json(&hashed, raw_tx, Some(location));
+            let value = transaction_json(&transaction.decode(), transaction.raw(), Some(location));
             envelope.encode_value(&value, *bytes_max)?
         }
     };
@@ -3634,12 +3671,7 @@ fn execute_get_raw_transaction_details(
     let value = block
         .transaction_json(txid, source)
         .map_err(|message| RpcError::new(RPC_INTERNAL_ERROR, message))?
-        .ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_ADDRESS_OR_KEY,
-                "No such transaction found in the provided block.",
-            )
-        })?;
+        .ok_or_else(transaction_not_in_block)?;
     encode_reply(&value, target)
 }
 
@@ -10498,6 +10530,465 @@ mod tests {
         });
     }
 
+    const TXINDEX: crate::index::IndexConfig = crate::index::IndexConfig {
+        blockfilterindex: false,
+        txindex: true,
+    };
+
+    fn blocks_with_spends(spends_count: usize, padding: usize) -> Vec<crate::block::Block> {
+        use crate::mempool_accept::support::{OP_TRUE, witness, witness_script_hash};
+        use crate::submission::support::{NETWORK, block_on};
+        let spend = |txid, vout, witness, outputs| {
+            let input = crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint { txid, vout },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness,
+            };
+            crate::transaction::Transaction::new(2, vec![input], outputs, 0).unwrap()
+        };
+        let pad = crate::transaction::TxOut {
+            value: 0,
+            script_pubkey: [vec![crate::script::OP_RETURN], vec![0; padding]].concat(),
+        };
+        let mut blocks = vec![block_on(NETWORK.genesis(), 1, 0, 0, Vec::new())];
+        for height in 2..=100 {
+            blocks.push(block_on(
+                blocks[height - 2].header,
+                height,
+                0,
+                0,
+                Vec::new(),
+            ));
+        }
+        let coinbase = &blocks[0].transactions.as_ref().unwrap().first;
+        let value = coinbase.outputs()[0].value / i64::try_from(spends_count).unwrap();
+        let mut outputs = vec![
+            crate::transaction::TxOut {
+                value,
+                script_pubkey: witness_script_hash(&[OP_TRUE]),
+            };
+            spends_count
+        ];
+        outputs.push(pad.clone());
+        let no_witness = crate::transaction::Witness::default();
+        let parent = spend(coinbase.txid(), 0, no_witness, outputs);
+        let parent_txid = parent.txid();
+        let mut transactions = vec![parent];
+        for vout in 0..u32::try_from(spends_count).unwrap() {
+            let output = crate::transaction::TxOut {
+                value,
+                script_pubkey: vec![OP_TRUE],
+            };
+            transactions.push(spend(
+                parent_txid,
+                vout,
+                witness(&[vec![OP_TRUE]]),
+                vec![output, pad.clone()],
+            ));
+        }
+        blocks.push(block_on(blocks[99].header, 101, 0, 0, transactions));
+        blocks
+    }
+
+    fn connect_and_index(
+        chain: &crate::chain_owner::test_support::TestChain,
+        blocks: &[crate::block::Block],
+    ) -> crate::index::IndexRunner {
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        chain.extend(&headers);
+        chain.connect_range(1, blocks);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = crate::index::IndexRunner::open_handle(chain.handle.clone(), TXINDEX)
+                .await
+                .unwrap();
+            runner.run_all_to_height(TXINDEX, blocks.len()).await;
+            runner
+        })
+    }
+
+    fn servers_with_and_without_txindex(
+        chain: &crate::chain_owner::test_support::TestChain,
+    ) -> (super::Server, super::Server) {
+        let plain = start_server(chain, temp_cookie("block-lookup-plain")).unwrap();
+        let indexed = start_server(chain, temp_cookie("block-lookup-indexed"))
+            .unwrap()
+            .with_indexes(TXINDEX);
+        (plain, indexed)
+    }
+
+    #[test]
+    fn getrawtransaction_with_a_block_hash_replies_the_same_with_and_without_txindex() {
+        let storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let network = crate::submission::support::NETWORK;
+        let chain = crate::chain::Chain::open_with_storage(
+            network,
+            Box::new(storage.clone()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let blocks = blocks_with_spends(1, 20_000);
+        let _runner = connect_and_index(&chain, &blocks);
+        let tip = &blocks[blocks.len() - 1];
+        let unindexed = crate::submission::support::block_on(tip.header, 102, 0, 0, Vec::new());
+        let unconnected =
+            crate::submission::support::block_on(unindexed.header, 103, 0, 0, Vec::new());
+        chain.extend(&[unindexed.header, unconnected.header]);
+        chain.connect_range(102, std::slice::from_ref(&unindexed));
+        chain.flush();
+
+        let (plain, indexed) = servers_with_and_without_txindex(&chain);
+        let call = |server: &super::Server, txid, verbosity, block_hash| {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{}",{verbosity},"{}"]}}"#,
+                crate::chain::hash_display(txid),
+                crate::chain::hash_display(block_hash),
+            );
+            storage.disk().reads = Default::default();
+            let reply = ok_json(post(server, Some(&basic_auth(server)), &body));
+            let block_reads = storage.disk().reads.block_calls;
+            (reply, block_reads)
+        };
+        let error = |reply: &crate::json::Value| {
+            let error = field(reply, "error");
+            (
+                field(error, "code").as_i64().unwrap(),
+                String::from(field(error, "message").as_str().unwrap()),
+            )
+        };
+        let missing = (
+            super::RPC_INVALID_ADDRESS_OR_KEY,
+            String::from("No such transaction found in the provided block."),
+        );
+        let unreadable = (
+            super::RPC_INTERNAL_ERROR,
+            String::from("Block data could not be read"),
+        );
+
+        let tip_hash = tip.header.hash();
+        let transactions = tip.transactions.as_ref().unwrap();
+        let [parent, child] = transactions.rest.as_slice() else {
+            panic!("the block has two spends");
+        };
+        assert!(transactions.first.has_witness());
+        assert!(!parent.has_witness());
+        assert!(child.has_witness());
+        let coinbase_of =
+            |block: &crate::block::Block| block.transactions.as_ref().unwrap().first.clone();
+        let last = coinbase_of(&unindexed);
+        for (transaction, block_hash) in [
+            (&transactions.first, tip_hash),
+            (parent, tip_hash),
+            (child, tip_hash),
+            (&last, unindexed.header.hash()),
+        ] {
+            let mut raw = Vec::new();
+            crate::serialize::Encode::encode(transaction, &mut raw);
+            let hex = super::hex_lower(&raw);
+            let txid = transaction.txid();
+            let (reply, _) = call(&indexed, txid, 0, block_hash);
+            assert_eq!(field(&reply, "result").as_str(), Some(hex.as_str()));
+            assert_eq!(reply, call(&plain, txid, 0, block_hash).0);
+            let (reply, _) = call(&indexed, txid, 1, block_hash);
+            let result = field(&reply, "result");
+            assert_eq!(field(result, "hex").as_str(), Some(hex.as_str()));
+            assert_eq!(field(result, "in_active_chain").as_bool(), Some(true));
+            assert_eq!(reply, call(&plain, txid, 1, block_hash).0);
+        }
+
+        let target = super::ReplyTarget::Encode {
+            envelope: super::ReplyEnvelope::raw_result(),
+            bytes_max: usize::MAX,
+        };
+        let hashes = chain
+            .block_on(chain.handle.read_indexed_transaction_in_block(
+                tip_hash,
+                child.txid(),
+                (),
+                move |indexed| {
+                    let source = super::TransactionSource::Explicit;
+                    let verbosity = super::Verbosity::Json;
+                    super::encode_indexed_transaction(&indexed, source, verbosity, &target)
+                        .unwrap();
+                    crate::transaction::txid_hashes()
+                },
+            ))
+            .unwrap();
+        assert_eq!(hashes, crate::chain::BlockTransactionLookup::Found(1));
+
+        let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let mut same_prefix = child.txid().to_byte_array();
+        same_prefix[31] ^= 1;
+        let same_prefix = bitcoin_hashes::sha256d::Hash::from_byte_array(same_prefix);
+        let genesis_hash = network.genesis().hash();
+        for (txid, block_hash, expected, block_reads) in [
+            (coinbase_of(&blocks[0]).txid(), tip_hash, missing.clone(), 0),
+            (child.txid(), blocks[0].header.hash(), missing.clone(), 0),
+            (unknown, tip_hash, missing.clone(), 0),
+            (unknown, genesis_hash, missing.clone(), 0),
+            (same_prefix, tip_hash, missing.clone(), 2),
+            (unknown, unindexed.header.hash(), missing.clone(), 1),
+            (
+                child.txid(),
+                unknown,
+                (
+                    super::RPC_INVALID_ADDRESS_OR_KEY,
+                    String::from("Block not found"),
+                ),
+                0,
+            ),
+            (
+                child.txid(),
+                unconnected.header.hash(),
+                (
+                    super::RPC_MISC_ERROR,
+                    String::from("Block not available (not stored)"),
+                ),
+                0,
+            ),
+        ] {
+            for verbosity in [0, 1] {
+                let (reply, reads) = call(&indexed, txid, verbosity, block_hash);
+                assert_eq!(error(&reply), expected);
+                assert_eq!(reads, block_reads);
+                assert_eq!(reply, call(&plain, txid, verbosity, block_hash).0);
+            }
+        }
+
+        let healthy = call(&indexed, child.txid(), 1, tip_hash).0;
+        let mut raw_parent = Vec::new();
+        crate::serialize::Encode::encode(parent, &mut raw_parent);
+        {
+            let mut disk = storage.disk();
+            let file = crate::storage::FileId::BlockSegment(0);
+            let start = disk
+                .durable_bytes(file)
+                .windows(raw_parent.len())
+                .position(|window| window == raw_parent)
+                .unwrap();
+            disk.corrupt_bit(file, start + raw_parent.len() / 2, 0);
+        }
+        assert_eq!(call(&indexed, child.txid(), 1, tip_hash).0, healthy);
+        assert_eq!(error(&call(&indexed, unknown, 1, tip_hash).0), missing);
+        assert_eq!(
+            error(&call(&indexed, parent.txid(), 1, tip_hash).0),
+            unreadable
+        );
+        for txid in [child.txid(), unknown, parent.txid()] {
+            assert_eq!(error(&call(&plain, txid, 1, tip_hash).0), unreadable);
+        }
+    }
+
+    async fn hold_at_corrupt_read(
+        gated: &GatedIndexedStorage,
+        mut read: std::pin::Pin<&mut impl Future>,
+    ) {
+        gated.arm(true);
+        let gate = gated.clone();
+        let mut in_flight = tokio::task::spawn_blocking(move || gate.wait_in_flight(1));
+        std::future::poll_fn(|context| {
+            assert!(read.as_mut().poll(context).is_pending());
+            std::pin::Pin::new(&mut in_flight).poll(context)
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn an_indexed_block_lookup_retries_a_stale_read_and_leaves_a_corrupt_index_to_the_block() {
+        use crate::chain::BlockTransactionLookup;
+        let IndexedGateFixture {
+            gated,
+            block_1,
+            indexes,
+            owner,
+            handle,
+            rt,
+            server,
+            auth,
+            expected_filter_hex: _,
+            expected_tx_hex,
+        } = open_indexed_gate("indexed-block-lookup");
+        let block = |prev, height, tag| {
+            crate::submission::support::block_on(prev, height, tag, 0, Vec::new())
+        };
+        let block_2a = block(block_1.header, 2, 1);
+        let block_2b = block(block_1.header, 2, 2);
+        let block_3b = block(block_2b.header, 3, 2);
+        let coinbase =
+            |block: &crate::block::Block| block.transactions.as_ref().unwrap().first.txid();
+        let (hash_1, txid_1) = (block_1.header.hash(), coinbase(&block_1));
+        let (hash_2a, txid_2a) = (block_2a.header.hash(), coinbase(&block_2a));
+
+        rt.block_on(async {
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+            let lookup = |block_hash, txid| {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    handle
+                        .read_indexed_transaction_in_block(block_hash, txid, (), |indexed| {
+                            indexed.stored.block_hash
+                        })
+                        .await
+                        .unwrap()
+                })
+            };
+            let connect = async |headers: &[crate::block::BlockHeader]| {
+                handle
+                    .extend_on_locator(
+                        crate::fixtures::headers_batch(headers),
+                        crate::fixtures::CLOCK,
+                        crate::pow::Work::ZERO,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+
+            let mut read = lookup(hash_1, txid_1);
+            hold_at_corrupt_read(&gated, read.as_mut()).await;
+            connect(&[block_2a.header]).await;
+            handle
+                .connect_range(2, std::slice::from_ref(&block_2a))
+                .await;
+            runner.run_all_to_height(indexes, 2).await;
+            handle.flush().await.unwrap().unwrap();
+            gated.release();
+            assert_eq!(read.await, BlockTransactionLookup::Found(hash_1));
+
+            let mut read = lookup(hash_1, txid_1);
+            hold_at_corrupt_read(&gated, read.as_mut()).await;
+            gated.release();
+            assert_eq!(read.await, BlockTransactionLookup::Unavailable);
+
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{}",0,"{}"]}}"#,
+                crate::chain::hash_display(txid_1),
+                crate::chain::hash_display(hash_1),
+            );
+            let request = crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: body.as_bytes(),
+            };
+            let slots_max = u32::try_from(super::BLOCK_READ_CONCURRENCY_MAX).unwrap();
+            let slots = std::sync::Arc::clone(&server.block_reads);
+            let other_reads = slots.acquire_many(slots_max - 1).await.unwrap();
+            let mut read = Box::pin(answered(&server, request));
+            hold_at_corrupt_read(&gated, read.as_mut()).await;
+            let mut queued = Box::pin(slots.acquire());
+            std::future::poll_fn(|context| {
+                assert!(queued.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            gated.release();
+            let reply = tokio::time::timeout(READ_GATE_TIMEOUT, read)
+                .await
+                .expect("the block read keeps the slot of the index read");
+            assert_eq!(
+                field(&ok_json(reply), "result").as_str(),
+                Some(expected_tx_hex.as_str())
+            );
+            drop(queued.await.unwrap());
+            drop(other_reads);
+            assert_eq!(
+                server.block_reads.available_permits(),
+                super::BLOCK_READ_CONCURRENCY_MAX
+            );
+
+            let mut read = lookup(hash_2a, txid_2a);
+            hold_at_corrupt_read(&gated, read.as_mut()).await;
+            connect(&[block_2b.header, block_3b.header]).await;
+            handle.connect_range(2, &[block_2b, block_3b]).await;
+            gated.release();
+            assert_eq!(read.await, BlockTransactionLookup::Unavailable);
+            owner.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_getrawtransaction_with_a_block_hash() {
+        const SPENDS_COUNT: usize = 2_000;
+        const ROUNDS: usize = 200;
+        let dir = std::env::temp_dir().join(format!("elo-block-lookup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chain = crate::chain::Chain::open(
+            crate::submission::support::NETWORK,
+            &dir,
+            crate::fixtures::CLOCK,
+            crate::script_pool::ScriptPool::single_thread(),
+        )
+        .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let blocks = blocks_with_spends(SPENDS_COUNT, 300);
+        let _runner = connect_and_index(&chain, &blocks);
+        chain.flush();
+        let (plain, indexed) = servers_with_and_without_txindex(&chain);
+        let block = &blocks[blocks.len() - 1];
+        let block_hash = crate::chain::hash_display(block.header.hash()).to_string();
+        let transactions = &block.transactions.as_ref().unwrap().rest;
+        let txid = |transaction: &crate::transaction::Transaction| {
+            crate::chain::hash_display(transaction.txid()).to_string()
+        };
+        let elsewhere = txid(&blocks[0].transactions.as_ref().unwrap().first);
+        let bytes_read = || {
+            let io = std::fs::read_to_string("/proc/self/io").unwrap();
+            let line = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+            line.unwrap().parse::<usize>().unwrap()
+        };
+        eprintln!(
+            "block bytes={} transactions={}",
+            block.size_with_witness(),
+            transactions.len() + 1
+        );
+        for (server_name, server) in [("txindex", &indexed), ("no txindex", &plain)] {
+            let auth = basic_auth(server);
+            for (case, txid) in [
+                ("early hit", txid(&transactions[1])),
+                ("late hit", txid(&transactions[SPENDS_COUNT])),
+                ("miss", elsewhere.clone()),
+            ] {
+                for verbosity in [0, 1] {
+                    let body = format!(
+                        r#"{{"jsonrpc":"2.0","id":1,"method":"getrawtransaction","params":["{txid}",{verbosity},"{block_hash}"]}}"#
+                    );
+                    let call = || ok_json(post(server, Some(&auth), &body));
+                    assert_eq!(has_field(&call(), "error"), case == "miss");
+                    let before = bytes_read();
+                    call();
+                    let bytes = bytes_read() - before;
+                    let mut times: Vec<std::time::Duration> = (0..ROUNDS)
+                        .map(|_| {
+                            let start = std::time::Instant::now();
+                            call();
+                            start.elapsed()
+                        })
+                        .collect();
+                    times.sort_unstable();
+                    eprintln!(
+                        "{server_name}, {case}, verbosity {verbosity}: min={:?} median={:?} bytes read={bytes}",
+                        times[0],
+                        times[ROUNDS / 2],
+                    );
+                }
+            }
+        }
+        drop((plain, indexed, chain));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn execute_get_raw_transaction_streams_spans_and_matches_decode_exact_output() {
         let header = crate::chainparams::Network::Regtest.genesis();
@@ -10617,7 +11108,7 @@ mod tests {
             envelope: super::ReplyEnvelope::raw_result(),
             bytes_max: usize::MAX,
         };
-        for tx in &txs {
+        for (index, tx) in txs.iter().enumerate() {
             let txid = tx.txid();
             let mut expected_raw = Vec::new();
             <crate::transaction::Transaction as crate::serialize::Encode>::encode(
@@ -10643,6 +11134,7 @@ mod tests {
                 Some(super::hex_lower(&expected_raw).as_str())
             );
 
+            let hashes_before = crate::transaction::txid_hashes();
             let super::DispatchReply::Encoded(json_encoded) =
                 super::execute_get_raw_transaction_bytes(
                     &raw_block,
@@ -10655,6 +11147,7 @@ mod tests {
             else {
                 panic!("expected Encoded");
             };
+            assert_eq!(crate::transaction::txid_hashes() - hashes_before, index + 1);
             let expected_json = super::transaction_json(
                 &crate::transaction::HashedTransaction::new(tx.clone()),
                 &expected_raw,
@@ -10716,7 +11209,7 @@ mod tests {
         let super::DispatchError::Rpc(trailing_err) = super::execute_get_raw_transaction_bytes(
             &with_trailing,
             &info,
-            txs[0].txid(),
+            missing,
             super::Verbosity::Hex,
             &raw_target,
         )

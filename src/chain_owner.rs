@@ -250,6 +250,11 @@ enum ChainCommand {
             Result<crate::chain::TxIndexLookupPlan, crate::chain::ReadIndexError>,
         >,
     },
+    BlockTxIndexLookupPlan {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::TxIndexLookupPlan>>,
+    },
     ResolveTxCandidates {
         epoch: crate::storage::TxIndexReadEpoch,
         candidates: Vec<crate::storage::TxCandidatePos>,
@@ -923,6 +928,19 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn block_tx_index_lookup_plan(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<Option<crate::chain::TxIndexLookupPlan>, ChainCallError> {
+        self.call(|reply| ChainCommand::BlockTxIndexLookupPlan {
+            block_hash,
+            txid,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn resolve_tx_candidates(
         &self,
         epoch: crate::storage::TxIndexReadEpoch,
@@ -1004,6 +1022,21 @@ impl ChainHandle {
         .await
     }
 
+    pub(crate) async fn read_indexed_transaction_in_block<T: Send + 'static>(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Clone + Send + 'static,
+    ) -> Result<crate::chain::BlockTransactionLookup<T>, ChainCallError> {
+        let lookup = retry_index_read(async || {
+            self.attempt_block_transaction_read(block_hash, txid, read_slot.clone(), render.clone())
+                .await
+        })
+        .await?;
+        Ok(lookup.unwrap_or(crate::chain::BlockTransactionLookup::Unavailable))
+    }
+
     pub(crate) async fn indexed_block_read_plan(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
@@ -1031,48 +1064,131 @@ impl ChainHandle {
         .await
     }
 
+    async fn attempt_block_transaction_read<T: Send + 'static>(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        txid: bitcoin_hashes::sha256d::Hash,
+        read_slot: impl Clone + Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
+    ) -> Result<
+        IndexReadAttempt<crate::chain::BlockTransactionLookup<T>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        use crate::chain::BlockTransactionLookup;
+        let Some(plan) = self.block_tx_index_lookup_plan(block_hash, txid).await? else {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                BlockTransactionLookup::Unavailable,
+            )));
+        };
+        let epoch = plan.epoch();
+        let mut candidates = match self.attempt_candidates(plan, read_slot.clone()).await? {
+            IndexReadAttempt::Settled(Ok(candidates)) => candidates,
+            IndexReadAttempt::Settled(Err(error)) => {
+                return Ok(IndexReadAttempt::Settled(Err(error)));
+            }
+            IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+        };
+        candidates.retain(|candidate| candidate.block_hash() == block_hash);
+        if candidates.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                BlockTransactionLookup::Missing,
+            )));
+        }
+        let attempt = self
+            .attempt_candidates_read(txid, epoch, candidates, read_slot, move |indexed| {
+                assert_eq!(indexed.stored.block_hash, block_hash);
+                assert_eq!(indexed.stored.txid, txid);
+                render(indexed)
+            })
+            .await?;
+        Ok(match attempt {
+            IndexReadAttempt::Settled(result) => IndexReadAttempt::Settled(result.map(|found| {
+                found.map_or(
+                    BlockTransactionLookup::Unavailable,
+                    BlockTransactionLookup::Found,
+                )
+            })),
+            IndexReadAttempt::Stale => IndexReadAttempt::Stale,
+        })
+    }
+
     async fn attempt_indexed_transaction_read<T: Send + 'static>(
         &self,
         txid: bitcoin_hashes::sha256d::Hash,
         read_slot: impl Clone + Send + 'static,
         render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
     ) -> Result<IndexReadAttempt<T, crate::chain::ReadIndexError>, ChainCallError> {
-        use crate::chain::{ReadIndexError, TxCandidatesResolution};
+        use crate::chain::ReadIndexError;
         let plan = match self.tx_index_lookup_plan(txid).await? {
             Ok(plan) => plan,
             Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
         };
         let epoch = plan.epoch();
-        let candidates =
-            match spawn_index_read(read_slot.clone(), move || plan.find_candidates()).await {
-                Ok(candidates) => candidates,
-                Err(error) => return self.settle_tx_index_error(error, epoch).await,
-            };
+        let candidates = match self.attempt_candidates(plan, read_slot.clone()).await? {
+            IndexReadAttempt::Settled(Ok(candidates)) => candidates,
+            IndexReadAttempt::Settled(Err(error)) => {
+                return Ok(IndexReadAttempt::Settled(Err(error)));
+            }
+            IndexReadAttempt::Stale => return Ok(IndexReadAttempt::Stale),
+        };
         if candidates.is_empty() {
             return Ok(IndexReadAttempt::Settled(Err(
                 ReadIndexError::TransactionNotFound,
             )));
         }
-        let resolved = match self.resolve_tx_candidates(epoch, candidates).await? {
-            Ok(TxCandidatesResolution::Ready(resolved)) => resolved,
-            Ok(TxCandidatesResolution::Stale) => return Ok(IndexReadAttempt::Stale),
-            Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+        let attempt = self
+            .attempt_candidates_read(txid, epoch, candidates, read_slot, render)
+            .await?;
+        Ok(match attempt {
+            IndexReadAttempt::Settled(result) => IndexReadAttempt::Settled(
+                result.and_then(|found| found.ok_or(ReadIndexError::TransactionNotFound)),
+            ),
+            IndexReadAttempt::Stale => IndexReadAttempt::Stale,
+        })
+    }
+
+    async fn attempt_candidates(
+        &self,
+        plan: crate::chain::TxIndexLookupPlan,
+        read_slot: impl Send + 'static,
+    ) -> Result<
+        IndexReadAttempt<Vec<crate::chain::ResolvedTxCandidate>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        use crate::chain::TxCandidatesResolution;
+        let epoch = plan.epoch();
+        let candidates = match spawn_index_read(read_slot, move || plan.find_candidates()).await {
+            Ok(candidates) => candidates,
+            Err(error) => return self.settle_tx_index_error(error, epoch).await,
         };
+        if candidates.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(Vec::new())));
+        }
+        Ok(match self.resolve_tx_candidates(epoch, candidates).await? {
+            Ok(TxCandidatesResolution::Ready(resolved)) => IndexReadAttempt::Settled(Ok(resolved)),
+            Ok(TxCandidatesResolution::Stale) => IndexReadAttempt::Stale,
+            Err(error) => IndexReadAttempt::Settled(Err(error)),
+        })
+    }
+
+    async fn attempt_candidates_read<T: Send + 'static>(
+        &self,
+        txid: bitcoin_hashes::sha256d::Hash,
+        epoch: crate::storage::TxIndexReadEpoch,
+        candidates: Vec<crate::chain::ResolvedTxCandidate>,
+        read_slot: impl Send + 'static,
+        render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Send + 'static,
+    ) -> Result<IndexReadAttempt<Option<T>, crate::chain::ReadIndexError>, ChainCallError> {
+        assert!(!candidates.is_empty());
         let read = spawn_index_read(read_slot, move || {
-            let found = crate::chain::resolve_and_verify_tx_candidates(txid, &resolved)?;
+            let found = crate::chain::resolve_and_verify_tx_candidates(txid, &candidates)?;
             Ok(found.map(render))
         });
         match read.await {
-            Ok(Some(rendered)) => Ok(IndexReadAttempt::Settled(Ok(rendered))),
-            Ok(None) => {
-                if self.tx_index_read_epoch().await? == Some(epoch) {
-                    Ok(IndexReadAttempt::Settled(Err(
-                        ReadIndexError::TransactionNotFound,
-                    )))
-                } else {
-                    Ok(IndexReadAttempt::Stale)
-                }
+            Ok(None) if self.tx_index_read_epoch().await? != Some(epoch) => {
+                Ok(IndexReadAttempt::Stale)
             }
+            Ok(found) => Ok(IndexReadAttempt::Settled(Ok(found))),
             Err(error) => self.settle_tx_index_error(error, epoch).await,
         }
     }
@@ -1688,6 +1804,13 @@ fn owner_loop(
             }
             ChainCommand::TxIndexLookupPlan { txid, reply } => {
                 let _ = reply.send(inner.tx_index_lookup_plan(txid));
+            }
+            ChainCommand::BlockTxIndexLookupPlan {
+                block_hash,
+                txid,
+                reply,
+            } => {
+                let _ = reply.send(inner.block_tx_index_lookup_plan(block_hash, txid));
             }
             ChainCommand::ResolveTxCandidates {
                 epoch,
