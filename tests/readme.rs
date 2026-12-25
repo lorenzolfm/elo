@@ -1507,7 +1507,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_cli_parity(&reference, &main_rs, &swapped).is_err());
 
     let missing_event = reference.replacen(
-        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |\n",
+        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |\n",
         "",
         1,
     );

@@ -420,8 +420,8 @@ level=info event=stop signal=SIGTERM
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path |
-| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth |
+| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |
+| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
@@ -548,10 +548,11 @@ start at the replayed state. The two reorg counters start at 0.
 
 ## RPC
 
-With `--rpc`, elo serves JSON-RPC at `POST /`. The flag takes a port on `127.0.0.1`, or an address
-and a port, such as `127.0.0.1:8332`. Port 0 takes a free port. elo logs the bound address and
-the path of the cookie file, if any, in an `rpc` line before it dials. Another path gets `404`,
-and another method gets `405` with `Allow: POST`.
+With `--rpc`, elo serves JSON-RPC at `POST /` (and `GET /rest/...` when `--rest` is enabled).
+The flag takes a port on `127.0.0.1`, or an address and a port, such as `127.0.0.1:8332`. Port 0
+takes a free port. Before it dials, elo logs an `rpc` line with the bound address, the path of the
+cookie file, if any, and, with `--rest`, `rest=true`. Any other path gets `404`, and another method
+on `/` gets `405` with `Allow: POST`.
 
 Keep RPC on loopback. HTTP Basic sends the credentials over unencrypted HTTP.
 Each `POST /` requires the credentials of a [user with a password](#users-with-a-password), or
