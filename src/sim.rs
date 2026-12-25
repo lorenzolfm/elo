@@ -8209,7 +8209,7 @@ mod tests {
         )
         .unwrap();
         let manager = super::SimPeerManager::with_addrman(pm_config, addrman)
-            .with_feeler_interval(super::SimDuration::from_secs(120));
+            .with_feeler_interval(super::SimDuration::from_mins(2));
 
         let mut sim_config = base_config(nodes);
         sim_config.tick_interval = super::SimDuration::from_secs(10);

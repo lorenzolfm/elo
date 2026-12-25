@@ -25,11 +25,11 @@ pub(crate) const PEER_ROTATION_SCORE_THRESHOLD: u32 = 3;
 
 pub(crate) const PROOF_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub(crate) const PEER_COOLDOWN_DEFAULT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const PEER_COOLDOWN_DEFAULT: std::time::Duration = std::time::Duration::from_mins(10);
 
-const PROOF_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_secs(86_400);
+const PROOF_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
-const PEER_COOLDOWN_MAX: std::time::Duration = std::time::Duration::from_secs(604_800);
+const PEER_COOLDOWN_MAX: std::time::Duration = std::time::Duration::from_hours(168);
 
 const SYNC_ITERATIONS_MAX: usize = 100_000;
 
@@ -3218,7 +3218,7 @@ mod tests {
         let now = std::time::Instant::now();
         let config = super::UtreexoClientConfig {
             proof_timeout: std::time::Duration::from_secs(10),
-            peer_cooldown: std::time::Duration::from_secs(60),
+            peer_cooldown: std::time::Duration::from_mins(1),
             rotation_score_threshold: 3,
             in_flight_per_peer_max: 4,
             part_payload_limit_override: None,
@@ -5778,7 +5778,7 @@ mod tests {
         let (initial_stump, _, blocks, store) = build_small_chain(2);
         let t0 = std::time::Instant::now();
         let config = super::UtreexoClientConfig {
-            peer_cooldown: std::time::Duration::from_secs(60),
+            peer_cooldown: std::time::Duration::from_mins(1),
             ..super::UtreexoClientConfig::default()
         };
         let mut client = super::UtreexoClient::new(initial_stump, 1, config);

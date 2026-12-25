@@ -8718,7 +8718,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let end = start + std::time::Duration::from_secs(120);
+        let end = start + std::time::Duration::from_mins(2);
         assert_eq!(
             waiting.receive(&chain, &block, end - NANOSECOND).err(),
             Some(super::PeerError::UnsolicitedBlockFlood)
