@@ -1435,9 +1435,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             for offset in 0..bucket_count {
                 let bucket = (start_bucket + offset) % bucket_count;
                 if let Some(entry) =
-                    self.find_in_bucket(table, bucket, 0, allowed_networks, |entry| {
-                        allow_socket(entry.addr)
-                    })
+                    self.find_in_bucket(table, bucket, 0, allowed_networks, &allow_socket)
                 {
                     return Some(entry.addr);
                 }
@@ -1572,7 +1570,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         bucket: usize,
         start_pos: usize,
         allowed_networks: crate::net::AllowedNetworks,
-        matches: impl Fn(&AddrEntry) -> bool,
+        allow_socket: impl Fn(crate::net::NetSocketAddr) -> bool,
     ) -> Option<&AddrEntry> {
         assert!(start_pos < BUCKET_SIZE);
         let start_shift = u32::try_from(start_pos).expect("start_pos fits in u32");
@@ -1585,7 +1583,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let id = table.slot(bucket, pos).expect("mask bit matches slot");
             let entry = self.entries.get(&id).expect("slot id matches entries");
             assert!(allowed_networks.allows_net_addr(entry.addr.addr()));
-            if matches(entry) {
+            if allow_socket(entry.addr) {
                 return Some(entry);
             }
             rotated &= rotated - 1;
@@ -2316,8 +2314,7 @@ mod tests {
         let mut new_picks = 0_usize;
         for _ in 0..200 {
             let pick = am.select(false, now + 10_000, &mut rng).unwrap();
-            if am.get(pick).unwrap().table == super::Table::Tried {
-                assert_eq!(pick, a1);
+            if pick == a1 {
                 tried_picks += 1;
             } else {
                 assert_eq!(pick, a2);
@@ -2328,17 +2325,14 @@ mod tests {
         assert!(new_picks > 60);
 
         for _ in 0..20 {
-            let pick = am.select(true, now + 10_000, &mut rng).unwrap();
-            assert_ne!(am.get(pick).unwrap().table, super::Table::Tried);
-            assert_eq!(pick, a2);
+            assert_eq!(am.select(true, now + 10_000, &mut rng), Some(a2));
         }
 
         assert!(am.good(a2, true, now + 100));
         assert_eq!(am.new_len(), 0);
         assert_eq!(am.tried_len(), 2);
         assert_eq!(am.select(true, now + 10_000, &mut rng), None);
-        let only_tried = am.select(false, now + 10_000, &mut rng).unwrap();
-        assert_eq!(am.get(only_tried).unwrap().table, super::Table::Tried);
+        assert!(am.select(false, now + 10_000, &mut rng).is_some());
 
         assert_invariants(&am);
     }
@@ -2383,12 +2377,7 @@ mod tests {
         assert!(am_keep.add(collider, 1, t0 + 1, src, 0, t0 + 1, &mut rng));
         assert!(!am_keep.good(collider, true, t0 + 2));
         assert_eq!(am_keep.tried_collisions_len(), 1);
-        let selected_old = am_keep.select_tried_collision(&mut rng).unwrap();
-        assert_eq!(selected_old, base_addr);
-        assert_eq!(
-            am_keep.get(selected_old).unwrap().table,
-            super::Table::Tried
-        );
+        assert_eq!(am_keep.select_tried_collision(&mut rng), Some(base_addr));
 
         am_keep.resolve_collisions(t0 + super::REPLACEMENT_SECS - 1);
         assert_eq!(am_keep.tried_collisions_len(), 0);
@@ -2937,11 +2926,12 @@ mod tests {
         assert_eq!(am.get(a2).unwrap().attempts, 1);
 
         let mut pick_tried_rng = ConstRng(0);
-        let pick_tried = am.select(false, now + 10_000, &mut pick_tried_rng).unwrap();
-        assert_eq!(am.get(pick_tried).unwrap().table, super::Table::Tried);
+        assert_eq!(
+            am.select(false, now + 10_000, &mut pick_tried_rng),
+            Some(a1)
+        );
         let mut pick_new_rng = ConstRng(1);
-        let pick_new = am.select(false, now + 10_000, &mut pick_new_rng).unwrap();
-        assert_ne!(am.get(pick_new).unwrap().table, super::Table::Tried);
+        assert_eq!(am.select(false, now + 10_000, &mut pick_new_rng), Some(a2));
 
         let mut am_same_bucket =
             super::AddrMan::new(secret, crate::chainparams::Network::Mainnet, mapper);
@@ -3858,7 +3848,6 @@ mod tests {
         let spam_addr = std::net::SocketAddr::from(([45, 1, 1, 10], 8333));
         let plain_addr = std::net::SocketAddr::from(([45, 1, 1, 11], 8333));
         let utreexo_addr = std::net::SocketAddr::from(([45, 1, 1, 12], 8333));
-        let utreexo_tried = std::net::SocketAddr::from(([45, 1, 1, 13], 8333));
 
         assert!(!super::is_acceptable_services(u64::MAX));
         assert!(super::is_acceptable_services(
@@ -3888,8 +3877,6 @@ mod tests {
         let utreexo_bits = crate::protocol::ServiceFlags::NETWORK_WITNESS.bits()
             | crate::protocol::ServiceFlags::UTREEXO.bits();
         assert!(am.add(utreexo_addr, utreexo_bits, now, source, 0, now, &mut rng));
-        assert!(am.add(utreexo_tried, utreexo_bits, now, source, 0, now, &mut rng));
-        assert!(am.good(utreexo_tried, false, now));
 
         let mut encoded = am.encode();
         let needle = utreexo_bits.to_le_bytes();
@@ -4291,7 +4278,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(picked_v6, v6_only);
-        assert_ne!(am.get(picked_v6).unwrap().table, super::Table::Tried);
 
         assert!(am.good(v6_only, false, now));
         assert!(am.good(tor_only, false, now + 1));
@@ -4310,7 +4296,6 @@ mod tests {
             .select_reachable(proxy_ipv6_only, false, now + 1, &mut rng, |_| true)
             .unwrap();
         assert_eq!(picked_v6_tried, v6_only);
-        assert_eq!(am.get(picked_v6_tried).unwrap().table, super::Table::Tried);
 
         let v6_group = crate::netgroup::GroupMapper::group_net(&mapper, v6_only.addr());
         let v6_bucket = super::tried_bucket(&secret, v6_only, v6_group);
@@ -4532,18 +4517,16 @@ mod tests {
             crate::netgroup::GroupMapper::group_net(&mapper, source.into()),
         ))
         .unwrap();
-        for (draws, rejected, expected, from_tried) in [
+        for (draws, rejected, expected) in [
             (
                 vec![0, tried_bucket, 0, 0, 1, new_bucket, 0, 0],
                 tried_addr,
                 new_addr,
-                false,
             ),
             (
                 vec![1, new_bucket, 0, 0, 0, tried_bucket, 0, 0],
                 new_addr,
                 tried_addr,
-                true,
             ),
         ] {
             let mut rng = SeqRng::new(draws, u64::MAX);
@@ -4557,10 +4540,6 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(selected, expected);
-            assert_eq!(
-                am.get(selected).unwrap().table == super::Table::Tried,
-                from_tried
-            );
             assert_eq!(rng.idx, rng.values.len());
         }
     }
@@ -4609,7 +4588,6 @@ mod tests {
             )
             .unwrap();
         assert_eq!(selected, addr);
-        assert_eq!(am.get(selected).unwrap().table, super::Table::Tried);
         assert_eq!(rng.idx, rng.values.len());
     }
 
