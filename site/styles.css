@@ -39,11 +39,11 @@ body {
 
 a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 2px; }
 a:hover { text-decoration-thickness: 4px; }
-:focus-visible { outline: 4px solid currentColor; outline-offset: 4px; }
+:focus-visible { outline: 4px solid var(--ink, currentColor); outline-offset: 4px; }
 
-[data-field="orange"] { background: var(--orange); color: var(--black); }
-[data-field="white"] { background: var(--white); color: var(--black); }
-[data-field="blue"] { background: var(--blue); color: var(--white); }
+[data-field="orange"] { --ink: var(--black); background: var(--orange); color: var(--ink); }
+[data-field="white"] { --ink: var(--black); background: var(--white); color: var(--ink); }
+[data-field="blue"] { --ink: var(--white); background: var(--blue); color: var(--ink); }
 
 h1, h2, h3, .count, dt, .tip {
   font-family: Archivo, "Arial Black", Arial, sans-serif;
@@ -73,6 +73,7 @@ p { text-wrap: pretty; }
   color: var(--white);
 }
 .skip:focus { top: 12px; }
+.skip:focus-visible { outline-color: var(--black); box-shadow: 0 0 0 4px var(--white); }
 
 .spoken, .said {
   position: absolute;
@@ -158,7 +159,6 @@ code { font: inherit; font-family: var(--mono); }
   cursor: pointer;
 }
 .command button:hover { background: var(--black); }
-.command button:focus-visible { outline-color: var(--black); }
 .command p { max-width: 34em; }
 
 footer { padding: clamp(40px, 9vh, 110px) var(--edge) clamp(24px, 4vh, 44px); font-weight: 700; }
@@ -229,7 +229,7 @@ dd { margin: 0.9em 0 0; }
 .live #status .unbuilt { align-self: flex-end; }
 
 .live .install .inside { min-height: 100vh; }
-.dark .stage .log { outline: 2px solid var(--white); }
+.dark .stage .log { box-shadow: 0 0 0 2px var(--white); }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
   body { font-size: clamp(17px, 2.3vw, 27px); }
@@ -270,7 +270,7 @@ dd { margin: 0.9em 0 0; }
 .still #limits .stage > * { max-width: 62vw; }
 .still #limits dt { font-size: clamp(56px, 11vw, 230px); }
 .still #plug article:nth-child(2) { background: var(--black); padding: 5vh 32px; margin-left: -32px; }
-.still #plug article:nth-child(2) .log { outline: 2px solid var(--white); }
+.still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
 .still .threaded { display: block; position: absolute; left: 55%; top: -14.84%; width: 45%; }
 .threaded img { display: block; width: 100%; height: auto; }
@@ -283,7 +283,7 @@ dd { margin: 0.9em 0 0; }
 .still #limits, .still #install { background: var(--orange) url(stills/orange.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
 .still #code { background: var(--white) url(stills/white.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
 .still #status { background: var(--blue) url(stills/status.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still footer { background: var(--black); color: var(--orange); }
+.still footer { --ink: var(--orange); background: var(--black); color: var(--ink); }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
   .still .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: none; }

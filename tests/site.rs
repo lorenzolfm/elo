@@ -47,6 +47,7 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
 
 const CODE_BLOCKS_MAX: usize = 32;
 const ARIA_LABEL_IDS_MAX: usize = 4;
+const NON_TEXT_CONTRAST_MIN: f64 = 3.0;
 
 const NUMBER_WORDS: [&str; 13] = [
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -792,6 +793,85 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     )
 }
 
+fn palette_luminance(css: &str, color: &str) -> Result<f64, String> {
+    let name = color
+        .strip_prefix("var(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| format!("'{color}' is not a palette color"))?;
+    let hex = css_base_property(css, ":root", name)
+        .and_then(|value| value.strip_prefix('#'))
+        .filter(|hex| hex.len() == 6)
+        .ok_or_else(|| format!("site/styles.css has no six-digit hex color '{name}'"))?;
+    let rgb = u32::from_str_radix(hex, 16).map_err(|error| format!("'{name}': {error}"))?;
+    let [_, red, green, blue] = rgb.to_be_bytes().map(|channel| {
+        let channel = f64::from(channel) / 255.0;
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    Ok(0.2126 * red + 0.7152 * green + 0.0722 * blue)
+}
+
+fn contrast_ratio(css: &str, ink: &str, ground: &str) -> Result<f64, String> {
+    let ink = palette_luminance(css, ink)?;
+    let ground = palette_luminance(css, ground)?;
+    let ratio = (ink.max(ground) + 0.05) / (ink.min(ground) + 0.05);
+    assert!(ratio >= 1.0);
+    assert!(ratio <= 21.001);
+    Ok(ratio)
+}
+
+fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
+    let declarations = [
+        (
+            ":focus-visible",
+            "outline",
+            "4px solid var(--ink, currentColor)",
+        ),
+        (":focus-visible", "outline-offset", "4px"),
+        (".skip:focus-visible", "outline-color", "var(--black)"),
+        (
+            ".skip:focus-visible",
+            "box-shadow",
+            "0 0 0 4px var(--white)",
+        ),
+    ];
+    check_css_base_declarations(css, &declarations)?;
+    let outlines = declarations
+        .iter()
+        .filter(|(_, property, _)| property.starts_with("outline"))
+        .count();
+    if css.matches("outline").count() != outlines {
+        return Err(
+            "site/styles.css sets an outline outside :focus-visible and .skip:focus-visible"
+                .to_owned(),
+        );
+    }
+
+    let mut surfaces = std::collections::BTreeSet::from([".still footer".to_owned()]);
+    for chunk in html.split("data-field=\"").skip(1) {
+        let (field, _) = chunk.split_once('"').ok_or("unclosed data-field")?;
+        surfaces.insert(format!("[data-field=\"{field}\"]"));
+    }
+    assert!(surfaces.len() > 1);
+    for surface in surfaces {
+        check_css_base_declarations(css, &[(&surface, "color", "var(--ink)")])?;
+        let [ink, ground] = ["--ink", "background"].map(|property| {
+            css_base_property(css, &surface, property)
+                .ok_or_else(|| format!("site/styles.css {surface} has no '{property}'"))
+        });
+        let ratio = contrast_ratio(css, ink?, ground?)?;
+        if ratio < NON_TEXT_CONTRAST_MIN {
+            return Err(format!(
+                "site/styles.css {surface} focus outline contrast is {ratio:.2}, below {NON_TEXT_CONTRAST_MIN}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -929,6 +1009,54 @@ fn site_reflow_checks_detect_drift() {
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_reflow_and_button_wrapping(&print_only).is_err());
+}
+
+#[test]
+fn site_focus_outlines_have_high_contrast() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+    check_focus_outline_contrast(&html, &css).unwrap();
+}
+
+#[test]
+fn site_focus_outline_contrast_detects_drift() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+
+    for (from, to) in [
+        ("var(--ink, currentColor)", "currentColor"),
+        ("outline-offset: 4px;", ""),
+        ("outline-color: var(--black);", ""),
+        ("box-shadow: 0 0 0 4px var(--white);", ""),
+        ("--ink: var(--white);", "--ink: var(--black);"),
+        ("--ink: var(--orange);", ""),
+        ("color: var(--ink);", "color: var(--blue);"),
+        ("--blue: #1540e8;", "--blue: #c9d4f7;"),
+        ("--blue: #1540e8;", "--blue: blue;"),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_focus_outline_contrast(&html, &drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        ".log { outline: none; }",
+        ".dark .stage .log { outline: 2px solid var(--white); }",
+        "@media (max-width: 759px) { pre:focus-visible { outline-color: var(--white); } }",
+    ] {
+        let overridden = format!("{css} {extra}");
+        assert!(
+            check_focus_outline_contrast(&html, &overridden).is_err(),
+            "{extra}"
+        );
+    }
+
+    let unknown_field = mutated(&html, "data-field=\"blue\"", "data-field=\"green\"");
+    assert!(check_focus_outline_contrast(&unknown_field, &css).is_err());
+    let print_only = format!("@media print {{ {css} }}");
+    assert!(check_focus_outline_contrast(&html, &print_only).is_err());
 }
 
 #[test]
