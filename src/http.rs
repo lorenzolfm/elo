@@ -631,8 +631,8 @@ async fn exchange<'a>(
             Ok(Ok(Exchanged::Replied(Connection::Close))) => return Ok(()),
             Ok(Ok(Exchanged::Refused)) => {
                 phase.set(ExchangePhase::Idle);
-                let unread_body = read_until_closed(stream, REFUSAL_READS_MAX);
-                drop(tokio::time::timeout(REFUSAL_TIMEOUT, unread_body).await);
+                let unread = read_until_closed(stream, REFUSAL_READS_MAX);
+                drop(tokio::time::timeout(REFUSAL_TIMEOUT, unread).await);
                 return Ok(());
             }
             Ok(Ok(Exchanged::Waits(wait))) => {
@@ -702,17 +702,14 @@ async fn exchange_once_async<'a>(
     pending: &mut Vec<u8>,
     phase: &std::cell::Cell<ExchangePhase>,
 ) -> Result<Exchanged<'a>, std::io::Error> {
-    let (response, requested_connection) = match read_head(stream, pending, phase).await {
+    let refused = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => match check_head(RequestHead {
                 method: parsed.method,
                 target: parsed.target,
                 authorization: parsed.authorization,
             }) {
-                HeadDecision::Respond(response) => {
-                    write_response(stream, &response, Connection::Close).await?;
-                    return Ok(Exchanged::Refused);
-                }
+                HeadDecision::Respond(response) => response,
                 HeadDecision::ReadBody(body_length_max) => {
                     assert!(body_length_max >= config.body_length_max);
                     let has_body = match parsed.framing {
@@ -744,12 +741,19 @@ async fn exchange_once_async<'a>(
                                 body: &body,
                             };
                             match answer(request).await {
-                                Answer::Reply(response) => (response, parsed.connection),
+                                Answer::Reply(response) => {
+                                    let connection = response.connection(
+                                        parsed.connection,
+                                        force_close || should_stop(),
+                                    );
+                                    write_response(stream, &response, connection).await?;
+                                    return Ok(Exchanged::Replied(connection));
+                                }
                                 Answer::Wait(wait) => return Ok(Exchanged::Waits(wait)),
                             }
                         }
-                        Err(BodyError::Malformed) => (Response::BadRequest, Connection::Close),
-                        Err(BodyError::TooLarge) => (Response::PayloadTooLarge, Connection::Close),
+                        Err(BodyError::Malformed) => Response::BadRequest,
+                        Err(BodyError::TooLarge) => Response::PayloadTooLarge,
                         Err(BodyError::Closed) => {
                             return Ok(Exchanged::Replied(Connection::Close));
                         }
@@ -757,16 +761,15 @@ async fn exchange_once_async<'a>(
                     }
                 }
             },
-            Err(HeadParseError::BadRequest) => (Response::BadRequest, Connection::Close),
-            Err(HeadParseError::NotImplemented) => (Response::NotImplemented, Connection::Close),
+            Err(HeadParseError::BadRequest) => Response::BadRequest,
+            Err(HeadParseError::NotImplemented) => Response::NotImplemented,
         },
-        Err(HeadError::TooLong) => (Response::RequestHeaderFieldsTooLarge, Connection::Close),
+        Err(HeadError::TooLong) => Response::RequestHeaderFieldsTooLarge,
         Err(HeadError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
         Err(HeadError::Io(error)) => return Err(error),
     };
-    let connection = response.connection(requested_connection, force_close || should_stop());
-    write_response(stream, &response, connection).await?;
-    Ok(Exchanged::Replied(connection))
+    write_response(stream, &refused, Connection::Close).await?;
+    Ok(Exchanged::Refused)
 }
 
 async fn write_response(
@@ -3516,5 +3519,55 @@ mod tests {
             })
             .await;
         });
+    }
+
+    #[test]
+    fn early_error_replies_drain_unread_bytes_and_reclaim_the_idle_slot() {
+        let unread = vec![b'a'; 256 * 1024];
+        let ((), failures) = served_busy(1, async |address| {
+            let mut open = Vec::new();
+            for (sent, expected) in [
+                (
+                    "POST / HTTP/1.1\r\nContent-Length: 524288\r\n\r\n",
+                    super::Response::PayloadTooLarge,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n80000\r\n",
+                    super::Response::PayloadTooLarge,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
+                    super::Response::BadRequest,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n",
+                    super::Response::BadRequest,
+                ),
+                (
+                    "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n",
+                    super::Response::NotImplemented,
+                ),
+                (
+                    "GET / HTTP/1.1\r\nA: ",
+                    super::Response::RequestHeaderFieldsTooLarge,
+                ),
+            ] {
+                let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+                client.write_all(sent.as_bytes()).await.unwrap();
+                client.write_all(&unread).await.unwrap();
+                client.readable().await.unwrap();
+                client.write_all(&unread).await.expect(sent);
+                let mut received = Vec::new();
+                client.read_to_end(&mut received).await.unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&received),
+                    String::from_utf8_lossy(&expected.bytes(super::Connection::Close)),
+                    "{sent:?}"
+                );
+                open.push(client);
+            }
+            assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
+        });
+        assert_eq!(failures, []);
     }
 }
