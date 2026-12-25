@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex>] [--signetseednode <host[:port]>] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--nursery-bytes <bytes>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -248,9 +248,16 @@ use anchors.
 ### Custom signet
 
 `--signetchallenge <hex>` selects a custom signet by its BIP325 block challenge, a
-script of 1 to 10,000 bytes. `--signetseednode <host[:port]>` adds a seed
-(repeatable up to 8). Both options apply only to `signet`; with another network,
-elo exits with 2.
+script of 1 to 10,000 bytes. `--no-signetchallenge` resets the challenge to the
+global signet when `signetchallenge` is set in configuration (mutually exclusive
+with `--signetchallenge`). `--signetseednode <host[:port]>` adds a seed
+(repeatable up to 8), and `--no-signetseednode` clears inherited `signetseednode`
+entries while keeping the active challenge (mutually exclusive with
+`--signetseednode`). All four options apply only to `signet`; with another network,
+elo exits with 2. Overriding `--signetchallenge` (or passing `--no-signetchallenge`)
+clears inherited `signetseednode` entries whenever the effective challenge changes,
+restoring the built-in global signet DNS seeds when switching back to the global
+signet unless `--signetseednode` is also passed.
 
 ```sh
 elo --datadir /tmp/elo-data --signetchallenge <hex> --signetseednode <host[:port]> signet
@@ -338,10 +345,13 @@ replaces the entire configured list and selects the corresponding mode.
 standalone mode on regtest (which requires `rpc`).
 `connect` requires at least one target and disables automatic discovery.
 
-`signetchallenge` takes a hex string, and `signetseednode` takes a non-empty array of
+`signetchallenge` takes a hex string, and `signetseednode` takes an array of
 up to 8 distinct seeds. Put them under `[signet]`. At top level, they are an error when
 the network is not `signet`. In `[main]`, `[testnet4]` or `[regtest]`, they are always
-an error. CLI `--signetseednode` replaces the entire configured list.
+an error. `signetseednode = []` clears inherited seed nodes. Overriding
+`signetchallenge` in `[signet]` or on the CLI clears inherited `signetseednode`
+entries whenever the effective challenge changes. CLI `--signetseednode` replaces
+the entire configured list, and `--no-signetseednode` clears it.
 
 `rpc-auth` takes a non-empty array of up to 16 entries in the format of `--rpc-auth`. The
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire

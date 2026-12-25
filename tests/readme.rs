@@ -544,6 +544,8 @@ const CLI_ONLY_FLAGS: &[&str] = &[
     "--no-rpc-whitelist-default",
     "--no-v1",
     "--embedded-asmap",
+    "--no-signetchallenge",
+    "--no-signetseednode",
 ];
 
 const RESET_SETTINGS: &[&str] = &[
