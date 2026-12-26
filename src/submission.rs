@@ -302,6 +302,52 @@ fn check_on_branch(
     check_body(position, header, raw)
 }
 
+fn block_refs(branch: &[SharedBlock]) -> Vec<&crate::block::CheckedBlock> {
+    branch.iter().map(std::convert::AsRef::as_ref).collect()
+}
+
+fn trial_connect_pooled(
+    chain: &mut crate::chain::ChainInner,
+    pool: &mut BlockPool,
+    fork_height: usize,
+    headers: &[crate::block::BlockHeader],
+    blocks: &[&crate::block::CheckedBlock],
+    index_submitted: usize,
+) -> Result<usize, SubmitError> {
+    assert!(index_submitted < blocks.len());
+    match chain.trial_connect(fork_height, headers, blocks) {
+        Ok(_) => Ok(blocks.len()),
+        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+            assert!(index < blocks.len());
+            for invalid in &blocks[index..] {
+                pool.remove(invalid.position().hash());
+            }
+            match index.cmp(&index_submitted) {
+                std::cmp::Ordering::Less => Err(Reject::Inconclusive.into()),
+                std::cmp::Ordering::Equal => Err(Reject::Connect(error).into()),
+                std::cmp::Ordering::Greater => Ok(index),
+            }
+        }
+        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
+    }
+}
+
+fn trial_connect(
+    chain: &mut crate::chain::ChainInner,
+    fork_height: usize,
+    headers: &[crate::block::BlockHeader],
+    blocks: &[&crate::block::CheckedBlock],
+) -> Result<crate::transaction::Amount, SubmitError> {
+    match chain.trial_connect(fork_height, headers, blocks) {
+        Ok(fees) => Ok(fees),
+        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+            assert!(index < blocks.len());
+            Err(Reject::Connect(error).into())
+        }
+        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
+    }
+}
+
 fn connect(
     chain: &mut crate::chain::ChainInner,
     blocks: &[&crate::block::CheckedBlock],
@@ -362,7 +408,7 @@ fn submit_known(
     }
 
     let tip_height = chain.snapshot().tip().height();
-    let mut branch: Vec<SharedBlock> = (connected_height + 1..=tip_height)
+    let branch: Vec<SharedBlock> = (connected_height + 1..=tip_height)
         .map_while(|height| pool.get(chain.header_hash_at(height)))
         .map(std::rc::Rc::clone)
         .collect();
@@ -376,29 +422,18 @@ fn submit_known(
     }
     let headers: Vec<crate::block::BlockHeader> =
         branch.iter().map(|block| block.header()).collect();
-    let blocks: Vec<&crate::block::CheckedBlock> =
-        branch.iter().map(std::convert::AsRef::as_ref).collect();
-    match chain.trial_connect(connected_height, &headers, &blocks) {
-        Ok(_) => {}
-        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
-            for invalid in &blocks[index..] {
-                pool.remove(invalid.position().hash());
-            }
-            match index.cmp(&index_submitted) {
-                std::cmp::Ordering::Less => return Err(Reject::Inconclusive.into()),
-                std::cmp::Ordering::Equal => return Err(Reject::Connect(error).into()),
-                std::cmp::Ordering::Greater => branch.truncate(index),
-            }
-        }
-        Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-            return Err(SubmitError::Storage(error));
-        }
-    }
-    let blocks: Vec<&crate::block::CheckedBlock> =
-        branch.iter().map(std::convert::AsRef::as_ref).collect();
+    let blocks = block_refs(&branch);
+    let valid_len = trial_connect_pooled(
+        chain,
+        pool,
+        connected_height,
+        &headers,
+        &blocks,
+        index_submitted,
+    )?;
     Ok(Accepted {
         fork_height: None,
-        connected: connect(chain, &blocks)?,
+        connected: connect(chain, &blocks[..valid_len])?,
     })
 }
 
@@ -439,24 +474,16 @@ pub(crate) fn submit(
     {
         return Err(Reject::Inconclusive.into());
     }
-    let blocks: Vec<&crate::block::CheckedBlock> =
-        branch.iter().map(std::convert::AsRef::as_ref).collect();
-    match chain.trial_connect(fork_height, &headers, &blocks) {
-        Ok(_) => {}
-        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
-            for invalid in &blocks[index..] {
-                pool.remove(invalid.position().hash());
-            }
-            return Err(if index + 1 == blocks.len() {
-                Reject::Connect(error).into()
-            } else {
-                Reject::Inconclusive.into()
-            });
-        }
-        Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-            return Err(SubmitError::Storage(error));
-        }
-    }
+    let blocks = block_refs(&branch);
+    let valid_len = trial_connect_pooled(
+        chain,
+        pool,
+        fork_height,
+        &headers,
+        &blocks,
+        blocks.len() - 1,
+    )?;
+    assert_eq!(valid_len, blocks.len());
 
     commit_and_connect(chain, fork_height, headers, &blocks)
 }
@@ -489,17 +516,8 @@ pub(crate) fn submit_branch(
     if !chain.is_branch_heavier(connected_height, &headers) {
         return Err(Reject::Inconclusive.into());
     }
-    let blocks: Vec<&crate::block::CheckedBlock> =
-        checked.iter().map(std::convert::AsRef::as_ref).collect();
-    match chain.trial_connect(connected_height, &headers, &blocks) {
-        Ok(_) => {}
-        Err(crate::chain::ConnectBlocksError::Block { error, .. }) => {
-            return Err(Reject::Connect(error).into());
-        }
-        Err(crate::chain::ConnectBlocksError::Storage(error)) => {
-            return Err(SubmitError::Storage(error));
-        }
-    }
+    let blocks = block_refs(&checked);
+    trial_connect(chain, connected_height, &headers, &blocks)?;
     let accepted = commit_and_connect(chain, connected_height, headers, &blocks)?;
     for block in checked {
         if pool.get(block.position().hash()).is_none() {
@@ -520,14 +538,7 @@ pub(crate) fn check_on_tip(
         return Err(Reject::Inconclusive.into());
     }
     let block = check_on_branch(chain, connected_height, &[header], raw, clock)?;
-    match chain.trial_connect(connected_height, &[header], &[&block]) {
-        Ok(fees) => Ok(fees),
-        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
-            assert_eq!(index, 0);
-            Err(Reject::Connect(error).into())
-        }
-        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
-    }
+    trial_connect(chain, connected_height, &[header], &[&block])
 }
 
 pub(crate) fn check_proposal_on_tip(
@@ -1485,5 +1496,100 @@ mod tests {
         assert_eq!(chain.connected_height(), 3);
         assert_eq!(chain.snapshot().best_block_hash(), b3.header.hash());
         assert_eq!(pool.blocks.len(), 3);
+    }
+
+    #[test]
+    fn pooled_trial_connect_evicts_invalid_tails_for_all_index_orderings() {
+        let genesis = NETWORK.genesis();
+
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let b1 = block_on(genesis, 1, 0, 0, Vec::new());
+        let b2_overpaid = block_on(b1.header, 2, 0, 1, Vec::new());
+        let b3_after = block_on(b2_overpaid.header, 3, 0, 0, Vec::new());
+        chain
+            .commit_branch(0, vec![b1.header, b2_overpaid.header, b3_after.header])
+            .unwrap();
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &b2_overpaid)),
+            "inconclusive"
+        );
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &b3_after)),
+            "inconclusive"
+        );
+        assert!(pool.get(b2_overpaid.header.hash()).is_some());
+        assert!(pool.get(b3_after.header.hash()).is_some());
+
+        let accepted = submit(&mut chain, &mut pool, &b1).unwrap();
+        assert_eq!(accepted.connected.len(), 1);
+        assert_eq!(chain.connected_height(), 1);
+        assert!(pool.get(b1.header.hash()).is_some());
+        assert!(pool.get(b2_overpaid.header.hash()).is_none());
+        assert!(pool.get(b3_after.header.hash()).is_none());
+
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &b3_after)),
+            "inconclusive"
+        );
+        assert!(pool.get(b3_after.header.hash()).is_some());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &b2_overpaid)),
+            "bad-cb-amount"
+        );
+        assert_eq!(chain.connected_height(), 1);
+        assert!(pool.get(b2_overpaid.header.hash()).is_none());
+        assert!(pool.get(b3_after.header.hash()).is_none());
+
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        let h1 = block_on(genesis, 1, 0, 0, Vec::new());
+        let h2 = block_on(h1.header, 2, 0, 0, Vec::new());
+        chain.commit_branch(0, vec![h1.header, h2.header]).unwrap();
+        let k1_overpaid = block_on(genesis, 1, 1, 1, Vec::new());
+        let k2_valid = block_on(k1_overpaid.header, 2, 1, 0, Vec::new());
+        let k3_valid = block_on(k2_valid.header, 3, 1, 0, Vec::new());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &k1_overpaid)),
+            "inconclusive"
+        );
+        assert!(pool.get(k1_overpaid.header.hash()).is_some());
+        chain
+            .commit_branch(
+                0,
+                vec![k1_overpaid.header, k2_valid.header, k3_valid.header],
+            )
+            .unwrap();
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &k3_valid)),
+            "inconclusive"
+        );
+        assert!(pool.get(k3_valid.header.hash()).is_some());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &k2_valid)),
+            "inconclusive"
+        );
+        assert_eq!(chain.connected_height(), 0);
+        assert!(pool.get(k1_overpaid.header.hash()).is_none());
+        assert!(pool.get(k2_valid.header.hash()).is_none());
+        assert!(pool.get(k3_valid.header.hash()).is_none());
+
+        let mut chain = memory_chain();
+        let mut pool = super::BlockPool::default();
+        extend(&mut chain, &mut pool, 1);
+        let fork1_overpaid = block_on(genesis, 1, 2, 1, Vec::new());
+        let fork2_valid = block_on(fork1_overpaid.header, 2, 2, 0, Vec::new());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &fork1_overpaid)),
+            "inconclusive"
+        );
+        assert!(pool.get(fork1_overpaid.header.hash()).is_some());
+        assert_eq!(
+            reject(submit(&mut chain, &mut pool, &fork2_valid)),
+            "inconclusive"
+        );
+        assert_eq!(chain.connected_height(), 1);
+        assert!(pool.get(fork1_overpaid.header.hash()).is_none());
+        assert!(pool.get(fork2_valid.header.hash()).is_none());
     }
 }
