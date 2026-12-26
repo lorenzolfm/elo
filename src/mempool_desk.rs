@@ -34,6 +34,12 @@ pub(crate) struct RawWithCoins {
     pub(crate) coins: Vec<crate::mempool::Coin>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MempoolRelatives {
+    Txids(Vec<Hash>),
+    Entries(Vec<crate::mempool::EntryInfo>),
+}
+
 pub(crate) enum MempoolCommand {
     Accept {
         transaction: Box<crate::transaction::Transaction>,
@@ -64,6 +70,27 @@ pub(crate) enum MempoolCommand {
     },
     Entries {
         reply: Reply<Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error>>,
+    },
+    Ancestors {
+        txid: Hash,
+        verbose: bool,
+        reply: Reply<Result<Option<MempoolRelatives>, crate::mempool::Error>>,
+    },
+    Descendants {
+        txid: Hash,
+        verbose: bool,
+        reply: Reply<Result<Option<MempoolRelatives>, crate::mempool::Error>>,
+    },
+    Cluster {
+        txid: Hash,
+        reply: Reply<Result<Option<crate::mempool::ClusterInfo>, crate::mempool::Error>>,
+    },
+    FeerateDiagram {
+        reply: Reply<Result<Vec<crate::mempool::DiagramPoint>, crate::mempool::Error>>,
+    },
+    SpendingPrevouts {
+        outpoints: Vec<crate::transaction::OutPoint>,
+        reply: Reply<Vec<crate::mempool::SpendingPrevout>>,
     },
     Raw {
         txid: Hash,
@@ -229,6 +256,47 @@ impl MempoolDesk {
             }
             MempoolCommand::Entries { reply } => {
                 let _ = reply.send(self.entries());
+            }
+            MempoolCommand::Ancestors {
+                txid,
+                verbose,
+                reply,
+            } => {
+                let result = if verbose {
+                    self.mempool
+                        .ancestor_entries(txid)
+                        .map(|entries| entries.map(MempoolRelatives::Entries))
+                } else {
+                    self.mempool
+                        .ancestor_txids(txid)
+                        .map(|txids| txids.map(MempoolRelatives::Txids))
+                };
+                let _ = reply.send(result);
+            }
+            MempoolCommand::Descendants {
+                txid,
+                verbose,
+                reply,
+            } => {
+                let result = if verbose {
+                    self.mempool
+                        .descendant_entries(txid)
+                        .map(|entries| entries.map(MempoolRelatives::Entries))
+                } else {
+                    self.mempool
+                        .descendant_txids(txid)
+                        .map(|txids| txids.map(MempoolRelatives::Txids))
+                };
+                let _ = reply.send(result);
+            }
+            MempoolCommand::Cluster { txid, reply } => {
+                let _ = reply.send(self.mempool.cluster(txid));
+            }
+            MempoolCommand::FeerateDiagram { reply } => {
+                let _ = reply.send(self.mempool.feerate_diagram());
+            }
+            MempoolCommand::SpendingPrevouts { outpoints, reply } => {
+                let _ = reply.send(self.mempool.spending_prevouts(outpoints));
             }
             MempoolCommand::Raw { txid, reply } => {
                 let raw = self.mempool.get(txid).map(|entry| {

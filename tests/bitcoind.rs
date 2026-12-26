@@ -7039,6 +7039,11 @@ fn without_debug_text(line: &str) -> &str {
 fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
     let pair = RelayPair::start(4);
     pair.wait_for_mempools(&[]);
+    pair.assert_same(&["getmempoolfeeratediagram"]);
+    pair.assert_same(&[
+        "gettxspendingprevout",
+        &format!(r#"[{{"txid":"{}","vout":0}}]"#, "00".repeat(32)),
+    ]);
 
     let (parent_hex, parent, parent_coin) = pair.spend(&[pair.coins[0]], 1_000);
     pair.bitcoind.cli(&["sendrawtransaction", &parent_hex]);
@@ -7053,11 +7058,35 @@ fn transactions_relay_both_ways_and_mempool_rpcs_match_bitcoind() {
         child
     );
     pair.wait_for_mempools(&[&parent, &child]);
+    let coin0_txid = bytes_to_display_hex(&pair.coins[0].txid_little_endian);
+    let coin2_txid = bytes_to_display_hex(&pair.coins[2].txid_little_endian);
+    let spending_query = format!(
+        r#"[{{"txid":"{coin0_txid}","vout":{}}},{{"txid":"{parent}","vout":0}},{{"txid":"{coin2_txid}","vout":{}}}]"#,
+        pair.coins[0].vout, pair.coins[2].vout
+    );
+    let negative_vout_query = format!(r#"[{{"txid":"{coin0_txid}","vout":-1}}]"#);
     for args in [
         &["getrawtransaction", &child] as &[&str],
         &["getrawtransaction", &child, "1"],
         &["testmempoolaccept", &format!("[\"{child_hex}\"]")],
         &["getmempoolentry", &"00".repeat(32)],
+        &["getmempoolancestors", &parent],
+        &["getmempoolancestors", &parent, "true"],
+        &["getmempoolancestors", &child],
+        &["getmempoolancestors", &child, "true"],
+        &["getmempoolancestors", &"00".repeat(32)],
+        &["getmempooldescendants", &parent],
+        &["getmempooldescendants", &parent, "true"],
+        &["getmempooldescendants", &child],
+        &["getmempooldescendants", &child, "true"],
+        &["getmempooldescendants", &"00".repeat(32)],
+        &["getmempoolcluster", &parent],
+        &["getmempoolcluster", &child],
+        &["getmempoolcluster", &"00".repeat(32)],
+        &["getmempoolfeeratediagram"],
+        &["gettxspendingprevout", &spending_query],
+        &["gettxspendingprevout", "[]"],
+        &["gettxspendingprevout", &negative_vout_query],
         &["sendrawtransaction", "00"],
         &["sendrawtransaction", &child_hex],
         &["testmempoolaccept", "[]"],

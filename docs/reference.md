@@ -705,11 +705,16 @@ progress continue. Send the request again later.
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
+| `Blockchain` | `getmempoolancestors "txid" ( verbose )` | Returns all in-mempool ancestors of a transaction. |
+| `Blockchain` | `getmempoolcluster "txid"` | Returns the cluster of a transaction in the mempool, split into mining-order chunks. |
+| `Blockchain` | `getmempooldescendants "txid" ( verbose )` | Returns all in-mempool descendants of a transaction. |
 | `Blockchain` | `getmempoolentry "txid"` | Returns the mempool data of one transaction. |
+| `Blockchain` | `getmempoolfeeratediagram` | Returns the cumulative weight and fee points of the mempool chunks in mining order. |
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
+| `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |
@@ -859,8 +864,12 @@ has dust is allowed when a later transaction in the list spends the dust and pay
 both. Bitcoin Core refuses that parent with `min relay fee not met`. `sendrawtransaction` refuses it
 too.
 
-`getrawmempool` has no `mempool_sequence` parameter. `estimatesmartfee` learns from the blocks that
-confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
+`getrawmempool` has no `mempool_sequence` parameter. `getmempoolancestors`, `getmempooldescendants`
+and `getmempoolcluster` return error `-5` when the transaction is not in the mempool, and
+`getmempoolancestors` and `getmempooldescendants` omit the queried transaction itself.
+`getmempoolfeeratediagram` starts at `(0, 0)` with cumulative weight and fee in BTC.
+`gettxspendingprevout` takes between 1 and 4,096 outputs and has no `options` parameter. `estimatesmartfee` learns from the blocks
+that confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
 enough of them, and again after each restart.
 
 ### Mining

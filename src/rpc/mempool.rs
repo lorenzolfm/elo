@@ -55,6 +55,31 @@ const GET_MEMPOOL_ENTRY_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     description: "The transaction id as 64 hexadecimal digits. It must be in the mempool",
 }];
 
+const GET_MEMPOOL_RELATIVES_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "txid",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The transaction id as 64 hexadecimal digits. It must be in the mempool",
+    },
+    super::HelpArg {
+        name: "verbose",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: super::Requirement::Optional { default: "false" },
+        description: "true for a JSON object with each entry, false for an array of transaction ids",
+    },
+];
+
+const GET_TX_SPENDING_PREVOUT_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "outputs",
+    aliases: &[],
+    arg_type: "json array",
+    requirement: super::Requirement::Required,
+    description: "The transaction outputs to check, as objects with \"txid\" and \"vout\"",
+}];
+
 const GET_RAW_MEMPOOL_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     name: "verbose",
     aliases: &[],
@@ -132,6 +157,65 @@ pub(super) const ESTIMATE_SMART_FEE_HELP: super::HelpEntry = super::HelpEntry {
 }",
 };
 
+pub(super) const GET_MEMPOOL_ANCESTORS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempoolancestors",
+    synopsis: "getmempoolancestors \"txid\" ( verbose )",
+    description: "Returns all in-mempool ancestors of a transaction.",
+    args: &GET_MEMPOOL_RELATIVES_ARGS,
+    result: concat!(
+        "\
+For verbose = false:
+[ \"hex\", ... ]                      (json array) The ancestor transaction ids
+
+For verbose = true, one entry for each ancestor transaction id:
+{ \"hex\": {
+  ",
+        entry_help_fields!(),
+        "\n}, ... }"
+    ),
+};
+
+pub(super) const GET_MEMPOOL_CLUSTER_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempoolcluster",
+    synopsis: "getmempoolcluster \"txid\"",
+    description: "Returns the cluster of a transaction in the mempool, split into mining-order chunks.",
+    args: &GET_MEMPOOL_ENTRY_ARGS,
+    result: "\
+{
+  \"clusterweight\": n,               (numeric) The total weight of the cluster
+  \"txcount\": n,                     (numeric) The number of transactions in the cluster
+  \"chunks\": [                       (json array) The chunks in mining order
+    {
+      \"chunkfee\": n,                (numeric) The total fee of the chunk in BTC
+      \"chunkweight\": n,             (numeric) The total weight of the chunk
+      \"txs\": [ \"hex\", ... ]         (json array) The transaction ids in the chunk
+    },
+    ...
+  ]
+}",
+};
+
+pub(super) const GET_MEMPOOL_DESCENDANTS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempooldescendants",
+    synopsis: "getmempooldescendants \"txid\" ( verbose )",
+    description: "Returns all in-mempool descendants of a transaction.",
+    args: &GET_MEMPOOL_RELATIVES_ARGS,
+    result: concat!(
+        "\
+For verbose = false:
+[ \"hex\", ... ]                      (json array) The descendant transaction ids
+
+For verbose = true, one entry for each descendant transaction id:
+{ \"hex\": {
+  ",
+        entry_help_fields!(),
+        "\n}, ... }"
+    ),
+};
+
 pub(super) const GET_MEMPOOL_ENTRY_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "getmempoolentry",
@@ -139,6 +223,39 @@ pub(super) const GET_MEMPOOL_ENTRY_HELP: super::HelpEntry = super::HelpEntry {
     description: "Returns the mempool data of one transaction.",
     args: &GET_MEMPOOL_ENTRY_ARGS,
     result: concat!("{\n  ", entry_help_fields!(), "\n}"),
+};
+
+pub(super) const GET_MEMPOOL_FEERATE_DIAGRAM_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getmempoolfeeratediagram",
+    synopsis: "getmempoolfeeratediagram",
+    description: "Returns the cumulative weight and fee points of the mempool chunks in mining order.",
+    args: &[],
+    result: "\
+[                                 (json array) Cumulative points starting at (0, 0)
+  {
+    \"weight\": n,                  (numeric) Cumulative weight up to this point
+    \"fee\": n                      (numeric) Cumulative fee up to this point in BTC
+  },
+  ...
+]",
+};
+
+pub(super) const GET_TX_SPENDING_PREVOUT_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "gettxspendingprevout",
+    synopsis: "gettxspendingprevout [{\"txid\":\"hex\",\"vout\":n},...]",
+    description: "Returns the mempool transaction, if any, that spends each given output.",
+    args: &GET_TX_SPENDING_PREVOUT_ARGS,
+    result: "\
+[                                 (json array) One result for each output, in the same order
+  {
+    \"txid\": \"hex\",                (string) The transaction id of the checked output
+    \"vout\": n,                    (numeric) The vout value of the checked output
+    \"spendingtxid\": \"hex\"         (string, optional) The transaction id of the mempool spender
+  },
+  ...
+]",
 };
 
 pub(super) const GET_MEMPOOL_INFO_HELP: super::HelpEntry = super::HelpEntry {
@@ -593,6 +710,174 @@ fn package_param(value: Option<&crate::json::Value>) -> Result<Vec<Transaction>,
     items.iter().enumerate().map(decode).collect()
 }
 
+fn relatives_json(relatives: crate::mempool_desk::MempoolRelatives) -> crate::json::Value {
+    match relatives {
+        crate::mempool_desk::MempoolRelatives::Txids(txids) => {
+            assert!(txids.len() < crate::cluster_linearize::CLUSTER_COUNT_MAX);
+            sorted_hashes_value(&txids)
+        }
+        crate::mempool_desk::MempoolRelatives::Entries(entries) => {
+            assert!(entries.len() < crate::cluster_linearize::CLUSTER_COUNT_MAX);
+            let mut items: Vec<(String, crate::json::Value)> = entries
+                .iter()
+                .map(|entry| {
+                    let txid = crate::chain::hash_display(entry.txid).to_string();
+                    (txid, entry_json(entry))
+                })
+                .collect();
+            items.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+            crate::json::Value::Object(items)
+        }
+    }
+}
+
+fn cluster_json(cluster: crate::mempool::ClusterInfo) -> crate::json::Value {
+    let weight = cluster.weight();
+    let tx_count = cluster.tx_count();
+    assert!(weight > 0);
+    assert!(tx_count > 0);
+    let chunks: Vec<crate::json::Value> = cluster
+        .chunks()
+        .iter()
+        .map(|chunk| {
+            let chunk_weight = chunk.weight();
+            assert!(chunk_weight > 0);
+            assert!(!chunk.txids().is_empty());
+            super::object([
+                ("chunkfee", crate::json::Value::btc_amount(chunk.fee_sats())),
+                ("chunkweight", crate::json::Value::unsigned(chunk_weight)),
+                ("txs", hashes_value(chunk.txids().iter().copied())),
+            ])
+        })
+        .collect();
+    assert!(!chunks.is_empty());
+    super::object([
+        ("clusterweight", crate::json::Value::unsigned(weight)),
+        ("txcount", count_value(tx_count)),
+        ("chunks", crate::json::Value::Array(chunks)),
+    ])
+}
+
+fn feerate_diagram_json(points: Vec<crate::mempool::DiagramPoint>) -> crate::json::Value {
+    assert!(!points.is_empty());
+    assert_eq!(
+        points[0],
+        crate::mempool::DiagramPoint {
+            weight: 0,
+            fee_sats: 0,
+        }
+    );
+    crate::json::Value::Array(
+        points
+            .into_iter()
+            .map(|point| {
+                super::object([
+                    ("weight", crate::json::Value::unsigned(point.weight)),
+                    ("fee", crate::json::Value::btc_amount(point.fee_sats)),
+                ])
+            })
+            .collect(),
+    )
+}
+
+fn parse_outpoint_object(
+    value: &crate::json::Value,
+) -> Result<crate::transaction::OutPoint, super::RpcError> {
+    let crate::json::Value::Object(entries) = value else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not an object as expected",
+        ));
+    };
+    let mut txid_value = None;
+    let mut vout_value = None;
+    for (key, field) in entries {
+        let slot = match key.as_str() {
+            "txid" => &mut txid_value,
+            "vout" => &mut vout_value,
+            _ => {
+                return Err(super::RpcError::new(
+                    super::RPC_INVALID_PARAMETER,
+                    format!("Unexpected key {key}"),
+                ));
+            }
+        };
+        if slot.is_some() {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Duplicate key: {key}"),
+            ));
+        }
+        *slot = Some(field);
+    }
+    assert!(entries.len() <= 2);
+    let txid_field = txid_value
+        .ok_or_else(|| super::RpcError::new(super::RPC_INVALID_PARAMETER, "Missing key: txid"))?;
+    let txid = super::parse_hash_argument("txid", super::parse_str_param(txid_field)?)?;
+    let vout_field = vout_value
+        .ok_or_else(|| super::RpcError::new(super::RPC_INVALID_PARAMETER, "Missing key: vout"))?;
+    let vout_i64 = vout_field.as_i64().ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not an integer as expected",
+        )
+    })?;
+    if vout_i64 < 0 {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid parameter, vout cannot be negative",
+        ));
+    }
+    let vout = u32::try_from(vout_i64).map_err(|_| {
+        super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid parameter, vout out of range",
+        )
+    })?;
+    Ok(crate::transaction::OutPoint { txid, vout })
+}
+
+fn spending_prevouts_param(
+    value: Option<&crate::json::Value>,
+) -> Result<Vec<crate::transaction::OutPoint>, super::RpcError> {
+    let value = value
+        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: outputs"))?;
+    let crate::json::Value::Array(items) = value else {
+        return Err(super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not an array as expected",
+        ));
+    };
+    if items.is_empty() {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid parameter, outputs are missing",
+        ));
+    }
+    let outputs_max = crate::mempool::SPENDING_PREVOUTS_MAX;
+    if items.len() > outputs_max {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Array must contain at most {outputs_max} outputs."),
+        ));
+    }
+    let mut outpoints = Vec::with_capacity(items.len());
+    for item in items {
+        outpoints.push(parse_outpoint_object(item)?);
+    }
+    assert!(!outpoints.is_empty());
+    assert!(outpoints.len() <= outputs_max);
+    assert_eq!(outpoints.len(), items.len());
+    Ok(outpoints)
+}
+
+fn not_in_mempool() -> super::RpcError {
+    super::RpcError::new(
+        super::RPC_INVALID_ADDRESS_OR_KEY,
+        "Transaction not in mempool",
+    )
+}
+
 fn estimate_mode_param(
     value: Option<&crate::json::Value>,
 ) -> Result<crate::fee_estimator::Mode, super::RpcError> {
@@ -678,12 +963,96 @@ impl super::Server {
             .map_err(super::chain_unavailable)?
             .map_err(|error| mempool_error(&error))?
             .map(|entry| entry_json(&entry))
-            .ok_or_else(|| {
-                super::RpcError::new(
-                    super::RPC_INVALID_ADDRESS_OR_KEY,
-                    "Transaction not in mempool",
-                )
-            })
+            .ok_or_else(not_in_mempool)
+    }
+
+    pub(super) async fn get_mempool_ancestors(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid_value, verbose_value] = super::take_params(params, &GET_MEMPOOL_RELATIVES_ARGS)?;
+        let txid = super::require_hash_param(txid_value.as_ref(), "txid")?;
+        let is_verbose = super::optional_bool_param(verbose_value.as_ref())?.unwrap_or(false);
+        self.chain
+            .mempool_ancestors(txid, is_verbose)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))?
+            .map(relatives_json)
+            .ok_or_else(not_in_mempool)
+    }
+
+    pub(super) async fn get_mempool_descendants(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid_value, verbose_value] = super::take_params(params, &GET_MEMPOOL_RELATIVES_ARGS)?;
+        let txid = super::require_hash_param(txid_value.as_ref(), "txid")?;
+        let is_verbose = super::optional_bool_param(verbose_value.as_ref())?.unwrap_or(false);
+        self.chain
+            .mempool_descendants(txid, is_verbose)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))?
+            .map(relatives_json)
+            .ok_or_else(not_in_mempool)
+    }
+
+    pub(super) async fn get_mempool_cluster(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid_value] = super::take_params(params, &GET_MEMPOOL_ENTRY_ARGS)?;
+        let txid = super::require_hash_param(txid_value.as_ref(), "txid")?;
+        self.chain
+            .mempool_cluster(txid)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))?
+            .map(cluster_json)
+            .ok_or_else(not_in_mempool)
+    }
+
+    pub(super) async fn get_mempool_feerate_diagram(
+        &self,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        self.chain
+            .mempool_feerate_diagram()
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| mempool_error(&error))
+            .map(feerate_diagram_json)
+    }
+
+    pub(super) async fn get_tx_spending_prevout(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [outputs_value] = super::take_params(params, &GET_TX_SPENDING_PREVOUT_ARGS)?;
+        let outpoints = spending_prevouts_param(outputs_value.as_ref())?;
+        let outpoints_count = outpoints.len();
+        let spenders = self
+            .chain
+            .tx_spending_prevout(outpoints)
+            .await
+            .map_err(super::chain_unavailable)?;
+        assert_eq!(spenders.len(), outpoints_count);
+        let mut results = Vec::with_capacity(outpoints_count);
+        for spent in spenders {
+            let mut entries = vec![
+                (String::from("txid"), hash_value(spent.outpoint.txid)),
+                (
+                    String::from("vout"),
+                    crate::json::Value::unsigned(u64::from(spent.outpoint.vout)),
+                ),
+            ];
+            if let Some(spending_txid) = spent.spending_txid {
+                entries.push((String::from("spendingtxid"), hash_value(spending_txid)));
+            }
+            results.push(crate::json::Value::Object(entries));
+        }
+        assert_eq!(results.len(), outpoints_count);
+        Ok(crate::json::Value::Array(results))
     }
 
     pub(super) async fn get_raw_mempool(
@@ -1557,5 +1926,288 @@ pub(super) mod tests {
             assert_eq!(rpc_error.code, super::super::RPC_INTERNAL_ERROR);
             assert_eq!(rpc_error.message, expected);
         }
+    }
+
+    #[test]
+    fn mempool_read_rpcs_validate_parameters_and_return_core_json() {
+        let rpc = Rpc::new();
+        let zeros = "00".repeat(32);
+
+        for (method, params, code, message) in [
+            (
+                "getmempoolancestors",
+                String::from("[]"),
+                -1,
+                "Missing parameter: txid",
+            ),
+            (
+                "getmempoolancestors",
+                String::from("[123]"),
+                -3,
+                "JSON value is not a string as expected",
+            ),
+            (
+                "getmempoolancestors",
+                format!(r#"["{zeros}",1]"#),
+                -3,
+                "JSON value is not a boolean as expected",
+            ),
+            (
+                "getmempoolancestors",
+                format!(r#"["{zeros}"]"#),
+                -5,
+                "Transaction not in mempool",
+            ),
+            (
+                "getmempooldescendants",
+                String::from("[]"),
+                -1,
+                "Missing parameter: txid",
+            ),
+            (
+                "getmempooldescendants",
+                format!(r#"["{zeros}","true"]"#),
+                -3,
+                "JSON value is not a boolean as expected",
+            ),
+            (
+                "getmempooldescendants",
+                format!(r#"["{zeros}"]"#),
+                -5,
+                "Transaction not in mempool",
+            ),
+            (
+                "getmempoolcluster",
+                String::from("[]"),
+                -1,
+                "Missing parameter: txid",
+            ),
+            (
+                "getmempoolcluster",
+                format!(r#"["{zeros}"]"#),
+                -5,
+                "Transaction not in mempool",
+            ),
+            (
+                "getmempoolfeeratediagram",
+                String::from("[1]"),
+                -1,
+                "Too many parameters",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from("[]"),
+                -1,
+                "Missing parameter: outputs",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from("[{}]"),
+                -3,
+                "JSON value is not an array as expected",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from("[[]]"),
+                -8,
+                "Invalid parameter, outputs are missing",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from("[[1]]"),
+                -3,
+                "JSON value is not an object as expected",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":0,"extra":1}}] ]"#),
+                -8,
+                "Unexpected key extra",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","txid":"{zeros}","vout":0}}] ]"#),
+                -8,
+                "Duplicate key: txid",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":-1,"vout":0}}] ]"#),
+                -8,
+                "Duplicate key: vout",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from(r#"[[{"vout":0}]]"#),
+                -8,
+                "Missing key: txid",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}"}}] ]"#),
+                -8,
+                "Missing key: vout",
+            ),
+            (
+                "gettxspendingprevout",
+                String::from(r#"[[{"txid":1,"vout":0}]]"#),
+                -3,
+                "JSON value is not a string as expected",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":"0"}}] ]"#),
+                -3,
+                "JSON value is not an integer as expected",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":-1}}] ]"#),
+                -8,
+                "Invalid parameter, vout cannot be negative",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":4294967296}}] ]"#),
+                -8,
+                "Invalid parameter, vout out of range",
+            ),
+        ] {
+            assert_eq!(
+                rpc.error(method, &params),
+                error(code, message),
+                "{method} {params}"
+            );
+        }
+
+        let too_many_items = vec![
+            crate::json::Value::Object(vec![
+                (
+                    String::from("txid"),
+                    crate::json::Value::String(zeros.clone())
+                ),
+                (String::from("vout"), crate::json::Value::unsigned(0)),
+            ]);
+            crate::mempool::SPENDING_PREVOUTS_MAX + 1
+        ];
+        let too_many_err =
+            super::spending_prevouts_param(Some(&crate::json::Value::Array(too_many_items)))
+                .unwrap_err();
+        assert_eq!(too_many_err.code, super::super::RPC_INVALID_PARAMETER);
+
+        assert_eq!(
+            rpc.result("getmempoolfeeratediagram", "[]"),
+            r#"[{"weight":0,"fee":0.00000000}]"#
+        );
+        assert_eq!(
+            rpc.result(
+                "gettxspendingprevout",
+                &format!(r#"[ [{{"txid":"{zeros}","vout":0}}] ]"#)
+            ),
+            format!(r#"[{{"txid":"{zeros}","vout":0}}]"#)
+        );
+
+        let parent = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let parent_out = crate::transaction::OutPoint {
+            txid: parent.txid(),
+            vout: 0,
+        };
+        let child = spend(&[parent_out], vec![output(COIN_VALUE - 6_000)]);
+        let solo = spend(&[coin(1)], vec![output(COIN_VALUE - 10_000)]);
+
+        let parent_id = crate::chain::hash_display(parent.txid()).to_string();
+        let child_id = crate::chain::hash_display(child.txid()).to_string();
+        let solo_id = crate::chain::hash_display(solo.txid()).to_string();
+
+        rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&parent)));
+        rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&child)));
+        rpc.result("sendrawtransaction", &format!(r#"["{}"]"#, hex(&solo)));
+
+        let parent_entry = rpc.result("getmempoolentry", &format!(r#"["{parent_id}"]"#));
+        let child_entry = rpc.result("getmempoolentry", &format!(r#"["{child_id}"]"#));
+
+        assert_eq!(
+            rpc.result("getmempoolancestors", &format!(r#"["{parent_id}"]"#)),
+            "[]"
+        );
+        assert_eq!(
+            rpc.result("getmempoolancestors", &format!(r#"["{parent_id}",true]"#)),
+            "{}"
+        );
+        assert_eq!(
+            rpc.result("getmempoolancestors", &format!(r#"["{child_id}"]"#)),
+            format!(r#"["{parent_id}"]"#)
+        );
+        assert_eq!(
+            rpc.result("getmempoolancestors", &format!(r#"["{child_id}",null]"#)),
+            format!(r#"["{parent_id}"]"#)
+        );
+        assert_eq!(
+            rpc.result("getmempoolancestors", &format!(r#"["{child_id}",true]"#)),
+            format!(r#"{{"{parent_id}":{parent_entry}}}"#)
+        );
+
+        assert_eq!(
+            rpc.result("getmempooldescendants", &format!(r#"["{child_id}"]"#)),
+            "[]"
+        );
+        assert_eq!(
+            rpc.result("getmempooldescendants", &format!(r#"["{child_id}",true]"#)),
+            "{}"
+        );
+        assert_eq!(
+            rpc.result("getmempooldescendants", &format!(r#"["{parent_id}"]"#)),
+            format!(r#"["{child_id}"]"#)
+        );
+        assert_eq!(
+            rpc.result("getmempooldescendants", &format!(r#"["{parent_id}",true]"#)),
+            format!(r#"{{"{child_id}":{child_entry}}}"#)
+        );
+
+        let cluster = rpc.result("getmempoolcluster", &format!(r#"["{parent_id}"]"#));
+        assert_eq!(
+            rpc.result("getmempoolcluster", &format!(r#"["{child_id}"]"#)),
+            cluster
+        );
+        let cluster_weight = parent.weight() + child.weight();
+        assert_eq!(
+            cluster,
+            format!(
+                r#"{{"clusterweight":{cluster_weight},"txcount":2,"chunks":[{{"chunkfee":0.00006000,"chunkweight":{cluster_weight},"txs":["{parent_id}","{child_id}"]}}]}}"#
+            )
+        );
+
+        let solo_weight = solo.weight();
+        assert_eq!(
+            rpc.result("getmempoolcluster", &format!(r#"["{solo_id}"]"#)),
+            format!(
+                r#"{{"clusterweight":{solo_weight},"txcount":1,"chunks":[{{"chunkfee":0.00010000,"chunkweight":{solo_weight},"txs":["{solo_id}"]}}]}}"#
+            )
+        );
+        let total_weight = solo_weight + cluster_weight;
+        assert_eq!(
+            rpc.result("getmempoolfeeratediagram", "[]"),
+            format!(
+                r#"[{{"weight":0,"fee":0.00000000}},{{"weight":{solo_weight},"fee":0.00010000}},{{"weight":{total_weight},"fee":0.00016000}}]"#
+            )
+        );
+
+        let coin0 = coin(0);
+        let coin2 = coin(2);
+        let coin0_id = crate::chain::hash_display(coin0.txid).to_string();
+        let coin2_id = crate::chain::hash_display(coin2.txid).to_string();
+        assert_eq!(
+            rpc.result(
+                "gettxspendingprevout",
+                &format!(
+                    r#"[ [{{"txid":"{coin0_id}","vout":{}}},{{"txid":"{parent_id}","vout":0}},{{"txid":"{coin2_id}","vout":{}}}] ]"#,
+                    coin0.vout, coin2.vout
+                )
+            ),
+            format!(
+                r#"[{{"txid":"{coin0_id}","vout":{},"spendingtxid":"{parent_id}"}},{{"txid":"{parent_id}","vout":0,"spendingtxid":"{child_id}"}},{{"txid":"{coin2_id}","vout":{}}}]"#,
+                coin0.vout, coin2.vout
+            )
+        );
     }
 }
