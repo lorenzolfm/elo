@@ -741,11 +741,14 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
+| `Rawtransactions` | `decoderawtransaction "hexstring" ( iswitness )` | Return a JSON object representing the serialized, hex-encoded transaction. |
+| `Rawtransactions` | `decodescript "hexstring"` | Decode a hex-encoded script. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
+| `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
 
 On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks

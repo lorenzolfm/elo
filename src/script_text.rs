@@ -123,6 +123,14 @@ pub(crate) fn script_sig_json(script_sig: &[u8]) -> Value {
 }
 
 pub(crate) fn script_pubkey_json(script: &[u8], network: crate::chainparams::Network) -> Value {
+    Value::Object(script_pubkey_fields(script, network, true))
+}
+
+pub(crate) fn script_pubkey_fields(
+    script: &[u8],
+    network: crate::chainparams::Network,
+    include_hex: bool,
+) -> Vec<(String, Value)> {
     let address = crate::address::from_script_pubkey(script, network);
     let mut fields = vec![
         (
@@ -133,8 +141,10 @@ pub(crate) fn script_pubkey_json(script: &[u8], network: crate::chainparams::Net
             String::from("desc"),
             Value::String(with_checksum(descriptor(script, address.as_deref()))),
         ),
-        (String::from("hex"), Value::String(hex_lower(script))),
     ];
+    if include_hex {
+        fields.push((String::from("hex"), Value::String(hex_lower(script))));
+    }
     if let Some(address) = address {
         fields.push((String::from("address"), Value::String(address)));
     }
@@ -142,7 +152,7 @@ pub(crate) fn script_pubkey_json(script: &[u8], network: crate::chainparams::Net
         String::from("type"),
         Value::String(String::from(crate::rpc::script_pubkey_type(script))),
     ));
-    Value::Object(fields)
+    fields
 }
 
 fn asm(script: &[u8], push: PushText) -> String {

@@ -181,11 +181,14 @@ enum RpcMethod {
     GetPeerInfo,
     ListBanned,
     SetBan,
+    DecodeRawTransaction,
+    DecodeScript,
     GetRawTransaction,
     SendRawTransaction,
     SubmitPackage,
     TestMempoolAccept,
     EstimateSmartFee,
+    ValidateAddress,
     GetZmqNotifications,
     Wait(WaitMethod),
 }
@@ -393,6 +396,41 @@ const HELP_ARGS: [HelpArg; 1] = [HelpArg {
     description: "The command to get help on. Omit it or pass an empty string to list all commands.",
 }];
 
+const DECODE_RAW_TRANSACTION_ARGS: [HelpArg; 2] = [
+    HelpArg {
+        name: "hexstring",
+        aliases: &[],
+        arg_type: "string",
+        requirement: Requirement::Required,
+        description: "The transaction hex string",
+    },
+    HelpArg {
+        name: "iswitness",
+        aliases: &[],
+        arg_type: "boolean",
+        requirement: Requirement::Optional {
+            default: "depends on heuristic tests",
+        },
+        description: "Whether the transaction hex is a serialized witness transaction",
+    },
+];
+
+const DECODE_SCRIPT_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "hexstring",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Required,
+    description: "The hex-encoded script",
+}];
+
+const VALIDATE_ADDRESS_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "address",
+    aliases: &[],
+    arg_type: "string",
+    requirement: Requirement::Required,
+    description: "The bitcoin address to validate",
+}];
+
 macro_rules! block_header_help_fields {
     () => {
         "  \"height\": n,                   (numeric) The block height
@@ -450,11 +488,14 @@ impl RpcMethod {
         RpcMethod::GetPeerInfo,
         RpcMethod::ListBanned,
         RpcMethod::SetBan,
+        RpcMethod::DecodeRawTransaction,
+        RpcMethod::DecodeScript,
         RpcMethod::GetRawTransaction,
         RpcMethod::SendRawTransaction,
         RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
         RpcMethod::EstimateSmartFee,
+        RpcMethod::ValidateAddress,
         RpcMethod::GetZmqNotifications,
     ];
 
@@ -879,6 +920,74 @@ For verbose = true:
   },
   ...
 ]",
+            },
+            RpcMethod::DecodeRawTransaction => HelpEntry {
+                category: HelpCategory::Rawtransactions,
+                name: "decoderawtransaction",
+                synopsis: "decoderawtransaction \"hexstring\" ( iswitness )",
+                description: "Return a JSON object representing the serialized, hex-encoded transaction.",
+                args: &DECODE_RAW_TRANSACTION_ARGS,
+                result: "\
+{
+  \"txid\": \"hex\",                   (string) The transaction id
+  \"hash\": \"hex\",                   (string) The transaction hash (differs from txid for witness transactions)
+  \"version\": n,                    (numeric) The version
+  \"size\": n,                       (numeric) The transaction size
+  \"vsize\": n,                      (numeric) The virtual transaction size (differs from size for witness transactions)
+  \"weight\": n,                     (numeric) The transaction's weight (between vsize*4-3 and vsize*4)
+  \"locktime\": n,                   (numeric) The lock time
+  \"vin\": [                         (json array) Transaction inputs
+    ...
+  ],
+  \"vout\": [                        (json array) Transaction outputs
+    ...
+  ]
+}",
+            },
+            RpcMethod::DecodeScript => HelpEntry {
+                category: HelpCategory::Rawtransactions,
+                name: "decodescript",
+                synopsis: "decodescript \"hexstring\"",
+                description: "Decode a hex-encoded script.",
+                args: &DECODE_SCRIPT_ARGS,
+                result: "\
+{
+  \"asm\": \"str\",                    (string) Script public key
+  \"desc\": \"str\",                   (string) Inferred descriptor for the script
+  \"address\": \"str\",                (string, optional) The Bitcoin address (only if a well-defined address exists)
+  \"type\": \"str\",                   (string) The output type
+  \"p2sh\": \"str\",                   (string, optional) Address of P2SH script wrapping this redeem script (not returned for types that should not be wrapped)
+  \"segwit\": {                      (json object, optional) Result of a witness script public key wrapping this redeem script (not returned for types that should not be wrapped)
+    \"asm\": \"str\",                  (string) String representation of the script public key
+    \"desc\": \"str\",                 (string) Inferred descriptor for the script
+    \"hex\": \"hex\",                  (string) Hex string of the script public key
+    \"address\": \"str\",              (string) The Bitcoin address
+    \"type\": \"str\",                 (string) The type of the script public key
+    \"p2sh-segwit\": \"str\"           (string) Address of the P2SH script wrapping this witness redeem script
+  }
+}",
+            },
+            RpcMethod::ValidateAddress => HelpEntry {
+                category: HelpCategory::Util,
+                name: "validateaddress",
+                synopsis: "validateaddress \"address\"",
+                description: "Return information about the given bitcoin address.",
+                args: &VALIDATE_ADDRESS_ARGS,
+                result: "\
+{
+  \"isvalid\": true|false,           (boolean) If the address is valid or not
+  \"address\": \"str\",                (string, optional) The bitcoin address validated
+  \"scriptPubKey\": \"hex\",           (string, optional) The hex-encoded scriptPubKey generated by the address
+  \"isscript\": true|false,          (boolean, optional) If the key is a script
+  \"iswitness\": true|false,         (boolean, optional) If the address is a witness address
+  \"witness_version\": n,            (numeric, optional) The version number of the witness program
+  \"witness_program\": \"hex\",        (string, optional) The hex value of the witness program
+  \"error\": \"str\",                  (string, optional) Error message, if any
+  \"error_locations\": [             (json array, optional) Indices of likely error locations in address, if known
+    n,                             (numeric) index of a potential error
+    ...
+  ]
+}",
             },
             RpcMethod::GetRawTransaction => HelpEntry {
                 category: HelpCategory::Rawtransactions,
@@ -2478,6 +2587,9 @@ impl Server {
             RpcMethod::GetRawTransaction => {
                 return self.get_raw_transaction(params, target).await;
             }
+            RpcMethod::DecodeRawTransaction => self.decode_raw_transaction(params)?,
+            RpcMethod::DecodeScript => self.decode_script(params)?,
+            RpcMethod::ValidateAddress => self.validate_address(params)?,
             RpcMethod::Uptime => {
                 require_no_params(params)?;
                 self.uptime()
@@ -3425,6 +3537,114 @@ impl Server {
         crate::json::Value::Array(items)
     }
 
+    fn decode_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hex_value, is_witness_value] = take_params(params, &DECODE_RAW_TRANSACTION_ARGS)?;
+        let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
+        let is_witness = optional_bool_param(is_witness_value.as_ref())?;
+        let raw = hex_bytes(hex)
+            .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+        let hashed = decode_transaction_with_mode(&raw, is_witness)
+            .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+        Ok(decoded_transaction_json(
+            &hashed,
+            &raw,
+            self.chain.network(),
+        ))
+    }
+
+    fn decode_script(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [hex_value] = take_params(params, &DECODE_SCRIPT_ARGS)?;
+        let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
+        let script = hex_bytes(hex).ok_or_else(|| {
+            RpcError::new(
+                RPC_INVALID_PARAMETER,
+                format!("argument must be hexadecimal string (not '{hex}')"),
+            )
+        })?;
+        let network = self.chain.network();
+        let script_type = script_pubkey_type(&script);
+        let mut fields = crate::script_text::script_pubkey_fields(&script, network, false);
+        if script_type != "scripthash" {
+            fields.push((
+                String::from("p2sh"),
+                crate::json::Value::String(p2sh_address_for_script(&script, network)),
+            ));
+            if let Some(segwit_script) = segwit_wrapping_script(&script, script_type) {
+                let mut segwit_fields =
+                    crate::script_text::script_pubkey_fields(&segwit_script, network, true);
+                segwit_fields.push((
+                    String::from("p2sh-segwit"),
+                    crate::json::Value::String(p2sh_address_for_script(&segwit_script, network)),
+                ));
+                fields.push((
+                    String::from("segwit"),
+                    crate::json::Value::Object(segwit_fields),
+                ));
+            }
+        }
+        Ok(crate::json::Value::Object(fields))
+    }
+
+    fn validate_address(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [address_value] = take_params(params, &VALIDATE_ADDRESS_ARGS)?;
+        let address = require_str_param(address_value.as_ref(), "address")?;
+        match crate::address::decode(address, self.chain.network()) {
+            Ok(decoded) => {
+                let mut fields = vec![
+                    (String::from("isvalid"), crate::json::Value::Bool(true)),
+                    (
+                        String::from("address"),
+                        crate::json::Value::String(decoded.address),
+                    ),
+                    (
+                        String::from("scriptPubKey"),
+                        crate::json::Value::String(hex_lower(&decoded.script_pubkey)),
+                    ),
+                    (
+                        String::from("isscript"),
+                        crate::json::Value::Bool(decoded.is_script),
+                    ),
+                    (
+                        String::from("iswitness"),
+                        crate::json::Value::Bool(decoded.witness.is_some()),
+                    ),
+                ];
+                if let Some(witness) = decoded.witness {
+                    fields.push((
+                        String::from("witness_version"),
+                        crate::json::Value::unsigned(u64::from(witness.version)),
+                    ));
+                    fields.push((
+                        String::from("witness_program"),
+                        crate::json::Value::String(hex_lower(&witness.program)),
+                    ));
+                }
+                Ok(crate::json::Value::Object(fields))
+            }
+            Err(error) => {
+                let mut fields = vec![
+                    (String::from("isvalid"), crate::json::Value::Bool(false)),
+                    (
+                        String::from("error"),
+                        crate::json::Value::String(String::from(error.reason)),
+                    ),
+                ];
+                if !error.locations.is_empty() {
+                    let locations = error
+                        .locations
+                        .into_iter()
+                        .map(|index| crate::json::Value::unsigned(usize_to_u64(index)))
+                        .collect();
+                    fields.push((
+                        String::from("error_locations"),
+                        crate::json::Value::Array(locations),
+                    ));
+                }
+                Ok(crate::json::Value::Object(fields))
+            }
+        }
+    }
+
     fn help(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [command_value] = take_params(params, &HELP_ARGS)?;
         let command = optional_str_param(command_value.as_ref())?.unwrap_or("");
@@ -3941,6 +4161,167 @@ fn transaction_json(
         fields.extend(location_fields(location));
     }
     crate::json::Value::Object(fields)
+}
+
+fn decode_transaction_with_mode(
+    raw: &[u8],
+    is_witness: Option<bool>,
+) -> Option<crate::transaction::HashedTransaction> {
+    let decode_exact = |witness: bool| {
+        let mut cursor = raw;
+        let hashed = if witness {
+            crate::transaction::HashedTransaction::decode(&mut cursor).ok()?
+        } else {
+            crate::transaction::HashedTransaction::decode_without_witness(&mut cursor).ok()?
+        };
+        cursor.is_empty().then_some(hashed)
+    };
+    match is_witness {
+        Some(true) => decode_exact(true),
+        Some(false) => decode_exact(false),
+        None => decode_exact(true).or_else(|| decode_exact(false)),
+    }
+}
+
+fn decoded_transaction_json(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    network: crate::chainparams::Network,
+) -> crate::json::Value {
+    let tx = hashed.transaction();
+    let is_coinbase = tx.coinbase_input().is_some();
+    let mut vin = Vec::with_capacity(tx.inputs().len());
+    for input in tx.inputs() {
+        let mut entry = if is_coinbase {
+            vec![(
+                String::from("coinbase"),
+                crate::json::Value::String(hex_lower(&input.script_sig)),
+            )]
+        } else {
+            vec![
+                (
+                    String::from("txid"),
+                    crate::json::Value::String(
+                        crate::chain::hash_display(input.previous_output.txid).to_string(),
+                    ),
+                ),
+                (
+                    String::from("vout"),
+                    crate::json::Value::unsigned(u64::from(input.previous_output.vout)),
+                ),
+                (
+                    String::from("scriptSig"),
+                    crate::script_text::script_sig_json(&input.script_sig),
+                ),
+            ]
+        };
+        if !input.witness.is_empty() {
+            entry.push((
+                String::from("txinwitness"),
+                crate::json::Value::hex_array(input.witness.items()),
+            ));
+        }
+        entry.push((
+            String::from("sequence"),
+            crate::json::Value::unsigned(u64::from(input.sequence)),
+        ));
+        vin.push(crate::json::Value::Object(entry));
+    }
+    let vout = tx
+        .outputs()
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            crate::json::Value::Object(vec![
+                (
+                    String::from("value"),
+                    crate::json::Value::btc_amount(output.value),
+                ),
+                (
+                    String::from("n"),
+                    crate::json::Value::unsigned(usize_to_u64(index)),
+                ),
+                (
+                    String::from("scriptPubKey"),
+                    crate::script_text::script_pubkey_json(&output.script_pubkey, network),
+                ),
+            ])
+        })
+        .collect();
+    let mut fields = transaction_head_fields(hashed, raw_tx);
+    fields.push((String::from("vin"), crate::json::Value::Array(vin)));
+    fields.push((String::from("vout"), crate::json::Value::Array(vout)));
+    crate::json::Value::Object(fields)
+}
+
+fn p2sh_address_for_script(script: &[u8], network: crate::chainparams::Network) -> String {
+    let hash = bitcoin_hashes::hash160::Hash::hash(script).to_byte_array();
+    let p2sh = crate::script::p2sh_script(hash);
+    crate::address::from_script_pubkey(&p2sh, network)
+        .expect("a P2SH script always encodes to an address")
+}
+
+fn segwit_wrapping_script(script: &[u8], script_type: &str) -> Option<Vec<u8>> {
+    use crate::script::{OP_0, OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+    match script_type {
+        "pubkey" => match script {
+            [33, key @ .., OP_CHECKSIG]
+                if matches!(key.first(), Some(2 | 3)) && key.len() == 33 =>
+            {
+                let hash = bitcoin_hashes::hash160::Hash::hash(key).to_byte_array();
+                let mut out = Vec::with_capacity(22);
+                out.push(OP_0);
+                out.push(20);
+                out.extend_from_slice(&hash);
+                Some(out)
+            }
+            _ => None,
+        },
+        "pubkeyhash" => match script {
+            [
+                OP_DUP,
+                OP_HASH160,
+                20,
+                hash @ ..,
+                OP_EQUALVERIFY,
+                OP_CHECKSIG,
+            ] if hash.len() == 20 => {
+                let mut out = Vec::with_capacity(22);
+                out.push(OP_0);
+                out.push(20);
+                out.extend_from_slice(hash);
+                Some(out)
+            }
+            _ => None,
+        },
+        "multisig" => match script {
+            [body @ .., OP_CHECKMULTISIG] => {
+                let (_, keys) = multisig(body)?;
+                if !keys
+                    .iter()
+                    .all(|key| matches!((key.first(), key.len()), (Some(2 | 3), 33)))
+                {
+                    return None;
+                }
+                let hash = bitcoin_hashes::sha256::Hash::hash(script).to_byte_array();
+                let mut out = Vec::with_capacity(34);
+                out.push(OP_0);
+                out.push(32);
+                out.extend_from_slice(&hash);
+                Some(out)
+            }
+            _ => None,
+        },
+        "nonstandard" if crate::script::witness_program(script).is_none() => {
+            let hash = bitcoin_hashes::sha256::Hash::hash(script).to_byte_array();
+            let mut out = Vec::with_capacity(34);
+            out.push(OP_0);
+            out.push(32);
+            out.extend_from_slice(&hash);
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn location_fields(location: TransactionLocation) -> Vec<(String, crate::json::Value)> {
@@ -13715,6 +14096,430 @@ mod tests {
                 Some(expected_address.as_str())
             );
             assert_eq!(field(item, "hwm").as_i64(), Some(1_000));
+        }
+    }
+
+    #[test]
+    fn decoderawtransaction_decodes_legacy_segwit_and_iswitness_modes() {
+        use crate::serialize::{Decode, Encode};
+
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("decode-raw-tx")).unwrap();
+        let auth = basic_auth(&server);
+        let call = |params: &str| {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"decoderawtransaction","params":{params}}}"#
+            );
+            let reply = ok_json(post(&server, Some(&auth), &body));
+            field(&reply, "result").clone()
+        };
+
+        let p2wpkh_script = crate::fixtures::hex("0014751e76e8199196d454941c45d1b3a323f1433bd6");
+        let legacy_tx = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]),
+                    vout: 2,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffff_fffe,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 100_000_000,
+                script_pubkey: p2wpkh_script.clone(),
+            }],
+            42,
+        )
+        .unwrap();
+        let mut legacy_bytes = Vec::new();
+        legacy_tx.encode(&mut legacy_bytes);
+        let legacy_hex = crate::json::hex_lower(&legacy_bytes);
+
+        for params in [
+            format!(r#"["{legacy_hex}"]"#),
+            format!(r#"["{legacy_hex}",true]"#),
+            format!(r#"["{legacy_hex}",false]"#),
+        ] {
+            let result = call(&params);
+            assert_eq!(
+                field(&result, "txid").as_str(),
+                Some(
+                    crate::chain::hash_display(legacy_tx.txid())
+                        .to_string()
+                        .as_str()
+                )
+            );
+            assert_eq!(
+                field(&result, "hash").as_str(),
+                Some(
+                    crate::chain::hash_display(legacy_tx.wtxid())
+                        .to_string()
+                        .as_str()
+                )
+            );
+            assert_eq!(field(&result, "version").as_i64(), Some(1));
+            assert_eq!(
+                field(&result, "size").as_i64(),
+                Some(i64::try_from(legacy_bytes.len()).unwrap())
+            );
+            assert_eq!(field(&result, "locktime").as_i64(), Some(42));
+            assert!(!has_field(&result, "fee"));
+            assert!(!has_field(&result, "hex"));
+            let crate::json::Value::Array(vin) = field(&result, "vin") else {
+                panic!("expected vin array");
+            };
+            assert_eq!(vin.len(), 1);
+            assert!(!has_field(&vin[0], "prevout"));
+            assert_eq!(
+                field(field(&vin[0], "scriptSig"), "asm").as_str(),
+                Some("1")
+            );
+            let crate::json::Value::Array(vout) = field(&result, "vout") else {
+                panic!("expected vout array");
+            };
+            assert_eq!(vout.len(), 1);
+            assert_eq!(
+                field(field(&vout[0], "scriptPubKey"), "address").as_str(),
+                Some("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+            );
+        }
+
+        let segwit_tx = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+                witness: crate::transaction::Witness::decode(&mut &[0x01, 0x02, 0xaa, 0xbb][..])
+                    .unwrap(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 50_000,
+                script_pubkey: p2wpkh_script,
+            }],
+            0,
+        )
+        .unwrap();
+        let mut segwit_bytes = Vec::new();
+        segwit_tx.encode(&mut segwit_bytes);
+        let segwit_hex = crate::json::hex_lower(&segwit_bytes);
+
+        for params in [
+            format!(r#"["{segwit_hex}"]"#),
+            format!(r#"["{segwit_hex}",true]"#),
+        ] {
+            let result = call(&params);
+            assert_ne!(
+                field(&result, "txid").as_str(),
+                field(&result, "hash").as_str()
+            );
+            let crate::json::Value::Array(vin) = field(&result, "vin") else {
+                panic!("expected vin array");
+            };
+            assert_eq!(
+                field(&vin[0], "txinwitness"),
+                &crate::json::Value::Array(vec![crate::json::Value::String(String::from("aabb"))])
+            );
+        }
+        assert_eq!(
+            call_error(
+                &server,
+                &auth,
+                "decoderawtransaction",
+                &format!(r#"["{segwit_hex}",false]"#)
+            )
+            .0,
+            super::RPC_DESERIALIZATION_ERROR
+        );
+
+        let no_input_hex = "020000000001e8030000000000000007000000";
+        for params in [
+            format!(r#"["{no_input_hex}"]"#),
+            format!(r#"["{no_input_hex}",false]"#),
+        ] {
+            let result = call(&params);
+            let crate::json::Value::Array(vin) = field(&result, "vin") else {
+                panic!("expected vin array");
+            };
+            assert!(vin.is_empty());
+            let crate::json::Value::Array(vout) = field(&result, "vout") else {
+                panic!("expected vout array");
+            };
+            assert_eq!(vout.len(), 1);
+            assert_eq!(field(&result, "locktime").as_i64(), Some(7));
+        }
+        assert_eq!(
+            call_error(
+                &server,
+                &auth,
+                "decoderawtransaction",
+                &format!(r#"["{no_input_hex}",true]"#)
+            )
+            .0,
+            super::RPC_DESERIALIZATION_ERROR
+        );
+
+        for (params, code) in [
+            (String::from(r#"[""]"#), super::RPC_DESERIALIZATION_ERROR),
+            (String::from(r#"["0"]"#), super::RPC_DESERIALIZATION_ERROR),
+            (String::from(r#"["zz"]"#), super::RPC_DESERIALIZATION_ERROR),
+            (
+                format!(r#"["{legacy_hex}00"]"#),
+                super::RPC_DESERIALIZATION_ERROR,
+            ),
+            (String::from("[]"), super::RPC_MISC_ERROR),
+            (String::from("[123]"), super::RPC_TYPE_ERROR),
+            (format!(r#"["{legacy_hex}","yes"]"#), super::RPC_TYPE_ERROR),
+        ] {
+            assert_eq!(
+                call_error(&server, &auth, "decoderawtransaction", &params).0,
+                code,
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
+    fn decodescript_handles_standard_nonstandard_p2sh_and_segwit_scripts() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("decode-script")).unwrap();
+        let auth = basic_auth(&server);
+        let call = |hex: &str| {
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"decodescript","params":["{hex}"]}}"#);
+            let reply = ok_json(post(&server, Some(&auth), &body));
+            field(&reply, "result").clone()
+        };
+
+        let empty = call("");
+        assert_eq!(field(&empty, "asm").as_str(), Some(""));
+        assert_eq!(field(&empty, "type").as_str(), Some("nonstandard"));
+        assert!(!has_field(&empty, "hex"));
+        assert!(!has_field(&empty, "address"));
+        assert!(has_field(&empty, "p2sh"));
+        let empty_segwit = field(&empty, "segwit");
+        assert_eq!(
+            field(empty_segwit, "type").as_str(),
+            Some("witness_v0_scripthash")
+        );
+        assert!(has_field(empty_segwit, "hex"));
+        assert!(has_field(empty_segwit, "address"));
+        assert!(has_field(empty_segwit, "p2sh-segwit"));
+
+        let p2pkh = call("76a914243f1394f44554f4ce3fd68649c19adc483ce92488ac");
+        assert_eq!(field(&p2pkh, "type").as_str(), Some("pubkeyhash"));
+        assert_eq!(
+            field(&p2pkh, "address").as_str(),
+            Some("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn")
+        );
+        assert!(has_field(&p2pkh, "p2sh"));
+        let p2pkh_segwit = field(&p2pkh, "segwit");
+        assert_eq!(
+            field(p2pkh_segwit, "type").as_str(),
+            Some("witness_v0_keyhash")
+        );
+        assert_eq!(
+            field(p2pkh_segwit, "hex").as_str(),
+            Some("0014243f1394f44554f4ce3fd68649c19adc483ce924")
+        );
+        assert!(has_field(p2pkh_segwit, "p2sh-segwit"));
+
+        let p2sh = call("a9144e9f39ca4688ff102128ea4ccda34105324305b087");
+        assert_eq!(field(&p2sh, "type").as_str(), Some("scripthash"));
+        assert_eq!(
+            field(&p2sh, "address").as_str(),
+            Some("2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc")
+        );
+        assert!(!has_field(&p2sh, "p2sh"));
+        assert!(!has_field(&p2sh, "segwit"));
+
+        let p2wpkh = call("0014751e76e8199196d454941c45d1b3a323f1433bd6");
+        assert_eq!(field(&p2wpkh, "type").as_str(), Some("witness_v0_keyhash"));
+        assert_eq!(
+            field(&p2wpkh, "address").as_str(),
+            Some("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+        );
+        assert!(has_field(&p2wpkh, "p2sh"));
+        assert!(!has_field(&p2wpkh, "segwit"));
+
+        let p2tr = call("512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+        assert_eq!(field(&p2tr, "type").as_str(), Some("witness_v1_taproot"));
+        assert!(has_field(&p2tr, "p2sh"));
+        assert!(!has_field(&p2tr, "segwit"));
+
+        let nulldata = call("6a04deadbeef");
+        assert_eq!(field(&nulldata, "type").as_str(), Some("nulldata"));
+        assert!(has_field(&nulldata, "p2sh"));
+        assert!(!has_field(&nulldata, "segwit"));
+
+        let compressed_p2pk =
+            call("210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac");
+        assert_eq!(field(&compressed_p2pk, "type").as_str(), Some("pubkey"));
+        assert_eq!(
+            field(field(&compressed_p2pk, "segwit"), "type").as_str(),
+            Some("witness_v0_keyhash")
+        );
+
+        let uncompressed_p2pk = call(
+            "410479be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8ac",
+        );
+        assert_eq!(field(&uncompressed_p2pk, "type").as_str(), Some("pubkey"));
+        assert!(has_field(&uncompressed_p2pk, "p2sh"));
+        assert!(!has_field(&uncompressed_p2pk, "segwit"));
+
+        let multisig =
+            call("51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae");
+        assert_eq!(field(&multisig, "type").as_str(), Some("multisig"));
+        assert_eq!(
+            field(field(&multisig, "segwit"), "type").as_str(),
+            Some("witness_v0_scripthash")
+        );
+
+        for (params, code) in [
+            (r#"["0"]"#, super::RPC_INVALID_PARAMETER),
+            (r#"["zz"]"#, super::RPC_INVALID_PARAMETER),
+            ("[]", super::RPC_MISC_ERROR),
+            ("[123]", super::RPC_TYPE_ERROR),
+        ] {
+            assert_eq!(
+                call_error(&server, &auth, "decodescript", params).0,
+                code,
+                "{params}"
+            );
+        }
+    }
+
+    #[test]
+    fn validateaddress_validates_addresses_across_networks_and_reports_errors() {
+        let regtest_chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let regtest = start_server(&regtest_chain, temp_cookie("validate-regtest")).unwrap();
+        let regtest_auth = basic_auth(&regtest);
+        let validate = |server: &super::Server, auth: &str, address: &str| {
+            let body = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"validateaddress","params":["{address}"]}}"#
+            );
+            let reply = ok_json(post(server, Some(auth), &body));
+            field(&reply, "result").clone()
+        };
+
+        let p2pkh = validate(
+            &regtest,
+            &regtest_auth,
+            "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn",
+        );
+        assert_eq!(field(&p2pkh, "isvalid").as_bool(), Some(true));
+        assert_eq!(
+            field(&p2pkh, "address").as_str(),
+            Some("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn")
+        );
+        assert_eq!(
+            field(&p2pkh, "scriptPubKey").as_str(),
+            Some("76a914243f1394f44554f4ce3fd68649c19adc483ce92488ac")
+        );
+        assert_eq!(field(&p2pkh, "isscript").as_bool(), Some(false));
+        assert_eq!(field(&p2pkh, "iswitness").as_bool(), Some(false));
+        assert!(!has_field(&p2pkh, "witness_version"));
+        assert!(!has_field(&p2pkh, "witness_program"));
+
+        let p2sh = validate(
+            &regtest,
+            &regtest_auth,
+            "2MzQwSSnBHWHqSAqtTVQ6v47XtaisrJa1Vc",
+        );
+        assert_eq!(field(&p2sh, "isvalid").as_bool(), Some(true));
+        assert_eq!(field(&p2sh, "isscript").as_bool(), Some(true));
+        assert_eq!(field(&p2sh, "iswitness").as_bool(), Some(false));
+
+        let upper_segwit = validate(
+            &regtest,
+            &regtest_auth,
+            "BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080",
+        );
+        assert_eq!(field(&upper_segwit, "isvalid").as_bool(), Some(true));
+        assert_eq!(
+            field(&upper_segwit, "address").as_str(),
+            Some("bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080")
+        );
+        assert_eq!(field(&upper_segwit, "isscript").as_bool(), Some(false));
+        assert_eq!(field(&upper_segwit, "iswitness").as_bool(), Some(true));
+        assert_eq!(field(&upper_segwit, "witness_version").as_i64(), Some(0));
+        assert_eq!(
+            field(&upper_segwit, "witness_program").as_str(),
+            Some("751e76e8199196d454941c45d1b3a323f1433bd6")
+        );
+
+        let p2tr = validate(
+            &regtest,
+            &regtest_auth,
+            "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6",
+        );
+        assert_eq!(field(&p2tr, "isvalid").as_bool(), Some(true));
+        assert_eq!(field(&p2tr, "isscript").as_bool(), Some(false));
+        assert_eq!(field(&p2tr, "iswitness").as_bool(), Some(true));
+        assert_eq!(field(&p2tr, "witness_version").as_i64(), Some(1));
+
+        let wrong_net = validate(
+            &regtest,
+            &regtest_auth,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        );
+        assert_eq!(field(&wrong_net, "isvalid").as_bool(), Some(false));
+        assert!(has_field(&wrong_net, "error"));
+
+        let mixed = validate(
+            &regtest,
+            &regtest_auth,
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7Kygt080",
+        );
+        assert_eq!(field(&mixed, "isvalid").as_bool(), Some(false));
+        assert!(has_field(&mixed, "error"));
+
+        let bad_char = validate(
+            &regtest,
+            &regtest_auth,
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7bygt080",
+        );
+        assert_eq!(field(&bad_char, "isvalid").as_bool(), Some(false));
+        assert_eq!(
+            field(&bad_char, "error_locations"),
+            &crate::json::Value::Array(vec![crate::json::Value::unsigned(37)])
+        );
+
+        let mainnet_chain = crate::chain_owner::test_support::TestChain::from_chain(
+            crate::chain::Chain::new(crate::chainparams::Network::Mainnet),
+        );
+        let mainnet = start_server(&mainnet_chain, temp_cookie("validate-mainnet")).unwrap();
+        let mainnet_auth = basic_auth(&mainnet);
+        let main_segwit = validate(
+            &mainnet,
+            &mainnet_auth,
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+        );
+        assert_eq!(field(&main_segwit, "isvalid").as_bool(), Some(true));
+        let regtest_on_main = validate(
+            &mainnet,
+            &mainnet_auth,
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080",
+        );
+        assert_eq!(field(&regtest_on_main, "isvalid").as_bool(), Some(false));
+
+        for (params, code) in [
+            ("[]", super::RPC_MISC_ERROR),
+            ("[123]", super::RPC_TYPE_ERROR),
+        ] {
+            assert_eq!(
+                call_error(&regtest, &regtest_auth, "validateaddress", params).0,
+                code,
+                "{params}"
+            );
         }
     }
 }

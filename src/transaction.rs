@@ -780,6 +780,7 @@ impl NonEmptyInputs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Transfers {
     Empty,
+    WithoutInputs(Vec<TxOut>),
     NonEmpty {
         inputs: NonEmptyInputs,
         outputs: Vec<TxOut>,
@@ -1313,7 +1314,7 @@ impl Transaction {
 
     fn inputs_slice(&self) -> &[TxIn] {
         match &self.transfers {
-            Transfers::Empty => &[],
+            Transfers::Empty | Transfers::WithoutInputs(_) => &[],
             Transfers::NonEmpty { inputs, .. } => inputs.as_slice(),
         }
     }
@@ -1321,7 +1322,7 @@ impl Transaction {
     pub(crate) fn outputs(&self) -> &[TxOut] {
         match &self.transfers {
             Transfers::Empty => &[],
-            Transfers::NonEmpty { outputs, .. } => outputs,
+            Transfers::WithoutInputs(outputs) | Transfers::NonEmpty { outputs, .. } => outputs,
         }
     }
 
@@ -1476,7 +1477,7 @@ impl Transaction {
                 (input, []) if input.previous_output.is_null() => Some(input),
                 _ => None,
             },
-            Transfers::Empty => None,
+            Transfers::Empty | Transfers::WithoutInputs(_) => None,
         }
     }
 
@@ -1617,6 +1618,10 @@ impl Transaction {
             Transfers::Empty => {
                 crate::serialize::write_compact_size(out, 0);
                 crate::serialize::write_compact_size(out, 0);
+            }
+            Transfers::WithoutInputs(outputs) => {
+                crate::serialize::write_compact_size(out, 0);
+                write_vector(out, outputs);
             }
             Transfers::NonEmpty { inputs, outputs } => {
                 write_vector(out, inputs.as_slice());
@@ -2033,7 +2038,7 @@ impl Encode for Transaction {
                 }
                 self.lock_time.encode(out);
             }
-            Transfers::Empty | Transfers::NonEmpty { .. } => {
+            Transfers::Empty | Transfers::WithoutInputs(_) | Transfers::NonEmpty { .. } => {
                 self.encode_without_witness(out);
             }
         }
@@ -2095,11 +2100,47 @@ impl Transaction {
         };
         Ok((transaction, span))
     }
+
+    fn decode_without_witness_with_span<'a>(
+        input: &mut &'a [u8],
+    ) -> Result<(Self, RawTransactionSpan<'a>), crate::serialize::Error> {
+        let start = *input;
+        let version = u32::decode(input)?;
+        let inputs: Vec<TxIn> = read_vector(input)?;
+        let outputs: Vec<TxOut> = read_vector(input)?;
+        let lock_time = u32::decode(input)?;
+        let raw = &start[..start.len() - input.len()];
+        assert!(raw.len() >= Transaction::SIZE_MIN);
+        let transfers = match NonEmptyInputs::new(inputs) {
+            Some(inputs) => Transfers::NonEmpty { inputs, outputs },
+            None if outputs.is_empty() => Transfers::Empty,
+            None => Transfers::WithoutInputs(outputs),
+        };
+        let transaction = Self {
+            version,
+            transfers,
+            lock_time,
+        };
+        let span = RawTransactionSpan {
+            raw,
+            transfers: None,
+        };
+        Ok((transaction, span))
+    }
 }
 
 impl Decode for Transaction {
     fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
         Self::decode_with_span(input).map(|(transaction, _)| transaction)
+    }
+}
+
+impl HashedTransaction {
+    pub(crate) fn decode_without_witness(
+        input: &mut &[u8],
+    ) -> Result<Self, crate::serialize::Error> {
+        let (transaction, span) = Transaction::decode_without_witness_with_span(input)?;
+        Ok(Self::from_span(transaction, span, span.txid()))
     }
 }
 
@@ -2469,6 +2510,85 @@ mod tests {
         assert!(transaction.inputs().is_empty());
         assert!(transaction.outputs().is_empty());
         assert_eq!(transaction.lock_time(), super::LockTime::from_u32(5));
+    }
+
+    #[test]
+    fn decode_without_witness_handles_zero_input_nonempty_outputs_and_rejects_segwit() {
+        let no_input_one_output = [
+            0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x07, 0x00, 0x00, 0x00,
+        ];
+        assert!(decode(&no_input_one_output).is_err());
+        let mut cursor = &no_input_one_output[..];
+        let hashed = super::HashedTransaction::decode_without_witness(&mut cursor).unwrap();
+        assert!(cursor.is_empty());
+        assert_eq!(hashed.transaction().version(), 2);
+        assert!(hashed.transaction().inputs().is_empty());
+        assert_eq!(hashed.transaction().outputs().len(), 1);
+        assert_eq!(hashed.transaction().outputs()[0].value, 1_000);
+        assert_eq!(
+            hashed.transaction().lock_time(),
+            super::LockTime::from_u32(7)
+        );
+        assert_eq!(hashed.size_without_witness(), no_input_one_output.len());
+        assert_eq!(hashed.witness_bytes(), 0);
+        assert_eq!(hashed.txid(), hashed.wtxid());
+        let mut reencoded = Vec::new();
+        hashed.transaction().encode_without_witness(&mut reencoded);
+        assert_eq!(reencoded, no_input_one_output);
+
+        let mut witness_tx = super::Transaction::new(
+            2,
+            vec![super::TxIn {
+                previous_output: super::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([1; 32]),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_ffff,
+                witness: super::Witness::decode(&mut &[0x01, 0x02, 0xaa, 0xbb][..]).unwrap(),
+            }],
+            vec![super::TxOut {
+                value: 5_000,
+                script_pubkey: vec![0x51],
+            }],
+            0,
+        )
+        .unwrap();
+        let mut raw_witness = Vec::new();
+        witness_tx.encode(&mut raw_witness);
+        let mut witness_cursor = &raw_witness[..];
+        assert!(super::HashedTransaction::decode(&mut witness_cursor).is_ok());
+        assert!(witness_cursor.is_empty());
+        let mut non_witness_cursor = &raw_witness[..];
+        let parsed = super::HashedTransaction::decode_without_witness(&mut non_witness_cursor);
+        assert!(parsed.is_err() || !non_witness_cursor.is_empty());
+
+        witness_tx = super::Transaction::new(
+            2,
+            vec![super::TxIn {
+                previous_output: super::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([2; 32]),
+                    vout: 1,
+                },
+                script_sig: vec![0x51],
+                sequence: 0xffff_ffff,
+                witness: super::Witness::default(),
+            }],
+            vec![super::TxOut {
+                value: 2_500,
+                script_pubkey: vec![0x6a],
+            }],
+            10,
+        )
+        .unwrap();
+        let mut raw_legacy = Vec::new();
+        witness_tx.encode(&mut raw_legacy);
+        let mut legacy_cursor = &raw_legacy[..];
+        let legacy = super::HashedTransaction::decode_without_witness(&mut legacy_cursor).unwrap();
+        assert!(legacy_cursor.is_empty());
+        assert_eq!(legacy.transaction().inputs().len(), 1);
+        assert_eq!(legacy.transaction().outputs().len(), 1);
     }
 
     fn smallest<T>(item: T)
