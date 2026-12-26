@@ -1438,16 +1438,47 @@ impl<M: PeerManager> Simulation<M> {
     }
 
     fn handle_node_message(&mut self, peer: PeerId, message: SimMessage) -> Result<(), SimError> {
+        enum NodeRequest {
+            GetHeaders { from_height: u64 },
+            GetData(BlockRequest),
+            Ping(u64),
+            GetAddr,
+        }
+
+        enum RequestBehavior {
+            Honest,
+            Sybil,
+            Stall(StallKind),
+            InvalidHeaders,
+            InvalidBlock,
+            MutatedBlock,
+            #[cfg(test)]
+            EclipseFlood {
+                prefixes: Option<EclipsePrefixFlood>,
+                reachable: EclipseReachableFlood,
+            },
+        }
+
+        enum ConnectedDispatch {
+            OversizedFrame,
+            PerRequest(RequestBehavior),
+        }
+
         let Some(conn) = self.connections.get(&peer) else {
             return Ok(());
         };
         let node_index = conn.node_index;
         assert!(node_index < self.nodes.len());
         let node = self.nodes[node_index];
+        assert_ne!(
+            node.behavior,
+            NodeBehavior::InvalidData(InvalidDataKind::PreHandshakeMessage),
+            "pre-handshake node never establishes a connection",
+        );
         if !node.reachable {
             return Ok(());
         }
-        match node.behavior {
+        let dispatch = match node.behavior {
             NodeBehavior::Silent => return Ok(()),
             NodeBehavior::InvalidData(InvalidDataKind::PreHandshakeMessage) => {
                 unreachable!("pre-handshake node never establishes a connection");
@@ -1459,75 +1490,115 @@ impl<M: PeerManager> Simulation<M> {
                 }
                 return Ok(());
             }
-            NodeBehavior::Honest
-            | NodeBehavior::Sybil
-            | NodeBehavior::Stall(_)
-            | NodeBehavior::InvalidData(
-                InvalidDataKind::InvalidHeaders
-                | InvalidDataKind::InvalidBlock
-                | InvalidDataKind::MutatedBlock
-                | InvalidDataKind::OversizedFrame,
-            ) => {}
+            NodeBehavior::Honest => ConnectedDispatch::PerRequest(RequestBehavior::Honest),
+            NodeBehavior::Sybil => ConnectedDispatch::PerRequest(RequestBehavior::Sybil),
+            NodeBehavior::Stall(kind) => {
+                ConnectedDispatch::PerRequest(RequestBehavior::Stall(kind))
+            }
+            NodeBehavior::InvalidData(InvalidDataKind::InvalidHeaders) => {
+                ConnectedDispatch::PerRequest(RequestBehavior::InvalidHeaders)
+            }
+            NodeBehavior::InvalidData(InvalidDataKind::InvalidBlock) => {
+                ConnectedDispatch::PerRequest(RequestBehavior::InvalidBlock)
+            }
+            NodeBehavior::InvalidData(InvalidDataKind::MutatedBlock) => {
+                ConnectedDispatch::PerRequest(RequestBehavior::MutatedBlock)
+            }
+            NodeBehavior::InvalidData(InvalidDataKind::OversizedFrame) => {
+                ConnectedDispatch::OversizedFrame
+            }
             #[cfg(test)]
-            NodeBehavior::EclipseFlood { .. } => {}
-        }
-        match message {
-            SimMessage::GetHeaders { from_height } => match node.behavior {
-                NodeBehavior::InvalidData(InvalidDataKind::InvalidHeaders) => {
+            NodeBehavior::EclipseFlood {
+                prefixes,
+                reachable,
+            } => ConnectedDispatch::PerRequest(RequestBehavior::EclipseFlood {
+                prefixes,
+                reachable,
+            }),
+        };
+        let request = match message {
+            SimMessage::GetHeaders { from_height } => NodeRequest::GetHeaders { from_height },
+            SimMessage::GetData(request) => NodeRequest::GetData(request),
+            SimMessage::Ping(nonce) => NodeRequest::Ping(nonce),
+            SimMessage::GetAddr => NodeRequest::GetAddr,
+            SimMessage::Headers { .. }
+            | SimMessage::InvalidHeaders
+            | SimMessage::Block { .. }
+            | SimMessage::InvalidBlock { .. }
+            | SimMessage::MutatedBlock { .. }
+            | SimMessage::OversizedFrame(_)
+            | SimMessage::Pong(_)
+            | SimMessage::Addr(_) => return Ok(()),
+        };
+        let behavior = match dispatch {
+            ConnectedDispatch::OversizedFrame => {
+                self.reply_to_manager(peer, SimMessage::OversizedFrame(OversizedPayloadLen::MIN))?;
+                return Ok(());
+            }
+            ConnectedDispatch::PerRequest(behavior) => behavior,
+        };
+        match request {
+            NodeRequest::GetHeaders { from_height } => match behavior {
+                RequestBehavior::InvalidHeaders => {
                     self.reply_to_manager(peer, SimMessage::InvalidHeaders)?;
                 }
-                NodeBehavior::InvalidData(InvalidDataKind::OversizedFrame) => {
-                    self.reply_to_manager(
-                        peer,
-                        SimMessage::OversizedFrame(OversizedPayloadLen::MIN),
-                    )?;
+                RequestBehavior::Stall(StallKind::Headers | StallKind::HeadersAndBlocks) => {}
+                RequestBehavior::Honest
+                | RequestBehavior::Sybil
+                | RequestBehavior::Stall(StallKind::Blocks)
+                | RequestBehavior::InvalidBlock
+                | RequestBehavior::MutatedBlock => {
+                    let reply = headers_reply(node.chain_height, from_height);
+                    self.reply_to_manager(peer, reply)?;
                 }
-                NodeBehavior::Stall(StallKind::Headers | StallKind::HeadersAndBlocks) => {}
-                _ => {
+                #[cfg(test)]
+                RequestBehavior::EclipseFlood { .. } => {
                     let reply = headers_reply(node.chain_height, from_height);
                     self.reply_to_manager(peer, reply)?;
                 }
             },
-            SimMessage::GetData(request) => match node.behavior {
-                NodeBehavior::InvalidData(InvalidDataKind::InvalidBlock) => {
+            NodeRequest::GetData(request) => match behavior {
+                RequestBehavior::InvalidBlock => {
                     for &height in request.heights() {
                         self.reply_to_manager(peer, SimMessage::InvalidBlock { height })?;
                     }
                 }
-                NodeBehavior::InvalidData(InvalidDataKind::MutatedBlock) => {
+                RequestBehavior::MutatedBlock => {
                     for &height in request.heights() {
                         self.reply_to_manager(peer, SimMessage::MutatedBlock { height })?;
                     }
                 }
-                NodeBehavior::InvalidData(InvalidDataKind::OversizedFrame) => {
-                    self.reply_to_manager(
-                        peer,
-                        SimMessage::OversizedFrame(OversizedPayloadLen::MIN),
-                    )?;
-                }
-                NodeBehavior::InvalidData(InvalidDataKind::InvalidHeaders)
-                | NodeBehavior::Stall(StallKind::Blocks | StallKind::HeadersAndBlocks) => {}
-                _ => self.reply_blocks(peer, node.chain_height, request)?,
-            },
-            SimMessage::Ping(nonce) => {
-                let reply = if node.behavior
-                    == NodeBehavior::InvalidData(InvalidDataKind::OversizedFrame)
-                {
-                    SimMessage::OversizedFrame(OversizedPayloadLen::MIN)
-                } else {
-                    SimMessage::Pong(nonce)
-                };
-                self.reply_to_manager(peer, reply)?;
-            }
-            SimMessage::GetAddr => match node.behavior {
-                NodeBehavior::InvalidData(InvalidDataKind::OversizedFrame) => {
-                    self.reply_to_manager(
-                        peer,
-                        SimMessage::OversizedFrame(OversizedPayloadLen::MIN),
-                    )?;
+                RequestBehavior::InvalidHeaders
+                | RequestBehavior::Stall(StallKind::Blocks | StallKind::HeadersAndBlocks) => {}
+                RequestBehavior::Honest
+                | RequestBehavior::Sybil
+                | RequestBehavior::Stall(StallKind::Headers) => {
+                    self.reply_blocks(peer, node.chain_height, request)?;
                 }
                 #[cfg(test)]
-                NodeBehavior::EclipseFlood {
+                RequestBehavior::EclipseFlood { .. } => {
+                    self.reply_blocks(peer, node.chain_height, request)?;
+                }
+            },
+            NodeRequest::Ping(nonce) => match behavior {
+                RequestBehavior::Honest
+                | RequestBehavior::Sybil
+                | RequestBehavior::Stall(
+                    StallKind::Headers | StallKind::Blocks | StallKind::HeadersAndBlocks,
+                )
+                | RequestBehavior::InvalidHeaders
+                | RequestBehavior::InvalidBlock
+                | RequestBehavior::MutatedBlock => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+                #[cfg(test)]
+                RequestBehavior::EclipseFlood { .. } => {
+                    self.reply_to_manager(peer, SimMessage::Pong(nonce))?;
+                }
+            },
+            NodeRequest::GetAddr => match behavior {
+                #[cfg(test)]
+                RequestBehavior::EclipseFlood {
                     prefixes,
                     reachable,
                 } => {
@@ -1541,16 +1612,15 @@ impl<M: PeerManager> Simulation<M> {
                         }
                     }
                 }
-                _ => {}
+                RequestBehavior::Honest
+                | RequestBehavior::Sybil
+                | RequestBehavior::Stall(
+                    StallKind::Headers | StallKind::Blocks | StallKind::HeadersAndBlocks,
+                )
+                | RequestBehavior::InvalidHeaders
+                | RequestBehavior::InvalidBlock
+                | RequestBehavior::MutatedBlock => {}
             },
-            SimMessage::Headers { .. }
-            | SimMessage::InvalidHeaders
-            | SimMessage::Block { .. }
-            | SimMessage::InvalidBlock { .. }
-            | SimMessage::MutatedBlock { .. }
-            | SimMessage::OversizedFrame(_)
-            | SimMessage::Pong(_)
-            | SimMessage::Addr(_) => {}
         }
         Ok(())
     }
@@ -11872,6 +11942,7 @@ mod tests {
                         pending_blocks: None,
                     },
                 );
+                sim.connections_opened = 1;
                 sim
             };
 
@@ -11882,48 +11953,131 @@ mod tests {
                 sim.handle_node_message(peer, message).unwrap();
                 let replies = drain_replies(&mut sim);
                 match behavior {
+                    super::NodeBehavior::Honest | super::NodeBehavior::Sybil => match message {
+                        super::SimMessage::GetHeaders { from_height } => {
+                            assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
+                        }
+                        super::SimMessage::GetData(_) => {
+                            assert_eq!(
+                                replies,
+                                vec![
+                                    super::SimMessage::Block { height: 3 },
+                                    super::SimMessage::Block { height: 4 },
+                                ]
+                            );
+                        }
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                        }
+                        super::SimMessage::GetAddr
+                        | super::SimMessage::Headers { .. }
+                        | super::SimMessage::InvalidHeaders
+                        | super::SimMessage::Block { .. }
+                        | super::SimMessage::InvalidBlock { .. }
+                        | super::SimMessage::MutatedBlock { .. }
+                        | super::SimMessage::OversizedFrame(_)
+                        | super::SimMessage::Pong(_)
+                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                    },
                     super::NodeBehavior::Silent => assert!(replies.is_empty()),
                     super::NodeBehavior::AddrFlood => {
                         assert_eq!(replies.len(), super::ADDR_FLOOD_BURST);
-                        assert!(
-                            replies
-                                .iter()
-                                .all(|reply| matches!(reply, super::SimMessage::Addr(_)))
-                        );
+                        for reply in replies {
+                            match reply {
+                                super::SimMessage::Addr(batch) => {
+                                    assert!(super::ADDR_FLOOD_PREFIXES.contains(&batch.prefix));
+                                    assert!(batch.count >= 1);
+                                    assert!(batch.count <= 2 * super::ADDR_COUNT_MAX);
+                                }
+                                other => panic!("unexpected addr-flood reply: {other:?}"),
+                            }
+                        }
                     }
-                    super::NodeBehavior::InvalidData(
-                        super::InvalidDataKind::PreHandshakeMessage,
-                    ) => {
-                        unreachable!()
-                    }
-                    _ => match message {
-                        super::SimMessage::GetHeaders { from_height } => match behavior {
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::InvalidHeaders,
-                            ) => {
+                    super::NodeBehavior::Stall(super::StallKind::Headers) => match message {
+                        super::SimMessage::GetData(_) => {
+                            assert_eq!(
+                                replies,
+                                vec![
+                                    super::SimMessage::Block { height: 3 },
+                                    super::SimMessage::Block { height: 4 },
+                                ]
+                            );
+                        }
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                        }
+                        super::SimMessage::GetHeaders { .. }
+                        | super::SimMessage::GetAddr
+                        | super::SimMessage::Headers { .. }
+                        | super::SimMessage::InvalidHeaders
+                        | super::SimMessage::Block { .. }
+                        | super::SimMessage::InvalidBlock { .. }
+                        | super::SimMessage::MutatedBlock { .. }
+                        | super::SimMessage::OversizedFrame(_)
+                        | super::SimMessage::Pong(_)
+                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                    },
+                    super::NodeBehavior::Stall(super::StallKind::Blocks) => match message {
+                        super::SimMessage::GetHeaders { from_height } => {
+                            assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
+                        }
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                        }
+                        super::SimMessage::GetData(_)
+                        | super::SimMessage::GetAddr
+                        | super::SimMessage::Headers { .. }
+                        | super::SimMessage::InvalidHeaders
+                        | super::SimMessage::Block { .. }
+                        | super::SimMessage::InvalidBlock { .. }
+                        | super::SimMessage::MutatedBlock { .. }
+                        | super::SimMessage::OversizedFrame(_)
+                        | super::SimMessage::Pong(_)
+                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                    },
+                    super::NodeBehavior::Stall(super::StallKind::HeadersAndBlocks) => match message
+                    {
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                        }
+                        super::SimMessage::GetHeaders { .. }
+                        | super::SimMessage::GetData(_)
+                        | super::SimMessage::GetAddr
+                        | super::SimMessage::Headers { .. }
+                        | super::SimMessage::InvalidHeaders
+                        | super::SimMessage::Block { .. }
+                        | super::SimMessage::InvalidBlock { .. }
+                        | super::SimMessage::MutatedBlock { .. }
+                        | super::SimMessage::OversizedFrame(_)
+                        | super::SimMessage::Pong(_)
+                        | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                    },
+                    super::NodeBehavior::InvalidData(super::InvalidDataKind::InvalidHeaders) => {
+                        match message {
+                            super::SimMessage::GetHeaders { .. } => {
                                 assert_eq!(replies, vec![super::SimMessage::InvalidHeaders]);
                             }
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::OversizedFrame,
-                            ) => {
-                                assert_eq!(
-                                    replies,
-                                    vec![super::SimMessage::OversizedFrame(
-                                        super::OversizedPayloadLen::MIN
-                                    )]
-                                );
+                            super::SimMessage::Ping(nonce) => {
+                                assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
                             }
-                            super::NodeBehavior::Stall(
-                                super::StallKind::Headers | super::StallKind::HeadersAndBlocks,
-                            ) => assert!(replies.is_empty()),
-                            _ => {
+                            super::SimMessage::GetData(_)
+                            | super::SimMessage::GetAddr
+                            | super::SimMessage::Headers { .. }
+                            | super::SimMessage::InvalidHeaders
+                            | super::SimMessage::Block { .. }
+                            | super::SimMessage::InvalidBlock { .. }
+                            | super::SimMessage::MutatedBlock { .. }
+                            | super::SimMessage::OversizedFrame(_)
+                            | super::SimMessage::Pong(_)
+                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        }
+                    }
+                    super::NodeBehavior::InvalidData(super::InvalidDataKind::InvalidBlock) => {
+                        match message {
+                            super::SimMessage::GetHeaders { from_height } => {
                                 assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
                             }
-                        },
-                        super::SimMessage::GetData(_) => match behavior {
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::InvalidBlock,
-                            ) => {
+                            super::SimMessage::GetData(_) => {
                                 assert_eq!(
                                     replies,
                                     vec![
@@ -11933,9 +12087,26 @@ mod tests {
                                     ]
                                 );
                             }
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::MutatedBlock,
-                            ) => {
+                            super::SimMessage::Ping(nonce) => {
+                                assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                            }
+                            super::SimMessage::GetAddr
+                            | super::SimMessage::Headers { .. }
+                            | super::SimMessage::InvalidHeaders
+                            | super::SimMessage::Block { .. }
+                            | super::SimMessage::InvalidBlock { .. }
+                            | super::SimMessage::MutatedBlock { .. }
+                            | super::SimMessage::OversizedFrame(_)
+                            | super::SimMessage::Pong(_)
+                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        }
+                    }
+                    super::NodeBehavior::InvalidData(super::InvalidDataKind::MutatedBlock) => {
+                        match message {
+                            super::SimMessage::GetHeaders { from_height } => {
+                                assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
+                            }
+                            super::SimMessage::GetData(_) => {
                                 assert_eq!(
                                     replies,
                                     vec![
@@ -11945,9 +12116,26 @@ mod tests {
                                     ]
                                 );
                             }
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::OversizedFrame,
-                            ) => {
+                            super::SimMessage::Ping(nonce) => {
+                                assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                            }
+                            super::SimMessage::GetAddr
+                            | super::SimMessage::Headers { .. }
+                            | super::SimMessage::InvalidHeaders
+                            | super::SimMessage::Block { .. }
+                            | super::SimMessage::InvalidBlock { .. }
+                            | super::SimMessage::MutatedBlock { .. }
+                            | super::SimMessage::OversizedFrame(_)
+                            | super::SimMessage::Pong(_)
+                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        }
+                    }
+                    super::NodeBehavior::InvalidData(super::InvalidDataKind::OversizedFrame) => {
+                        match message {
+                            super::SimMessage::GetHeaders { .. }
+                            | super::SimMessage::GetData(_)
+                            | super::SimMessage::Ping(_)
+                            | super::SimMessage::GetAddr => {
                                 assert_eq!(
                                     replies,
                                     vec![super::SimMessage::OversizedFrame(
@@ -11955,61 +12143,65 @@ mod tests {
                                     )]
                                 );
                             }
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::InvalidHeaders,
-                            )
-                            | super::NodeBehavior::Stall(
-                                super::StallKind::Blocks | super::StallKind::HeadersAndBlocks,
-                            ) => assert!(replies.is_empty()),
-                            _ => {
-                                assert_eq!(
-                                    replies,
-                                    vec![
-                                        super::SimMessage::Block { height: 3 },
-                                        super::SimMessage::Block { height: 4 },
-                                    ]
-                                );
+                            super::SimMessage::Headers { .. }
+                            | super::SimMessage::InvalidHeaders
+                            | super::SimMessage::Block { .. }
+                            | super::SimMessage::InvalidBlock { .. }
+                            | super::SimMessage::MutatedBlock { .. }
+                            | super::SimMessage::OversizedFrame(_)
+                            | super::SimMessage::Pong(_)
+                            | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
+                        }
+                    }
+                    super::NodeBehavior::EclipseFlood { prefixes, .. } => match message {
+                        super::SimMessage::GetHeaders { from_height } => {
+                            assert_eq!(replies, vec![super::headers_reply(5, from_height)]);
+                        }
+                        super::SimMessage::GetData(_) => {
+                            assert_eq!(
+                                replies,
+                                vec![
+                                    super::SimMessage::Block { height: 3 },
+                                    super::SimMessage::Block { height: 4 },
+                                ]
+                            );
+                        }
+                        super::SimMessage::Ping(nonce) => {
+                            assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]);
+                        }
+                        super::SimMessage::GetAddr => {
+                            let expected_len = if prefixes.is_some() {
+                                1 + super::ECLIPSE_FLOOD_BATCHES
+                            } else {
+                                1
+                            };
+                            assert_eq!(replies.len(), expected_len);
+                            match replies[0] {
+                                super::SimMessage::Addr(batch) => {
+                                    assert_eq!(batch.prefix, [198, 51]);
+                                    assert_eq!(batch.first, 10);
+                                    assert_eq!(batch.count, 4);
+                                }
+                                other => panic!("unexpected reachable batch reply: {other:?}"),
                             }
-                        },
-                        super::SimMessage::Ping(nonce) => match behavior {
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::OversizedFrame,
-                            ) => {
-                                assert_eq!(
-                                    replies,
-                                    vec![super::SimMessage::OversizedFrame(
-                                        super::OversizedPayloadLen::MIN
-                                    )]
-                                );
+                            if let Some(flood) = prefixes {
+                                for reply in &replies[1..] {
+                                    match reply {
+                                        super::SimMessage::Addr(batch) => {
+                                            assert_eq!(batch.prefix[0], flood.prefix_first);
+                                            assert!(batch.prefix[1] < flood.prefix_count.get());
+                                            assert_eq!(
+                                                batch.count,
+                                                super::ECLIPSE_FLOOD_BATCH_COUNT
+                                            );
+                                        }
+                                        other => {
+                                            panic!("unexpected prefix-flood reply: {other:?}")
+                                        }
+                                    }
+                                }
                             }
-                            _ => assert_eq!(replies, vec![super::SimMessage::Pong(nonce)]),
-                        },
-                        super::SimMessage::GetAddr => match behavior {
-                            super::NodeBehavior::InvalidData(
-                                super::InvalidDataKind::OversizedFrame,
-                            ) => {
-                                assert_eq!(
-                                    replies,
-                                    vec![super::SimMessage::OversizedFrame(
-                                        super::OversizedPayloadLen::MIN
-                                    )]
-                                );
-                            }
-                            super::NodeBehavior::EclipseFlood { prefixes, .. } => {
-                                let expected_len = if prefixes.is_some() {
-                                    1 + super::ECLIPSE_FLOOD_BATCHES
-                                } else {
-                                    1
-                                };
-                                assert_eq!(replies.len(), expected_len);
-                                assert!(
-                                    replies
-                                        .iter()
-                                        .all(|reply| matches!(reply, super::SimMessage::Addr(_)))
-                                );
-                            }
-                            _ => assert!(replies.is_empty()),
-                        },
+                        }
                         super::SimMessage::Headers { .. }
                         | super::SimMessage::InvalidHeaders
                         | super::SimMessage::Block { .. }
@@ -12019,8 +12211,24 @@ mod tests {
                         | super::SimMessage::Pong(_)
                         | super::SimMessage::Addr(_) => assert!(replies.is_empty()),
                     },
+                    super::NodeBehavior::InvalidData(
+                        super::InvalidDataKind::PreHandshakeMessage,
+                    ) => {
+                        unreachable!("pre-handshake behavior is verified separately for panic");
+                    }
                 }
             }
+        }
+
+        for reachable in [true, false] {
+            let mut pre_handshake_sim = make_sim(
+                super::NodeBehavior::InvalidData(super::InvalidDataKind::PreHandshakeMessage),
+                reachable,
+            );
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = pre_handshake_sim.handle_node_message(peer, super::SimMessage::Ping(1));
+            }));
+            assert!(result.is_err());
         }
 
         let mut unreachable_sim = make_sim(super::NodeBehavior::Honest, false);
