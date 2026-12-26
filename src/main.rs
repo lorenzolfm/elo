@@ -38,6 +38,12 @@ Options:
   --no-txindex
       Disable txpos and txid transaction indexes (overrides config).
       Mutually exclusive with --txindex.
+  --electrumindex
+      Enable Electrum script hash index. Requires --datadir and --txindex.
+      Mutually exclusive with --no-electrumindex.
+  --no-electrumindex
+      Disable Electrum script hash index (overrides config).
+      Mutually exclusive with --electrumindex.
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
@@ -173,9 +179,9 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, nursery-bytes, mempool-bytes,
-metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip, rpc-whitelist,
-rpc-whitelist-default, rest, zmqpubrawblock, zmqpubhashblock, v1,
+flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes,
+mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
+rpc-whitelist, rpc-whitelist-default, rest, zmqpubrawblock, zmqpubhashblock, v1,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to
 restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Set
@@ -254,6 +260,7 @@ struct StorageOptions {
     datadir: std::path::PathBuf,
     blockfilterindex: bool,
     txindex: bool,
+    electrumindex: bool,
     nursery_bytes: std::num::NonZeroUsize,
 }
 
@@ -551,28 +558,30 @@ async fn run_opened(
         Some(storage) => elo::index::IndexConfig {
             blockfilterindex: storage.blockfilterindex,
             txindex: storage.txindex,
+            electrumindex: storage.electrumindex,
         },
         None => elo::index::IndexConfig::default(),
     };
-    let (mut index_runner, indexes) = if index_config.blockfilterindex || index_config.txindex {
-        let mut opening = std::pin::pin!(elo::index::IndexRunner::open_handle_with_heights(
-            chain.clone(),
-            index_config
-        ));
-        let opened = match signals.unless(opening.as_mut()).await {
-            Ok(opened) => opened,
-            Err(signal) => {
-                let stopped = Stopped::Signal(signal);
-                stopping.begin(stopped, elo::logging::StopPhase::Startup);
-                let opened = signals.during(stopping, opening).await;
-                return opened.map(|_| stopped).map_err(RunFailure::index);
-            }
+    let (mut index_runner, indexes) =
+        if index_config.blockfilterindex || index_config.txindex || index_config.electrumindex {
+            let mut opening = std::pin::pin!(elo::index::IndexRunner::open_handle_with_heights(
+                chain.clone(),
+                index_config
+            ));
+            let opened = match signals.unless(opening.as_mut()).await {
+                Ok(opened) => opened,
+                Err(signal) => {
+                    let stopped = Stopped::Signal(signal);
+                    stopping.begin(stopped, elo::logging::StopPhase::Startup);
+                    let opened = signals.during(stopping, opening).await;
+                    return opened.map(|_| stopped).map_err(RunFailure::index);
+                }
+            };
+            let (runner, heights) = opened.map_err(RunFailure::index)?;
+            (Some(runner), heights)
+        } else {
+            (None, elo::index::IndexHeights::default())
         };
-        let (runner, heights) = opened.map_err(RunFailure::index)?;
-        (Some(runner), heights)
-    } else {
-        (None, elo::index::IndexHeights::default())
-    };
     let first_phase = match &index_runner {
         Some(_) => elo::logging::StopPhase::IndexDrain,
         None => elo::logging::StopPhase::UtxoFlush,
@@ -1164,6 +1173,7 @@ enum ParseError {
     RpcWhitelistDefaultRequiresRpc(&'static str),
     RestRequiresRpc,
     RequiresDatadir(&'static str),
+    RequiresTxindex(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
     SignetOnly(&'static str),
     InvalidSignetChallenge(elo::chainparams::SignetChallengeError),
@@ -1300,6 +1310,7 @@ impl std::fmt::Display for ParseError {
             }
             ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
+            ParseError::RequiresTxindex(flag) => write!(f, "'{flag}' requires '--txindex'"),
             ParseError::CookieOverwritesConfig(path) => {
                 write!(
                     f,
@@ -1723,6 +1734,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut datadir = None;
     let mut blockfilterindex = None;
     let mut txindex = None;
+    let mut electrumindex = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
     let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
@@ -1833,6 +1845,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             inline,
                             txindex,
                             ["--txindex", "--no-txindex"],
+                        )?);
+                    }
+                    b"--electrumindex" | b"--no-electrumindex" => {
+                        electrumindex = Some(parse_switch(
+                            name,
+                            inline,
+                            electrumindex,
+                            ["--electrumindex", "--no-electrumindex"],
                         )?);
                     }
                     b"--nursery-bytes" => {
@@ -2230,6 +2250,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut datadir = datadir.map(|path| (path, OptionSource::Cli));
     let mut blockfilterindex = blockfilterindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
+    let mut electrumindex = electrumindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
@@ -2276,6 +2297,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         txindex = txindex.or_else(|| {
             section
                 .txindex
+                .map(|entry| (entry.value, source(entry.line)))
+        });
+        electrumindex = electrumindex.or_else(|| {
+            section
+                .electrumindex
                 .map(|entry| (entry.value, source(entry.line)))
         });
         nursery_bytes = nursery_bytes.or_else(|| {
@@ -2364,12 +2390,22 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
 
     let blockfilterindex = blockfilterindex.and_then(|(enabled, source)| enabled.then_some(source));
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
+    let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
     let storage = if let Some((datadir, source)) = datadir {
+        if let Some(electrum_source) = electrumindex
+            && txindex.is_none()
+        {
+            return Err(electrum_source.error(
+                ParseError::RequiresTxindex("--electrumindex"),
+                ConfigErrorKind::RequiresTxindex("electrumindex"),
+            ));
+        }
         Some((
             StorageOptions {
                 datadir,
                 blockfilterindex: blockfilterindex.is_some(),
                 txindex: txindex.is_some(),
+                electrumindex: electrumindex.is_some(),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
             },
@@ -2386,6 +2422,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             return Err(source.error(
                 ParseError::RequiresDatadir("--txindex"),
                 ConfigErrorKind::RequiresDatadir("txindex"),
+            ));
+        }
+        if let Some(source) = electrumindex {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--electrumindex"),
+                ConfigErrorKind::RequiresDatadir("electrumindex"),
             ));
         }
         if let Some((_, source)) = nursery_bytes {
@@ -3007,6 +3049,7 @@ mod tests {
                 datadir: std::path::PathBuf::from("/var/lib/elo"),
                 blockfilterindex: false,
                 txindex: false,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -3061,6 +3104,7 @@ mod tests {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
                 txindex: false,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -3532,6 +3576,7 @@ mod tests {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
                 txindex: false,
+                electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -4256,6 +4301,7 @@ mod tests {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: false,
                 txindex: true,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -4275,6 +4321,7 @@ mod tests {
                 datadir: std::path::PathBuf::from("/tmp/elo"),
                 blockfilterindex: true,
                 txindex: true,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -5019,6 +5066,7 @@ no-asmap = false
                 datadir: std::path::PathBuf::from("/var/lib/elo"),
                 blockfilterindex: true,
                 txindex: true,
+                electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
             })
         );
@@ -5130,6 +5178,7 @@ no-asmap = true
                 datadir: std::path::PathBuf::from("/from/cli"),
                 blockfilterindex: true,
                 txindex: true,
+                electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
             })
         );
@@ -5504,6 +5553,7 @@ no-asmap = true
                 datadir: std::path::PathBuf::from("/from/conf"),
                 blockfilterindex: false,
                 txindex: false,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -5586,6 +5636,7 @@ no-asmap = true
                 datadir: dir.clone(),
                 blockfilterindex: false,
                 txindex: false,
+                electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
             })
         );
@@ -6312,6 +6363,66 @@ peer = [
         assert_eq!(warning(&["--signetseednode", "45.79.52.207"]), None);
         assert_eq!(warning(&["--peer", "127.0.0.1"]), None);
         assert_eq!(warning(&["--connect", "127.0.0.1"]), None);
+    }
+
+    #[test]
+    fn electrumindex_cli_flags_and_dependencies_are_enforced() {
+        let ok = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-electrum-test",
+            "--txindex",
+            "--electrumindex",
+        ])
+        .unwrap();
+        let ok_storage = ok.storage.as_ref().unwrap();
+        assert!(ok_storage.txindex);
+        assert!(ok_storage.electrumindex);
+
+        let disabled = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-electrum-test",
+            "--txindex",
+            "--no-electrumindex",
+        ])
+        .unwrap();
+        let disabled_storage = disabled.storage.as_ref().unwrap();
+        assert!(disabled_storage.txindex);
+        assert!(!disabled_storage.electrumindex);
+
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-electrum-test",
+                "--txindex",
+                "--electrumindex",
+                "--no-electrumindex",
+            ]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrumindex",
+                "--no-electrumindex"
+            ))
+        );
+
+        assert_eq!(
+            parse_result(&["mainnet", "--txindex", "--electrumindex"]),
+            Err(super::ParseError::RequiresDatadir("--txindex"))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--electrumindex"]),
+            Err(super::ParseError::RequiresDatadir("--electrumindex"))
+        );
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-electrum-test",
+                "--electrumindex",
+            ]),
+            Err(super::ParseError::RequiresTxindex("--electrumindex"))
+        );
     }
 
     #[test]

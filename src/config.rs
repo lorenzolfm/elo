@@ -221,6 +221,7 @@ pub struct Section {
     pub datadir: Option<Spanned<String>>,
     pub blockfilterindex: Option<Spanned<bool>>,
     pub txindex: Option<Spanned<bool>>,
+    pub electrumindex: Option<Spanned<bool>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
@@ -345,6 +346,7 @@ pub enum ConfigErrorKind {
     },
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
+    RequiresTxindex(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
     InvalidRpcAuth,
@@ -469,6 +471,9 @@ impl std::fmt::Display for ConfigError {
             ),
             ConfigErrorKind::RequiresDatadir(key) => {
                 write!(f, "'{key}' requires 'datadir'")
+            }
+            ConfigErrorKind::RequiresTxindex(key) => {
+                write!(f, "'{key}' requires 'txindex'")
             }
             ConfigErrorKind::RpcRequiresCredentials => {
                 write!(f, "'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'")
@@ -868,6 +873,7 @@ impl Config {
                 .or_else(|| self.global.datadir.clone()),
             blockfilterindex: specific.blockfilterindex.or(self.global.blockfilterindex),
             txindex: specific.txindex.or(self.global.txindex),
+            electrumindex: specific.electrumindex.or(self.global.electrumindex),
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
             metrics: specific.metrics.or(self.global.metrics),
@@ -1404,6 +1410,10 @@ fn apply_key(
             let flag = expect_bool("txindex", value)?;
             set_once(&mut section.txindex, "txindex", flag, line)
         }
+        "electrumindex" => {
+            let flag = expect_bool("electrumindex", value)?;
+            set_once(&mut section.electrumindex, "electrumindex", flag, line)
+        }
         "nursery-bytes" => {
             let bytes = expect_bytes("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", bytes, line)
@@ -1572,6 +1582,7 @@ pub(crate) mod fuzz {
             datadir,
             blockfilterindex,
             txindex,
+            electrumindex,
             nursery_bytes,
             mempool_bytes,
             metrics,
@@ -1603,6 +1614,9 @@ pub(crate) mod fuzz {
         }
         if let Some(txindex) = txindex {
             assert!(txindex.line.get() <= line_count);
+        }
+        if let Some(electrumindex) = electrumindex {
+            assert!(electrumindex.line.get() <= line_count);
         }
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
@@ -1713,6 +1727,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.txindex.map(|entry| entry.value),
             right.txindex.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.electrumindex.map(|entry| entry.value),
+            right.electrumindex.map(|entry| entry.value)
         );
         assert_eq!(
             left.nursery_bytes.as_ref().map(|entry| &entry.value),
@@ -1898,6 +1916,7 @@ pub(crate) mod fuzz {
             datadir,
             blockfilterindex,
             txindex,
+            electrumindex,
             nursery_bytes,
             mempool_bytes,
             metrics,
@@ -1937,6 +1956,13 @@ pub(crate) mod fuzz {
                 "txindex = true\n"
             } else {
                 "txindex = false\n"
+            });
+        }
+        if let Some(electrumindex) = *electrumindex {
+            out.push_str(if electrumindex.value {
+                "electrumindex = true\n"
+            } else {
+                "electrumindex = false\n"
             });
         }
         if let Some(nursery_bytes) = nursery_bytes {
@@ -3717,6 +3743,27 @@ no-onion = true
         ] {
             assert_eq!(super::signet_seed_node(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn electrumindex_parses_in_top_level_and_network_sections() {
+        let parsed = super::Config::parse(
+            "txindex = true\nelectrumindex = true\n[regtest]\nelectrumindex = false\n",
+            std::path::Path::new("elo.conf"),
+        )
+        .unwrap();
+        let main_merged = parsed.for_network(crate::chainparams::Network::Mainnet);
+        assert_eq!(main_merged.txindex.map(|value| value.value), Some(true));
+        assert_eq!(
+            main_merged.electrumindex.map(|value| value.value),
+            Some(true)
+        );
+        let regtest_merged = parsed.for_network(crate::chainparams::Network::Regtest);
+        assert_eq!(regtest_merged.txindex.map(|value| value.value), Some(true));
+        assert_eq!(
+            regtest_merged.electrumindex.map(|value| value.value),
+            Some(false)
+        );
     }
 
     #[test]

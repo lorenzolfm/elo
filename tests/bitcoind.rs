@@ -2885,6 +2885,8 @@ fn txindex_matches_bitcoind_getrawtransaction_across_spends_restart_and_reorg() 
         "txpos_data",
         "txid_meta",
         "txid_grid",
+        "electrum_meta",
+        "electrum_grid",
     ] {
         assert!(
             !datadir.0.join("regtest").join(name).exists(),
@@ -5541,17 +5543,17 @@ fn migrates_real_format_3_fixture_on_startup_and_keeps_sync_height() {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from=3 to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from=3 to=7 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
-            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=6 height=")
+            } else if line.starts_with("level=info event=migrate phase=replay from=3 to=7 height=")
                 && line.ends_with(&format!(" blocks={FIXTURE_HEIGHT}"))
             {
                 saw_replay = true;
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from=3 to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from=3 to=7 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
@@ -5821,7 +5823,7 @@ fn metrics_bind_failure_follows_migration_and_preserves_anchors() {
     assert_eq!(elo.process.exit_code(), Some(1));
     assert_eq!(
         elo.events("migrate").last().unwrap(),
-        "level=info event=migrate phase=done from=3 to=6 headers=105 blocks=105"
+        "level=info event=migrate phase=done from=3 to=7 headers=105 blocks=105"
     );
     assert!(elo.events("metrics").is_empty());
     assert_eq!(std::fs::read(&anchors).unwrap(), saved);
@@ -5949,8 +5951,8 @@ fn metrics_binds_after_migration_and_serves_immediately() {
         });
     assert!(
         startup.eq([
-            "level=info event=migrate phase=start from=3 to=6 headers=105 blocks=105",
-            "level=info event=migrate phase=done from=3 to=6 headers=105 blocks=105",
+            "level=info event=migrate phase=start from=3 to=7 headers=105 blocks=105",
+            "level=info event=migrate phase=done from=3 to=7 headers=105 blocks=105",
             &listen,
             &rpc,
         ]),
@@ -6238,7 +6240,7 @@ fn assert_migrates_without_replay(version: u32) {
                 .expect("elo exited before rpc startup");
             if line
                 == format!(
-                    "level=info event=migrate phase=start from={version} to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=start from={version} to=7 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_start = true;
@@ -6246,7 +6248,7 @@ fn assert_migrates_without_replay(version: u32) {
                 panic!("the migration must not replay blocks, got: {line}");
             } else if line
                 == format!(
-                    "level=info event=migrate phase=done from={version} to=6 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
+                    "level=info event=migrate phase=done from={version} to=7 headers={FIXTURE_HEIGHT} blocks={FIXTURE_HEIGHT}"
                 )
             {
                 saw_done = true;
@@ -6267,6 +6269,8 @@ fn assert_migrates_without_replay(version: u32) {
             "txpos_data",
             "txid_meta",
             "txid_grid",
+            "electrum_meta",
+            "electrum_grid",
         ] {
             assert!(
                 !regtest_dir.join(name).exists(),
