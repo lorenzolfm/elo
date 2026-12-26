@@ -731,7 +731,7 @@ async fn run_opened(
             })?;
             let zmq_notifications = zmq_publisher
                 .as_ref()
-                .map(|publisher| publisher.notifications().collect())
+                .map(elo::zmq::Publisher::notifications)
                 .unwrap_or_default();
             Some((
                 server

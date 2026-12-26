@@ -880,22 +880,6 @@ For verbose = true:
   ...
 ]",
             },
-            RpcMethod::GetZmqNotifications => HelpEntry {
-                category: HelpCategory::Zmq,
-                name: "getzmqnotifications",
-                synopsis: "getzmqnotifications",
-                description: "Returns information about the active ZeroMQ notifications.",
-                args: &[],
-                result: "\
-[
-  {
-    \"type\": \"str\",               (string) Type of notification
-    \"address\": \"str\",            (string) Address of the publisher
-    \"hwm\": n                     (numeric) Outbound message high water mark
-  },
-  ...
-]",
-            },
             RpcMethod::GetRawTransaction => HelpEntry {
                 category: HelpCategory::Rawtransactions,
                 name: "getrawtransaction",
@@ -946,6 +930,22 @@ For verbosity = 2:
   ],
   \"fee\": n                         (numeric, optional) The fee in BTC. Absent for a coinbase transaction
 }",
+            },
+            RpcMethod::GetZmqNotifications => HelpEntry {
+                category: HelpCategory::Zmq,
+                name: "getzmqnotifications",
+                synopsis: "getzmqnotifications",
+                description: "Returns information about the active ZeroMQ notifications.",
+                args: &[],
+                result: "\
+[
+  {
+    \"type\": \"str\",               (string) Type of notification
+    \"address\": \"str\",            (string) Address of the publisher
+    \"hwm\": n                     (numeric) Outbound message high water mark
+  },
+  ...
+]",
             },
         }
     }
@@ -1367,7 +1367,7 @@ pub struct Server {
     stale_tip: Box<dyn Fn() -> bool>,
     proxy: crate::net::ProxyConfig,
     indexes: crate::index::IndexConfig,
-    zmq_notifications: Vec<crate::zmq::Notification>,
+    zmq_notifications: crate::zmq::Notifications,
     stop: tokio::sync::watch::Sender<bool>,
     waits: tokio::sync::Semaphore,
     block_reads: std::sync::Arc<tokio::sync::Semaphore>,
@@ -1390,6 +1390,7 @@ impl std::fmt::Debug for Server {
             .field("whitelist", &self.whitelist)
             .field("proxy", &self.proxy)
             .field("indexes", &self.indexes)
+            .field("zmq_notifications", &self.zmq_notifications)
             .field("stop", &self.is_stopping())
             .finish()
     }
@@ -1432,7 +1433,7 @@ impl Server {
             stale_tip: Box::new(stale_tip),
             proxy,
             indexes: crate::index::IndexConfig::default(),
-            zmq_notifications: Vec::new(),
+            zmq_notifications: crate::zmq::Notifications::default(),
             stop: tokio::sync::watch::Sender::new(false),
             waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
             block_reads: block_read_slots(),
@@ -1475,7 +1476,7 @@ impl Server {
     }
 
     #[must_use]
-    pub fn with_zmq_notifications(mut self, notifications: Vec<crate::zmq::Notification>) -> Self {
+    pub fn with_zmq_notifications(mut self, notifications: crate::zmq::Notifications) -> Self {
         self.zmq_notifications = notifications;
         self
     }
@@ -3093,28 +3094,31 @@ impl Server {
     }
 
     fn get_zmq_notifications(&self) -> crate::json::Value {
-        let items = self
-            .zmq_notifications
-            .iter()
-            .map(|notification| {
-                crate::json::Value::Object(vec![
-                    (
-                        String::from("type"),
-                        crate::json::Value::String(String::from(
-                            notification.topic.notification_type(),
-                        )),
-                    ),
-                    (
-                        String::from("address"),
-                        crate::json::Value::String(format!("tcp://{}", notification.address)),
-                    ),
-                    (
-                        String::from("hwm"),
-                        crate::json::Value::unsigned(usize_to_u64(notification.hwm)),
-                    ),
-                ])
-            })
-            .collect();
+        let notifications = self.zmq_notifications;
+        let count = notifications.len();
+        assert!(count <= crate::zmq::Topic::ALL.len());
+        let mut items = Vec::with_capacity(count);
+        for notification in notifications.iter() {
+            assert_ne!(notification.address().port(), 0);
+            assert!(notification.hwm() > 0);
+            items.push(crate::json::Value::Object(vec![
+                (
+                    String::from("type"),
+                    crate::json::Value::String(String::from(
+                        notification.topic().notification_type(),
+                    )),
+                ),
+                (
+                    String::from("address"),
+                    crate::json::Value::String(format!("tcp://{}", notification.address())),
+                ),
+                (
+                    String::from("hwm"),
+                    crate::json::Value::unsigned(u64::from(notification.hwm())),
+                ),
+            ]));
+        }
+        assert_eq!(items.len(), count);
         crate::json::Value::Array(items)
     }
 
@@ -5010,7 +5014,7 @@ pub(crate) mod fuzz {
                 stale_tip: Box::new(|| false),
                 proxy: crate::net::ProxyConfig::default(),
                 indexes: crate::index::IndexConfig::default(),
-                zmq_notifications: Vec::new(),
+                zmq_notifications: crate::zmq::Notifications::default(),
                 stop: tokio::sync::watch::Sender::new(false),
                 waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
                 block_reads: super::block_read_slots(),
@@ -12909,11 +12913,10 @@ mod tests {
         let single_addr: std::net::SocketAddr = "127.0.0.1:28332".parse().unwrap();
         let single = start_server(&chain, temp_cookie("zmq-single"))
             .unwrap()
-            .with_zmq_notifications(vec![crate::zmq::Notification {
-                topic: crate::zmq::Topic::RawBlock,
-                address: single_addr,
-                hwm: crate::zmq::SUBSCRIBER_QUEUE_CAPACITY,
-            }]);
+            .with_zmq_notifications(
+                crate::zmq::Notifications::new().with(crate::zmq::Topic::RawBlock, single_addr),
+            );
+        assert!(format!("{single:?}").contains("zmq_notifications"));
         let single_auth = basic_auth(&single);
         let single_reply = ok_json(post(
             &single,
@@ -12934,23 +12937,16 @@ mod tests {
         let shared_ipv6: std::net::SocketAddr = "[::1]:28333".parse().unwrap();
         let shared = start_server(&chain, temp_cookie("zmq-shared"))
             .unwrap()
-            .with_zmq_notifications(vec![
-                crate::zmq::Notification {
-                    topic: crate::zmq::Topic::RawBlock,
-                    address: shared_ipv6,
-                    hwm: crate::zmq::SUBSCRIBER_QUEUE_CAPACITY,
-                },
-                crate::zmq::Notification {
-                    topic: crate::zmq::Topic::HashBlock,
-                    address: shared_ipv6,
-                    hwm: crate::zmq::SUBSCRIBER_QUEUE_CAPACITY,
-                },
-            ]);
+            .with_zmq_notifications(
+                crate::zmq::Notifications::new()
+                    .with(crate::zmq::Topic::HashBlock, shared_ipv6)
+                    .with(crate::zmq::Topic::RawBlock, shared_ipv6),
+            );
         let shared_auth = basic_auth(&shared);
         let shared_reply = ok_json(post(
             &shared,
             Some(&shared_auth),
-            r#"{"jsonrpc":"2.0","id":6,"method":"getzmqnotifications","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"getzmqnotifications","params":{}}"#,
         ));
         let crate::json::Value::Array(shared_items) = field(&shared_reply, "result") else {
             panic!("expected array");
@@ -12979,7 +12975,7 @@ mod tests {
             .enable_io()
             .build()
             .unwrap();
-        let notifications: Vec<_> = runtime.block_on(async {
+        let notifications = runtime.block_on(async {
             let (_sender, publisher) = crate::zmq::bind(
                 crate::zmq::Addresses {
                     rawblock: Some(std::net::SocketAddr::from((
@@ -12990,18 +12986,31 @@ mod tests {
                         std::net::Ipv4Addr::LOCALHOST,
                         0,
                     ))),
+                    rawtx: Some(std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))),
+                    hashtx: Some(std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))),
                 },
                 || 0,
             )
             .unwrap()
             .unwrap();
-            publisher.notifications().collect()
+            publisher.notifications()
         });
-        assert_eq!(notifications.len(), 2);
-        assert_ne!(notifications[0].address.port(), 0);
-        assert_ne!(notifications[1].address.port(), 0);
-        let expected_raw = format!("tcp://{}", notifications[0].address);
-        let expected_hash = format!("tcp://{}", notifications[1].address);
+        let bound: Vec<_> = notifications.iter().collect();
+        assert_eq!(bound.len(), 4);
+        let expected_ephemeral: Vec<_> = bound
+            .iter()
+            .zip(["pubrawblock", "pubhashblock", "pubrawtx", "pubhashtx"])
+            .map(|(notification, expected_type)| {
+                assert_ne!(notification.address().port(), 0);
+                (expected_type, format!("tcp://{}", notification.address()))
+            })
+            .collect();
         let ephemeral = start_server(&chain, temp_cookie("zmq-ephemeral"))
             .unwrap()
             .with_zmq_notifications(notifications);
@@ -13014,24 +13023,16 @@ mod tests {
         let crate::json::Value::Array(ephemeral_items) = field(&ephemeral_reply, "result") else {
             panic!("expected array");
         };
-        assert_eq!(ephemeral_items.len(), 2);
-        assert_eq!(
-            field(&ephemeral_items[0], "type").as_str(),
-            Some("pubrawblock")
-        );
-        assert_eq!(
-            field(&ephemeral_items[0], "address").as_str(),
-            Some(expected_raw.as_str())
-        );
-        assert_eq!(field(&ephemeral_items[0], "hwm").as_i64(), Some(1_000));
-        assert_eq!(
-            field(&ephemeral_items[1], "type").as_str(),
-            Some("pubhashblock")
-        );
-        assert_eq!(
-            field(&ephemeral_items[1], "address").as_str(),
-            Some(expected_hash.as_str())
-        );
-        assert_eq!(field(&ephemeral_items[1], "hwm").as_i64(), Some(1_000));
+        assert_eq!(ephemeral_items.len(), 4);
+        for (item, (expected_type, expected_address)) in
+            ephemeral_items.iter().zip(expected_ephemeral.iter())
+        {
+            assert_eq!(field(item, "type").as_str(), Some(*expected_type));
+            assert_eq!(
+                field(item, "address").as_str(),
+                Some(expected_address.as_str())
+            );
+            assert_eq!(field(item, "hwm").as_i64(), Some(1_000));
+        }
     }
 }
