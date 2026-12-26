@@ -711,6 +711,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getmempoolentry "txid"` | Returns the mempool data of one transaction. |
 | `Blockchain` | `getmempoolfeeratediagram` | Returns the cumulative weight and fee points of the mempool chunks in mining order. |
 | `Blockchain` | `getmempoolinfo` | Returns the state of the transaction mempool. |
+| `Blockchain` | `getorphantxs ( verbosity )` | Returns transactions waiting in the orphanage for missing parents. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
@@ -735,6 +736,7 @@ progress continue. Send the request again later.
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
+| `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
 
@@ -973,8 +975,9 @@ These limits are fixed at compile time:
 | Announced transactions remembered for one peer | 5,000 |
 | Transactions that wait for an announcement to one peer | 5,000 |
 | Transactions asked by one peer that wait for a reply | 5,000 |
-| Transactions with unknown parents (orphans), in total | 100, at most 4,000,000 weight units |
-| Orphans from one peer | 25 |
+| Transactions with unknown parents (orphans), per peer | 404,000 weight units reserved per peer |
+| Orphans global latency score limit | 3,000 (evicts from the highest-usage peer first) |
+| Package limits (`submitpackage`, `testmempoolaccept`) | At most 25 transactions and 404,000 weight units |
 
 A transaction can replace the mempool transactions that spend the same outputs. It must pay more
 than all of them and their descendants, plus the incremental relay fee for its own size, touch at
@@ -988,8 +991,10 @@ transaction that breaks one of these rules gets `TRUC-violation`.
 
 A transaction can have 1 output below the dust limit only when it pays no fee, or else it gets `dust`.
 Each transaction that spends an output of an unconfirmed transaction must spend its dust too, or else
-it gets `missing-ephemeral-spends`. elo takes no packages, so a transaction without a fee enters the
-mempool only after a reorganization.
+it gets `missing-ephemeral-spends`. A zero-fee or low-fee parent can enter the mempool together with
+a fee-paying child as a one-parent-one-child (1p1c) package via `submitpackage` or when a rejected
+low-fee parent is paired with a waiting orphan child, including package RBF when the combined fees
+meet replacement rules and improve the mempool fee rate diagram.
 
 When a block connects, elo removes its transactions from the mempool, and each transaction that
 conflicts with them. After a reorganization, it puts the transactions of the old branch back when
@@ -1009,7 +1014,7 @@ than 336 h. The others keep their time of entry, and elo announces those that no
 A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
 unless the file is missing. Without `--datadir`, a restart empties the mempool.
 
-elo does not relay packages (BIP331).
+elo does not negotiate BIP331 P2P package relay messages (`sendpackages`, `ancpkginfo`, `getpkgtxns`).
 
 ## Build
 
