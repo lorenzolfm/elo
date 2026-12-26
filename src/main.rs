@@ -849,16 +849,10 @@ async fn run_opened(
                                 log(&elo::logging::Event::RpcFailure { kind })
                             },
                             |denial| {
-                                metrics.rpc_denied(denial.reason);
+                                metrics.rpc_denied(denial.reason());
                                 match denial_limiter.check(tokio::time::Instant::now()) {
                                     elo::rpc::DenialLogDecision::Emit { suppressed } => {
-                                        log(&elo::logging::Event::RpcDenied {
-                                            reason: denial.reason,
-                                            peer: denial.peer,
-                                            user: denial.user,
-                                            method: denial.method,
-                                            suppressed,
-                                        })
+                                        log(&elo::logging::Event::RpcDenied { denial, suppressed })
                                     }
                                     elo::rpc::DenialLogDecision::Suppress => Ok(()),
                                 }

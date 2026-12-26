@@ -182,10 +182,7 @@ pub enum Event<'a> {
         kind: crate::rpc::Failure,
     },
     RpcDenied {
-        reason: crate::rpc::DenialReason,
-        peer: Option<std::net::SocketAddr>,
-        user: Option<&'a str>,
-        method: Option<&'a str>,
+        denial: crate::rpc::Denial<'a>,
         suppressed: Option<std::num::NonZeroU64>,
     },
     Zmq {
@@ -519,22 +516,18 @@ impl Event<'_> {
                 }
             }
             Event::RpcFailure { kind } => line.field("kind", kind.name()),
-            Event::RpcDenied {
-                reason,
-                peer,
-                user,
-                method,
-                suppressed,
-            } => {
-                line.field("reason", reason.name());
-                if let Some(peer) = peer {
-                    line.field("peer", peer);
-                }
-                if let Some(user) = user {
-                    line.field("user", user);
-                }
-                if let Some(method) = method {
-                    line.field("method", method);
+            Event::RpcDenied { denial, suppressed } => {
+                line.field("reason", denial.reason().name());
+                match denial {
+                    crate::rpc::Denial::AllowIp { peer }
+                    | crate::rpc::Denial::AllowIpDropped { peer } => {
+                        line.field("peer", peer);
+                    }
+                    crate::rpc::Denial::Whitelist { user, method }
+                    | crate::rpc::Denial::WhitelistDefault { user, method } => {
+                        line.field("user", user);
+                        line.field("method", method);
+                    }
                 }
                 if let Some(suppressed) = suppressed {
                     line.field("suppressed", suppressed);
@@ -1757,10 +1750,7 @@ mod tests {
     fn rpc_denied_events_format_at_warn_within_limits() {
         let peer: std::net::SocketAddr = "192.0.2.10:54321".parse().unwrap();
         let allowip = line(super::Event::RpcDenied {
-            reason: crate::rpc::DenialReason::AllowIp,
-            peer: Some(peer),
-            user: None,
-            method: None,
+            denial: crate::rpc::Denial::AllowIp { peer },
             suppressed: None,
         });
         assert_eq!(
@@ -1770,10 +1760,7 @@ mod tests {
         assert!(allowip.len() <= super::LINE_LENGTH_MAX);
 
         let dropped = line(super::Event::RpcDenied {
-            reason: crate::rpc::DenialReason::AllowIpDropped,
-            peer: Some(peer),
-            user: None,
-            method: None,
+            denial: crate::rpc::Denial::AllowIpDropped { peer },
             suppressed: std::num::NonZeroU64::new(17),
         });
         assert_eq!(
@@ -1783,10 +1770,10 @@ mod tests {
         assert!(dropped.len() <= super::LINE_LENGTH_MAX);
 
         let whitelist = line(super::Event::RpcDenied {
-            reason: crate::rpc::DenialReason::Whitelist,
-            peer: None,
-            user: Some("alice"),
-            method: Some("stop"),
+            denial: crate::rpc::Denial::Whitelist {
+                user: "alice",
+                method: "stop",
+            },
             suppressed: None,
         });
         assert_eq!(
@@ -1796,10 +1783,10 @@ mod tests {
         assert!(whitelist.len() <= super::LINE_LENGTH_MAX);
 
         let default_denied = line(super::Event::RpcDenied {
-            reason: crate::rpc::DenialReason::WhitelistDefault,
-            peer: None,
-            user: Some("bob"),
-            method: Some("getblockcount"),
+            denial: crate::rpc::Denial::WhitelistDefault {
+                user: "bob",
+                method: "getblockcount",
+            },
             suppressed: std::num::NonZeroU64::new(4),
         });
         assert_eq!(
@@ -1807,5 +1794,20 @@ mod tests {
             "level=warn event=rpc_denied reason=whitelist_default user=bob method=getblockcount suppressed=4\n"
         );
         assert!(default_denied.len() <= super::LINE_LENGTH_MAX);
+
+        let long_method = "x\n\"=".repeat(200);
+        let escaped = line(super::Event::RpcDenied {
+            denial: crate::rpc::Denial::Whitelist {
+                user: "alice \"admin\"",
+                method: &long_method,
+            },
+            suppressed: None,
+        });
+        assert!(escaped.starts_with(
+            "level=warn event=rpc_denied reason=whitelist user=\"alice \\\"admin\\\"\" method=\""
+        ));
+        assert!(escaped.ends_with("...\"\n"));
+        assert_eq!(escaped.matches('\n').count(), 1);
+        assert!(escaped.len() <= super::LINE_LENGTH_MAX);
     }
 }

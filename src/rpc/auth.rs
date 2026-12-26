@@ -816,7 +816,12 @@ mod tests {
                 listener,
                 |failure| -> Result<(), crate::rpc::Failure> { Err(failure) },
                 |denial| -> Result<(), crate::rpc::Failure> {
-                    denials.borrow_mut().push((denial.reason, denial.peer));
+                    match denial {
+                        crate::rpc::Denial::AllowIp { peer } => {
+                            denials.borrow_mut().push((denial.reason(), peer));
+                        }
+                        other => panic!("unexpected denial: {other:?}"),
+                    }
                     Ok(())
                 },
             );
@@ -855,7 +860,7 @@ mod tests {
             assert_eq!(denials.len(), 2);
             for (reason, peer) in denials.iter() {
                 assert_eq!(*reason, crate::rpc::DenialReason::AllowIp);
-                assert!(peer.is_some_and(|addr| addr.ip().is_loopback()));
+                assert!(peer.ip().is_loopback());
             }
         });
     }

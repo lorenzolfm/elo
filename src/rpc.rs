@@ -1377,17 +1377,36 @@ impl DenialReason {
     }
 }
 
+const _: () = {
+    let mut index = 0;
+    while index < DenialReason::ALL.len() {
+        assert!(DenialReason::ALL[index].index() == index);
+        index += 1;
+    }
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Denial<'a> {
-    pub reason: DenialReason,
-    pub peer: Option<std::net::SocketAddr>,
-    pub user: Option<&'a str>,
-    pub method: Option<&'a str>,
+pub enum Denial<'a> {
+    AllowIp { peer: std::net::SocketAddr },
+    AllowIpDropped { peer: std::net::SocketAddr },
+    Whitelist { user: &'a str, method: &'a str },
+    WhitelistDefault { user: &'a str, method: &'a str },
+}
+
+impl Denial<'_> {
+    pub const fn reason(self) -> DenialReason {
+        match self {
+            Denial::AllowIp { .. } => DenialReason::AllowIp,
+            Denial::AllowIpDropped { .. } => DenialReason::AllowIpDropped,
+            Denial::Whitelist { .. } => DenialReason::Whitelist,
+            Denial::WhitelistDefault { .. } => DenialReason::WhitelistDefault,
+        }
+    }
 }
 
 pub const DENIAL_LOG_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 
-pub const DENIAL_LOG_BURST_MAX: u32 = 8;
+pub const DENIAL_LOG_BURST_MAX: std::num::NonZeroU32 = std::num::NonZeroU32::new(8).unwrap();
 
 const DENIED_METHOD_LENGTH_MAX: usize = 64;
 
@@ -1400,7 +1419,6 @@ const FORBIDDEN_METHOD_SUFFIX: &str = " not allowed\n";
 const FORBIDDEN_WHITELIST_DEFAULT_BODY: &str = "forbidden: user has no rpc-whitelist rule\n";
 
 const _: () = assert!(!DENIAL_LOG_WINDOW.is_zero());
-const _: () = assert!(DENIAL_LOG_BURST_MAX > 0);
 const _: () = assert!(DENIED_METHOD_LENGTH_MAX > 0);
 const _: () = assert!(
     FORBIDDEN_METHOD_PREFIX.len()
@@ -1408,6 +1426,10 @@ const _: () = assert!(
         + DENIED_METHOD_CUT_MARK.len()
         + FORBIDDEN_METHOD_SUFFIX.len()
         <= crate::http::FORBIDDEN_BODY_LENGTH_MAX
+);
+const _: () = assert!(
+    FORBIDDEN_WHITELIST_DEFAULT_BODY.as_bytes()[FORBIDDEN_WHITELIST_DEFAULT_BODY.len() - 1]
+        == b'\n'
 );
 const _: () =
     assert!(FORBIDDEN_WHITELIST_DEFAULT_BODY.len() <= crate::http::FORBIDDEN_BODY_LENGTH_MAX);
@@ -1420,52 +1442,99 @@ pub enum DenialLogDecision {
     Suppress,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum DenialLogWindow {
+    Idle,
+    Open {
+        started: tokio::time::Instant,
+        emitted: std::num::NonZeroU32,
+    },
+    Saturated {
+        started: tokio::time::Instant,
+        suppressed: u64,
+    },
+}
+
 #[derive(Debug)]
 pub struct DenialLogLimiter {
     window: std::time::Duration,
-    burst_max: u32,
-    window_start: std::cell::Cell<Option<tokio::time::Instant>>,
-    emitted_in_window: std::cell::Cell<u32>,
-    suppressed: std::cell::Cell<u64>,
+    burst_max: std::num::NonZeroU32,
+    state: std::cell::Cell<DenialLogWindow>,
 }
 
 impl DenialLogLimiter {
-    pub fn new(window: std::time::Duration, burst_max: u32) -> DenialLogLimiter {
+    pub fn new(window: std::time::Duration, burst_max: std::num::NonZeroU32) -> DenialLogLimiter {
         assert!(!window.is_zero());
-        assert!(burst_max > 0);
         DenialLogLimiter {
             window,
             burst_max,
-            window_start: std::cell::Cell::new(None),
-            emitted_in_window: std::cell::Cell::new(0),
-            suppressed: std::cell::Cell::new(0),
+            state: std::cell::Cell::new(DenialLogWindow::Idle),
+        }
+    }
+
+    fn first_in_window(&self, now: tokio::time::Instant) -> DenialLogWindow {
+        if self.burst_max == std::num::NonZeroU32::MIN {
+            DenialLogWindow::Saturated {
+                started: now,
+                suppressed: 0,
+            }
+        } else {
+            DenialLogWindow::Open {
+                started: now,
+                emitted: std::num::NonZeroU32::MIN,
+            }
         }
     }
 
     pub fn check(&self, now: tokio::time::Instant) -> DenialLogDecision {
-        assert!(self.emitted_in_window.get() <= self.burst_max);
-        let reset = match self.window_start.get() {
-            Some(start) => now.saturating_duration_since(start) >= self.window,
-            None => true,
-        };
-        if reset {
-            self.window_start.set(Some(now));
-            self.emitted_in_window.set(0);
-        }
-        let emitted = self.emitted_in_window.get();
-        if emitted < self.burst_max {
-            self.emitted_in_window.set(emitted + 1);
-            let suppressed = self.suppressed.replace(0);
-            assert!(self.emitted_in_window.get() <= self.burst_max);
-            assert_eq!(self.suppressed.get(), 0);
-            DenialLogDecision::Emit {
-                suppressed: std::num::NonZeroU64::new(suppressed),
+        assert!(!self.window.is_zero());
+        match self.state.get() {
+            DenialLogWindow::Idle => {
+                self.state.set(self.first_in_window(now));
+                DenialLogDecision::Emit { suppressed: None }
             }
-        } else {
-            let next = self.suppressed.get().saturating_add(1);
-            self.suppressed.set(next);
-            assert!(self.suppressed.get() >= 1);
-            DenialLogDecision::Suppress
+            DenialLogWindow::Open { started, emitted } => {
+                assert!(emitted < self.burst_max);
+                if now.saturating_duration_since(started) >= self.window {
+                    self.state.set(self.first_in_window(now));
+                } else {
+                    let next = emitted
+                        .checked_add(1)
+                        .expect("emitted is strictly below burst_max");
+                    if next == self.burst_max {
+                        self.state.set(DenialLogWindow::Saturated {
+                            started,
+                            suppressed: 0,
+                        });
+                    } else {
+                        assert!(next < self.burst_max);
+                        self.state.set(DenialLogWindow::Open {
+                            started,
+                            emitted: next,
+                        });
+                    }
+                }
+                DenialLogDecision::Emit { suppressed: None }
+            }
+            DenialLogWindow::Saturated {
+                started,
+                suppressed,
+            } => {
+                if now.saturating_duration_since(started) >= self.window {
+                    self.state.set(self.first_in_window(now));
+                    DenialLogDecision::Emit {
+                        suppressed: std::num::NonZeroU64::new(suppressed),
+                    }
+                } else {
+                    let next = suppressed.saturating_add(1);
+                    assert!(next >= 1);
+                    self.state.set(DenialLogWindow::Saturated {
+                        started,
+                        suppressed: next,
+                    });
+                    DenialLogDecision::Suppress
+                }
+            }
         }
     }
 }
@@ -1739,41 +1808,23 @@ impl Server {
             exchanges_max: EXCHANGES_MAX,
             overflow_policy: crate::http::OverflowPolicy::RejectBusy,
         };
-        let denied_error = std::cell::RefCell::new(None);
-        let record_denial = |denial: Denial<'_>| {
-            if denied_error.borrow().is_none()
-                && let Err(error) = denied(denial)
-            {
-                *denied_error.borrow_mut() = Some(error);
-            }
-        };
         crate::http::serve_until_async(
             listener,
             config,
             |peer| self.allow_list.allows(peer.ip()),
             |denial| {
-                let reason = if denial.dropped {
-                    DenialReason::AllowIpDropped
-                } else {
-                    DenialReason::AllowIp
+                let denial = match denial {
+                    crate::http::PeerDenial::Refused { peer } => Denial::AllowIp { peer },
+                    crate::http::PeerDenial::Dropped { peer } => Denial::AllowIpDropped { peer },
                 };
-                denied(Denial {
-                    reason,
-                    peer: Some(denial.peer),
-                    user: None,
-                    method: None,
-                })
+                denied(denial)
             },
             |head| self.check_head(head),
-            async |request| self.answer_with_denial(request, &record_denial).await,
+            async |request| self.answer_with_denial(request, &denied).await,
             |failure| failed(Failure::of(failure)),
-            || self.is_stopping() || denied_error.borrow().is_some(),
+            || self.is_stopping(),
         )
-        .await?;
-        if let Some(error) = denied_error.into_inner() {
-            return Err(error);
-        }
-        Ok(())
+        .await
     }
 
     fn check_head(&self, head: crate::http::RequestHead<'_>) -> crate::http::HeadDecision {
@@ -1817,51 +1868,75 @@ impl Server {
         self.credentials.accept(&decoded)
     }
 
-    #[cfg(any(test, fuzzing))]
-    async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
-        self.answer_with_denial(request, |_| {}).await
+    fn whitelist_denial<'a>(
+        &self,
+        user: &'a str,
+        method: &'a str,
+    ) -> Option<(Denial<'a>, crate::http::Response)> {
+        match self.whitelist.allows(user, method) {
+            auth::WhitelistDecision::Allowed => None,
+            auth::WhitelistDecision::MethodDenied => Some((
+                Denial::Whitelist { user, method },
+                forbidden_method_response(method),
+            )),
+            auth::WhitelistDecision::DefaultDenied => Some((
+                Denial::WhitelistDefault { user, method },
+                crate::http::Response::forbidden(FORBIDDEN_WHITELIST_DEFAULT_BODY),
+            )),
+        }
     }
 
-    async fn answer_with_denial(
+    #[cfg(any(test, fuzzing))]
+    async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
+        match self
+            .answer_with_denial(request, &|_| Ok::<(), std::convert::Infallible>(()))
+            .await
+        {
+            Ok(answer) => answer,
+            Err(never) => match never {},
+        }
+    }
+
+    async fn answer_with_denial<E>(
         &self,
         request: crate::http::Request<'_>,
-        on_denial: impl Fn(Denial<'_>),
-    ) -> crate::http::Answer<'_> {
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::Answer<'_>, E> {
         let head = crate::http::RequestHead {
             method: request.method,
             target: request.target,
             authorization: request.authorization,
         };
         match self.route(head) {
-            Ok(Route::Rest) => crate::rest::answer(
+            Ok(Route::Rest) => Ok(crate::rest::answer(
                 &self.chain,
                 &self.block_reads,
                 || self.get_blockchain_info(),
                 request.target,
             )
             .await
-            .into(),
-            Ok(Route::Rpc { user }) => self.answer_rpc(request.body, user, &on_denial).await,
-            Err(response) => response.into(),
+            .into()),
+            Ok(Route::Rpc { user }) => self.answer_rpc(request.body, user, on_denial).await,
+            Err(response) => Ok(response.into()),
         }
     }
 
-    async fn answer_rpc(
+    async fn answer_rpc<E>(
         &self,
         body: &[u8],
         user: &str,
-        on_denial: &impl Fn(Denial<'_>),
-    ) -> crate::http::Answer<'_> {
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::Answer<'_>, E> {
         let Ok(mut value) = crate::json::parse(body) else {
-            return legacy_error_response(
+            return Ok(legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Parse error"),
                 crate::json::Value::Null,
             )
-            .into();
+            .into());
         };
 
         if body.len() > BODY_LENGTH_MAX && !takes_a_block(&value) {
-            return crate::http::Response::PayloadTooLarge.into();
+            return Ok(crate::http::Response::PayloadTooLarge.into());
         }
 
         match &mut value {
@@ -1872,65 +1947,48 @@ impl Server {
             crate::json::Value::Array(items) => self
                 .handle_batch(std::mem::take(items), user, on_denial)
                 .await
-                .into(),
-            _ => legacy_error_response(
+                .map(Into::into),
+            _ => Ok(legacy_error_response(
                 RpcError::new(RPC_PARSE_ERROR, "Top-level object parse error"),
                 crate::json::Value::Null,
             )
-            .into(),
+            .into()),
         }
     }
 
-    async fn handle_singleton(
+    async fn handle_singleton<E>(
         &self,
         entries: Vec<(String, crate::json::Value)>,
         user: &str,
-        on_denial: &impl Fn(Denial<'_>),
-    ) -> crate::http::Answer<'_> {
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::Answer<'_>, E> {
         let request = match parse_rpc_request(entries) {
             Ok(request) => request,
             Err((version, id, error)) => {
-                return match version {
+                return Ok(match version {
                     JsonRpcVersion::V2 => crate::http::Response::Ok {
                         content_type: CONTENT_TYPE_JSON,
                         body: json_line(&reply_error(version, error, id)),
                     },
                     JsonRpcVersion::V1 => legacy_error_response(error, id),
                 }
-                .into();
+                .into());
             }
         };
-        match self.whitelist.allows(user, &request.method) {
-            auth::WhitelistDecision::Allowed => {}
-            auth::WhitelistDecision::MethodDenied => {
-                on_denial(Denial {
-                    reason: DenialReason::Whitelist,
-                    peer: None,
-                    user: Some(user),
-                    method: Some(&request.method),
-                });
-                return forbidden_method_response(&request.method).into();
-            }
-            auth::WhitelistDecision::DefaultDenied => {
-                on_denial(Denial {
-                    reason: DenialReason::WhitelistDefault,
-                    peer: None,
-                    user: Some(user),
-                    method: Some(&request.method),
-                });
-                return crate::http::Response::forbidden(FORBIDDEN_WHITELIST_DEFAULT_BODY).into();
-            }
+        if let Some((denial, response)) = self.whitelist_denial(user, &request.method) {
+            on_denial(denial)?;
+            return Ok(response.into());
         }
         match RpcMethod::parse(&request.method) {
             Some(RpcMethod::Wait(method)) => {
-                return self
+                return Ok(self
                     .handle_wait(method, request.params, request.reply)
-                    .await;
+                    .await);
             }
             Some(RpcMethod::GetTxOutSetInfo) => {
-                return self
+                return Ok(self
                     .answer_tx_out_set_info(request.params, request.reply)
-                    .await;
+                    .await);
             }
             _ => {}
         }
@@ -1943,7 +2001,7 @@ impl Server {
         if stop.get() {
             self.stop();
         }
-        response.into()
+        Ok(response.into())
     }
 
     async fn handle_wait(
@@ -2100,12 +2158,12 @@ impl Server {
         BestBlock::of(self.chain.snapshot())
     }
 
-    async fn handle_batch(
+    async fn handle_batch<E>(
         &self,
         items: Vec<crate::json::Value>,
         user: &str,
-        on_denial: &impl Fn(Denial<'_>),
-    ) -> crate::http::Response {
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::Response, E> {
         self.handle_batch_for_user(items, user, BATCH_RESPONSE_BYTES_MAX, on_denial)
             .await
     }
@@ -2116,57 +2174,48 @@ impl Server {
         items: Vec<crate::json::Value>,
         response_bytes_max: usize,
     ) -> crate::http::Response {
-        self.handle_batch_for_user(items, COOKIE_USER, response_bytes_max, &|_| {})
+        match self
+            .handle_batch_for_user(items, COOKIE_USER, response_bytes_max, &|_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
             .await
+        {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
     }
 
-    async fn handle_batch_for_user(
+    async fn handle_batch_for_user<E>(
         &self,
         items: Vec<crate::json::Value>,
         user: &str,
         response_bytes_max: usize,
-        on_denial: &impl Fn(Denial<'_>),
-    ) -> crate::http::Response {
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::Response, E> {
         if items.len() > BATCH_REQUESTS_MAX {
-            return legacy_error_response(
+            return Ok(legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Too many requests in batch"),
                 crate::json::Value::Null,
-            );
+            ));
         }
         let parsed: Vec<Result<RpcRequest, crate::json::Value>> =
             items.into_iter().map(parse_batch_item).collect();
+        assert!(parsed.len() <= BATCH_REQUESTS_MAX);
         for item in &parsed {
             let Ok(request) = item else {
                 continue;
             };
-            match self.whitelist.allows(user, &request.method) {
-                auth::WhitelistDecision::Allowed => {}
-                auth::WhitelistDecision::MethodDenied => {
-                    on_denial(Denial {
-                        reason: DenialReason::Whitelist,
-                        peer: None,
-                        user: Some(user),
-                        method: Some(&request.method),
-                    });
-                    return forbidden_method_response(&request.method);
-                }
-                auth::WhitelistDecision::DefaultDenied => {
-                    on_denial(Denial {
-                        reason: DenialReason::WhitelistDefault,
-                        peer: None,
-                        user: Some(user),
-                        method: Some(&request.method),
-                    });
-                    return crate::http::Response::forbidden(FORBIDDEN_WHITELIST_DEFAULT_BODY);
-                }
+            if let Some((denial, response)) = self.whitelist_denial(user, &request.method) {
+                on_denial(denial)?;
+                return Ok(response);
             }
         }
         let stop = std::cell::Cell::new(false);
         let Ok(batch) = self.collect_batch(parsed, response_bytes_max, &stop).await else {
-            return legacy_error_response(
+            return Ok(legacy_error_response(
                 RpcError::new(RPC_INVALID_REQUEST, "Batch response too large"),
                 crate::json::Value::Null,
-            );
+            ));
         };
         let body = match batch {
             BatchOutput::Empty => {
@@ -2177,7 +2226,7 @@ impl Server {
                 if stop.get() {
                     self.stop();
                 }
-                return crate::http::Response::NoContent;
+                return Ok(crate::http::Response::NoContent);
             }
             BatchOutput::Parts { parts, total_bytes } => {
                 if total_bytes <= BATCH_JOIN_OFFLOAD_BYTES {
@@ -2188,10 +2237,10 @@ impl Server {
                     {
                         Ok(body) => body,
                         Err(_) => {
-                            return legacy_error_response(
+                            return Ok(legacy_error_response(
                                 RpcError::new(RPC_INTERNAL_ERROR, "Batch assembly failed"),
                                 crate::json::Value::Null,
-                            );
+                            ));
                         }
                     }
                 }
@@ -2201,10 +2250,10 @@ impl Server {
         if stop.get() {
             self.stop();
         }
-        crate::http::Response::Ok {
+        Ok(crate::http::Response::Ok {
             content_type: CONTENT_TYPE_JSON,
             body,
-        }
+        })
     }
 
     async fn execute_batch_request(
@@ -5718,11 +5767,15 @@ mod tests {
         server: &super::Server,
         entries: Vec<(String, crate::json::Value)>,
     ) -> crate::http::Response {
-        reply(
-            server
-                .handle_singleton(entries, super::COOKIE_USER, &|_| {})
-                .await,
-        )
+        match server
+            .handle_singleton(entries, super::COOKIE_USER, &|_| {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .await
+        {
+            Ok(answer) => reply(answer),
+            Err(never) => match never {},
+        }
     }
 
     fn block_on_answer(
@@ -13087,7 +13140,7 @@ mod tests {
     #[test]
     fn denial_log_limiter_caps_burst_and_reports_suppressed_on_next_window() {
         let window = std::time::Duration::from_secs(5);
-        let limiter = super::DenialLogLimiter::new(window, 3);
+        let limiter = super::DenialLogLimiter::new(window, std::num::NonZeroU32::new(3).unwrap());
         let t0 = tokio::time::Instant::now();
         for _ in 0..3 {
             assert_eq!(
@@ -13125,6 +13178,26 @@ mod tests {
             super::DenialLogDecision::Emit {
                 suppressed: std::num::NonZeroU64::new(1),
             }
+        );
+
+        let single = super::DenialLogLimiter::new(window, std::num::NonZeroU32::MIN);
+        assert_eq!(
+            single.check(t0),
+            super::DenialLogDecision::Emit { suppressed: None }
+        );
+        assert_eq!(
+            single.check(t0 + std::time::Duration::from_millis(1)),
+            super::DenialLogDecision::Suppress
+        );
+        assert_eq!(
+            single.check(t0 + window),
+            super::DenialLogDecision::Emit {
+                suppressed: std::num::NonZeroU64::new(1),
+            }
+        );
+        assert_eq!(
+            single.check(t0 + window + window),
+            super::DenialLogDecision::Emit { suppressed: None }
         );
     }
 
@@ -13188,12 +13261,16 @@ mod tests {
                 listener,
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 |denial| -> Result<(), super::Failure> {
-                    recorded.borrow_mut().push((
-                        denial.reason,
-                        denial.peer,
-                        denial.user.map(str::to_owned),
-                        denial.method.map(str::to_owned),
-                    ));
+                    let entry = match denial {
+                        super::Denial::AllowIp { .. } | super::Denial::AllowIpDropped { .. } => {
+                            unreachable!("local loopback is allowed")
+                        }
+                        super::Denial::Whitelist { user, method }
+                        | super::Denial::WhitelistDefault { user, method } => {
+                            (denial.reason(), user.to_owned(), method.to_owned())
+                        }
+                    };
+                    recorded.borrow_mut().push(entry);
                     Ok(())
                 },
             );
@@ -13244,18 +13321,90 @@ mod tests {
                 vec![
                     (
                         super::DenialReason::Whitelist,
-                        None,
-                        Some(String::from("alice")),
-                        Some(String::from("uptime")),
+                        String::from("alice"),
+                        String::from("uptime"),
                     ),
                     (
                         super::DenialReason::WhitelistDefault,
-                        None,
-                        Some(String::from("bob")),
-                        Some(String::from("getblockcount")),
+                        String::from("bob"),
+                        String::from("getblockcount"),
                     ),
                 ]
             );
+        });
+    }
+
+    #[test]
+    fn serve_aborts_immediately_on_whitelist_denial_callback_error_while_wait_is_active() {
+        use tokio::io::AsyncWriteExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let alice_auth = super::RpcAuth::parse(
+            "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e",
+        )
+        .unwrap();
+        let config = super::AuthConfig::new(None, vec![alice_auth]).unwrap();
+        let whitelist = super::RpcWhitelist::new(
+            &[super::RpcWhitelistEntry::parse("alice:waitfornewblock").unwrap()],
+            false,
+        );
+        let server = start_server(&chain, config)
+            .unwrap()
+            .with_whitelist(whitelist);
+        let alice = encode_base64(b"alice:correct:horse");
+
+        runtime.block_on(async {
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let serve = server.serve(
+                listener,
+                |_| Ok(()),
+                |denial| {
+                    assert_eq!(denial.reason(), super::DenialReason::Whitelist);
+                    Err("denial-log-failed")
+                },
+            );
+            let clients = async {
+                let wait_body =
+                    r#"{"jsonrpc":"2.0","id":1,"method":"waitfornewblock","params":[0]}"#;
+                let wait_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {alice}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wait_body}",
+                    wait_body.len()
+                );
+                let mut waiter = tokio::net::TcpStream::connect(address).await.unwrap();
+                waiter.write_all(wait_req.as_bytes()).await.unwrap();
+                while server.waits.available_permits() == crate::http::WAITS_MAX {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+
+                let denied_body = r#"{"jsonrpc":"2.0","id":2,"method":"stop","params":[]}"#;
+                let denied_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {alice}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{denied_body}",
+                    denied_body.len()
+                );
+                let mut denied = tokio::net::TcpStream::connect(address).await.unwrap();
+                denied.write_all(denied_req.as_bytes()).await.unwrap();
+                std::future::pending::<()>().await;
+                drop((waiter, denied));
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut clients = std::pin::pin!(clients);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    let _ = clients.as_mut().poll(context);
+                    serve.as_mut().poll(context)
+                }),
+            )
+            .await
+            .expect("serve must not hang on active wait when denial callback fails");
+            assert_eq!(result, Err("denial-log-failed"));
         });
     }
 
@@ -13291,20 +13440,14 @@ mod tests {
                 listener,
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 |denial| -> Result<(), super::Failure> {
-                    metrics.rpc_denied(denial.reason);
+                    metrics.rpc_denied(denial.reason());
                     if let super::DenialLogDecision::Emit { suppressed } =
                         limiter.check(tokio::time::Instant::now())
                     {
                         let mut out = Vec::new();
-                        crate::logging::Event::RpcDenied {
-                            reason: denial.reason,
-                            peer: denial.peer,
-                            user: denial.user,
-                            method: denial.method,
-                            suppressed,
-                        }
-                        .write(&mut out)
-                        .unwrap();
+                        crate::logging::Event::RpcDenied { denial, suppressed }
+                            .write(&mut out)
+                            .unwrap();
                         logs.borrow_mut().push(String::from_utf8(out).unwrap());
                     }
                     Ok(())
@@ -13314,9 +13457,8 @@ mod tests {
                 let mut held = Vec::new();
                 for _ in 0..8 {
                     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-                    let mut buf = [0_u8; 256];
-                    let read = stream.read(&mut buf).await.unwrap();
-                    let reply = std::str::from_utf8(&buf[..read]).unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).await.unwrap();
                     assert!(reply.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{reply}");
                     assert!(
                         reply.ends_with("\r\n\r\nforbidden: client IP not allowed\n"),
@@ -13346,7 +13488,10 @@ mod tests {
                 text.contains("elo_rpc_denials_total{reason=\"allowip_dropped\"} 1\n"),
                 "{text}"
             );
-            assert_eq!(logs.borrow().len(), super::DENIAL_LOG_BURST_MAX as usize);
+            assert_eq!(
+                logs.borrow().len(),
+                usize::try_from(super::DENIAL_LOG_BURST_MAX.get()).unwrap()
+            );
             assert!(
                 logs.borrow().iter().all(
                     |line| line.starts_with("level=warn event=rpc_denied reason=allowip peer=")
