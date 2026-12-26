@@ -1366,14 +1366,20 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 # TYPE elo_zmq_subscribers gauge
 elo_zmq_subscribers{topic=\"rawblock\"} 0
 elo_zmq_subscribers{topic=\"hashblock\"} 0
+elo_zmq_subscribers{topic=\"rawtx\"} 0
+elo_zmq_subscribers{topic=\"hashtx\"} 0
 # HELP elo_zmq_messages_sent_total The ZMQ messages sent to subscribers, by topic.
 # TYPE elo_zmq_messages_sent_total counter
 elo_zmq_messages_sent_total{topic=\"rawblock\"} 0
 elo_zmq_messages_sent_total{topic=\"hashblock\"} 0
+elo_zmq_messages_sent_total{topic=\"rawtx\"} 0
+elo_zmq_messages_sent_total{topic=\"hashtx\"} 0
 # HELP elo_zmq_messages_dropped_total The ZMQ messages that subscribers lost because a queue was full, by topic.
 # TYPE elo_zmq_messages_dropped_total counter
 elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0
 elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
+elo_zmq_messages_dropped_total{topic=\"rawtx\"} 0
+elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
 ";
 
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
@@ -1615,18 +1621,28 @@ elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
         metrics.set_zmq_subscribers(crate::zmq::Topic::RawBlock, 3);
         metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 4);
         metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 2);
+        metrics.set_zmq_subscribers(crate::zmq::Topic::RawTx, 1);
+        metrics.set_zmq_subscribers(crate::zmq::Topic::HashTx, 5);
         metrics.zmq_message_sent(crate::zmq::Topic::RawBlock);
         metrics.zmq_message_sent(crate::zmq::Topic::RawBlock);
+        metrics.zmq_message_sent(crate::zmq::Topic::RawTx);
         metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 5);
         metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 1);
+        metrics.zmq_messages_dropped(crate::zmq::Topic::HashTx, 7);
         let text = metrics.text();
         for line in [
             "elo_zmq_subscribers{topic=\"rawblock\"} 3\n",
             "elo_zmq_subscribers{topic=\"hashblock\"} 2\n",
+            "elo_zmq_subscribers{topic=\"rawtx\"} 1\n",
+            "elo_zmq_subscribers{topic=\"hashtx\"} 5\n",
             "elo_zmq_messages_sent_total{topic=\"rawblock\"} 2\n",
             "elo_zmq_messages_sent_total{topic=\"hashblock\"} 0\n",
+            "elo_zmq_messages_sent_total{topic=\"rawtx\"} 1\n",
+            "elo_zmq_messages_sent_total{topic=\"hashtx\"} 0\n",
             "elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0\n",
             "elo_zmq_messages_dropped_total{topic=\"hashblock\"} 6\n",
+            "elo_zmq_messages_dropped_total{topic=\"rawtx\"} 0\n",
+            "elo_zmq_messages_dropped_total{topic=\"hashtx\"} 7\n",
         ] {
             assert!(text.contains(line), "{line}");
         }

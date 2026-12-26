@@ -1,6 +1,8 @@
 const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
 
-const MESSAGE_CHANNEL_CAPACITY: usize = Topic::ALL.len() * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW;
+const BLOCK_BURST_MESSAGES_PER_TOPIC: usize = 4_096;
+
+const MESSAGE_CHANNEL_CAPACITY: usize = Topic::ALL.len() * BLOCK_BURST_MESSAGES_PER_TOPIC;
 
 const SUBSCRIBERS_MAX: usize = 64;
 
@@ -46,7 +48,10 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
-const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 2_048);
+const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 16_384);
+const _: () = assert!(
+    MESSAGE_CHANNEL_CAPACITY >= Topic::ALL.len() * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
+);
 const _: () = assert!(LISTEN_BACKLOG as usize == SUBSCRIBERS_MAX);
 const _: () = assert!(MESSAGES_PER_POLL_MAX > 0);
 const _: () = assert!(READS_PER_POLL_MAX > 0);
@@ -60,15 +65,24 @@ const _: () = assert!(usize::BITS <= u64::BITS);
 pub enum Topic {
     RawBlock,
     HashBlock,
+    RawTx,
+    HashTx,
 }
 
 impl Topic {
-    pub(crate) const ALL: [Topic; 2] = [Topic::RawBlock, Topic::HashBlock];
+    pub(crate) const ALL: [Topic; 4] = [
+        Topic::RawBlock,
+        Topic::HashBlock,
+        Topic::RawTx,
+        Topic::HashTx,
+    ];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Topic::RawBlock => "rawblock",
             Topic::HashBlock => "hashblock",
+            Topic::RawTx => "rawtx",
+            Topic::HashTx => "hashtx",
         }
     }
 
@@ -76,17 +90,75 @@ impl Topic {
         match self {
             Topic::RawBlock => 0,
             Topic::HashBlock => 1,
+            Topic::RawTx => 2,
+            Topic::HashTx => 3,
         }
     }
+}
 
-    fn body(self, block: &crate::block::CheckedBlock) -> std::sync::Arc<[u8]> {
-        match self {
-            Topic::RawBlock => std::sync::Arc::from(block.raw()),
-            Topic::HashBlock => {
-                let mut hash = block.position().hash().to_byte_array();
-                hash.reverse();
-                std::sync::Arc::from(hash)
+fn reversed_hash(hash: bitcoin_hashes::sha256d::Hash) -> std::sync::Arc<[u8]> {
+    let mut bytes = hash.to_byte_array();
+    bytes.reverse();
+    std::sync::Arc::from(bytes)
+}
+
+fn append_block_bodies(
+    topics: TopicSet,
+    block: &crate::block::CheckedBlock,
+    bodies: &mut Vec<BlockBody>,
+) {
+    if topics.contains(Topic::RawBlock) {
+        bodies.push(BlockBody {
+            topic: Topic::RawBlock,
+            body: std::sync::Arc::from(block.raw()),
+        });
+    }
+    if topics.contains(Topic::HashBlock) {
+        bodies.push(BlockBody {
+            topic: Topic::HashBlock,
+            body: reversed_hash(block.position().hash()),
+        });
+    }
+    if topics.contains(Topic::RawTx) {
+        let raw = block.raw();
+        let mut input = &raw[crate::block::BLOCK_HEADER_SIZE..];
+        let Ok(count) = crate::serialize::read_compact_size(&mut input) else {
+            unreachable!("checked block has valid transaction count");
+        };
+        assert_eq!(count, block.transactions_count().get());
+        let coinbase_txid = block.coinbase().txid();
+        let regular_txs = block.rest();
+        for index in 0..count {
+            let Ok(span) = crate::transaction::scan_raw(&mut input) else {
+                unreachable!("checked block has valid raw transaction");
+            };
+            bodies.push(BlockBody {
+                topic: Topic::RawTx,
+                body: std::sync::Arc::from(span.raw()),
+            });
+            if topics.contains(Topic::HashTx) {
+                let txid = if index == 0 {
+                    coinbase_txid
+                } else {
+                    regular_txs[index - 1].txid()
+                };
+                bodies.push(BlockBody {
+                    topic: Topic::HashTx,
+                    body: reversed_hash(txid),
+                });
             }
+        }
+        assert!(input.is_empty());
+    } else if topics.contains(Topic::HashTx) {
+        bodies.push(BlockBody {
+            topic: Topic::HashTx,
+            body: reversed_hash(block.coinbase().txid()),
+        });
+        for transaction in block.rest() {
+            bodies.push(BlockBody {
+                topic: Topic::HashTx,
+                body: reversed_hash(transaction.txid()),
+            });
         }
     }
 }
@@ -153,14 +225,31 @@ impl MessageSender {
         if !self.has_left_initial_download {
             return Vec::new();
         }
-        blocks
-            .flat_map(|block| {
-                self.topics.iter().map(|topic| BlockBody {
-                    topic,
-                    body: topic.body(block),
-                })
-            })
-            .collect()
+        let mut bodies = Vec::new();
+        for block in blocks {
+            append_block_bodies(self.topics, block, &mut bodies);
+        }
+        bodies
+    }
+
+    pub(crate) fn publish_transaction(
+        &mut self,
+        transaction: &crate::mempool::UnconfirmedTransaction,
+        is_initial_download: bool,
+    ) {
+        if !is_initial_download {
+            self.has_left_initial_download = true;
+        }
+        if !self.has_left_initial_download {
+            return;
+        }
+        if self.topics.contains(Topic::RawTx) {
+            let raw = transaction.encoded(crate::protocol::TxEncoding::Witness);
+            self.send(Topic::RawTx, std::sync::Arc::from(raw));
+        }
+        if self.topics.contains(Topic::HashTx) {
+            self.send(Topic::HashTx, reversed_hash(transaction.txid()));
+        }
     }
 
     pub(crate) fn send_all(&mut self, bodies: Vec<BlockBody>) {
@@ -233,6 +322,8 @@ impl MessageReceiver {
 pub struct Addresses {
     pub rawblock: Option<std::net::SocketAddr>,
     pub hashblock: Option<std::net::SocketAddr>,
+    pub rawtx: Option<std::net::SocketAddr>,
+    pub hashtx: Option<std::net::SocketAddr>,
 }
 
 fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)> {
@@ -241,6 +332,8 @@ fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)>
         let address = match topic {
             Topic::RawBlock => addresses.rawblock,
             Topic::HashBlock => addresses.hashblock,
+            Topic::RawTx => addresses.rawtx,
+            Topic::HashTx => addresses.hashtx,
         };
         let Some(address) = address else {
             continue;
@@ -917,6 +1010,19 @@ pub(crate) mod test_support {
         let (sender, receiver) = super::channel(topics, clock);
         (sender, Published(receiver))
     }
+
+    pub(crate) fn channel_with_topics(
+        topics: &[super::Topic],
+        clock: fn() -> u64,
+    ) -> (super::MessageSender, Published) {
+        assert!(!topics.is_empty());
+        let mut set = super::TopicSet::only(topics[0]);
+        for &topic in &topics[1..] {
+            set = set.with(topic);
+        }
+        let (sender, receiver) = super::channel(set, clock);
+        (sender, Published(receiver))
+    }
 }
 
 #[cfg(test)]
@@ -1284,29 +1390,63 @@ mod tests {
     fn topics_share_an_endpoint_only_at_the_same_nonzero_port() {
         let first: std::net::SocketAddr = "127.0.0.1:28332".parse().unwrap();
         let second: std::net::SocketAddr = "127.0.0.1:28333".parse().unwrap();
-        let raw = super::TopicSet::only(super::Topic::RawBlock);
-        let hash = super::TopicSet::only(super::Topic::HashBlock);
-        let both = raw.with(super::Topic::HashBlock);
-        for (rawblock, hashblock, expected) in [
-            (None, None, vec![]),
-            (Some(first), None, vec![(first, raw)]),
-            (None, Some(first), vec![(first, hash)]),
-            (Some(first), Some(first), vec![(first, both)]),
+        let raw_block = super::TopicSet::only(super::Topic::RawBlock);
+        let hash_block = super::TopicSet::only(super::Topic::HashBlock);
+        let raw_tx = super::TopicSet::only(super::Topic::RawTx);
+        let hash_tx = super::TopicSet::only(super::Topic::HashTx);
+        let both_blocks = raw_block.with(super::Topic::HashBlock);
+        let all_four = both_blocks
+            .with(super::Topic::RawTx)
+            .with(super::Topic::HashTx);
+        for (rawblock, hashblock, rawtx, hashtx, expected) in [
+            (None, None, None, None, vec![]),
+            (Some(first), None, None, None, vec![(first, raw_block)]),
+            (None, Some(first), None, None, vec![(first, hash_block)]),
+            (None, None, Some(first), None, vec![(first, raw_tx)]),
+            (None, None, None, Some(first), vec![(first, hash_tx)]),
+            (
+                Some(first),
+                Some(first),
+                None,
+                None,
+                vec![(first, both_blocks)],
+            ),
+            (
+                Some(first),
+                Some(first),
+                Some(first),
+                Some(first),
+                vec![(first, all_four)],
+            ),
             (
                 Some(first),
                 Some(second),
-                vec![(first, raw), (second, hash)],
+                Some(first),
+                Some(second),
+                vec![
+                    (first, raw_block.with(super::Topic::RawTx)),
+                    (second, hash_block.with(super::Topic::HashTx)),
+                ],
             ),
             (
                 Some(LOCALHOST),
                 Some(LOCALHOST),
-                vec![(LOCALHOST, raw), (LOCALHOST, hash)],
+                Some(LOCALHOST),
+                Some(LOCALHOST),
+                vec![
+                    (LOCALHOST, raw_block),
+                    (LOCALHOST, hash_block),
+                    (LOCALHOST, raw_tx),
+                    (LOCALHOST, hash_tx),
+                ],
             ),
         ] {
             assert_eq!(
                 super::plan_endpoints(super::Addresses {
                     rawblock,
-                    hashblock
+                    hashblock,
+                    rawtx,
+                    hashtx,
                 }),
                 expected
             );
@@ -1316,18 +1456,20 @@ mod tests {
     #[test]
     fn bind_serves_each_topic_with_an_address() {
         run(async {
-            let bind = |rawblock, hashblock| {
+            let bind = |rawblock, hashblock, rawtx, hashtx| {
                 super::bind(
                     super::Addresses {
                         rawblock,
                         hashblock,
+                        rawtx,
+                        hashtx,
                     },
                     || 0,
                 )
             };
-            assert!(bind(None, None).unwrap().is_none());
+            assert!(bind(None, None, None, None).unwrap().is_none());
 
-            let (sender, publisher) = bind(None, Some(LOCALHOST)).unwrap().unwrap();
+            let (sender, publisher) = bind(None, Some(LOCALHOST), None, None).unwrap().unwrap();
             assert_eq!(
                 sender.topics,
                 super::TopicSet::only(super::Topic::HashBlock)
@@ -1337,13 +1479,20 @@ mod tests {
             assert_eq!(addresses[0].0, super::Topic::HashBlock);
             assert_ne!(addresses[0].1.port(), 0);
 
-            let error = bind(Some(addresses[0].1), None).err().unwrap();
+            let error = bind(Some(addresses[0].1), None, None, None).err().unwrap();
             assert!(
                 error.to_string().starts_with(&addresses[0].1.to_string()),
                 "{error}"
             );
 
-            let (sender, publisher) = bind(Some(LOCALHOST), Some(LOCALHOST)).unwrap().unwrap();
+            let (sender, publisher) = bind(
+                Some(LOCALHOST),
+                Some(LOCALHOST),
+                Some(LOCALHOST),
+                Some(LOCALHOST),
+            )
+            .unwrap()
+            .unwrap();
             assert!(super::Topic::ALL.into_iter().eq(sender.topics.iter()));
             assert!(
                 super::Topic::ALL
@@ -1419,6 +1568,8 @@ mod tests {
                 super::Addresses {
                     rawblock: Some(LOCALHOST),
                     hashblock: Some(LOCALHOST),
+                    rawtx: Some(LOCALHOST),
+                    hashtx: Some(LOCALHOST),
                 },
                 || 0,
             )
@@ -1661,5 +1812,71 @@ mod tests {
         session.extend_from_slice(&command(b"\x04PING", b"\0\0context"));
         session.extend_from_slice(&command(b"\x06CANCEL", b"rawblock"));
         super::fuzz::zmq(&session);
+    }
+
+    #[test]
+    fn rawtx_and_hashtx_frame_reverse_txid_sequence_and_count_drops() {
+        run(with_metrics(async |metrics| {
+            let topics = super::TopicSet::only(super::Topic::RawTx).with(super::Topic::HashTx);
+            let endpoint = super::Endpoint::bind(LOCALHOST, topics).unwrap();
+            let address = endpoint.address;
+            let (mut sender, receiver) = super::channel(topics, || 0);
+            let publisher = super::Publisher::new(vec![endpoint], receiver);
+            serve_during(publisher, metrics, async {
+                let mut all = subscribe(address, b"").await;
+                let mut hashtx_only = subscribe(address, b"hashtx").await;
+                assert_eq!(metric(metrics, "subscribers", "rawtx"), 1);
+                assert_eq!(metric(metrics, "subscribers", "hashtx"), 2);
+
+                let mut txid_bytes = [0u8; 32];
+                for (index, byte) in txid_bytes.iter_mut().enumerate() {
+                    *byte = u8::try_from(index).unwrap();
+                }
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+                let mut expected_hashtx = txid_bytes;
+                expected_hashtx.reverse();
+                assert_eq!(super::reversed_hash(txid).as_ref(), &expected_hashtx);
+
+                sender.send(super::Topic::RawTx, body(0xAA, 300));
+                sender.send(super::Topic::HashTx, super::reversed_hash(txid));
+                sender.send(super::Topic::RawTx, body(0xBB, 120));
+
+                assert_eq!(
+                    read_message(&mut all).await,
+                    ("rawtx".to_owned(), vec![0xAA; 300], 0)
+                );
+                assert_eq!(
+                    read_message(&mut all).await,
+                    ("hashtx".to_owned(), expected_hashtx.to_vec(), 0)
+                );
+                assert_eq!(
+                    read_message(&mut all).await,
+                    ("rawtx".to_owned(), vec![0xBB; 120], 1)
+                );
+                assert_eq!(
+                    read_message(&mut hashtx_only).await,
+                    ("hashtx".to_owned(), expected_hashtx.to_vec(), 0)
+                );
+
+                drop(all);
+                while metric(metrics, "subscribers", "rawtx") != 0 {
+                    tokio::task::yield_now().await;
+                }
+
+                let capacity = u32::try_from(super::MESSAGE_CHANNEL_CAPACITY).unwrap();
+                for _ in 0..capacity + 3 {
+                    sender.send(super::Topic::HashTx, body(0xCC, 32));
+                }
+                for sequence in 1..=capacity {
+                    assert_eq!(read_message(&mut hashtx_only).await.2, sequence);
+                }
+                sender.send(super::Topic::HashTx, body(0xCC, 32));
+                assert_eq!(read_message(&mut hashtx_only).await.2, capacity + 4);
+                assert_eq!(metric(metrics, "messages_dropped_total", "hashtx"), 3);
+                assert_eq!(metric(metrics, "messages_dropped_total", "rawtx"), 0);
+                assert_eq!(metric(metrics, "messages_sent_total", "rawtx"), 2);
+            })
+            .await;
+        }));
     }
 }
