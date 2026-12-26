@@ -2981,95 +2981,59 @@ async fn run_connection_handshake(
     ),
     HandshakeError,
 > {
-    tokio::time::timeout(
-        HANDSHAKE_TIMEOUT,
-        exchange_handshake(
-            target,
-            stream,
-            relay,
-            try_v2,
-            proxy,
-            network,
-            v2_fallback,
-            sent,
-            received,
-        ),
-    )
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let address = target.remote_addr();
+        let mut socket = if try_v2 {
+            match v2_handshake_stream(stream, network).await? {
+                V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
+                V2Attempt::FallbackV1 => {
+                    *v2_fallback = true;
+                    let v1_stream = connect_target(target, proxy).await.map_err(|error| {
+                        HandshakeError::Connect {
+                            address: address.clone(),
+                            addresses_count: 1,
+                            error,
+                        }
+                    })?;
+                    PeerSocket::v1(v1_stream, network)
+                }
+            }
+        } else {
+            PeerSocket::v1(stream, network)
+        };
+        let (mut machine, outbound) =
+            crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce(), relay);
+        socket
+            .send_handshake_outbound(&outbound, sent)
+            .await
+            .map_err(HandshakeError::Io)?;
+        loop {
+            let message = socket.receive().await?;
+            received.push((message.msg_type(), message.wire_length()));
+            match machine
+                .receive(&message)
+                .map_err(HandshakeError::NetProcessing)?
+            {
+                crate::net_processing::HandshakeMachineStep::Wait(next) => machine = next,
+                crate::net_processing::HandshakeMachineStep::Reply(next, outbound) => {
+                    socket
+                        .send_handshake_outbound(&outbound, sent)
+                        .await
+                        .map_err(HandshakeError::Io)?;
+                    machine = next;
+                }
+                crate::net_processing::HandshakeMachineStep::Done {
+                    version,
+                    addr_format: _addr_format,
+                    tx_id_kind,
+                } => {
+                    return Ok((socket, version, tx_id_kind));
+                }
+            }
+        }
+    })
     .await
     .map_err(|_| HandshakeError::HandshakeTimeout)?
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "handshake exchange needs dial target, stream, transport and proxy config, network, fallback flag, and traffic logs"
-)]
-async fn exchange_handshake(
-    target: &DialTarget,
-    stream: tokio::net::TcpStream,
-    relay: crate::tx_relay::Relay,
-    try_v2: bool,
-    proxy: ProxyConfig,
-    network: crate::chainparams::Network,
-    v2_fallback: &mut bool,
-    sent: &mut Vec<(crate::protocol::MessageType, usize)>,
-    received: &mut Vec<(crate::protocol::MessageType, usize)>,
-) -> Result<
-    (
-        PeerSocket,
-        crate::protocol::Version,
-        crate::tx_relay::IdKind,
-    ),
-    HandshakeError,
-> {
-    let address = target.remote_addr();
-    let mut socket = if try_v2 {
-        match v2_handshake_stream(stream, network).await? {
-            V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
-            V2Attempt::FallbackV1 => {
-                *v2_fallback = true;
-                let v1_stream = connect_target(target, proxy).await.map_err(|error| {
-                    HandshakeError::Connect {
-                        address: address.clone(),
-                        addresses_count: 1,
-                        error,
-                    }
-                })?;
-                PeerSocket::v1(v1_stream, network)
-            }
-        }
-    } else {
-        PeerSocket::v1(stream, network)
-    };
-    let (mut machine, outbound) =
-        crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce(), relay);
-    socket
-        .send_handshake_outbound(&outbound, sent)
-        .await
-        .map_err(HandshakeError::Io)?;
-    loop {
-        let message = socket.receive().await?;
-        received.push((message.msg_type(), message.wire_length()));
-        match machine
-            .receive(&message)
-            .map_err(HandshakeError::NetProcessing)?
-        {
-            crate::net_processing::HandshakeMachineStep::Wait(next) => machine = next,
-            crate::net_processing::HandshakeMachineStep::Reply(next, outbound) => {
-                socket
-                    .send_handshake_outbound(&outbound, sent)
-                    .await
-                    .map_err(HandshakeError::Io)?;
-                machine = next;
-            }
-            crate::net_processing::HandshakeMachineStep::Done {
-                version,
-                addr_format: _addr_format,
-                tx_id_kind,
-            } => {
-                return Ok((socket, version, tx_id_kind));
-            }
-        }
-    }
 }
 
 enum ConnLoopEvent {
