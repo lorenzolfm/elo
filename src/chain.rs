@@ -657,7 +657,7 @@ struct UncommittedBatch {
     connected_before: usize,
     rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
     logged: Vec<LoggedBlock>,
-    zmq_bodies: Vec<crate::zmq::BlockBody>,
+    zmq_batch: crate::zmq::BlockBatch,
 }
 
 #[derive(Clone, Debug)]
@@ -2720,25 +2720,43 @@ impl ChainInner {
         self.zmq_sender = Some(sender);
     }
 
-    fn zmq_bodies(
-        &mut self,
+    fn zmq_batch(
+        &self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
-    ) -> Vec<crate::zmq::BlockBody> {
-        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
-        let Some(sender) = &mut self.zmq_sender else {
-            return Vec::new();
+    ) -> crate::zmq::BlockBatch {
+        let Some(sender) = &self.zmq_sender else {
+            return crate::zmq::BlockBatch::empty();
         };
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
         let is_initial_download = is_initial_download(
             self.connected_work,
             self.work_min,
             best_block.time,
             sender.clock(),
         );
-        sender.block_bodies(
+        sender.block_batch(
             std::iter::once(first).chain(rest.iter().copied()),
             is_initial_download,
         )
+    }
+
+    pub(crate) fn publish_zmq_transaction(
+        &mut self,
+        transaction: &crate::mempool::UnconfirmedTransaction,
+    ) {
+        assert!(!self.has_uncommitted_batch());
+        let Some(sender) = &mut self.zmq_sender else {
+            return;
+        };
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
+        let is_initial_download = is_initial_download(
+            self.connected_work,
+            self.work_min,
+            best_block.time,
+            sender.clock(),
+        );
+        sender.publish_transaction(transaction, is_initial_download);
     }
 
     pub(crate) fn publish_snapshot(&self) {
@@ -4959,14 +4977,14 @@ impl ChainInner {
     }
 
     fn publish_batch(&mut self, mut batch: Option<UncommittedBatch>) {
-        let zmq_bodies = match &mut batch {
-            Some(batch) => std::mem::take(&mut batch.zmq_bodies),
-            None => Vec::new(),
+        let zmq_batch = match &mut batch {
+            Some(batch) => std::mem::take(&mut batch.zmq_batch),
+            None => crate::zmq::BlockBatch::empty(),
         };
         self.accept_batch(batch);
         self.publish_snapshot();
         if let Some(sender) = &mut self.zmq_sender {
-            sender.send_all(zmq_bodies);
+            sender.send_batch(zmq_batch);
         }
     }
 
@@ -5639,7 +5657,7 @@ impl ChainInner {
             } else {
                 Vec::new()
             },
-            zmq_bodies: self.zmq_bodies(first, &rest[..connected_rest_len]),
+            zmq_batch: self.zmq_batch(first, &rest[..connected_rest_len]),
         };
         if self.utxo.needs_flush() {
             self.utxo_io = UtxoIo::CheckpointReady(Some(batch));
@@ -17603,6 +17621,86 @@ mod tests {
             }
         }
         assert_eq!(published.take(), None);
+    }
+
+    #[test]
+    fn zmq_gets_each_connected_block_transaction_in_order_after_the_initial_download() {
+        use crate::serialize::Encode;
+
+        fn clock_with_block_2_at_the_tip_age_limit() -> u64 {
+            let genesis = crate::chainparams::Network::Regtest.genesis();
+            u64::from(genesis.time) + 2 + super::IBD_TIP_AGE_SECONDS_MAX
+        }
+
+        fn raw_tx(transaction: &crate::transaction::Transaction) -> Vec<u8> {
+            let mut raw = Vec::new();
+            transaction.encode(&mut raw);
+            raw
+        }
+
+        fn reversed(hash: bitcoin_hashes::sha256d::Hash) -> Vec<u8> {
+            let mut bytes = hash.to_byte_array();
+            bytes.reverse();
+            bytes.to_vec()
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_branch(network, 3, 2_000);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+
+        let (sender, mut published) = crate::zmq::test_support::channel_with_topics(
+            &crate::zmq::Topic::ALL,
+            clock_with_block_2_at_the_tip_age_limit,
+        );
+        let mut chain = regtest_with(&headers);
+        chain.inner.borrow_mut().attach_zmq(sender);
+
+        let first = decode_checked(&chain, 1, &blocks[0]);
+        chain.connect_blocks(&first, &[]).unwrap();
+        assert_eq!(published.take(), None);
+
+        let second = decode_checked(&chain, 2, &blocks[1]);
+        let third = decode_checked(&chain, 3, &blocks[2]);
+        chain.connect_blocks(&second, &[&third]).unwrap();
+
+        for (sequence, block) in [&blocks[1], &blocks[2]].into_iter().enumerate() {
+            let sequence = u32::try_from(sequence).unwrap();
+            let mut raw_block = Vec::new();
+            block.encode(&mut raw_block);
+            let coinbase = &block.transactions.as_ref().unwrap().first;
+            for (topic, body) in [
+                (crate::zmq::Topic::RawBlock, raw_block),
+                (crate::zmq::Topic::HashBlock, reversed(block.header.hash())),
+                (crate::zmq::Topic::RawTx, raw_tx(coinbase)),
+                (crate::zmq::Topic::HashTx, reversed(coinbase.txid())),
+            ] {
+                assert_eq!(published.take(), Some((topic, body, sequence)));
+            }
+        }
+        assert_eq!(published.take(), None);
+
+        let (hashtx_sender, mut hashtx_published) = crate::zmq::test_support::channel_with_topics(
+            &[crate::zmq::Topic::HashTx],
+            clock_with_block_2_at_the_tip_age_limit,
+        );
+        let mut chain = regtest_with(&headers);
+        chain.inner.borrow_mut().attach_zmq(hashtx_sender);
+        let first = decode_checked(&chain, 1, &blocks[0]);
+        let second = decode_checked(&chain, 2, &blocks[1]);
+        chain.connect_blocks(&first, &[&second]).unwrap();
+        for (sequence, block) in [&blocks[0], &blocks[1]].into_iter().enumerate() {
+            let sequence = u32::try_from(sequence).unwrap();
+            let coinbase = &block.transactions.as_ref().unwrap().first;
+            assert_eq!(
+                hashtx_published.take(),
+                Some((
+                    crate::zmq::Topic::HashTx,
+                    reversed(coinbase.txid()),
+                    sequence
+                ))
+            );
+        }
+        assert_eq!(hashtx_published.take(), None);
     }
 
     #[test]

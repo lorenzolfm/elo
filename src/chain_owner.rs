@@ -4665,6 +4665,142 @@ mod tests {
     }
 
     #[test]
+    fn zmq_gets_block_transactions_only_after_its_checkpoint_commits() {
+        let mut sim = SimOwner::before_first_compaction();
+        block_on(async {
+            let (sender, mut published) = crate::zmq::test_support::channel_with_topics(
+                &[crate::zmq::Topic::RawTx, crate::zmq::Topic::HashTx],
+                || 0,
+            );
+            sim.handle.attach_zmq(sender).await.unwrap();
+            sim.storage.fail_next(
+                crate::storage::FileId::UtxoGrid,
+                crate::storage::Operation::Sync,
+            );
+            let failed = sim.start_connect(sim.next_height).await;
+            assert!(matches!(
+                failed.await.unwrap(),
+                super::NodeConnectBlocksOutcome::Storage { .. }
+            ));
+            assert_eq!(published.take(), None);
+
+            let paused = sim.storage.pause_next(
+                crate::storage::FileId::BlockSegment(0),
+                crate::storage::Operation::Sync,
+            );
+            let outcome = sim.start_connect(sim.next_height).await;
+            let held = paused.wait();
+            assert_eq!(published.take(), None);
+            drop(held);
+            assert_connected(&outcome.await.unwrap(), sim.next_height);
+
+            let block = &sim.blocks[sim.next_height - 1];
+            let coinbase = &block.transactions.as_ref().unwrap().first;
+            let mut expected_hash = coinbase.txid().to_byte_array();
+            expected_hash.reverse();
+            let (topic, raw_body, sequence) = published.take().unwrap();
+            assert_eq!((topic, sequence), (crate::zmq::Topic::RawTx, 0));
+            assert!(!raw_body.is_empty());
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, expected_hash.to_vec(), 0))
+            );
+            assert_eq!(published.take(), None);
+            sim.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn zmq_publishes_mempool_accept_and_send_transactions_after_initial_download() {
+        use crate::serialize::Encode;
+
+        let ok_transactions: Vec<_> = crate::fixtures::mempool_accept::TRANSACTIONS
+            .iter()
+            .filter(|(_, _, expected)| *expected == "ok")
+            .take(2)
+            .collect();
+        assert_eq!(ok_transactions.len(), 2);
+
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let (ibd_sender, mut ibd_published) = crate::zmq::test_support::channel_with_topics(
+                &[crate::zmq::Topic::RawTx, crate::zmq::Topic::HashTx],
+                || u64::MAX,
+            );
+            chain.handle.attach_zmq(ibd_sender).await.unwrap();
+            let first_tx = crate::fixtures::transaction(ok_transactions[0].1);
+            assert_eq!(
+                chain.handle.accept_transaction(first_tx, 7).await.unwrap(),
+                Ok(())
+            );
+            assert_eq!(ibd_published.take(), None);
+        });
+
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let (sender, mut published) = crate::zmq::test_support::channel_with_topics(
+                &[crate::zmq::Topic::RawTx, crate::zmq::Topic::HashTx],
+                || 0,
+            );
+            chain.handle.attach_zmq(sender).await.unwrap();
+
+            let first_tx = crate::fixtures::transaction(ok_transactions[0].1);
+            let mut first_raw = Vec::new();
+            first_tx.encode(&mut first_raw);
+            let mut first_hash = first_tx.txid().to_byte_array();
+            first_hash.reverse();
+            assert_eq!(
+                chain.handle.accept_transaction(first_tx, 7).await.unwrap(),
+                Ok(())
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, first_raw, 0))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, first_hash.to_vec(), 0))
+            );
+            assert_eq!(published.take(), None);
+
+            let second_tx = crate::fixtures::transaction(ok_transactions[1].1);
+            let mut second_raw = Vec::new();
+            second_tx.encode(&mut second_raw);
+            let mut second_hash = second_tx.txid().to_byte_array();
+            second_hash.reverse();
+            assert_eq!(
+                chain
+                    .handle
+                    .send_transaction(second_tx.clone(), 0, 7)
+                    .await
+                    .unwrap(),
+                Ok(crate::mempool_accept::Sent::Accepted)
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, second_raw, 1))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, second_hash.to_vec(), 1))
+            );
+            assert_eq!(published.take(), None);
+
+            assert_eq!(
+                chain
+                    .handle
+                    .send_transaction(second_tx, 0, 7)
+                    .await
+                    .unwrap(),
+                Ok(crate::mempool_accept::Sent::AlreadyInMempool)
+            );
+            assert_eq!(published.take(), None);
+        });
+    }
+
+    #[test]
     fn indexes_run_during_a_checkpoint_and_rewind_when_it_fails() {
         for fails in [false, true] {
             let mut sim = SimOwner::before_first_compaction();
