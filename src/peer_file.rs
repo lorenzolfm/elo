@@ -91,11 +91,92 @@ pub(crate) fn write_private(
     std::fs::File::open(dir)?.sync_all()
 }
 
+pub(crate) fn read_bounded(
+    path: &std::path::Path,
+    file_bytes_max: usize,
+) -> std::io::Result<Vec<u8>> {
+    let limit = file_bytes_max
+        .checked_add(1)
+        .expect("file_bytes_max + 1 fits in usize");
+    let read_bytes_max = u64::try_from(limit).expect("file_bytes_max + 1 fits in u64");
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, read_bytes_max), &mut bytes)?;
+    assert!(bytes.len() <= limit, "{}", bytes.len());
+    Ok(bytes)
+}
+
+macro_rules! impl_envelope_error_mapper {
+    ($error:ident) => {
+        fn map_envelope_error(error: crate::peer_file::DecodeError) -> $error {
+            match error {
+                crate::peer_file::DecodeError::TooShort => $error::TooShort,
+                crate::peer_file::DecodeError::TooLarge => $error::TooLarge,
+                crate::peer_file::DecodeError::ChecksumMismatch => $error::ChecksumMismatch,
+                crate::peer_file::DecodeError::BadMagic => $error::BadMagic,
+                crate::peer_file::DecodeError::WrongNetwork => $error::WrongNetwork,
+            }
+        }
+    };
+}
+
+macro_rules! impl_addr_error_mapper {
+    ($error:ident) => {
+        fn map_addr_error(error: crate::net::TaggedDecodeError) -> $error {
+            match error {
+                crate::net::TaggedDecodeError::TooShort => $error::TooShort,
+                crate::net::TaggedDecodeError::InvalidKind(kind) => $error::InvalidKind(kind),
+            }
+        }
+    };
+}
+
+pub(crate) use impl_addr_error_mapper;
+pub(crate) use impl_envelope_error_mapper;
+
 #[cfg(test)]
 mod tests {
     const TEST_MAGIC: [u8; super::MAGIC_LEN] = *b"ELOTEST1";
     const LEN_MIN: usize = super::ENVELOPE_HEADER_LEN + super::CHECKSUM_LEN;
     const LEN_MAX: usize = LEN_MIN + 16;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "elo-peer-file-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn read_bounded_handles_missing_exact_oversized_and_directory_paths() {
+        let dir = temp_dir("read-bounded");
+        let missing = dir.join("missing.dat");
+        assert_eq!(
+            super::read_bounded(&missing, 8).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let exact = dir.join("exact.dat");
+        let exact_bytes = b"12345678";
+        std::fs::write(&exact, exact_bytes).unwrap();
+        assert_eq!(super::read_bounded(&exact, 8).unwrap(), exact_bytes);
+
+        let oversized = dir.join("oversized.dat");
+        std::fs::write(&oversized, b"1234567890abcdef").unwrap();
+        assert_eq!(super::read_bounded(&oversized, 8).unwrap(), b"123456789");
+
+        let subdir = dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(super::read_bounded(&subdir, 8).is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn encode_and_decode_round_trip_exact_wire_bytes() {
