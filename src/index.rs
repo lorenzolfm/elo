@@ -138,15 +138,7 @@ pub(crate) enum IndexErrorKind {
     CorruptElectrumMeta {
         height: usize,
     },
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
     CorruptElectrum,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
     ScriptHistoryTooLong {
         candidates_max: usize,
     },
@@ -166,6 +158,10 @@ pub struct IndexError(IndexErrorKind);
 impl IndexError {
     pub const fn is_storage(self) -> bool {
         matches!(self.0, IndexErrorKind::Storage(_))
+    }
+
+    pub(crate) const fn is_script_history_too_long(self) -> bool {
+        matches!(self.0, IndexErrorKind::ScriptHistoryTooLong { .. })
     }
 
     pub(crate) const fn is_corrupt(self) -> bool {

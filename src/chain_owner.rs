@@ -230,8 +230,24 @@ enum ChainCommand {
         count_max: usize,
         reply: tokio::sync::oneshot::Sender<Vec<crate::chain::HeaderInfo>>,
     },
+    HeadersRange {
+        start_height: usize,
+        count: usize,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
+    },
+    HeaderMerkleBranch {
+        target_height: usize,
+        cp_height: usize,
+        reply: tokio::sync::oneshot::Sender<Option<crate::merkle::Branch>>,
+    },
     BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
+        >,
+    },
+    BlockReadPlanByHeight {
+        height: usize,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
         >,
@@ -284,6 +300,13 @@ enum ChainCommand {
         txid: bitcoin_hashes::sha256d::Hash,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::chain::TxIndexLookupPlan, crate::chain::ReadIndexError>,
+        >,
+    },
+    ElectrumLookupPlan {
+        script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::chain::ElectrumLookupPlan>, crate::chain::ReadIndexError>,
         >,
     },
     BlockTxIndexLookupPlan {
@@ -464,7 +487,10 @@ impl ChainCommand {
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
             | ChainCommand::ConnectedHeaders { .. }
+            | ChainCommand::HeadersRange { .. }
+            | ChainCommand::HeaderMerkleBranch { .. }
             | ChainCommand::BlockReadPlan { .. }
+            | ChainCommand::BlockReadPlanByHeight { .. }
             | ChainCommand::FilterHeight { .. }
             | ChainCommand::BlockFilterReadPlan { .. }
             | ChainCommand::ForestVersion { .. }
@@ -474,6 +500,7 @@ impl ChainCommand {
             | ChainCommand::FilterReadPlan { .. }
             | ChainCommand::FilterReadEpoch { .. }
             | ChainCommand::TxIndexLookupPlan { .. }
+            | ChainCommand::ElectrumLookupPlan { .. }
             | ChainCommand::BlockTxIndexLookupPlan { .. }
             | ChainCommand::ResolveTxCandidates { .. }
             | ChainCommand::TxIndexReadEpoch { .. }
@@ -516,7 +543,11 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::FindUnknown { .. }
                 | crate::mempool_desk::MempoolCommand::Serve { .. }
                 | crate::mempool_desk::MempoolCommand::FindUnbroadcast { .. }
-                | crate::mempool_desk::MempoolCommand::Snapshot { .. } => CommandAccess::Anytime,
+                | crate::mempool_desk::MempoolCommand::Snapshot { .. }
+                | crate::mempool_desk::MempoolCommand::ScriptHash { .. }
+                | crate::mempool_desk::MempoolCommand::FeeHistogram { .. } => {
+                    CommandAccess::Anytime
+                }
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
                 | crate::mempool_desk::MempoolCommand::Unspent { .. } => {
                     CommandAccess::CommittedTip
@@ -557,9 +588,12 @@ enum IndexReadAttempt<T, E> {
     Stale,
 }
 
-async fn retry_index_read<T, E: From<crate::index::IndexError>>(
-    attempt: impl AsyncFn() -> Result<IndexReadAttempt<T, E>, ChainCallError>,
-) -> Result<Result<T, E>, ChainCallError> {
+async fn retry_index_read<T, E: From<crate::index::IndexError>, Fut>(
+    mut attempt: impl FnMut() -> Fut,
+) -> Result<Result<T, E>, ChainCallError>
+where
+    Fut: std::future::Future<Output = Result<IndexReadAttempt<T, E>, ChainCallError>>,
+{
     for _ in 0..INDEX_READ_ATTEMPTS_MAX {
         match attempt().await? {
             IndexReadAttempt::Settled(result) => return Ok(result),
@@ -597,6 +631,7 @@ pub struct ChainHandle {
     mempool_load_outcome: crate::mempool_persist::LoadOutcome,
     compaction: tokio::sync::watch::Receiver<CompactionState>,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+    mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
     mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
 }
 
@@ -631,6 +666,7 @@ impl ChainOwner {
         inner.attach_snapshot_sender(snapshot_tx);
         let mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
+        let mempool_deltas = mempool.deltas_sender();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
         let mempool_wipes = crate::mempool_desk::mempool_wipes();
@@ -653,6 +689,7 @@ impl ChainOwner {
             crate::mempool_persist::LoadOutcome::Missing,
             compaction_rx,
             announcements,
+            mempool_deltas,
             mempool_wipes,
             join,
         ))
@@ -669,6 +706,7 @@ impl ChainOwner {
         mempool_load_outcome: crate::mempool_persist::LoadOutcome,
         compaction: tokio::sync::watch::Receiver<CompactionState>,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
+        mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
         mempool_wipes: tokio::sync::broadcast::Sender<crate::mempool_follow::Wipe>,
         join: std::thread::JoinHandle<()>,
     ) -> (Self, ChainHandle) {
@@ -679,6 +717,7 @@ impl ChainOwner {
             mempool_load_outcome,
             compaction,
             announcements,
+            mempool_deltas,
             mempool_wipes,
             peers: Default::default(),
             indexes: Default::default(),
@@ -748,6 +787,7 @@ impl ChainOwner {
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
         let mempool_rx = mempool.watch_stats();
+        let mempool_deltas = mempool.deltas_sender();
         let announcements = crate::mempool_desk::announcements();
         let owner_announcements = announcements.clone();
         let mempool_wipes = crate::mempool_desk::mempool_wipes();
@@ -804,6 +844,7 @@ impl ChainOwner {
                     outcome,
                     compaction_rx,
                     announcements,
+                    mempool_deltas,
                     mempool_wipes,
                     join,
                 ));
@@ -888,6 +929,12 @@ impl ChainHandle {
         self.mempool.clone()
     }
 
+    pub(crate) fn watch_mempool_deltas(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta> {
+        self.mempool_deltas.subscribe()
+    }
+
     pub fn mempool_load_outcome(&self) -> crate::mempool_persist::LoadOutcome {
         self.mempool_load_outcome
     }
@@ -942,6 +989,43 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn headers_range(
+        &self,
+        start_height: usize,
+        count: usize,
+    ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeadersRange {
+            start_height,
+            count,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn header_merkle_branch(
+        &self,
+        target_height: usize,
+        cp_height: usize,
+    ) -> Result<Option<crate::merkle::Branch>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeaderMerkleBranch {
+            target_height,
+            cp_height,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn block_read_plan_by_height(
+        &self,
+        height: usize,
+    ) -> Result<
+        Result<crate::chain::BlockReadPlan, crate::chain::ReadStoredBlockError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::BlockReadPlanByHeight { height, reply })
+            .await
+    }
+
     pub(crate) async fn connected_headers(
         &self,
         first: bitcoin_hashes::sha256d::Hash,
@@ -991,7 +1075,7 @@ impl ChainHandle {
         height: usize,
     ) -> Result<Result<Option<crate::index::StoredFilter>, crate::index::IndexError>, ChainCallError>
     {
-        retry_index_read(async || {
+        retry_index_read(|| async {
             let Some(plan) = self
                 .call(|reply| ChainCommand::BlockFilterReadPlan { height, reply })
                 .await?
@@ -1115,6 +1199,90 @@ impl ChainHandle {
             .await
     }
 
+    async fn electrum_lookup_plan(
+        &self,
+        script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
+    ) -> Result<
+        Result<Option<crate::chain::ElectrumLookupPlan>, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ElectrumLookupPlan {
+            script_hash,
+            candidates_max,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn lookup_script_hash(
+        &self,
+        script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<
+        Result<crate::chain::ConfirmedScriptHashState, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        retry_index_read(|| async {
+            self.attempt_electrum_read(script_hash, candidates_max, read_slot.clone())
+                .await
+        })
+        .await
+    }
+
+    async fn attempt_electrum_read(
+        &self,
+        script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
+        read_slot: impl Clone + Send + 'static,
+    ) -> Result<
+        IndexReadAttempt<crate::chain::ConfirmedScriptHashState, crate::chain::ReadIndexError>,
+        ChainCallError,
+    > {
+        use crate::chain::TxCandidatesResolution;
+        let plan = match self
+            .electrum_lookup_plan(script_hash, candidates_max)
+            .await?
+        {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                return Ok(IndexReadAttempt::Settled(Ok(
+                    crate::chain::ConfirmedScriptHashState::default(),
+                )));
+            }
+            Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+        };
+        let epoch = plan.epoch();
+        let candidates =
+            match spawn_index_read(read_slot.clone(), move || plan.find_candidates()).await {
+                Ok(candidates) => candidates,
+                Err(error) => return self.settle_tx_index_error(error, epoch).await,
+            };
+        if candidates.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                crate::chain::ConfirmedScriptHashState::default(),
+            )));
+        }
+        let resolved = match self.resolve_tx_candidates(epoch, candidates).await? {
+            Ok(TxCandidatesResolution::Ready(resolved)) => resolved,
+            Ok(TxCandidatesResolution::Stale) => return Ok(IndexReadAttempt::Stale),
+            Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
+        };
+        if resolved.is_empty() {
+            return Ok(IndexReadAttempt::Settled(Ok(
+                crate::chain::ConfirmedScriptHashState::default(),
+            )));
+        }
+        let read = spawn_index_read(read_slot, move || {
+            crate::chain::resolve_and_verify_electrum_candidates(script_hash, &resolved)
+        });
+        match read.await {
+            Ok(state) => Ok(IndexReadAttempt::Settled(Ok(state))),
+            Err(error) => self.settle_tx_index_error(error, epoch).await,
+        }
+    }
+
     pub(crate) async fn block_tx_index_lookup_plan(
         &self,
         block_hash: bitcoin_hashes::sha256d::Hash,
@@ -1174,7 +1342,7 @@ impl ChainHandle {
         read_slot: impl Clone + Send + 'static,
         render: impl FnOnce(crate::index::StoredFilter) -> T + Clone + Send + 'static,
     ) -> Result<Result<T, crate::chain::ReadIndexError>, ChainCallError> {
-        retry_index_read(async || {
+        retry_index_read(|| async {
             let plan = match self.filter_read_plan(hash).await? {
                 Ok(plan) => plan,
                 Err(error) => return Ok(IndexReadAttempt::Settled(Err(error))),
@@ -1202,7 +1370,7 @@ impl ChainHandle {
         read_slot: impl Clone + Send + 'static,
         render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Clone + Send + 'static,
     ) -> Result<Result<T, crate::chain::ReadIndexError>, ChainCallError> {
-        retry_index_read(async || {
+        retry_index_read(|| async {
             self.attempt_indexed_transaction_read(txid, read_slot.clone(), render.clone())
                 .await
         })
@@ -1216,7 +1384,7 @@ impl ChainHandle {
         read_slot: impl Clone + Send + 'static,
         render: impl FnOnce(crate::chain::IndexedTransaction) -> T + Clone + Send + 'static,
     ) -> Result<crate::chain::BlockTransactionLookup<T>, ChainCallError> {
-        let lookup = retry_index_read(async || {
+        let lookup = retry_index_read(|| async {
             self.attempt_block_transaction_read(block_hash, txid, read_slot.clone(), render.clone())
                 .await
         })
@@ -1230,7 +1398,7 @@ impl ChainHandle {
         read_slot: impl Clone + Send + 'static,
     ) -> Result<Result<crate::chain::BlockReadPlan, crate::chain::ReadIndexError>, ChainCallError>
     {
-        retry_index_read(async || {
+        retry_index_read(|| async {
             let block_hash = match self
                 .attempt_indexed_transaction_read(txid, read_slot.clone(), |indexed| {
                     indexed.stored.block_hash
@@ -1713,6 +1881,22 @@ impl ChainHandle {
         ChainCallError,
     > {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Snapshot { reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_script_hash(
+        &self,
+        script_hash: crate::mempool::ScriptHash,
+    ) -> Result<Vec<crate::mempool::ScriptHashTx>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::ScriptHash {
+            script_hash,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn mempool_fee_histogram(&self) -> Result<Vec<(u64, usize)>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FeeHistogram { reply })
             .await
     }
 
@@ -2329,8 +2513,25 @@ impl Owner {
             } => {
                 let _ = reply.send(inner.connected_headers(first, count_max));
             }
+            ChainCommand::HeadersRange {
+                start_height,
+                count,
+                reply,
+            } => {
+                let _ = reply.send(inner.headers_range(start_height, count));
+            }
+            ChainCommand::HeaderMerkleBranch {
+                target_height,
+                cp_height,
+                reply,
+            } => {
+                let _ = reply.send(inner.header_merkle_branch(target_height, cp_height));
+            }
             ChainCommand::BlockReadPlan { hash, reply } => {
                 let _ = reply.send(inner.block_read_plan(hash));
+            }
+            ChainCommand::BlockReadPlanByHeight { height, reply } => {
+                let _ = reply.send(inner.block_read_plan_by_height(height));
             }
             ChainCommand::Flush { reply } => {
                 inner.request_checkpoint();
@@ -2378,6 +2579,13 @@ impl Owner {
             }
             ChainCommand::TxIndexLookupPlan { txid, reply } => {
                 let _ = reply.send(inner.tx_index_lookup_plan(txid));
+            }
+            ChainCommand::ElectrumLookupPlan {
+                script_hash,
+                candidates_max,
+                reply,
+            } => {
+                let _ = reply.send(inner.electrum_lookup_plan(script_hash, candidates_max));
             }
             ChainCommand::BlockTxIndexLookupPlan {
                 block_hash,
@@ -3117,7 +3325,7 @@ mod tests {
             let result = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(super::retry_index_read(async || {
+                .block_on(super::retry_index_read(|| async {
                     Ok(remaining.borrow_mut().pop_front().unwrap())
                 }))
                 .unwrap();

@@ -7896,3 +7896,235 @@ fn zmq_publishes_transactions_on_mempool_accept_and_block_connect() {
     elo.signal("SIGTERM");
     assert_eq!(elo.exit_code(), Some(0));
 }
+
+#[test]
+fn electrum_server_matches_bitcoind_and_electrs_on_regtest() {
+    use std::io::{BufRead, Write};
+
+    fn electrum_rpc(
+        reader: &mut std::io::BufReader<std::net::TcpStream>,
+        writer: &mut std::net::TcpStream,
+        request: &str,
+    ) -> String {
+        writeln!(writer, "{request}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF for {request}");
+        line.trim_end().to_owned()
+    }
+
+    fn reversed_script_hash(script: &[u8]) -> String {
+        let hash = bitcoin_hashes::sha256::Hash::hash(script);
+        let mut out = String::with_capacity(64);
+        for byte in hash.to_byte_array().iter().rev() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    let bitcoind = Bitcoind::start();
+    let mined = bitcoind.cli(&["generatetodescriptor", "105", WITNESS_OP_TRUE]);
+    let hashes: Vec<String> = mined
+        .split('"')
+        .filter(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(hashes.len(), 105);
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("elo-electrum-l3-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&datadir.0).unwrap();
+    let mut elo = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(&datadir.0)
+            .args([
+                "--txindex",
+                "--electrumindex",
+                "--electrum",
+                "127.0.0.1:0",
+                "--peer",
+            ])
+            .arg(bitcoind.peer.to_string())
+            .arg("regtest")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = lines(elo.0.stdout.take().unwrap());
+
+    let mut electrum_addr: Option<String> = None;
+    let mut index_synced = false;
+    let deadline = std::time::Instant::now() + READY_TIMEOUT;
+    while electrum_addr.is_none() || !index_synced {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for elo electrum server and index"
+        );
+        let line = stdout.recv_timeout(remaining).unwrap();
+        if let Some(rest) = line.strip_prefix("level=info event=electrum address=") {
+            electrum_addr = Some(rest.split_whitespace().next().unwrap().to_owned());
+        }
+        if line.contains("event=index ")
+            && line.contains("name=electrum ")
+            && line.contains("height=105")
+        {
+            index_synced = true;
+        }
+    }
+
+    let witness_op_true_script: [u8; 34] = [
+        0x00, 0x20, 0x4a, 0xe8, 0x15, 0x72, 0xf0, 0x6e, 0x1b, 0x88, 0xfd, 0x5c, 0xed, 0x7a, 0x1a,
+        0x00, 0x09, 0x45, 0x43, 0x2e, 0x83, 0xe1, 0x55, 0x1e, 0x6f, 0x72, 0x1e, 0xe9, 0xc0, 0x0b,
+        0x8c, 0xc3, 0x32, 0x60,
+    ];
+    let scripthash = reversed_script_hash(&witness_op_true_script);
+
+    let elo_stream = std::net::TcpStream::connect(electrum_addr.as_deref().unwrap()).unwrap();
+    elo_stream.set_read_timeout(Some(READY_TIMEOUT)).unwrap();
+    let mut elo_writer = elo_stream.try_clone().unwrap();
+    let mut elo_reader = std::io::BufReader::new(elo_stream);
+
+    let elo_balance = electrum_rpc(
+        &mut elo_reader,
+        &mut elo_writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.scripthash.get_balance","params":["{scripthash}"]}}"#
+        ),
+    );
+    let elo_history = electrum_rpc(
+        &mut elo_reader,
+        &mut elo_writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.scripthash.get_history","params":["{scripthash}"]}}"#
+        ),
+    );
+    let elo_utxos = electrum_rpc(
+        &mut elo_reader,
+        &mut elo_writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.scripthash.listunspent","params":["{scripthash}"]}}"#
+        ),
+    );
+    let elo_header = electrum_rpc(
+        &mut elo_reader,
+        &mut elo_writer,
+        r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.header","params":[1,105]}"#,
+    );
+    let elo_sub = electrum_rpc(
+        &mut elo_reader,
+        &mut elo_writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"blockchain.scripthash.subscribe","params":["{scripthash}"]}}"#
+        ),
+    );
+
+    let expected_confirmed = 105i64 * 5_000_000_000;
+    assert!(
+        elo_balance.contains(&format!(
+            "\"confirmed\":{expected_confirmed},\"unconfirmed\":0"
+        )),
+        "{elo_balance}"
+    );
+    assert_eq!(elo_history.matches("\"tx_hash\":").count(), 105);
+    assert_eq!(elo_utxos.matches("\"tx_pos\":0").count(), 105);
+    assert!(elo_header.contains("\"branch\":[\""), "{elo_header}");
+    assert!(!elo_sub.contains("\"result\":null"), "{elo_sub}");
+
+    if let Some(electrs_bin) = std::env::var_os("ELECTRS") {
+        let electrs_db = TempDir(
+            std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("elo-electrs-db-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&electrs_db.0).unwrap();
+        let electrs_port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let electrs_addr = format!("127.0.0.1:{electrs_port}");
+        let bitcoind_rpc = format!("127.0.0.1:{}", bitcoind.rpc_port);
+        let _electrs = Process(
+            std::process::Command::new(electrs_bin)
+                .args(["--network", "regtest", "--db-dir"])
+                .arg(&electrs_db.0)
+                .arg("--daemon-dir")
+                .arg(&bitcoind.datadir.0)
+                .args([
+                    "--daemon-rpc-addr",
+                    &bitcoind_rpc,
+                    "--daemon-p2p-addr",
+                    &bitcoind.peer.to_string(),
+                    "--electrum-rpc-addr",
+                    &electrs_addr,
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let connect_deadline = std::time::Instant::now() + READY_TIMEOUT;
+        let electrs_stream = loop {
+            match std::net::TcpStream::connect(&electrs_addr) {
+                Ok(stream) => break stream,
+                Err(_) if std::time::Instant::now() < connect_deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(error) => panic!("timed out connecting to electrs: {error}"),
+            }
+        };
+        electrs_stream
+            .set_read_timeout(Some(READY_TIMEOUT))
+            .unwrap();
+        let mut electrs_writer = electrs_stream.try_clone().unwrap();
+        let mut electrs_reader = std::io::BufReader::new(electrs_stream);
+
+        let electrs_balance = electrum_rpc(
+            &mut electrs_reader,
+            &mut electrs_writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.scripthash.get_balance","params":["{scripthash}"]}}"#
+            ),
+        );
+        let electrs_history = electrum_rpc(
+            &mut electrs_reader,
+            &mut electrs_writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.scripthash.get_history","params":["{scripthash}"]}}"#
+            ),
+        );
+        let electrs_utxos = electrum_rpc(
+            &mut electrs_reader,
+            &mut electrs_writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.scripthash.listunspent","params":["{scripthash}"]}}"#
+            ),
+        );
+        let electrs_header = electrum_rpc(
+            &mut electrs_reader,
+            &mut electrs_writer,
+            r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.block.header","params":[1,105]}"#,
+        );
+        let electrs_sub = electrum_rpc(
+            &mut electrs_reader,
+            &mut electrs_writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"blockchain.scripthash.subscribe","params":["{scripthash}"]}}"#
+            ),
+        );
+
+        assert_eq!(elo_balance, electrs_balance);
+        assert_eq!(elo_history, electrs_history);
+        assert_eq!(elo_utxos, electrs_utxos);
+        assert_eq!(elo_header, electrs_header);
+        assert_eq!(elo_sub, electrs_sub);
+    }
+
+    elo.signal("SIGTERM");
+    assert_eq!(elo.exit_code(), Some(0));
+}

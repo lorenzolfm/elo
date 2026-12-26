@@ -20,6 +20,7 @@ pub mod chainparams;
 mod cluster_linearize;
 mod coin_compression;
 pub mod config;
+pub mod electrum;
 mod fee_estimator;
 mod grid;
 mod headerssync;
@@ -95,6 +96,7 @@ pub mod fuzz {
     pub use crate::blockfilter::fuzz::blockfilter;
     pub use crate::cluster_linearize::fuzz::cluster_linearize;
     pub use crate::config::fuzz::config_toml;
+    pub use crate::electrum::fuzz::electrum;
     pub use crate::grid::fuzz::grid;
     pub use crate::mempool::fuzz::mempool;
     pub use crate::mempool_accept::fuzz::mempool_accept;

@@ -880,3 +880,427 @@ fn getzmqnotifications_reports_active_and_disabled_publishers() {
     );
     assert!(enabled.contains(&expected), "{enabled}");
 }
+
+fn electrum_script_hash(script_hex: &str) -> String {
+    let mut bytes = Vec::with_capacity(script_hex.len() / 2);
+    for index in (0..script_hex.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&script_hex[index..index + 2], 16).unwrap());
+    }
+    let hash = bitcoin_hashes::sha256::Hash::hash(&bytes);
+    let mut out = String::with_capacity(64);
+    for byte in hash.to_byte_array().iter().rev() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn spend_witness_true_to_script(txid: &str, value: u64, script_hex: &str) -> String {
+    let value = reversed(&format!("{value:016x}"));
+    format!(
+        "02000000000101{}0000000000ffffffff01{value}{:02x}{script_hex}01015100000000",
+        reversed(txid),
+        script_hex.len() / 2
+    )
+}
+
+fn electrum_call(
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    writer: &mut std::net::TcpStream,
+    request: &str,
+) -> String {
+    writeln!(writer, "{request}").unwrap();
+    writer.flush().unwrap();
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0, "unexpected EOF waiting for response to {request}");
+    line.trim_end().to_owned()
+}
+
+fn electrum_read_line(reader: &mut std::io::BufReader<std::net::TcpStream>) -> String {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).unwrap();
+    assert!(n > 0, "unexpected EOF waiting for notification");
+    line.trim_end().to_owned()
+}
+
+#[test]
+fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notifications() {
+    let missing_index = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args(["--electrum", "127.0.0.1:0", "regtest"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_index.status.code(), Some(2));
+
+    let datadir = TempDir::new("electrum-e2e");
+    let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir.0)
+        .args([
+            "--txindex",
+            "--electrumindex",
+            "--rpc",
+            "127.0.0.1:0",
+            "--electrum",
+            "127.0.0.1:0",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = std::io::BufReader::new(process.stdout.take().unwrap());
+    let (rpc_tx, rpc_rx) = std::sync::mpsc::channel();
+    let (electrum_tx, electrum_rx) = std::sync::mpsc::channel();
+    let (log_tx, log) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in stdout.lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+                let _ = rpc_tx.send(String::from(rest.split(' ').next().unwrap()));
+            }
+            if let Some(rest) = line.strip_prefix("level=info event=electrum address=") {
+                let _ = electrum_tx.send(String::from(rest.split(' ').next().unwrap()));
+            }
+            lines.push(line);
+        }
+        let _ = log_tx.send(lines);
+    });
+    let elo = Elo {
+        process,
+        address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+        cookie: datadir.0.join("regtest").join(".cookie"),
+        log,
+    };
+    let electrum_addr: std::net::SocketAddr =
+        electrum_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap();
+
+    let first_block = elo.generate(1, WITNESS_TRUE).remove(0);
+    elo.generate(100, ADDRESSES[0].0);
+    let coinbase_txid = elo.transaction_id(&first_block, 0);
+
+    let witness_true_script =
+        "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let witness_true_sh = electrum_script_hash(witness_true_script);
+    let dest_sh = electrum_script_hash(ADDRESSES[1].1);
+
+    let stream = std::net::TcpStream::connect(electrum_addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+
+    let version = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":1,"method":"server.version","params":["test-client","1.4"]}"#,
+    );
+    assert!(version.contains("\"1.4\"]"), "{version}");
+
+    let banner = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":2,"method":"server.banner","params":[]}"#,
+    );
+    assert!(text(&banner, "result").contains("elo"), "{banner}");
+
+    let features = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":3,"method":"server.features","params":[]}"#,
+    );
+    assert!(
+        features.contains("\"hash_function\":\"sha256\""),
+        "{features}"
+    );
+
+    let peers = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":4,"method":"server.peers.subscribe","params":[]}"#,
+    );
+    assert!(peers.contains("\"result\":[]"), "{peers}");
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let bal = electrum_call(
+            &mut reader,
+            &mut writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":5,"method":"blockchain.scripthash.get_balance","params":["{witness_true_sh}"]}}"#
+            ),
+        );
+        if bal.contains("\"confirmed\":5000000000,\"unconfirmed\":0") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for electrumindex to index height 1: {bal}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    let history = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":6,"method":"blockchain.scripthash.get_history","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    assert!(
+        history.contains(&format!(r#"{{"tx_hash":"{coinbase_txid}","height":1}}"#)),
+        "{history}"
+    );
+
+    let unspent = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"blockchain.scripthash.listunspent","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    assert!(
+        unspent.contains(&format!(
+            r#"{{"tx_hash":"{coinbase_txid}","tx_pos":0,"height":1,"value":5000000000}}"#
+        )),
+        "{unspent}"
+    );
+
+    let header_proof = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":8,"method":"blockchain.block.header","params":[1,10]}"#,
+    );
+    assert_eq!(text(&header_proof, "header").len(), 160);
+    assert_eq!(text(&header_proof, "root").len(), 64);
+    assert!(header_proof.contains("\"branch\":[\""), "{header_proof}");
+
+    let headers_proof = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":9,"method":"blockchain.block.headers","params":[0,5,10]}"#,
+    );
+    assert!(headers_proof.contains("\"count\":5"), "{headers_proof}");
+    assert_eq!(text(&headers_proof, "hex").len(), 5 * 160);
+    assert_eq!(text(&headers_proof, "root").len(), 64);
+
+    let merkle = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":10,"method":"blockchain.transaction.get_merkle","params":["{coinbase_txid}",1]}}"#
+        ),
+    );
+    assert!(
+        merkle.contains("\"block_height\":1") && merkle.contains("\"pos\":0"),
+        "{merkle}"
+    );
+
+    let id_pos = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":11,"method":"blockchain.transaction.id_from_pos","params":[1,0,true]}"#,
+    );
+    assert_eq!(text(&id_pos, "tx_hash"), coinbase_txid);
+
+    let raw_tx = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":12,"method":"blockchain.transaction.get","params":["{coinbase_txid}",false]}}"#
+        ),
+    );
+    assert!(!text(&raw_tx, "result").is_empty());
+
+    let verbose_tx = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":13,"method":"blockchain.transaction.get","params":["{coinbase_txid}",true]}}"#
+        ),
+    );
+    assert_eq!(text(&verbose_tx, "txid"), coinbase_txid);
+
+    let sub_hdr = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":14,"method":"blockchain.headers.subscribe","params":[]}"#,
+    );
+    assert!(sub_hdr.contains("\"height\":101"), "{sub_hdr}");
+
+    let sub_wt = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":15,"method":"blockchain.scripthash.subscribe","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    let wt_status_before = text(&sub_wt, "result").to_owned();
+    assert_eq!(wt_status_before.len(), 64);
+
+    let sub_dest = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":16,"method":"blockchain.scripthash.subscribe","params":["{dest_sh}"]}}"#
+        ),
+    );
+    assert!(sub_dest.contains("\"result\":null"), "{sub_dest}");
+
+    let parent_hex =
+        spend_witness_true_to_script(&coinbase_txid, 4_999_990_000, witness_true_script);
+    let bcast_parent = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":17,"method":"blockchain.transaction.broadcast","params":["{parent_hex}"]}}"#
+        ),
+    );
+    let parent_txid = text(&bcast_parent, "result").to_owned();
+    assert_eq!(parent_txid.len(), 64);
+
+    let notif1 = electrum_read_line(&mut reader);
+    assert!(
+        notif1.contains("\"method\":\"blockchain.scripthash.subscribe\"")
+            && notif1.contains(&witness_true_sh)
+            && !notif1.contains(&wt_status_before),
+        "{notif1}"
+    );
+
+    let child_hex = spend_witness_true_to_script(&parent_txid, 4_999_980_000, ADDRESSES[1].1);
+    let bcast_child = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":18,"method":"blockchain.transaction.broadcast","params":["{child_hex}"]}}"#
+        ),
+    );
+    let child_txid = text(&bcast_child, "result").to_owned();
+    assert_eq!(child_txid.len(), 64);
+
+    let mut saw_wt = false;
+    let mut saw_dest = false;
+    for _ in 0..2 {
+        let notif = electrum_read_line(&mut reader);
+        assert!(
+            notif.contains("\"method\":\"blockchain.scripthash.subscribe\""),
+            "{notif}"
+        );
+        if notif.contains(&witness_true_sh) {
+            saw_wt = true;
+        }
+        if notif.contains(&dest_sh) {
+            saw_dest = true;
+        }
+    }
+    assert!(saw_wt && saw_dest);
+
+    let wt_bal_mempool = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":19,"method":"blockchain.scripthash.get_balance","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    assert!(
+        wt_bal_mempool.contains("\"confirmed\":5000000000,\"unconfirmed\":-5000000000"),
+        "{wt_bal_mempool}"
+    );
+
+    let dest_mempool = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":20,"method":"blockchain.scripthash.get_mempool","params":["{dest_sh}"]}}"#
+        ),
+    );
+    assert!(
+        dest_mempool.contains(&format!(
+            r#"{{"tx_hash":"{child_txid}","height":-1,"fee":10000}}"#
+        )),
+        "{dest_mempool}"
+    );
+
+    let hist = electrum_call(
+        &mut reader,
+        &mut writer,
+        r#"{"jsonrpc":"2.0","id":21,"method":"mempool.get_fee_histogram","params":[]}"#,
+    );
+    assert!(!hist.contains("\"result\":[]"), "{hist}");
+
+    let mempool_raw = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":22,"method":"blockchain.transaction.get","params":["{child_txid}",false]}}"#
+        ),
+    );
+    assert_eq!(text(&mempool_raw, "result"), child_hex);
+
+    let unsub1 = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":23,"method":"blockchain.scripthash.unsubscribe","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    assert!(unsub1.contains("\"result\":true"), "{unsub1}");
+    let unsub2 = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":24,"method":"blockchain.scripthash.unsubscribe","params":["{witness_true_sh}"]}}"#
+        ),
+    );
+    assert!(unsub2.contains("\"result\":false"), "{unsub2}");
+
+    let _ = elo.result(
+        "generateblock",
+        &format!(r#"["{}",["{parent_hex}","{child_hex}"]]"#, ADDRESSES[0].0),
+    );
+    let mut saw_header_102 = false;
+    let notif_deadline = std::time::Instant::now() + TIMEOUT;
+    while !saw_header_102 {
+        assert!(std::time::Instant::now() < notif_deadline);
+        let msg = electrum_read_line(&mut reader);
+        if msg.contains("\"method\":\"blockchain.headers.subscribe\"")
+            && msg.contains("\"height\":102")
+        {
+            saw_header_102 = true;
+        }
+    }
+
+    let confirm_deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let dest_bal = electrum_call(
+            &mut reader,
+            &mut writer,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":25,"method":"blockchain.scripthash.get_balance","params":["{dest_sh}"]}}"#
+            ),
+        );
+        if dest_bal.contains("\"confirmed\":4999980000,\"unconfirmed\":0") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < confirm_deadline,
+            "timed out waiting for dest_sh confirmation: {dest_bal}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    elo.generate(1, ADDRESSES[2].0);
+    let mut saw_header_103 = false;
+    let tip_deadline = std::time::Instant::now() + TIMEOUT;
+    while !saw_header_103 {
+        assert!(std::time::Instant::now() < tip_deadline);
+        let msg = electrum_read_line(&mut reader);
+        if msg.contains("\"method\":\"blockchain.headers.subscribe\"")
+            && msg.contains("\"height\":103")
+        {
+            saw_header_103 = true;
+        }
+    }
+
+    drop(reader);
+    drop(writer);
+    elo.stop();
+}

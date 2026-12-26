@@ -189,6 +189,9 @@ pub enum Event<'a> {
         topic: crate::zmq::Topic,
         address: std::net::SocketAddr,
     },
+    Electrum {
+        address: std::net::SocketAddr,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -283,6 +286,7 @@ impl Event<'_> {
             Event::RpcFailure { .. } => "rpc_failure",
             Event::RpcDenied { .. } => "rpc_denied",
             Event::Zmq { .. } => "zmq",
+            Event::Electrum { .. } => "electrum",
             Event::Index { .. } => "index",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -310,6 +314,7 @@ impl Event<'_> {
             | Event::Metrics { .. }
             | Event::Rpc { .. }
             | Event::Zmq { .. }
+            | Event::Electrum { .. }
             | Event::Index { .. }
             | Event::Migrate(_)
             | Event::Stopping { .. } => Level::Info,
@@ -537,6 +542,7 @@ impl Event<'_> {
                 line.field("topic", topic.name());
                 line.field("address", address);
             }
+            Event::Electrum { address } => line.field("address", address),
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -1095,6 +1101,10 @@ mod tests {
             (
                 super::Event::Metrics { address: PEER },
                 "level=info event=metrics address=127.0.0.1:18444",
+            ),
+            (
+                super::Event::Electrum { address: PEER },
+                "level=info event=electrum address=127.0.0.1:18444",
             ),
             (
                 super::Event::Rpc {

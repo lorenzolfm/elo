@@ -233,6 +233,7 @@ pub struct Section {
     pub rpc_whitelist: Option<Spanned<Vec<crate::rpc::RpcWhitelistEntry>>>,
     pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
+    pub electrum: Option<Spanned<std::net::SocketAddr>>,
     pub zmqpubrawblock: Option<Spanned<std::net::SocketAddr>>,
     pub zmqpubhashblock: Option<Spanned<std::net::SocketAddr>>,
     pub zmqpubrawtx: Option<Spanned<std::net::SocketAddr>>,
@@ -352,6 +353,7 @@ pub enum ConfigErrorKind {
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
     IncompatibleWithPrune(&'static str),
+    RequiresElectrumindex(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
     InvalidRpcAuth,
@@ -487,6 +489,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigErrorKind::IncompatibleWithPrune(key) => {
                 write!(f, "'{key}' cannot be used with 'prune'")
+            }
+            ConfigErrorKind::RequiresElectrumindex(key) => {
+                write!(f, "'{key}' requires 'electrumindex'")
             }
             ConfigErrorKind::RpcRequiresCredentials => {
                 write!(f, "'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'")
@@ -912,6 +917,7 @@ impl Config {
                 .rpc_whitelist_default
                 .or(self.global.rpc_whitelist_default),
             rest: specific.rest.or(self.global.rest),
+            electrum: specific.electrum.or(self.global.electrum),
             zmqpubrawblock: specific.zmqpubrawblock.or(self.global.zmqpubrawblock),
             zmqpubhashblock: specific.zmqpubhashblock.or(self.global.zmqpubhashblock),
             zmqpubrawtx: specific.zmqpubrawtx.or(self.global.zmqpubrawtx),
@@ -1491,6 +1497,10 @@ fn apply_key(
             let flag = expect_bool("rest", value)?;
             set_once(&mut section.rest, "rest", flag, line)
         }
+        "electrum" => {
+            let address = expect_address("electrum", value)?;
+            set_once(&mut section.electrum, "electrum", address, line)
+        }
         "zmqpubrawblock" => {
             let address = expect_address("zmqpubrawblock", value)?;
             set_once(&mut section.zmqpubrawblock, "zmqpubrawblock", address, line)
@@ -1630,6 +1640,7 @@ pub(crate) mod fuzz {
             rpc_whitelist,
             rpc_whitelist_default,
             rest,
+            electrum,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -1674,6 +1685,9 @@ pub(crate) mod fuzz {
         }
         if let Some(rpc) = rpc {
             assert!(rpc.line.get() <= line_count);
+        }
+        if let Some(electrum) = electrum {
+            assert!(electrum.line.get() <= line_count);
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
             assert!(zmqpubrawblock.line.get() <= line_count);
@@ -1812,6 +1826,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.rest.map(|entry| entry.value),
             right.rest.map(|entry| entry.value)
+        );
+        assert_eq!(
+            left.electrum.as_ref().map(|entry| &entry.value),
+            right.electrum.as_ref().map(|entry| &entry.value)
         );
         assert_eq!(
             left.v1.map(|entry| entry.value),
@@ -1981,6 +1999,7 @@ pub(crate) mod fuzz {
             rpc_whitelist,
             rpc_whitelist_default,
             rest,
+            electrum,
             zmqpubrawblock,
             zmqpubhashblock,
             zmqpubrawtx,
@@ -2039,6 +2058,11 @@ pub(crate) mod fuzz {
         if let Some(metrics) = metrics {
             out.push_str("metrics = ");
             push_escaped_string(out, &metrics.value.to_string());
+            out.push('\n');
+        }
+        if let Some(electrum) = electrum {
+            out.push_str("electrum = ");
+            push_escaped_string(out, &electrum.value.to_string());
             out.push('\n');
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
@@ -3834,6 +3858,27 @@ no-onion = true
         assert_eq!(
             regtest_merged.electrumindex.map(|value| value.value),
             Some(false)
+        );
+    }
+
+    #[test]
+    fn electrum_key_parses_and_overrides_per_network() {
+        let parsed =
+            parse("electrum = 50001\n\n[regtest]\nelectrum = 'localhost:60401'\n").unwrap();
+        let main = parsed.for_network(Network::Mainnet);
+        assert_eq!(
+            main.electrum.map(|s| s.value),
+            Some("127.0.0.1:50001".parse().unwrap())
+        );
+        let regtest = parsed.for_network(Network::Regtest);
+        assert_eq!(
+            regtest.electrum.map(|s| s.value),
+            Some("127.0.0.1:60401".parse().unwrap())
+        );
+        let dup = parse("electrum = 50001\nelectrum = 50002\n").unwrap_err();
+        assert_eq!(
+            (dup.line, dup.kind),
+            (Some(2), ConfigErrorKind::DuplicateKey("electrum"))
         );
     }
 

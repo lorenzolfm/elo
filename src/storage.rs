@@ -1336,10 +1336,6 @@ pub(crate) trait IndexRead: std::fmt::Debug + Send + Sync {
 
     fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader>;
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
     fn electrum_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader>;
 }
 
@@ -1682,10 +1678,6 @@ impl BlockRead for PosixBlockSectorReader {
 struct PosixIndexSectorReader {
     dir: std::path::PathBuf,
     txid_grid: std::sync::Arc<PosixGridReader>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
     electrum_grid: std::sync::Arc<PosixGridReader>,
 }
 
@@ -7727,10 +7719,6 @@ mod tx_index_buffer {
             assert!(self.is_empty());
         }
 
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "used by Electrum server (#402)")
-        )]
         pub(super) fn find_prefix(
             &self,
             prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
@@ -13474,10 +13462,6 @@ impl HeaderStore {
         self.read_tx_index_meta(TxIndexMetaFile::Electrum, height)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
     pub(crate) fn electrum_lookup_plan(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
@@ -13522,10 +13506,7 @@ impl HeaderStore {
         }))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by Electrum server (#402)")
-    )]
+    #[cfg(test)]
     pub(crate) fn find_electrum_candidates(
         &self,
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],

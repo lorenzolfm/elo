@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -146,8 +146,8 @@ smaller. To make them all smaller, sync again into an empty datadir. An older el
 refuses a datadir of a newer format, so make a copy first if you may have to go
 back.
 
-For `--metrics`, `--rpc`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`, and
-`--zmqpubhashtx`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
+For `--metrics`, `--rpc`, `--electrum`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`,
+and `--zmqpubhashtx`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
 With `--rpc [<ip>:]<port>`, elo serves JSON-RPC and requires `--datadir`,
 `--rpc-cookie <path>` or `--rpc-auth`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
@@ -169,6 +169,8 @@ while `--rpc-whitelist-default` restores the default of allowing all methods (ov
 configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
+`--electrum [<ip>:]<port>` serves the Electrum 1.4 JSON-RPC protocol over plain TCP and requires
+`--electrumindex`. Terminate TLS in front of it with a reverse proxy when remote access is needed.
 `--zmqpubrawblock [<ip>:]<port>`, `--zmqpubhashblock [<ip>:]<port>`,
 `--zmqpubrawtx [<ip>:]<port>`, and `--zmqpubhashtx [<ip>:]<port>` publish connected
 blocks and accepted or confirmed transactions over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
@@ -307,11 +309,11 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 33 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 34 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`,
-`zmqpubhashtx`, `v1`,
+`rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`,
+`zmqpubrawtx`, `zmqpubhashtx`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -324,7 +326,7 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
-for `metrics`, `rpc`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, and `zmqpubhashtx`. Set `no-asmap = false`
+for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, and `zmqpubhashtx`. Set `no-asmap = false`
 in a section to restore the embedded ASMap (the TOML equivalent of `--embedded-asmap`)
 when a global setting specifies `asmap` or `no-asmap = true`.
 
@@ -449,6 +451,7 @@ level=info event=stop signal=SIGTERM
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `rpc_denied` | `warn` | `reason` `peer` `user` `method` `suppressed`: an RPC or REST request was denied by access control (`reason` is `allowip`, `allowip_dropped`, `whitelist` or `whitelist_default`; `peer` is emitted for IP rejections, `user` and `method` for whitelist rejections, and `suppressed` when lines were coalesced under the rate limit of at most 8 lines each 5 s) |
 | `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) there |
+| `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |

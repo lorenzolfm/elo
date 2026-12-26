@@ -4229,6 +4229,20 @@ pub(crate) fn transaction_head_fields(
     ]
 }
 
+pub(crate) fn verbose_transaction_json(
+    hashed: &crate::transaction::HashedTransaction,
+    raw_tx: &[u8],
+    block_info: Option<(bitcoin_hashes::sha256d::Hash, u32, std::num::NonZeroU64)>,
+) -> crate::json::Value {
+    let location = block_info.map(|(hash, time, confirmations)| TransactionLocation {
+        source: TransactionSource::Indexed,
+        hash,
+        time,
+        confirmations,
+    });
+    transaction_json(hashed, raw_tx, location)
+}
+
 fn transaction_json(
     hashed: &crate::transaction::HashedTransaction,
     raw_tx: &[u8],
