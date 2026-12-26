@@ -30,10 +30,13 @@ const ORPHAN_LATENCY_INPUTS_DIVISOR: usize = 10;
 
 const PACKAGE_ACCEPT_QUEUE_MAX: usize = 64;
 
+const PACKAGE_1P1C_ATTEMPTS_MAX: usize = 8;
+
 const _: () = assert!(INV_COUNT_TARGET <= crate::p2p_bounds::TX_ANNOUNCE_COUNT_MAX);
 const _: () = assert!(LAG_UNBROADCAST_COOLDOWN.as_secs() < UNBROADCAST_INTERVAL.as_secs());
 const _: () = assert!(ORPHAN_LATENCY_INPUTS_DIVISOR >= 1);
 const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX >= 1);
+const _: () = assert!(PACKAGE_1P1C_ATTEMPTS_MAX >= 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Relay {
@@ -111,6 +114,7 @@ pub(crate) enum Job {
     AcceptPackage {
         parent: Box<Received>,
         child: Box<Received>,
+        attempts_remaining: usize,
     },
     Serve {
         peer: PeerId,
@@ -140,12 +144,17 @@ impl Job {
                 let result = chain.accept_transaction(transaction, clock).await?;
                 JobDone::Accepted(received, result)
             }
-            Job::AcceptPackage { parent, child } => {
+            Job::AcceptPackage {
+                parent,
+                child,
+                attempts_remaining,
+            } => {
                 let transactions = vec![parent.transaction.clone(), child.transaction.clone()];
                 let result = chain.submit_package(transactions, 0, false, clock).await?;
                 JobDone::PackageAccepted {
                     parent,
                     child,
+                    attempts_remaining,
                     result,
                 }
             }
@@ -180,6 +189,7 @@ pub(crate) enum JobDone {
     PackageAccepted {
         parent: Box<Received>,
         child: Box<Received>,
+        attempts_remaining: usize,
         result: PackageAcceptResult,
     },
     Served {
@@ -227,6 +237,13 @@ impl Outbound {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrphanVerbosity {
+    Txids,
+    Metadata,
+    MetadataAndHex,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OrphanInfo {
     pub(crate) txid: Hash,
@@ -237,13 +254,29 @@ pub(crate) struct OrphanInfo {
     pub(crate) entry_unix: u64,
     pub(crate) expiration_unix: u64,
     pub(crate) from: Vec<PeerId>,
-    pub(crate) raw: Vec<u8>,
+    pub(crate) raw: Option<Vec<u8>>,
+}
+
+struct PendingPackage {
+    parent: Box<Received>,
+    child: Box<Received>,
+    attempts_remaining: usize,
 }
 
 fn orphan_latency_score(transaction: &crate::transaction::Transaction) -> usize {
     let score = 1_usize.saturating_add(transaction.inputs().len() / ORPHAN_LATENCY_INPUTS_DIVISOR);
     assert!(score >= 1);
     score
+}
+
+fn orphan_matches_1p1c(orphan: &Orphan, parent: Hash, parent_weight: usize) -> bool {
+    parent_weight.saturating_add(orphan.weight) <= crate::mempool_accept::PACKAGE_WEIGHT_MAX
+        && orphan
+            .received
+            .transaction
+            .inputs()
+            .iter()
+            .any(|input| input.previous_output.txid == parent)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -272,17 +305,16 @@ impl Orphanage {
     #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         assert!(self.total_latency_score <= crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX);
+        let mut total_score = 0_usize;
         for usage in self.peer_usage.values() {
             assert!(usage.weight <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER);
             assert!(usage.latency_score >= 1);
+            total_score = total_score.saturating_add(usage.latency_score);
         }
-        debug_assert_eq!(
-            self.total_latency_score,
-            self.peer_usage
-                .values()
-                .map(|usage| usage.latency_score)
-                .sum::<usize>()
-        );
+        assert_eq!(self.total_latency_score, total_score);
+        debug_assert!(self.orphans.iter().all(|orphan| {
+            !orphan.announcers.is_empty() && orphan.announcers.contains(&orphan.received.from)
+        }));
     }
 
     fn contains(&self, hash: crate::protocol::TxHash) -> bool {
@@ -308,17 +340,19 @@ impl Orphanage {
     fn release_peer(&mut self, peer: PeerId, weight: usize, latency_score: usize) {
         assert!(weight > 0);
         assert!(latency_score >= 1);
-        if let Some(usage) = self.peer_usage.get_mut(&peer) {
-            assert!(usage.weight >= weight);
-            assert!(usage.latency_score >= latency_score);
-            assert!(self.total_latency_score >= latency_score);
-            usage.weight -= weight;
-            usage.latency_score -= latency_score;
-            self.total_latency_score -= latency_score;
-            if usage.latency_score == 0 {
-                assert_eq!(usage.weight, 0);
-                self.peer_usage.remove(&peer);
-            }
+        let usage = self
+            .peer_usage
+            .get_mut(&peer)
+            .expect("announcer must have peer orphan usage");
+        assert!(usage.weight >= weight);
+        assert!(usage.latency_score >= latency_score);
+        assert!(self.total_latency_score >= latency_score);
+        usage.weight -= weight;
+        usage.latency_score -= latency_score;
+        self.total_latency_score -= latency_score;
+        if usage.latency_score == 0 {
+            assert_eq!(usage.weight, 0);
+            self.peer_usage.remove(&peer);
         }
     }
 
@@ -334,11 +368,14 @@ impl Orphanage {
             let orphan = &mut self.orphans[index];
             let removed = orphan.announcers.remove(&peer);
             assert!(removed);
-            (
-                orphan.weight,
-                orphan.latency_score,
-                orphan.announcers.is_empty(),
-            )
+            let is_empty = orphan.announcers.is_empty();
+            if !is_empty && orphan.received.from == peer {
+                orphan.received.from = *orphan
+                    .announcers
+                    .first()
+                    .expect("non-empty announcers has first peer");
+            }
+            (orphan.weight, orphan.latency_score, is_empty)
         };
         self.release_peer(peer, weight, latency_score);
         if is_empty {
@@ -418,6 +455,12 @@ impl Orphanage {
                 released.push((orphan.weight, orphan.latency_score));
             }
             if !orphan.announcers.is_empty() {
+                if orphan.received.from == peer {
+                    orphan.received.from = *orphan
+                        .announcers
+                        .first()
+                        .expect("non-empty announcers has first peer");
+                }
                 kept.push_back(orphan);
             }
         }
@@ -452,16 +495,24 @@ impl Orphanage {
         })
     }
 
-    fn take_1p1c_child(&mut self, parent: Hash, parent_weight: usize) -> Option<Orphan> {
-        let index = self.orphans.iter().position(|orphan| {
-            parent_weight.saturating_add(orphan.weight) <= crate::mempool_accept::PACKAGE_WEIGHT_MAX
-                && orphan
-                    .received
-                    .transaction
-                    .inputs()
+    fn take_1p1c_child(
+        &mut self,
+        parent: Hash,
+        parent_weight: usize,
+        preferred_peer: PeerId,
+    ) -> Option<Orphan> {
+        let index = self
+            .orphans
+            .iter()
+            .position(|orphan| {
+                orphan.announcers.contains(&preferred_peer)
+                    && orphan_matches_1p1c(orphan, parent, parent_weight)
+            })
+            .or_else(|| {
+                self.orphans
                     .iter()
-                    .any(|input| input.previous_output.txid == parent)
-        })?;
+                    .position(|orphan| orphan_matches_1p1c(orphan, parent, parent_weight))
+            })?;
         let orphan = self.orphans.remove(index)?;
         for &peer in &orphan.announcers {
             self.release_peer(peer, orphan.weight, orphan.latency_score);
@@ -470,13 +521,19 @@ impl Orphanage {
         Some(orphan)
     }
 
-    fn infos(&self, now_secs: u64, now: Instant) -> Vec<OrphanInfo> {
+    fn infos(&self, now_secs: u64, now: Instant, verbosity: OrphanVerbosity) -> Vec<OrphanInfo> {
         self.assert_invariants();
+        let include_raw = verbosity == OrphanVerbosity::MetadataAndHex;
         self.orphans
             .iter()
             .map(|orphan| {
-                let mut raw = Vec::new();
-                orphan.received.transaction.encode(&mut raw);
+                let bytes = orphan.received.transaction.size_with_witness();
+                let raw = include_raw.then(|| {
+                    let mut encoded = Vec::with_capacity(bytes);
+                    orphan.received.transaction.encode(&mut encoded);
+                    assert_eq!(encoded.len(), bytes);
+                    encoded
+                });
                 let age = now.saturating_duration_since(orphan.added).as_secs();
                 let entry_unix = now_secs.saturating_sub(age);
                 let expiration_unix = entry_unix.saturating_add(ORPHAN_LIFETIME.as_secs());
@@ -486,7 +543,7 @@ impl Orphanage {
                 OrphanInfo {
                     txid: orphan.received.txid,
                     wtxid: orphan.received.wtxid,
-                    bytes: raw.len(),
+                    bytes,
                     vsize,
                     weight: orphan.weight,
                     entry_unix,
@@ -585,9 +642,13 @@ pub(crate) struct TxRelay {
         crate::protocol::TxHash,
         { crate::p2p_bounds::TX_REJECTS_MAX },
     >,
+    fee_rejects: crate::rolling_set::RollingSet<
+        crate::protocol::TxHash,
+        { crate::p2p_bounds::TX_REJECTS_MAX },
+    >,
     orphanage: Orphanage,
     accept_queue: std::collections::VecDeque<Box<Received>>,
-    accept_package_queue: std::collections::VecDeque<(Box<Received>, Box<Received>)>,
+    accept_package_queue: std::collections::VecDeque<PendingPackage>,
     fee_filter_rates: Vec<u64>,
     next_unbroadcast: Instant,
     last_unbroadcast: Option<Instant>,
@@ -620,6 +681,7 @@ impl TxRelay {
             peers: std::collections::BTreeMap::new(),
             requested: std::collections::HashMap::new(),
             rejects: crate::rolling_set::RollingSet::default(),
+            fee_rejects: crate::rolling_set::RollingSet::default(),
             orphanage: Orphanage::default(),
             accept_queue: std::collections::VecDeque::new(),
             accept_package_queue: std::collections::VecDeque::new(),
@@ -664,8 +726,14 @@ impl TxRelay {
         self.orphanage.remove_peer(id);
     }
 
-    pub(crate) fn orphan_infos(&self, now_secs: u64, now: Instant) -> Vec<OrphanInfo> {
-        self.orphanage.infos(now_secs, now)
+    pub(crate) fn orphan_infos(
+        &mut self,
+        now_secs: u64,
+        now: Instant,
+        verbosity: OrphanVerbosity,
+    ) -> Vec<OrphanInfo> {
+        self.expire(now);
+        self.orphanage.infos(now_secs, now, verbosity)
     }
 
     #[cfg(test)]
@@ -701,6 +769,7 @@ impl TxRelay {
 
     pub(crate) fn tip_changed(&mut self) {
         self.rejects.clear();
+        self.fee_rejects.clear();
     }
 
     pub(crate) fn receive_inv(
@@ -727,6 +796,7 @@ impl TxRelay {
             };
             peer.known.insert(entry.hash());
             if !self.rejects.contains(&entry.hash())
+                && !self.fee_rejects.contains(&entry.hash())
                 && !peer.in_flight.contains_key(&entry.hash())
                 && !self.orphanage.contains(entry.hash())
             {
@@ -825,8 +895,17 @@ impl TxRelay {
     ) -> Option<Job> {
         let now = conditions.now;
         self.expire(now);
-        if let Some((parent, child)) = self.accept_package_queue.pop_front() {
-            return Some(Job::AcceptPackage { parent, child });
+        if let Some(PendingPackage {
+            parent,
+            child,
+            attempts_remaining,
+        }) = self.accept_package_queue.pop_front()
+        {
+            return Some(Job::AcceptPackage {
+                parent,
+                child,
+                attempts_remaining,
+            });
         }
         if let Some(received) = self.accept_queue.pop_front() {
             return Some(Job::Accept(received));
@@ -948,9 +1027,10 @@ impl TxRelay {
             JobDone::PackageAccepted {
                 parent,
                 child,
+                attempts_remaining,
                 result,
             } => {
-                self.finish_package_accept(*parent, *child, result)?;
+                self.finish_package_accept(*parent, *child, attempts_remaining, result)?;
                 Ok(Vec::new())
             }
             JobDone::Served { peer, transactions } => {
@@ -1000,14 +1080,22 @@ impl TxRelay {
             }
             Err(Error::Reject(Reject::Rule(Rule::Known | Rule::KnownWithOtherWitness))) => {}
             Err(Error::Reject(reject)) => {
-                if crate::mempool_accept::is_fee_reject(reject)
-                    && self.accept_package_queue.len() < PACKAGE_ACCEPT_QUEUE_MAX
-                    && let Some(child) = self
-                        .orphanage
-                        .take_1p1c_child(received.txid, received.transaction.weight())
-                {
-                    self.accept_package_queue
-                        .push_back((Box::new(received), Box::new(child.received)));
+                if crate::mempool_accept::is_fee_reject(reject) {
+                    if self.accept_package_queue.len() < PACKAGE_ACCEPT_QUEUE_MAX
+                        && let Some(child) = self.orphanage.take_1p1c_child(
+                            received.txid,
+                            received.transaction.weight(),
+                            received.from,
+                        )
+                    {
+                        self.accept_package_queue.push_back(PendingPackage {
+                            parent: Box::new(received),
+                            child: Box::new(child.received),
+                            attempts_remaining: PACKAGE_1P1C_ATTEMPTS_MAX - 1,
+                        });
+                        return Ok(());
+                    }
+                    self.reject_fee(&received);
                     return Ok(());
                 }
                 let may_lack_witness = !received.transaction.has_witness()
@@ -1030,21 +1118,89 @@ impl TxRelay {
         &mut self,
         parent: Received,
         child: Received,
+        attempts_remaining: usize,
         result: PackageAcceptResult,
     ) -> Result<(), crate::mempool_accept::Fault> {
+        use crate::mempool_accept::{PackageTxOutcome, PackageTxReject, Reject, Rule};
         assert_ne!(parent.txid, child.txid);
         self.forget(parent.txid, parent.wtxid);
         self.forget(child.txid, child.wtxid);
         let package = result?;
-        if package.is_success() {
-            for txid in [parent.txid, child.txid] {
-                for orphan in self.orphanage.take_children(txid) {
-                    self.accept_queue.push_back(Box::new(orphan.received));
-                }
+        for &txid in package.accepted_txids() {
+            for orphan in self.orphanage.take_children(txid) {
+                self.accept_queue.push_back(Box::new(orphan.received));
             }
+        }
+        if package.is_success() {
+            assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+            return Ok(());
+        }
+        let outcome_of = |wtxid: Hash| {
+            package
+                .tx_results()
+                .iter()
+                .find(|entry| entry.wtxid == wtxid)
+                .map(|entry| &entry.outcome)
+        };
+        let child_outcome = outcome_of(child.wtxid);
+        let child_needs_other_parent = matches!(
+            child_outcome,
+            Some(PackageTxOutcome::Rejected(PackageTxReject::Policy(
+                Reject::Rule(Rule::MissingInputs)
+            )))
+        );
+        let child_accepted = matches!(
+            child_outcome,
+            Some(
+                PackageTxOutcome::Accepted { .. }
+                    | PackageTxOutcome::AlreadyInMempool { .. }
+                    | PackageTxOutcome::AlreadyInMempoolOtherWitness { .. }
+            )
+        );
+        if !child_accepted && !child_needs_other_parent {
+            self.reject(&child);
+        }
+
+        let parent_outcome = outcome_of(parent.wtxid);
+        let parent_accepted = matches!(
+            parent_outcome,
+            Some(
+                PackageTxOutcome::Accepted { .. }
+                    | PackageTxOutcome::AlreadyInMempool { .. }
+                    | PackageTxOutcome::AlreadyInMempoolOtherWitness { .. }
+            )
+        );
+        if parent_accepted {
+            assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+            return Ok(());
+        }
+        let parent_fee_only = match parent_outcome {
+            None => true,
+            Some(PackageTxOutcome::Rejected(PackageTxReject::Policy(reject))) => {
+                crate::mempool_accept::is_fee_reject(*reject)
+            }
+            Some(_) => false,
+        };
+        if parent_fee_only {
+            if attempts_remaining > 0
+                && self.accept_package_queue.len() < PACKAGE_ACCEPT_QUEUE_MAX
+                && let Some(next_child) = self.orphanage.take_1p1c_child(
+                    parent.txid,
+                    parent.transaction.weight(),
+                    parent.from,
+                )
+            {
+                self.accept_package_queue.push_back(PendingPackage {
+                    parent: Box::new(parent),
+                    child: Box::new(next_child.received),
+                    attempts_remaining: attempts_remaining - 1,
+                });
+                assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
+                return Ok(());
+            }
+            self.reject_fee(&parent);
         } else {
             self.reject(&parent);
-            self.reject(&child);
         }
         assert!(self.accept_package_queue.len() <= PACKAGE_ACCEPT_QUEUE_MAX);
         Ok(())
@@ -1055,6 +1211,15 @@ impl TxRelay {
             .insert(crate::protocol::TxHash::Wtxid(received.wtxid));
         if received.wtxid == received.txid {
             self.rejects
+                .insert(crate::protocol::TxHash::Txid(received.txid));
+        }
+    }
+
+    fn reject_fee(&mut self, received: &Received) {
+        self.fee_rejects
+            .insert(crate::protocol::TxHash::Wtxid(received.wtxid));
+        if received.wtxid == received.txid {
+            self.fee_rejects
                 .insert(crate::protocol::TxHash::Txid(received.txid));
         }
     }
@@ -1650,14 +1815,14 @@ mod tests {
         let Some(Job::AcceptPackage {
             parent: pkg_parent,
             child: pkg_child,
+            attempts_remaining,
         }) = relay.next_job(&conditions(now), |_| true)
         else {
             panic!("expected 1p1c AcceptPackage job");
         };
         assert_eq!(pkg_parent.transaction, parent);
         assert_eq!(pkg_child.transaction, child);
-        let package_ok = crate::mempool_accept::PackageResult {
-            package_msg: "success",
+        let package_ok = crate::mempool_accept::PackageResult::Evaluated {
             tx_results: Vec::new(),
             replaced_transactions: Vec::new(),
             accepted_txids: vec![parent.txid(), child.txid()],
@@ -1665,6 +1830,7 @@ mod tests {
         let done = JobDone::PackageAccepted {
             parent: pkg_parent,
             child: pkg_child,
+            attempts_remaining,
             result: Ok(package_ok),
         };
         assert_eq!(relay.finish_job(done, now), Ok(Vec::new()));
@@ -2006,5 +2172,120 @@ mod tests {
             assert!(txids.contains(&child.txid()));
             assert_eq!(relay.orphan_count(), 0);
         });
+    }
+
+    #[test]
+    fn p2p_1p1c_retries_next_orphan_after_failed_child_and_prefers_same_peer() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let parent = transaction(hash(1), 0);
+        let bad_child = transaction(parent.txid(), 0);
+        let good_child = transaction(parent.txid(), 1);
+
+        relay.keep_orphan(super::Received::new(B, bad_child.clone(), None), now);
+        relay.keep_orphan(super::Received::new(A, good_child.clone(), None), now);
+
+        let low_fee_detail = crate::mempool_accept::RejectDetail::BelowMinRelayFee {
+            fee: crate::transaction::Amount::ZERO,
+            fee_sats_min: 100,
+        };
+        let low_fee = Err(Error::Reject(Reject::Detailed(low_fee_detail)));
+
+        assert_eq!(
+            relay.finish_accept(super::Received::new(B, parent.clone(), None), low_fee, now),
+            Ok(())
+        );
+        let Some(Job::AcceptPackage {
+            parent: first_parent,
+            child: first_child,
+            attempts_remaining,
+        }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected first 1p1c job");
+        };
+        assert_eq!(first_child.transaction, bad_child);
+
+        let failed_package = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: vec![
+                crate::mempool_accept::PackageTxResult {
+                    txid: parent.txid(),
+                    wtxid: parent.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Detailed(
+                            low_fee_detail,
+                        )),
+                    ),
+                },
+                crate::mempool_accept::PackageTxResult {
+                    txid: bad_child.txid(),
+                    wtxid: bad_child.wtxid(),
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::Policy(Reject::Detailed(
+                            low_fee_detail,
+                        )),
+                    ),
+                },
+            ],
+            replaced_transactions: Vec::new(),
+            accepted_txids: Vec::new(),
+        };
+        assert_eq!(
+            relay.finish_job(
+                JobDone::PackageAccepted {
+                    parent: first_parent,
+                    child: first_child,
+                    attempts_remaining,
+                    result: Ok(failed_package),
+                },
+                now,
+            ),
+            Ok(Vec::new())
+        );
+        assert!(relay.rejects.contains(&TxHash::Wtxid(bad_child.wtxid())));
+        assert!(!relay.rejects.contains(&TxHash::Wtxid(parent.wtxid())));
+
+        let Some(Job::AcceptPackage {
+            parent: second_parent,
+            child: second_child,
+            attempts_remaining: second_remaining,
+        }) = relay.next_job(&conditions(now), |_| true)
+        else {
+            panic!("expected retry 1p1c job with honest child");
+        };
+        assert_eq!(second_parent.transaction, parent);
+        assert_eq!(second_child.transaction, good_child);
+        assert_eq!(second_remaining, attempts_remaining - 1);
+    }
+
+    #[test]
+    fn orphan_updates_from_peer_on_disconnect_and_expires_in_orphan_infos() {
+        let now = Instant::now();
+        let mut relay = two_peers(now);
+        let orphan = transaction(hash(1), 0);
+        relay.keep_orphan(super::Received::new(A, orphan.clone(), None), now);
+        relay.keep_orphan(super::Received::new(B, orphan.clone(), None), now);
+        relay.remove_peer(A, now);
+
+        let meta = relay.orphan_infos(1_700_000_000, now, super::OrphanVerbosity::Metadata);
+        assert_eq!(meta.len(), 1);
+        assert_eq!(meta[0].from, vec![B]);
+        assert!(meta[0].raw.is_none());
+
+        let with_hex =
+            relay.orphan_infos(1_700_000_000, now, super::OrphanVerbosity::MetadataAndHex);
+        assert_eq!(with_hex.len(), 1);
+        assert_eq!(with_hex[0].raw.as_ref().map(Vec::len), Some(meta[0].bytes));
+
+        let taken = relay.orphanage.take_children(hash(1));
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].received.from, B);
+
+        relay.keep_orphan(super::Received::new(B, orphan, None), now);
+        let expired = relay.orphan_infos(
+            1_700_001_200,
+            now + super::ORPHAN_LIFETIME,
+            super::OrphanVerbosity::Txids,
+        );
+        assert!(expired.is_empty());
     }
 }

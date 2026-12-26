@@ -11816,7 +11816,11 @@ mod tests {
         }
 
         assert_eq!(relay.peer_orphan_weight(honest), honest_weight_before);
-        let infos = relay.orphan_infos(1_700_000_000, now);
+        let infos = relay.orphan_infos(
+            1_700_000_000,
+            now,
+            crate::tx_relay::OrphanVerbosity::Metadata,
+        );
         assert!(infos.len() <= crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX);
         for txid in &honest_txids {
             assert!(

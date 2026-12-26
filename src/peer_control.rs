@@ -81,6 +81,7 @@ pub(crate) enum Command {
         reply: Reply<()>,
     },
     OrphanTxs {
+        verbosity: crate::tx_relay::OrphanVerbosity,
         reply: Reply<Vec<crate::tx_relay::OrphanInfo>>,
     },
 }

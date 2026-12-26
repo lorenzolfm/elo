@@ -256,11 +256,13 @@ impl MempoolDesk {
                     self.mempool
                         .accept_package(chain, transactions, sat_per_kvb_max, clock);
                 if let Ok(package) = &result {
-                    for &txid in &package.accepted_txids {
-                        if mark_unbroadcast {
-                            self.mempool.mark_unbroadcast(txid);
+                    for &txid in package.accepted_txids() {
+                        if self.mempool.get(txid).is_some() {
+                            if mark_unbroadcast {
+                                self.mempool.mark_unbroadcast(txid);
+                            }
+                            self.announce(txid);
                         }
-                        self.announce(txid);
                     }
                 }
                 let _ = reply.send(result);

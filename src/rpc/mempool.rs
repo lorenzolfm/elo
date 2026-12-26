@@ -12,14 +12,11 @@ const PACKAGE_COUNT_MAX: usize = crate::mempool_accept::PACKAGE_COUNT_MAX;
 
 const PACKAGE_WEIGHT_MAX: usize = crate::mempool_accept::PACKAGE_WEIGHT_MAX;
 
-const ORPHAN_VERBOSITY_MAX: i64 = 2;
-
 const OPCODE_MAX: u8 = 0xb9;
 
 const _: () = assert!(PACKAGE_COUNT_MAX == 25);
 const _: () = assert!(PACKAGE_WEIGHT_MAX == 404_000);
 const _: () = assert!(PACKAGE_WEIGHT_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
-const _: () = assert!(ORPHAN_VERBOSITY_MAX == 2);
 
 type Hash = crate::mempool::Hash;
 
@@ -674,11 +671,10 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
             assert_ne!(*other_wtxid, result.wtxid);
             entries.push((String::from("other-wtxid"), hash_value(*other_wtxid)));
         }
-        PackageTxOutcome::Rejected { reason } => {
-            assert!(!reason.is_empty());
+        PackageTxOutcome::Rejected(reject) => {
             entries.push((
                 String::from("error"),
-                crate::json::Value::String(reason.clone()),
+                crate::json::Value::String(reject.to_string()),
             ));
         }
     }
@@ -686,9 +682,8 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
 }
 
 fn package_result_json(result: &crate::mempool_accept::PackageResult) -> crate::json::Value {
-    assert!(!result.package_msg.is_empty());
     let tx_results = result
-        .tx_results
+        .tx_results()
         .iter()
         .map(|entry| {
             let wtxid = crate::chain::hash_display(entry.wtxid).to_string();
@@ -698,26 +693,54 @@ fn package_result_json(result: &crate::mempool_accept::PackageResult) -> crate::
     let mut entries = vec![
         (
             String::from("package_msg"),
-            crate::json::Value::String(String::from(result.package_msg)),
+            crate::json::Value::String(String::from(result.package_msg())),
         ),
         (
             String::from("tx-results"),
             crate::json::Value::Object(tx_results),
         ),
     ];
-    if !result.replaced_transactions.is_empty() {
+    let replaced = result.replaced_transactions();
+    if !replaced.is_empty() {
         entries.push((
             String::from("replaced-transactions"),
-            hashes_value(result.replaced_transactions.iter().copied()),
+            hashes_value(replaced.iter().copied()),
         ));
     }
     crate::json::Value::Object(entries)
 }
 
-fn orphan_json(orphan: &crate::tx_relay::OrphanInfo, verbosity: i64) -> crate::json::Value {
-    assert!((0..=ORPHAN_VERBOSITY_MAX).contains(&verbosity));
+fn orphan_verbosity_param(
+    value: Option<&crate::json::Value>,
+) -> Result<crate::tx_relay::OrphanVerbosity, super::RpcError> {
+    use crate::tx_relay::OrphanVerbosity;
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(OrphanVerbosity::Txids);
+    };
+    let raw = value.as_i64().ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_TYPE_ERROR,
+            "JSON value is not an integer as expected",
+        )
+    })?;
+    match raw {
+        0 => Ok(OrphanVerbosity::Txids),
+        1 => Ok(OrphanVerbosity::Metadata),
+        2 => Ok(OrphanVerbosity::MetadataAndHex),
+        _ => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Invalid verbosity value {raw}"),
+        )),
+    }
+}
+
+fn orphan_json(
+    orphan: &crate::tx_relay::OrphanInfo,
+    verbosity: crate::tx_relay::OrphanVerbosity,
+) -> crate::json::Value {
+    use crate::tx_relay::OrphanVerbosity;
     assert!(orphan.weight > 0);
-    if verbosity == 0 {
+    if verbosity == OrphanVerbosity::Txids {
         return hash_value(orphan.txid);
     }
     let from = orphan
@@ -741,10 +764,14 @@ fn orphan_json(orphan: &crate::tx_relay::OrphanInfo, verbosity: i64) -> crate::j
         ),
         (String::from("from"), crate::json::Value::Array(from)),
     ];
-    if verbosity == 2 {
+    if verbosity == OrphanVerbosity::MetadataAndHex {
+        let raw = orphan
+            .raw
+            .as_deref()
+            .expect("raw bytes present for verbosity 2");
         entries.push((
             String::from("hex"),
-            crate::json::Value::String(super::hex_lower(&orphan.raw)),
+            crate::json::Value::String(super::hex_lower(raw)),
         ));
     }
     crate::json::Value::Object(entries)
@@ -1244,27 +1271,12 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [verbosity_value] = super::take_params(params, &GET_ORPHAN_TXS_ARGS)?;
-        let verbosity = match verbosity_value.filter(|value| !value.is_null()) {
-            None => 0,
-            Some(value) => value.as_i64().ok_or_else(|| {
-                super::RpcError::new(
-                    super::RPC_TYPE_ERROR,
-                    "JSON value is not an integer as expected",
-                )
-            })?,
-        };
-        if !(0..=ORPHAN_VERBOSITY_MAX).contains(&verbosity) {
-            return Err(super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                format!("Invalid verbosity value {verbosity}"),
-            ));
-        }
-        assert!((0..=ORPHAN_VERBOSITY_MAX).contains(&verbosity));
+        let verbosity = orphan_verbosity_param(verbosity_value.as_ref())?;
         let Some(controller) = self.peer_controller.as_ref() else {
             return Ok(crate::json::Value::Array(Vec::new()));
         };
         let orphans = controller
-            .call(|reply| crate::peer_control::Command::OrphanTxs { reply })
+            .call(|reply| crate::peer_control::Command::OrphanTxs { verbosity, reply })
             .await
             .ok_or_else(|| {
                 super::RpcError::new(super::RPC_INTERNAL_ERROR, "Peer control is unavailable")
@@ -2637,7 +2649,7 @@ pub(super) mod tests {
             entry_unix: 1_700_000_000,
             expiration_unix: 1_700_001_200,
             from: vec![crate::p2p_bounds::PeerId::new(7)],
-            raw,
+            raw: Some(raw),
         };
         let expected_txid = crate::chain::hash_display(sample.txid).to_string();
         let expected_wtxid = crate::chain::hash_display(sample.wtxid).to_string();
@@ -2650,8 +2662,14 @@ pub(super) mod tests {
             runtime.block_on(async move {
                 for _ in 0..3 {
                     let command = std::future::poll_fn(|cx| commands.poll_next(cx)).await;
-                    if let Some(crate::peer_control::Command::OrphanTxs { reply }) = command {
-                        reply.send(vec![sample.clone()]);
+                    if let Some(crate::peer_control::Command::OrphanTxs { verbosity, reply }) =
+                        command
+                    {
+                        let mut item = sample.clone();
+                        if verbosity != crate::tx_relay::OrphanVerbosity::MetadataAndHex {
+                            item.raw = None;
+                        }
+                        reply.send(vec![item]);
                     }
                 }
             });
