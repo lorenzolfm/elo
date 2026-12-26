@@ -204,9 +204,9 @@ fn check_facts_and_claims_parity(html: &str, sources: &Sources) -> Result<(), St
 }
 
 fn check_fuzz_schedule_parity(html: &str, ci_toml: &str, garimpo_toml: &str) -> Result<(), String> {
-    check_image_builds_each_night(ci_toml, garimpo_toml, "elo-fuzz-image").map_err(|error| {
-        format!("site/index.html says that the fuzz inputs run every night, but {error}")
-    })?;
+    check_image_is_published_each_night(ci_toml, garimpo_toml, "elo-fuzz-image").map_err(
+        |error| format!("site/index.html says that the fuzz inputs run every night, but {error}"),
+    )?;
     let card = extract_tag_inner(html, "<h2>Then try to break it</h2>", "</article>")?;
     require(card, "Their saved inputs run again every night.")?;
     if mentions_pull_request_checks(card) || card.contains("push") {

@@ -24,6 +24,14 @@ Garimpo also fails the evaluation of each pull request when a job that runs on a
 
 Do not add `when.paths` to the step. garimpo cancels a pending run when a newer push comes and compares that push only with the previous tip, so a site-only push could hide a code change that was never deployed. `ci/deploy.sh` compares with the commit that homelab pins instead, and leaves the nodes alone when only the site changed.
 
+## Fuzz and Mutants Images
+
+Garimpo publishes `elo-fuzz` and `elo-mutants` to GHCR each night (`batch-images` in `garimpo.toml`) and in a manual run of the branch `main`, with the steps `publish-elo-fuzz-image` and `publish-elo-mutants-image` of `ci.toml`. Nothing else may move their `:main` tags. The steps are apart, so an image that fails does not hold back the other one.
+
+The steps list secrets, so they run on the worker that deploys, one at a time, and a deploy waits while one runs. Keep them to what the images need: a step builds its image, smoke-tests that archive and pushes it. That worker cannot run Docker or a fast VM, so `ci/smoke-batch-image.sh` unpacks the archive and runs it with `proot`.
+
+Do not add `needs` to the steps: the checks of a scheduled run can wait for more than an hour, and the images must be there before the fuzz runs start. `elo-garimpo` fails if a step has another trigger, another secret or `needs`, or if an image that `garimpo.toml` uses has no such step.
+
 ## Git Hooks
 
 Entering `nix develop` (or `direnv allow`) automatically configures `git config --local core.hooksPath .githooks` inside local git worktrees when `CI` is unset, `core.hooksPath` is unset, and the repository hooks directory has no executable hook. The last two conditions keep existing hooks, such as a `post-checkout` hook in a bare repository, active; run the `git config` command by hand to switch to `.githooks` there.
@@ -37,7 +45,7 @@ On `git commit`, `.githooks/pre-commit` runs:
 5. `alejandra --check` on staged `.nix` files
 6. `actionlint` with `shellcheck` (with `SHELLCHECK_OPTS` unset) on staged files under `.github/workflows/`
 7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/` and `ci/*.sh`
-8. `nix build --no-link .#elo-garimpo` for staged additions, copies, modifications, or renames to `garimpo.toml` or `fuzz/Cargo.toml` (skipped with a stderr warning if `nix` is not on `PATH`)
+8. `nix build --no-link .#elo-garimpo` for staged additions, copies, modifications, or renames to `ci.toml`, `garimpo.toml` or `fuzz/Cargo.toml` (skipped with a stderr warning if `nix` is not on `PATH`)
 
 Steps 7 and 8 read a temporary checkout of the Git index so partial commits check the staged contents.
 
@@ -58,7 +66,7 @@ actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
 shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images each night and by hand (`batch-images` in `garimpo.toml`), and in pull requests that change a file in the step's `when.paths` in `ci.toml`. When an image starts to use another file to build, add it there. `flake.nix` is not in the lists: each pull request evaluates both images, and the parts that only they use are in `ci/fuzz.nix` and `ci/mutants.nix`. `.#elo-fuzz-image.check` and `.#elo-mutants-image.check` are the same images without the commit. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.
+Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Pull requests that change a file in the `when.paths` of `elo-fuzz-image` or `elo-mutants-image` in `ci.toml` build and smoke-test that image. When an image starts to use another file to build, add it there. `flake.nix` is not in the lists: each pull request evaluates both images, and the parts that only they use are in `ci/batch.nix`, `ci/fuzz.nix` and `ci/mutants.nix`. `.#elo-fuzz-image.check` and `.#elo-mutants-image.check` smoke-test the same images without the commit. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.
 
 ```sh
 nix flake check

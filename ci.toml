@@ -21,15 +21,17 @@ command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 [[steps]]
 name = "elo-fuzz-image"
 needs = ["elo-test"]
-when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.event = ["pull_request"]
 when.paths = [
   ".cargo/**",
   "Cargo.lock",
   "Cargo.toml",
   "build.rs",
   "ci.toml",
+  "ci/batch.nix",
   "ci/files.nix",
   "ci/fuzz.nix",
+  "ci/smoke-batch-image.sh",
   "flake.lock",
   "fuzz/**",
   "rust-toolchain.toml",
@@ -39,7 +41,7 @@ command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-
 
 [[steps]]
 name = "elo-mutants-image"
-when.event = ["pull_request", "schedule", "workflow_dispatch"]
+when.event = ["pull_request"]
 when.paths = [
   ".cargo/**",
   ".config/nextest.toml",
@@ -47,11 +49,31 @@ when.paths = [
   "Cargo.toml",
   "build.rs",
   "ci.toml",
+  "ci/batch.nix",
   "ci/files.nix",
   "ci/mutants.nix",
+  "ci/smoke-batch-image.sh",
   "flake.lock",
   "fuzz/garimpo-job-run.sh",
   "rust-toolchain.toml",
 ]
 arch = "x86_64-linux"
 command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-mutants-image.check"]
+
+[[steps]]
+name = "publish-elo-fuzz-image"
+when.event = ["schedule", "workflow_dispatch"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+timeout_secs = 5400
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", "--print-build-logs", ".#elo-fuzz-image.publish"]
+
+[[steps]]
+name = "publish-elo-mutants-image"
+when.event = ["schedule", "workflow_dispatch"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+timeout_secs = 5400
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", "--print-build-logs", ".#elo-mutants-image.publish"]

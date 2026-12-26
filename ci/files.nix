@@ -29,7 +29,7 @@
       ../fuzz/corpus
       ../fuzz/fuzz_targets
     ];
-    elo-garimpo = fileset.unions [../fuzz/Cargo.toml ../garimpo.toml];
+    elo-garimpo = fileset.unions [../ci.toml ../fuzz/Cargo.toml ../garimpo.toml];
     elo-mutants = fileset.unions [reads.elo-test reads.elo-test-docs ../.cargo/mutants.toml];
     elo-nix-fmt = fileset.fileFilter (file: file.hasExt "nix") root;
     elo-test = fileset.unions [

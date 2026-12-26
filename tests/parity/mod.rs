@@ -152,13 +152,21 @@ fn pull_request_jobs(ci_toml: &str) -> std::collections::BTreeSet<&str> {
     jobs
 }
 
-const IMAGE_BUILD_PATHS: [&str; 8] = [
+const PULL_REQUEST_CONDITIONS: [&str; 2] = ["when.event = [\"pull_request\"]", "when.paths = ["];
+const PUBLISH_CONDITIONS: [&str; 2] = [
+    "when.event = [\"schedule\", \"workflow_dispatch\"]",
+    "when.branch = [\"main\"]",
+];
+
+const IMAGE_BUILD_PATHS: [&str; 10] = [
     ".cargo/**",
     "Cargo.lock",
     "Cargo.toml",
     "build.rs",
     "ci.toml",
+    "ci/batch.nix",
     "ci/files.nix",
+    "ci/smoke-batch-image.sh",
     "flake.lock",
     "rust-toolchain.toml",
 ];
@@ -177,7 +185,7 @@ fn has_daily_schedule(garimpo_toml: &str) -> bool {
         })
 }
 
-pub(super) fn check_image_builds_each_night(
+pub(super) fn check_image_is_published_each_night(
     ci_toml: &str,
     garimpo_toml: &str,
     image: &str,
@@ -194,9 +202,11 @@ pub(super) fn check_image_builds_each_night(
             ));
         }
     }
-    let installable = format!("\".#{image}.check\"");
+    let check = format!("\".#{image}.check\"");
+    let publish = format!("\".#{image}.publish\"");
     let definition = format!("ci/{}.nix", gate.strip_prefix("elo-").expect("an elo gate"));
-    let mut image_steps = 0usize;
+    let mut check_steps = 0usize;
+    let mut publish_steps = 0usize;
     for step in ci_toml.split("[[steps]]").skip(1) {
         if !step.contains(gate) {
             continue;
@@ -206,14 +216,18 @@ pub(super) fn check_image_builds_each_night(
             .map(str::trim)
             .filter(|line| line.starts_with("when"))
             .collect();
-        if conditions
-            != [
-                "when.event = [\"pull_request\", \"schedule\", \"workflow_dispatch\"]",
-                "when.paths = [",
-            ]
-        {
+        if step.contains(&publish) {
+            if conditions != PUBLISH_CONDITIONS {
+                return Err(format!(
+                    "the ci.toml step that publishes '{image}' must run on a schedule and by hand on main, not on {conditions:?}"
+                ));
+            }
+            publish_steps += 1;
+            continue;
+        }
+        if conditions != PULL_REQUEST_CONDITIONS {
             return Err(format!(
-                "a ci.toml step with '{gate}' must run on a schedule, by hand and on pull requests that change some paths, not on {conditions:?}"
+                "a ci.toml step with '{gate}' must run on pull requests that change some paths, not on {conditions:?}"
             ));
         }
         for path in IMAGE_BUILD_PATHS.into_iter().chain([definition.as_str()]) {
@@ -223,10 +237,13 @@ pub(super) fn check_image_builds_each_night(
                 ));
             }
         }
-        image_steps += usize::from(step.contains(&installable));
+        check_steps += usize::from(step.contains(&check));
     }
-    if image_steps == 0 {
-        return Err(format!("no step in ci.toml builds '{image}'"));
+    if check_steps == 0 {
+        return Err(format!("no step in ci.toml checks '{image}'"));
+    }
+    if publish_steps == 0 {
+        return Err(format!("no step in ci.toml publishes '{image}'"));
     }
     Ok(())
 }

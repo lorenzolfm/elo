@@ -38,11 +38,13 @@
     elo-garimpo = {
       tools = [pkgs.python3];
       text = ''
-        python3 - fuzz/Cargo.toml garimpo.toml <<'PY'
+        python3 - ci.toml fuzz/Cargo.toml garimpo.toml <<'PY'
         import sys
         import tomllib
 
-        cargo_path, garimpo_path = sys.argv[1], sys.argv[2]
+        ci_path, cargo_path, garimpo_path = sys.argv[1:]
+        with open(ci_path, "rb") as f:
+            ci = tomllib.load(f)
         with open(cargo_path, "rb") as f:
             cargo = tomllib.load(f)
         with open(garimpo_path, "rb") as f:
@@ -172,6 +174,29 @@
             assert entry["default_overrun_policy"] in {"kill_at_end", "allow_overrun", "push_next"}, name
             assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
             assert type(entry["memory_mib"]) is int and 64 <= entry["memory_mib"] <= 16384, name
+
+        steps = {step["name"]: step for step in ci["steps"]}
+        assert len(steps) == len(ci["steps"]), "duplicate steps in ci.toml"
+        images = {entry["nix_flake_attr"] for entry in fuzz_targets + mutation_targets}
+        publishers = {f"publish-{image}": image for image in images}
+        with_secrets = {name for name, step in steps.items() if step.get("secrets")}
+        expected_secrets = {"deploy", *publishers}
+        assert with_secrets == expected_secrets, (
+            f"ci.toml steps with secrets are {sorted(with_secrets)}, not {sorted(expected_secrets)}"
+        )
+        for name, image in publishers.items():
+            expected_step = {
+                "name": name,
+                "when": {"event": ["schedule", "workflow_dispatch"], "branch": ["main"]},
+                "arch": "x86_64-linux",
+                "timeout_secs": 5400,
+                "secrets": ["GHCR_USERNAME", "GHCR_TOKEN"],
+                "command": ["nix", "run", "--no-update-lock-file", "--print-build-logs", f".#{image}.publish"],
+            }
+            assert steps[name] == expected_step, (
+                f"{name} in ci.toml must run on schedules and by hand on main, never on a push or a"
+                f" pull request, with only the GHCR secrets: {steps[name]} is not {expected_step}"
+            )
         PY
       '';
     };

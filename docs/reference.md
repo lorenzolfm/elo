@@ -1042,14 +1042,16 @@ nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate
 On x86_64 Linux, `nix flake check` also smoke-tests the elo image and the site container.
 A push to `main` does not build `elo-fuzz-image` (which runs the `elo-fuzz` gate) or
 `elo-mutants-image`. Garimpo builds both at 22:00 America/Sao_Paulo each day, from the
-`batch-images` schedule in `garimpo.toml`. It also builds an image in a manual run, and in a pull
-request that changes one of its `when.paths` in `ci.toml`. At 22:41, the `batch-images` workflow
-of GitHub Actions builds both again, smoke-tests them and publishes them. The fuzz runs start at
-01:00 and the mutation runs at 02:00. To publish by hand:
+`batch-images` schedule in `garimpo.toml`, smoke-tests them and publishes them. The fuzz runs
+start at 01:00 and the mutation runs at 02:00. A pull request that changes one of the
+`when.paths` of an image in `ci.toml` builds and smoke-tests that image, but does not publish it.
 
-```sh
-gh workflow run batch-images.yaml --repo lorenzolfm/elo
-```
+Only garimpo publishes these two images. The steps `publish-elo-fuzz-image` and
+`publish-elo-mutants-image` in `ci.toml` run in the scheduled run and in a manual run of `main`,
+never on a push or a pull request, and `elo-garimpo` fails if that changes. Each step runs
+`ci/smoke-batch-image.sh` on the image archive that it built, then `ci/push-image.sh`. To publish
+by hand, start a manual run of the branch `main` of the project `elo` in garimpo. A manual run of
+a commit SHA skips both steps, because a SHA is not the branch `main`.
 
 Garimpo runs the flake checks on pull requests. Merging into `main` requires
 `garimpo / all` to pass. For a pull request from a fork, a maintainer must review the changes,
@@ -1099,8 +1101,8 @@ elo is PID 1. The kernel gives PID 1 no default action for a signal, but elo has
 SIGTERM. So a stop ends elo at once, and the container exits with 0.
 
 garimpo publishes `ghcr.io/lorenzolfm/elo` without a build provenance attestation.
-Images published earlier by GitHub Actions retain their attestations. GitHub Actions
-continues to attest the fuzz, mutation and static site images.
+The same is true of `elo-fuzz` and `elo-mutants`. Images published earlier by GitHub Actions
+retain their attestations. GitHub Actions continues to attest the static site image.
 
 The static site deploy workflow also pushes `docker.io/lorenzolfm/elo-site:<commit>` tags (not
 `:main`) with a signed GitHub build provenance attestation. To verify a published site image
@@ -1133,12 +1135,14 @@ Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machine
 tests run in `elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add
 a seed for each outcome that is missing.
 
-Each day, the `batch-images` workflow pushes the targets of the gate at the tip of `main` to GHCR, as
-`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with a GitHub build provenance attestation
-and the commit SHA in the `org.opencontainers.image.revision` label. To verify a published image:
+Each day, garimpo pushes the targets of the gate at the tip of `main` to GHCR, as
+`ghcr.io/lorenzolfm/elo-fuzz:main` and `:sha-<commit>`, with the commit SHA in the
+`org.opencontainers.image.revision` label. `:main` never moves to an older commit. To read the
+commit of the published image:
 
 ```sh
-gh attestation verify oci://ghcr.io/lorenzolfm/elo-fuzz:main --repo lorenzolfm/elo
+nix run nixpkgs#skopeo -- inspect --format '{{index .Labels "org.opencontainers.image.revision"}}' \
+  docker://ghcr.io/lorenzolfm/elo-fuzz:main
 ```
 
 The image runs one session of `fuzz/session.sh`, on at most two cores, for the seconds that you

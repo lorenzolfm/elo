@@ -58,7 +58,7 @@ fi
 
 mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ 'ci/*.sh')
 wait $!
-mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- garimpo.toml fuzz/Cargo.toml)
+mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- ci.toml garimpo.toml fuzz/Cargo.toml)
 wait $!
 
 if (( ${#staged_shell_scripts[@]} + ${#staged_garimpo[@]} == 0 )); then

@@ -1,11 +1,10 @@
 {
+  batchImage,
   craneLib,
   fuzzEntrypoint,
   fuzzSession,
   garimpoJobRun,
   pkgs,
-  revision,
-  revisionOfChecks,
   src,
 }: let
   fuzzVendorDir = craneLib.vendorMultipleCargoDeps {
@@ -197,5 +196,5 @@
     };
 in {
   inherit elo-fuzz;
-  elo-fuzz-image = imageOf revision // {check = imageOf revisionOfChecks;};
+  elo-fuzz-image = batchImage "elo-fuzz" imageOf;
 }

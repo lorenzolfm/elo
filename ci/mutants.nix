@@ -1,11 +1,10 @@
 {
+  batchImage,
   bitcoinCli,
   bitcoind,
   craneLib,
   garimpoJobRun,
   pkgs,
-  revision,
-  revisionOfChecks,
   src,
 }: let
   mutantsRust = pkgs.rust-bin.stable.${(pkgs.lib.importTOML ../rust-toolchain.toml).toolchain.channel}.minimal;
@@ -74,4 +73,4 @@
       };
     };
 in
-  imageOf revision // {check = imageOf revisionOfChecks;}
+  batchImage "elo-mutants" imageOf

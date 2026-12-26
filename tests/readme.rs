@@ -381,8 +381,8 @@ fn check_fuzz_schedule_parity(
     garimpo_toml: &str,
 ) -> Result<(), String> {
     for image in ["elo-fuzz-image", "elo-mutants-image"] {
-        check_image_builds_each_night(ci_toml, garimpo_toml, image).map_err(|error| {
-            format!("README.md says that Garimpo builds '{image}' each night, but {error}")
+        check_image_is_published_each_night(ci_toml, garimpo_toml, image).map_err(|error| {
+            format!("README.md says that Garimpo publishes '{image}' each night, but {error}")
         })?;
     }
     let (_, bullet) = readme
@@ -394,7 +394,7 @@ fn check_fuzz_schedule_parity(
     let bullet = bullet.join(" ");
     let pull_requests = "A pull request that changes how an image is built also builds it.";
     for claim in [
-        "Each night, Garimpo builds `elo-fuzz-image` and `elo-mutants-image` before the runs that use them.",
+        "Each night, Garimpo builds, tests and publishes `elo-fuzz-image` and `elo-mutants-image` before the runs that use them.",
         pull_requests,
         "The fuzz image build runs the `elo-fuzz` gate, which replays the committed corpora",
     ] {
@@ -1263,6 +1263,7 @@ fn fuzz_schedule_checks_detect_drift() {
     let garimpo_toml = manifest_file("garimpo.toml");
     for (from, to) in [
         ("Each night, Garimpo builds", "Every push to `main` builds"),
+        ("builds, tests and publishes", "builds"),
         ("and `elo-mutants-image`", ""),
         (
             "A pull request that changes",
@@ -1309,7 +1310,23 @@ fn fuzz_schedule_checks_detect_drift() {
         ("  \"ci/files.nix\",\n", String::new()),
         ("  \"ci/fuzz.nix\",\n", String::new()),
         ("  \"ci/mutants.nix\",\n", String::new()),
-        (".#elo-fuzz-image", ".#elo-image".to_owned()),
+        (".#elo-fuzz-image.check", ".#elo-image".to_owned()),
+        (".#elo-fuzz-image.publish", ".#elo-image".to_owned()),
+        (".#elo-mutants-image.publish", ".#elo-image".to_owned()),
+        (
+            "when.event = [\"schedule\", \"workflow_dispatch\"]",
+            "when.event = [\"push\"]".to_owned(),
+        ),
+        (
+            "when.event = [\"schedule\", \"workflow_dispatch\"]",
+            "when.event = [\"workflow_dispatch\"]".to_owned(),
+        ),
+        (
+            "\nwhen.event = [\"schedule\", \"workflow_dispatch\"]\nwhen.branch = [\"main\"]",
+            "\nwhen.event = [\"schedule\", \"workflow_dispatch\"]".to_owned(),
+        ),
+        ("  \"ci/batch.nix\",\n", String::new()),
+        ("  \"ci/smoke-batch-image.sh\",\n", String::new()),
         (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
     ] {
         let stale = mutated(&ci_toml, from, &to);
