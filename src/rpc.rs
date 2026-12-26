@@ -153,11 +153,16 @@ enum RpcMethod {
     GetChainTips,
     GetDifficulty,
     GetIndexInfo,
+    GetMempoolAncestors,
+    GetMempoolCluster,
+    GetMempoolDescendants,
     GetMempoolEntry,
+    GetMempoolFeerateDiagram,
     GetMempoolInfo,
     GetRawMempool,
     GetTxOut,
     GetTxOutSetInfo,
+    GetTxSpendingPrevout,
     Help,
     Stop,
     Uptime,
@@ -411,11 +416,16 @@ impl RpcMethod {
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
         RpcMethod::GetIndexInfo,
+        RpcMethod::GetMempoolAncestors,
+        RpcMethod::GetMempoolCluster,
+        RpcMethod::GetMempoolDescendants,
         RpcMethod::GetMempoolEntry,
+        RpcMethod::GetMempoolFeerateDiagram,
         RpcMethod::GetMempoolInfo,
         RpcMethod::GetRawMempool,
         RpcMethod::GetTxOut,
         RpcMethod::GetTxOutSetInfo,
+        RpcMethod::GetTxSpendingPrevout,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
         RpcMethod::Wait(WaitMethod::NewBlock),
@@ -683,11 +693,16 @@ For verbose = true:
             RpcMethod::ListBanned => peer_control::LIST_BANNED_HELP,
             RpcMethod::SetBan => peer_control::SET_BAN_HELP,
             RpcMethod::EstimateSmartFee => mempool::ESTIMATE_SMART_FEE_HELP,
+            RpcMethod::GetMempoolAncestors => mempool::GET_MEMPOOL_ANCESTORS_HELP,
+            RpcMethod::GetMempoolCluster => mempool::GET_MEMPOOL_CLUSTER_HELP,
+            RpcMethod::GetMempoolDescendants => mempool::GET_MEMPOOL_DESCENDANTS_HELP,
             RpcMethod::GetMempoolEntry => mempool::GET_MEMPOOL_ENTRY_HELP,
+            RpcMethod::GetMempoolFeerateDiagram => mempool::GET_MEMPOOL_FEERATE_DIAGRAM_HELP,
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
             RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
             RpcMethod::GetTxOutSetInfo => utxo::GET_TX_OUT_SET_INFO_HELP,
+            RpcMethod::GetTxSpendingPrevout => mempool::GET_TX_SPENDING_PREVOUT_HELP,
             RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
             RpcMethod::TestMempoolAccept => mempool::TEST_MEMPOOL_ACCEPT_HELP,
             RpcMethod::GetIndexInfo => HelpEntry {
@@ -2075,13 +2090,21 @@ impl Server {
                 self.get_difficulty()
             }
             RpcMethod::GetIndexInfo => self.get_index_info(params)?,
+            RpcMethod::GetMempoolAncestors => self.get_mempool_ancestors(params).await?,
+            RpcMethod::GetMempoolCluster => self.get_mempool_cluster(params).await?,
+            RpcMethod::GetMempoolDescendants => self.get_mempool_descendants(params).await?,
             RpcMethod::GetMempoolEntry => self.get_mempool_entry(params).await?,
+            RpcMethod::GetMempoolFeerateDiagram => {
+                require_no_params(params)?;
+                self.get_mempool_feerate_diagram().await?
+            }
             RpcMethod::GetMempoolInfo => {
                 require_no_params(params)?;
                 self.get_mempool_info().await?
             }
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
+            RpcMethod::GetTxSpendingPrevout => self.get_tx_spending_prevout(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,

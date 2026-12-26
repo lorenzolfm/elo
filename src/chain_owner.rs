@@ -501,6 +501,11 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::Txids { .. }
                 | crate::mempool_desk::MempoolCommand::Entry { .. }
                 | crate::mempool_desk::MempoolCommand::Entries { .. }
+                | crate::mempool_desk::MempoolCommand::Ancestors { .. }
+                | crate::mempool_desk::MempoolCommand::Descendants { .. }
+                | crate::mempool_desk::MempoolCommand::Cluster { .. }
+                | crate::mempool_desk::MempoolCommand::FeerateDiagram { .. }
+                | crate::mempool_desk::MempoolCommand::SpendingPrevouts { .. }
                 | crate::mempool_desk::MempoolCommand::Raw { .. }
                 | crate::mempool_desk::MempoolCommand::EstimateFee { .. }
                 | crate::mempool_desk::MempoolCommand::FindUnknown { .. }
@@ -1511,6 +1516,65 @@ impl ChainHandle {
     ) -> Result<Result<Vec<crate::mempool::EntryInfo>, crate::mempool::Error>, ChainCallError> {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Entries { reply })
             .await
+    }
+
+    pub(crate) async fn mempool_ancestors(
+        &self,
+        txid: crate::mempool::Hash,
+        verbose: bool,
+    ) -> Result<
+        Result<Option<crate::mempool_desk::MempoolRelatives>, crate::mempool::Error>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Ancestors {
+            txid,
+            verbose,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn mempool_descendants(
+        &self,
+        txid: crate::mempool::Hash,
+        verbose: bool,
+    ) -> Result<
+        Result<Option<crate::mempool_desk::MempoolRelatives>, crate::mempool::Error>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Descendants {
+            txid,
+            verbose,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn mempool_cluster(
+        &self,
+        txid: crate::mempool::Hash,
+    ) -> Result<Result<Option<crate::mempool::ClusterInfo>, crate::mempool::Error>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Cluster { txid, reply })
+            .await
+    }
+
+    pub(crate) async fn mempool_feerate_diagram(
+        &self,
+    ) -> Result<Result<Vec<crate::mempool::DiagramPoint>, crate::mempool::Error>, ChainCallError>
+    {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::FeerateDiagram { reply })
+            .await
+    }
+
+    pub(crate) async fn tx_spending_prevout(
+        &self,
+        outpoints: Vec<crate::transaction::OutPoint>,
+    ) -> Result<Vec<Option<crate::mempool::Hash>>, ChainCallError> {
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::SpendingPrevouts { outpoints, reply },
+        )
+        .await
     }
 
     pub(crate) async fn raw_mempool_transaction(

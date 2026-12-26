@@ -553,6 +553,26 @@ pub(crate) struct EntryInfo {
     pub(crate) is_unbroadcast: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClusterChunk {
+    pub(crate) fee_sats: i64,
+    pub(crate) weight: i64,
+    pub(crate) txids: Vec<Hash>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClusterInfo {
+    pub(crate) weight: i64,
+    pub(crate) tx_count: usize,
+    pub(crate) chunks: Vec<ClusterChunk>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiagramPoint {
+    pub(crate) weight: i64,
+    pub(crate) fee_sats: i64,
+}
+
 pub(crate) fn sat_per_kvb(fee: crate::transaction::Amount, virtual_size: usize) -> u64 {
     const { assert!(usize::BITS <= u128::BITS) };
     let fee = u128::try_from(fee.satoshis()).unwrap_or(0);
@@ -601,9 +621,20 @@ impl Mempool {
         self.entry(*self.entries.wtxids.get(&wtxid)?)
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn spender(&self, outpoint: crate::transaction::OutPoint) -> Option<&Entry> {
         self.entry(self.entries.spender(outpoint)?)
+    }
+
+    pub(crate) fn spending_prevouts(
+        &self,
+        outpoints: &[crate::transaction::OutPoint],
+    ) -> Vec<Option<Hash>> {
+        let mut spenders = Vec::with_capacity(outpoints.len());
+        for &outpoint in outpoints {
+            spenders.push(self.spender(outpoint).map(|entry| entry.transaction.txid()));
+        }
+        assert_eq!(spenders.len(), outpoints.len());
+        spenders
     }
 
     pub(crate) fn is_spent(&self, outpoint: crate::transaction::NonNullOutPoint) -> bool {
@@ -842,6 +873,112 @@ impl Mempool {
         }
         assert_eq!(ids.len(), self.entries.by_id.len());
         Ok(self.txids(ids))
+    }
+
+    pub(crate) fn ancestor_txids(&mut self, txid: Hash) -> Result<Option<Vec<Hash>>, Error> {
+        let Some(id) = self.entries.id(txid) else {
+            return Ok(None);
+        };
+        let mut ids = self.graph.ancestors(&[id], crate::txgraph::Level::Main)?;
+        let removed = ids.remove(&id);
+        assert!(removed);
+        let txids = self.txids(ids);
+        assert!(!txids.contains(&txid));
+        Ok(Some(txids))
+    }
+
+    pub(crate) fn ancestor_entries(&mut self, txid: Hash) -> Result<Option<Vec<EntryInfo>>, Error> {
+        let Some(txids) = self.ancestor_txids(txid)? else {
+            return Ok(None);
+        };
+        self.describe_all(&txids).map(Some)
+    }
+
+    pub(crate) fn descendant_txids(&mut self, txid: Hash) -> Result<Option<Vec<Hash>>, Error> {
+        let Some(id) = self.entries.id(txid) else {
+            return Ok(None);
+        };
+        let mut ids = self.graph.descendants(&[id], crate::txgraph::Level::Main)?;
+        let removed = ids.remove(&id);
+        assert!(removed);
+        let txids = self.txids(ids);
+        assert!(!txids.contains(&txid));
+        Ok(Some(txids))
+    }
+
+    pub(crate) fn descendant_entries(
+        &mut self,
+        txid: Hash,
+    ) -> Result<Option<Vec<EntryInfo>>, Error> {
+        let Some(txids) = self.descendant_txids(txid)? else {
+            return Ok(None);
+        };
+        self.describe_all(&txids).map(Some)
+    }
+
+    fn describe_all(&mut self, txids: &[Hash]) -> Result<Vec<EntryInfo>, Error> {
+        let mut entries = Vec::with_capacity(txids.len());
+        for &txid in txids {
+            entries.extend(self.describe(txid)?);
+        }
+        assert_eq!(entries.len(), txids.len());
+        Ok(entries)
+    }
+
+    pub(crate) fn cluster(&mut self, txid: Hash) -> Result<Option<ClusterInfo>, Error> {
+        let Some(id) = self.entries.id(txid) else {
+            return Ok(None);
+        };
+        let raw_chunks = self.graph.main_cluster_chunks(id)?;
+        assert!(!raw_chunks.is_empty());
+        let mut chunks = Vec::with_capacity(raw_chunks.len());
+        let mut weight = 0i64;
+        let mut tx_count = 0usize;
+        for chunk in raw_chunks {
+            let chunk_weight = i64::from(chunk.feerate.size);
+            assert!(chunk_weight > 0);
+            let txids = self.txids(chunk.txs);
+            assert!(!txids.is_empty());
+            weight += chunk_weight;
+            tx_count += txids.len();
+            chunks.push(ClusterChunk {
+                fee_sats: chunk.feerate.fee,
+                weight: chunk_weight,
+                txids,
+            });
+        }
+        assert!(weight > 0);
+        assert!(tx_count > 0);
+        Ok(Some(ClusterInfo {
+            weight,
+            tx_count,
+            chunks,
+        }))
+    }
+
+    pub(crate) fn feerate_diagram(&mut self) -> Result<Vec<DiagramPoint>, Error> {
+        let steps_max = self.entries.by_id.len();
+        let mut points = Vec::with_capacity(steps_max + 1);
+        points.push(DiagramPoint {
+            weight: 0,
+            fee_sats: 0,
+        });
+        let mut chunks = self.graph.block_builder()?;
+        let mut weight = 0i64;
+        let mut fee_sats = 0i64;
+        let mut steps = 0usize;
+        while let Some(chunk) = chunks.current() {
+            steps += 1;
+            assert!(steps <= steps_max);
+            let chunk_weight = i64::from(chunk.feerate.size);
+            assert!(chunk_weight > 0);
+            weight += chunk_weight;
+            fee_sats += chunk.feerate.fee;
+            points.push(DiagramPoint { weight, fee_sats });
+            chunks.include();
+        }
+        assert!(!points.is_empty());
+        Ok(points)
     }
 
     pub(crate) fn snapshot_for_persist(
@@ -2392,6 +2529,117 @@ mod tests {
             ..super::Evictions::default()
         };
         assert_eq!(stats.evictions, expected);
+    }
+
+    #[test]
+    fn read_queries_return_relatives_clusters_diagram_and_spenders() {
+        let mut pool = pool(10_000_000);
+        assert_eq!(
+            pool.feerate_diagram().unwrap(),
+            vec![super::DiagramPoint {
+                weight: 0,
+                fee_sats: 0,
+            }]
+        );
+        assert_eq!(pool.ancestor_txids(txid(99)).unwrap(), None);
+        assert_eq!(pool.ancestor_entries(txid(99)).unwrap(), None);
+        assert_eq!(pool.descendant_txids(txid(99)).unwrap(), None);
+        assert_eq!(pool.descendant_entries(txid(99)).unwrap(), None);
+        assert_eq!(pool.cluster(txid(99)).unwrap(), None);
+
+        let parent = spend(&[(txid(1), 0)], 1, 0);
+        let child = spend(&[(parent.txid(), 0)], 1, 0);
+        let solo = spend(&[(txid(2), 0)], 1, 0);
+        add(&mut pool, &parent, 1_000);
+        add(&mut pool, &child, 5_000);
+        add(&mut pool, &solo, 10_000);
+
+        assert_eq!(pool.ancestor_txids(parent.txid()).unwrap(), Some(vec![]));
+        assert_eq!(
+            pool.ancestor_txids(child.txid()).unwrap(),
+            Some(vec![parent.txid()])
+        );
+        assert_eq!(
+            pool.ancestor_entries(child.txid())
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.txid)
+                .collect::<Vec<_>>(),
+            vec![parent.txid()]
+        );
+        assert_eq!(
+            pool.descendant_txids(parent.txid()).unwrap(),
+            Some(vec![child.txid()])
+        );
+        assert_eq!(
+            pool.descendant_entries(parent.txid())
+                .unwrap()
+                .unwrap()
+                .iter()
+                .map(|entry| entry.txid)
+                .collect::<Vec<_>>(),
+            vec![child.txid()]
+        );
+        assert_eq!(pool.descendant_txids(child.txid()).unwrap(), Some(vec![]));
+
+        let cluster = pool.cluster(parent.txid()).unwrap().unwrap();
+        assert_eq!(pool.cluster(child.txid()).unwrap(), Some(cluster.clone()));
+        assert_eq!(cluster.tx_count, 2);
+        assert_eq!(cluster.chunks.len(), 1);
+        assert_eq!(cluster.chunks[0].fee_sats, 6_000);
+        assert_eq!(cluster.chunks[0].txids, vec![parent.txid(), child.txid()]);
+        assert_eq!(cluster.weight, cluster.chunks[0].weight);
+
+        let solo_cluster = pool.cluster(solo.txid()).unwrap().unwrap();
+        assert_eq!(solo_cluster.tx_count, 1);
+        assert_eq!(solo_cluster.chunks.len(), 1);
+        assert_eq!(solo_cluster.chunks[0].fee_sats, 10_000);
+        assert_eq!(solo_cluster.chunks[0].txids, vec![solo.txid()]);
+
+        let diagram = pool.feerate_diagram().unwrap();
+        assert_eq!(
+            diagram,
+            vec![
+                super::DiagramPoint {
+                    weight: 0,
+                    fee_sats: 0,
+                },
+                super::DiagramPoint {
+                    weight: solo_cluster.weight,
+                    fee_sats: 10_000,
+                },
+                super::DiagramPoint {
+                    weight: solo_cluster.weight + cluster.weight,
+                    fee_sats: 16_000,
+                },
+            ]
+        );
+
+        let outpoints = [
+            crate::transaction::OutPoint {
+                txid: txid(1),
+                vout: 0,
+            },
+            crate::transaction::OutPoint {
+                txid: parent.txid(),
+                vout: 0,
+            },
+            crate::transaction::OutPoint {
+                txid: txid(99),
+                vout: 7,
+            },
+        ];
+        assert_eq!(
+            pool.spending_prevouts(&outpoints),
+            vec![Some(parent.txid()), Some(child.txid()), None]
+        );
+        assert_eq!(
+            pool.spender(outpoints[0])
+                .map(|entry| entry.transaction.txid()),
+            Some(parent.txid())
+        );
+        assert_eq!(pool.spender(outpoints[2]), None);
     }
 
     #[test]

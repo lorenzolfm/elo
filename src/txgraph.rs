@@ -961,6 +961,29 @@ impl TxGraph {
         Ok(cluster.members.iter().map(|member| member.id).collect())
     }
 
+    pub(crate) fn main_cluster_chunks(&mut self, id: TxId) -> Result<Vec<ChunkTxs>, Error> {
+        let tx_count_max = self.limits.tx_count;
+        let mut scope = self.scope(Level::Main);
+        scope.settled()?;
+        let Some(location) = scope.find(id) else {
+            return Ok(Vec::new());
+        };
+        let cluster = scope.acceptable(location.cluster)?;
+        let chunks = cluster.chunks(location.cluster);
+        assert!(chunks.len() <= tx_count_max);
+        let mut result = Vec::with_capacity(chunks.len());
+        let mut tx_count = 0usize;
+        for chunk in &chunks {
+            let chunk_txs = cluster.chunk_txs(chunk);
+            assert!(!chunk_txs.txs.is_empty());
+            tx_count += chunk_txs.txs.len();
+            result.push(chunk_txs);
+        }
+        assert_eq!(tx_count, cluster.members.len());
+        assert!(!result.is_empty());
+        Ok(result)
+    }
+
     fn relatives(
         &mut self,
         ids: &[TxId],
@@ -2740,6 +2763,30 @@ mod tests {
             }
             support::txgraph(&data);
         }
+    }
+
+    #[test]
+    fn main_cluster_chunks_returns_mining_order_chunks() {
+        let mut graph = TxGraph::new(LIMITS, 1);
+        assert_eq!(graph.main_cluster_chunks(TxId(99)).unwrap(), Vec::new());
+
+        let chain_split = chain(&mut graph, &[(50, 10), (10, 10)]);
+        let split_chunks = graph.main_cluster_chunks(chain_split[0]).unwrap();
+        assert_eq!(split_chunks.len(), 2);
+        assert_eq!(split_chunks[0].txs, vec![chain_split[0]]);
+        assert_eq!(split_chunks[0].feerate, fee(50, 10));
+        assert_eq!(split_chunks[1].txs, vec![chain_split[1]]);
+        assert_eq!(split_chunks[1].feerate, fee(10, 10));
+        assert_eq!(
+            graph.main_cluster_chunks(chain_split[1]).unwrap(),
+            split_chunks
+        );
+
+        let chain_merged = chain(&mut graph, &[(10, 10), (50, 10)]);
+        let merged_chunks = graph.main_cluster_chunks(chain_merged[0]).unwrap();
+        assert_eq!(merged_chunks.len(), 1);
+        assert_eq!(merged_chunks[0].txs, vec![chain_merged[0], chain_merged[1]]);
+        assert_eq!(merged_chunks[0].feerate, fee(60, 20));
     }
 
     #[test]
