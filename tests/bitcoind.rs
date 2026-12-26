@@ -7761,17 +7761,17 @@ fn zmq_publishes_transactions_on_mempool_accept_and_block_connect() {
         .unwrap()
         .port();
     let cookie = elo_datadir.0.join("regtest/.cookie");
-    let bitcoin_cli =
-        std::env::var_os("BITCOIN_CLI").expect("BITCOIN_CLI holds the path of bitcoin-cli");
-    let sent = std::process::Command::new(bitcoin_cli)
-        .arg("-regtest")
-        .arg("-rpcconnect=127.0.0.1")
-        .arg(format!("-rpcport={rpc_port}"))
-        .arg(format!("-rpccookiefile={}", cookie.display()))
-        .arg("sendrawtransaction")
-        .arg(&tx_hex)
-        .output()
-        .unwrap();
+    let rpc_port_arg = format!("-rpcport={rpc_port}");
+    let cookie_arg = format!("-rpccookiefile={}", cookie.display());
+    let sent = cli_command(
+        &[
+            "-regtest",
+            "-rpcconnect=127.0.0.1",
+            &rpc_port_arg,
+            &cookie_arg,
+        ],
+        &["sendrawtransaction", &tx_hex],
+    );
     assert!(
         sent.status.success(),
         "sendrawtransaction failed: {}",

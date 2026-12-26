@@ -1,8 +1,16 @@
 const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
 
-const BLOCK_BURST_MESSAGES_PER_TOPIC: usize = 4_096;
+const VALID_TRANSACTION_SIZE_MIN: usize =
+    <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
+        + <crate::transaction::TxIn as crate::transaction::SizeMin>::SIZE_MIN
+        + <crate::transaction::TxOut as crate::transaction::SizeMin>::SIZE_MIN;
 
-const MESSAGE_CHANNEL_CAPACITY: usize = Topic::ALL.len() * BLOCK_BURST_MESSAGES_PER_TOPIC;
+const BLOCK_VALID_TRANSACTIONS_MAX: usize = (crate::transaction::BLOCK_BASE_SIZE_MAX
+    - crate::block::BLOCK_HEADER_SIZE)
+    / VALID_TRANSACTION_SIZE_MIN;
+
+const MESSAGE_CHANNEL_CAPACITY: usize =
+    2 * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 2 * BLOCK_VALID_TRANSACTIONS_MAX;
 
 const SUBSCRIBERS_MAX: usize = 64;
 
@@ -48,7 +56,17 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
-const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 16_384);
+const _: () = assert!(VALID_TRANSACTION_SIZE_MIN == 60);
+const _: () = assert!(BLOCK_VALID_TRANSACTIONS_MAX == 16_665);
+const _: () = assert!(
+    BLOCK_VALID_TRANSACTIONS_MAX * VALID_TRANSACTION_SIZE_MIN
+        <= crate::transaction::BLOCK_BASE_SIZE_MAX - crate::block::BLOCK_HEADER_SIZE
+);
+const _: () = assert!(
+    (BLOCK_VALID_TRANSACTIONS_MAX + 1) * VALID_TRANSACTION_SIZE_MIN
+        > crate::transaction::BLOCK_BASE_SIZE_MAX - crate::block::BLOCK_HEADER_SIZE
+);
+const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 35_378);
 const _: () = assert!(
     MESSAGE_CHANNEL_CAPACITY >= Topic::ALL.len() * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
 );
@@ -107,41 +125,63 @@ fn append_block_bodies(
     block: &crate::block::CheckedBlock,
     bodies: &mut Vec<BlockBody>,
 ) {
-    if topics.contains(Topic::RawBlock) {
+    let tx_count = block.transactions_count().get();
+    assert!(tx_count <= BLOCK_VALID_TRANSACTIONS_MAX);
+    let wants_rawblock = topics.contains(Topic::RawBlock);
+    let wants_hashblock = topics.contains(Topic::HashBlock);
+    let wants_rawtx = topics.contains(Topic::RawTx);
+    let wants_hashtx = topics.contains(Topic::HashTx);
+    let additional = usize::from(wants_rawblock)
+        + usize::from(wants_hashblock)
+        + tx_count * (usize::from(wants_rawtx) + usize::from(wants_hashtx));
+    let len_before = bodies.len();
+    bodies.reserve(additional);
+
+    if wants_rawblock {
         bodies.push(BlockBody {
             topic: Topic::RawBlock,
             body: std::sync::Arc::from(block.raw()),
         });
     }
-    if topics.contains(Topic::HashBlock) {
+    if wants_hashblock {
         bodies.push(BlockBody {
             topic: Topic::HashBlock,
             body: reversed_hash(block.position().hash()),
         });
     }
-    if topics.contains(Topic::RawTx) {
+    if wants_rawtx {
         let raw = block.raw();
         let mut input = &raw[crate::block::BLOCK_HEADER_SIZE..];
         let Ok(count) = crate::serialize::read_compact_size(&mut input) else {
             unreachable!("checked block has valid transaction count");
         };
-        assert_eq!(count, block.transactions_count().get());
+        assert_eq!(count, tx_count);
         let coinbase_txid = block.coinbase().txid();
-        let regular_txs = block.rest();
-        for index in 0..count {
+        let Ok(coinbase_span) = crate::transaction::scan_raw(&mut input) else {
+            unreachable!("checked block has valid raw coinbase transaction");
+        };
+        debug_assert_eq!(coinbase_span.txid(), coinbase_txid);
+        bodies.push(BlockBody {
+            topic: Topic::RawTx,
+            body: std::sync::Arc::from(coinbase_span.raw()),
+        });
+        if wants_hashtx {
+            bodies.push(BlockBody {
+                topic: Topic::HashTx,
+                body: reversed_hash(coinbase_txid),
+            });
+        }
+        for transaction in block.rest() {
             let Ok(span) = crate::transaction::scan_raw(&mut input) else {
                 unreachable!("checked block has valid raw transaction");
             };
+            let txid = transaction.txid();
+            debug_assert_eq!(span.txid(), txid);
             bodies.push(BlockBody {
                 topic: Topic::RawTx,
                 body: std::sync::Arc::from(span.raw()),
             });
-            if topics.contains(Topic::HashTx) {
-                let txid = if index == 0 {
-                    coinbase_txid
-                } else {
-                    regular_txs[index - 1].txid()
-                };
+            if wants_hashtx {
                 bodies.push(BlockBody {
                     topic: Topic::HashTx,
                     body: reversed_hash(txid),
@@ -149,7 +189,7 @@ fn append_block_bodies(
             }
         }
         assert!(input.is_empty());
-    } else if topics.contains(Topic::HashTx) {
+    } else if wants_hashtx {
         bodies.push(BlockBody {
             topic: Topic::HashTx,
             body: reversed_hash(block.coinbase().txid()),
@@ -161,6 +201,7 @@ fn append_block_bodies(
             });
         }
     }
+    assert_eq!(bodies.len() - len_before, additional);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +234,18 @@ pub(crate) struct BlockBody {
     body: std::sync::Arc<[u8]>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct BlockBatch {
+    bodies: Vec<BlockBody>,
+    leaves_initial_download: bool,
+}
+
+impl BlockBatch {
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Message {
     topic: Topic,
@@ -214,22 +267,23 @@ impl MessageSender {
         (self.clock)()
     }
 
-    pub(crate) fn block_bodies<'a>(
-        &mut self,
+    pub(crate) fn block_batch<'a>(
+        &self,
         blocks: impl Iterator<Item = &'a crate::block::CheckedBlock>,
         is_initial_download: bool,
-    ) -> Vec<BlockBody> {
-        if !is_initial_download {
-            self.has_left_initial_download = true;
-        }
-        if !self.has_left_initial_download {
-            return Vec::new();
+    ) -> BlockBatch {
+        let leaves_initial_download = !is_initial_download;
+        if !self.has_left_initial_download && !leaves_initial_download {
+            return BlockBatch::empty();
         }
         let mut bodies = Vec::new();
         for block in blocks {
             append_block_bodies(self.topics, block, &mut bodies);
         }
-        bodies
+        BlockBatch {
+            bodies,
+            leaves_initial_download,
+        }
     }
 
     pub(crate) fn publish_transaction(
@@ -245,6 +299,10 @@ impl MessageSender {
         }
         if self.topics.contains(Topic::RawTx) {
             let raw = transaction.encoded(crate::protocol::TxEncoding::Witness);
+            assert!(
+                raw.len()
+                    >= <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
+            );
             self.send(Topic::RawTx, std::sync::Arc::from(raw));
         }
         if self.topics.contains(Topic::HashTx) {
@@ -252,13 +310,20 @@ impl MessageSender {
         }
     }
 
-    pub(crate) fn send_all(&mut self, bodies: Vec<BlockBody>) {
-        for BlockBody { topic, body } in bodies {
+    pub(crate) fn send_batch(&mut self, batch: BlockBatch) {
+        if batch.leaves_initial_download {
+            self.has_left_initial_download = true;
+        }
+        if !batch.bodies.is_empty() {
+            assert!(self.has_left_initial_download);
+        }
+        for BlockBody { topic, body } in batch.bodies {
             self.send(topic, body);
         }
     }
 
     fn send(&mut self, topic: Topic, body: std::sync::Arc<[u8]>) {
+        assert!(self.topics.contains(topic));
         let next_sequence = &mut self.sequences[topic.index()];
         let sequence = *next_sequence;
         *next_sequence = sequence.wrapping_add(1);
@@ -346,6 +411,7 @@ fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)>
             None => endpoints.push((address, TopicSet::only(topic))),
         }
     }
+    assert!(endpoints.len() <= Topic::ALL.len());
     endpoints
 }
 
@@ -1878,5 +1944,51 @@ mod tests {
             })
             .await;
         }));
+    }
+
+    #[test]
+    fn dropped_block_batch_does_not_latch_initial_download_exit() {
+        let ok_hex = crate::fixtures::mempool_accept::TRANSACTIONS
+            .iter()
+            .find(|(_, _, expected)| *expected == "ok")
+            .unwrap()
+            .1;
+        let tx = crate::mempool::UnconfirmedTransaction::new(crate::fixtures::transaction(ok_hex))
+            .unwrap();
+        let (mut sender, mut published) = super::test_support::channel_with_topics(
+            &[super::Topic::RawTx, super::Topic::HashTx],
+            || 0,
+        );
+
+        let uncommitted = sender.block_batch(std::iter::empty(), false);
+        assert!(uncommitted.leaves_initial_download);
+        drop(uncommitted);
+        assert!(!sender.has_left_initial_download);
+
+        sender.publish_transaction(&tx, true);
+        assert_eq!(published.take(), None);
+
+        let committed = sender.block_batch(std::iter::empty(), false);
+        sender.send_batch(committed);
+        assert!(sender.has_left_initial_download);
+
+        sender.publish_transaction(&tx, true);
+        assert_eq!(
+            published.take(),
+            Some((
+                super::Topic::RawTx,
+                tx.encoded(crate::protocol::TxEncoding::Witness),
+                0
+            ))
+        );
+        assert_eq!(
+            published.take(),
+            Some((
+                super::Topic::HashTx,
+                super::reversed_hash(tx.txid()).to_vec(),
+                0
+            ))
+        );
+        assert_eq!(published.take(), None);
     }
 }

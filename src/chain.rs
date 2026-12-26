@@ -657,7 +657,7 @@ struct UncommittedBatch {
     connected_before: usize,
     rollbacks: Vec<(crate::utxo::BatchBlockRollback, crate::pow::Work)>,
     logged: Vec<LoggedBlock>,
-    zmq_bodies: Vec<crate::zmq::BlockBody>,
+    zmq_batch: crate::zmq::BlockBatch,
 }
 
 #[derive(Clone, Debug)]
@@ -2720,22 +2720,22 @@ impl ChainInner {
         self.zmq_sender = Some(sender);
     }
 
-    fn zmq_bodies(
-        &mut self,
+    fn zmq_batch(
+        &self,
         first: &crate::block::CheckedBlock,
         rest: &[&crate::block::CheckedBlock],
-    ) -> Vec<crate::zmq::BlockBody> {
-        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
-        let Some(sender) = &mut self.zmq_sender else {
-            return Vec::new();
+    ) -> crate::zmq::BlockBatch {
+        let Some(sender) = &self.zmq_sender else {
+            return crate::zmq::BlockBatch::empty();
         };
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
         let is_initial_download = is_initial_download(
             self.connected_work,
             self.work_min,
             best_block.time,
             sender.clock(),
         );
-        sender.block_bodies(
+        sender.block_batch(
             std::iter::once(first).chain(rest.iter().copied()),
             is_initial_download,
         )
@@ -2745,10 +2745,11 @@ impl ChainInner {
         &mut self,
         transaction: &crate::mempool::UnconfirmedTransaction,
     ) {
-        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
+        assert!(!self.has_uncommitted_batch());
         let Some(sender) = &mut self.zmq_sender else {
             return;
         };
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
         let is_initial_download = is_initial_download(
             self.connected_work,
             self.work_min,
@@ -4976,14 +4977,14 @@ impl ChainInner {
     }
 
     fn publish_batch(&mut self, mut batch: Option<UncommittedBatch>) {
-        let zmq_bodies = match &mut batch {
-            Some(batch) => std::mem::take(&mut batch.zmq_bodies),
-            None => Vec::new(),
+        let zmq_batch = match &mut batch {
+            Some(batch) => std::mem::take(&mut batch.zmq_batch),
+            None => crate::zmq::BlockBatch::empty(),
         };
         self.accept_batch(batch);
         self.publish_snapshot();
         if let Some(sender) = &mut self.zmq_sender {
-            sender.send_all(zmq_bodies);
+            sender.send_batch(zmq_batch);
         }
     }
 
@@ -5656,7 +5657,7 @@ impl ChainInner {
             } else {
                 Vec::new()
             },
-            zmq_bodies: self.zmq_bodies(first, &rest[..connected_rest_len]),
+            zmq_batch: self.zmq_batch(first, &rest[..connected_rest_len]),
         };
         if self.utxo.needs_flush() {
             self.utxo_io = UtxoIo::CheckpointReady(Some(batch));

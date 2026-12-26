@@ -181,9 +181,11 @@ impl MempoolDesk {
                 let result = self.mempool.accept(chain, *transaction, clock);
                 if result.is_ok() {
                     self.announce(txid);
-                    if let Some(entry) = self.mempool.get(txid) {
-                        chain.publish_zmq_transaction(&entry.transaction);
-                    }
+                    let entry = self
+                        .mempool
+                        .get(txid)
+                        .expect("accepted transaction is in mempool");
+                    chain.publish_zmq_transaction(&entry.transaction);
                 }
                 let _ = reply.send(result);
             }
@@ -197,13 +199,15 @@ impl MempoolDesk {
                 let result = self
                     .mempool
                     .send(chain, *transaction, sat_per_kvb_max, clock);
-                if result.is_ok() {
+                if let Ok(sent) = result {
                     self.announce(txid);
-                }
-                if matches!(result, Ok(crate::mempool_accept::Sent::Accepted))
-                    && let Some(entry) = self.mempool.get(txid)
-                {
-                    chain.publish_zmq_transaction(&entry.transaction);
+                    if sent == crate::mempool_accept::Sent::Accepted {
+                        let entry = self
+                            .mempool
+                            .get(txid)
+                            .expect("accepted transaction is in mempool");
+                        chain.publish_zmq_transaction(&entry.transaction);
+                    }
                 }
                 let _ = reply.send(result);
             }
