@@ -219,14 +219,14 @@ pub(crate) enum Failure {
 
 #[derive(Debug)]
 enum HeadError {
-    Io(std::io::Error),
+    Io,
     Closed,
     TooLong,
 }
 
 #[derive(Debug)]
 enum BodyError {
-    Io(std::io::Error),
+    Io,
     Closed,
     Malformed,
     TooLarge,
@@ -268,6 +268,7 @@ enum ExchangePhase {
     Waits,
 }
 
+#[derive(Debug)]
 enum ExchangeError<E> {
     Io,
     Timeout,
@@ -829,7 +830,7 @@ async fn exchange_once_async<'a, E>(
                         Err(BodyError::Closed) => {
                             return Ok(Exchanged::Replied(Connection::Close));
                         }
-                        Err(BodyError::Io(_)) => return Err(ExchangeOnceError::Io),
+                        Err(BodyError::Io) => return Err(ExchangeOnceError::Io),
                     }
                 }
             },
@@ -838,7 +839,7 @@ async fn exchange_once_async<'a, E>(
         },
         Err(HeadError::TooLong) => Response::RequestHeaderFieldsTooLarge,
         Err(HeadError::Closed) => return Ok(Exchanged::Replied(Connection::Close)),
-        Err(HeadError::Io(_)) => return Err(ExchangeOnceError::Io),
+        Err(HeadError::Io) => return Err(ExchangeOnceError::Io),
     };
     write_response(stream, &refused, Connection::Close).await?;
     Ok(Exchanged::Refused)
@@ -905,7 +906,7 @@ async fn read_head(
         let read = stream
             .read(&mut buffer[filled..])
             .await
-            .map_err(HeadError::Io)?;
+            .map_err(|_| HeadError::Io)?;
         if read == 0 {
             return Err(HeadError::Closed);
         }
@@ -946,7 +947,7 @@ async fn read_body(
         let read = stream
             .read(&mut body[filled..])
             .await
-            .map_err(BodyError::Io)?;
+            .map_err(|_| BodyError::Io)?;
         if read == 0 {
             return Err(BodyError::Closed);
         }
@@ -982,7 +983,7 @@ impl<S: tokio::io::AsyncRead + Unpin> ChunkReader<'_, S> {
             .stream
             .read(&mut self.pending[filled..])
             .await
-            .map_err(BodyError::Io)?;
+            .map_err(|_| BodyError::Io)?;
         self.pending.truncate(filled + read);
         if read == 0 {
             return Err(BodyError::Closed);
@@ -1382,7 +1383,9 @@ mod tests {
             &mut server,
             config,
             &|_| super::HeadDecision::ReadBody(config.body_length_max),
-            &async |request| super::Answer::Reply(handler(request)),
+            &async |request| {
+                Ok::<_, std::convert::Infallible>(super::Answer::Reply(handler(request)))
+            },
             || false,
             &std::cell::Cell::new(super::ExchangePhase::Active),
         )
@@ -2597,8 +2600,9 @@ mod tests {
 
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
             let (mut server, _) = listener.accept().await.unwrap();
-            let echo_async =
-                async |request: super::Request<'_>| super::Answer::Reply(echo(request));
+            let echo_async = async |request: super::Request<'_>| {
+                Ok::<_, std::convert::Infallible>(super::Answer::Reply(echo(request)))
+            };
             let phase = std::cell::Cell::new(super::ExchangePhase::Active);
             let check_head =
                 |_: super::RequestHead<'_>| super::HeadDecision::ReadBody(config.body_length_max);
