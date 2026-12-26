@@ -111,6 +111,22 @@ impl Subnet {
         self.contains(crate::net::NetAddr::from(ip))
     }
 
+    pub(crate) fn is_loopback(self) -> bool {
+        match self.0 {
+            Range::Ipv4 { network, prefix } => {
+                assert!(prefix <= IPV4_BITS);
+                assert_eq!(network & ipv4_mask(prefix), network);
+                prefix >= 8 && (network & ipv4_mask(8)) == u32::from_be_bytes([127, 0, 0, 0])
+            }
+            Range::Ipv6 { network, prefix } => {
+                assert!(prefix <= IPV6_BITS);
+                assert_eq!(network & ipv6_mask(prefix), network);
+                prefix == IPV6_BITS && network == 1
+            }
+            Range::Onion(_) => false,
+        }
+    }
+
     pub(crate) fn contains(self, address: crate::net::NetAddr) -> bool {
         match (self.0, address.canonical()) {
             (Range::Ipv4 { network, prefix }, crate::net::NetAddr::V4(ip)) => {
@@ -437,5 +453,42 @@ mod tests {
         );
         assert_eq!(bans.add(more, lasts(10), 101), Ok(()));
         assert_eq!(bans.list().len(), super::BANNED_MAX);
+    }
+
+    #[test]
+    fn subnet_is_loopback_matches_only_loopback_subsets() {
+        assert!(super::Subnet::loopback_v4().is_loopback());
+        assert!(super::Subnet::loopback_v6().is_loopback());
+        for text in [
+            "127.0.0.0/8",
+            "127.0.0.1",
+            "127.0.0.1/32",
+            "127.0.0.0/16",
+            "127.255.255.255/32",
+            "::ffff:127.0.0.1",
+            "::ffff:127.0.0.1/32",
+            "::1",
+            "::1/128",
+        ] {
+            let subnet = super::Subnet::parse_ip_or_cidr(text).unwrap();
+            assert!(subnet.is_loopback(), "{text}");
+        }
+        for text in [
+            "126.0.0.0/7",
+            "0.0.0.0/0",
+            "128.0.0.0/8",
+            "10.0.0.0/8",
+            "192.0.2.1/32",
+            "::ffff:192.0.2.1",
+            "::/127",
+            "::/0",
+            "::2/128",
+            "2001:db8::/32",
+        ] {
+            let subnet = super::Subnet::parse_ip_or_cidr(text).unwrap();
+            assert!(!subnet.is_loopback(), "{text}");
+        }
+        let onion = super::Subnet::host(crate::net::NetAddr::TorV3([7; 32]));
+        assert!(!onion.is_loopback());
     }
 }

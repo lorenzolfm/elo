@@ -1585,11 +1585,12 @@ fn rpc_matches_bitcoind_via_bitcoin_cli_and_stops_cleanly() {
         "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
-    let (rpc_addr, rpc_cookie) = rpc_event
+    let (rpc_addr, rest) = rpc_event
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
         .split_once(" cookie=")
         .unwrap();
+    let rpc_cookie = rest.split_once(" allowip=").unwrap().0;
     let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
     let cookie_path = datadir.0.join("regtest").join(".cookie");
     assert_eq!(rpc_cookie.trim_matches('"'), cookie_path.to_str().unwrap());
@@ -2249,11 +2250,12 @@ fn rpc_without_datadir_requires_cookie_flag_and_works_with_rpccookiefile() {
         "regtest",
     ]);
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
-    let (rpc_addr, rpc_cookie) = rpc_event
+    let (rpc_addr, rest) = rpc_event
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
         .split_once(" cookie=")
         .unwrap();
+    let rpc_cookie = rest.split_once(" allowip=").unwrap().0;
     let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
     assert_eq!(rpc_cookie.trim_matches('"'), cookie_arg);
     assert!(cookie_path.exists());
@@ -2338,6 +2340,9 @@ fn serves_rpc_to_users_without_a_file_and_refuses_what_bitcoind_refuses() {
     let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
     let elo_address: std::net::SocketAddr = rpc_event
         .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .split(' ')
+        .next()
         .unwrap()
         .parse()
         .unwrap();
@@ -5928,11 +5933,12 @@ fn metrics_binds_after_migration_and_serves_immediately() {
         "{metrics}"
     );
     let rpc = elo.event("rpc", END_TIMEOUT);
-    let (rpc_address, cookie) = rpc
+    let (rpc_address, rest) = rpc
         .strip_prefix("level=info event=rpc address=")
         .unwrap()
         .split_once(" cookie=")
         .unwrap();
+    let cookie = rest.split_once(" allowip=").unwrap().0;
     let rpc_address: std::net::SocketAddr = rpc_address.parse().unwrap();
     assert!(rpc_address.ip().is_loopback());
     assert_ne!(rpc_address.port(), 0);

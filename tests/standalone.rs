@@ -471,7 +471,7 @@ fn rest_and_getblock_serve_blocks_with_their_spent_outputs_and_rest_is_off_by_de
     );
     let log = elo.stop();
     let line = rpc_line(&log);
-    assert!(line.ends_with(" rest=true"), "{line}");
+    assert!(line.contains(" rest=true "), "{line}");
 
     let elo = Elo::start(&datadir, &[]);
     let (head, _) = elo.request("GET", "/rest/chaininfo.json");

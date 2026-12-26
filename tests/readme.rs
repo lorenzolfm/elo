@@ -1533,7 +1533,7 @@ fn drift_checks_detect_removed_interfaces() {
     assert!(check_cli_parity(&reference, &main_rs, &swapped).is_err());
 
     let missing_event = reference.replacen(
-        "| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |\n",
+        "| `rpc` | `info` | `address` `allowip` `allowip_count` `whitelist_rules` `default_allow`: elo serves JSON-RPC there (`allowip` is `loopback` or `remote`, `allowip_count` is the allowlist entry count, `whitelist_rules` is the per-user whitelist count, and `default_allow` is whether unlisted users can call all methods). With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |\n",
         "",
         1,
     );

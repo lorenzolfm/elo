@@ -446,8 +446,8 @@ level=info event=stop signal=SIGTERM
 | `stall` | `warn` | `peer` `kind` `elapsed_s`: the peer has not answered in time (`kind` is `block`, `ping` or `chain_sync`) |
 | `stale_tip` | `warn` | `height` `tip_age_s`: the chain tip is stale and elo starts extra-outbound peer recovery |
 | `metrics` | `info` | `address`: elo serves its metrics there |
-| `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |
-| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
+| `rpc` | `info` | `address` `allowip` `allowip_count` `whitelist_rules` `default_allow`: elo serves JSON-RPC there (`allowip` is `loopback` or `remote`, `allowip_count` is the allowlist entry count, `whitelist_rules` is the per-user whitelist count, and `default_allow` is whether unlisted users can call all methods). With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |
+| `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address and `--rpc-allowip` permits non-loopback clients with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `rpc_denied` | `warn` | `reason` `peer` `user` `method` `suppressed`: an RPC or REST request was denied by access control (`reason` is `allowip`, `allowip_dropped`, `whitelist` or `whitelist_default`; `peer` is emitted for IP rejections, `user` and `method` for whitelist rejections, and `suppressed` when lines were coalesced under the rate limit of at most 8 lines each 5 s) |
 | `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) there |
