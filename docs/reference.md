@@ -739,6 +739,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
+| `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
 
 On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks
 do not have this field.

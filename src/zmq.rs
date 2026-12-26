@@ -1,4 +1,4 @@
-const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
+pub const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
 
 const VALID_TRANSACTION_SIZE_MIN: usize =
     <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
@@ -101,6 +101,13 @@ impl Topic {
             Topic::HashBlock => "hashblock",
             Topic::RawTx => "rawtx",
             Topic::HashTx => "hashtx",
+        }
+    }
+
+    pub const fn notification_type(self) -> &'static str {
+        match self {
+            Topic::RawBlock => "pubrawblock",
+            Topic::HashBlock => "pubhashblock",
         }
     }
 
@@ -384,6 +391,13 @@ impl MessageReceiver {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notification {
+    pub topic: Topic,
+    pub address: std::net::SocketAddr,
+    pub hwm: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Addresses {
     pub rawblock: Option<std::net::SocketAddr>,
     pub hashblock: Option<std::net::SocketAddr>,
@@ -491,6 +505,14 @@ impl Publisher {
                 .topics
                 .iter()
                 .map(|topic| (topic, endpoint.address))
+        })
+    }
+
+    pub fn notifications(&self) -> impl Iterator<Item = Notification> {
+        self.addresses().map(|(topic, address)| Notification {
+            topic,
+            address,
+            hwm: SUBSCRIBER_QUEUE_CAPACITY,
         })
     }
 
@@ -1565,6 +1587,16 @@ mod tests {
                     .into_iter()
                     .eq(publisher.addresses().map(|(topic, _)| topic))
             );
+            let notifications: Vec<_> = publisher.notifications().collect();
+            assert_eq!(notifications.len(), 2);
+            assert_eq!(notifications[0].topic, super::Topic::RawBlock);
+            assert_eq!(notifications[0].topic.notification_type(), "pubrawblock");
+            assert_eq!(notifications[0].hwm, super::SUBSCRIBER_QUEUE_CAPACITY);
+            assert_ne!(notifications[0].address.port(), 0);
+            assert_eq!(notifications[1].topic, super::Topic::HashBlock);
+            assert_eq!(notifications[1].topic.notification_type(), "pubhashblock");
+            assert_eq!(notifications[1].hwm, super::SUBSCRIBER_QUEUE_CAPACITY);
+            assert_ne!(notifications[1].address.port(), 0);
         });
     }
 

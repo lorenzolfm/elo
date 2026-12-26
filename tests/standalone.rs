@@ -831,3 +831,52 @@ fn generatetoaddress_commits_1000_blocks_in_one_call_persists_tip_and_returns_pa
     );
     elo.stop();
 }
+
+#[test]
+fn getzmqnotifications_reports_active_and_disabled_publishers() {
+    let datadir = TempDir::new("zmq-notifications");
+
+    let elo = Elo::start(&datadir, &[]);
+    let disabled = elo.result("getzmqnotifications", "[]");
+    assert!(disabled.contains("\"result\":[]"), "{disabled}");
+    elo.stop();
+
+    let elo = Elo::start(
+        &datadir,
+        &[
+            "--zmqpubrawblock",
+            "127.0.0.1:0",
+            "--zmqpubhashblock",
+            "127.0.0.1:0",
+        ],
+    );
+    let enabled = elo.result("getzmqnotifications", "[]");
+    let logs = elo.stop();
+
+    let mut raw_addr = None;
+    let mut hash_addr = None;
+    for line in &logs {
+        if line.contains("event=zmq ") {
+            let mut topic = None;
+            let mut address = None;
+            for part in line.split_whitespace() {
+                if let Some(value) = part.strip_prefix("topic=") {
+                    topic = Some(value);
+                } else if let Some(value) = part.strip_prefix("address=") {
+                    address = Some(value);
+                }
+            }
+            match (topic, address) {
+                (Some("rawblock"), Some(addr)) => raw_addr = Some(addr),
+                (Some("hashblock"), Some(addr)) => hash_addr = Some(addr),
+                _ => {}
+            }
+        }
+    }
+    let raw_addr = raw_addr.expect("zmq rawblock log line");
+    let hash_addr = hash_addr.expect("zmq hashblock log line");
+    let expected = format!(
+        r#""result":[{{"type":"pubrawblock","address":"tcp://{raw_addr}","hwm":1000}},{{"type":"pubhashblock","address":"tcp://{hash_addr}","hwm":1000}}]"#
+    );
+    assert!(enabled.contains(&expected), "{enabled}");
+}
