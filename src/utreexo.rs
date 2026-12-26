@@ -503,10 +503,75 @@ pub(crate) fn merge_sorted_pos_values<T>(
     Ok(merged)
 }
 
+trait ProofTreeVisitor {
+    type Value;
+    type Error: From<Error>;
+
+    fn on_root(&mut self, _row: u8, _value: Self::Value) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn on_sibling_pair(
+        &mut self,
+        left: Self::Value,
+        right: Self::Value,
+    ) -> Result<Self::Value, Self::Error>;
+    fn on_unpaired(&mut self, pos: u64, value: Self::Value) -> Result<Self::Value, Self::Error>;
+}
+
+fn walk_proof_tree<V: ProofTreeVisitor>(
+    num_leaves: u64,
+    rows: u8,
+    targets_by_row: Vec<Vec<(u64, V::Value)>>,
+    visitor: &mut V,
+) -> Result<(), V::Error> {
+    assert_eq!(targets_by_row.len(), usize::from(rows) + 1);
+    let mut current: Vec<(u64, V::Value)> = Vec::new();
+    for (row, row_targets) in (0..=rows).zip(targets_by_row) {
+        current = merge_sorted_pos_values(current, row_targets)?;
+        let root_pos =
+            (((num_leaves >> row) & 1) == 1).then(|| root_position(num_leaves, row, rows));
+        let mut next = Vec::with_capacity(current.len());
+        let mut iter = current.into_iter().peekable();
+        while let Some((pos, value)) = iter.next() {
+            if root_pos == Some(pos) {
+                visitor.on_root(row, value)?;
+            } else if (pos & 1) == 0
+                && iter
+                    .peek()
+                    .is_some_and(|(next_pos, _)| *next_pos == pos + 1)
+            {
+                let (_, right_value) = iter.next().expect("peeked sibling exists");
+                let parent_value = visitor.on_sibling_pair(value, right_value)?;
+                next.push((parent_pos(pos, rows), parent_value));
+            } else {
+                let parent_value = visitor.on_unpaired(pos, value)?;
+                next.push((parent_pos(pos, rows), parent_value));
+            }
+        }
+        current = next;
+    }
+    assert!(current.is_empty());
+    Ok(())
+}
+
 pub(crate) fn expected_proof_hashes(
     num_leaves: u64,
     sorted_targets: &[u64],
 ) -> Result<usize, Error> {
+    struct ProofHashCounter(usize);
+    impl ProofTreeVisitor for ProofHashCounter {
+        type Value = ();
+        type Error = Error;
+
+        fn on_sibling_pair(&mut self, (): (), (): ()) -> Result<(), Error> {
+            Ok(())
+        }
+        fn on_unpaired(&mut self, _pos: u64, (): ()) -> Result<(), Error> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
     if num_leaves > LEAVES_MAX {
         return Err(Error::ForestFull);
     }
@@ -529,35 +594,11 @@ pub(crate) fn expected_proof_hashes(
         };
         targets_by_row[usize::from(row)].push((pos, ()));
     }
-    let mut proof_count = 0usize;
-    let mut current: Vec<(u64, ())> = Vec::new();
-    for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-        let row = u8::try_from(row_usize).expect("row index fits in u8");
-        current = merge_sorted_pos_values(current, row_targets)?;
-        let root_pos =
-            (((num_leaves >> row) & 1) == 1).then(|| root_position(num_leaves, row, rows));
-        let mut next = Vec::with_capacity(current.len());
-        let mut iter = current.into_iter().peekable();
-        while let Some((pos, ())) = iter.next() {
-            if root_pos == Some(pos) {
-            } else if (pos & 1) == 0
-                && iter
-                    .peek()
-                    .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
-            {
-                let _ = iter.next().expect("peeked sibling exists");
-                next.push((parent_pos(pos, rows), ()));
-            } else {
-                proof_count += 1;
-                next.push((parent_pos(pos, rows), ()));
-            }
-        }
-        current = next;
-    }
-    assert!(current.is_empty());
-    validate_proof_hash_count(sorted_targets.len(), proof_count)?;
-    assert!(proof_count <= PROOF_HASHES_MAX);
-    Ok(proof_count)
+    let mut visitor = ProofHashCounter(0);
+    walk_proof_tree(num_leaves, rows, targets_by_row, &mut visitor)?;
+    validate_proof_hash_count(sorted_targets.len(), visitor.0)?;
+    assert!(visitor.0 <= PROOF_HASHES_MAX);
+    Ok(visitor.0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -751,53 +792,54 @@ impl Stump {
             dels_by_row[usize::from(row)].push(pos);
         }
 
-        let mut known_siblings = std::collections::BTreeMap::new();
-        let mut proof_index: usize = 0;
-        let mut current: Vec<(u64, Hash)> = Vec::new();
-        for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-            let row = u8::try_from(row_usize).expect("row index fits in u8");
-            current = merge_sorted_pos_values(current, row_targets)?;
-            let root_pos = (((self.num_leaves >> row) & 1) == 1)
-                .then(|| root_position(self.num_leaves, row, rows));
-            let mut next = Vec::with_capacity(current.len());
-            let mut iter = current.into_iter().peekable();
-            while let Some((pos, hash)) = iter.next() {
-                if root_pos == Some(pos) {
-                    let root_idx = root_index_for_row(self.num_leaves, row);
-                    if self.roots[root_idx] != Some(hash) {
-                        return Err(Error::InvalidProof);
-                    }
-                } else if (pos & 1) == 0
-                    && iter
-                        .peek()
-                        .is_some_and(|&(next_pos, _)| next_pos == pos + 1)
-                {
-                    let (_, right_hash) = iter.next().expect("peeked sibling exists");
-                    next.push((parent_pos(pos, rows), parent_hash(hash, right_hash)));
+        struct ProofVerifier<'a> {
+            stump: &'a Stump,
+            proof_hashes: &'a [Hash],
+            proof_index: usize,
+            known_siblings: std::collections::BTreeMap<u64, Hash>,
+        }
+        impl ProofTreeVisitor for ProofVerifier<'_> {
+            type Value = Hash;
+            type Error = Error;
+
+            fn on_root(&mut self, row: u8, value: Hash) -> Result<(), Error> {
+                let root_idx = root_index_for_row(self.stump.num_leaves, row);
+                if self.stump.roots[root_idx] != Some(value) {
+                    return Err(Error::InvalidProof);
+                }
+                Ok(())
+            }
+            fn on_sibling_pair(&mut self, left: Hash, right: Hash) -> Result<Hash, Error> {
+                Ok(parent_hash(left, right))
+            }
+            fn on_unpaired(&mut self, pos: u64, value: Hash) -> Result<Hash, Error> {
+                let Some(&sibling_hash) = self.proof_hashes.get(self.proof_index) else {
+                    return Err(Error::InvalidProof);
+                };
+                self.proof_index += 1;
+                let sibling_pos = pos ^ 1;
+                self.known_siblings.insert(sibling_pos, sibling_hash);
+                if (pos & 1) == 0 {
+                    Ok(parent_hash(value, sibling_hash))
                 } else {
-                    let Some(&sibling_hash) = proof.hashes.get(proof_index) else {
-                        return Err(Error::InvalidProof);
-                    };
-                    proof_index += 1;
-                    let sibling_pos = pos ^ 1;
-                    known_siblings.insert(sibling_pos, sibling_hash);
-                    let combined = if (pos & 1) == 0 {
-                        parent_hash(hash, sibling_hash)
-                    } else {
-                        parent_hash(sibling_hash, hash)
-                    };
-                    next.push((parent_pos(pos, rows), combined));
+                    Ok(parent_hash(sibling_hash, value))
                 }
             }
-            current = next;
         }
-        assert!(current.is_empty());
-        if proof_index != proof.hashes.len() {
+
+        let mut visitor = ProofVerifier {
+            stump: self,
+            proof_hashes: &proof.hashes,
+            proof_index: 0,
+            known_siblings: std::collections::BTreeMap::new(),
+        };
+        walk_proof_tree(self.num_leaves, rows, targets_by_row, &mut visitor)?;
+        if visitor.proof_index != proof.hashes.len() {
             return Err(Error::InvalidProof);
         }
         Ok(VerifiedProof {
             dels_by_row,
-            known_siblings,
+            known_siblings: visitor.known_siblings,
         })
     }
 
@@ -1105,52 +1147,48 @@ pub(crate) fn prove_with_limits<B: ForestReadBackend>(
         targets_by_row[usize::from(row)].push((pos, ()));
     }
 
-    let mut proof_hashes = Vec::new();
-    let mut current: Vec<(u64, ())> = Vec::new();
-    for (row_usize, row_targets) in targets_by_row.into_iter().enumerate() {
-        let Ok(row) = u8::try_from(row_usize) else {
-            return Err(backend.invariant_violation());
-        };
-        current = merge_sorted_pos_values(current, row_targets)?;
-        let root_pos =
-            (((num_leaves >> row) & 1) == 1).then(|| root_position(num_leaves, row, rows));
-        let mut next = Vec::with_capacity(current.len());
-        let mut iter = current.into_iter().peekable();
-        while let Some((pos, ())) = iter.next() {
-            if root_pos == Some(pos) {
-                continue;
-            }
-            if (pos & 1) == 0
-                && iter
-                    .peek()
-                    .is_some_and(|&(next_pos, ())| next_pos == pos + 1)
-            {
-                iter.next().expect("peeked sibling exists");
-                next.push((parent_pos(pos, rows), ()));
-            } else {
-                if proof_hashes.len() >= hashes_max {
-                    return Err(Error::TooManyProofHashes {
-                        count: proof_hashes.len() + 1,
-                        max: hashes_max,
-                    }
-                    .into());
-                }
-                let sibling_pos = pos ^ 1;
-                let Some((sib_row, sib_col)) = pos_to_row_col(sibling_pos, num_leaves) else {
-                    return Err(backend.invariant_violation());
-                };
-                let Some(sibling_hash) = backend.get_coord(sib_row, sib_col)? else {
-                    return Err(backend.invariant_violation());
-                };
-                proof_hashes.push(sibling_hash);
-                next.push((parent_pos(pos, rows), ()));
-            }
-        }
-        current = next;
+    struct ProofBuilder<'a, B> {
+        backend: &'a mut B,
+        num_leaves: u64,
+        hashes_max: usize,
+        proof_hashes: Vec<Hash>,
     }
-    assert!(current.is_empty());
-    assert!(proof_hashes.len() <= hashes_max);
-    Ok(Proof::new(targets.to_vec(), proof_hashes)?)
+    impl<B: ForestReadBackend> ProofTreeVisitor for ProofBuilder<'_, B> {
+        type Value = ();
+        type Error = B::Error;
+
+        fn on_sibling_pair(&mut self, (): (), (): ()) -> Result<(), B::Error> {
+            Ok(())
+        }
+        fn on_unpaired(&mut self, pos: u64, (): ()) -> Result<(), B::Error> {
+            if self.proof_hashes.len() >= self.hashes_max {
+                return Err(Error::TooManyProofHashes {
+                    count: self.proof_hashes.len() + 1,
+                    max: self.hashes_max,
+                }
+                .into());
+            }
+            let sibling_pos = pos ^ 1;
+            let Some((sib_row, sib_col)) = pos_to_row_col(sibling_pos, self.num_leaves) else {
+                return Err(self.backend.invariant_violation());
+            };
+            let Some(sibling_hash) = self.backend.get_coord(sib_row, sib_col)? else {
+                return Err(self.backend.invariant_violation());
+            };
+            self.proof_hashes.push(sibling_hash);
+            Ok(())
+        }
+    }
+
+    let mut visitor = ProofBuilder {
+        backend,
+        num_leaves,
+        hashes_max,
+        proof_hashes: Vec::new(),
+    };
+    walk_proof_tree(num_leaves, rows, targets_by_row, &mut visitor)?;
+    assert!(visitor.proof_hashes.len() <= hashes_max);
+    Ok(Proof::new(targets.to_vec(), visitor.proof_hashes)?)
 }
 
 fn promote_subtree<B: ForestWriteBackend>(
