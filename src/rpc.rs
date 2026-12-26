@@ -9535,6 +9535,7 @@ mod tests {
         let indexes = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: true,
+            electrumindex: false,
         };
         let cookie_on = temp_cookie("indexes-on");
         let server_on = super::Server::start_with_handle_and_proxy(
@@ -10140,6 +10141,7 @@ mod tests {
         let indexes = crate::index::IndexConfig {
             blockfilterindex: true,
             txindex: true,
+            electrumindex: false,
         };
         let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -10606,6 +10608,7 @@ mod tests {
     const TXINDEX: crate::index::IndexConfig = crate::index::IndexConfig {
         blockfilterindex: false,
         txindex: true,
+        electrumindex: false,
     };
 
     fn blocks_with_spends(spends_count: usize, padding: usize) -> Vec<crate::block::Block> {

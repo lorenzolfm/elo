@@ -210,6 +210,7 @@ pub(crate) struct ActiveIndexHeights {
     pub(crate) blockfilter: Option<usize>,
     pub(crate) txpos: Option<usize>,
     pub(crate) txid: Option<usize>,
+    pub(crate) electrum: Option<usize>,
 }
 
 impl ActiveIndexHeights {
@@ -219,6 +220,7 @@ impl ActiveIndexHeights {
             blockfilter: clamp(self.blockfilter),
             txpos: clamp(self.txpos),
             txid: clamp(self.txid),
+            electrum: clamp(self.electrum),
         }
     }
 }
@@ -1468,12 +1470,26 @@ impl Chain {
         self.inner.borrow().txid_height()
     }
 
+    pub fn electrum_height(&self) -> Option<usize> {
+        self.inner.borrow().electrum_height()
+    }
+
     pub fn read_transaction_by_txid(
         &self,
         txid: [u8; 32],
     ) -> Result<Option<crate::index::StoredTransaction>, crate::index::IndexError> {
         let hash = bitcoin_hashes::sha256d::Hash::from_byte_array(txid);
         self.inner.borrow().lookup_transaction(hash)
+    }
+
+    pub fn read_transactions_by_script_hash(
+        &self,
+        script_hash: [u8; 32],
+    ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let hash = bitcoin_hashes::sha256::Hash::from_byte_array(script_hash);
+        self.inner
+            .borrow()
+            .lookup_script_hash(hash, crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX)
     }
 
     pub(crate) fn open_with_storage_work_min(
@@ -2217,7 +2233,8 @@ impl ChainInner {
             crate::storage::OpenedStore::Ready { loaded, .. }
             | crate::storage::OpenedStore::LegacyV3 { loaded, .. }
             | crate::storage::OpenedStore::LegacyV4 { loaded, .. }
-            | crate::storage::OpenedStore::LegacyV5 { loaded, .. } => loaded,
+            | crate::storage::OpenedStore::LegacyV5 { loaded, .. }
+            | crate::storage::OpenedStore::LegacyV6 { loaded, .. } => loaded,
         };
         let mut chain = ChainInner::from_id_with_nursery_bytes_and_tracking(
             ChainId::next(),
@@ -2348,6 +2365,29 @@ impl ChainInner {
                     .map_err(OpenProgressError::Progress)?;
                 }
                 restore_ready_store(&mut chain, *store, &loaded)?
+            }
+            crate::storage::OpenedStore::LegacyV6 {
+                store: legacy,
+                loaded,
+            } => {
+                let header_height = chain.below_tip.len();
+                let stored_blocks = legacy.blocks_height();
+                on_migration(crate::storage::MigrationEvent::Start {
+                    from: crate::storage::LEGACY_V6_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: header_height,
+                    blocks: stored_blocks,
+                })
+                .map_err(OpenProgressError::Progress)?;
+                let migrated = legacy.finish_migration()?;
+                on_migration(crate::storage::MigrationEvent::Done {
+                    from: crate::storage::LEGACY_V6_FORMAT_VERSION,
+                    to: crate::storage::FORMAT_VERSION,
+                    headers: header_height,
+                    blocks: stored_blocks,
+                })
+                .map_err(OpenProgressError::Progress)?;
+                restore_ready_store(&mut chain, migrated, &loaded)?
             }
             crate::storage::OpenedStore::LegacyV5 {
                 store: legacy,
@@ -2839,6 +2879,9 @@ impl ChainInner {
             txid: store
                 .txid_tip()
                 .and_then(|tip| self.active_index_height(tip.height, tip.block_hash)),
+            electrum: store
+                .electrum_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash)),
         }
     }
 
@@ -2969,6 +3012,18 @@ impl ChainInner {
             return None;
         };
         let tip = lock_header_store(store).txid_tip()?;
+        self.active_index_height(tip.height, tip.block_hash)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by Electrum server (#402)")
+    )]
+    pub(crate) fn electrum_height(&self) -> Option<usize> {
+        let StoreState::Persistent(store) = &self.store else {
+            return None;
+        };
+        let tip = lock_header_store(store).electrum_tip()?;
         self.active_index_height(tip.height, tip.block_hash)
     }
 
@@ -3155,6 +3210,117 @@ impl ChainInner {
             }
         }
         Ok(None)
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by Electrum server (#402)")
+    )]
+    pub(crate) fn lookup_script_hash(
+        &self,
+        target_script_hash: bitcoin_hashes::sha256::Hash,
+        candidates_max: usize,
+    ) -> Result<Vec<crate::index::StoredTransaction>, crate::index::IndexError> {
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(Vec::new());
+        };
+        let store = lock_header_store(store);
+        let Some(txpos_tip) = store.txpos_tip() else {
+            return Ok(Vec::new());
+        };
+        if store.electrum_tip().is_none() {
+            return Ok(Vec::new());
+        }
+        let prefix = crate::txindex::script_hash_prefix(target_script_hash);
+        let candidates = store
+            .find_electrum_candidates(prefix, candidates_max)
+            .map_err(|error| {
+                crate::index::IndexError::new(match error {
+                    crate::storage::CandidateLookupError::Io(error) => {
+                        crate::index::IndexErrorKind::Storage(error)
+                    }
+                    crate::storage::CandidateLookupError::Corrupt => {
+                        crate::index::IndexErrorKind::CorruptElectrum
+                    }
+                    crate::storage::CandidateLookupError::TooMany => {
+                        crate::index::IndexErrorKind::ScriptHistoryTooLong { candidates_max }
+                    }
+                })
+            })?;
+        let mut results = Vec::new();
+        let mut block_prevouts: Option<BlockPrevoutScriptHashes> = None;
+        for candidate in candidates {
+            let tx_num = candidate.get();
+            if tx_num >= txpos_tip.tx_count {
+                continue;
+            }
+            let pos = match store.read_tx_pos(tx_num) {
+                Ok(pos) => pos,
+                Err(crate::storage::ReadBlockError::Io(error)) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::Storage(error),
+                    ));
+                }
+                Err(crate::storage::ReadBlockError::Corrupt) => {
+                    return Err(crate::index::IndexError::new(
+                        crate::index::IndexErrorKind::CorruptTxpos { tx_num },
+                    ));
+                }
+            };
+            let height = usize::try_from(pos.block_height).expect("block height fits in usize");
+            assert!(height < store.txpos_count());
+            if height > self.connected_height() {
+                continue;
+            }
+            let expected_hash = self.header_at(height).hash();
+            let store_ref = &*store;
+            let block_source = match std::num::NonZeroUsize::new(height) {
+                None => TxBlockBytesSource::Genesis(self.network()),
+                Some(height_nz) => TxBlockBytesSource::Stored(move |offset, len| {
+                    store_ref.read_block_part(height_nz, offset, len)
+                }),
+            };
+            let Some((raw_tx, transaction)) = decode_tx_candidate(
+                TxCandidateLocation {
+                    tx_num,
+                    pos,
+                    expected_hash,
+                },
+                || store.txpos_meta(height),
+                block_source,
+            )?
+            else {
+                continue;
+            };
+            let tx = transaction.transaction();
+            let mut matched = tx.outputs().iter().any(|output| {
+                crate::txindex::script_hash(&output.script_pubkey) == target_script_hash
+            });
+            if !matched
+                && tx.inputs().iter().any(|input| {
+                    crate::transaction::NonNullOutPoint::new(input.previous_output).is_some()
+                })
+                && let Some(height_nz) = std::num::NonZeroUsize::new(height)
+            {
+                let prevouts = match block_prevouts.take() {
+                    Some(prevouts) if prevouts.height == height_nz => prevouts,
+                    _ => BlockPrevoutScriptHashes::load(store_ref, height_nz)?,
+                };
+                matched = tx.inputs().iter().any(|input| {
+                    prevouts.script_hashes.get(&input.previous_output) == Some(&target_script_hash)
+                });
+                block_prevouts = Some(prevouts);
+            }
+            if matched {
+                results.push(crate::index::StoredTransaction {
+                    txid: transaction.txid(),
+                    block_hash: expected_hash,
+                    block_height: height,
+                    bytes: raw_tx,
+                });
+            }
+        }
+        Ok(results)
     }
 
     pub(crate) fn prepare_restart_if_below(
@@ -6024,17 +6190,23 @@ impl TxIndexLookupPlan {
         self.plan
             .find_candidate_positions()
             .map_err(|error| match error {
-                crate::storage::TxCandidateLookupError::Io(error) => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error))
-                }
-                crate::storage::TxCandidateLookupError::CorruptTxid => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid)
-                }
-                crate::storage::TxCandidateLookupError::CorruptTxpos { tx_num } => {
-                    crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
-                        tx_num,
-                    })
-                }
+                crate::storage::TxCandidateLookupError::Candidates(
+                    crate::storage::CandidateLookupError::Io(error),
+                )
+                | crate::storage::TxCandidateLookupError::Txpos {
+                    error: crate::storage::ReadBlockError::Io(error),
+                    ..
+                } => crate::index::IndexError::new(crate::index::IndexErrorKind::Storage(error)),
+                crate::storage::TxCandidateLookupError::Candidates(
+                    crate::storage::CandidateLookupError::Corrupt
+                    | crate::storage::CandidateLookupError::TooMany,
+                ) => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxid),
+                crate::storage::TxCandidateLookupError::Txpos {
+                    tx_num,
+                    error: crate::storage::ReadBlockError::Corrupt,
+                } => crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptTxpos {
+                    tx_num,
+                }),
             })
     }
 }
@@ -6078,18 +6250,101 @@ enum TxBlockBytesSource<F> {
     Stored(F),
 }
 
-fn verify_tx_candidate<R, B>(
-    target_txid: bitcoin_hashes::sha256d::Hash,
+struct BlockPrevoutScriptHashes {
+    height: std::num::NonZeroUsize,
+    script_hashes:
+        std::collections::HashMap<crate::transaction::OutPoint, bitcoin_hashes::sha256::Hash>,
+}
+
+impl BlockPrevoutScriptHashes {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by Electrum server (#402)")
+    )]
+    fn load(
+        store: &crate::storage::HeaderStore,
+        height: std::num::NonZeroUsize,
+    ) -> Result<BlockPrevoutScriptHashes, crate::index::IndexError> {
+        let height_usize = height.get();
+        let (_, raw_block, raw_undo) = match store.read_block_and_undo(height) {
+            Ok(pair) => pair,
+            Err(crate::storage::ReadBlockError::Io(error)) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::Storage(error),
+                ));
+            }
+            Err(crate::storage::ReadBlockError::Corrupt) => {
+                return Err(crate::index::IndexError::new(
+                    crate::index::IndexErrorKind::CorruptBlock {
+                        height: height_usize,
+                    },
+                ));
+            }
+        };
+        let mut slice = raw_block.as_slice();
+        let Ok(block) = <crate::block::Block as crate::serialize::Decode>::decode(&mut slice)
+        else {
+            return Err(crate::index::IndexError::new(
+                crate::index::IndexErrorKind::CorruptBlock {
+                    height: height_usize,
+                },
+            ));
+        };
+        if !slice.is_empty() {
+            return Err(crate::index::IndexError::new(
+                crate::index::IndexErrorKind::CorruptBlock {
+                    height: height_usize,
+                },
+            ));
+        }
+        let block_height =
+            std::num::NonZeroU32::try_from(height).expect("a stored block height fits in u32");
+        let spends =
+            crate::undo::BlockSpends::from_block(block_height, &block).map_err(|error| {
+                crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
+                    height: height_usize,
+                    error,
+                })
+            })?;
+        let undo = crate::undo::decode_undo(&spends, &raw_undo).map_err(|error| {
+            crate::index::IndexError::new(crate::index::IndexErrorKind::CorruptUndo {
+                height: height_usize,
+                error,
+            })
+        })?;
+        let transactions = block
+            .transactions
+            .as_ref()
+            .expect("connected block has transactions");
+        let mut script_hashes = std::collections::HashMap::with_capacity(undo.spent.len());
+        for (outpoint, coin) in undo.spent {
+            script_hashes.insert(
+                outpoint.outpoint(),
+                crate::txindex::script_hash(coin.script_pubkey().as_slice()),
+            );
+        }
+        for tx in transactions.iter() {
+            let txid = tx.txid();
+            for (index, output) in tx.outputs().iter().enumerate() {
+                let vout = u32::try_from(index).expect("transaction output index fits in u32");
+                script_hashes.insert(
+                    crate::transaction::OutPoint { txid, vout },
+                    crate::txindex::script_hash(&output.script_pubkey),
+                );
+            }
+        }
+        Ok(BlockPrevoutScriptHashes {
+            height,
+            script_hashes,
+        })
+    }
+}
+
+fn decode_tx_candidate<R, B>(
     location: TxCandidateLocation,
     read_txpos_meta: R,
     block_source: TxBlockBytesSource<B>,
-) -> Result<
-    Option<(
-        crate::index::StoredTransaction,
-        crate::transaction::HashedTransaction,
-    )>,
-    crate::index::IndexError,
->
+) -> Result<Option<(Vec<u8>, crate::transaction::HashedTransaction)>, crate::index::IndexError>
 where
     R: FnOnce() -> Result<crate::storage::TxIndexHeightMeta, crate::storage::ReadBlockError>,
     B: FnOnce(u32, u32) -> Result<Vec<u8>, crate::storage::ReadBlockError>,
@@ -6165,7 +6420,33 @@ where
             crate::index::IndexErrorKind::CorruptBlock { height },
         ));
     }
-    let transaction = crate::transaction::HashedTransaction::new(tx);
+    Ok(Some((
+        raw_tx,
+        crate::transaction::HashedTransaction::new(tx),
+    )))
+}
+
+fn verify_tx_candidate<R, B>(
+    target_txid: bitcoin_hashes::sha256d::Hash,
+    location: TxCandidateLocation,
+    read_txpos_meta: R,
+    block_source: TxBlockBytesSource<B>,
+) -> Result<
+    Option<(
+        crate::index::StoredTransaction,
+        crate::transaction::HashedTransaction,
+    )>,
+    crate::index::IndexError,
+>
+where
+    R: FnOnce() -> Result<crate::storage::TxIndexHeightMeta, crate::storage::ReadBlockError>,
+    B: FnOnce(u32, u32) -> Result<Vec<u8>, crate::storage::ReadBlockError>,
+{
+    let height = location.height();
+    let Some((raw_tx, transaction)) = decode_tx_candidate(location, read_txpos_meta, block_source)?
+    else {
+        return Ok(None);
+    };
     if transaction.txid() == target_txid {
         return Ok(Some((
             crate::index::StoredTransaction {
