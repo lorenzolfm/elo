@@ -3150,13 +3150,33 @@ fn manifest_read_worker_count(block_count: usize, parallelism: usize) -> usize {
 pub(crate) fn read_manifest_blocks<G: GridReader + Sync>(
     grid: &G,
     reads: &[crate::grid::BlockRead],
+    scratch: &mut crate::storage::AlignedSectorBuf,
 ) -> impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>> {
     let parallelism = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     reads
         .chunks(MANIFEST_READ_WINDOW_BLOCKS_MAX)
         .flat_map(move |window| {
             let worker_count = manifest_read_worker_count(window.len(), parallelism);
-            crate::grid::read_blocks_coalesced(grid, window, worker_count)
+            crate::grid::read_blocks_coalesced(grid, window, scratch, worker_count)
+        })
+}
+
+pub(crate) fn read_manifest_chunks<G: GridReader + Sync>(
+    grid: &G,
+    pointers: &[crate::grid::BlockPointer],
+    scratch: &mut crate::storage::AlignedSectorBuf,
+) -> impl Iterator<Item = Result<Vec<u8>, crate::grid::GridError>> {
+    pointers
+        .chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
+        .flat_map(move |batch| {
+            let reads: Vec<_> = batch
+                .iter()
+                .map(|&pointer| crate::grid::BlockRead {
+                    pointer,
+                    kind: crate::grid::UserBlockKind::Manifest,
+                })
+                .collect();
+            crate::grid::read_blocks_coalesced(grid, &reads, scratch, 1)
         })
 }
 
@@ -3198,7 +3218,8 @@ pub(crate) fn read_filter_from_grid<G: GridReader + Sync>(
     pointers: &[crate::grid::BlockPointer],
 ) -> Result<BinaryFuse8, FilterGridReadError> {
     let reads: Vec<_> = filter_block_reads(pointers).collect();
-    let mut payloads = read_manifest_blocks(grid, &reads);
+    let mut scratch = crate::grid::new_run_scratch();
+    let mut payloads = read_manifest_blocks(grid, &reads, &mut scratch);
     decode_filter_payloads(filter_len, pointers.len(), &mut payloads)
 }
 
@@ -3700,13 +3721,21 @@ fn write_manifest_payload_to_grid<G: GridWriter>(
     Ok((root, all_blocks))
 }
 
-fn read_manifest_payload_from_grid<G: GridReader>(
+#[cfg(test)]
+fn read_manifest_payload_from_grid<G: GridReader + Sync>(
     grid: &G,
     root: crate::grid::BlockPointer,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), ForestError> {
-    let mut scratch = crate::storage::AlignedSectorBuf::new(crate::grid::BLOCK_SECTORS);
+    read_manifest_payload_from_grid_into(grid, root, &mut crate::grid::new_run_scratch())
+}
+
+fn read_manifest_payload_from_grid_into<G: GridReader + Sync>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    scratch: &mut crate::storage::AlignedSectorBuf,
+) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), ForestError> {
     let root_payload = grid
-        .read_block_into(root, crate::grid::UserBlockKind::Manifest, &mut scratch)?
+        .read_block_into(root, crate::grid::UserBlockKind::Manifest, scratch)?
         .to_vec();
     let Some((magic, _)) = root_payload.split_first_chunk::<4>() else {
         return Err(ForestError::Corrupt(ForestCorruptReason::ManifestHeader));
@@ -3781,9 +3810,11 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     }
 
     let mut payload = Vec::with_capacity(total_len.min(MANIFEST_CHUNK_DATA_MAX * 4));
-    for (expected_index, pointer) in chunk_pointers.into_iter().enumerate() {
-        let chunk_payload =
-            grid.read_block_into(pointer, crate::grid::UserBlockKind::Manifest, &mut scratch)?;
+    let chunk_payloads = read_manifest_chunks(grid, &chunk_pointers, scratch);
+    for (expected_index, (&pointer, chunk_payload)) in
+        chunk_pointers.iter().zip(chunk_payloads).enumerate()
+    {
+        let chunk_payload = chunk_payload?;
         let Some((chunk_header, data)) =
             chunk_payload.split_first_chunk::<MANIFEST_CHUNK_HEADER_SIZE>()
         else {
@@ -3978,7 +4009,9 @@ fn load_manifest_from_grid<G: GridReader + Sync>(
     let Some(root) = grid.user_root() else {
         return Ok((LevelManifest::empty(), Vec::new()));
     };
-    let (payload, manifest_blocks) = read_manifest_payload_from_grid(grid, root)?;
+    let mut scratch = crate::grid::new_run_scratch();
+    let (payload, manifest_blocks) =
+        read_manifest_payload_from_grid_into(grid, root, &mut scratch)?;
     let raw = decode_raw_manifest(&payload).map_err(ForestError::Corrupt)?;
 
     let free_set = grid.free_set();
@@ -3992,7 +4025,7 @@ fn load_manifest_from_grid<G: GridReader + Sync>(
     }
 
     let reads = plan_manifest_reads(free_set, claimed.clone(), &raw.levels);
-    let mut payloads = read_manifest_blocks(grid, &reads);
+    let mut payloads = read_manifest_blocks(grid, &reads, &mut scratch);
 
     let mut levels: [Vec<std::sync::Arc<TableMeta>>; FOREST_LEVELS_COUNT] =
         std::array::from_fn(|_| Vec::new());
@@ -17726,10 +17759,10 @@ mod tests {
             .filter(|read| read.thread == caller)
             .map(|read| read.thread_buf_allocs)
             .collect();
-        let free_set_manifest_and_worker_bufs = 3;
+        let free_set_and_shared_bufs = 2;
         assert!(
             caller_allocs.iter().max().unwrap() - caller_allocs.iter().min().unwrap()
-                < free_set_manifest_and_worker_bufs
+                < free_set_and_shared_bufs
         );
         assert!(
             reads
@@ -17898,6 +17931,51 @@ mod tests {
     }
 
     #[test]
+    fn manifest_chunks_are_read_in_runs_and_report_the_first_fault() {
+        let file = crate::storage::FileId::UtxoGrid;
+        let kind = crate::grid::UserBlockKind::Manifest;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 16);
+        let mut payload = vec![0x5a; super::MANIFEST_CHUNK_DATA_MAX * 5 + 1];
+        payload[..4].copy_from_slice(&super::MANIFEST_MAGIC);
+        let mut writer = grid.as_writer(&mut storage);
+        let (root, blocks) = super::write_manifest_payload_to_grid(&mut writer, &payload).unwrap();
+
+        storage.trace_block_reads();
+        assert_eq!(
+            super::read_manifest_payload_from_grid(&grid.as_reader(&storage), root),
+            Ok((payload, blocks.clone()))
+        );
+        let runs: Vec<(u64, usize)> = storage
+            .take_block_reads()
+            .iter()
+            .map(|read| (read.start.get(), read.blocks))
+            .collect();
+        assert_eq!(runs, [(7, 1), (1, 4), (5, 2)]);
+
+        let mut swapped = grid.read_block(&storage, root, kind).unwrap();
+        let pointers = &mut swapped[super::MANIFEST_INDEX_HEADER_SIZE..];
+        let (first, rest) = pointers.split_at_mut(super::BLOCK_POINTER_ENCODED_SIZE);
+        first.swap_with_slice(&mut rest[..super::BLOCK_POINTER_ENCODED_SIZE]);
+        let swapped_root = grid.write_block(&mut storage, kind, &swapped).unwrap();
+        crate::storage::Storage::sync(&mut storage, file).unwrap();
+        storage.corrupt_block_bit(file, blocks[1].address, crate::grid::BLOCK_HEADER_SIZE, 0);
+        let reader = grid.as_reader(&storage);
+        assert_eq!(
+            super::read_manifest_payload_from_grid(&reader, swapped_root),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::ManifestChunkHeader
+            ))
+        );
+        assert_eq!(
+            super::read_manifest_payload_from_grid(&reader, root),
+            Err(super::ForestError::Grid(crate::grid::GridError::Corrupt(
+                crate::grid::GridCorruptReason::BlockChecksumMismatch
+            )))
+        );
+    }
+
+    #[test]
     fn manifest_read_workers_are_bounded_and_skip_small_manifests() {
         let min = super::MANIFEST_READ_PARALLEL_BLOCKS_MIN;
         for (block_count, parallelism, expected) in [
@@ -17926,7 +18004,8 @@ mod tests {
         let reads = vec![crate::grid::BlockRead { pointer, kind }; window + 1];
 
         let reader = grid.as_reader(&storage);
-        let mut payloads = super::read_manifest_blocks(&reader, &reads);
+        let mut scratch = crate::grid::new_run_scratch();
+        let mut payloads = super::read_manifest_blocks(&reader, &reads, &mut scratch);
         storage.trace_block_reads();
         for _ in 0..window {
             assert_eq!(payloads.next(), Some(Ok(b"window".to_vec())));

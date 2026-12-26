@@ -1070,13 +1070,21 @@ fn write_manifest_to_grid<G: GridWriter>(
     Ok((root, all_blocks))
 }
 
-fn read_manifest_payload_from_grid<G: GridReader>(
+#[cfg(test)]
+fn read_manifest_payload_from_grid<G: GridReader + Sync>(
     grid: &G,
     root: crate::grid::BlockPointer,
 ) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), TxidError> {
-    let mut scratch = crate::storage::AlignedSectorBuf::new(crate::grid::BLOCK_SECTORS);
+    read_manifest_payload_from_grid_into(grid, root, &mut crate::grid::new_run_scratch())
+}
+
+fn read_manifest_payload_from_grid_into<G: GridReader + Sync>(
+    grid: &G,
+    root: crate::grid::BlockPointer,
+    scratch: &mut crate::storage::AlignedSectorBuf,
+) -> Result<(Vec<u8>, Vec<crate::grid::BlockPointer>), TxidError> {
     let raw = grid
-        .read_block_into(root, crate::grid::UserBlockKind::Manifest, &mut scratch)?
+        .read_block_into(root, crate::grid::UserBlockKind::Manifest, scratch)?
         .to_vec();
     if raw.len() < 4 {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
@@ -1105,16 +1113,19 @@ fn read_manifest_payload_from_grid<G: GridReader>(
     if !(min_payload_len..=max_payload_len).contains(&payload_len) {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
     }
-    let mut payload = Vec::with_capacity(payload_len.min(TXID_MANIFEST_CHUNK_DATA_MAX * 4));
-    let mut all_blocks = Vec::with_capacity(chunk_count + 1);
-    for chunk_index in 0..chunk_count {
-        let pointer = decode_block_pointer(
+    let mut chunk_pointers = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        chunk_pointers.push(decode_block_pointer(
             &mut input,
             TxidCorruptReason::ManifestTruncated,
             TxidCorruptReason::ManifestHeader,
-        )?;
-        let chunk_raw =
-            grid.read_block_into(pointer, crate::grid::UserBlockKind::Manifest, &mut scratch)?;
+        )?);
+    }
+    let mut payload = Vec::with_capacity(payload_len.min(TXID_MANIFEST_CHUNK_DATA_MAX * 4));
+    let mut all_blocks = Vec::with_capacity(chunk_count + 1);
+    let chunks = crate::utxo_forest::read_manifest_chunks(grid, &chunk_pointers, scratch);
+    for (chunk_index, (&pointer, chunk_raw)) in chunk_pointers.iter().zip(chunks).enumerate() {
+        let chunk_raw = chunk_raw?;
         let Some((header, data)) = chunk_raw.split_at_checked(TXID_MANIFEST_CHUNK_HEADER_SIZE)
         else {
             return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
@@ -1234,7 +1245,9 @@ fn load_manifest_from_grid_with_multiplicity<G: GridReader + Sync>(
     let Some(root) = grid.user_root() else {
         return Ok((TxidManifest::empty(), Vec::new()));
     };
-    let (payload, manifest_blocks) = read_manifest_payload_from_grid(grid, root)?;
+    let mut scratch = crate::grid::new_run_scratch();
+    let (payload, manifest_blocks) =
+        read_manifest_payload_from_grid_into(grid, root, &mut scratch)?;
     let mut input = payload.as_slice();
     let Some((magic, rest)) = input.split_at_checked(4) else {
         return Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader));
@@ -1254,7 +1267,7 @@ fn load_manifest_from_grid_with_multiplicity<G: GridReader + Sync>(
     let decoded = decode_raw_levels(&mut input, next_table_id, unique_tx_nums, &mut raw_levels);
 
     let reads = plan_manifest_reads(&raw_levels);
-    let mut payloads = crate::utxo_forest::read_manifest_blocks(grid, &reads);
+    let mut payloads = crate::utxo_forest::read_manifest_blocks(grid, &reads, &mut scratch);
 
     let mut levels: [Vec<std::sync::Arc<TxidTableMeta>>; TXID_LSM_LEVELS] =
         std::array::from_fn(|_| Vec::new());
@@ -4900,10 +4913,10 @@ mod tests {
             .filter(|read| read.thread == caller)
             .map(|read| read.thread_buf_allocs)
             .collect();
-        let free_set_manifest_and_worker_bufs = 3;
+        let free_set_and_shared_bufs = 2;
         assert!(
             caller_allocs.iter().max().unwrap() - caller_allocs.iter().min().unwrap()
-                < free_set_manifest_and_worker_bufs
+                < free_set_and_shared_bufs
         );
         assert!(
             reads
@@ -4925,6 +4938,48 @@ mod tests {
         assert_eq!(
             reads.len(),
             LsmFixture::TABLES + 1 + free_set_and_manifest_reads
+        );
+    }
+
+    #[test]
+    fn txid_manifest_chunks_are_read_in_runs_and_report_the_first_fault() {
+        let file = crate::storage::FileId::TxidGrid;
+        let kind = crate::grid::UserBlockKind::Manifest;
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, 16);
+        let payload = vec![0x5a; TXID_MANIFEST_CHUNK_DATA_MAX * 5 + 1];
+        let mut writer = grid.as_writer(&mut storage);
+        let (root, blocks) = write_manifest_to_grid(&mut writer, &payload).unwrap();
+
+        storage.trace_block_reads();
+        assert_eq!(
+            read_manifest_payload_from_grid(&grid.as_reader(&storage), root),
+            Ok((payload, blocks.clone()))
+        );
+        let runs: Vec<(u64, usize)> = storage
+            .take_block_reads()
+            .iter()
+            .map(|read| (read.start.get(), read.blocks))
+            .collect();
+        assert_eq!(runs, [(7, 1), (1, 4), (5, 2)]);
+
+        let mut swapped = grid.read_block(&storage, root, kind).unwrap();
+        let pointers = &mut swapped[TXID_MANIFEST_INDEX_HEADER_SIZE..];
+        let (first, rest) = pointers.split_at_mut(crate::grid::BLOCK_POINTER_SIZE);
+        first.swap_with_slice(&mut rest[..crate::grid::BLOCK_POINTER_SIZE]);
+        let swapped_root = grid.write_block(&mut storage, kind, &swapped).unwrap();
+        crate::storage::Storage::sync(&mut storage, file).unwrap();
+        storage.corrupt_block_bit(file, blocks[0].address, crate::grid::BLOCK_HEADER_SIZE, 0);
+        let reader = grid.as_reader(&storage);
+        assert_eq!(
+            read_manifest_payload_from_grid(&reader, swapped_root),
+            Err(TxidError::Corrupt(TxidCorruptReason::ManifestHeader))
+        );
+        assert_eq!(
+            read_manifest_payload_from_grid(&reader, root),
+            Err(TxidError::Grid(crate::grid::GridError::Corrupt(
+                crate::grid::GridCorruptReason::BlockChecksumMismatch
+            )))
         );
     }
 
