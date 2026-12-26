@@ -6079,10 +6079,10 @@ pub(crate) struct ForestFlushJob {
 }
 
 impl ForestFlushJob {
-    pub(crate) fn run(
+    pub(crate) fn write(
         self,
         storage: &mut dyn crate::storage::Storage,
-    ) -> Result<Option<PreparedForestFlush>, ForestError> {
+    ) -> Result<crate::storage::Unsynced<Option<PreparedForestFlush>>, ForestError> {
         self.writer
             .write_flush(storage, &self.nursery, self.force_init)
     }
@@ -7237,8 +7237,8 @@ impl ExternalCoinForest {
         storage: &mut dyn crate::storage::Storage,
         force_init: bool,
     ) -> Result<Option<PreparedForestFlush>, ForestError> {
-        let prepared = self.begin_flush(force_init)?.run(storage);
-        self.cancel_unless_prepared(prepared)
+        let written = self.begin_flush(force_init)?.write(storage);
+        self.sync_flush(storage, written)
     }
 
     pub(crate) fn prepare_flush_with_nursery(
@@ -7247,9 +7247,22 @@ impl ExternalCoinForest {
         nursery: &Nursery,
         force_init: bool,
     ) -> Result<Option<PreparedForestFlush>, ForestError> {
-        let prepared = self
+        let written = self
             .begin_checkpoint()?
             .write_flush(storage, nursery, force_init);
+        self.sync_flush(storage, written)
+    }
+
+    fn sync_flush(
+        &mut self,
+        storage: &mut dyn crate::storage::Storage,
+        written: Result<crate::storage::Unsynced<Option<PreparedForestFlush>>, ForestError>,
+    ) -> Result<Option<PreparedForestFlush>, ForestError> {
+        let prepared = written.and_then(|flush| {
+            Ok(flush
+                .sync(storage)
+                .map_err(crate::grid::GridCheckpointError::Io)?)
+        });
         self.cancel_unless_prepared(prepared)
     }
 
@@ -7383,23 +7396,25 @@ impl ForestWriter {
         storage: &mut dyn crate::storage::Storage,
         nursery: &Nursery,
         force_init: bool,
-    ) -> Result<Option<PreparedForestFlush>, ForestError> {
+    ) -> Result<crate::storage::Unsynced<Option<PreparedForestFlush>>, ForestError> {
         let batches = nursery.plan_flush_all(self.config.flush_bytes_max, TABLE_ENTRIES_MAX);
         if batches.is_empty() {
             if self.grid.free_set_pointers().is_empty() && force_init {
                 assert_eq!(self.manifest.table_count(), 0);
                 assert!(self.manifest_blocks.is_empty());
-                let prepared_grid = self.grid.prepare_checkpoint(storage, None)?;
-                return Ok(Some(PreparedForestFlush {
-                    grid: self.grid,
-                    prepared_grid,
-                    next_manifest: (*self.manifest).clone(),
-                    new_manifest_blocks: Vec::new(),
-                    flushed_table_bytes: 0,
-                    had_entries: false,
+                let written_grid = self.grid.write_checkpoint(storage, None)?;
+                return Ok(written_grid.map(|prepared_grid| {
+                    Some(PreparedForestFlush {
+                        grid: self.grid,
+                        prepared_grid,
+                        next_manifest: (*self.manifest).clone(),
+                        new_manifest_blocks: Vec::new(),
+                        flushed_table_bytes: 0,
+                        had_entries: false,
+                    })
                 }));
             }
-            return Ok(None);
+            return Ok(crate::storage::Unsynced::new(None, Vec::new()));
         }
 
         let mut built_tables = Vec::with_capacity(batches.len());
@@ -7431,17 +7446,19 @@ impl ForestWriter {
         for old_ptr in &self.manifest_blocks {
             self.grid.release_block(old_ptr.address);
         }
-        let prepared_grid = self
+        let written_grid = self
             .grid
-            .prepare_checkpoint(storage, Some(new_manifest_root))?;
+            .write_checkpoint(storage, Some(new_manifest_root))?;
 
-        Ok(Some(PreparedForestFlush {
-            grid: self.grid,
-            prepared_grid,
-            next_manifest,
-            new_manifest_blocks,
-            flushed_table_bytes,
-            had_entries: true,
+        Ok(written_grid.map(|prepared_grid| {
+            Some(PreparedForestFlush {
+                grid: self.grid,
+                prepared_grid,
+                next_manifest,
+                new_manifest_blocks,
+                flushed_table_bytes,
+                had_entries: true,
+            })
         }))
     }
 
