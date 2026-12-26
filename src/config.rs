@@ -868,14 +868,18 @@ impl Config {
         error(&self.path, line.get(), kind)
     }
 
-    pub fn for_network(&self, network: crate::chainparams::Network) -> Section {
+    pub fn network_section(&self, network: crate::chainparams::Network) -> &Section {
         use crate::chainparams::Network;
-        let specific = match network {
+        match network {
             Network::Mainnet => &self.main,
             Network::Testnet4 => &self.testnet4,
             Network::Signet | Network::CustomSignet(_) => &self.signet,
             Network::Regtest => &self.regtest,
-        };
+        }
+    }
+
+    pub fn for_network(&self, network: crate::chainparams::Network) -> Section {
+        let specific = self.network_section(network);
         let signet = specific
             .signet
             .clone()
@@ -1270,10 +1274,10 @@ fn set_rpc_auth(
 
 fn expect_rpc_allowip(value: TomlValue) -> Result<Vec<crate::rpc::RpcAllowIp>, ConfigErrorKind> {
     match value {
-        TomlValue::RpcAllowIp(subnets) if !subnets.is_empty() => Ok(subnets),
+        TomlValue::RpcAllowIp(subnets) => Ok(subnets),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-allowip",
-            expected: "non-empty array of strings",
+            expected: "array of strings",
         }),
     }
 }
@@ -1282,10 +1286,10 @@ fn expect_rpc_whitelist(
     value: TomlValue,
 ) -> Result<Vec<crate::rpc::RpcWhitelistEntry>, ConfigErrorKind> {
     match value {
-        TomlValue::RpcWhitelist(entries) if !entries.is_empty() => Ok(entries),
+        TomlValue::RpcWhitelist(entries) => Ok(entries),
         _ => Err(ConfigErrorKind::InvalidType {
             key: "rpc-whitelist",
-            expected: "non-empty array of strings",
+            expected: "array of strings",
         }),
     }
 }
@@ -3997,6 +4001,40 @@ rpc-whitelist-default = true
             Some(Spanned::new(true, 9))
         );
 
+        let cleared = parse(
+            "\
+rpc-allowip = ['10.0.0.0/24']
+rpc-whitelist = ['alice:getblockcount']
+
+[regtest]
+rpc-allowip = []
+rpc-whitelist = []
+",
+        )
+        .unwrap();
+        assert_eq!(
+            cleared.for_network(Network::Regtest).rpc_allowip,
+            Some(Spanned::new(Vec::new(), 5))
+        );
+        assert_eq!(
+            cleared.for_network(Network::Regtest).rpc_whitelist,
+            Some(Spanned::new(Vec::new(), 6))
+        );
+        assert_eq!(
+            cleared.for_network(Network::Mainnet).rpc_allowip,
+            Some(Spanned::new(
+                vec![crate::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap()],
+                1
+            ))
+        );
+        assert_eq!(
+            cleared.for_network(Network::Mainnet).rpc_whitelist,
+            Some(Spanned::new(
+                vec![crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap()],
+                2
+            ))
+        );
+
         let too_many_allowip = format!(
             "rpc-allowip = [{}]",
             std::iter::repeat_n("'10.0.0.1'", crate::rpc::RPC_ALLOWIP_MAX + 1)
@@ -4011,19 +4049,11 @@ rpc-whitelist-default = true
         );
         for (text, line, kind) in [
             (
-                String::from("rpc-allowip = []"),
-                1,
-                ConfigErrorKind::InvalidType {
-                    key: "rpc-allowip",
-                    expected: "non-empty array of strings",
-                },
-            ),
-            (
                 String::from("rpc-allowip = '10.0.0.0/24'"),
                 1,
                 ConfigErrorKind::InvalidType {
                     key: "rpc-allowip",
-                    expected: "non-empty array of strings",
+                    expected: "array of strings",
                 },
             ),
             (
@@ -4033,19 +4063,11 @@ rpc-whitelist-default = true
             ),
             (too_many_allowip, 1, ConfigErrorKind::TooManyRpcAllowIp),
             (
-                String::from("rpc-whitelist = []"),
-                1,
-                ConfigErrorKind::InvalidType {
-                    key: "rpc-whitelist",
-                    expected: "non-empty array of strings",
-                },
-            ),
-            (
                 String::from("rpc-whitelist = 'alice:getblockcount'"),
                 1,
                 ConfigErrorKind::InvalidType {
                     key: "rpc-whitelist",
-                    expected: "non-empty array of strings",
+                    expected: "array of strings",
                 },
             ),
             (

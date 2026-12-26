@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr>] [--rpc-whitelist <user>:<methods>] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -158,12 +158,18 @@ existing directory permissions unchanged.
 `--rpc-auth <user>:<salt>$<hash>` adds an [RPC user with a password](#users-with-a-password)
 and requires `--rpc`. With `--rpc-auth`, elo writes a cookie file only when `--rpc-cookie`
 is also set. `--no-rpc-auth` clears `rpc-auth` set in configuration, restoring the default
-cookie file when `--rpc` and `--datadir` are set without `--rpc-cookie`.
+cookie file when `--rpc` and `--datadir` are set without `--rpc-cookie` and dropping
+inherited `rpc-whitelist` rules for non-`__cookie__` users unless `rpc-whitelist` is
+overridden in the active section or on the CLI.
 `--rpc-allowip <ip|cidr>` allows RPC and REST connections from the given IPv4/IPv6 address,
 CIDR prefix, or netmask (repeatable up to 64 times; requires `--rpc`). It replaces the
-default list, which has only loopback.
+default list, which has only loopback. `--no-rpc-allowip` clears `rpc-allowip` set in
+configuration and restores the loopback-only default.
 `--rpc-whitelist <user>:<methods>` restricts an RPC user (or `__cookie__`) to a
 comma-separated list of known RPC methods (repeatable up to 64 times; requires `--rpc`).
+`--no-rpc-whitelist` clears `rpc-whitelist` set in configuration. Like `--no-rpc-auth`,
+`--no-rpc-allowip` and `--no-rpc-whitelist` are also accepted when `--rpc` is not set, so
+they can clear global configuration on networks without RPC.
 `--no-rpc-whitelist-default` denies all RPC methods to users without a whitelist rule,
 while `--rpc-whitelist-default` restores the default of allowing all methods (overrides
 configuration; both require `--rpc`). See [Access control](#access-control).
@@ -371,15 +377,22 @@ the entire configured list, and `--no-signetseednode` clears it.
 active network's list replaces the global list, and CLI `--rpc-auth` replaces the entire
 configured list. Set `no-rpc-auth = true` in a section to clear the global list (the TOML
 equivalent of `--no-rpc-auth`); when `rpc` and `datadir` are set without `rpc-cookie`,
-this restores the default cookie file. `no-rpc-auth = false` is an error, as is `rpc-auth`
-with `no-rpc-auth` in the same section. An error message about an entry does not show the
-entry, because it can hold a password by mistake.
+this restores the default cookie file. When a section's `no-rpc-auth = true` or CLI
+`--no-rpc-auth` clears `rpc-auth` and neither the active section nor the CLI overrides
+`rpc-whitelist`, inherited `rpc-whitelist` entries for non-`__cookie__` users are dropped
+while any inherited `__cookie__` rule is preserved. `no-rpc-auth = false` is an error, as
+is `rpc-auth` with `no-rpc-auth` in the same section. An error message about an entry does
+not show the entry, because it can hold a password by mistake.
 
-`rpc-allowip` takes a non-empty array of up to 64 IP/CIDR/netmask entries in the format of
-`--rpc-allowip`. `rpc-whitelist` takes a non-empty array of up to 64 `<user>:<methods>`
-entries in the format of `--rpc-whitelist`. `rpc-whitelist-default` takes a boolean
-(default `true`). For both `rpc-allowip` and `rpc-whitelist`, the active network's list
-replaces the global list, and the CLI flag replaces the entire configured list.
+`rpc-allowip` takes an array of up to 64 IP/CIDR/netmask entries in the format of
+`--rpc-allowip`; `rpc-allowip = []` clears inherited entries and restores loopback-only
+access (the TOML equivalent of `--no-rpc-allowip`). `rpc-whitelist` takes an array of up to
+64 `<user>:<methods>` entries in the format of `--rpc-whitelist`; `rpc-whitelist = []`
+clears inherited whitelist rules (the TOML equivalent of `--no-rpc-whitelist`). Like
+`no-rpc-auth = true`, empty `rpc-allowip` and `rpc-whitelist` arrays are allowed when `rpc`
+is not set. `rpc-whitelist-default` takes a boolean (default `true`). For both `rpc-allowip`
+and `rpc-whitelist`, the active network's list replaces the global list, and the CLI flag
+replaces the entire configured list.
 
 Keep the configuration file separate from the RPC cookie and its `.tmp` file.
 elo checks for collisions only with a loaded configuration. With `--no-conf`,
