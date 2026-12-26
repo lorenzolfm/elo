@@ -789,8 +789,13 @@ async fn run_opened(
         }
     };
     if let Some(publisher) = &zmq_publisher {
+        let mut bound_addresses = Vec::new();
         for (topic, address) in publisher.addresses() {
             log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
+            bound_addresses.push(address);
+        }
+        for event in zmq_exposed_events(bound_addresses) {
+            log(&event).map_err(RunFailure::Stdout)?;
         }
     }
     let (electrum_shutdown_tx, electrum_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -811,7 +816,7 @@ async fn run_opened(
     };
     let zmq_serve = async {
         match zmq_publisher {
-            Some(publisher) => publisher.serve(&metrics).await,
+            Some(publisher) => publisher.serve(&metrics, log).await,
             None => std::future::pending().await,
         }
     };
@@ -891,9 +896,9 @@ async fn run_opened(
         let done = beside(
             serve,
             beside(
-                zmq_serve,
-                beside(
-                    stop_rpc,
+                stop_rpc,
+                either(
+                    zmq_serve,
                     either(
                         index_serve,
                         either(rpc_serve.as_mut(), signals.unless(node.run(log))),
@@ -903,7 +908,7 @@ async fn run_opened(
         )
         .await;
         let _ = electrum_shutdown_tx.send(true);
-        if let Either::Second(Either::Second(Err(signal))) = &done {
+        if let Either::Second(Either::Second(Either::Second(Err(signal)))) = &done {
             stopping.begin(Stopped::Signal(*signal), first_phase);
             if let Some(server) = &rpc_server {
                 let finish = either(rpc_serve, server.finish_waits());
@@ -917,16 +922,21 @@ async fn run_opened(
         done
     };
     let mut outcome = match done {
-        Either::First(Err(elo::index::RunError::Index(error))) => Err(RunFailure::index(error)),
-        Either::First(Err(elo::index::RunError::Stdout(error)))
-        | Either::Second(Either::First(Err(error))) => Err(RunFailure::Stdout(error)),
-        Either::First(Ok(never)) => match never {},
-        Either::Second(Either::First(Ok(()))) => {
+        Either::First(Ok(never)) | Either::Second(Either::First(Ok(never))) => match never {},
+        Either::First(Err(error))
+        | Either::Second(Either::First(Err(elo::index::RunError::Stdout(error))))
+        | Either::Second(Either::Second(Either::First(Err(error)))) => {
+            Err(RunFailure::Stdout(error))
+        }
+        Either::Second(Either::First(Err(elo::index::RunError::Index(error)))) => {
+            Err(RunFailure::index(error))
+        }
+        Either::Second(Either::Second(Either::First(Ok(())))) => {
             stopping.begin(Stopped::Rpc, first_phase);
             Ok(Stopped::Rpc)
         }
-        Either::Second(Either::Second(Err(signal))) => Ok(Stopped::Signal(signal)),
-        Either::Second(Either::Second(Ok(error))) => Err(match error {
+        Either::Second(Either::Second(Either::Second(Err(signal)))) => Ok(Stopped::Signal(signal)),
+        Either::Second(Either::Second(Either::Second(Ok(error)))) => Err(match error {
             elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
             elo::node::RunStop::Fatal(reason) => RunFailure::Fatal(reason),
             elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
@@ -1424,6 +1434,21 @@ fn rpc_exposed_event(
     } else {
         Some(elo::logging::Event::RpcExposed { address, rest })
     }
+}
+
+fn zmq_exposed_events(
+    addresses: impl IntoIterator<Item = std::net::SocketAddr>,
+) -> Vec<elo::logging::Event<'static>> {
+    let mut seen = Vec::new();
+    let mut events = Vec::new();
+    for address in addresses {
+        if !address.ip().to_canonical().is_loopback() && !seen.contains(&address) {
+            seen.push(address);
+            events.push(elo::logging::Event::ZmqExposed { address });
+        }
+    }
+    assert_eq!(events.len(), seen.len());
+    events
 }
 
 fn bootstrap_warning(
@@ -4085,6 +4110,37 @@ mod tests {
                 assert_eq!((address, rest_logged), (exposed, rest));
             }
         }
+    }
+
+    #[test]
+    fn zmq_exposure_warning_excludes_loopback_and_deduplicates_bound_addresses() {
+        let loopbacks = [
+            "127.0.0.1:28332".parse().unwrap(),
+            "[::1]:28332".parse().unwrap(),
+            "[::ffff:127.0.0.1]:28332".parse().unwrap(),
+        ];
+        assert!(super::zmq_exposed_events(loopbacks).is_empty());
+
+        let first: std::net::SocketAddr = "0.0.0.0:28332".parse().unwrap();
+        let second: std::net::SocketAddr = "[::]:28333".parse().unwrap();
+        let mapped: std::net::SocketAddr = "[::ffff:192.0.2.1]:28334".parse().unwrap();
+        let events = super::zmq_exposed_events([
+            loopbacks[0],
+            first,
+            first,
+            second,
+            loopbacks[1],
+            mapped,
+            second,
+        ]);
+        let addresses: Vec<_> = events
+            .into_iter()
+            .map(|event| match event {
+                elo::logging::Event::ZmqExposed { address } => address,
+                _ => panic!("expected ZmqExposed event"),
+            })
+            .collect();
+        assert_eq!(addresses, [first, second, mapped]);
     }
 
     #[test]

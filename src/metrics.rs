@@ -266,6 +266,11 @@ const RPC_DENIALS: Definition = Definition::counter(
     "The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, or whitelist_default.",
 );
 
+const ZMQ_CONNECTIONS: Definition = Definition::gauge(
+    "elo_zmq_connections",
+    "The open ZMQ peer connections, including handshaking and unsubscribed peers.",
+);
+
 const ZMQ_SUBSCRIBERS: Definition = Definition::gauge(
     "elo_zmq_subscribers",
     "The active ZMQ subscribers, by topic.",
@@ -279,6 +284,11 @@ const ZMQ_MESSAGES_SENT: Definition = Definition::counter(
 const ZMQ_MESSAGES_DROPPED: Definition = Definition::counter(
     "elo_zmq_messages_dropped_total",
     "The ZMQ messages that subscribers lost because a queue was full, by topic.",
+);
+
+const ZMQ_FAILURES: Definition = Definition::counter(
+    "elo_zmq_failures_total",
+    "The ZMQ publisher or subscriber connections that failed: an accept error, a read or write error, or a handshake or unsubscribed timeout.",
 );
 
 #[derive(Debug)]
@@ -316,9 +326,13 @@ pub struct Metrics {
     rpc_timeout_failures: std::cell::Cell<u64>,
     rpc_busy_failures: std::cell::Cell<u64>,
     rpc_denials: [std::cell::Cell<u64>; crate::rpc::DenialReason::ALL.len()],
+    zmq_connections: std::cell::Cell<usize>,
     zmq_subscribers: [std::cell::Cell<usize>; crate::zmq::Topic::ALL.len()],
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
+    zmq_accept_failures: std::cell::Cell<u64>,
+    zmq_io_failures: std::cell::Cell<u64>,
+    zmq_timeout_failures: std::cell::Cell<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -481,9 +495,13 @@ impl Metrics {
             rpc_timeout_failures: std::cell::Cell::new(0),
             rpc_busy_failures: std::cell::Cell::new(0),
             rpc_denials: [const { std::cell::Cell::new(0) }; crate::rpc::DenialReason::ALL.len()],
+            zmq_connections: std::cell::Cell::new(0),
             zmq_subscribers: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
+            zmq_accept_failures: std::cell::Cell::new(0),
+            zmq_io_failures: std::cell::Cell::new(0),
+            zmq_timeout_failures: std::cell::Cell::new(0),
         }
     }
 
@@ -655,6 +673,11 @@ impl Metrics {
         self.sent.count(msg_type, wire_length);
     }
 
+    pub(crate) fn set_zmq_connections(&self, count: usize) {
+        assert!(count <= crate::zmq::SUBSCRIBERS_MAX);
+        self.zmq_connections.set(count);
+    }
+
     pub(crate) fn set_zmq_subscribers(&self, topic: crate::zmq::Topic, count: usize) {
         self.zmq_subscribers[topic.index()].set(count);
     }
@@ -667,6 +690,15 @@ impl Metrics {
     pub(crate) fn zmq_messages_dropped(&self, topic: crate::zmq::Topic, count: u32) {
         let counter = &self.zmq_messages_dropped[topic.index()];
         counter.set(counter.get().saturating_add(u64::from(count)));
+    }
+
+    pub fn zmq_failed(&self, failure: crate::zmq::Failure) {
+        let failures = match failure {
+            crate::zmq::Failure::Accept => &self.zmq_accept_failures,
+            crate::zmq::Failure::Io => &self.zmq_io_failures,
+            crate::zmq::Failure::Timeout => &self.zmq_timeout_failures,
+        };
+        failures.set(failures.get().saturating_add(1));
     }
 
     pub fn listen(
@@ -919,6 +951,8 @@ impl Metrics {
                 self.rpc_denials[reason.index()].get(),
             );
         }
+        text.family(ZMQ_CONNECTIONS)
+            .sample(self.zmq_connections.get());
         let mut family = text.family(ZMQ_SUBSCRIBERS);
         for topic in crate::zmq::Topic::ALL {
             family.sample_labelled(
@@ -942,6 +976,14 @@ impl Metrics {
                 topic.name(),
                 self.zmq_messages_dropped[topic.index()].get(),
             );
+        }
+        let mut family = text.family(ZMQ_FAILURES);
+        for (kind, failures) in [
+            ("accept", &self.zmq_accept_failures),
+            ("io", &self.zmq_io_failures),
+            ("timeout", &self.zmq_timeout_failures),
+        ] {
+            family.sample_labelled("kind", kind, failures.get());
         }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
@@ -1391,6 +1433,9 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 ";
 
     const EXPECTED_ZMQ_ZERO: &str = "\
+# HELP elo_zmq_connections The open ZMQ peer connections, including handshaking and unsubscribed peers.
+# TYPE elo_zmq_connections gauge
+elo_zmq_connections 0
 # HELP elo_zmq_subscribers The active ZMQ subscribers, by topic.
 # TYPE elo_zmq_subscribers gauge
 elo_zmq_subscribers{topic=\"rawblock\"} 0
@@ -1409,6 +1454,11 @@ elo_zmq_messages_dropped_total{topic=\"rawblock\"} 0
 elo_zmq_messages_dropped_total{topic=\"hashblock\"} 0
 elo_zmq_messages_dropped_total{topic=\"rawtx\"} 0
 elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
+# HELP elo_zmq_failures_total The ZMQ publisher or subscriber connections that failed: an accept error, a read or write error, or a handshake or unsubscribed timeout.
+# TYPE elo_zmq_failures_total counter
+elo_zmq_failures_total{kind=\"accept\"} 0
+elo_zmq_failures_total{kind=\"io\"} 0
+elo_zmq_failures_total{kind=\"timeout\"} 0
 ";
 
     const EXPECTED_TRAFFIC_HEADS: [&str; 4] = [
@@ -1661,6 +1711,7 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
     #[test]
     fn text_has_the_zmq_subscribers_and_messages_of_each_topic() {
         let metrics = metrics();
+        metrics.set_zmq_connections(5);
         metrics.set_zmq_subscribers(crate::zmq::Topic::RawBlock, 3);
         metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 4);
         metrics.set_zmq_subscribers(crate::zmq::Topic::HashBlock, 2);
@@ -1672,8 +1723,15 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
         metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 5);
         metrics.zmq_messages_dropped(crate::zmq::Topic::HashBlock, 1);
         metrics.zmq_messages_dropped(crate::zmq::Topic::HashTx, 7);
+        metrics.zmq_failed(crate::zmq::Failure::Accept);
+        metrics.zmq_failed(crate::zmq::Failure::Io);
+        metrics.zmq_failed(crate::zmq::Failure::Io);
+        metrics.zmq_failed(crate::zmq::Failure::Timeout);
+        metrics.zmq_failed(crate::zmq::Failure::Timeout);
+        metrics.zmq_failed(crate::zmq::Failure::Timeout);
         let text = metrics.text();
         for line in [
+            "elo_zmq_connections 5\n",
             "elo_zmq_subscribers{topic=\"rawblock\"} 3\n",
             "elo_zmq_subscribers{topic=\"hashblock\"} 2\n",
             "elo_zmq_subscribers{topic=\"rawtx\"} 1\n",
@@ -1686,6 +1744,9 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
             "elo_zmq_messages_dropped_total{topic=\"hashblock\"} 6\n",
             "elo_zmq_messages_dropped_total{topic=\"rawtx\"} 0\n",
             "elo_zmq_messages_dropped_total{topic=\"hashtx\"} 7\n",
+            "elo_zmq_failures_total{kind=\"accept\"} 1\n",
+            "elo_zmq_failures_total{kind=\"io\"} 2\n",
+            "elo_zmq_failures_total{kind=\"timeout\"} 3\n",
         ] {
             assert!(text.contains(line), "{line}");
         }
