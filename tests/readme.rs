@@ -1306,7 +1306,9 @@ fn fuzz_schedule_checks_detect_drift() {
             "when.paths = [",
             "when.branch = [\"main\"]\nwhen.paths = [".to_owned(),
         ),
-        ("  \"flake.nix\",\n", String::new()),
+        ("  \"ci/files.nix\",\n", String::new()),
+        ("  \"ci/fuzz.nix\",\n", String::new()),
+        ("  \"ci/mutants.nix\",\n", String::new()),
         (".#elo-fuzz-image", ".#elo-image".to_owned()),
         (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
     ] {

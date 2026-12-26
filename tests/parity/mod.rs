@@ -158,8 +158,8 @@ const IMAGE_BUILD_PATHS: [&str; 8] = [
     "Cargo.toml",
     "build.rs",
     "ci.toml",
+    "ci/files.nix",
     "flake.lock",
-    "flake.nix",
     "rust-toolchain.toml",
 ];
 
@@ -194,7 +194,8 @@ pub(super) fn check_image_builds_each_night(
             ));
         }
     }
-    let installable = format!("\".#{image}\"");
+    let installable = format!("\".#{image}.check\"");
+    let definition = format!("ci/{}.nix", gate.strip_prefix("elo-").expect("an elo gate"));
     let mut image_steps = 0usize;
     for step in ci_toml.split("[[steps]]").skip(1) {
         if !step.contains(gate) {
@@ -215,7 +216,7 @@ pub(super) fn check_image_builds_each_night(
                 "a ci.toml step with '{gate}' must run on a schedule, by hand and on pull requests that change some paths, not on {conditions:?}"
             ));
         }
-        for path in IMAGE_BUILD_PATHS {
+        for path in IMAGE_BUILD_PATHS.into_iter().chain([definition.as_str()]) {
             if !step.contains(&format!("\n  \"{path}\",\n")) {
                 return Err(format!(
                     "a ci.toml step with '{gate}' does not run on a pull request that changes '{path}'"
