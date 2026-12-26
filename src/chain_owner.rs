@@ -518,6 +518,7 @@ impl ChainCommand {
                 }
                 crate::mempool_desk::MempoolCommand::Accept { .. }
                 | crate::mempool_desk::MempoolCommand::Send { .. }
+                | crate::mempool_desk::MempoolCommand::SubmitPackage { .. }
                 | crate::mempool_desk::MempoolCommand::Test { .. } => CommandAccess::IdleStorage,
             },
             #[cfg(test)]
@@ -1467,6 +1468,26 @@ impl ChainHandle {
         self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Send {
             transaction: Box::new(transaction),
             sat_per_kvb_max,
+            clock,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn submit_package(
+        &self,
+        transactions: Vec<crate::transaction::Transaction>,
+        sat_per_kvb_max: u64,
+        mark_unbroadcast: bool,
+        clock: u64,
+    ) -> Result<
+        Result<crate::mempool_accept::PackageResult, crate::mempool_accept::Fault>,
+        ChainCallError,
+    > {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::SubmitPackage {
+            transactions,
+            sat_per_kvb_max,
+            mark_unbroadcast,
             clock,
             reply,
         })

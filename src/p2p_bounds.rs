@@ -43,11 +43,9 @@ pub(crate) const TX_KNOWN_MAX: usize = 10_000;
 
 pub(crate) const TX_REJECTS_MAX: usize = 50_000;
 
-pub(crate) const ORPHANS_MAX: usize = 100;
+pub(crate) const ORPHAN_RESERVED_WEIGHT_PER_PEER: usize = 404_000;
 
-pub(crate) const ORPHANS_PER_PEER_MAX: usize = 25;
-
-pub(crate) const ORPHANS_WEIGHT_MAX: usize = 4_000_000;
+pub(crate) const ORPHAN_LATENCY_SCORE_MAX: usize = 3_000;
 
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
 
@@ -123,8 +121,15 @@ const _: () = assert!(TX_ANNOUNCE_QUEUE_MAX <= TX_KNOWN_MAX);
 const _: () = assert!(TX_ANNOUNCE_COUNT_MAX <= INV_COUNT_MAX);
 const _: () = assert!(TX_SERVE_BATCH_MAX >= 1);
 const _: () = assert!(TX_SERVE_BATCH_MAX < crate::net::PEER_OUTBOX_CAPACITY / 2);
-const _: () = assert!(ORPHANS_PER_PEER_MAX <= ORPHANS_MAX);
-const _: () = assert!(ORPHANS_WEIGHT_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
+const _: () = assert!(ORPHAN_RESERVED_WEIGHT_PER_PEER == 404_000);
+const _: () = assert!(ORPHAN_RESERVED_WEIGHT_PER_PEER >= crate::policy::STANDARD_TX_WEIGHT_MAX);
+const _: () = assert!(ORPHAN_LATENCY_SCORE_MAX == 3_000);
+const _: () = assert!(ORPHAN_LATENCY_SCORE_MAX >= 1);
+const _: () = assert!(
+    ORPHAN_RESERVED_WEIGHT_PER_PEER
+        .checked_mul(PEERS_COUNT_MAX)
+        .is_some()
+);
 
 const _: () = assert!(HEADERS_COUNT_MAX == 2_000);
 const _: () = assert!(HEADERS_COUNT_MAX >= 1);

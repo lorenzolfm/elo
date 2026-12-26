@@ -12170,4 +12170,77 @@ mod tests {
             .unwrap();
         assert!(drain_replies(&mut unknown_peer_sim).is_empty());
     }
+
+    #[test]
+    fn orphan_flood_peer_cannot_exceed_reserved_share_or_evict_honest_orphans() {
+        let now = std::time::Instant::now();
+        let mut relay = crate::tx_relay::TxRelay::new(now);
+        let honest = crate::p2p_bounds::PeerId::new(1);
+        let flooder = crate::p2p_bounds::PeerId::new(2);
+        let second_flooder = crate::p2p_bounds::PeerId::new(3);
+        let third_flooder = crate::p2p_bounds::PeerId::new(4);
+        for peer in [honest, flooder, second_flooder, third_flooder] {
+            relay.add_peer(peer, crate::tx_relay::IdKind::Wtxid, now);
+        }
+
+        let make_orphan = |seed: u32, vout: u32, script_len: usize| {
+            let mut txid_bytes = [0_u8; 32];
+            txid_bytes[..4].copy_from_slice(&seed.to_le_bytes());
+            let parent = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint { txid: parent, vout },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::mempool_accept::support::witness(&[vec![1]]),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51; script_len],
+                }],
+                0,
+            )
+            .unwrap()
+        };
+
+        let mut honest_txids = Vec::new();
+        for tag in 0..5_u32 {
+            let orphan = make_orphan(1, tag, 100);
+            honest_txids.push(orphan.txid());
+            relay.keep_orphan_for_test(honest, orphan, now);
+        }
+        let honest_weight_before = relay.peer_orphan_weight(honest);
+        assert!(honest_weight_before > 0);
+        assert!(honest_weight_before <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER);
+
+        for (peer_index, flood_peer) in [flooder, second_flooder, third_flooder]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = u32::try_from(peer_index + 10).unwrap();
+            for tag in 0..1_200_u32 {
+                let orphan = make_orphan(seed, tag, 50);
+                relay.keep_orphan_for_test(flood_peer, orphan, now);
+            }
+            assert!(
+                relay.peer_orphan_weight(flood_peer)
+                    <= crate::p2p_bounds::ORPHAN_RESERVED_WEIGHT_PER_PEER
+            );
+        }
+
+        assert_eq!(relay.peer_orphan_weight(honest), honest_weight_before);
+        let infos = relay.orphan_infos(
+            1_700_000_000,
+            now,
+            crate::tx_relay::OrphanVerbosity::Metadata,
+        );
+        assert!(infos.len() <= crate::p2p_bounds::ORPHAN_LATENCY_SCORE_MAX);
+        for txid in &honest_txids {
+            assert!(
+                infos.iter().any(|info| info.txid == *txid),
+                "honest orphan evicted by flooder"
+            );
+        }
+    }
 }
