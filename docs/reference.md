@@ -447,6 +447,7 @@ level=info event=stop signal=SIGTERM
 | `rpc` | `info` | `address`: elo serves JSON-RPC there. With an RPC cookie file, also `cookie`, its path. With `--rest`, also `rest=true` |
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
+| `rpc_denied` | `warn` | `reason` `peer` `user` `method` `suppressed`: an RPC or REST request was denied by access control (`reason` is `allowip`, `allowip_dropped`, `whitelist` or `whitelist_default`; `peer` is emitted for IP rejections, `user` and `method` for whitelist rejections, and `suppressed` when lines were coalesced under the rate limit of at most 8 lines each 5 s) |
 | `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) there |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
@@ -525,6 +526,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
 | `elo_peer_addresses_total` | counter | The addresses in `addr` and `addrv2` messages from the peer. The `outcome` label is `accepted`, or `rate_limited` for each address above the limit |
 | `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
+| `elo_rpc_denials_total` | counter | The RPC and REST requests denied by access control. The `reason` label is `allowip` for a client IP rejected with `403`, `allowip_dropped` for a disallowed client IP dropped when all 8 refusal slots are busy, `whitelist` for a method rejected by `--rpc-whitelist`, or `whitelist_default` for a user rejected by `--no-rpc-whitelist-default` |
 | `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
 | `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
 | `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
@@ -644,12 +646,17 @@ elo --rpc 0.0.0.0:8332 --rpc-auth 'alice:<salt>$<hash>' --rpc-allowip 10.0.0.0/2
 ```
 
 elo checks the address before it reads the request, for JSON-RPC and for [REST](#rest). Another
-client gets `403`, or a closed connection when elo already refuses 8 others.
+client gets `403` (`forbidden: client IP not allowed`), or a closed connection when elo already
+refuses 8 others.
 
 By default, each user can call every method. `--rpc-whitelist 'alice:getblockcount,uptime'` limits
 a user to the methods in the list, and `alice:` denies every method. `--no-rpc-whitelist-default`
-denies every method to the users without a rule. A denied call gets `403`. A batch with a denied
-call also gets `403`, and elo runs none of its calls. A rule does not limit REST, which has no users.
+denies every method to the users without a rule. A denied call gets `403` naming the policy reason
+(`forbidden: method <name> not allowed` for a whitelist rule, or
+`forbidden: user has no rpc-whitelist rule` for `--no-rpc-whitelist-default`). A batch with a denied
+call also gets `403` naming the first denied method (or the default-deny reason), and elo runs none
+of its calls. A rule does not limit REST, which has no users. Every access-control rejection
+increments `elo_rpc_denials_total` and feeds the rate-limited `rpc_denied` log event.
 
 The user of a rule is a user of `--rpc-auth`, or `__cookie__` when elo writes a cookie file. Another
 name is an error, because a rule with a misspelled name leaves the real user without a limit.

@@ -28,6 +28,10 @@ const TRAILERS_LENGTH_MAX: usize = 4 * 1024;
 
 pub(crate) const CONNECTION_REQUESTS_MAX: usize = 128;
 
+pub(crate) const FORBIDDEN_BODY_LENGTH_MAX: usize = 128;
+
+pub(crate) const FORBIDDEN_ALLOWIP_BODY: &str = "forbidden: client IP not allowed\n";
+
 const LISTEN_BACKLOG: u32 = 4;
 
 pub(crate) const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
@@ -50,6 +54,9 @@ const _: () = assert!(TRAILERS_LENGTH_MAX > LINE_END.len());
 const _: () = assert!(TRAILERS_LENGTH_MAX < HEAD_LENGTH_MAX);
 const _: () = assert!(HEAD_LENGTH_MAX > HEAD_END.len());
 const _: () = assert!(CONNECTION_REQUESTS_MAX > 0);
+const _: () = assert!(FORBIDDEN_BODY_LENGTH_MAX > 0);
+const _: () = assert!(!FORBIDDEN_ALLOWIP_BODY.is_empty());
+const _: () = assert!(FORBIDDEN_ALLOWIP_BODY.len() <= FORBIDDEN_BODY_LENGTH_MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OverflowPolicy {
@@ -134,7 +141,9 @@ pub(crate) enum Response {
     Unauthorized {
         authenticate: &'static str,
     },
-    Forbidden,
+    Forbidden {
+        body: std::borrow::Cow<'static, str>,
+    },
     NotFound,
     MethodNotAllowed {
         allow: &'static str,
@@ -167,6 +176,12 @@ impl From<Response> for Answer<'_> {
     fn from(response: Response) -> Self {
         Answer::Reply(response)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerDenial {
+    pub(crate) peer: std::net::SocketAddr,
+    pub(crate) dropped: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,6 +373,7 @@ pub(crate) async fn serve_until<E>(
         listener,
         config,
         |_| true,
+        |_| Ok(()),
         |_| HeadDecision::ReadBody(config.body_length_max),
         async |request| Answer::Reply(answer(request)),
         failed,
@@ -454,10 +470,12 @@ async fn refuse(mut stream: tokio::net::TcpStream, response: Response) {
     drop(tokio::time::timeout(REFUSAL_TIMEOUT, refusal).await);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_until_async<'a, E>(
     listener: tokio::net::TcpListener,
     config: Config,
     peer_allowed: impl Fn(std::net::SocketAddr) -> bool,
+    peer_denied: impl Fn(PeerDenial) -> Result<(), E>,
     check_head: impl Fn(RequestHead<'_>) -> HeadDecision,
     answer: impl AsyncFn(Request<'_>) -> Answer<'a>,
     failed: impl Fn(Failure) -> Result<(), E>,
@@ -505,9 +523,20 @@ pub(crate) async fn serve_until_async<'a, E>(
                 match listener.poll_accept(context) {
                     std::task::Poll::Ready(Ok((mut stream, peer))) => {
                         if !peer_allowed(peer) {
-                            if let Some(slot) = refusals.iter_mut().find(|slot| slot.is_none()) {
-                                *slot = Some(Box::pin(refuse(stream, Response::Forbidden)));
+                            let dropped = if let Some(slot) =
+                                refusals.iter_mut().find(|slot| slot.is_none())
+                            {
+                                *slot = Some(Box::pin(refuse(
+                                    stream,
+                                    Response::forbidden(FORBIDDEN_ALLOWIP_BODY),
+                                )));
                                 poll_refusal(slot, context);
+                                false
+                            } else {
+                                true
+                            };
+                            if let Err(error) = peer_denied(PeerDenial { peer, dropped }) {
+                                return std::task::Poll::Ready(Err(error));
                             }
                             continue;
                         }
@@ -1138,6 +1167,14 @@ fn token_byte(byte: u8) -> bool {
 }
 
 impl Response {
+    pub(crate) fn forbidden(body: impl Into<std::borrow::Cow<'static, str>>) -> Response {
+        let body = body.into();
+        assert!(!body.is_empty());
+        assert!(body.ends_with('\n'));
+        assert!(body.len() <= FORBIDDEN_BODY_LENGTH_MAX);
+        Response::Forbidden { body }
+    }
+
     fn is_error(&self) -> bool {
         !matches!(
             self,
@@ -1202,11 +1239,16 @@ impl Response {
                     b"".as_slice(),
                 )
             }
-            Response::Forbidden => (
-                "403 Forbidden",
-                String::from("Content-Type: text/plain\r\n"),
-                b"forbidden\n".as_slice(),
-            ),
+            Response::Forbidden { body } => {
+                assert!(!body.is_empty());
+                assert!(body.ends_with('\n'));
+                assert!(body.len() <= FORBIDDEN_BODY_LENGTH_MAX);
+                (
+                    "403 Forbidden",
+                    String::from("Content-Type: text/plain\r\n"),
+                    body.as_bytes(),
+                )
+            }
             Response::NotFound => ("404 Not Found", String::new(), b"".as_slice()),
             Response::MethodNotAllowed { allow } => {
                 assert!(!allow.contains(['\r', '\n']), "{allow:?}");
@@ -2956,6 +2998,7 @@ mod tests {
                 listener,
                 config,
                 |_| true,
+                |_| Ok(()),
                 |_| super::HeadDecision::ReadBody(0),
                 async |request| match request.target {
                     "/wait" => {
@@ -3053,6 +3096,7 @@ mod tests {
                 listener,
                 config,
                 |_| true,
+                |_| Ok(()),
                 |_| super::HeadDecision::ReadBody(config.body_length_max),
                 async |request| {
                     tokio::task::yield_now().await;
@@ -3287,6 +3331,7 @@ mod tests {
                 listener,
                 config,
                 |_| true,
+                |_| Ok(()),
                 |head| {
                     if head.target != "/" {
                         super::HeadDecision::Respond(super::Response::NotFound)
@@ -3415,6 +3460,7 @@ mod tests {
                 listener,
                 config,
                 |_| true,
+                |_| Ok(()),
                 |_| super::HeadDecision::Respond(super::Response::NotFound),
                 async |_| unreachable!("the head guard refuses each request"),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
@@ -3450,10 +3496,15 @@ mod tests {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             let config = default_config();
+            let denials = std::cell::RefCell::new(Vec::new());
             let serve = super::serve_until_async(
                 listener,
                 config,
                 |peer| !peer.ip().is_loopback(),
+                |denial| {
+                    denials.borrow_mut().push(denial);
+                    Ok(())
+                },
                 |_| unreachable!("disallowed peers never reach check_head"),
                 async |_| unreachable!("disallowed peers never reach answer"),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
@@ -3472,6 +3523,10 @@ mod tests {
                     reply.starts_with("HTTP/1.1 403 Forbidden\r\n"),
                     "unexpected reply: {reply}"
                 );
+                assert!(
+                    reply.ends_with("\r\n\r\nforbidden: client IP not allowed\n"),
+                    "unexpected reply body: {reply}"
+                );
             };
             let mut serve = std::pin::pin!(serve);
             let mut check = std::pin::pin!(check);
@@ -3480,6 +3535,10 @@ mod tests {
                 check.as_mut().poll(context)
             })
             .await;
+            let denials = denials.borrow();
+            assert_eq!(denials.len(), 1);
+            assert!(denials[0].peer.ip().is_loopback());
+            assert!(!denials[0].dropped);
         });
     }
 
@@ -3489,10 +3548,15 @@ mod tests {
             let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
             let is_allowed = std::cell::Cell::new(false);
+            let denials = std::cell::RefCell::new(Vec::new());
             let serve = super::serve_until_async(
                 listener,
                 default_config(),
                 |_| is_allowed.get(),
+                |denial| {
+                    denials.borrow_mut().push(denial);
+                    Ok(())
+                },
                 |_| super::HeadDecision::ReadBody(0),
                 async |request| super::Answer::Reply(answer(request)),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
@@ -3505,6 +3569,10 @@ mod tests {
                     let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
                     let reply = reply_line(&mut client).await;
                     assert!(reply.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{reply}");
+                    assert!(
+                        reply.ends_with("\r\n\r\nforbidden: client IP not allowed"),
+                        "{reply}"
+                    );
                     refused.push(client);
                 }
                 let mut closed = tokio::net::TcpStream::connect(address).await.unwrap();
@@ -3522,6 +3590,13 @@ mod tests {
                 check.as_mut().poll(context)
             })
             .await;
+            let denials = denials.borrow();
+            assert_eq!(denials.len(), super::REFUSALS_MAX + 1);
+            assert_eq!(
+                denials.iter().filter(|denial| !denial.dropped).count(),
+                super::REFUSALS_MAX
+            );
+            assert!(denials[super::REFUSALS_MAX].dropped);
         });
     }
 

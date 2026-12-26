@@ -840,11 +840,30 @@ async fn run_opened(
         let mut rpc_serve = std::pin::pin!(async {
             match rpc_server.as_ref().zip(rpc_listener) {
                 Some((server, listener)) => {
+                    let denial_limiter = elo::rpc::DenialLogLimiter::default();
                     server
-                        .serve(listener, |kind| {
-                            metrics.rpc_failed(kind);
-                            log(&elo::logging::Event::RpcFailure { kind })
-                        })
+                        .serve(
+                            listener,
+                            |kind| {
+                                metrics.rpc_failed(kind);
+                                log(&elo::logging::Event::RpcFailure { kind })
+                            },
+                            |denial| {
+                                metrics.rpc_denied(denial.reason);
+                                match denial_limiter.check(tokio::time::Instant::now()) {
+                                    elo::rpc::DenialLogDecision::Emit { suppressed } => {
+                                        log(&elo::logging::Event::RpcDenied {
+                                            reason: denial.reason,
+                                            peer: denial.peer,
+                                            user: denial.user,
+                                            method: denial.method,
+                                            suppressed,
+                                        })
+                                    }
+                                    elo::rpc::DenialLogDecision::Suppress => Ok(()),
+                                }
+                            },
+                        )
                         .await
                 }
                 None => std::future::pending().await,

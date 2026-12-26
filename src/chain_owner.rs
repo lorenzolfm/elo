@@ -3279,8 +3279,11 @@ mod tests {
             let auth = encode_base64(cookie.as_bytes());
 
             {
-                let server =
-                    rpc_server.serve(rpc_listener, |_| Ok::<(), std::convert::Infallible>(()));
+                let server = rpc_server.serve(
+                    rpc_listener,
+                    |_| Ok::<(), std::convert::Infallible>(()),
+                    |_| Ok(()),
+                );
                 let work = async {
                     let mut bodies = [
                         r#"{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}"#,
@@ -4042,7 +4045,8 @@ mod tests {
             let cookie = std::fs::read_to_string(&cookie_path).unwrap();
             let auth = encode_base64(cookie.as_bytes());
 
-            let server = rpc_server.serve(rpc_listener, |_| Ok::<(), std::io::Error>(()));
+            let server =
+                rpc_server.serve(rpc_listener, |_| Ok::<(), std::io::Error>(()), |_| Ok(()));
             let client = async {
                 let info = rpc_post(
                     rpc_addr,
