@@ -511,6 +511,22 @@ fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; T
     poly1305.finalize()
 }
 
+fn check_split_cipher_len(
+    plain1_len: usize,
+    plain2_len: usize,
+    cipher_len: usize,
+) -> Result<usize, Error> {
+    let plain_len = plain1_len.saturating_add(plain2_len);
+    let expected_len = plain_len.saturating_add(TAG_LEN);
+    if cipher_len != expected_len {
+        return Err(Error::LengthMismatch {
+            expected: expected_len,
+            actual: cipher_len,
+        });
+    }
+    Ok(plain_len)
+}
+
 pub(crate) struct AeadChaCha20Poly1305 {
     chacha20: ChaCha20,
 }
@@ -524,6 +540,22 @@ impl AeadChaCha20Poly1305 {
 
     pub(crate) fn set_key(&mut self, key: &[u8; KEY_LEN]) {
         self.chacha20.set_key(key);
+    }
+
+    fn verify_tag(
+        &mut self,
+        aad: &[u8],
+        ciphertext: &[u8],
+        tag_in: &[u8],
+        nonce: Nonce96,
+    ) -> Result<(), Error> {
+        assert_eq!(tag_in.len(), TAG_LEN);
+        self.chacha20.seek(nonce, 0);
+        let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
+        if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
+            return Err(Error::AuthenticationFailed);
+        }
+        Ok(())
     }
 
     #[cfg(any(test, fuzzing))]
@@ -545,14 +577,7 @@ impl AeadChaCha20Poly1305 {
         nonce: Nonce96,
         cipher: &mut [u8],
     ) -> Result<(), Error> {
-        let plain_len = plain1.len().saturating_add(plain2.len());
-        let expected_len = plain_len.saturating_add(TAG_LEN);
-        if cipher.len() != expected_len {
-            return Err(Error::LengthMismatch {
-                expected: expected_len,
-                actual: cipher.len(),
-            });
-        }
+        let plain_len = check_split_cipher_len(plain1.len(), plain2.len(), cipher.len())?;
         let (ciphertext, tag_out) = cipher.split_at_mut(plain_len);
         assert_eq!(tag_out.len(), TAG_LEN);
         let (ct1, ct2) = ciphertext.split_at_mut(plain1.len());
@@ -586,21 +611,9 @@ impl AeadChaCha20Poly1305 {
         plain1: &mut [u8],
         plain2: &mut [u8],
     ) -> Result<(), Error> {
-        let plain_len = plain1.len().saturating_add(plain2.len());
-        let expected_len = plain_len.saturating_add(TAG_LEN);
-        if cipher.len() != expected_len {
-            return Err(Error::LengthMismatch {
-                expected: expected_len,
-                actual: cipher.len(),
-            });
-        }
+        let plain_len = check_split_cipher_len(plain1.len(), plain2.len(), cipher.len())?;
         let (ciphertext, tag_in) = cipher.split_at(plain_len);
-        assert_eq!(tag_in.len(), TAG_LEN);
-        self.chacha20.seek(nonce, 0);
-        let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
-        if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
-            return Err(Error::AuthenticationFailed);
-        }
+        self.verify_tag(aad, ciphertext, tag_in, nonce)?;
         let (ct1, ct2) = ciphertext.split_at(plain1.len());
         assert_eq!(ct2.len(), plain2.len());
         self.chacha20.crypt_same_len(ct1, plain1);
@@ -621,12 +634,7 @@ impl AeadChaCha20Poly1305 {
             });
         };
         let (ciphertext, tag_in) = buffer.split_at_mut(plain_len);
-        assert_eq!(tag_in.len(), TAG_LEN);
-        self.chacha20.seek(nonce, 0);
-        let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
-        if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
-            return Err(Error::AuthenticationFailed);
-        }
+        self.verify_tag(aad, ciphertext, tag_in, nonce)?;
         self.chacha20.crypt_in_place(ciphertext);
         Ok(())
     }
@@ -731,6 +739,27 @@ impl FsChaCha20Poly1305 {
         assert!(self.packet_counter < self.rekey_interval.get());
     }
 
+    fn current_nonce(&self) -> Nonce96 {
+        assert!(self.packet_counter < self.rekey_interval.get());
+        assert_ne!(self.packet_counter, u32::MAX);
+        Nonce96 {
+            first: self.packet_counter,
+            second: self.rekey_counter,
+        }
+    }
+
+    fn decrypt_with<F>(&mut self, decrypt: F) -> Result<(), Error>
+    where
+        F: FnOnce(&mut AeadChaCha20Poly1305, Nonce96) -> Result<(), Error>,
+    {
+        let nonce = self.current_nonce();
+        let result = decrypt(&mut self.aead, nonce);
+        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
+            self.next_packet();
+        }
+        result
+    }
+
     #[cfg(any(test, fuzzing))]
     pub(crate) fn encrypt(
         &mut self,
@@ -748,18 +777,9 @@ impl FsChaCha20Poly1305 {
         aad: &[u8],
         cipher: &mut [u8],
     ) -> Result<(), Error> {
-        assert!(self.packet_counter < self.rekey_interval.get());
-        assert_ne!(self.packet_counter, u32::MAX);
-        self.aead.encrypt_split(
-            plain1,
-            plain2,
-            aad,
-            Nonce96 {
-                first: self.packet_counter,
-                second: self.rekey_counter,
-            },
-            cipher,
-        )?;
+        let nonce = self.current_nonce();
+        self.aead
+            .encrypt_split(plain1, plain2, aad, nonce, cipher)?;
         self.next_packet();
         Ok(())
     }
@@ -782,39 +802,11 @@ impl FsChaCha20Poly1305 {
         plain1: &mut [u8],
         plain2: &mut [u8],
     ) -> Result<(), Error> {
-        assert!(self.packet_counter < self.rekey_interval.get());
-        assert_ne!(self.packet_counter, u32::MAX);
-        let result = self.aead.decrypt_split(
-            cipher,
-            aad,
-            Nonce96 {
-                first: self.packet_counter,
-                second: self.rekey_counter,
-            },
-            plain1,
-            plain2,
-        );
-        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
-            self.next_packet();
-        }
-        result
+        self.decrypt_with(|aead, nonce| aead.decrypt_split(cipher, aad, nonce, plain1, plain2))
     }
 
     pub(crate) fn decrypt_in_place(&mut self, buffer: &mut [u8], aad: &[u8]) -> Result<(), Error> {
-        assert!(self.packet_counter < self.rekey_interval.get());
-        assert_ne!(self.packet_counter, u32::MAX);
-        let result = self.aead.decrypt_in_place(
-            buffer,
-            aad,
-            Nonce96 {
-                first: self.packet_counter,
-                second: self.rekey_counter,
-            },
-        );
-        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
-            self.next_packet();
-        }
-        result
+        self.decrypt_with(|aead, nonce| aead.decrypt_in_place(buffer, aad, nonce))
     }
 }
 
