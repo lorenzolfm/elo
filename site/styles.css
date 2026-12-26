@@ -241,13 +241,13 @@ dd { margin: 0.9em 0 0; }
   h2 { font-size: clamp(29px, min(8.6vw, 5.4vh), 76px); }
   .count { font-size: clamp(38px, 13.5vw, 170px); }
   .mark { font-size: clamp(16px, 4.2vw, 28px); }
-  .top nav a:nth-child(2) { display: none; }
+  .top { grid-template-columns: auto 1fr auto; column-gap: 6px; }
+  .top nav { gap: 0 clamp(10px, 3vw, 24px); flex-wrap: wrap; justify-content: flex-end; }
   .live .home, .live .top nav { box-shadow: 0 0 0 5px var(--over); }
   pre { font-stretch: 75%; }
   .log { font-size: clamp(11.2px, 3.15vw, 17px); }
   .log { padding: 13px 14px; }
   .lead { font-size: clamp(23px, 6.2vw, 44px); }
-  .live .top { grid-template-columns: auto 1fr auto; }
   .live .top .height { display: none; }
   .live .hero .stage { padding-top: 88px; }
   .live .hero .wordmark { width: 100%; }
@@ -326,6 +326,9 @@ dd { margin: 0.9em 0 0; }
 }
 
 @media (max-width: 345px) {
+  .top { font-size: 14px; }
+  .home svg { height: 24px; }
+  .top nav { gap: 0 10px; }
   .live h2 { font-size: 28px; }
   .live .steps { margin-top: 23svh; }
   .live #limits .steps { margin-top: 5vh; }

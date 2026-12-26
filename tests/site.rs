@@ -901,6 +901,59 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn check_css_top_nav_visibility(mut css: &str) -> Result<(), String> {
+    while let Some((prelude, after_open)) = css.split_once('{') {
+        let body = find_block(css, "{");
+        css = &after_open[body.len() + 1..];
+        let prelude = prelude.trim();
+        if prelude.starts_with('@') {
+            if body.contains('{') {
+                check_css_top_nav_visibility(body)?;
+            }
+            continue;
+        }
+        for selector in prelude.split(',').map(str::trim) {
+            let targets_nav = selector.contains("nav")
+                || (selector.contains(".top")
+                    && !selector.contains(".height")
+                    && !selector.contains(".gone"));
+            if !targets_nav {
+                continue;
+            }
+            for declaration in body.split(';') {
+                let Some((name, value)) = declaration.split_once(':') else {
+                    continue;
+                };
+                let name = name.trim();
+                let value = value.trim();
+                let hides = (name == "display" && value == "none")
+                    || (name == "visibility" && value == "hidden");
+                if hides {
+                    return Err(format!(
+                        "site/styles.css hides top navigation with '{selector} {{ {name}: {value}; }}'"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_top_nav_links_visible(html: &str, css: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!css.is_empty());
+    let header = extract_tag_inner(html, "<header class=\"top\"", "</header>")?;
+    let nav = extract_tag_inner(header, "<nav aria-label=\"Site\">", "</nav>")?;
+    let reference_link =
+        "<a href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\">Reference</a>";
+    if !nav.contains(reference_link) {
+        return Err(format!(
+            "site/index.html top navigation is missing '{reference_link}'"
+        ));
+    }
+    check_css_top_nav_visibility(css)
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -1132,6 +1185,40 @@ fn site_focus_outline_contrast_detects_drift() {
     assert!(check_focus_outline_contrast(&unknown_field, &css).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_focus_outline_contrast(&html, &print_only).is_err());
+}
+
+#[test]
+fn site_top_nav_keeps_reference_link_visible() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+    check_top_nav_links_visible(&html, &css).unwrap();
+}
+
+#[test]
+fn site_top_nav_visibility_detects_drift() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+
+    let missing_reference = mutated(
+        &html,
+        "<a href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\">Reference</a>",
+        "",
+    );
+    assert!(check_top_nav_links_visible(&missing_reference, &css).is_err());
+
+    for extra in [
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .top nav a:nth-child(2) { display: none; } }",
+        "@media (max-width: 345px) { .top nav a:nth-child(2) { visibility: hidden; } }",
+        ".top nav a:nth-child(2) { display: none; }",
+        ".top nav { display: none; }",
+        ".top a { display: none; }",
+    ] {
+        let hidden = format!("{css}\n{extra}");
+        assert!(
+            check_top_nav_links_visible(&html, &hidden).is_err(),
+            "{extra}"
+        );
+    }
 }
 
 #[test]
