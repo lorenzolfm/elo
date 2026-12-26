@@ -887,7 +887,7 @@
         batchImages = [elo-fuzz-image elo-mutants-image];
 
         checks =
-          builtins.deepSeq (map (image: [image.check.drvPath (image.publish.drvPath or null)]) batchImages)
+          builtins.deepSeq (map (image: [image.check.drvPath] ++ pkgs.lib.optional (system == "x86_64-linux") image.publish.drvPath) batchImages)
           (prGates // platformChecks);
       in {
         _module.args.pkgs = import nixpkgs {

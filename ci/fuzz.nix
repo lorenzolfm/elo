@@ -196,5 +196,5 @@
     };
 in {
   inherit elo-fuzz;
-  elo-fuzz-image = batchImage "elo-fuzz" imageOf;
+  elo-fuzz-image = batchImage imageOf;
 }

@@ -33,6 +33,10 @@ registry() {
   skopeo --tmpdir "$work" --command-timeout 20m "$@"
 }
 
+login() {
+  registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+}
+
 copy() {
   registry copy --retry-times 3 --quiet --insecure-policy "$@"
 }
@@ -69,7 +73,7 @@ if ! is_ancestor "$sha" FETCH_HEAD; then
 fi
 keep_build
 
-registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+retry login
 unset GHCR_USERNAME GHCR_TOKEN
 
 copy --digestfile "$work/digest" "docker-archive:$BATCH_IMAGE" "docker://$repository:sha-$sha"

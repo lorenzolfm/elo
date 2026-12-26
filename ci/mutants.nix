@@ -73,4 +73,4 @@
       };
     };
 in
-  batchImage "elo-mutants" imageOf
+  batchImage imageOf

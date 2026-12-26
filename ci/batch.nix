@@ -2,8 +2,10 @@
   pkgs,
   revision,
   revisionOfChecks,
-}: name: imageOf: let
+}: imageOf: let
   inherit (pkgs) lib;
+  image = imageOf revision;
+  name = image.imageName;
 
   smokeTest = pkgs.writeShellApplication {
     name = "smoke-batch-image";
@@ -17,14 +19,14 @@
       touch "$out"
     '';
 in
-  imageOf revision
+  image
   // {check = smokeOf revisionOfChecks;}
   // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
     publish = pkgs.writeShellApplication {
       name = "publish-${name}-image";
       runtimeInputs = [pkgs.coreutils pkgs.git pkgs.jq pkgs.skopeo];
       runtimeEnv = {
-        BATCH_IMAGE = imageOf revision;
+        BATCH_IMAGE = image;
         BATCH_IMAGE_NAME = name;
       };
       derivationArgs.smoke = smokeOf revision;
