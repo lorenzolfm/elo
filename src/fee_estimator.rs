@@ -35,9 +35,22 @@ const LONG: Horizon = Horizon {
     sufficient_txs: 0.1,
 };
 
+pub(crate) const SHORT_PERIODS: usize = SHORT.periods;
+pub(crate) const MEDIUM_PERIODS: usize = MEDIUM.periods;
+pub(crate) const LONG_PERIODS: usize = LONG.periods;
+
+pub(crate) const BUCKETS_COUNT: usize = 237;
+
 pub(crate) const TARGET_MAX: usize = LONG.target_max();
 
+pub(crate) const STALE_GAP_MAX: usize = TARGET_MAX;
+
 const _: () = assert!(TARGET_MAX == 1_008);
+const _: () = assert!(STALE_GAP_MAX == 1_008);
+const _: () = assert!(SHORT_PERIODS == 12);
+const _: () = assert!(MEDIUM_PERIODS == 24);
+const _: () = assert!(LONG_PERIODS == 42);
+const _: () = assert!(BUCKETS_COUNT == 237);
 const _: () = assert!(SHORT.target_max() < MEDIUM.target_max());
 const _: () = assert!(MEDIUM.target_max() < LONG.target_max());
 
@@ -89,6 +102,10 @@ impl Stats {
         for (old, waiting) in self.waiting_old.iter_mut().zip(&mut self.waiting[slot]) {
             *old += std::mem::take(waiting);
         }
+        self.decay();
+    }
+
+    fn decay(&mut self) {
         let decay = self.horizon.decay;
         self.confirmed
             .iter_mut()
@@ -96,6 +113,40 @@ impl Stats {
             .chain(self.confirmed_within.iter_mut().flatten())
             .chain(self.failed_within.iter_mut().flatten())
             .for_each(|average| *average *= decay);
+    }
+
+    fn snapshot(&self) -> SavedHorizon {
+        assert_eq!(self.confirmed.len(), self.rate_sums.len());
+        assert_eq!(self.confirmed_within.len(), self.horizon.periods);
+        assert_eq!(self.failed_within.len(), self.horizon.periods);
+        SavedHorizon {
+            confirmed: self.confirmed.clone(),
+            rate_sums: self.rate_sums.clone(),
+            confirmed_within: self.confirmed_within.clone(),
+            failed_within: self.failed_within.clone(),
+        }
+    }
+
+    fn from_saved(horizon: Horizon, buckets_count: usize, saved: SavedHorizon) -> Stats {
+        assert_eq!(saved.confirmed.len(), buckets_count);
+        assert_eq!(saved.rate_sums.len(), buckets_count);
+        assert_eq!(saved.confirmed_within.len(), horizon.periods);
+        assert_eq!(saved.failed_within.len(), horizon.periods);
+        for row in &saved.confirmed_within {
+            assert_eq!(row.len(), buckets_count);
+        }
+        for row in &saved.failed_within {
+            assert_eq!(row.len(), buckets_count);
+        }
+        Stats {
+            horizon,
+            confirmed: saved.confirmed,
+            rate_sums: saved.rate_sums,
+            confirmed_within: saved.confirmed_within,
+            failed_within: saved.failed_within,
+            waiting: vec![vec![0; buckets_count]; horizon.target_max()],
+            waiting_old: vec![0; buckets_count],
+        }
     }
 
     fn add(&mut self, height: usize, bucket: usize) {
@@ -215,6 +266,25 @@ pub(crate) struct Estimate {
     pub(crate) target: usize,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedHorizon {
+    pub(crate) confirmed: Vec<f64>,
+    pub(crate) rate_sums: Vec<f64>,
+    pub(crate) confirmed_within: Vec<Vec<f64>>,
+    pub(crate) failed_within: Vec<Vec<f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedFeeEstimator {
+    pub(crate) best_height: u64,
+    pub(crate) first_height: Option<u64>,
+    pub(crate) has_data: bool,
+    pub(crate) buckets_count: u32,
+    pub(crate) short: SavedHorizon,
+    pub(crate) medium: SavedHorizon,
+    pub(crate) long: SavedHorizon,
+}
+
 #[derive(Debug)]
 pub(crate) struct FeeEstimator {
     bucket_ends: Vec<f64>,
@@ -249,6 +319,7 @@ impl FeeEstimator {
         .collect();
         bucket_ends.push(RATE_INFINITE);
         let buckets_count = bucket_ends.len();
+        assert_eq!(buckets_count, BUCKETS_COUNT);
         FeeEstimator {
             bucket_ends,
             short: Stats::new(SHORT, buckets_count),
@@ -259,6 +330,71 @@ impl FeeEstimator {
             first_height: None,
             has_data: false,
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> SavedFeeEstimator {
+        let buckets_count = self.bucket_ends.len();
+        assert_eq!(buckets_count, BUCKETS_COUNT);
+        if let Some(first_height) = self.first_height {
+            assert!(self.has_data);
+            assert!(first_height <= self.best_height);
+        }
+        SavedFeeEstimator {
+            best_height: u64::try_from(self.best_height).expect("height fits in u64"),
+            first_height: self
+                .first_height
+                .map(|height| u64::try_from(height).expect("height fits in u64")),
+            has_data: self.has_data,
+            buckets_count: u32::try_from(buckets_count).expect("buckets_count fits in u32"),
+            short: self.short.snapshot(),
+            medium: self.medium.snapshot(),
+            long: self.long.snapshot(),
+        }
+    }
+
+    pub(crate) fn from_saved(saved: SavedFeeEstimator, connected_height: usize) -> FeeEstimator {
+        assert_eq!(saved.buckets_count as usize, BUCKETS_COUNT);
+        let Ok(best_height) = usize::try_from(saved.best_height) else {
+            return FeeEstimator::new();
+        };
+        let first_height = match saved.first_height {
+            Some(height) => {
+                assert!(saved.has_data);
+                assert!(height <= saved.best_height);
+                let Ok(height) = usize::try_from(height) else {
+                    return FeeEstimator::new();
+                };
+                Some(height)
+            }
+            None => None,
+        };
+        if !saved.has_data {
+            return FeeEstimator::new();
+        }
+        let Some(gap) = connected_height.checked_sub(best_height) else {
+            return FeeEstimator::new();
+        };
+        if gap > STALE_GAP_MAX {
+            return FeeEstimator::new();
+        }
+
+        let mut estimator = FeeEstimator::new();
+        let buckets_count = estimator.bucket_ends.len();
+        assert_eq!(buckets_count, BUCKETS_COUNT);
+        estimator.short = Stats::from_saved(SHORT, buckets_count, saved.short);
+        estimator.medium = Stats::from_saved(MEDIUM, buckets_count, saved.medium);
+        estimator.long = Stats::from_saved(LONG, buckets_count, saved.long);
+        estimator.best_height = best_height;
+        estimator.first_height = first_height;
+        estimator.has_data = true;
+        for _ in 0..gap {
+            for stats in estimator.all() {
+                stats.decay();
+            }
+        }
+        estimator.best_height = connected_height;
+        assert_eq!(estimator.best_height, connected_height);
+        estimator
     }
 
     fn all(&mut self) -> [&mut Stats; 3] {
@@ -696,5 +832,78 @@ mod tests {
             }
         }
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn snapshot_and_from_saved_produce_identical_estimates() {
+        let mut estimator = trained(200);
+        estimator.connect_block(201, std::iter::empty());
+        let saved = estimator.snapshot();
+        let mut restored = FeeEstimator::from_saved(saved, 201);
+        assert_eq!(restored.best_height, 201);
+        assert_eq!(restored.first_height, estimator.first_height);
+        assert!(restored.has_data);
+        assert!(restored.tracked.is_empty());
+
+        for target in [1, 2, 6, 12, 24, 48, 100] {
+            for mode in [Mode::Economical, Mode::Conservative] {
+                assert_eq!(
+                    restored.estimate(target, mode),
+                    estimator.estimate(target, mode),
+                    "target={target} mode={mode:?}"
+                );
+            }
+        }
+
+        restored.connect_block(202, std::iter::empty());
+        assert_eq!(restored.best_height, 202);
+    }
+
+    #[test]
+    fn from_saved_reconciles_forward_gaps_staleness_and_rollbacks_without_panicking() {
+        let estimator = trained(200);
+        let saved = estimator.snapshot();
+
+        let mut forward = FeeEstimator::from_saved(saved.clone(), 210);
+        assert_eq!(forward.best_height, 210);
+        assert!(forward.has_data);
+        let expected_decay = super::SHORT.decay.powi(10);
+        for (after, before) in forward
+            .short
+            .confirmed
+            .iter()
+            .zip(&estimator.short.confirmed)
+        {
+            assert!((*after - *before * expected_decay).abs() < 1e-9);
+        }
+        assert!(forward.estimate(6, Mode::Economical).sat_per_kvb.is_some());
+        forward.connect_block(211, std::iter::empty());
+        assert_eq!(forward.best_height, 211);
+
+        let mut at_limit = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX);
+        assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX);
+        assert!(at_limit.has_data);
+        at_limit.connect_block(200 + super::STALE_GAP_MAX + 1, std::iter::empty());
+        assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX + 1);
+
+        let mut stale = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX + 1);
+        assert!(!stale.has_data);
+        assert_eq!(stale.best_height, 0);
+        assert_eq!(stale.estimate(6, Mode::Economical).sat_per_kvb, None);
+        stale.connect_block(200 + super::STALE_GAP_MAX + 2, std::iter::empty());
+        assert_eq!(stale.best_height, 200 + super::STALE_GAP_MAX + 2);
+
+        let mut rolled_back = FeeEstimator::from_saved(saved, 150);
+        assert!(!rolled_back.has_data);
+        assert_eq!(rolled_back.best_height, 0);
+        assert_eq!(rolled_back.estimate(6, Mode::Economical).sat_per_kvb, None);
+        rolled_back.connect_block(151, std::iter::empty());
+        assert_eq!(rolled_back.best_height, 151);
+
+        let empty_saved = FeeEstimator::new().snapshot();
+        let mut restored_empty = FeeEstimator::from_saved(empty_saved, 50);
+        assert!(!restored_empty.has_data);
+        restored_empty.connect_block(51, std::iter::empty());
+        assert_eq!(restored_empty.best_height, 51);
     }
 }

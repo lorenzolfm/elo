@@ -110,8 +110,8 @@ Consensus software earns trust through verification, not promises:
   A pull request that changes how an image is built also builds it. The fuzz image build runs
   the `elo-fuzz` gate, which replays the committed corpora across the libFuzzer target suite
   (framing, BIP324, scripts, blocks, UTXO forest, storage, grid, RPC, TOML config, cluster
-  linearization, transaction graph, mempool, mempool acceptance, the mempool file, and the
-  simulator). The nightly runs use both images for continuous fuzzing and `cargo-mutants`.
+  linearization, transaction graph, mempool, mempool acceptance, the mempool file, the fee
+  estimates file, and the simulator). The nightly runs use both images for continuous fuzzing and `cargo-mutants`.
 
 ## Architecture at a glance
 

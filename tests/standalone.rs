@@ -759,6 +759,83 @@ fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
 }
 
 #[test]
+fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
+    let spend_p2wsh = |txid: &str, value: u64| -> String {
+        let value = reversed(&format!("{value:016x}"));
+        let script = "2200204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+        format!(
+            "02000000000101{}0000000000ffffffff01{value}{script}01015100000000",
+            reversed(txid)
+        )
+    };
+
+    let datadir = TempDir::new("fee-persist");
+    let fee_path = datadir.0.join("regtest").join("fee_estimates.dat");
+    let fee_tmp = datadir.0.join("regtest").join("fee_estimates.dat.tmp");
+
+    let elo = Elo::start(&datadir, &[]);
+    let funded = elo.generate(30, WITNESS_TRUE);
+    elo.generate(100, ADDRESSES[0].0);
+
+    let before_training = elo.result("estimatesmartfee", "[6]");
+    assert!(before_training.contains("\"errors\":"), "{before_training}");
+    assert!(
+        !before_training.contains("\"feerate\":"),
+        "{before_training}"
+    );
+
+    for pair in funded.as_chunks::<2>().0 {
+        let mut txids = Vec::with_capacity(2);
+        for block_hash in pair {
+            let coinbase = elo.transaction_id(block_hash, 0);
+            let tx_hex = spend_p2wsh(&coinbase, 4_999_990_000);
+            let txid = String::from(text(
+                &elo.result("sendrawtransaction", &format!(r#"["{tx_hex}"]"#)),
+                "result",
+            ));
+            txids.push(txid);
+        }
+        elo.result(
+            "generateblock",
+            &format!(r#"["raw(51)",["{}","{}"]]"#, txids[0], txids[1]),
+        );
+    }
+
+    let trained_reply = elo.result("estimatesmartfee", "[6]");
+    assert!(trained_reply.contains("\"feerate\":"), "{trained_reply}");
+    assert!(!trained_reply.contains("\"errors\":"), "{trained_reply}");
+
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+    assert!(fee_path.exists());
+    assert!(!fee_tmp.exists());
+
+    let elo = Elo::start(&datadir, &[]);
+    let after_restart = elo.result("estimatesmartfee", "[6]");
+    assert_eq!(after_restart, trained_reply);
+    let log = elo.stop();
+    assert_dialed_nothing(&log);
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("file=fee_estimates.dat")),
+        "{log:?}"
+    );
+
+    std::fs::write(&fee_path, b"corrupt-fee-estimates").unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let after_corrupt = elo.result("estimatesmartfee", "[6]");
+    assert!(after_corrupt.contains("\"errors\":"), "{after_corrupt}");
+    assert!(!after_corrupt.contains("\"feerate\":"), "{after_corrupt}");
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=corrupt"
+        }),
+        "{log:?}"
+    );
+}
+
+#[test]
 fn generatetoaddress_commits_1000_blocks_in_one_call_persists_tip_and_returns_partial_prefix_on_maxtries()
  {
     let datadir = TempDir::new("generate-batch");

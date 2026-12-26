@@ -139,6 +139,9 @@ pub(crate) enum MempoolCommand {
     FeeHistogram {
         reply: Reply<Vec<(u64, usize)>>,
     },
+    FeeEstimatorSnapshot {
+        reply: Reply<crate::fee_estimator::SavedFeeEstimator>,
+    },
 }
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
@@ -385,6 +388,9 @@ impl MempoolDesk {
             }
             MempoolCommand::FeeHistogram { reply } => {
                 let _ = reply.send(self.mempool.fee_histogram_entries());
+            }
+            MempoolCommand::FeeEstimatorSnapshot { reply } => {
+                let _ = reply.send(self.mempool.fee_estimator_snapshot());
             }
         }
     }

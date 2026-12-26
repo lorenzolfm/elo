@@ -626,6 +626,12 @@ async fn run_opened(
         ))
         .map_err(RunFailure::Stdout)?;
     }
+    if chain.fee_estimates_load_outcome() == elo::fee_persist::LoadOutcome::Corrupt {
+        log(&elo::logging::Event::PeerCache(
+            elo::logging::PeerCacheWarning::FeeEstimatesReset,
+        ))
+        .map_err(RunFailure::Stdout)?;
+    }
     let net_group = elo::netgroup::NetGroupManager::new(asmap.map(|(map, _)| map));
     let secret_key = elo::addrman::random_secret_key()
         .map_err(|error| RunFailure::Fatal(format!("addrman: {error}")))?;

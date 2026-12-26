@@ -75,6 +75,7 @@ pub enum PeerCacheWarning<'a> {
     AddrManReset,
     AnchorsReset,
     MempoolReset,
+    FeeEstimatesReset,
 }
 
 #[derive(Clone, Copy)]
@@ -664,6 +665,9 @@ impl Event<'_> {
                     PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
                     PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
                     PeerCacheWarning::MempoolReset => ("mempool.dat", "reset", &"corrupt"),
+                    PeerCacheWarning::FeeEstimatesReset => {
+                        ("fee_estimates.dat", "reset", &"corrupt")
+                    }
                 };
                 line.field("file", file);
                 line.field("action", action);
@@ -1321,6 +1325,10 @@ mod tests {
             (
                 super::Event::PeerCache(super::PeerCacheWarning::MempoolReset),
                 "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset),
+                "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=corrupt",
             ),
             (
                 super::Event::End {

@@ -27,6 +27,7 @@ pub enum OpenChainError {
     Spawn(std::io::Error),
     Open(crate::storage::OpenError),
     Mempool(std::io::Error),
+    FeeEstimates(std::io::Error),
     ChannelClosed,
     ThreadPanicked,
 }
@@ -37,6 +38,7 @@ impl std::fmt::Display for OpenChainError {
             OpenChainError::Spawn(error) => write!(f, "spawn chain thread: {error}"),
             OpenChainError::Open(error) => write!(f, "{error}"),
             OpenChainError::Mempool(error) => write!(f, "mempool: {error}"),
+            OpenChainError::FeeEstimates(error) => write!(f, "fee estimates: {error}"),
             OpenChainError::ThreadPanicked => write!(f, "chain thread panicked during open"),
             OpenChainError::ChannelClosed => write!(f, "chain thread stopped during open"),
         }
@@ -544,7 +546,8 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::FindUnbroadcast { .. }
                 | crate::mempool_desk::MempoolCommand::Snapshot { .. }
                 | crate::mempool_desk::MempoolCommand::ScriptHash { .. }
-                | crate::mempool_desk::MempoolCommand::FeeHistogram { .. } => {
+                | crate::mempool_desk::MempoolCommand::FeeHistogram { .. }
+                | crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { .. } => {
                     CommandAccess::Anytime
                 }
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
@@ -628,6 +631,7 @@ pub struct ChainHandle {
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     mempool_load_outcome: crate::mempool_persist::LoadOutcome,
+    fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
     compaction: tokio::sync::watch::Receiver<CompactionState>,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
@@ -686,6 +690,7 @@ impl ChainOwner {
             snapshot_rx,
             mempool_rx,
             crate::mempool_persist::LoadOutcome::Missing,
+            crate::fee_persist::LoadOutcome::Missing,
             compaction_rx,
             announcements,
             mempool_deltas,
@@ -703,6 +708,7 @@ impl ChainOwner {
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         mempool_load_outcome: crate::mempool_persist::LoadOutcome,
+        fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
         compaction: tokio::sync::watch::Receiver<CompactionState>,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
         mempool_deltas: tokio::sync::broadcast::Sender<crate::mempool::ScriptDelta>,
@@ -714,6 +720,7 @@ impl ChainOwner {
             snapshot,
             mempool,
             mempool_load_outcome,
+            fee_estimates_load_outcome,
             compaction,
             announcements,
             mempool_deltas,
@@ -807,7 +814,7 @@ impl ChainOwner {
                     on_event,
                 );
                 match opened {
-                    Ok((mut inner, outcome)) => {
+                    Ok((mut inner, mempool_outcome, fee_estimates_outcome)) => {
                         if let Err(error) = inner.configure_prune_mode(prune_mode) {
                             let _ = open_tx.send(Err(OpenChainProgressError::Open(
                                 OpenChainError::Open(error),
@@ -817,7 +824,10 @@ impl ChainOwner {
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
-                        if open_tx.send(Ok((snapshot_rx, outcome))).is_err() {
+                        if open_tx
+                            .send(Ok((snapshot_rx, mempool_outcome, fee_estimates_outcome)))
+                            .is_err()
+                        {
                             return;
                         }
                         let desk = crate::mempool_desk::MempoolDesk::new(
@@ -835,12 +845,13 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok((snapshot, outcome))) => {
+            Ok(Ok((snapshot, mempool_outcome, fee_estimates_outcome))) => {
                 return Ok(Self::with_handle(
                     cmd_tx,
                     snapshot,
                     mempool_rx,
-                    outcome,
+                    mempool_outcome,
+                    fee_estimates_outcome,
                     compaction_rx,
                     announcements,
                     mempool_deltas,
@@ -936,6 +947,10 @@ impl ChainHandle {
 
     pub fn mempool_load_outcome(&self) -> crate::mempool_persist::LoadOutcome {
         self.mempool_load_outcome
+    }
+
+    pub fn fee_estimates_load_outcome(&self) -> crate::fee_persist::LoadOutcome {
+        self.fee_estimates_load_outcome
     }
 
     pub(crate) fn watch_compaction(&self) -> tokio::sync::watch::Receiver<CompactionState> {
@@ -1904,6 +1919,14 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn fee_estimator_snapshot(
+        &self,
+    ) -> Result<crate::fee_estimator::SavedFeeEstimator, ChainCallError> {
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { reply },
+        )
+        .await
+    }
     pub(crate) fn watch_announcements(
         &self,
     ) -> tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement> {
@@ -2210,6 +2233,7 @@ fn open_chain_and_mempool<E>(
     (
         crate::chain::ChainInner,
         crate::mempool_persist::LoadOutcome,
+        crate::fee_persist::LoadOutcome,
     ),
     OpenChainProgressError<E>,
 > {
@@ -2224,12 +2248,17 @@ fn open_chain_and_mempool<E>(
         script_pool,
         &mut |event| on_event(OpenEvent::Migration(event)),
     )?;
-    let (entries, outcome) = crate::mempool_persist::load(dir, network)
+    let (saved_fees, fee_outcome) = crate::fee_persist::load(dir, network)
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::FeeEstimates(error)))?;
+    if let Some(saved) = saved_fees {
+        mempool.restore_fee_estimator(saved, inner.connected_height());
+    }
+    let (entries, mempool_outcome) = crate::mempool_persist::load(dir, network)
         .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?;
     mempool.reload(&mut inner, entries, clock, || {
         on_event(OpenEvent::MempoolEntry)
     })?;
-    Ok((inner, outcome))
+    Ok((inner, mempool_outcome, fee_outcome))
 }
 
 struct Unpark(std::thread::Thread);
@@ -3527,6 +3556,59 @@ mod tests {
             };
             assert!(matches!(error, super::OpenChainError::Mempool(_)));
             assert!(error.to_string().starts_with("mempool: "), "{error}");
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fee_estimates_load_outcome_reports_missing_loaded_corrupt_and_io_error() {
+        let dir = temp_dir("fee-estimates-open");
+        let path = dir.join("fee_estimates.dat");
+        let network = crate::chainparams::Network::Regtest;
+        let open = || {
+            super::ChainOwner::open_with_nursery_bytes(
+                network,
+                dir.clone(),
+                1_700_000_000,
+                RESPONSIVENESS_NURSERY_BYTES,
+                crate::script_pool::ScriptPool::single_thread(),
+            )
+        };
+
+        block_on(async {
+            let (owner, handle) = open().await.unwrap();
+            assert_eq!(
+                handle.fee_estimates_load_outcome(),
+                crate::fee_persist::LoadOutcome::Missing
+            );
+            let snapshot = handle.fee_estimator_snapshot().await.unwrap();
+            owner.shutdown().await.unwrap();
+
+            crate::fee_persist::save(&dir, network, &snapshot).unwrap();
+            let (owner, handle) = open().await.unwrap();
+            assert_eq!(
+                handle.fee_estimates_load_outcome(),
+                crate::fee_persist::LoadOutcome::Loaded
+            );
+            assert_eq!(handle.fee_estimator_snapshot().await.unwrap(), snapshot);
+            owner.shutdown().await.unwrap();
+
+            std::fs::write(&path, b"corrupt-fee-estimates").unwrap();
+            let (owner, handle) = open().await.unwrap();
+            assert_eq!(
+                handle.fee_estimates_load_outcome(),
+                crate::fee_persist::LoadOutcome::Corrupt
+            );
+            owner.shutdown().await.unwrap();
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let Err(error) = open().await else {
+                panic!("a directory is not a fee estimates file");
+            };
+            assert!(matches!(error, super::OpenChainError::FeeEstimates(_)));
+            assert!(error.to_string().starts_with("fee estimates: "), "{error}");
         });
 
         std::fs::remove_dir_all(&dir).unwrap();
