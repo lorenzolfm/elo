@@ -1,0 +1,240 @@
+{
+  checkComments,
+  craneLib,
+  pkgs,
+  sources,
+}: let
+  inherit (pkgs) lib;
+
+  checks = {
+    elo-ci-lint = {
+      tools = [pkgs.actionlint pkgs.findutils pkgs.shellcheck];
+      text = ''
+        mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
+        wait $!
+        (( ''${#workflow_files[@]} > 0 ))
+        actionlint -shellcheck "${lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
+        mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
+        wait $!
+        (( ''${#hook_files[@]} > 0 ))
+        shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
+      '';
+    };
+
+    elo-comments = {
+      tools = [checkComments pkgs.findutils];
+      text = ''
+        mapfile -d "" tree < <(find . -type f -print0)
+        wait $!
+        elo-check-comments "''${tree[@]}"
+      '';
+    };
+
+    elo-fmt = {
+      tools = [craneLib.cargo craneLib.rustfmt];
+      text = "cargo fmt -- --check";
+    };
+
+    elo-garimpo = {
+      tools = [pkgs.python3];
+      text = ''
+        python3 - fuzz/Cargo.toml garimpo.toml <<'PY'
+        import sys
+        import tomllib
+
+        cargo_path, garimpo_path = sys.argv[1], sys.argv[2]
+        with open(cargo_path, "rb") as f:
+            cargo = tomllib.load(f)
+        with open(garimpo_path, "rb") as f:
+            garimpo = tomllib.load(f)
+
+        expected_top = {"project", "triggers", "fuzz_targets", "mutation_targets"}
+        assert set(garimpo) == expected_top, f"unexpected top-level keys in garimpo.toml: {sorted(garimpo)}"
+
+        project = garimpo["project"]
+        assert set(project) == {"slug", "repo_url", "default_branch", "description"}
+        assert project["slug"] == "elo"
+        assert project["repo_url"] == "https://github.com/lorenzolfm/elo"
+        assert project["default_branch"] == "main"
+        assert type(project["description"]) is str and project["description"].strip()
+
+        triggers = garimpo["triggers"]
+        assert set(triggers) == {"on_push", "on_pull_request", "branches", "schedules"}
+        assert triggers["on_push"] is False
+        assert triggers["on_pull_request"] is False
+        assert triggers["branches"] == ["main"]
+        assert triggers["schedules"] == [
+            {"name": "batch-images", "cron": "0 22 * * *", "time_zone": "America/Sao_Paulo"}
+        ]
+
+        cargo_bins = [entry["name"] for entry in cargo.get("bin", [])]
+        assert cargo_bins, "fuzz/Cargo.toml defines no targets"
+        assert len(cargo_bins) == len(set(cargo_bins)), "duplicate targets in fuzz/Cargo.toml"
+
+        fuzz_targets = garimpo["fuzz_targets"]
+        garimpo_names = [entry["name"] for entry in fuzz_targets]
+        assert len(garimpo_names) == len(set(garimpo_names)), "duplicate fuzz targets in garimpo.toml"
+
+        missing = sorted(set(cargo_bins) - set(garimpo_names))
+        assert not missing, f"targets in fuzz/Cargo.toml missing from garimpo.toml: {missing}"
+        extra = sorted(set(garimpo_names) - set(cargo_bins))
+        assert not extra, f"targets in garimpo.toml missing from fuzz/Cargo.toml: {extra}"
+
+        expected_target = {
+            "name",
+            "image",
+            "binary",
+            "nix_flake_attr",
+            "seed_corpus_dir",
+            "max_len",
+            "timeout_seconds",
+            "default_duration_seconds",
+            "cpu_millicores",
+            "memory_mib",
+            "idle_eligible",
+            "stop_on_crash",
+        }
+        for entry in fuzz_targets:
+            assert set(entry) == expected_target, f"unexpected keys on target {entry.get('name')}: {sorted(entry)}"
+            name = entry["name"]
+            assert entry["image"] == "ghcr.io/lorenzolfm/elo-fuzz:main", name
+            assert entry["binary"] == f"/targets/{name}", name
+            assert entry["nix_flake_attr"] == "elo-fuzz-image", name
+            assert entry["seed_corpus_dir"] == f"/corpus/{name}", name
+            assert type(entry["max_len"]) is int and entry["max_len"] == 4096, name
+            assert type(entry["timeout_seconds"]) is int and entry["timeout_seconds"] == 30, name
+            assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
+            assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
+            assert type(entry["memory_mib"]) is int and entry["memory_mib"] == 1024, name
+            assert type(entry["idle_eligible"]) is bool, name
+            assert type(entry["stop_on_crash"]) is bool, name
+
+        mutation_targets = garimpo["mutation_targets"]
+        assert mutation_targets, "garimpo.toml defines no mutation_targets"
+        mutation_names = [entry["name"] for entry in mutation_targets]
+        assert len(mutation_names) == len(set(mutation_names)), "duplicate mutation targets in garimpo.toml"
+        assert not (set(garimpo_names) & set(mutation_names)), "overlapping fuzz and mutation target names"
+
+        expected_mutation = {
+            "name",
+            "image",
+            "nix_flake_attr",
+            "tool",
+            "package",
+            "scope",
+            "default_duration_seconds",
+            "default_overrun_policy",
+            "cpu_millicores",
+            "memory_mib",
+        }
+        forbidden_scope = {
+            "-o",
+            "--output",
+            "-i",
+            "--in-place",
+            "-d",
+            "--dir",
+            "-t",
+            "--timeout",
+            "--minimum-test-timeout",
+            "--timeout-multiplier",
+            "--build-timeout",
+            "--build-timeout-multiplier",
+            "--cargo-arg",
+            "--cargo-test-arg",
+            "-C",
+            "--manifest-path",
+            "--config",
+            "--no-config",
+            "--test-tool",
+            "--baseline",
+        }
+        forbidden_short_flags = {"o", "i", "d", "t", "C"}
+        for entry in mutation_targets:
+            assert set(entry) == expected_mutation, f"unexpected keys on mutation target {entry.get('name')}: {sorted(entry)}"
+            name = entry["name"]
+            assert name == "elo-mutants", name
+            assert entry["image"] == "ghcr.io/lorenzolfm/elo-mutants:main", name
+            assert entry["nix_flake_attr"] == "elo-mutants-image", name
+            assert entry["tool"] == "cargo_mutants", name
+            assert entry["package"] == "elo", name
+            scope = entry["scope"]
+            assert type(scope) is list and 1 <= len(scope) <= 64, name
+            for arg in scope:
+                assert type(arg) is str and arg and arg == arg.strip() and len(arg) <= 256, (name, arg)
+                assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in arg), (name, arg)
+                flag = arg.split("=", 1)[0]
+                assert flag not in forbidden_scope, (name, arg)
+                if arg.startswith("-") and not arg.startswith("--"):
+                    rest = arg[1:].lstrip("vVh")
+                    assert not (rest and rest[0] in forbidden_short_flags), (name, arg)
+            assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
+            assert entry["default_overrun_policy"] in {"kill_at_end", "allow_overrun", "push_next"}, name
+            assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
+            assert type(entry["memory_mib"]) is int and 64 <= entry["memory_mib"] <= 16384, name
+        PY
+      '';
+    };
+
+    elo-nix-fmt = {
+      tools = [pkgs.alejandra pkgs.findutils];
+      text = ''
+        mapfile -d "" files < <(find . -type f -name '*.nix' -print0)
+        wait $!
+        (( ''${#files[@]} > 0 ))
+        alejandra --check "''${files[@]}"
+      '';
+    };
+  };
+
+  programOf = name: {
+    tools,
+    text,
+  }:
+    lib.getExe (pkgs.writeShellApplication {
+      inherit name text;
+      runtimeInputs = tools;
+      inheritPath = false;
+    });
+
+  sideBySide = name: checks:
+    pkgs.runCommand name {} ''
+      names=()
+      pids=()
+      start() {
+        local work="$NIX_BUILD_TOP/$1"
+        mkdir "$work"
+        (
+          cd "$2"
+          HOME="$work" TMPDIR="$work" exec "$3"
+        ) < /dev/null > "$work.log" 2>&1 &
+        names+=("$1")
+        pids+=("$!")
+      }
+      ${lib.concatMapAttrsStringSep "\n" (check: definition: "start ${check} ${sources.${check}} ${programOf check definition}") checks}
+      (( ''${#names[@]} > 0 ))
+      failed=()
+      for index in "''${!names[@]}"; do
+        status=0
+        wait "''${pids[index]}" || status=$?
+        if (( status == 0 )); then
+          echo "''${names[index]} passed"
+        else
+          echo "''${names[index]} failed with exit code $status"
+          failed+=("''${names[index]}")
+        fi
+      done
+      if (( ''${#failed[@]} > 0 )); then
+        for name in "''${failed[@]}"; do
+          printf '\n%s:\n' "$name"
+          cat "$NIX_BUILD_TOP/$name.log"
+        done
+        printf '\nfailed: %s\n' "''${failed[*]}"
+        exit 1
+      fi
+      touch "$out"
+    '';
+in {
+  elo-lint = sideBySide "elo-lint" checks;
+  alone = lib.mapAttrs (name: check: sideBySide name {${name} = check;}) checks;
+}

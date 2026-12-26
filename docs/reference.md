@@ -1030,9 +1030,10 @@ Run the pre-commit hook or individual checks manually inside `nix develop`:
 .githooks/pre-commit                 # run all pre-commit checks locally
 elo-check-comments                   # ast-grep comment scan and unread-file check
 nix fmt                              # format Nix files with alejandra
-nix build --no-link .#elo-comments   # comment gate
-nix build --no-link .#elo-fmt        # rustfmt gate
-nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate
+nix build --no-link .#elo-lint       # every gate that only reads text, side by side
+nix build --no-link .#elo-comments   # comment gate, alone
+nix build --no-link .#elo-fmt        # rustfmt gate, alone
+nix build --no-link .#elo-nix-fmt    # alejandra Nix formatting gate, alone
 nix build --no-link .#elo-clippy     # clippy gate
 nix build --no-link .#elo-test       # nextest gate
 nix build --no-link .#elo-fuzz       # fuzz build, clippy, and corpus gate

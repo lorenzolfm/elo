@@ -7,7 +7,10 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 - **No comments**: No comments are allowed in tracked source or config files (including `.rs`, `.nix`, `.yaml`, `.yml`, `.sh`, `.toml`, `.html`, `.svg`, `.css`, `.js`, and `Dockerfile`), nor `# shellcheck disable=...` directives or Rust doc attributes. `elo-comments` enforces this via `ast-grep` rules in `.config/ast-grep/comments/rules/`. Every tracked file must match `commentGlobs` or `commentFree` in `flake.nix`, or `elo-comments` fails. `commentGlobs` entries match file names only (ast-grep `languageGlobs` ignore directories), so an entry with a `/` fails evaluation. Standalone bash scripts (including `.githooks/pre-commit`) must not have a `#!` shebang because `no-bash-comments.yml` forbids `#!` outside Nix indented strings.
 - **CI workflow and git hook linting**: Workflow changes under `.github/workflows/` are checked by `elo-ci-lint` using `actionlint` with `shellcheck`, and shell scripts under `.githooks/` and `ci/*.sh` are checked with `shellcheck --norc --shell=bash`.
 - **Zero new flake inputs**: Keep `flake.nix` inputs limited to `nixpkgs`, `flake-parts`, `rust-overlay`, and `crane`.
-- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
+- **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-garimpo-run`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
+- **One lint check**: `elo-lint` runs `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt` and `elo-garimpo` side by side and names each one that fails. Each is also a package, to run it alone. Put a new check that only reads text in `ci/lint.nix`.
+- **Checks read only what they need**: `ci/files.nix` lists the files that each check reads. Add each new file to the checks that read it, or to `readElsewhere`; the checks fail to evaluate until you do. Do not put the commit in a check: only the `deploy` package and the published images carry it.
+- **Dependencies stay in the cache**: garimpo caches a check's output and what it refers to, so `elo-clippy` and `elo-test` link the dependencies they compiled with (`linkDependencies` in `flake.nix`). Without the link, each worker compiles them again.
 
 ## Deploy
 
@@ -15,7 +18,7 @@ To restore GitHub Actions deployments, revert the change that removed the GitHub
 
 The worker that deploys has its own Nix store and cleans it. The step has 90 minutes (`timeout_secs`), not garimpo's default 30, because it can have to build everything from scratch. Leave `--cores` unset so the deploy worker's `/etc/nix/nix.conf` controls build parallelism. Once homelab pins the commit, the script links the image under `/nix/var/nix/gcroots/deploy`, so the next deploy starts from that build.
 
-On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there, and each new PR package that is not also a check as `packages.x86_64-linux.<name>`, there and in `extra_outputs`. The `deploy` package fails to evaluate until `needs` matches the flake.
+On a push to `main`, garimpo runs the `deploy` step of `ci.toml` (`ci/deploy.sh`) after the checks pass. The step waits only for what its `needs` lists, so add each new x86_64 Linux flake check there. The checks fail to evaluate until `needs` names each of them. `elo-image-smoke` also builds the `deploy` package without the commit, so a pull request that breaks it fails.
 
 Garimpo also fails the evaluation of each pull request when a job that runs on a push to `main` is not in `needs`. Give a step that must not hold back the deploy a reason in its `deploy_gate_exempt`. The steps for the fuzz and mutants images do not run on a push, so they need none.
 
@@ -55,20 +58,22 @@ actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
 shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
 ```
 
-Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images each night and by hand (`batch-images` in `garimpo.toml`), and in pull requests that change a file in the step's `when.paths` in `ci.toml`. When an image starts to use another file to build, add it there. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.
+Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Garimpo builds the fuzz and mutants images each night and by hand (`batch-images` in `garimpo.toml`), and in pull requests that change a file in the step's `when.paths` in `ci.toml`. When an image starts to use another file to build, add it there. `flake.nix` is not in the lists: each pull request evaluates both images, and the parts that only they use are in `ci/fuzz.nix` and `ci/mutants.nix`. `.#elo-fuzz-image.check` and `.#elo-mutants-image.check` are the same images without the commit. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.
 
 ```sh
 nix flake check
+nix build --no-link --print-build-logs .#elo-lint
 nix build --no-link --print-build-logs .#elo-comments
 nix build --no-link --print-build-logs .#elo-ci-lint
 nix build --no-link --print-build-logs .#elo-fmt
 nix build --no-link --print-build-logs .#elo-nix-fmt
 nix build --no-link --print-build-logs .#elo-garimpo
+nix build --no-link --print-build-logs .#elo-garimpo-run
 nix build --no-link --print-build-logs .#elo-clippy
 nix build --no-link --print-build-logs .#elo-test
 nix build --no-link --print-build-logs .#elo-fuzz
-nix build --no-link --print-build-logs .#elo-fuzz-image
-nix build --no-link --print-build-logs .#elo-mutants-image
+nix build --no-link --print-build-logs .#elo-fuzz-image.check
+nix build --no-link --print-build-logs .#elo-mutants-image.check
 nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-image-smoke
 nix build --no-link --print-build-logs .#checks.x86_64-linux.elo-site
 nix build --no-link --print-build-logs .#elo-image

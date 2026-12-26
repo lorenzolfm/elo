@@ -1,5 +1,15 @@
+fn path_from_environment(name: &str) -> std::path::PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("run this test with cargo or nextest, which set {name}"))
+        .into()
+}
+
+pub(super) fn manifest_dir() -> std::path::PathBuf {
+    path_from_environment("CARGO_MANIFEST_DIR")
+}
+
 pub(super) fn manifest_file(relative: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    let path = manifest_dir().join(relative);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
@@ -106,7 +116,7 @@ pub(super) fn extract_main_parse_flags(main_rs: &str) -> std::collections::BTree
 }
 
 pub(super) fn run_help() -> String {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+    let output = std::process::Command::new(path_from_environment("CARGO_BIN_EXE_elo"))
         .arg("--help")
         .output()
         .expect("run elo --help");
@@ -148,8 +158,8 @@ const IMAGE_BUILD_PATHS: [&str; 8] = [
     "Cargo.toml",
     "build.rs",
     "ci.toml",
+    "ci/files.nix",
     "flake.lock",
-    "flake.nix",
     "rust-toolchain.toml",
 ];
 
@@ -184,7 +194,8 @@ pub(super) fn check_image_builds_each_night(
             ));
         }
     }
-    let installable = format!("\".#{image}\"");
+    let installable = format!("\".#{image}.check\"");
+    let definition = format!("ci/{}.nix", gate.strip_prefix("elo-").expect("an elo gate"));
     let mut image_steps = 0usize;
     for step in ci_toml.split("[[steps]]").skip(1) {
         if !step.contains(gate) {
@@ -205,7 +216,7 @@ pub(super) fn check_image_builds_each_night(
                 "a ci.toml step with '{gate}' must run on a schedule, by hand and on pull requests that change some paths, not on {conditions:?}"
             ));
         }
-        for path in IMAGE_BUILD_PATHS {
+        for path in IMAGE_BUILD_PATHS.into_iter().chain([definition.as_str()]) {
             if !step.contains(&format!("\n  \"{path}\",\n")) {
                 return Err(format!(
                     "a ci.toml step with '{gate}' does not run on a pull request that changes '{path}'"

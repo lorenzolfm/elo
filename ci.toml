@@ -1,8 +1,5 @@
 [nix]
 systems = ["x86_64-linux"]
-extra_outputs = [
-  "packages.{system}.deploy",
-]
 
 [[steps]]
 name = "deploy"
@@ -10,18 +7,12 @@ when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"
 needs = [
-  "elo",
-  "elo-ci-lint",
   "elo-clippy",
-  "elo-comments",
-  "elo-fmt",
-  "elo-garimpo",
-  "elo-image",
+  "elo-garimpo-run",
   "elo-image-smoke",
-  "elo-nix-fmt",
+  "elo-lint",
   "elo-site",
   "elo-test",
-  "packages.x86_64-linux.deploy",
 ]
 timeout_secs = 5400
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN", "HOMELAB_DEPLOY_KEY"]
@@ -37,13 +28,14 @@ when.paths = [
   "Cargo.toml",
   "build.rs",
   "ci.toml",
+  "ci/files.nix",
+  "ci/fuzz.nix",
   "flake.lock",
-  "flake.nix",
   "fuzz/**",
   "rust-toolchain.toml",
 ]
 arch = "x86_64-linux"
-command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-fuzz-image"]
+command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-fuzz-image.check"]
 
 [[steps]]
 name = "elo-mutants-image"
@@ -55,10 +47,11 @@ when.paths = [
   "Cargo.toml",
   "build.rs",
   "ci.toml",
+  "ci/files.nix",
+  "ci/mutants.nix",
   "flake.lock",
-  "flake.nix",
   "fuzz/garimpo-job-run.sh",
   "rust-toolchain.toml",
 ]
 arch = "x86_64-linux"
-command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-mutants-image"]
+command = ["nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs", ".#elo-mutants-image.check"]

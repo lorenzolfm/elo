@@ -47,43 +47,14 @@
           (crane.mkLib pkgs).overrideToolchain (p:
             p.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal);
 
-        asmapFilter = path: type:
-          craneLib.filterCargoSources path type
-          || baseNameOf path == "ip_asn.dat"
-          || (type == "directory" && baseNameOf path == "data");
+        sources = import ./ci/files.nix {inherit (pkgs) lib;};
 
-        src = pkgs.lib.cleanSourceWith {
-          src = ./.;
-          filter = asmapFilter;
-        };
-
-        testSrc = pkgs.lib.cleanSourceWith {
-          src = ./.;
-          filter = path: type:
-            asmapFilter path type
-            || baseNameOf path == "README.md"
-            || (type == "directory" && baseNameOf path == "docs")
-            || pkgs.lib.hasSuffix "/docs/reference.md" path
-            || (type == "directory" && baseNameOf path == "site")
-            || pkgs.lib.hasSuffix "/site/index.html" path
-            || pkgs.lib.hasSuffix "/site/styles.css" path
-            || (type == "directory" && baseNameOf path == "fuzz")
-            || pkgs.lib.hasSuffix "/fuzz/Cargo.toml" path
-            || pkgs.lib.hasInfix "/fuzz/corpus/" path
-            || pkgs.lib.hasSuffix "/tests/fixtures" path
-            || pkgs.lib.hasInfix "/tests/fixtures/" path;
-        };
+        revision = inputs.self.rev or "dirty";
+        revisionOfChecks = "0123456789abcdef0123456789abcdef01234567";
 
         commonArgs = {
-          inherit src;
+          src = sources.elo;
           strictDeps = true;
-        };
-
-        fuzzSrc = pkgs.lib.cleanSourceWith {
-          src = ./.;
-          filter = path: type:
-            asmapFilter path type
-            || pkgs.lib.hasInfix "/fuzz/corpus/" path;
         };
 
         bitcoind = pkgs.lib.getExe' pkgs.bitcoind "bitcoind";
@@ -216,6 +187,13 @@
             cargoArtifacts = reproducibleDeps (commonArgs // {CARGO_PROFILE = "dev";});
           };
 
+        linkDependencies = {
+          doInstallCargoArtifacts = false;
+          postInstall = ''
+            ln --symbolic "$cargoArtifacts" "$out/dependencies"
+          '';
+        };
+
         elo = craneLib.buildPackage (commonArgs
           // {
             inherit cargoArtifacts;
@@ -230,94 +208,64 @@
             };
           });
 
+        testsOfDocsFilter = "binary(=readme) + binary(=site)";
+
+        testsOfCode = craneLib.cargoNextest (devArgs
+          // linkDependencies
+          // {
+            src = sources.elo-test;
+            BITCOIND = bitcoind;
+            BITCOIN_CLI = bitcoinCli;
+            cargoNextestExtraArgs = "--filterset 'not (${testsOfDocsFilter})'";
+            preCheck = ''
+              minimum=8
+              threads="$(nproc)"
+              limit="''${NIX_BUILD_CORES:-0}"
+              if (( limit > 0 )); then
+                limit="$(( limit > minimum ? limit : minimum ))"
+                threads="$(( limit < threads ? limit : threads ))"
+              fi
+              export NEXTEST_TEST_THREADS="$threads"
+              echo "elo-test: NIX_BUILD_CORES=''${NIX_BUILD_CORES:-} nproc=$(nproc) test threads=$NEXTEST_TEST_THREADS"
+            '';
+            postCheck = ''
+              cargo nextest archive --cargo-profile "$CARGO_PROFILE" --filterset '${testsOfDocsFilter}' \
+                --archive-file "$out/tests-of-docs.tar.zst"
+            '';
+          });
+
+        inherit
+          (import ./ci/lint.nix {
+            inherit checkComments craneLib pkgs sources;
+          })
+          alone
+          elo-lint
+          ;
+
         prGates = {
-          inherit elo elo-image;
+          inherit elo-lint;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
+            // linkDependencies
             // {
-              src = fuzzSrc;
+              src = sources.elo-clippy;
               inherit cargoArtifacts;
               cargoClippyExtraArgs = "--all-targets -- --deny warnings";
             });
 
-          elo-test = craneLib.cargoNextest (devArgs
-            // {
-              src = testSrc;
-              BITCOIND = bitcoind;
-              BITCOIN_CLI = bitcoinCli;
-              preCheck = ''
-                minimum=8
-                threads="$(nproc)"
-                limit="''${NIX_BUILD_CORES:-0}"
-                if (( limit > 0 )); then
-                  limit="$(( limit > minimum ? limit : minimum ))"
-                  threads="$(( limit < threads ? limit : threads ))"
-                fi
-                export NEXTEST_TEST_THREADS="$threads"
-                echo "elo-test: NIX_BUILD_CORES=''${NIX_BUILD_CORES:-} nproc=$(nproc) test threads=$NEXTEST_TEST_THREADS"
-              '';
-            });
-
-          elo-fmt = craneLib.cargoFmt {inherit src;};
-
-          elo-nix-fmt = let
-            nixFiles = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
-            };
-          in
-            pkgs.runCommand "elo-nix-fmt" {
-              nativeBuildInputs = [pkgs.alejandra];
+          elo-test =
+            pkgs.runCommand "elo-test" {
+              nativeBuildInputs = [pkgs.cargo-nextest];
+              NEXTEST_SHOW_PROGRESS = "counter";
             } ''
-              cd ${nixFiles}
-              mapfile -d "" files < <(find . -type f -name '*.nix' -print0)
-              wait $!
-              (( ''${#files[@]} > 0 ))
-              alejandra --check "''${files[@]}"
-              touch "$out"
+              cp --recursive --no-preserve=mode ${sources.elo-test-docs} workspace
+              cargo-nextest nextest run --archive-file ${testsOfCode}/tests-of-docs.tar.zst \
+                --workspace-remap workspace
+              mkdir "$out"
+              ln --symbolic ${testsOfCode} "$out/tests-of-code"
             '';
 
-          elo-comments =
-            pkgs.runCommand "elo-comments" {
-              nativeBuildInputs = [checkComments];
-            } ''
-              cd ${./.}
-              mapfile -d "" tree < <(find . -type f -print0)
-              wait $!
-              elo-check-comments "''${tree[@]}"
-              touch "$out"
-            '';
-
-          elo-ci-lint = let
-            sources = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./.github/workflows
-                ./.githooks
-                (pkgs.lib.fileset.fileFilter (file: file.hasExt "sh") ./ci)
-              ];
-            };
-          in
-            pkgs.runCommand "elo-ci-lint" {
-              nativeBuildInputs = [pkgs.actionlint pkgs.shellcheck];
-            } ''
-              cd ${sources}
-              mapfile -d "" workflow_files < <(find .github/workflows ! -type d -print0)
-              wait $!
-              (( ''${#workflow_files[@]} > 0 ))
-              actionlint -shellcheck "${pkgs.lib.getExe pkgs.shellcheck}" -- "''${workflow_files[@]}"
-              mapfile -d "" hook_files < <(find .githooks ! -type d -print0)
-              wait $!
-              (( ''${#hook_files[@]} > 0 ))
-              shellcheck --norc --shell=bash -- "''${hook_files[@]}" ci/*.sh
-              touch "$out"
-            '';
-
-          elo-garimpo = let
-            sources = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [./garimpo.toml ./fuzz/Cargo.toml];
-            };
+          elo-garimpo-run = let
             mockFuzz = pkgs.writeShellScript "mock-fuzz" ''
               set -euo pipefail
               work_corpus="$1"
@@ -491,145 +439,9 @@
               exec ${mockMutants} "$@"
             '';
           in
-            pkgs.runCommand "elo-garimpo" {
-              nativeBuildInputs = [pkgs.coreutils pkgs.findutils pkgs.python3 garimpoJobRun fuzzEntrypoint];
+            pkgs.runCommand "elo-garimpo-run" {
+              nativeBuildInputs = [pkgs.coreutils pkgs.findutils garimpoJobRun fuzzEntrypoint];
             } ''
-              python3 - ${sources}/fuzz/Cargo.toml ${sources}/garimpo.toml <<'PY'
-              import sys
-              import tomllib
-
-              cargo_path, garimpo_path = sys.argv[1], sys.argv[2]
-              with open(cargo_path, "rb") as f:
-                  cargo = tomllib.load(f)
-              with open(garimpo_path, "rb") as f:
-                  garimpo = tomllib.load(f)
-
-              expected_top = {"project", "triggers", "fuzz_targets", "mutation_targets"}
-              assert set(garimpo) == expected_top, f"unexpected top-level keys in garimpo.toml: {sorted(garimpo)}"
-
-              project = garimpo["project"]
-              assert set(project) == {"slug", "repo_url", "default_branch", "description"}
-              assert project["slug"] == "elo"
-              assert project["repo_url"] == "https://github.com/lorenzolfm/elo"
-              assert project["default_branch"] == "main"
-              assert type(project["description"]) is str and project["description"].strip()
-
-              triggers = garimpo["triggers"]
-              assert set(triggers) == {"on_push", "on_pull_request", "branches", "schedules"}
-              assert triggers["on_push"] is False
-              assert triggers["on_pull_request"] is False
-              assert triggers["branches"] == ["main"]
-              assert triggers["schedules"] == [
-                  {"name": "batch-images", "cron": "0 22 * * *", "time_zone": "America/Sao_Paulo"}
-              ]
-
-              cargo_bins = [entry["name"] for entry in cargo.get("bin", [])]
-              assert cargo_bins, "fuzz/Cargo.toml defines no targets"
-              assert len(cargo_bins) == len(set(cargo_bins)), "duplicate targets in fuzz/Cargo.toml"
-
-              fuzz_targets = garimpo["fuzz_targets"]
-              garimpo_names = [entry["name"] for entry in fuzz_targets]
-              assert len(garimpo_names) == len(set(garimpo_names)), "duplicate fuzz targets in garimpo.toml"
-
-              missing = sorted(set(cargo_bins) - set(garimpo_names))
-              assert not missing, f"targets in fuzz/Cargo.toml missing from garimpo.toml: {missing}"
-              extra = sorted(set(garimpo_names) - set(cargo_bins))
-              assert not extra, f"targets in garimpo.toml missing from fuzz/Cargo.toml: {extra}"
-
-              expected_target = {
-                  "name",
-                  "image",
-                  "binary",
-                  "nix_flake_attr",
-                  "seed_corpus_dir",
-                  "max_len",
-                  "timeout_seconds",
-                  "default_duration_seconds",
-                  "cpu_millicores",
-                  "memory_mib",
-                  "idle_eligible",
-                  "stop_on_crash",
-              }
-              for entry in fuzz_targets:
-                  assert set(entry) == expected_target, f"unexpected keys on target {entry.get('name')}: {sorted(entry)}"
-                  name = entry["name"]
-                  assert entry["image"] == "ghcr.io/lorenzolfm/elo-fuzz:main", name
-                  assert entry["binary"] == f"/targets/{name}", name
-                  assert entry["nix_flake_attr"] == "elo-fuzz-image", name
-                  assert entry["seed_corpus_dir"] == f"/corpus/{name}", name
-                  assert type(entry["max_len"]) is int and entry["max_len"] == 4096, name
-                  assert type(entry["timeout_seconds"]) is int and entry["timeout_seconds"] == 30, name
-                  assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
-                  assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
-                  assert type(entry["memory_mib"]) is int and entry["memory_mib"] == 1024, name
-                  assert type(entry["idle_eligible"]) is bool, name
-                  assert type(entry["stop_on_crash"]) is bool, name
-
-              mutation_targets = garimpo["mutation_targets"]
-              assert mutation_targets, "garimpo.toml defines no mutation_targets"
-              mutation_names = [entry["name"] for entry in mutation_targets]
-              assert len(mutation_names) == len(set(mutation_names)), "duplicate mutation targets in garimpo.toml"
-              assert not (set(garimpo_names) & set(mutation_names)), "overlapping fuzz and mutation target names"
-
-              expected_mutation = {
-                  "name",
-                  "image",
-                  "nix_flake_attr",
-                  "tool",
-                  "package",
-                  "scope",
-                  "default_duration_seconds",
-                  "default_overrun_policy",
-                  "cpu_millicores",
-                  "memory_mib",
-              }
-              forbidden_scope = {
-                  "-o",
-                  "--output",
-                  "-i",
-                  "--in-place",
-                  "-d",
-                  "--dir",
-                  "-t",
-                  "--timeout",
-                  "--minimum-test-timeout",
-                  "--timeout-multiplier",
-                  "--build-timeout",
-                  "--build-timeout-multiplier",
-                  "--cargo-arg",
-                  "--cargo-test-arg",
-                  "-C",
-                  "--manifest-path",
-                  "--config",
-                  "--no-config",
-                  "--test-tool",
-                  "--baseline",
-              }
-              forbidden_short_flags = {"o", "i", "d", "t", "C"}
-              for entry in mutation_targets:
-                  assert set(entry) == expected_mutation, f"unexpected keys on mutation target {entry.get('name')}: {sorted(entry)}"
-                  name = entry["name"]
-                  assert name == "elo-mutants", name
-                  assert entry["image"] == "ghcr.io/lorenzolfm/elo-mutants:main", name
-                  assert entry["nix_flake_attr"] == "elo-mutants-image", name
-                  assert entry["tool"] == "cargo_mutants", name
-                  assert entry["package"] == "elo", name
-                  scope = entry["scope"]
-                  assert type(scope) is list and 1 <= len(scope) <= 64, name
-                  for arg in scope:
-                      assert type(arg) is str and arg and arg == arg.strip() and len(arg) <= 256, (name, arg)
-                      assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in arg), (name, arg)
-                      flag = arg.split("=", 1)[0]
-                      assert flag not in forbidden_scope, (name, arg)
-                      if arg.startswith("-") and not arg.startswith("--"):
-                          rest = arg[1:].lstrip("vVh")
-                          assert not (rest and rest[0] in forbidden_short_flags), (name, arg)
-                  assert type(entry["default_duration_seconds"]) is int and 10 <= entry["default_duration_seconds"] <= 86400, name
-                  assert entry["default_overrun_policy"] in {"kill_at_end", "allow_overrun", "push_next"}, name
-                  assert type(entry["cpu_millicores"]) is int and 100 <= entry["cpu_millicores"] <= 16000, name
-                  assert type(entry["memory_mib"]) is int and 64 <= entry["memory_mib"] <= 16384, name
-              PY
-
               root="$(mktemp --directory)"
               data="$root/data"
               tmp="$root/tmp"
@@ -1003,141 +815,6 @@
             '';
         };
 
-        fuzzVendorDir = craneLib.vendorMultipleCargoDeps {
-          cargoLockList = [./Cargo.lock ./fuzz/Cargo.lock];
-        };
-
-        fuzzDummySrc = craneLib.mkDummySrc {
-          inherit src;
-          extraDummyScript = ''
-            cp ${pkgs.writeText "fuzz-Cargo.lock" (builtins.readFile ./fuzz/Cargo.lock)} "$out/fuzz/Cargo.lock"
-            chmod +w "$out/fuzz/Cargo.toml"
-            printf '\n[package.metadata]\ncargo-fuzz = true\n' >> "$out/fuzz/Cargo.toml"
-            for target in "$out"/fuzz/fuzz_targets/*.rs; do
-              rm --force "$target"
-              printf '#![no_main]\nlibfuzzer_sys::fuzz_target!(|_data: &[u8]| {});\n' > "$target"
-            done
-          '';
-        };
-
-        fuzzDeps = craneLib.buildDepsOnly {
-          strictDeps = true;
-          pname = "elo-fuzz";
-          inherit (craneLib.crateNameFromCargoToml commonArgs) version;
-          dummySrc = fuzzDummySrc;
-          cargoVendorDir = fuzzVendorDir;
-          nativeBuildInputs = [pkgs.cargo-fuzz];
-          doCheck = false;
-          preBuild = "touch --date=@2 Cargo.lock fuzz/Cargo.lock";
-          buildPhaseCargoCommand = ''
-            RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
-            RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
-              --locked -- --deny warnings
-            first_target="$(cargo fuzz list | head --lines=1)"
-            test -n "$first_target"
-            cargo fuzz build --sanitizer none "$first_target"
-          '';
-          preInstall = ''
-            rm target/.rustc_info.json fuzz/target/.rustc_info.json
-            find target fuzz/target -path "*/build/*/output" -type f \
-              -exec sed --in-place '/^cargo:warning=/d' {} +
-          '';
-          postInstall = ''
-            prepareAndInstallCargoArtifactsDir "$out/fuzz" fuzz/target
-          '';
-        };
-
-        elo-fuzz = craneLib.mkCargoDerivation (commonArgs
-          // {
-            src = fuzzSrc;
-            pnameSuffix = "-fuzz";
-            cargoArtifacts = fuzzDeps;
-            doInstallCargoArtifacts = false;
-            cargoVendorDir = fuzzVendorDir;
-            nativeBuildInputs = [pkgs.cargo-fuzz];
-            postPatch = ''
-              inheritCargoArtifacts "$cargoArtifacts/fuzz" fuzz/target
-            '';
-            buildPhaseCargoCommand = ''
-              cargo fmt --manifest-path fuzz/Cargo.toml --check
-
-              fail() { echo "elo-fuzz: $1" >&2; exit 1; }
-
-              fuzzing_lines="$(grep --recursive --line-number --word-regexp fuzzing src build.rs)"
-              only_fuzzing="$(sed --regexp-extended 's/any\((\w+, )*test, fuzzing\)//g' <<< "$fuzzing_lines")"
-              if grep --word-regexp fuzzing <<< "$only_fuzzing"; then
-                fail "elo-test must build the code of these lines too, so write any(test, fuzzing)"
-              fi
-
-              corpus_size="$(du --summarize --bytes fuzz/corpus | cut --fields=1)"
-              test "$corpus_size" -le 1048576 || fail "the corpus is $corpus_size bytes, above 1 MiB"
-
-              long_seeds="$(find fuzz/corpus -type f -size +4096c)"
-              test -z "$long_seeds" || fail "these seeds are above 4096 bytes: $long_seeds"
-
-              packages() { sed --quiet '/^name = /{N;s/\n/ /;p}' "$1" | sort; }
-              test -n "$(packages Cargo.lock)" || fail "found no packages in Cargo.lock"
-              comm -23 <(packages Cargo.lock) <(packages fuzz/Cargo.lock) | tee only-in-root
-              test ! -s only-in-root || fail "fuzz/Cargo.lock does not have the packages above"
-
-              targets="$(cargo fuzz list)"
-              test -n "$targets" || fail "found no fuzz targets"
-
-              test "$(ls fuzz/corpus | sort)" = "$(sort <<< "$targets")" \
-                || fail "the corpus directories are not the targets"
-              test "$(ls fuzz/fuzz_targets | sed 's/\.rs$//' | sort)" = "$(sort <<< "$targets")" \
-                || fail "the files in fuzz_targets are not the targets"
-              manifest="$(packages fuzz/Cargo.toml)"
-              for target in $targets; do
-                grep --fixed-strings --line-regexp --quiet \
-                  "name = \"$target\" path = \"fuzz_targets/$target.rs\"" <<< "$manifest" \
-                  || fail "target $target does not build fuzz_targets/$target.rs"
-                grep --fixed-strings --quiet "elo::fuzz::$target(data)" "fuzz/fuzz_targets/$target.rs" \
-                  || fail "fuzz_targets/$target.rs does not call elo::fuzz::$target"
-              done
-
-              for target in $targets; do
-                test -n "$(ls --almost-all "fuzz/corpus/$target")" || fail "target $target has no corpus"
-              done
-
-              lint() {
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
-                RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
-                  --locked -- --deny warnings
-              }
-              lint > lint.log 2>&1 &
-              lint_pid=$!
-
-              cargo fuzz build --sanitizer none
-
-              release=(fuzz/target/*/release)
-              test "''${#release[@]}" -eq 1 || fail "expected one release directory, found: ''${release[*]}"
-
-              replay() {
-                local status=0
-                "$1/$2" -runs=0 "fuzz/corpus/$2" > "replay-$2.log" 2>&1 || status=$?
-                cat "replay-$2.log"
-                test "$status" -eq 0 || fail "target $2 failed on its corpus with status $status"
-              }
-              export -f fail replay
-              xargs --max-args=1 --max-procs="$NIX_BUILD_CORES" \
-                bash -c 'replay "$@"' replay "''${release[0]}" <<< "$targets" \
-                || fail "the targets named above failed on their corpus"
-
-              lint_status=0
-              wait "$lint_pid" || lint_status=$?
-              cat lint.log
-              test "$lint_status" -eq 0 || fail "clippy failed"
-            '';
-            installPhaseCommand = ''
-              mkdir --parents "$out/targets"
-              cp --recursive fuzz/corpus "$out/corpus"
-              for target in $(cargo fuzz list); do
-                cp fuzz/target/*/release/"$target" "$out/targets/"
-              done
-            '';
-          });
-
         fuzzSession = pkgs.writeShellApplication {
           name = "session";
           runtimeInputs = [pkgs.coreutils pkgs.gnugrep];
@@ -1157,157 +834,59 @@
           text = builtins.readFile ./fuzz/entrypoint.sh;
         };
 
-        fuzzTargets = let
-          kept = [pkgs.stdenv.cc.libc.out pkgs.stdenv.cc.cc.lib];
-        in
-          pkgs.runCommand "elo-fuzz-targets" {
-            allowedReferences = kept;
-          } ''
-            cp --recursive --no-preserve=mode ${elo-fuzz} "$out"
-            chmod +x "$out"/targets/*
-            grep --binary-files=text --only-matching --no-filename --extended-regexp \
-              "$NIX_STORE/[0-9a-z]{32}-" "$out"/targets/* | sort --unique > references
-            for path in ${toString kept}; do
-              echo "''${path:0:''${#NIX_STORE}+34}"
-            done > kept
-            grep --fixed-strings --line-regexp --invert-match --file=kept references \
-              | sed "s|^$NIX_STORE/\(.*\)-$|s/\1/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/g|" > scrub.sed
-            test -s scrub.sed
-            printf '%s\0' "$out"/targets/* \
-              | xargs --null --max-args=1 --max-procs="$NIX_BUILD_CORES" sed --in-place --file=scrub.sed
+        inherit
+          (import ./ci/fuzz.nix {
+            inherit craneLib fuzzEntrypoint fuzzSession garimpoJobRun pkgs revision revisionOfChecks;
+            src = sources.elo-fuzz;
+          })
+          elo-fuzz
+          elo-fuzz-image
+          ;
 
-            for target in "$out"/targets/*; do
-              "$target" -help=1 2>&1 | tail --lines=1
-            done
-            test -x "$out/targets/compact_size"
-            test -x "$out/targets/config_toml"
-            test -x "$out/targets/machines"
-          '';
-
-        elo-fuzz-image = pkgs.dockerTools.buildLayeredImage {
-          name = "elo-fuzz";
-          tag = "local";
-          contents = [fuzzTargets fuzzSession garimpoJobRun];
-          extraCommands = ''
-            rm --recursive --force corpus
-            cp --recursive --dereference --no-preserve=mode ${fuzzTargets}/corpus corpus
-            mkdir --parents data tmp
-            chmod 1777 tmp
-          '';
-          config = {
-            Entrypoint = ["${pkgs.lib.getExe fuzzEntrypoint}"];
-            User = "65532:65532";
-            Env = [
-              "PATH=/bin"
-              "ELO_COMMIT=${inputs.self.rev or "dirty"}"
-              "RUST_BACKTRACE=1"
-            ];
-            Labels = {
-              "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
-              "org.opencontainers.image.revision" = inputs.self.rev or "dirty";
-            };
-          };
+        elo-mutants-image = import ./ci/mutants.nix {
+          inherit bitcoinCli bitcoind craneLib garimpoJobRun pkgs revision revisionOfChecks;
+          src = sources.elo-mutants;
         };
 
-        elo-image = pkgs.dockerTools.buildLayeredImage {
-          name = "elo";
-          tag = "local";
-          config = {
-            Entrypoint = ["${pkgs.lib.getExe elo}"];
-            User = "65534:65534";
-            Env = ["RUST_BACKTRACE=1"];
-            Labels = {
-              "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
-              "org.opencontainers.image.revision" = inputs.self.rev or "dirty";
+        imageOf = revision:
+          pkgs.dockerTools.buildLayeredImage {
+            name = "elo";
+            tag = "local";
+            config = {
+              Entrypoint = ["${pkgs.lib.getExe elo}"];
+              User = "65534:65534";
+              Env = ["RUST_BACKTRACE=1"];
+              Labels = {
+                "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
+                "org.opencontainers.image.revision" = revision;
+              };
             };
           };
-        };
 
-        mutantsRust = pkgs.rust-bin.stable.${toolchainFile.toolchain.channel}.minimal;
+        elo-image = imageOf revision;
 
-        mutantsTools = [
-          garimpoJobRun
-          mutantsRust
-          pkgs.cargo-mutants
-          pkgs.cargo-nextest
-          pkgs.stdenv.cc
-          pkgs.coreutils
-          pkgs.bash
-          pkgs.procps
-        ];
+        deployOf = image: pkgs.callPackage ./ci/deploy.nix {inherit checks image;};
 
-        mutantsVendor = craneLib.vendorCargoDeps {inherit src;};
-
-        mutantsWorkspace =
-          pkgs.runCommand "elo-mutants-workspace" {
-            nativeBuildInputs = mutantsTools;
-          } ''
-            mkdir --parents "$out/workspace"
-            cd "$out/workspace"
-            cp --recursive --no-preserve=mode ${testSrc}/. .
-            cp ${mutantsVendor}/config.toml .cargo/config.toml
-            export HOME="$TMPDIR" CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$TMPDIR/target"
-            cargo metadata --offline --locked --format-version 1 > /dev/null
-            cargo mutants --package elo --list > "$TMPDIR/mutants"
-            test -s "$TMPDIR/mutants"
-          '';
-
-        elo-mutants-image = pkgs.dockerTools.buildLayeredImage {
-          name = "elo-mutants";
-          tag = "local";
-          contents = [
-            pkgs.dockerTools.binSh
-            pkgs.dockerTools.fakeNss
-            garimpoJobRun
-          ];
-          extraCommands = ''
-            cp --recursive --no-preserve=mode ${mutantsWorkspace}/workspace workspace
-            mkdir --parents data tmp
-            chmod 1777 tmp
-          '';
-          config = {
-            Entrypoint = ["${pkgs.lib.getExe garimpoJobRun}"];
-            WorkingDir = "/workspace";
-            User = "65532:65532";
-            Env = [
-              "PATH=${pkgs.lib.makeBinPath mutantsTools}"
-              "HOME=/tmp"
-              "TMPDIR=/tmp"
-              "CARGO_NET_OFFLINE=true"
-              "CARGO_PROFILE_TEST_DEBUG=0"
-              "CARGO_INCREMENTAL=0"
-              "BITCOIND=${bitcoind}"
-              "BITCOIN_CLI=${bitcoinCli}"
-              "NEXTEST_TEST_THREADS=4"
-              "RUST_BACKTRACE=1"
-            ];
-            Labels = {
-              "org.opencontainers.image.source" = "https://github.com/lorenzolfm/elo";
-              "org.opencontainers.image.revision" = inputs.self.rev or "dirty";
-            };
-          };
-        };
-
-        checks =
-          prGates
-          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+        platformChecks =
+          if system == "x86_64-linux"
+          then {
             elo-image-smoke = pkgs.callPackage ./ci/image.nix {
-              inherit bitcoind;
-              image = elo-image;
-              revision = inputs.self.rev or "dirty";
+              inherit bitcoind deployOf elo;
+              image = imageOf revisionOfChecks;
+              revision = revisionOfChecks;
             };
             elo-site = pkgs.callPackage ./ci/site.nix {};
+          }
+          else {
+            inherit elo;
+            elo-image = imageOf revisionOfChecks;
           };
 
-        prPackages =
-          prGates
-          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
-            deploy = pkgs.callPackage ./ci/deploy.nix {inherit checks prPackages;};
-          };
+        nightlyImages = [elo-fuzz-image elo-mutants-image];
 
-        batchPackages = {
-          inherit elo-fuzz elo-fuzz-image elo-mutants-image;
-        };
+        checks =
+          builtins.deepSeq (map (image: image.check.drvPath) nightlyImages)
+          (prGates // platformChecks);
       in {
         _module.args.pkgs = import nixpkgs {
           inherit system;
@@ -1316,7 +895,14 @@
 
         inherit checks;
 
-        packages = prPackages // batchPackages // {default = elo;};
+        packages =
+          alone
+          // prGates
+          // {
+            inherit elo elo-fuzz elo-fuzz-image elo-image elo-mutants-image;
+            default = elo;
+          }
+          // pkgs.lib.optionalAttrs (system == "x86_64-linux") {deploy = deployOf elo-image;};
 
         apps.default = {
           type = "app";

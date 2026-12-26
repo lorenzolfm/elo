@@ -444,8 +444,7 @@ fn check_quickstart_and_reference_links(
     if !html.contains(&format!("href=\"{reference_url}\"")) {
         return Err(format!("site/index.html is missing link '{reference_url}'"));
     }
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    if !manifest_dir.join("docs/reference.md").is_file() {
+    if !manifest_dir().join("docs/reference.md").is_file() {
         return Err("docs/reference.md is missing from repository".to_owned());
     }
     Ok(())

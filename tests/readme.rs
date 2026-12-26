@@ -272,7 +272,7 @@ fn check_readme_parity(
         return Err("README.md has no markdown links".to_owned());
     }
 
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = manifest_dir();
     let mut linked_reference = false;
     let mut linked_reference_anchors = std::collections::BTreeSet::new();
     for target in &readme_links {
@@ -1306,7 +1306,9 @@ fn fuzz_schedule_checks_detect_drift() {
             "when.paths = [",
             "when.branch = [\"main\"]\nwhen.paths = [".to_owned(),
         ),
-        ("  \"flake.nix\",\n", String::new()),
+        ("  \"ci/files.nix\",\n", String::new()),
+        ("  \"ci/fuzz.nix\",\n", String::new()),
+        ("  \"ci/mutants.nix\",\n", String::new()),
         (".#elo-fuzz-image", ".#elo-image".to_owned()),
         (fuzz_step, format!("{pull_request_gate}\n{fuzz_step}")),
     ] {
