@@ -1570,7 +1570,9 @@ impl ChainHandle {
     pub(crate) async fn tx_spending_prevout(
         &self,
         outpoints: Vec<crate::transaction::OutPoint>,
-    ) -> Result<Vec<Option<crate::mempool::Hash>>, ChainCallError> {
+    ) -> Result<Vec<crate::mempool::SpendingPrevout>, ChainCallError> {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= crate::mempool::SPENDING_PREVOUTS_MAX);
         self.call_mempool(
             |reply| crate::mempool_desk::MempoolCommand::SpendingPrevouts { outpoints, reply },
         )

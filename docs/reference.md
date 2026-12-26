@@ -867,8 +867,8 @@ too.
 `getrawmempool` has no `mempool_sequence` parameter. `getmempoolancestors`, `getmempooldescendants`
 and `getmempoolcluster` return error `-5` when the transaction is not in the mempool, and
 `getmempoolancestors` and `getmempooldescendants` omit the queried transaction itself.
-`getmempoolfeeratediagram` starts at `(0, 0)` with cumulative weight and fee in satoshis.
-`gettxspendingprevout` takes between 1 and 4,096 outputs. `estimatesmartfee` learns from the blocks
+`getmempoolfeeratediagram` starts at `(0, 0)` with cumulative weight and fee in BTC.
+`gettxspendingprevout` takes between 1 and 4,096 outputs and has no `options` parameter. `estimatesmartfee` learns from the blocks
 that confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
 enough of them, and again after each restart.
 

@@ -90,7 +90,7 @@ pub(crate) enum MempoolCommand {
     },
     SpendingPrevouts {
         outpoints: Vec<crate::transaction::OutPoint>,
-        reply: Reply<Vec<Option<Hash>>>,
+        reply: Reply<Vec<crate::mempool::SpendingPrevout>>,
     },
     Raw {
         txid: Hash,
@@ -296,7 +296,7 @@ impl MempoolDesk {
                 let _ = reply.send(self.mempool.feerate_diagram());
             }
             MempoolCommand::SpendingPrevouts { outpoints, reply } => {
-                let _ = reply.send(self.mempool.spending_prevouts(&outpoints));
+                let _ = reply.send(self.mempool.spending_prevouts(outpoints));
             }
             MempoolCommand::Raw { txid, reply } => {
                 let raw = self.mempool.get(txid).map(|entry| {

@@ -6,6 +6,8 @@ pub(crate) const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize =
 
 pub(crate) const EXPIRY_SECS: u64 = 336 * 60 * 60;
 
+pub(crate) const SPENDING_PREVOUTS_MAX: usize = 4_096;
+
 const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
 const REPLACED_CLUSTERS_MAX: usize = 100;
@@ -51,6 +53,9 @@ const _: () = assert!(HALF_LIFE_SECS.is_multiple_of(4));
 const _: () = assert!(HALF_LIFE_SECS <= u64::MAX >> DECAY_STEPS);
 const _: () = assert!(u64::BITS + RATE_FRACTION_BITS * 2 <= u128::BITS);
 const _: () = assert!(DECAY_STEPS <= RATE_FRACTION_BITS);
+const _: () = assert!(SPENDING_PREVOUTS_MAX > 0);
+const _: () =
+    assert!(crate::cluster_linearize::CLUSTER_COUNT_MAX as u64 <= u64::MAX / u32::MAX as u64);
 
 const fn half_roots() -> [u128; DECAY_STEPS as usize] {
     let mut roots = [0; DECAY_STEPS as usize];
@@ -555,22 +560,86 @@ pub(crate) struct EntryInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClusterChunk {
-    pub(crate) fee_sats: i64,
-    pub(crate) weight: i64,
-    pub(crate) txids: Vec<Hash>,
+    fee_sats: i64,
+    weight: std::num::NonZeroU32,
+    txids: Vec<Hash>,
+}
+
+impl ClusterChunk {
+    pub(crate) fn new(
+        fee_sats: i64,
+        weight: std::num::NonZeroU32,
+        txids: Vec<Hash>,
+    ) -> ClusterChunk {
+        assert!(!txids.is_empty());
+        assert!(txids.len() <= crate::cluster_linearize::CLUSTER_COUNT_MAX);
+        assert!(i64::from(weight.get()) <= crate::txgraph::CLUSTER_WEIGHT_MAX);
+        ClusterChunk {
+            fee_sats,
+            weight,
+            txids,
+        }
+    }
+
+    pub(crate) fn fee_sats(&self) -> i64 {
+        self.fee_sats
+    }
+
+    pub(crate) fn weight(&self) -> u64 {
+        u64::from(self.weight.get())
+    }
+
+    pub(crate) fn txids(&self) -> &[Hash] {
+        assert!(!self.txids.is_empty());
+        &self.txids
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClusterInfo {
-    pub(crate) weight: i64,
-    pub(crate) tx_count: usize,
-    pub(crate) chunks: Vec<ClusterChunk>,
+    chunks: Vec<ClusterChunk>,
+}
+
+impl ClusterInfo {
+    pub(crate) fn new(chunks: Vec<ClusterChunk>) -> ClusterInfo {
+        assert!(!chunks.is_empty());
+        assert!(chunks.len() <= crate::cluster_linearize::CLUSTER_COUNT_MAX);
+        let info = ClusterInfo { chunks };
+        let weight_max = u64::try_from(crate::txgraph::CLUSTER_WEIGHT_MAX)
+            .expect("cluster weight limit is non-negative");
+        assert!(info.weight() > 0);
+        assert!(info.weight() <= weight_max);
+        assert!(info.tx_count() > 0);
+        assert!(info.tx_count() <= crate::cluster_linearize::CLUSTER_COUNT_MAX);
+        info
+    }
+
+    pub(crate) fn weight(&self) -> u64 {
+        assert!(!self.chunks.is_empty());
+        self.chunks.iter().map(ClusterChunk::weight).sum()
+    }
+
+    pub(crate) fn tx_count(&self) -> usize {
+        assert!(!self.chunks.is_empty());
+        self.chunks.iter().map(|chunk| chunk.txids().len()).sum()
+    }
+
+    pub(crate) fn chunks(&self) -> &[ClusterChunk] {
+        assert!(!self.chunks.is_empty());
+        &self.chunks
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DiagramPoint {
-    pub(crate) weight: i64,
+    pub(crate) weight: u64,
     pub(crate) fee_sats: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SpendingPrevout {
+    pub(crate) outpoint: crate::transaction::OutPoint,
+    pub(crate) spending_txid: Option<Hash>,
 }
 
 pub(crate) fn sat_per_kvb(fee: crate::transaction::Amount, virtual_size: usize) -> u64 {
@@ -627,13 +696,20 @@ impl Mempool {
 
     pub(crate) fn spending_prevouts(
         &self,
-        outpoints: &[crate::transaction::OutPoint],
-    ) -> Vec<Option<Hash>> {
-        let mut spenders = Vec::with_capacity(outpoints.len());
-        for &outpoint in outpoints {
-            spenders.push(self.spender(outpoint).map(|entry| entry.transaction.txid()));
+        outpoints: Vec<crate::transaction::OutPoint>,
+    ) -> Vec<SpendingPrevout> {
+        assert!(!outpoints.is_empty());
+        assert!(outpoints.len() <= SPENDING_PREVOUTS_MAX);
+        let expected_count = outpoints.len();
+        let mut spenders = Vec::with_capacity(expected_count);
+        for outpoint in outpoints {
+            let spending_txid = self.spender(outpoint).map(|entry| entry.transaction.txid());
+            spenders.push(SpendingPrevout {
+                outpoint,
+                spending_txid,
+            });
         }
-        assert_eq!(spenders.len(), outpoints.len());
+        assert_eq!(spenders.len(), expected_count);
         spenders
     }
 
@@ -882,7 +958,10 @@ impl Mempool {
         let mut ids = self.graph.ancestors(&[id], crate::txgraph::Level::Main)?;
         let removed = ids.remove(&id);
         assert!(removed);
+        let expected_count = ids.len();
+        assert!(expected_count < crate::cluster_linearize::CLUSTER_COUNT_MAX);
         let txids = self.txids(ids);
+        assert_eq!(txids.len(), expected_count);
         assert!(!txids.contains(&txid));
         Ok(Some(txids))
     }
@@ -901,7 +980,10 @@ impl Mempool {
         let mut ids = self.graph.descendants(&[id], crate::txgraph::Level::Main)?;
         let removed = ids.remove(&id);
         assert!(removed);
+        let expected_count = ids.len();
+        assert!(expected_count < crate::cluster_linearize::CLUSTER_COUNT_MAX);
         let txids = self.txids(ids);
+        assert_eq!(txids.len(), expected_count);
         assert!(!txids.contains(&txid));
         Ok(Some(txids))
     }
@@ -917,9 +999,13 @@ impl Mempool {
     }
 
     fn describe_all(&mut self, txids: &[Hash]) -> Result<Vec<EntryInfo>, Error> {
+        assert!(txids.len() < crate::cluster_linearize::CLUSTER_COUNT_MAX);
         let mut entries = Vec::with_capacity(txids.len());
         for &txid in txids {
-            entries.extend(self.describe(txid)?);
+            let entry = self
+                .describe(txid)?
+                .expect("relative txid exists in mempool");
+            entries.push(entry);
         }
         assert_eq!(entries.len(), txids.len());
         Ok(entries)
@@ -929,31 +1015,25 @@ impl Mempool {
         let Some(id) = self.entries.id(txid) else {
             return Ok(None);
         };
-        let raw_chunks = self.graph.main_cluster_chunks(id)?;
+        let raw_chunks = self
+            .graph
+            .main_cluster_chunks(id)?
+            .expect("mempool entry exists in main graph");
         assert!(!raw_chunks.is_empty());
+        assert!(raw_chunks.len() <= crate::cluster_linearize::CLUSTER_COUNT_MAX);
         let mut chunks = Vec::with_capacity(raw_chunks.len());
-        let mut weight = 0i64;
-        let mut tx_count = 0usize;
         for chunk in raw_chunks {
-            let chunk_weight = i64::from(chunk.feerate.size);
-            assert!(chunk_weight > 0);
+            let chunk_weight = u32::try_from(chunk.feerate.size)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)
+                .expect("chunk weight is positive");
+            let expected_count = chunk.txs.len();
+            assert!(expected_count > 0);
             let txids = self.txids(chunk.txs);
-            assert!(!txids.is_empty());
-            weight += chunk_weight;
-            tx_count += txids.len();
-            chunks.push(ClusterChunk {
-                fee_sats: chunk.feerate.fee,
-                weight: chunk_weight,
-                txids,
-            });
+            assert_eq!(txids.len(), expected_count);
+            chunks.push(ClusterChunk::new(chunk.feerate.fee, chunk_weight, txids));
         }
-        assert!(weight > 0);
-        assert!(tx_count > 0);
-        Ok(Some(ClusterInfo {
-            weight,
-            tx_count,
-            chunks,
-        }))
+        Ok(Some(ClusterInfo::new(chunks)))
     }
 
     pub(crate) fn feerate_diagram(&mut self) -> Result<Vec<DiagramPoint>, Error> {
@@ -964,20 +1044,31 @@ impl Mempool {
             fee_sats: 0,
         });
         let mut chunks = self.graph.block_builder()?;
-        let mut weight = 0i64;
+        let mut weight = 0u64;
         let mut fee_sats = 0i64;
         let mut steps = 0usize;
+        let mut tx_count = 0usize;
         while let Some(chunk) = chunks.current() {
             steps += 1;
             assert!(steps <= steps_max);
-            let chunk_weight = i64::from(chunk.feerate.size);
+            assert!(!chunk.txs.is_empty());
+            tx_count += chunk.txs.len();
+            let chunk_weight =
+                u64::try_from(chunk.feerate.size).expect("chunk weight is non-negative");
             assert!(chunk_weight > 0);
-            weight += chunk_weight;
-            fee_sats += chunk.feerate.fee;
+            let next_weight = weight
+                .checked_add(chunk_weight)
+                .expect("mempool cumulative weight fits in u64");
+            assert!(next_weight > weight);
+            weight = next_weight;
+            fee_sats = fee_sats
+                .checked_add(chunk.feerate.fee)
+                .expect("mempool cumulative fee fits in i64");
             points.push(DiagramPoint { weight, fee_sats });
             chunks.include();
         }
-        assert!(!points.is_empty());
+        assert_eq!(tx_count, steps_max);
+        assert_eq!(points.len(), steps + 1);
         Ok(points)
     }
 
@@ -2585,17 +2676,17 @@ mod tests {
 
         let cluster = pool.cluster(parent.txid()).unwrap().unwrap();
         assert_eq!(pool.cluster(child.txid()).unwrap(), Some(cluster.clone()));
-        assert_eq!(cluster.tx_count, 2);
-        assert_eq!(cluster.chunks.len(), 1);
-        assert_eq!(cluster.chunks[0].fee_sats, 6_000);
-        assert_eq!(cluster.chunks[0].txids, vec![parent.txid(), child.txid()]);
-        assert_eq!(cluster.weight, cluster.chunks[0].weight);
+        assert_eq!(cluster.tx_count(), 2);
+        assert_eq!(cluster.chunks().len(), 1);
+        assert_eq!(cluster.chunks()[0].fee_sats(), 6_000);
+        assert_eq!(cluster.chunks()[0].txids(), &[parent.txid(), child.txid()]);
+        assert_eq!(cluster.weight(), cluster.chunks()[0].weight());
 
         let solo_cluster = pool.cluster(solo.txid()).unwrap().unwrap();
-        assert_eq!(solo_cluster.tx_count, 1);
-        assert_eq!(solo_cluster.chunks.len(), 1);
-        assert_eq!(solo_cluster.chunks[0].fee_sats, 10_000);
-        assert_eq!(solo_cluster.chunks[0].txids, vec![solo.txid()]);
+        assert_eq!(solo_cluster.tx_count(), 1);
+        assert_eq!(solo_cluster.chunks().len(), 1);
+        assert_eq!(solo_cluster.chunks()[0].fee_sats(), 10_000);
+        assert_eq!(solo_cluster.chunks()[0].txids(), &[solo.txid()]);
 
         let diagram = pool.feerate_diagram().unwrap();
         assert_eq!(
@@ -2606,17 +2697,17 @@ mod tests {
                     fee_sats: 0,
                 },
                 super::DiagramPoint {
-                    weight: solo_cluster.weight,
+                    weight: solo_cluster.weight(),
                     fee_sats: 10_000,
                 },
                 super::DiagramPoint {
-                    weight: solo_cluster.weight + cluster.weight,
+                    weight: solo_cluster.weight() + cluster.weight(),
                     fee_sats: 16_000,
                 },
             ]
         );
 
-        let outpoints = [
+        let outpoints = vec![
             crate::transaction::OutPoint {
                 txid: txid(1),
                 vout: 0,
@@ -2631,8 +2722,21 @@ mod tests {
             },
         ];
         assert_eq!(
-            pool.spending_prevouts(&outpoints),
-            vec![Some(parent.txid()), Some(child.txid()), None]
+            pool.spending_prevouts(outpoints.clone()),
+            vec![
+                super::SpendingPrevout {
+                    outpoint: outpoints[0],
+                    spending_txid: Some(parent.txid()),
+                },
+                super::SpendingPrevout {
+                    outpoint: outpoints[1],
+                    spending_txid: Some(child.txid()),
+                },
+                super::SpendingPrevout {
+                    outpoint: outpoints[2],
+                    spending_txid: None,
+                },
+            ]
         );
         assert_eq!(
             pool.spender(outpoints[0])

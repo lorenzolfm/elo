@@ -961,27 +961,30 @@ impl TxGraph {
         Ok(cluster.members.iter().map(|member| member.id).collect())
     }
 
-    pub(crate) fn main_cluster_chunks(&mut self, id: TxId) -> Result<Vec<ChunkTxs>, Error> {
+    pub(crate) fn main_cluster_chunks(&mut self, id: TxId) -> Result<Option<Vec<ChunkTxs>>, Error> {
         let tx_count_max = self.limits.tx_count;
         let mut scope = self.scope(Level::Main);
         scope.settled()?;
         let Some(location) = scope.find(id) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let cluster = scope.acceptable(location.cluster)?;
+        assert!(cluster.members.len() <= tx_count_max);
         let chunks = cluster.chunks(location.cluster);
+        assert!(!chunks.is_empty());
         assert!(chunks.len() <= tx_count_max);
         let mut result = Vec::with_capacity(chunks.len());
         let mut tx_count = 0usize;
         for chunk in &chunks {
             let chunk_txs = cluster.chunk_txs(chunk);
             assert!(!chunk_txs.txs.is_empty());
+            assert!(chunk_txs.feerate.size > 0);
             tx_count += chunk_txs.txs.len();
             result.push(chunk_txs);
         }
         assert_eq!(tx_count, cluster.members.len());
-        assert!(!result.is_empty());
-        Ok(result)
+        assert_eq!(result.len(), chunks.len());
+        Ok(Some(result))
     }
 
     fn relatives(
@@ -2768,10 +2771,10 @@ mod tests {
     #[test]
     fn main_cluster_chunks_returns_mining_order_chunks() {
         let mut graph = TxGraph::new(LIMITS, 1);
-        assert_eq!(graph.main_cluster_chunks(TxId(99)).unwrap(), Vec::new());
+        assert_eq!(graph.main_cluster_chunks(TxId(99)).unwrap(), None);
 
         let chain_split = chain(&mut graph, &[(50, 10), (10, 10)]);
-        let split_chunks = graph.main_cluster_chunks(chain_split[0]).unwrap();
+        let split_chunks = graph.main_cluster_chunks(chain_split[0]).unwrap().unwrap();
         assert_eq!(split_chunks.len(), 2);
         assert_eq!(split_chunks[0].txs, vec![chain_split[0]]);
         assert_eq!(split_chunks[0].feerate, fee(50, 10));
@@ -2779,11 +2782,11 @@ mod tests {
         assert_eq!(split_chunks[1].feerate, fee(10, 10));
         assert_eq!(
             graph.main_cluster_chunks(chain_split[1]).unwrap(),
-            split_chunks
+            Some(split_chunks)
         );
 
         let chain_merged = chain(&mut graph, &[(10, 10), (50, 10)]);
-        let merged_chunks = graph.main_cluster_chunks(chain_merged[0]).unwrap();
+        let merged_chunks = graph.main_cluster_chunks(chain_merged[0]).unwrap().unwrap();
         assert_eq!(merged_chunks.len(), 1);
         assert_eq!(merged_chunks[0].txs, vec![chain_merged[0], chain_merged[1]]);
         assert_eq!(merged_chunks[0].feerate, fee(60, 20));

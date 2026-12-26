@@ -12,12 +12,9 @@ const PACKAGE_COUNT_MAX: usize = 25;
 
 const PACKAGE_WEIGHT_MAX: usize = 404_000;
 
-const SPENDING_PREVOUTS_MAX: usize = 4_096;
-
 const OPCODE_MAX: u8 = 0xb9;
 
 const _: () = assert!(PACKAGE_WEIGHT_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
-const _: () = assert!(SPENDING_PREVOUTS_MAX > 0);
 
 type Hash = crate::mempool::Hash;
 
@@ -238,7 +235,7 @@ pub(super) const GET_MEMPOOL_FEERATE_DIAGRAM_HELP: super::HelpEntry = super::Hel
 [                                 (json array) Cumulative points starting at (0, 0)
   {
     \"weight\": n,                  (numeric) Cumulative weight up to this point
-    \"fee\": n                      (numeric) Cumulative fee up to this point in satoshis
+    \"fee\": n                      (numeric) Cumulative fee up to this point in BTC
   },
   ...
 ]",
@@ -715,8 +712,12 @@ fn package_param(value: Option<&crate::json::Value>) -> Result<Vec<Transaction>,
 
 fn relatives_json(relatives: crate::mempool_desk::MempoolRelatives) -> crate::json::Value {
     match relatives {
-        crate::mempool_desk::MempoolRelatives::Txids(txids) => sorted_hashes_value(&txids),
+        crate::mempool_desk::MempoolRelatives::Txids(txids) => {
+            assert!(txids.len() < crate::cluster_linearize::CLUSTER_COUNT_MAX);
+            sorted_hashes_value(&txids)
+        }
         crate::mempool_desk::MempoolRelatives::Entries(entries) => {
+            assert!(entries.len() < crate::cluster_linearize::CLUSTER_COUNT_MAX);
             let mut items: Vec<(String, crate::json::Value)> = entries
                 .iter()
                 .map(|entry| {
@@ -731,36 +732,48 @@ fn relatives_json(relatives: crate::mempool_desk::MempoolRelatives) -> crate::js
 }
 
 fn cluster_json(cluster: crate::mempool::ClusterInfo) -> crate::json::Value {
-    assert!(cluster.weight > 0);
-    assert!(cluster.tx_count > 0);
-    assert!(!cluster.chunks.is_empty());
-    let chunks = cluster
-        .chunks
-        .into_iter()
+    let weight = cluster.weight();
+    let tx_count = cluster.tx_count();
+    assert!(weight > 0);
+    assert!(tx_count > 0);
+    let chunks: Vec<crate::json::Value> = cluster
+        .chunks()
+        .iter()
         .map(|chunk| {
+            let chunk_weight = chunk.weight();
+            assert!(chunk_weight > 0);
+            assert!(!chunk.txids().is_empty());
             super::object([
-                ("chunkfee", crate::json::Value::btc_amount(chunk.fee_sats)),
-                ("chunkweight", crate::json::Value::integer(chunk.weight)),
-                ("txs", hashes_value(chunk.txids)),
+                ("chunkfee", crate::json::Value::btc_amount(chunk.fee_sats())),
+                ("chunkweight", crate::json::Value::unsigned(chunk_weight)),
+                ("txs", hashes_value(chunk.txids().iter().copied())),
             ])
         })
         .collect();
+    assert!(!chunks.is_empty());
     super::object([
-        ("clusterweight", crate::json::Value::integer(cluster.weight)),
-        ("txcount", count_value(cluster.tx_count)),
+        ("clusterweight", crate::json::Value::unsigned(weight)),
+        ("txcount", count_value(tx_count)),
         ("chunks", crate::json::Value::Array(chunks)),
     ])
 }
 
 fn feerate_diagram_json(points: Vec<crate::mempool::DiagramPoint>) -> crate::json::Value {
     assert!(!points.is_empty());
+    assert_eq!(
+        points[0],
+        crate::mempool::DiagramPoint {
+            weight: 0,
+            fee_sats: 0,
+        }
+    );
     crate::json::Value::Array(
         points
             .into_iter()
             .map(|point| {
                 super::object([
-                    ("weight", crate::json::Value::integer(point.weight)),
-                    ("fee", crate::json::Value::integer(point.fee_sats)),
+                    ("weight", crate::json::Value::unsigned(point.weight)),
+                    ("fee", crate::json::Value::btc_amount(point.fee_sats)),
                 ])
             })
             .collect(),
@@ -779,17 +792,25 @@ fn parse_outpoint_object(
     let mut txid_value = None;
     let mut vout_value = None;
     for (key, field) in entries {
-        match key.as_str() {
-            "txid" => txid_value = Some(field),
-            "vout" => vout_value = Some(field),
+        let slot = match key.as_str() {
+            "txid" => &mut txid_value,
+            "vout" => &mut vout_value,
             _ => {
                 return Err(super::RpcError::new(
                     super::RPC_INVALID_PARAMETER,
                     format!("Unexpected key {key}"),
                 ));
             }
+        };
+        if slot.is_some() {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Duplicate key: {key}"),
+            ));
         }
+        *slot = Some(field);
     }
+    assert!(entries.len() <= 2);
     let txid_field = txid_value
         .ok_or_else(|| super::RpcError::new(super::RPC_INVALID_PARAMETER, "Missing key: txid"))?;
     let txid = super::parse_hash_argument("txid", super::parse_str_param(txid_field)?)?;
@@ -833,16 +854,19 @@ fn spending_prevouts_param(
             "Invalid parameter, outputs are missing",
         ));
     }
-    if items.len() > SPENDING_PREVOUTS_MAX {
+    let outputs_max = crate::mempool::SPENDING_PREVOUTS_MAX;
+    if items.len() > outputs_max {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            format!("Array must contain at most {SPENDING_PREVOUTS_MAX} outputs."),
+            format!("Array must contain at most {outputs_max} outputs."),
         ));
     }
     let mut outpoints = Vec::with_capacity(items.len());
     for item in items {
         outpoints.push(parse_outpoint_object(item)?);
     }
+    assert!(!outpoints.is_empty());
+    assert!(outpoints.len() <= outputs_max);
     assert_eq!(outpoints.len(), items.len());
     Ok(outpoints)
 }
@@ -1006,27 +1030,28 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [outputs_value] = super::take_params(params, &GET_TX_SPENDING_PREVOUT_ARGS)?;
         let outpoints = spending_prevouts_param(outputs_value.as_ref())?;
+        let outpoints_count = outpoints.len();
         let spenders = self
             .chain
-            .tx_spending_prevout(outpoints.clone())
+            .tx_spending_prevout(outpoints)
             .await
             .map_err(super::chain_unavailable)?;
-        assert_eq!(spenders.len(), outpoints.len());
-        let mut results = Vec::with_capacity(outpoints.len());
-        for (outpoint, spender) in outpoints.into_iter().zip(spenders) {
+        assert_eq!(spenders.len(), outpoints_count);
+        let mut results = Vec::with_capacity(outpoints_count);
+        for spent in spenders {
             let mut entries = vec![
-                (String::from("txid"), hash_value(outpoint.txid)),
+                (String::from("txid"), hash_value(spent.outpoint.txid)),
                 (
                     String::from("vout"),
-                    crate::json::Value::unsigned(u64::from(outpoint.vout)),
+                    crate::json::Value::unsigned(u64::from(spent.outpoint.vout)),
                 ),
             ];
-            if let Some(spending_txid) = spender {
+            if let Some(spending_txid) = spent.spending_txid {
                 entries.push((String::from("spendingtxid"), hash_value(spending_txid)));
             }
             results.push(crate::json::Value::Object(entries));
         }
-        assert_eq!(results.len(), results.capacity());
+        assert_eq!(results.len(), outpoints_count);
         Ok(crate::json::Value::Array(results))
     }
 
@@ -2001,6 +2026,18 @@ pub(super) mod tests {
             ),
             (
                 "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","txid":"{zeros}","vout":0}}] ]"#),
+                -8,
+                "Duplicate key: txid",
+            ),
+            (
+                "gettxspendingprevout",
+                format!(r#"[ [{{"txid":"{zeros}","vout":-1,"vout":0}}] ]"#),
+                -8,
+                "Duplicate key: vout",
+            ),
+            (
+                "gettxspendingprevout",
                 String::from(r#"[[{"vout":0}]]"#),
                 -8,
                 "Missing key: txid",
@@ -2051,7 +2088,7 @@ pub(super) mod tests {
                 ),
                 (String::from("vout"), crate::json::Value::unsigned(0)),
             ]);
-            super::SPENDING_PREVOUTS_MAX + 1
+            crate::mempool::SPENDING_PREVOUTS_MAX + 1
         ];
         let too_many_err =
             super::spending_prevouts_param(Some(&crate::json::Value::Array(too_many_items)))
@@ -2060,7 +2097,7 @@ pub(super) mod tests {
 
         assert_eq!(
             rpc.result("getmempoolfeeratediagram", "[]"),
-            r#"[{"weight":0,"fee":0}]"#
+            r#"[{"weight":0,"fee":0.00000000}]"#
         );
         assert_eq!(
             rpc.result(
@@ -2151,7 +2188,7 @@ pub(super) mod tests {
         assert_eq!(
             rpc.result("getmempoolfeeratediagram", "[]"),
             format!(
-                r#"[{{"weight":0,"fee":0}},{{"weight":{solo_weight},"fee":10000}},{{"weight":{total_weight},"fee":16000}}]"#
+                r#"[{{"weight":0,"fee":0.00000000}},{{"weight":{solo_weight},"fee":0.00010000}},{{"weight":{total_weight},"fee":0.00016000}}]"#
             )
         );
 
