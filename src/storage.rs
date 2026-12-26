@@ -303,7 +303,112 @@ const SUPERBLOCK_V6_USED_SIZE: usize = SUPERBLOCK_TXID_FREE_SET_OFFSET
 
 const SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET: usize = SUPERBLOCK_V6_USED_SIZE;
 
-const SUPERBLOCK_USED_SIZE: usize = SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET + DIGEST_SIZE;
+const SUPERBLOCK_PRUNE_OFFSET: usize = SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET + DIGEST_SIZE;
+
+const SUPERBLOCK_PRUNE_SIZE: usize = 20;
+
+const SUPERBLOCK_USED_SIZE: usize = SUPERBLOCK_PRUNE_OFFSET + SUPERBLOCK_PRUNE_SIZE;
+
+const SUPERBLOCK_PRUNE_FLAG_NONE: u32 = 0;
+
+const SUPERBLOCK_PRUNE_FLAG_PRUNED: u32 = 1;
+
+pub const PRUNE_TARGET_MIN_MIB: u64 = 550;
+
+pub const MIB_BYTES: u64 = 1024 * 1024;
+
+pub const PRUNE_TARGET_MIN_BYTES: u64 = PRUNE_TARGET_MIN_MIB * MIB_BYTES;
+
+pub(crate) const PRUNE_KEEP_BLOCKS: usize = 288;
+
+const _: () = assert!(PRUNE_TARGET_MIN_MIB == 550);
+const _: () = assert!(PRUNE_TARGET_MIN_BYTES == 576_716_800);
+const _: () = assert!(PRUNE_KEEP_BLOCKS == 288);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PruneMode {
+    #[default]
+    Disabled,
+    Manual,
+    Automatic {
+        target_bytes: u64,
+    },
+}
+
+impl PruneMode {
+    pub const fn from_mib(mib: u64) -> Option<PruneMode> {
+        match mib {
+            0 => Some(PruneMode::Disabled),
+            1 => Some(PruneMode::Manual),
+            _ if mib >= PRUNE_TARGET_MIN_MIB => match mib.checked_mul(MIB_BYTES) {
+                Some(target_bytes) => Some(PruneMode::Automatic { target_bytes }),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub const fn mib(self) -> u64 {
+        match self {
+            PruneMode::Disabled => 0,
+            PruneMode::Manual => 1,
+            PruneMode::Automatic { target_bytes } => target_bytes / MIB_BYTES,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, PruneMode::Disabled)
+    }
+
+    pub const fn is_automatic(self) -> bool {
+        matches!(self, PruneMode::Automatic { .. })
+    }
+
+    pub const fn target_bytes(self) -> Option<u64> {
+        match self {
+            PruneMode::Automatic { target_bytes } => Some(target_bytes),
+            PruneMode::Disabled | PruneMode::Manual => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PruneState {
+    pub(crate) pruned: bool,
+    pub(crate) prune_height: u64,
+    pub(crate) blk_min_segment: u32,
+    pub(crate) undo_min_segment: u32,
+}
+
+impl PruneState {
+    pub(crate) const EMPTY: PruneState = PruneState {
+        pruned: false,
+        prune_height: 0,
+        blk_min_segment: 0,
+        undo_min_segment: 0,
+    };
+
+    const fn is_valid_for(
+        self,
+        blocks_height: u64,
+        blk_active_segment: u32,
+        undo_active_segment: u32,
+    ) -> bool {
+        if !self.pruned {
+            return self.prune_height == 0
+                && self.blk_min_segment == 0
+                && self.undo_min_segment == 0;
+        }
+        if blocks_height == 0 {
+            return false;
+        }
+        self.prune_height > 0
+            && self.prune_height <= blocks_height
+            && (self.blk_min_segment > 0 || self.undo_min_segment > 0)
+            && self.blk_min_segment <= blk_active_segment
+            && self.undo_min_segment <= undo_active_segment
+    }
+}
 
 const SUPERBLOCK_ELECTRUM_FREE_SET_OFFSET: usize = 192;
 
@@ -314,7 +419,8 @@ const _: () = assert!(SUPERBLOCK_TXPOS_OFFSET == 3136);
 const _: () = assert!(SUPERBLOCK_TXID_OFFSET == 3416);
 const _: () = assert!(SUPERBLOCK_TXID_FREE_SET_OFFSET == 3608);
 const _: () = assert!(SUPERBLOCK_V6_USED_SIZE == 3928);
-const _: () = assert!(SUPERBLOCK_USED_SIZE == 3960);
+const _: () = assert!(SUPERBLOCK_PRUNE_OFFSET == 3960);
+const _: () = assert!(SUPERBLOCK_USED_SIZE == 3980);
 const _: () = assert!(SUPERBLOCK_USED_SIZE <= SUPERBLOCK_BODY_SIZE);
 const _: () = assert!(SUPERBLOCK_ELECTRUM_USED_SIZE == 512);
 const _: () = assert!(SUPERBLOCK_ELECTRUM_USED_SIZE <= SECTOR_SIZE);
@@ -1321,6 +1427,14 @@ pub(crate) trait Storage: std::fmt::Debug + Send + Sync {
         max_segment: u32,
     ) -> Result<(), StorageError>;
 
+    fn remove_segments_below(
+        &mut self,
+        _kind: SegmentKind,
+        _min_segment: u32,
+    ) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     fn block_sector_reader(&self) -> BlockSectorReader;
 
     fn index_sector_reader(&self) -> IndexSectorReader;
@@ -1600,6 +1714,14 @@ impl BlockSegments {
         }
     }
 
+    fn invalidate_below(&mut self, min_segment: u32) {
+        self.advance_mutation_epoch();
+        self.synced.retain(|&segment| segment >= min_segment);
+        if matches!(&self.active, Some(active) if active.segment < min_segment) {
+            self.active = None;
+        }
+    }
+
     fn advance_mutation_epoch(&mut self) {
         self.mutation_epoch = self
             .mutation_epoch
@@ -1851,6 +1973,11 @@ impl PosixBlockFiles {
     fn invalidate_segments_above(&self, kind: SegmentKind, max_segment: u32) {
         assert_ne!(kind, SegmentKind::Filter);
         self.lock_segments()[kind.index()].invalidate_above(max_segment);
+    }
+
+    fn invalidate_segments_below(&self, kind: SegmentKind, min_segment: u32) {
+        assert_ne!(kind, SegmentKind::Filter);
+        self.lock_segments()[kind.index()].invalidate_below(min_segment);
     }
 
     fn target(&self, file: FileId) -> PosixBlockTarget<'_> {
@@ -2721,6 +2848,13 @@ impl PosixStorage {
         }
     }
 
+    fn invalidate_cached_read_segments_below(&self, kind: SegmentKind, min_segment: u32) {
+        let mut cache = self.lock_cached_read_segments();
+        if matches!(&cache[kind.index()], Some(cached) if cached.segment < min_segment) {
+            cache[kind.index()] = None;
+        }
+    }
+
     fn fixed_file(&self, file: FileId) -> &std::fs::File {
         match file {
             FileId::Superblock => &self.superblock,
@@ -3461,6 +3595,46 @@ impl Storage for PosixStorage {
                 continue;
             };
             if segment > max_segment {
+                std::fs::remove_file(entry.path()).map_err(|error| {
+                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
+                })?;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            sync_dir(&segment_dir)?;
+        }
+        Ok(())
+    }
+
+    fn remove_segments_below(
+        &mut self,
+        kind: SegmentKind,
+        min_segment: u32,
+    ) -> Result<(), StorageError> {
+        assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+        if min_segment == 0 {
+            return Ok(());
+        }
+        self.invalidate_cached_read_segments_below(kind, min_segment);
+        self.block_files
+            .invalidate_segments_below(kind, min_segment);
+        let segment_dir = self.dir.join(kind.dir_name());
+        let entries = std::fs::read_dir(&segment_dir)
+            .map_err(|error| StorageError::from_io(FileId::Directory, Operation::Read, &error))?;
+        let mut removed_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::Read, &error)
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = parse_segment_file_name(kind, name) else {
+                continue;
+            };
+            if segment < min_segment {
                 std::fs::remove_file(entry.path()).map_err(|error| {
                     StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
                 })?;
@@ -4258,6 +4432,7 @@ struct Superblock {
     txid_meta_tail: Vec<TxIndexHeightMeta>,
     electrum: TxidCursor,
     electrum_meta_tail: Vec<TxIndexHeightMeta>,
+    prune: PruneState,
 }
 
 impl Superblock {
@@ -4814,8 +4989,26 @@ fn encode_superblock(
         electrum_meta_tail_digest,
     );
     let electrum_ext_digest = sha256_bytes(electrum_meta_sector.as_bytes());
-    meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_USED_SIZE]
+    meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_PRUNE_OFFSET]
         .copy_from_slice(&electrum_ext_digest);
+    assert!(superblock.prune.is_valid_for(
+        superblock.blocks.height,
+        superblock.blocks.blk_active_segment,
+        superblock.blocks.undo_active_segment,
+    ));
+    meta.0[SUPERBLOCK_PRUNE_OFFSET..SUPERBLOCK_PRUNE_OFFSET + 8]
+        .copy_from_slice(&superblock.prune.prune_height.to_le_bytes());
+    meta.0[SUPERBLOCK_PRUNE_OFFSET + 8..SUPERBLOCK_PRUNE_OFFSET + 12]
+        .copy_from_slice(&superblock.prune.blk_min_segment.to_le_bytes());
+    meta.0[SUPERBLOCK_PRUNE_OFFSET + 12..SUPERBLOCK_PRUNE_OFFSET + 16]
+        .copy_from_slice(&superblock.prune.undo_min_segment.to_le_bytes());
+    let prune_flags = if superblock.prune.pruned {
+        SUPERBLOCK_PRUNE_FLAG_PRUNED
+    } else {
+        SUPERBLOCK_PRUNE_FLAG_NONE
+    };
+    meta.0[SUPERBLOCK_PRUNE_OFFSET + 16..SUPERBLOCK_USED_SIZE]
+        .copy_from_slice(&prune_flags.to_le_bytes());
     let digest = sha256_bytes(&meta.0[..SUPERBLOCK_BODY_SIZE]);
     meta.0[SUPERBLOCK_BODY_SIZE..].copy_from_slice(&digest);
     [
@@ -5583,6 +5776,7 @@ fn decode_superblock_inner(
         txid_meta_tail: Vec::new(),
         electrum: TxidCursor::Empty,
         electrum_meta_tail: Vec::new(),
+        prune: PruneState::EMPTY,
     });
     match version {
         FormatVersion::V3 => return DecodedSuperblock::LegacyV3(decoded),
@@ -5755,9 +5949,35 @@ fn decode_superblock_inner(
     let [electrum_meta_sector, electrum_meta_tail_sector] =
         electrum_sectors.expect("checked electrum sectors present");
     let expected_ext_digest = read_array::<DIGEST_SIZE>(
-        &meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_USED_SIZE],
+        &meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_PRUNE_OFFSET],
     );
     if sha256_bytes(electrum_meta_sector.as_bytes()) != expected_ext_digest {
+        return DecodedSuperblock::Corrupt;
+    }
+    let prune_height = u64::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_PRUNE_OFFSET..SUPERBLOCK_PRUNE_OFFSET + 8],
+    ));
+    let blk_min_segment = u32::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_PRUNE_OFFSET + 8..SUPERBLOCK_PRUNE_OFFSET + 12],
+    ));
+    let undo_min_segment = u32::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_PRUNE_OFFSET + 12..SUPERBLOCK_PRUNE_OFFSET + 16],
+    ));
+    let prune_flags = u32::from_le_bytes(read_array(
+        &meta.0[SUPERBLOCK_PRUNE_OFFSET + 16..SUPERBLOCK_USED_SIZE],
+    ));
+    let pruned = match prune_flags {
+        SUPERBLOCK_PRUNE_FLAG_NONE => false,
+        SUPERBLOCK_PRUNE_FLAG_PRUNED => true,
+        _ => return DecodedSuperblock::Corrupt,
+    };
+    let prune = PruneState {
+        pruned,
+        prune_height,
+        blk_min_segment,
+        undo_min_segment,
+    };
+    if !prune.is_valid_for(blocks_height, blk_active_segment, undo_active_segment) {
         return DecodedSuperblock::Corrupt;
     }
     if !electrum_meta_sector.0[SUPERBLOCK_ELECTRUM_USED_SIZE..]
@@ -5774,6 +5994,7 @@ fn decode_superblock_inner(
     };
     decoded.electrum = electrum;
     decoded.electrum_meta_tail = electrum_meta_tail;
+    decoded.prune = prune;
     DecodedSuperblock::Valid(decoded)
 }
 
@@ -6378,15 +6599,18 @@ impl StagedBlocks {
     fn from_storage(
         storage: &dyn Storage,
         cursor: BlockCursor,
+        prune: PruneState,
     ) -> Result<StagedBlocks, StorageError> {
         let blk_sealed_bytes = SealedSegmentBytes::from_storage(
             storage,
             SegmentKind::Block,
+            prune.blk_min_segment,
             cursor.blk_active_segment,
         )?;
         let undo_sealed_bytes = SealedSegmentBytes::from_storage(
             storage,
             SegmentKind::Undo,
+            prune.undo_min_segment,
             cursor.undo_active_segment,
         )?;
         let staged = StagedBlocks {
@@ -6404,11 +6628,11 @@ impl StagedBlocks {
     #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
         assert_eq!(
-            self.blk_sealed_bytes.segment_count(),
+            self.blk_sealed_bytes.end_segment(),
             self.cursor.blk_active_segment
         );
         assert_eq!(
-            self.undo_sealed_bytes.segment_count(),
+            self.undo_sealed_bytes.end_segment(),
             self.cursor.undo_active_segment
         );
     }
@@ -6425,6 +6649,14 @@ impl StagedBlocks {
         self.blk_sealed_bytes.truncate(cursor.blk_active_segment);
         self.undo_sealed_bytes.truncate(cursor.undo_active_segment);
         self.set_cursor_fields(cursor);
+        self.assert_invariants();
+    }
+
+    fn reset_empty(&mut self) {
+        self.assert_invariants();
+        self.blk_sealed_bytes.reset_empty();
+        self.undo_sealed_bytes.reset_empty();
+        self.set_cursor_fields(BlockCursor::EMPTY);
         self.assert_invariants();
     }
 
@@ -6472,6 +6704,7 @@ pub(crate) struct HeaderCommitPlan {
 
 #[derive(Clone, Debug)]
 struct SealedSegmentBytes {
+    first_segment: u32,
     sealed_bytes: Vec<u64>,
     sealed_total: u64,
 }
@@ -6480,27 +6713,40 @@ impl SealedSegmentBytes {
     fn from_storage(
         storage: &dyn Storage,
         kind: SegmentKind,
+        first_segment: u32,
         active_segment: u32,
     ) -> Result<SealedSegmentBytes, StorageError> {
         assert!(matches!(kind, SegmentKind::Block | SegmentKind::Undo));
+        assert!(first_segment <= active_segment);
         assert!(u64::from(active_segment) < HEADER_COUNT_MAX);
-        let segment_count = usize::try_from(active_segment).expect("u32 fits in usize");
+        let segment_count = (active_segment - first_segment) as usize;
         let mut sealed_bytes = Vec::with_capacity(segment_count.min(OPEN_INITIAL_SECTORS_MAX));
         let mut sealed_total = 0_u64;
-        for segment in 0..active_segment {
+        for segment in first_segment..active_segment {
             let bytes = storage.file_bytes(kind.file_id(segment))?;
             sealed_bytes.push(bytes);
             sealed_total = sealed_total.saturating_add(bytes);
         }
         assert_eq!(sealed_bytes.len(), segment_count);
         Ok(SealedSegmentBytes {
+            first_segment,
             sealed_bytes,
             sealed_total,
         })
     }
 
-    fn segment_count(&self) -> u32 {
-        u32::try_from(self.sealed_bytes.len()).expect("sealed segment count fits in u32")
+    fn end_segment(&self) -> u32 {
+        assert!(self.sealed_bytes.len() <= u32::MAX as usize);
+        let count = self.sealed_bytes.len() as u32;
+        assert!(self.first_segment.checked_add(count).is_some());
+        self.first_segment + count
+    }
+
+    fn segment_bytes(&self, segment: u32) -> u64 {
+        assert!(segment >= self.first_segment);
+        let offset = (segment - self.first_segment) as usize;
+        assert!(offset < self.sealed_bytes.len());
+        self.sealed_bytes[offset]
     }
 
     fn extend(&mut self, newly_sealed: &[u64]) {
@@ -6515,7 +6761,8 @@ impl SealedSegmentBytes {
     }
 
     fn truncate(&mut self, active_segment: u32) {
-        let target_len = usize::try_from(active_segment).expect("u32 fits in usize");
+        assert!(active_segment >= self.first_segment);
+        let target_len = (active_segment - self.first_segment) as usize;
         let old_total = self.sealed_total;
         assert!(target_len <= self.sealed_bytes.len());
         self.sealed_bytes.truncate(target_len);
@@ -6526,6 +6773,27 @@ impl SealedSegmentBytes {
             .fold(0_u64, u64::saturating_add);
         assert_eq!(self.sealed_bytes.len(), target_len);
         assert!(self.sealed_total <= old_total);
+    }
+
+    fn prune_below(&mut self, new_first_segment: u32) {
+        assert!(new_first_segment >= self.first_segment);
+        let drop_count = (new_first_segment - self.first_segment) as usize;
+        assert!(drop_count <= self.sealed_bytes.len());
+        let old_total = self.sealed_total;
+        self.sealed_bytes.drain(..drop_count);
+        self.first_segment = new_first_segment;
+        self.sealed_total = self
+            .sealed_bytes
+            .iter()
+            .copied()
+            .fold(0_u64, u64::saturating_add);
+        assert!(self.sealed_total <= old_total);
+    }
+
+    fn reset_empty(&mut self) {
+        self.first_segment = 0;
+        self.sealed_bytes.clear();
+        self.sealed_total = 0;
     }
 
     fn total(&self) -> u64 {
@@ -7507,6 +7775,7 @@ pub(crate) struct HeaderStore {
     electrum_meta_tail: Vec<TxIndexHeightMeta>,
     electrum_lsm: Option<crate::txindex::TxidLsm>,
     electrum_buffer: ElectrumWriteBuffer,
+    prune: PruneState,
     staged: StagedBlocks,
     segment_sectors_max: u32,
     needs_recovery: bool,
@@ -8326,6 +8595,7 @@ fn finish_migration_to_v7(
                 txid_meta_tail: Vec::new(),
                 electrum: TxidCursor::Empty,
                 electrum_meta_tail: Vec::new(),
+                prune: PruneState::EMPTY,
             };
             write_superblock(
                 SuperblockWrite::MigrateToV7,
@@ -8415,6 +8685,7 @@ fn finish_migration_to_v7(
                 txid_meta_tail: Vec::new(),
                 electrum: TxidCursor::Empty,
                 electrum_meta_tail: Vec::new(),
+                prune: PruneState::EMPTY,
             };
             write_superblock(
                 SuperblockWrite::MigrateToV7,
@@ -8694,6 +8965,12 @@ fn load_verified_store_files(
     )?;
     storage.remove_segments_above(SegmentKind::Block, active.blocks.blk_active_segment)?;
     storage.remove_segments_above(SegmentKind::Undo, active.blocks.undo_active_segment)?;
+    if active.prune.blk_min_segment > 0 {
+        storage.remove_segments_below(SegmentKind::Block, active.prune.blk_min_segment)?;
+    }
+    if active.prune.undo_min_segment > 0 {
+        storage.remove_segments_below(SegmentKind::Undo, active.prune.undo_min_segment)?;
+    }
     if active.utxo.grid.is_none() && storage.file_bytes(FileId::UtxoGrid)? != 0 {
         storage.truncate_sectors(FileId::UtxoGrid, 0)?;
         storage.sync(FileId::UtxoGrid)?;
@@ -8815,7 +9092,8 @@ impl HeaderStore {
         }
         let tx_indexes =
             HeaderStore::load_verified_tx_index_files(storage.as_mut(), network, &superblock)?;
-        let staged = StagedBlocks::from_storage(storage.as_ref(), superblock.blocks)?;
+        let staged =
+            StagedBlocks::from_storage(storage.as_ref(), superblock.blocks, superblock.prune)?;
         let store = HeaderStore {
             storage,
             network,
@@ -8851,6 +9129,7 @@ impl HeaderStore {
             electrum_meta_tail: superblock.electrum_meta_tail,
             electrum_lsm: tx_indexes.electrum_lsm,
             electrum_buffer: ElectrumWriteBuffer::default(),
+            prune: superblock.prune,
             staged,
             segment_sectors_max,
             needs_recovery: false,
@@ -9459,6 +9738,7 @@ impl HeaderStore {
             txid_meta_tail: Vec::new(),
             electrum: TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: PruneState::EMPTY,
         };
         write_superblock_slot(storage.as_mut(), network, &initial)?;
         let verified =
@@ -9511,6 +9791,7 @@ impl HeaderStore {
             txid_meta_tail: self.txid_meta_tail.clone(),
             electrum: self.electrum.clone(),
             electrum_meta_tail: self.electrum_meta_tail.clone(),
+            prune: self.prune,
         }
     }
 
@@ -9546,6 +9827,154 @@ impl HeaderStore {
 
     pub(crate) fn blocks_height(&self) -> usize {
         self.blocks.height as usize
+    }
+
+    pub(crate) fn prune_state(&self) -> PruneState {
+        self.prune
+    }
+
+    pub(crate) fn is_height_pruned(&self, height: usize) -> bool {
+        height > 0 && (height as u64) <= self.prune.prune_height
+    }
+
+    fn read_committed_block_meta(
+        &mut self,
+        height: std::num::NonZeroUsize,
+    ) -> Result<BlockMeta, StorageError> {
+        match self.block_meta(height) {
+            Ok(meta) => Ok(meta),
+            Err(ReadBlockError::Io(error)) => Err(error),
+            Err(ReadBlockError::Corrupt) => {
+                self.needs_recovery = true;
+                Err(StorageError::needs_recovery())
+            }
+        }
+    }
+
+    pub(crate) fn prune_blocks(
+        &mut self,
+        max_prune_height: usize,
+        target_bytes: Option<u64>,
+    ) -> Result<u64, StorageError> {
+        self.ensure_healthy()?;
+        assert!(!self.commit_in_flight);
+        let committed = self.blocks_height();
+        let tip_floor = committed.saturating_sub(PRUNE_KEEP_BLOCKS);
+        let safe_height = max_prune_height.min(tip_floor).min(committed);
+        if safe_height == 0 || committed == 0 {
+            return Ok(self.prune.prune_height);
+        }
+        assert!(safe_height < committed);
+        let Some(after_height) = std::num::NonZeroUsize::new(safe_height + 1) else {
+            return Ok(self.prune.prune_height);
+        };
+        let meta_after = self.read_committed_block_meta(after_height)?;
+        let max_blk_min = meta_after
+            .blk_segment
+            .min(self.blocks.blk_active_segment)
+            .max(self.prune.blk_min_segment);
+        let max_undo_min = meta_after
+            .undo_segment
+            .min(self.blocks.undo_active_segment)
+            .max(self.prune.undo_min_segment);
+
+        let old_blk_min = self.prune.blk_min_segment;
+        let old_undo_min = self.prune.undo_min_segment;
+        let (new_blk_min, new_undo_min) = match target_bytes {
+            None => (max_blk_min, max_undo_min),
+            Some(target) => {
+                let mut current_size = self.size_on_disk();
+                if current_size <= target {
+                    return Ok(self.prune.prune_height);
+                }
+                let mut blk_min = old_blk_min;
+                let mut undo_min = old_undo_min;
+                while current_size > target {
+                    let can_blk = blk_min < max_blk_min;
+                    let can_undo = undo_min < max_undo_min;
+                    if !can_blk && !can_undo {
+                        break;
+                    }
+                    if can_blk {
+                        let bytes = self.staged.blk_sealed_bytes.segment_bytes(blk_min);
+                        current_size = current_size.saturating_sub(bytes);
+                        blk_min += 1;
+                    }
+                    if current_size > target && can_undo {
+                        let bytes = self.staged.undo_sealed_bytes.segment_bytes(undo_min);
+                        current_size = current_size.saturating_sub(bytes);
+                        undo_min += 1;
+                    }
+                }
+                (blk_min, undo_min)
+            }
+        };
+
+        if new_blk_min == old_blk_min && new_undo_min == old_undo_min {
+            return Ok(self.prune.prune_height);
+        }
+
+        let mut low = (self.prune.prune_height as usize).saturating_add(1);
+        let mut high = safe_height;
+        let mut new_prune_height = self.prune.prune_height;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let Some(mid_nz) = std::num::NonZeroUsize::new(mid) else {
+                break;
+            };
+            let meta = self.read_committed_block_meta(mid_nz)?;
+            if meta.blk_segment < new_blk_min || meta.undo_segment < new_undo_min {
+                new_prune_height = mid as u64;
+                low = mid + 1;
+            } else {
+                if mid == 0 {
+                    break;
+                }
+                high = mid - 1;
+            }
+        }
+        assert!(new_prune_height >= self.prune.prune_height);
+        assert!(new_prune_height > 0);
+        assert!(new_prune_height <= safe_height as u64);
+
+        let new_prune = PruneState {
+            pruned: true,
+            prune_height: new_prune_height,
+            blk_min_segment: new_blk_min,
+            undo_min_segment: new_undo_min,
+        };
+        assert!(new_prune.is_valid_for(
+            self.blocks.height,
+            self.blocks.blk_active_segment,
+            self.blocks.undo_active_segment,
+        ));
+
+        let next_sequence = self.sequence.next()?;
+        let superblock = Superblock {
+            prune: new_prune,
+            ..self.clean_superblock(next_sequence)
+        };
+        if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
+        {
+            self.needs_recovery = true;
+            return Err(error);
+        }
+        self.sequence = next_sequence;
+        self.prune = new_prune;
+        self.staged.blk_sealed_bytes.prune_below(new_blk_min);
+        self.staged.undo_sealed_bytes.prune_below(new_undo_min);
+        self.staged.assert_invariants();
+        self.refresh_cached_size_on_disk();
+
+        if new_blk_min > old_blk_min {
+            self.storage
+                .remove_segments_below(SegmentKind::Block, new_blk_min)?;
+        }
+        if new_undo_min > old_undo_min {
+            self.storage
+                .remove_segments_below(SegmentKind::Undo, new_undo_min)?;
+        }
+        Ok(self.prune.prune_height)
     }
 
     pub(crate) fn staged_blocks_height(&self) -> usize {
@@ -9787,6 +10216,12 @@ impl HeaderStore {
             (self.blocks, self.block_meta_tail.clone())
         };
         let committed_utxo = new_utxo.unwrap_or_else(|| self.utxo.clone());
+        let new_prune = if new_blocks.height == 0 {
+            PruneState::EMPTY
+        } else {
+            assert!(new_blocks.height >= self.prune.prune_height);
+            self.prune
+        };
 
         let make_superblock = |state: SuperblockState,
                                tail: Vec<crate::block::BlockHeader>,
@@ -9812,6 +10247,7 @@ impl HeaderStore {
                 txid_meta_tail: self.txid_meta_tail.clone(),
                 electrum: self.electrum.clone(),
                 electrum_meta_tail: self.electrum_meta_tail.clone(),
+                prune: new_prune,
             }
         };
 
@@ -9925,7 +10361,12 @@ impl HeaderStore {
             self.block_meta_sector_digests
                 .truncate(new_blocks.meta_full_sectors as usize);
             self.block_meta_tail = new_block_meta_tail;
-            self.staged.reset_to_cursor_truncating(new_blocks);
+            self.prune = new_prune;
+            if new_blocks.height == 0 {
+                self.staged.reset_empty();
+            } else {
+                self.staged.reset_to_cursor_truncating(new_blocks);
+            }
             self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
             self.refresh_cached_size_on_disk();
         } else {
@@ -10614,9 +11055,16 @@ impl HeaderStore {
         }
         let next_sequence = self.sequence.next()?;
         let (new_blocks, new_meta_tail) = self.compute_truncated_blocks(target_height)?;
+        let new_prune = if target_height == 0 {
+            PruneState::EMPTY
+        } else {
+            assert!((target_height as u64) >= self.prune.prune_height);
+            self.prune
+        };
         let superblock = Superblock {
             blocks: new_blocks,
             block_meta_tail: new_meta_tail.clone(),
+            prune: new_prune,
             ..self.clean_superblock(next_sequence)
         };
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
@@ -10634,7 +11082,12 @@ impl HeaderStore {
         self.block_meta_sector_digests
             .truncate(new_blocks.meta_full_sectors as usize);
         self.block_meta_tail = new_meta_tail;
-        self.staged.reset_to_cursor_truncating(new_blocks);
+        self.prune = new_prune;
+        if target_height == 0 {
+            self.staged.reset_empty();
+        } else {
+            self.staged.reset_to_cursor_truncating(new_blocks);
+        }
         self.reorg_epoch = self.reorg_epoch.wrapping_add(1);
         self.refresh_cached_size_on_disk();
         assert_eq!(self.blocks_height(), target_height);
@@ -14747,6 +15200,17 @@ pub(crate) mod test_support {
                 )
             });
         }
+
+        fn remove_below_durable(&mut self, kind: super::SegmentKind, min_segment: u32) {
+            self.files.retain(|key, _| {
+                !matches!(
+                    (kind, *key),
+                    (super::SegmentKind::Block, FileKey::BlockSegment(id))
+                    | (super::SegmentKind::Undo, FileKey::UndoSegment(id))
+                        if id < min_segment
+                )
+            });
+        }
     }
 
     const PAUSED_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -15212,6 +15676,17 @@ pub(crate) mod test_support {
             disk.maybe_fail(super::FileId::Directory, super::Operation::Remove)?;
             disk.ops.push(RecordedOp::RemoveAbove { kind, max_segment });
             disk.remove_above_durable(kind, max_segment);
+            Ok(())
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: super::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            let mut disk = self.disk.lock().unwrap();
+            disk.maybe_fail(super::FileId::Directory, super::Operation::Remove)?;
+            disk.remove_below_durable(kind, min_segment);
             Ok(())
         }
 
@@ -16181,7 +16656,7 @@ pub(crate) mod fuzz {
                 super::sha256_bytes(electrum_meta_tail_sector.as_bytes());
             electrum_meta_sector.0[64..96].copy_from_slice(&electrum_meta_tail_digest);
             let electrum_ext_digest = super::sha256_bytes(electrum_meta_sector.as_bytes());
-            meta.0[super::SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..super::SUPERBLOCK_USED_SIZE]
+            meta.0[super::SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..super::SUPERBLOCK_PRUNE_OFFSET]
                 .copy_from_slice(&electrum_ext_digest);
         }
         let corrupt_padding = (flags & 0x10) != 0;
@@ -16820,6 +17295,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let valid_quad = super::encode_superblock(network, 2, &valid_sb);
         assert!(matches!(
@@ -17039,6 +17515,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let genesis_sectors = super::encode_superblock(network, 0, &genesis_sb);
         for &offset in &[48usize, 280, 232, 236, 240, 244, 264, 272] {
@@ -18678,6 +19155,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
         let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
@@ -18729,6 +19207,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         super::write_superblock_slot(writer.as_mut(), network, &superblock).unwrap();
         let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
@@ -18830,6 +19309,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         super::write_superblock_slot(storage.as_mut(), network, &superblock).unwrap();
         disk = shared.disk().reboot();
@@ -18970,6 +19450,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
 
         let write_crafted_pending_max = |storage: &mut super::test_support::SharedSimStorage| {
@@ -20165,6 +20646,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded = super::encode_superblock(network, 1, &sb);
         let [
@@ -21386,6 +21868,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded_empty_root = super::encode_superblock(network, 0, &valid_sb);
         match super::decode_superblock(network, 0, &encoded_empty_root) {
@@ -22525,6 +23008,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded_v3 = super::encode_legacy_v3_superblock(network, 2, &base);
         assert_eq!(
@@ -22603,6 +23087,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded_pm = super::encode_superblock(network, 1, &pending_mig_sb);
         match super::decode_superblock(network, 1, &encoded_pm) {
@@ -22985,6 +23470,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let sb_bytes = disk.durable_bytes_mut(super::FileId::Superblock);
         sb_bytes.resize(
@@ -23092,6 +23578,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let mut pm_disk = super::test_support::SimDisk::new();
         pm_disk
@@ -23181,6 +23668,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let ov_sb_bytes = overflow_disk.durable_bytes_mut(super::FileId::Superblock);
         ov_sb_bytes.resize(
@@ -23519,6 +24007,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let write_copy = |disk: &mut super::test_support::SimDisk,
                           version: super::FormatVersion,
@@ -24224,6 +24713,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded_v4 = super::encode_legacy_v4_superblock(network, 1, &base_v4);
         assert_eq!(
@@ -24935,6 +25425,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let write_legacy_copies = |disk: &mut super::test_support::SimDisk,
                                    version: super::FormatVersion,
@@ -25090,6 +25581,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         write_legacy_copies(
             &mut pm_v4_disk,
@@ -25163,6 +25655,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
 
         let mut overflow_v4 = super::test_support::SimDisk::new();
@@ -27471,6 +27964,7 @@ mod tests {
             txid_meta_tail: Vec::new(),
             electrum: super::TxidCursor::Empty,
             electrum_meta_tail: Vec::new(),
+            prune: super::PruneState::EMPTY,
         };
         let encoded_empty = super::encode_superblock(network, 0, &empty_sb);
         assert!(matches!(
@@ -31243,5 +31737,353 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn prune_mode_and_superblock_prune_state_roundtrip_and_reject_corrupt() {
+        assert_eq!(
+            super::PruneMode::from_mib(0),
+            Some(super::PruneMode::Disabled)
+        );
+        assert_eq!(
+            super::PruneMode::from_mib(1),
+            Some(super::PruneMode::Manual)
+        );
+        assert_eq!(super::PruneMode::from_mib(2), None);
+        assert_eq!(super::PruneMode::from_mib(549), None);
+        assert_eq!(
+            super::PruneMode::from_mib(550),
+            Some(super::PruneMode::Automatic {
+                target_bytes: 550 * super::MIB_BYTES,
+            })
+        );
+
+        let network = crate::chainparams::Network::Regtest;
+        let blocks_height = super::BLOCK_METAS_PER_SECTOR as u64;
+        let header_full_sectors = (blocks_height / super::HEADERS_PER_SECTOR as u64) + 1;
+        let header_count = header_full_sectors * super::HEADERS_PER_SECTOR as u64;
+        let base_sb = super::Superblock {
+            state: super::SuperblockState::Clean {
+                sequence: super::SuperblockSequence::new(1).unwrap(),
+            },
+            header_count,
+            full_sectors: header_full_sectors,
+            last_sector_digest: [0_u8; super::DIGEST_SIZE],
+            tip_hash: [0_u8; 32],
+            tip_work: crate::pow::Work::ZERO,
+            tail: Vec::new(),
+            blocks: super::BlockCursor {
+                height: blocks_height,
+                meta_full_sectors: 1,
+                blk_active_segment: 5,
+                blk_active_sectors: 2,
+                undo_active_segment: 4,
+                undo_active_sectors: 2,
+                next_tx_num: blocks_height,
+                next_out_num: blocks_height,
+                ..super::BlockCursor::EMPTY
+            },
+            block_meta_tail: Vec::new(),
+            filters: super::FilterCursor::Empty,
+            filter_meta_tail: Vec::new(),
+            utxo: super::UtxoCheckpoint::EMPTY,
+            txpos: super::TxposCursor::Empty,
+            txpos_meta_tail: Vec::new(),
+            txpos_dir_tail: Vec::new(),
+            txpos_data_tail: super::TxposDataTail::empty(),
+            txid: super::TxidCursor::Empty,
+            txid_meta_tail: Vec::new(),
+            electrum: super::TxidCursor::Empty,
+            electrum_meta_tail: Vec::new(),
+            prune: super::PruneState {
+                pruned: true,
+                prune_height: 10,
+                blk_min_segment: 3,
+                undo_min_segment: 2,
+            },
+        };
+        let encoded = super::encode_superblock(network, 0, &base_sb);
+        let super::DecodedSuperblock::Valid(decoded) =
+            super::decode_superblock(network, 0, &encoded)
+        else {
+            panic!("expected valid superblock");
+        };
+        assert_eq!(decoded.prune, base_sb.prune);
+
+        let mut bad_flag = encoded;
+        bad_flag[0].0[super::SUPERBLOCK_PRUNE_OFFSET + 16..super::SUPERBLOCK_USED_SIZE]
+            .copy_from_slice(&2_u32.to_le_bytes());
+        let checksum = super::sha256_bytes(&bad_flag[0].0[..super::SUPERBLOCK_BODY_SIZE]);
+        bad_flag[0].0
+            [super::SUPERBLOCK_BODY_SIZE..super::SUPERBLOCK_BODY_SIZE + super::DIGEST_SIZE]
+            .copy_from_slice(&checksum);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &bad_flag),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut bad_inconsistent = encoded;
+        bad_inconsistent[0].0[super::SUPERBLOCK_PRUNE_OFFSET + 16..super::SUPERBLOCK_USED_SIZE]
+            .copy_from_slice(&0_u32.to_le_bytes());
+        let checksum = super::sha256_bytes(&bad_inconsistent[0].0[..super::SUPERBLOCK_BODY_SIZE]);
+        bad_inconsistent[0].0
+            [super::SUPERBLOCK_BODY_SIZE..super::SUPERBLOCK_BODY_SIZE + super::DIGEST_SIZE]
+            .copy_from_slice(&checksum);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &bad_inconsistent),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut bad_over_height = encoded;
+        let over_height = blocks_height + 1;
+        bad_over_height[0].0[super::SUPERBLOCK_PRUNE_OFFSET..super::SUPERBLOCK_PRUNE_OFFSET + 8]
+            .copy_from_slice(&over_height.to_le_bytes());
+        let checksum = super::sha256_bytes(&bad_over_height[0].0[..super::SUPERBLOCK_BODY_SIZE]);
+        bad_over_height[0].0
+            [super::SUPERBLOCK_BODY_SIZE..super::SUPERBLOCK_BODY_SIZE + super::DIGEST_SIZE]
+            .copy_from_slice(&checksum);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &bad_over_height),
+            super::DecodedSuperblock::Corrupt
+        ));
+
+        let mut bad_over_seg = encoded;
+        bad_over_seg[0].0[super::SUPERBLOCK_PRUNE_OFFSET + 8..super::SUPERBLOCK_PRUNE_OFFSET + 12]
+            .copy_from_slice(&6_u32.to_le_bytes());
+        let checksum = super::sha256_bytes(&bad_over_seg[0].0[..super::SUPERBLOCK_BODY_SIZE]);
+        bad_over_seg[0].0
+            [super::SUPERBLOCK_BODY_SIZE..super::SUPERBLOCK_BODY_SIZE + super::DIGEST_SIZE]
+            .copy_from_slice(&checksum);
+        assert!(matches!(
+            super::decode_superblock(network, 0, &bad_over_seg),
+            super::DecodedSuperblock::Corrupt
+        ));
+    }
+
+    #[derive(Clone, Debug)]
+    struct FailRemoveBelowOnceStorage {
+        inner: super::test_support::SharedSimStorage,
+        fail_next: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl super::Storage for FailRemoveBelowOnceStorage {
+        fn read_sectors(
+            &self,
+            file: super::FileId,
+            start_sector: u64,
+            out: &mut [super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.read_sectors(file, start_sector, out)
+        }
+
+        fn write_sectors(
+            &mut self,
+            file: super::FileId,
+            start_sector: u64,
+            sectors: &[super::Sector],
+        ) -> Result<(), super::StorageError> {
+            self.inner.write_sectors(file, start_sector, sectors)
+        }
+
+        fn sync(&mut self, file: super::FileId) -> Result<(), super::StorageError> {
+            self.inner.sync(file)
+        }
+
+        fn sync_files(&mut self, files: &[super::FileId]) -> Result<(), super::StorageError> {
+            self.inner.sync_files(files)
+        }
+
+        fn truncate_sectors(
+            &mut self,
+            file: super::FileId,
+            sector_count: u64,
+        ) -> Result<(), super::StorageError> {
+            self.inner.truncate_sectors(file, sector_count)
+        }
+
+        fn file_bytes(&self, file: super::FileId) -> Result<u64, super::StorageError> {
+            self.inner.file_bytes(file)
+        }
+
+        fn remove_segments_above(
+            &mut self,
+            kind: super::SegmentKind,
+            max_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: super::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), super::StorageError> {
+            if self
+                .fail_next
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(super::StorageError::from_io(
+                    kind.file_id(0),
+                    super::Operation::Remove,
+                    &std::io::Error::other("injected crash before unlink"),
+                ));
+            }
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
+        fn block_sector_reader(&self) -> super::BlockSectorReader {
+            self.inner.block_sector_reader()
+        }
+
+        fn index_sector_reader(&self) -> super::IndexSectorReader {
+            self.inner.index_sector_reader()
+        }
+    }
+
+    #[test]
+    fn prune_blocks_deletes_sealed_segments_respects_floors_and_recovers_orphans_on_open() {
+        use super::Storage as _;
+
+        let network = crate::chainparams::Network::Regtest;
+        let total_blocks = super::PRUNE_KEEP_BLOCKS + 20;
+        let headers = regtest_chain_headers(total_blocks);
+        let shared =
+            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
+        let fail_next = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrapped = FailRemoveBelowOnceStorage {
+            inner: shared.clone(),
+            fail_next: std::sync::Arc::clone(&fail_next),
+        };
+        let (mut store, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(wrapped), network, 1).unwrap();
+        let genesis = network.genesis();
+        store
+            .commit(
+                0,
+                &[],
+                &genesis,
+                &headers,
+                headers.last().unwrap().hash(),
+                crate::pow::Work::ZERO,
+            )
+            .unwrap();
+
+        let blk_payload = vec![0xaa_u8; 200];
+        let undo_payload = vec![0xbb_u8; 64];
+        let records: Vec<super::BlockRecord<'_>> = (0..total_blocks)
+            .map(|_| super::BlockRecord {
+                raw_block: &blk_payload,
+                raw_undo: &undo_payload,
+                tx_count: 1,
+                out_count: 1,
+            })
+            .collect();
+        store.stage_blocks(&records).unwrap();
+        let prepared = store.prepare_staged_blocks_for_commit().unwrap();
+        store
+            .commit_prepared_blocks_and_utxo(prepared, super::UtxoCheckpoint::EMPTY)
+            .unwrap();
+
+        let initial_size = store.size_on_disk();
+        assert_eq!(
+            initial_size,
+            (total_blocks as u64) * 2 * (super::SECTOR_SIZE as u64)
+        );
+
+        let auto_target = initial_size - 4 * (super::SECTOR_SIZE as u64);
+        let auto_height = store.prune_blocks(total_blocks, Some(auto_target)).unwrap();
+        assert!(auto_height > 0);
+        assert!(auto_height <= (total_blocks - super::PRUNE_KEEP_BLOCKS) as u64);
+        assert!(store.size_on_disk() <= auto_target);
+        assert!(store.prune_state().pruned);
+        assert!(store.prune_state().blk_min_segment > 0);
+        assert!(store.prune_state().undo_min_segment > 0);
+
+        let first_meta = store
+            .block_meta(std::num::NonZeroUsize::new(1).unwrap())
+            .unwrap();
+        assert_eq!(first_meta.tx_count, 1);
+        assert_eq!(
+            shared.file_bytes(super::FileId::BlockSegment(0)).unwrap(),
+            0
+        );
+
+        fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = store.prune_blocks(total_blocks, None).unwrap_err();
+        assert!(matches!(
+            err,
+            super::StorageError::Io {
+                operation: super::Operation::Remove,
+                ..
+            }
+        ));
+        let expected_prune = store.prune_state();
+        assert!(expected_prune.prune_height <= (total_blocks - super::PRUNE_KEEP_BLOCKS) as u64);
+        assert!(expected_prune.blk_min_segment < store.blocks.blk_active_segment);
+        assert!(expected_prune.undo_min_segment < store.blocks.undo_active_segment);
+        let orphaned_seg = expected_prune.blk_min_segment - 1;
+        assert!(
+            shared
+                .file_bytes(super::FileId::BlockSegment(orphaned_seg))
+                .unwrap()
+                > 0
+        );
+        drop(store);
+
+        let rebooted = super::test_support::SharedSimStorage::new(shared.disk().reboot());
+        let (reopened, _) =
+            super::HeaderStore::open_with_segment_limit(Box::new(rebooted.clone()), network, 1)
+                .unwrap();
+        assert_eq!(reopened.prune_state(), expected_prune);
+        assert_eq!(
+            rebooted
+                .file_bytes(super::FileId::BlockSegment(orphaned_seg))
+                .unwrap(),
+            0
+        );
+        assert!(reopened.size_on_disk() < initial_size);
+        let kept_height = total_blocks;
+        assert!(
+            reopened
+                .read_block_part(std::num::NonZeroUsize::new(kept_height).unwrap(), 0, 16)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn posix_storage_remove_segments_below_deletes_only_lower_segments() {
+        use super::Storage as _;
+
+        let dir =
+            std::env::temp_dir().join(format!("elo-storage-prune-posix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let sector = [super::Sector([0x5a_u8; super::SECTOR_SIZE])];
+        for seg in 0..3_u32 {
+            posix
+                .write_sectors(super::FileId::BlockSegment(seg), 0, &sector)
+                .unwrap();
+            posix
+                .write_sectors(super::FileId::UndoSegment(seg), 0, &sector)
+                .unwrap();
+        }
+        posix
+            .remove_segments_below(super::SegmentKind::Block, 2)
+            .unwrap();
+        posix
+            .remove_segments_below(super::SegmentKind::Undo, 1)
+            .unwrap();
+        assert!(!dir.join("blocks").join("blk00000.dat").exists());
+        assert!(!dir.join("blocks").join("blk00001.dat").exists());
+        assert!(dir.join("blocks").join("blk00002.dat").exists());
+        assert!(!dir.join("undo").join("rev00000.dat").exists());
+        assert!(dir.join("undo").join("rev00001.dat").exists());
+        assert!(dir.join("undo").join("rev00002.dat").exists());
+        assert_eq!(posix.file_bytes(super::FileId::BlockSegment(0)).unwrap(), 0);
+        assert_eq!(
+            posix.file_bytes(super::FileId::BlockSegment(2)).unwrap(),
+            super::SECTOR_SIZE as u64
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

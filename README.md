@@ -120,7 +120,7 @@ Consensus software earns trust through verification, not promises:
 | **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
 | **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), atomic reorgs |
 | **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates |
-| **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
+| **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, automatic and manual `--prune`, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
 | **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, JSON-RPC with a cookie or `--rpc-auth` users (`POST /`), optional read-only REST (`GET /rest/`) |
 
 ## Reference

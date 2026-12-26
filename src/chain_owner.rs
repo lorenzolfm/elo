@@ -239,6 +239,10 @@ enum ChainCommand {
     Flush {
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    PruneBlockchain {
+        height_or_timestamp: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, crate::chain::PruneBlockchainError>>,
+    },
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
@@ -487,6 +491,7 @@ impl ChainCommand {
                 CommandAccess::CommittedTip
             }
             ChainCommand::Flush { .. }
+            | ChainCommand::PruneBlockchain { .. }
             | ChainCommand::RestartIfBelow { .. }
             | ChainCommand::DropUnconnectedHeaders { .. }
             | ChainCommand::CheckBlockOnTip { .. }
@@ -715,6 +720,30 @@ impl ChainOwner {
         script_pool: crate::script_pool::ScriptPool,
         on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
+        ChainOwner::open_with_prune_and_progress(
+            network,
+            dir,
+            clock,
+            nursery_bytes_budget,
+            mempool_bytes,
+            crate::storage::PruneMode::Disabled,
+            script_pool,
+            on_event,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_prune_and_progress<E: Send + 'static>(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        mempool_bytes: std::num::NonZeroUsize,
+        prune_mode: crate::storage::PruneMode,
+        script_pool: crate::script_pool::ScriptPool,
+        on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
+    ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
@@ -740,6 +769,7 @@ impl ChainOwner {
                 );
                 match opened {
                     Ok((mut inner, outcome)) => {
+                        inner.set_prune_mode(prune_mode);
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
@@ -933,6 +963,17 @@ impl ChainHandle {
 
     pub async fn flush(&self) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
         self.call(|reply| ChainCommand::Flush { reply }).await
+    }
+
+    pub(crate) async fn prune_blockchain(
+        &self,
+        height_or_timestamp: u64,
+    ) -> Result<Result<u64, crate::chain::PruneBlockchainError>, ChainCallError> {
+        self.call(|reply| ChainCommand::PruneBlockchain {
+            height_or_timestamp,
+            reply,
+        })
+        .await
     }
 
     pub async fn filter_height(&self) -> Result<Option<usize>, ChainCallError> {
@@ -2281,6 +2322,12 @@ impl Owner {
                 inner.request_checkpoint();
                 self.park(ParkedReply::Flush(reply));
             }
+            ChainCommand::PruneBlockchain {
+                height_or_timestamp,
+                reply,
+            } => {
+                let _ = reply.send(inner.prune_blockchain(height_or_timestamp));
+            }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();
                 inner.publish_snapshot();
@@ -2336,6 +2383,7 @@ impl Owner {
                 let _ = reply.send(inner.tx_index_read_epoch());
             }
             ChainCommand::OpenIndexes { config, reply } => {
+                inner.set_index_config(config);
                 let result = inner
                     .with_store(|store| crate::index::open_consumers_with_heights(store, config))
                     .map(|(consumers, heights)| crate::index::OpenedIndexes { consumers, heights })
@@ -2353,6 +2401,7 @@ impl Owner {
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
+                let _ = inner.maybe_auto_prune();
                 inner.publish_snapshot();
                 let _ = reply.send(());
             }
