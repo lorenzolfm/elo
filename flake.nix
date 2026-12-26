@@ -834,9 +834,11 @@
           text = builtins.readFile ./fuzz/entrypoint.sh;
         };
 
+        batchImage = import ./ci/batch.nix {inherit pkgs revision revisionOfChecks;};
+
         inherit
           (import ./ci/fuzz.nix {
-            inherit craneLib fuzzEntrypoint fuzzSession garimpoJobRun pkgs revision revisionOfChecks;
+            inherit batchImage craneLib fuzzEntrypoint fuzzSession garimpoJobRun pkgs;
             src = sources.elo-fuzz;
           })
           elo-fuzz
@@ -844,7 +846,7 @@
           ;
 
         elo-mutants-image = import ./ci/mutants.nix {
-          inherit bitcoinCli bitcoind craneLib garimpoJobRun pkgs revision revisionOfChecks;
+          inherit batchImage bitcoinCli bitcoind craneLib garimpoJobRun pkgs;
           src = sources.elo-mutants;
         };
 
@@ -882,10 +884,10 @@
             elo-image = imageOf revisionOfChecks;
           };
 
-        nightlyImages = [elo-fuzz-image elo-mutants-image];
+        batchImages = [elo-fuzz-image elo-mutants-image];
 
         checks =
-          builtins.deepSeq (map (image: image.check.drvPath) nightlyImages)
+          builtins.deepSeq (map (image: [image.check.drvPath] ++ pkgs.lib.optional (system == "x86_64-linux") image.publish.drvPath) batchImages)
           (prGates // platformChecks);
       in {
         _module.args.pkgs = import nixpkgs {

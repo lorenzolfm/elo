@@ -1,11 +1,10 @@
 {
+  batchImage,
   craneLib,
   fuzzEntrypoint,
   fuzzSession,
   garimpoJobRun,
   pkgs,
-  revision,
-  revisionOfChecks,
   src,
 }: let
   fuzzVendorDir = craneLib.vendorMultipleCargoDeps {
@@ -38,9 +37,9 @@
       RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
       RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml \
         --locked -- --deny warnings
-      first_target="$(cargo fuzz list | head --lines=1)"
-      test -n "$first_target"
-      cargo fuzz build --sanitizer none "$first_target"
+      targets="$(cargo fuzz list)"
+      test -n "$targets"
+      cargo fuzz build --sanitizer none "''${targets%%$'\n'*}"
     '';
     preInstall = ''
       rm target/.rustc_info.json fuzz/target/.rustc_info.json
@@ -197,5 +196,5 @@
     };
 in {
   inherit elo-fuzz;
-  elo-fuzz-image = imageOf revision // {check = imageOf revisionOfChecks;};
+  elo-fuzz-image = batchImage imageOf;
 }

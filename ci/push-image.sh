@@ -1,8 +1,12 @@
 set -euo pipefail
 shopt -s inherit_errexit
-: "${GHCR_TOKEN:?}" "${GITHUB_ACTOR:?}" "${GITHUB_OUTPUT:?}" "${GITHUB_SHA:?}"
-image="$1"
-repository="$2"
+: "${BATCH_IMAGE:?}" "${BATCH_IMAGE_NAME:?}" "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}"
+
+repository="ghcr.io/lorenzolfm/$BATCH_IMAGE_NAME"
+sha="$(git rev-parse HEAD)"
+work="$(mktemp --directory)"
+trap 'rm --recursive --force -- "$work"' EXIT
+export REGISTRY_AUTH_FILE="$work/auth.json" GIT_TERMINAL_PROMPT=0
 
 retry() {
   local delay status
@@ -18,8 +22,34 @@ retry() {
   "$@"
 }
 
+keep_build() {
+  local roots=/nix/var/nix/gcroots/deploy
+  if [ -d "$roots" ] && [ -w "$roots" ]; then
+    ln -sfnT "$BATCH_IMAGE" "$roots/$BATCH_IMAGE_NAME"
+  fi
+}
+
+registry() {
+  skopeo --tmpdir "$work" --command-timeout 20m "$@"
+}
+
 login() {
-  docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GHCR_TOKEN"
+  registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+}
+
+copy() {
+  registry copy --retry-times 3 --quiet --insecure-policy "$@"
+}
+
+built_from() {
+  local commit
+  commit="$(registry inspect --retry-times 3 --config "$1" \
+    | jq --raw-output '.config.Labels["org.opencontainers.image.revision"]')"
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "$1 does not say which commit it was built from: $commit" >&2
+    return 1
+  fi
+  echo "$commit"
 }
 
 is_ancestor() {
@@ -31,40 +61,33 @@ is_ancestor() {
   return "$status"
 }
 
-built_from() {
-  retry skopeo inspect --config "docker://$1" \
-    | jq --raw-output '.config.Labels["org.opencontainers.image.revision"]'
-}
+built="$(built_from "docker-archive:$BATCH_IMAGE")"
+if [[ $built != "$sha" ]]; then
+  echo "$BATCH_IMAGE_NAME was built from $built, not from $sha" >&2
+  exit 1
+fi
+retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+if ! is_ancestor "$sha" FETCH_HEAD; then
+  echo "$sha is not on main" >&2
+  exit 1
+fi
+keep_build
 
-if [[ ! $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]; then
-  echo "GITHUB_SHA is not a commit: $GITHUB_SHA" >&2
-  exit 1
-fi
 retry login
-retry git fetch --quiet --no-tags origin refs/heads/main
-if ! is_ancestor "$GITHUB_SHA" FETCH_HEAD; then
-  echo "$GITHUB_SHA is not on main" >&2
-  exit 1
-fi
-published="$(built_from "$repository:main")"
-if [[ ! $published =~ ^[0-9a-f]{40}$ ]]; then
-  echo "$repository:main does not say which commit it was built from: $published" >&2
-  exit 1
-fi
-tags=("sha-$GITHUB_SHA")
-if is_ancestor "$published" "$GITHUB_SHA"; then
-  tags+=("main")
-else
-  echo "$repository:main keeps $published, which is newer than $GITHUB_SHA"
-fi
-for tag in "${tags[@]}"; do
-  docker tag "$image" "$repository:$tag"
-  retry docker push "$repository:$tag"
-done
-digest="$(retry docker buildx imagetools inspect "$repository:sha-$GITHUB_SHA" \
-  --format '{{.Manifest.Digest}}')"
+unset GHCR_USERNAME GHCR_TOKEN
+
+copy --digestfile "$work/digest" "docker-archive:$BATCH_IMAGE" "docker://$repository:sha-$sha"
+digest="$(< "$work/digest")"
 if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
-  echo "$repository:sha-$GITHUB_SHA gave no digest: $digest" >&2
+  echo "the push of $repository:sha-$sha gave no digest: $digest" >&2
   exit 1
 fi
-echo "digest=$digest" >> "$GITHUB_OUTPUT"
+echo "pushed $repository:sha-$sha@$digest"
+
+published="$(built_from "docker://$repository:main")"
+if is_ancestor "$published" "$sha"; then
+  copy --preserve-digests "docker://$repository@$digest" "docker://$repository:main"
+  echo "$repository:main moved from $published to $sha"
+else
+  echo "$repository:main keeps $published, which is newer than $sha"
+fi
