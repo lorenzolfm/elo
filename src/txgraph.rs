@@ -1092,6 +1092,7 @@ impl TxGraph {
             main: &self.main,
             chunk: rest.next(),
             rest,
+            #[cfg(any(test, fuzzing))]
             skipped: std::collections::BTreeSet::new(),
         })
     }
@@ -1118,6 +1119,7 @@ pub(crate) struct BlockBuilder<'a> {
     main: &'a Graph,
     chunk: Option<&'a Chunk>,
     rest: std::collections::btree_set::Iter<'a, Chunk>,
+    #[cfg(any(test, fuzzing))]
     skipped: std::collections::BTreeSet<ClusterId>,
 }
 
@@ -1129,8 +1131,15 @@ impl BlockBuilder<'_> {
     }
 
     pub(crate) fn include(&mut self) {
-        let skipped = &self.skipped;
-        self.chunk = self.rest.find(|chunk| !skipped.contains(&chunk.cluster));
+        #[cfg(any(test, fuzzing))]
+        {
+            let skipped = &self.skipped;
+            self.chunk = self.rest.find(|chunk| !skipped.contains(&chunk.cluster));
+        }
+        #[cfg(not(any(test, fuzzing)))]
+        {
+            self.chunk = self.rest.next();
+        }
     }
 
     #[cfg(any(test, fuzzing))]
