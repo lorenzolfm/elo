@@ -239,6 +239,8 @@ pub enum PeerError {
     BlockMutation(crate::block::MutationError),
     BlockInvalid(crate::block::BlockError),
     BlockConnect(crate::utxo::ConnectError),
+    CmpctBlock(crate::protocol::CmpctBlockError),
+    BlockTxn(crate::protocol::BlockTxnError),
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
     ChainSyncTimeout,
@@ -294,6 +296,8 @@ impl std::fmt::Display for PeerError {
             PeerError::BlockMutation(error) => write!(f, "mutated block: {error}"),
             PeerError::BlockInvalid(error) => write!(f, "invalid block: {error}"),
             PeerError::BlockConnect(error) => write!(f, "unconnectable block: {error}"),
+            PeerError::CmpctBlock(error) => write!(f, "{error}"),
+            PeerError::BlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
@@ -458,6 +462,7 @@ pub(crate) enum PeerOutbound {
     GetAddr,
     GetHeaders(crate::protocol::GetHeaders),
     GetData(crate::protocol::GetData),
+    GetBlockTxn(crate::protocol::GetBlockTxn),
     Relay(crate::tx_relay::Outbound),
 }
 
@@ -549,9 +554,22 @@ struct PeerActivity {
     ping: PingState,
     unconnected_headers: u8,
     unsolicited_blocks: Option<(std::time::Instant, u8)>,
+    compact_block_v2: bool,
 }
 
 impl PeerActivity {
+    fn supports_compact_block_v2(&self) -> bool {
+        self.compact_block_v2
+    }
+
+    fn receive_sendcmpct(&mut self, payload: &[u8]) {
+        if let Ok(send_cmpct) = crate::protocol::SendCmpct::from_bytes(payload)
+            && send_cmpct.version == crate::protocol::COMPACT_BLOCK_VERSION_2
+        {
+            self.compact_block_v2 = true;
+        }
+    }
+
     fn check_headers(
         &mut self,
         chain: &impl crate::chain::ChainAccess,
@@ -618,6 +636,9 @@ impl PeerActivity {
                     Ok(LocalReceive::NoReply(()))
                 }
             }
+        } else if msg_type == crate::protocol::SENDCMPCT {
+            self.receive_sendcmpct(message.payload());
+            Ok(LocalReceive::NoReply(()))
         } else if msg_type == crate::protocol::WTXIDRELAY {
             Err(PeerError::LateWtxidRelay)
         } else if msg_type == crate::protocol::SENDADDRV2 {
@@ -2065,11 +2086,19 @@ impl SyncedState {
         self.send_headers.is_sent()
     }
 
+    pub(crate) fn supports_compact_block_v2(&self) -> bool {
+        self.activity.supports_compact_block_v2()
+    }
+
     pub(crate) fn record_block_request(
         &mut self,
         request: &crate::protocol::GetData,
     ) -> Result<(), PeerError> {
         self.send_headers.record_request(request)
+    }
+
+    pub(crate) fn take_block_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.take_reply(hash)
     }
 
     pub(crate) fn receive_block_header<'m>(
@@ -2085,6 +2114,18 @@ impl SyncedState {
             return Ok(None);
         }
         Ok(Some((header, input)))
+    }
+
+    pub(crate) fn receive_compact_block_header(
+        &mut self,
+        header: crate::block::BlockHeader,
+        now: std::time::Instant,
+    ) -> Result<bool, PeerError> {
+        if !self.send_headers.take_reply(header.hash()) {
+            self.activity.unsolicited_block(now)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(crate) fn ping_time(&self) -> Option<std::time::Duration> {
@@ -2450,8 +2491,9 @@ impl SyncedState {
             }
             PostSyncTick::Synced(tip) => {
                 assert!(tip.work() >= self.work_min);
+                let allow_compact = self.activity.supports_compact_block_v2();
                 let (get_data, blocks_wake, block_stall) = match &mut blocks {
-                    Some((chain, blocks)) => blocks.tick_request(now, *chain)?,
+                    Some((chain, blocks)) => blocks.tick_request(now, *chain, allow_compact)?,
                     None => (None, None, None),
                 };
                 let (send_headers, action) = self.send_headers.request(get_data)?;
@@ -2716,6 +2758,7 @@ impl Blocks {
         &mut self,
         now: std::time::Instant,
         chain: &impl crate::chain::ChainAccess,
+        allow_compact: bool,
     ) -> Result<BlockRequestTick, PeerError> {
         let (mut wake, stall) = self.tick_waiting(now, chain)?;
         let connected = chain.connected_height();
@@ -2734,13 +2777,20 @@ impl Blocks {
             return Ok((None, wake, stall));
         };
         let rest_positions: Vec<_> = positions.collect();
-        let get_data = crate::protocol::GetData::witness_blocks(
-            first.hash(),
-            rest_positions
-                .iter()
-                .map(crate::chain::BlockPosition::hash)
-                .collect(),
-        );
+        let is_tip_single = rest_positions.is_empty()
+            && first.height().get() == chain.tip().height()
+            && chain.tip().work() >= crate::pow::chain_work_min(chain.network());
+        let get_data = if allow_compact && is_tip_single {
+            crate::protocol::GetData::compact_block(first.hash())
+        } else {
+            crate::protocol::GetData::witness_blocks(
+                first.hash(),
+                rest_positions
+                    .iter()
+                    .map(crate::chain::BlockPosition::hash)
+                    .collect(),
+            )
+        };
         match &mut self.window {
             None => {
                 self.window = Some(BlockWindow::new(first, rest_positions, now));
@@ -6247,7 +6297,7 @@ mod tests {
             &mut self,
             now: std::time::Instant,
         ) -> Result<super::BlockRequestTick, super::PeerError> {
-            self.blocks.tick_request(now, self.chain)
+            self.blocks.tick_request(now, self.chain, false)
         }
     }
 
@@ -10412,8 +10462,9 @@ mod tests {
         let super::LocalReceive::NoReply(syncing) =
             syncing.receive_local(&sendcmpct, start).unwrap()
         else {
-            panic!("syncing should ignore sendcmpct locally");
+            panic!("syncing should handle sendcmpct locally");
         };
+        assert!(syncing.activity.supports_compact_block_v2());
         let super::LocalReceive::NoReply(syncing) =
             syncing.receive_local(&unsolicited_block, start).unwrap()
         else {

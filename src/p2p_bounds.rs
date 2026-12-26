@@ -47,6 +47,26 @@ pub(crate) const ORPHAN_RESERVED_WEIGHT_PER_PEER: usize = 404_000;
 
 pub(crate) const ORPHAN_LATENCY_SCORE_MAX: usize = 3_000;
 
+pub(crate) const COMPACT_BLOCK_SHORT_ID_BYTES: usize = 6;
+
+pub(crate) const COMPACT_BLOCK_SHORT_IDS_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+
+pub(crate) const COMPACT_BLOCK_PREFILLED_TXS_MAX: usize =
+    crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+
+pub(crate) const COMPACT_BLOCK_TXN_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+
+pub(crate) const COMPACT_BLOCK_IN_FLIGHT_MAX: usize = BLOCKS_IN_FLIGHT_MAX;
+
+pub(crate) const COMPACT_BLOCK_PARTIAL_BYTES_MAX: usize = 16 * 1024 * 1024;
+
+pub(crate) const COMPACT_BLOCK_RECENT_TXS_MAX: usize = 100;
+
+pub(crate) const COMPACT_BLOCK_RECENT_TXS_BYTES_MAX: usize = 4 * 1024 * 1024;
+
+pub(crate) const COMPACT_BLOCK_TXN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
 
 pub(crate) const PEERS_COUNT_MAX: usize = 135;
@@ -129,6 +149,33 @@ const _: () = assert!(
     ORPHAN_RESERVED_WEIGHT_PER_PEER
         .checked_mul(PEERS_COUNT_MAX)
         .is_some()
+);
+
+const _: () = assert!(COMPACT_BLOCK_SHORT_ID_BYTES == 6);
+const _: () = assert!(COMPACT_BLOCK_SHORT_IDS_MAX >= 1);
+const _: () = assert!(
+    crate::block::BLOCK_HEADER_SIZE
+        + size_of::<u64>()
+        + 3
+        + COMPACT_BLOCK_SHORT_IDS_MAX * COMPACT_BLOCK_SHORT_ID_BYTES
+        <= PAYLOAD_LENGTH_MAX as usize
+);
+const _: () = assert!(COMPACT_BLOCK_PREFILLED_TXS_MAX >= 1);
+const _: () = assert!(COMPACT_BLOCK_PREFILLED_TXS_MAX == COMPACT_BLOCK_SHORT_IDS_MAX);
+const _: () = assert!(COMPACT_BLOCK_TXN_MAX >= 1);
+const _: () = assert!(COMPACT_BLOCK_TXN_MAX == COMPACT_BLOCK_SHORT_IDS_MAX);
+const _: () = assert!(COMPACT_BLOCK_IN_FLIGHT_MAX >= 1);
+const _: () = assert!(COMPACT_BLOCK_IN_FLIGHT_MAX <= BLOCKS_IN_FLIGHT_MAX);
+const _: () = assert!(COMPACT_BLOCK_PARTIAL_BYTES_MAX == 16 * 1024 * 1024);
+const _: () = assert!(COMPACT_BLOCK_PARTIAL_BYTES_MAX >= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(COMPACT_BLOCK_PARTIAL_BYTES_MAX <= OUT_OF_ORDER_BUFFER_BYTES_MAX);
+const _: () = assert!(COMPACT_BLOCK_RECENT_TXS_MAX == 100);
+const _: () = assert!(COMPACT_BLOCK_RECENT_TXS_BYTES_MAX == 4 * 1024 * 1024);
+const _: () = assert!(COMPACT_BLOCK_RECENT_TXS_BYTES_MAX >= crate::policy::STANDARD_TX_WEIGHT_MAX);
+const _: () = assert!(COMPACT_BLOCK_RECENT_TXS_BYTES_MAX <= COMPACT_BLOCK_PARTIAL_BYTES_MAX);
+const _: () = assert!(COMPACT_BLOCK_TXN_TIMEOUT.as_secs() == 10);
+const _: () = assert!(
+    COMPACT_BLOCK_TXN_TIMEOUT.as_secs() < crate::net_processing::BLOCK_STALL_WARN.as_secs()
 );
 
 const _: () = assert!(HEADERS_COUNT_MAX == 2_000);
@@ -249,6 +296,9 @@ pub(crate) enum MessageBoundViolation {
     Addresses { count: usize },
     Inventory { count: usize },
     Headers { count: usize },
+    CompactBlockShortIds { count: usize },
+    CompactBlockPrefilled { count: usize },
+    CompactBlockTxn { count: usize },
 }
 
 impl std::fmt::Display for MessageBoundViolation {
@@ -270,6 +320,24 @@ impl std::fmt::Display for MessageBoundViolation {
                 write!(
                     f,
                     "{count} headers in one message exceeds {HEADERS_COUNT_MAX}"
+                )
+            }
+            MessageBoundViolation::CompactBlockShortIds { count } => {
+                write!(
+                    f,
+                    "{count} compact block short ids exceeds {COMPACT_BLOCK_SHORT_IDS_MAX}"
+                )
+            }
+            MessageBoundViolation::CompactBlockPrefilled { count } => {
+                write!(
+                    f,
+                    "{count} compact block prefilled transactions exceeds {COMPACT_BLOCK_PREFILLED_TXS_MAX}"
+                )
+            }
+            MessageBoundViolation::CompactBlockTxn { count } => {
+                write!(
+                    f,
+                    "{count} compact block transactions exceeds {COMPACT_BLOCK_TXN_MAX}"
                 )
             }
         }
@@ -299,6 +367,36 @@ pub(crate) const fn check_headers_count(count: usize) -> Result<(), MessageBound
         Ok(())
     } else {
         Err(MessageBoundViolation::Headers { count })
+    }
+}
+
+pub(crate) const fn check_compact_short_ids_count(
+    count: usize,
+) -> Result<(), MessageBoundViolation> {
+    if count <= COMPACT_BLOCK_SHORT_IDS_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CompactBlockShortIds { count })
+    }
+}
+
+pub(crate) const fn check_compact_prefilled_count(
+    count: usize,
+) -> Result<(), MessageBoundViolation> {
+    if count <= COMPACT_BLOCK_PREFILLED_TXS_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CompactBlockPrefilled { count })
+    }
+}
+
+pub(crate) const fn check_compact_block_txn_count(
+    count: usize,
+) -> Result<(), MessageBoundViolation> {
+    if count <= COMPACT_BLOCK_TXN_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CompactBlockTxn { count })
     }
 }
 

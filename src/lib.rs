@@ -19,6 +19,7 @@ mod chain_owner;
 pub mod chainparams;
 mod cluster_linearize;
 mod coin_compression;
+mod compact_block;
 pub mod config;
 pub mod electrum;
 mod fee_estimator;
@@ -96,6 +97,7 @@ pub mod fuzz {
     pub use crate::block::fuzz::block;
     pub use crate::blockfilter::fuzz::blockfilter;
     pub use crate::cluster_linearize::fuzz::cluster_linearize;
+    pub use crate::compact_block::fuzz::compact_block;
     pub use crate::config::fuzz::config_toml;
     pub use crate::electrum::fuzz::electrum;
     pub use crate::fee_persist::fuzz::fee_persist;

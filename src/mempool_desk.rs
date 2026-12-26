@@ -142,6 +142,11 @@ pub(crate) enum MempoolCommand {
     FeeEstimatorSnapshot {
         reply: Reply<crate::fee_estimator::SavedFeeEstimator>,
     },
+    MatchCompactShortIds {
+        keys: (u64, u64),
+        short_ids: Vec<crate::protocol::ShortTxId>,
+        reply: Reply<Vec<crate::compact_block::MempoolMatch>>,
+    },
 }
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
@@ -423,8 +428,52 @@ impl MempoolDesk {
             MempoolCommand::FeeEstimatorSnapshot { reply } => {
                 let _ = reply.send(self.mempool.fee_estimator_snapshot());
             }
+            MempoolCommand::MatchCompactShortIds {
+                keys,
+                short_ids,
+                reply,
+            } => {
+                let _ = reply.send(self.match_compact_short_ids(keys, &short_ids));
+            }
         }
         assert!(!self.mempool.has_pending_sequence_events());
+    }
+
+    fn match_compact_short_ids(
+        &self,
+        keys: (u64, u64),
+        short_ids: &[crate::protocol::ShortTxId],
+    ) -> Vec<crate::compact_block::MempoolMatch> {
+        assert!(short_ids.len() <= crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX);
+        if short_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut wanted: std::collections::HashMap<crate::protocol::ShortTxId, u8> =
+            std::collections::HashMap::with_capacity(short_ids.len());
+        for &short_id in short_ids {
+            wanted.entry(short_id).or_insert(0);
+        }
+        let mut matches = Vec::new();
+        for entry in self.mempool.entries() {
+            let wtxid = entry.transaction.wtxid();
+            let short_id = crate::compact_block::short_tx_id(keys, wtxid);
+            let Some(seen_count) = wanted.get_mut(&short_id) else {
+                continue;
+            };
+            if *seen_count >= 2 {
+                continue;
+            }
+            *seen_count += 1;
+            matches.push(crate::compact_block::MempoolMatch {
+                short_id,
+                wtxid,
+                raw: entry
+                    .transaction
+                    .encoded(crate::protocol::TxEncoding::Witness),
+            });
+        }
+        assert!(matches.len() <= wanted.len() * 2);
+        matches
     }
 
     fn unspent(

@@ -235,4 +235,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "compact_block"
+path = "fuzz_targets/compact_block.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

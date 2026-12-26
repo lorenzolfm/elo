@@ -578,7 +578,8 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::Snapshot { .. }
                 | crate::mempool_desk::MempoolCommand::ScriptHash { .. }
                 | crate::mempool_desk::MempoolCommand::FeeHistogram { .. }
-                | crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { .. } => {
+                | crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { .. }
+                | crate::mempool_desk::MempoolCommand::MatchCompactShortIds { .. } => {
                     CommandAccess::Anytime
                 }
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
@@ -2049,6 +2050,23 @@ impl ChainHandle {
         )
         .await
     }
+
+    pub(crate) async fn match_compact_short_ids(
+        &self,
+        keys: (u64, u64),
+        short_ids: Vec<crate::protocol::ShortTxId>,
+    ) -> Result<Vec<crate::compact_block::MempoolMatch>, ChainCallError> {
+        assert!(short_ids.len() <= crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX);
+        self.call_mempool(
+            |reply| crate::mempool_desk::MempoolCommand::MatchCompactShortIds {
+                keys,
+                short_ids,
+                reply,
+            },
+        )
+        .await
+    }
+
     pub(crate) fn watch_announcements(
         &self,
     ) -> tokio::sync::broadcast::Receiver<crate::tx_relay::Announcement> {
