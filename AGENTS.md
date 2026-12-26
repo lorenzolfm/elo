@@ -10,6 +10,7 @@ Instructions for contributors and coding agents working in `lorenzolfm/elo`.
 - **No weakened gates**: Keep all CI gates (`elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt`, `elo-garimpo`, `elo-garimpo-run`, `elo-clippy`, `elo-test`, `elo-fuzz`, `elo-image-smoke`, `elo-site`) unchanged in strictness.
 - **One lint check**: `elo-lint` runs `elo-comments`, `elo-ci-lint`, `elo-fmt`, `elo-nix-fmt` and `elo-garimpo` side by side and names each one that fails. Each is also a package, to run it alone. Put a new check that only reads text in `ci/lint.nix`.
 - **Checks read only what they need**: `ci/files.nix` lists the files that each check reads. Add each new file to the checks that read it, or to `readElsewhere`; the checks fail to evaluate until you do. Do not put the commit in a check: only the `deploy` package and the published images carry it.
+- **Dependencies stay in the cache**: garimpo caches a check's output and what it refers to, so `elo-clippy` and `elo-test` link the dependencies they compiled with (`linkDependencies` in `flake.nix`). Without the link, each worker compiles them again.
 
 ## Deploy
 

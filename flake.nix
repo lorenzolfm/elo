@@ -187,6 +187,13 @@
             cargoArtifacts = reproducibleDeps (commonArgs // {CARGO_PROFILE = "dev";});
           };
 
+        linkDependencies = {
+          doInstallCargoArtifacts = false;
+          postInstall = ''
+            ln --symbolic "$cargoArtifacts" "$out/dependencies"
+          '';
+        };
+
         elo = craneLib.buildPackage (commonArgs
           // {
             inherit cargoArtifacts;
@@ -201,15 +208,15 @@
             };
           });
 
-        testsOfDocs = "binary(=readme) + binary(=site)";
+        testsOfDocsFilter = "binary(=readme) + binary(=site)";
 
         testsOfCode = craneLib.cargoNextest (devArgs
+          // linkDependencies
           // {
             src = sources.elo-test;
             BITCOIND = bitcoind;
             BITCOIN_CLI = bitcoinCli;
-            cargoNextestExtraArgs = "--filterset 'not (${testsOfDocs})'";
-            doInstallCargoArtifacts = false;
+            cargoNextestExtraArgs = "--filterset 'not (${testsOfDocsFilter})'";
             preCheck = ''
               minimum=8
               threads="$(nproc)"
@@ -222,7 +229,7 @@
               echo "elo-test: NIX_BUILD_CORES=''${NIX_BUILD_CORES:-} nproc=$(nproc) test threads=$NEXTEST_TEST_THREADS"
             '';
             postCheck = ''
-              cargo nextest archive --cargo-profile "$CARGO_PROFILE" --filterset '${testsOfDocs}' \
+              cargo nextest archive --cargo-profile "$CARGO_PROFILE" --filterset '${testsOfDocsFilter}' \
                 --archive-file "$out/tests-of-docs.tar.zst"
             '';
           });
@@ -239,11 +246,11 @@
           inherit elo-lint;
 
           elo-clippy = craneLib.cargoClippy (commonArgs
+            // linkDependencies
             // {
               src = sources.elo-clippy;
               inherit cargoArtifacts;
               cargoClippyExtraArgs = "--all-targets -- --deny warnings";
-              doInstallCargoArtifacts = false;
             });
 
           elo-test =
