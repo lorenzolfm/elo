@@ -1504,25 +1504,23 @@ fn scan_data_block_for_prefix(
     prefix: [u8; TXID_PREFIX_BYTES],
     out: &mut Vec<TxNum>,
 ) -> Result<(), TxidError> {
+    assert!(!entries.is_empty());
+    assert!(entries.len() <= TXID_DATA_KEYS_MAX);
     let low = TxidKey::prefix_min(prefix);
-    let high = TxidKey::prefix_max(prefix);
-    let low_bytes = low.as_bytes();
-    let high_bytes = high.as_bytes();
-    let start = entries.partition_point(|raw| raw < low_bytes);
-    assert!(start == 0 || start == entries.len() || entries[start - 1] < entries[start]);
-    let mut prev: Option<&[u8; TXID_KEY_BYTES]> = None;
-    for raw in &entries[start..] {
+    let start = entries.partition_point(|raw| raw < low.as_bytes());
+    let (below, rest) = entries.split_at(start);
+    let mut prev = below.last();
+    for raw in rest {
         if let Some(previous) = prev
             && previous >= raw
         {
             return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
         }
         prev = Some(raw);
-        if raw > high_bytes {
+        let key = TxidKey::from_bytes(*raw);
+        if key.prefix() != prefix {
             break;
         }
-        let key = TxidKey::from_bytes(*raw);
-        assert_eq!(key.prefix(), prefix);
         if out.len() >= TXID_PREFIX_CANDIDATES_MAX {
             return Err(TxidError::Corrupt(TxidCorruptReason::TooManyCandidates));
         }
@@ -2053,8 +2051,21 @@ impl TxidLsm {
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) fn fuzz_codecs(data: &[u8]) {
-    if let Ok(keys) = decode_data_block(data) {
-        assert_eq!(encode_data_block(&keys), data);
+    if let Ok(entries) = parse_data_block_entries(data) {
+        let prefix = TxidKey::from_bytes(entries[entries.len() / 2]).prefix();
+        let mut scanned = Vec::new();
+        let scan = scan_data_block_for_prefix(entries, prefix, &mut scanned);
+        if let Ok(keys) = decode_data_block(data) {
+            assert_eq!(encode_data_block(&keys), data);
+            let mut expected: Vec<TxNum> = keys
+                .iter()
+                .filter(|key| key.prefix() == prefix)
+                .map(TxidKey::tx_num)
+                .collect();
+            assert_eq!(scan.is_ok(), expected.len() <= TXID_PREFIX_CANDIDATES_MAX);
+            expected.truncate(TXID_PREFIX_CANDIDATES_MAX);
+            assert_eq!(scanned, expected);
+        }
     }
     if let Ok(index) = decode_index_block(data) {
         assert_eq!(encode_index_block(&index), data);
@@ -4640,9 +4651,6 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        scan_data_block_for_prefix(&[], 10u64.to_be_bytes(), &mut out).unwrap();
-        assert!(out.is_empty());
-
         for missing in [9u64, 15, 25, 31] {
             out.clear();
             scan_data_block_for_prefix(parsed, missing.to_be_bytes(), &mut out).unwrap();
