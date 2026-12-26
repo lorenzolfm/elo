@@ -80,6 +80,9 @@ pub(crate) enum Command {
     ClearBans {
         reply: Reply<()>,
     },
+    OrphanTxs {
+        reply: Reply<Vec<crate::tx_relay::OrphanInfo>>,
+    },
 }
 
 #[derive(Clone, Debug)]

@@ -2352,6 +2352,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.apply_peer_change(&[], on_log).await?;
                 reply.send(());
             }
+            Command::OrphanTxs { reply } => {
+                let orphans = self
+                    .relay
+                    .orphan_infos(now_secs, tokio::time::Instant::now().into_std());
+                reply.send(orphans);
+            }
         }
         Ok(())
     }

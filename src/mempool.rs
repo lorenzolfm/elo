@@ -1373,6 +1373,10 @@ impl ChangeSet<'_> {
         self.pool.graph.is_oversized(crate::txgraph::Level::Top)
     }
 
+    pub(crate) fn removed_txids(&self) -> Vec<Hash> {
+        self.pool.txids(self.removed.iter().copied())
+    }
+
     pub(crate) fn commit(mut self, now: u64) -> Result<(), Error> {
         if self.is_oversized() {
             return Err(Error::Oversized);

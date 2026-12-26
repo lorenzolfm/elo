@@ -159,6 +159,7 @@ enum RpcMethod {
     GetMempoolEntry,
     GetMempoolFeerateDiagram,
     GetMempoolInfo,
+    GetOrphanTxs,
     GetRawMempool,
     GetTxOut,
     GetTxOutSetInfo,
@@ -180,6 +181,7 @@ enum RpcMethod {
     SetBan,
     GetRawTransaction,
     SendRawTransaction,
+    SubmitPackage,
     TestMempoolAccept,
     EstimateSmartFee,
     Wait(WaitMethod),
@@ -422,6 +424,7 @@ impl RpcMethod {
         RpcMethod::GetMempoolEntry,
         RpcMethod::GetMempoolFeerateDiagram,
         RpcMethod::GetMempoolInfo,
+        RpcMethod::GetOrphanTxs,
         RpcMethod::GetRawMempool,
         RpcMethod::GetTxOut,
         RpcMethod::GetTxOutSetInfo,
@@ -446,6 +449,7 @@ impl RpcMethod {
         RpcMethod::SetBan,
         RpcMethod::GetRawTransaction,
         RpcMethod::SendRawTransaction,
+        RpcMethod::SubmitPackage,
         RpcMethod::TestMempoolAccept,
         RpcMethod::EstimateSmartFee,
     ];
@@ -699,11 +703,13 @@ For verbose = true:
             RpcMethod::GetMempoolEntry => mempool::GET_MEMPOOL_ENTRY_HELP,
             RpcMethod::GetMempoolFeerateDiagram => mempool::GET_MEMPOOL_FEERATE_DIAGRAM_HELP,
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
+            RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
             RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
             RpcMethod::GetTxOutSetInfo => utxo::GET_TX_OUT_SET_INFO_HELP,
             RpcMethod::GetTxSpendingPrevout => mempool::GET_TX_SPENDING_PREVOUT_HELP,
             RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
+            RpcMethod::SubmitPackage => mempool::SUBMIT_PACKAGE_HELP,
             RpcMethod::TestMempoolAccept => mempool::TEST_MEMPOOL_ACCEPT_HELP,
             RpcMethod::GetIndexInfo => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -2102,10 +2108,12 @@ impl Server {
                 require_no_params(params)?;
                 self.get_mempool_info().await?
             }
+            RpcMethod::GetOrphanTxs => self.get_orphan_txs(params).await?,
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
             RpcMethod::GetTxSpendingPrevout => self.get_tx_spending_prevout(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
+            RpcMethod::SubmitPackage => self.submit_package(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
             RpcMethod::GenerateBlock => self.generate_block(params).await?,

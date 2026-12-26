@@ -52,6 +52,13 @@ pub(crate) enum MempoolCommand {
         clock: u64,
         reply: Reply<Result<crate::mempool_accept::Sent, crate::mempool_accept::SendError>>,
     },
+    SubmitPackage {
+        transactions: Vec<crate::transaction::Transaction>,
+        sat_per_kvb_max: u64,
+        mark_unbroadcast: bool,
+        clock: u64,
+        reply: Reply<Result<crate::mempool_accept::PackageResult, crate::mempool_accept::Fault>>,
+    },
     Test {
         transactions: Vec<crate::transaction::Transaction>,
         clock: u64,
@@ -234,6 +241,26 @@ impl MempoolDesk {
                             .get(txid)
                             .expect("accepted transaction is in mempool");
                         chain.publish_zmq_transaction(&entry.transaction);
+                    }
+                }
+                let _ = reply.send(result);
+            }
+            MempoolCommand::SubmitPackage {
+                transactions,
+                sat_per_kvb_max,
+                mark_unbroadcast,
+                clock,
+                reply,
+            } => {
+                let result =
+                    self.mempool
+                        .accept_package(chain, transactions, sat_per_kvb_max, clock);
+                if let Ok(package) = &result {
+                    for &txid in &package.accepted_txids {
+                        if mark_unbroadcast {
+                            self.mempool.mark_unbroadcast(txid);
+                        }
+                        self.announce(txid);
                     }
                 }
                 let _ = reply.send(result);
