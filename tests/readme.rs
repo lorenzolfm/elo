@@ -272,7 +272,7 @@ fn check_readme_parity(
         return Err("README.md has no markdown links".to_owned());
     }
 
-    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest_dir = manifest_dir();
     let mut linked_reference = false;
     let mut linked_reference_anchors = std::collections::BTreeSet::new();
     for target in &readme_links {

@@ -1,5 +1,15 @@
+fn path_from_environment(name: &str) -> std::path::PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("run this test with cargo or nextest, which set {name}"))
+        .into()
+}
+
+pub(super) fn manifest_dir() -> std::path::PathBuf {
+    path_from_environment("CARGO_MANIFEST_DIR")
+}
+
 pub(super) fn manifest_file(relative: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+    let path = manifest_dir().join(relative);
     std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
@@ -106,7 +116,7 @@ pub(super) fn extract_main_parse_flags(main_rs: &str) -> std::collections::BTree
 }
 
 pub(super) fn run_help() -> String {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+    let output = std::process::Command::new(path_from_environment("CARGO_BIN_EXE_elo"))
         .arg("--help")
         .output()
         .expect("run elo --help");
