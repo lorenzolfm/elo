@@ -169,22 +169,26 @@ impl MessageType {
 pub struct ServiceFlags(u64);
 
 impl ServiceFlags {
-    pub(crate) const NONE: Self = Self(0);
-    pub(crate) const NETWORK: Self = Self(1);
-    pub(crate) const WITNESS: Self = Self(1 << 3);
-    pub(crate) const NETWORK_WITNESS: Self = Self(0b1001);
-    pub(crate) const P2P_V2: Self = Self(1 << 11);
+    pub const NONE: Self = Self(0);
+    pub const NETWORK: Self = Self(1);
+    pub const WITNESS: Self = Self(1 << 3);
+    pub const NETWORK_WITNESS: Self = Self(0b1001);
+    pub const P2P_V2: Self = Self(1 << 11);
     #[cfg(test)]
     pub(crate) const UTREEXO: Self = Self(1 << 12);
     #[cfg(test)]
     pub(crate) const UTREEXO_ARCHIVE: Self = Self(1 << 13);
     pub(crate) const ALL_BITS: Self = Self(u64::MAX);
 
-    pub(crate) const fn bits(self) -> u64 {
+    pub const fn bits(self) -> u64 {
         self.0
     }
 
-    pub(crate) const fn has(self, required: Self) -> bool {
+    pub const fn with(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn has(self, required: Self) -> bool {
         assert!(required.0 != 0);
         self.0 & required.0 == required.0
     }
@@ -390,13 +394,63 @@ impl Decode for Version {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GetHeaders {
     locator: Vec<bitcoin_hashes::sha256d::Hash>,
+    hash_stop: bitcoin_hashes::sha256d::Hash,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GetHeadersError {
+    Payload(crate::serialize::Error),
+    TooManyLocators(usize),
+}
+
+impl std::fmt::Display for GetHeadersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GetHeadersError::Payload(error) => write!(f, "getheaders payload: {error}"),
+            GetHeadersError::TooManyLocators(count) => write!(
+                f,
+                "{count} locator hashes, more than {LOCATOR_HASHES_COUNT_MAX}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GetHeadersError {}
 
 impl GetHeaders {
     pub(crate) fn new(locator: Vec<bitcoin_hashes::sha256d::Hash>) -> GetHeaders {
         assert!(!locator.is_empty());
         assert!(locator.len() <= LOCATOR_HASHES_COUNT_MAX);
-        GetHeaders { locator }
+        GetHeaders {
+            locator,
+            hash_stop: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+        }
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, GetHeadersError> {
+        let _version = u32::decode(input).map_err(GetHeadersError::Payload)?;
+        let count = crate::serialize::read_compact_size(input).map_err(GetHeadersError::Payload)?;
+        if count > LOCATOR_HASHES_COUNT_MAX {
+            return Err(GetHeadersError::TooManyLocators(count));
+        }
+        let mut locator = Vec::with_capacity(count);
+        for _ in 0..count {
+            locator.push(
+                bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetHeadersError::Payload)?,
+            );
+        }
+        let hash_stop =
+            bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetHeadersError::Payload)?;
+        assert_eq!(locator.len(), count);
+        Ok(Self { locator, hash_stop })
+    }
+
+    pub(crate) fn locator(&self) -> &[bitcoin_hashes::sha256d::Hash] {
+        &self.locator
+    }
+
+    pub(crate) const fn hash_stop(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.hash_stop
     }
 }
 
@@ -407,8 +461,7 @@ impl Encode for GetHeaders {
         for hash in &self.locator {
             hash.encode(out);
         }
-        let hash_stop = [0_u8; 32];
-        hash_stop.encode(out);
+        self.hash_stop.encode(out);
     }
 }
 
@@ -505,6 +558,11 @@ pub enum HeadersError {
 }
 
 impl Headers {
+    pub(crate) fn new(headers: Vec<crate::block::BlockHeader>) -> Self {
+        assert!(headers.len() <= HEADERS_COUNT_MAX);
+        Self(headers)
+    }
+
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, HeadersError> {
         let count = crate::serialize::read_compact_size(input).map_err(HeadersError::Payload)?;
         if crate::p2p_bounds::check_headers_count(count).is_err() {
@@ -523,7 +581,21 @@ impl Headers {
         }
         Ok(Self(headers))
     }
+}
 
+impl Encode for Headers {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.0.len() <= HEADERS_COUNT_MAX);
+        crate::serialize::write_compact_size(out, self.0.len());
+        out.reserve(self.0.len() * (crate::block::BLOCK_HEADER_SIZE + 1));
+        for header in &self.0 {
+            header.encode(out);
+            0_u8.encode(out);
+        }
+    }
+}
+
+impl Headers {
     #[cfg(test)]
     pub(crate) fn batches(headers: Vec<crate::block::BlockHeader>) -> Vec<Self> {
         let batches: Vec<Self> = headers
@@ -753,12 +825,54 @@ pub(crate) struct InvItem {
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
+impl InvItem {
+    pub(crate) const fn is_legacy_block(self) -> bool {
+        self.inv_type == INV_TYPE_BLOCK
+    }
+
+    pub(crate) const fn is_witness_block(self) -> bool {
+        self.inv_type == INV_TYPE_WITNESS_BLOCK
+    }
+
+    pub(crate) const fn is_block(self) -> bool {
+        self.is_legacy_block() || self.is_witness_block()
+    }
+
+    pub(crate) const fn is_tx(self) -> bool {
+        matches!(
+            self.inv_type,
+            INV_TYPE_TX | INV_TYPE_WTX | INV_TYPE_WITNESS_TX
+        )
+    }
+}
+
+pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, InvError> {
+    let count = crate::serialize::read_compact_size(input).map_err(InvError::Payload)?;
+    if crate::p2p_bounds::check_inv_count(count).is_err() {
+        return Err(InvError::TooMany(count));
+    }
+    let mut items = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let inv_type = u32::decode(input).map_err(InvError::Payload)?;
+        let hash = bitcoin_hashes::sha256d::Hash::decode(input).map_err(InvError::Payload)?;
+        items.push(InvItem { inv_type, hash });
+    }
+    assert_eq!(items.len(), count);
+    Ok(items)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
 
 impl NotFound {
+    pub(crate) fn new(items: Vec<InvItem>) -> Self {
+        assert!(!items.is_empty());
+        assert!(items.len() <= INV_COUNT_MAX);
+        Self { items }
+    }
+
     #[cfg(test)]
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
         Self {
@@ -809,7 +923,6 @@ impl NotFound {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl Encode for NotFound {
     fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.items.len() <= INV_COUNT_MAX);

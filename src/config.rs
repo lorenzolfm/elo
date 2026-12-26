@@ -216,6 +216,49 @@ impl<T> Spanned<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct P2pBindAddr {
+    pub ip: std::net::IpAddr,
+    pub port: Option<u16>,
+}
+
+impl P2pBindAddr {
+    pub fn parse(text: &str) -> Option<Self> {
+        if let Ok(socket) = text.parse::<std::net::SocketAddr>() {
+            return Some(Self {
+                ip: socket.ip(),
+                port: Some(socket.port()),
+            });
+        }
+        if let Some(socket) = localhost_address(text) {
+            return Some(Self {
+                ip: socket.ip(),
+                port: Some(socket.port()),
+            });
+        }
+        if text.eq_ignore_ascii_case("localhost") {
+            return Some(Self {
+                ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port: None,
+            });
+        }
+        if let Some(ip) = text.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            return Some(Self {
+                ip: std::net::IpAddr::V6(ip.parse::<std::net::Ipv6Addr>().ok()?),
+                port: None,
+            });
+        }
+        if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+            return Some(Self { ip, port: None });
+        }
+        None
+    }
+
+    pub fn resolve(self, default_port: std::num::NonZeroU16) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(self.ip, self.port.unwrap_or(default_port.get()))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Section {
     pub datadir: Option<Spanned<String>>,
@@ -240,6 +283,10 @@ pub struct Section {
     pub zmqpubhashtx: Option<Spanned<std::net::SocketAddr>>,
     pub zmqpubsequence: Option<Spanned<std::net::SocketAddr>>,
     pub v1: Option<Spanned<bool>>,
+    pub listen: Option<Spanned<bool>>,
+    pub bind: Option<Spanned<P2pBindAddr>>,
+    pub port: Option<Spanned<std::num::NonZeroU16>>,
+    pub maxconnections: Option<Spanned<NonZeroUsize>>,
     pub script_threads: Option<Spanned<crate::script_pool::ScriptThreads>>,
     pub asmap: Option<Spanned<AsmapConfig>>,
     pub proxy: Option<Spanned<ProxySetting>>,
@@ -349,6 +396,9 @@ pub enum ConfigErrorKind {
         key: &'static str,
         value: String,
     },
+    InvalidBind(String),
+    InvalidPort(String),
+    InvalidMaxConnections(String),
     InvalidPrune(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
@@ -471,6 +521,19 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::InvalidBytes { key, value } => write!(
                 f,
                 "invalid value '{value}' for '{key}' (expected positive integer)"
+            ),
+            ConfigErrorKind::InvalidBind(value) => write!(
+                f,
+                "invalid bind address '{}' for 'bind' (expected <ip>[:<port>] or localhost[:<port>])",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::InvalidPort(value) => {
+                write!(f, "invalid port '{value}' for 'port' (expected 1..=65535)")
+            }
+            ConfigErrorKind::InvalidMaxConnections(value) => write!(
+                f,
+                "invalid value '{value}' for 'maxconnections' (expected 1..={})",
+                crate::p2p_bounds::PEERS_COUNT_MAX
             ),
             ConfigErrorKind::InvalidPrune(value) => write!(
                 f,
@@ -963,6 +1026,10 @@ impl Config {
             zmqpubhashtx: specific.zmqpubhashtx.or(self.global.zmqpubhashtx),
             zmqpubsequence: specific.zmqpubsequence.or(self.global.zmqpubsequence),
             v1: specific.v1.or(self.global.v1),
+            listen: specific.listen.or(self.global.listen),
+            bind: specific.bind.or(self.global.bind),
+            port: specific.port.or(self.global.port),
+            maxconnections: specific.maxconnections.or(self.global.maxconnections),
             script_threads: specific.script_threads.or(self.global.script_threads),
             asmap: specific.asmap.clone().or_else(|| self.global.asmap.clone()),
             proxy: specific.proxy.or(self.global.proxy),
@@ -1576,6 +1643,31 @@ fn apply_key(
             let flag = expect_bool("v1", value)?;
             set_once(&mut section.v1, "v1", flag, line)
         }
+        "listen" => {
+            let flag = expect_bool("listen", value)?;
+            set_once(&mut section.listen, "listen", flag, line)
+        }
+        "bind" => {
+            let text = expect_string("bind", value)?;
+            let addr = P2pBindAddr::parse(&text).ok_or(ConfigErrorKind::InvalidBind(text))?;
+            set_once(&mut section.bind, "bind", addr, line)
+        }
+        "port" => {
+            let digits = expect_integer("port", value)?;
+            let port = digits
+                .parse()
+                .map_err(|_| ConfigErrorKind::InvalidPort(digits))?;
+            set_once(&mut section.port, "port", port, line)
+        }
+        "maxconnections" => {
+            let digits = expect_integer("maxconnections", value)?;
+            let count: NonZeroUsize = digits
+                .parse()
+                .ok()
+                .filter(|count: &NonZeroUsize| count.get() <= crate::p2p_bounds::PEERS_COUNT_MAX)
+                .ok_or(ConfigErrorKind::InvalidMaxConnections(digits))?;
+            set_once(&mut section.maxconnections, "maxconnections", count, line)
+        }
         "script-threads" => {
             let digits = expect_integer("script-threads", value)?;
             let threads = digits
@@ -1697,6 +1789,10 @@ pub(crate) mod fuzz {
             zmqpubhashtx,
             zmqpubsequence,
             v1,
+            listen,
+            bind,
+            port,
+            maxconnections,
             script_threads,
             asmap,
             proxy,
@@ -1706,6 +1802,19 @@ pub(crate) mod fuzz {
             signet,
             signet_seed_nodes,
         } = section;
+        if let Some(listen) = listen {
+            assert!(listen.line.get() <= line_count);
+        }
+        if let Some(bind) = bind {
+            assert!(bind.line.get() <= line_count);
+        }
+        if let Some(port) = port {
+            assert!(port.line.get() <= line_count);
+        }
+        if let Some(maxconnections) = maxconnections {
+            assert!(maxconnections.line.get() <= line_count);
+            assert!(maxconnections.value.get() <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        }
         if let Some(datadir) = datadir {
             assert!(datadir.line.get() <= line_count);
             assert_path(&datadir.value);
@@ -2070,6 +2179,10 @@ pub(crate) mod fuzz {
             zmqpubhashtx,
             zmqpubsequence,
             v1,
+            listen,
+            bind,
+            port,
+            maxconnections,
             script_threads,
             asmap,
             proxy,
@@ -2079,6 +2192,30 @@ pub(crate) mod fuzz {
             signet,
             signet_seed_nodes,
         } = section;
+        if let Some(listen) = listen {
+            out.push_str(if listen.value {
+                "listen = true\n"
+            } else {
+                "listen = false\n"
+            });
+        }
+        if let Some(bind) = bind {
+            out.push_str("bind = ");
+            let text = match (bind.value.ip, bind.value.port) {
+                (std::net::IpAddr::V6(ip), Some(port)) => format!("[{ip}]:{port}"),
+                (std::net::IpAddr::V6(ip), None) => format!("[{ip}]"),
+                (std::net::IpAddr::V4(ip), Some(port)) => format!("{ip}:{port}"),
+                (std::net::IpAddr::V4(ip), None) => format!("{ip}"),
+            };
+            push_escaped_string(out, &text);
+            out.push('\n');
+        }
+        if let Some(port) = port {
+            out.push_str(&format!("port = {}\n", port.value));
+        }
+        if let Some(maxconnections) = maxconnections {
+            out.push_str(&format!("maxconnections = {}\n", maxconnections.value));
+        }
         if let Some(datadir) = datadir {
             out.push_str("datadir = ");
             push_escaped_string(out, &datadir.value);

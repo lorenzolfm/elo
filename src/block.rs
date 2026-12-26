@@ -590,6 +590,23 @@ impl Block {
         Some(block)
     }
 
+    pub(crate) fn encode_without_witness(&self, out: &mut Vec<u8>) {
+        self.header.encode(out);
+        match &self.transactions {
+            Some(transactions) => {
+                out.extend_from_slice(
+                    crate::serialize::encode_compact_size(transactions.len()).as_slice(),
+                );
+                for tx in transactions.iter() {
+                    tx.encode_without_witness(out);
+                }
+            }
+            None => {
+                out.extend_from_slice(crate::serialize::encode_compact_size(0).as_slice());
+            }
+        }
+    }
+
     pub(crate) fn scan_summary(raw: &[u8]) -> Option<BlockSummary> {
         let mut input = raw;
         let header = BlockHeader::decode(&mut input).ok()?;

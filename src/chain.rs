@@ -7478,6 +7478,42 @@ impl ChainInner {
         Some(self.header_info_at(self.header_height(hash)?))
     }
 
+    pub(crate) fn headers_for_locator(
+        &self,
+        locator: &[bitcoin_hashes::sha256d::Hash],
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Vec<crate::block::BlockHeader> {
+        let limit = count_max.min(crate::p2p_bounds::HEADERS_COUNT_MAX);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let tip_height = self.tip().height();
+        let start = locator
+            .iter()
+            .find_map(|hash| {
+                self.header_height(*hash)
+                    .filter(|&height| height <= tip_height)
+            })
+            .unwrap_or(0);
+        let first = start + 1;
+        if first > tip_height {
+            return Vec::new();
+        }
+        let stop_enabled = hash_stop != bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        let end = (tip_height + 1).min(first.saturating_add(limit));
+        let mut headers = Vec::with_capacity(end - first);
+        for height in first..end {
+            let header = *self.header_at(height);
+            headers.push(header);
+            if stop_enabled && header.hash() == hash_stop {
+                break;
+            }
+        }
+        assert!(headers.len() <= limit);
+        headers
+    }
+
     pub(crate) fn connected_headers(
         &self,
         first: bitcoin_hashes::sha256d::Hash,
@@ -7584,8 +7620,7 @@ impl ChainInner {
         Ok(BlockReadPlan { info, source })
     }
 
-    #[cfg(test)]
-    fn read_raw_block(
+    pub(crate) fn read_raw_block(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
     ) -> Result<Vec<u8>, ReadStoredBlockError> {

@@ -353,6 +353,7 @@ impl PeerPoolSnapshot {
             crate::peer_manager::PeerRole::BlockRelayOnly => self.slots.block_relay_only,
             crate::peer_manager::PeerRole::Feeler => 0,
             crate::peer_manager::PeerRole::Manual => self.slots.manual,
+            crate::peer_manager::PeerRole::Inbound => self.slots.inbound,
         }
     }
 }
@@ -418,6 +419,7 @@ const fn peer_role_index(role: crate::peer_manager::PeerRole) -> usize {
         crate::peer_manager::PeerRole::BlockRelayOnly => 1,
         crate::peer_manager::PeerRole::Feeler => 2,
         crate::peer_manager::PeerRole::Manual => 3,
+        crate::peer_manager::PeerRole::Inbound => 4,
     }
 }
 
@@ -1370,6 +1372,7 @@ elo_peers_connected{role=\"outbound_full\"} 0
 elo_peers_connected{role=\"block_relay_only\"} 0
 elo_peers_connected{role=\"feeler\"} 0
 elo_peers_connected{role=\"manual\"} 0
+elo_peers_connected{role=\"inbound\"} 0
 # HELP elo_peer_outbound_groups The distinct network groups among automatic outbound peers.
 # TYPE elo_peer_outbound_groups gauge
 elo_peer_outbound_groups 0
@@ -1385,6 +1388,7 @@ elo_peer_connects_total{role=\"outbound_full\"} 0
 elo_peer_connects_total{role=\"block_relay_only\"} 0
 elo_peer_connects_total{role=\"feeler\"} 0
 elo_peer_connects_total{role=\"manual\"} 0
+elo_peer_connects_total{role=\"inbound\"} 0
 # HELP elo_peer_disconnects_total The connected peers that disconnected, by cause.
 # TYPE elo_peer_disconnects_total counter
 elo_peer_disconnects_total{cause=\"remote\"} 0
@@ -2727,6 +2731,7 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
                 full_outbound: 6,
                 block_relay_only: 2,
                 manual: 1,
+                inbound: 0,
             },
             outbound_asns: 7,
             discouraged: 3,

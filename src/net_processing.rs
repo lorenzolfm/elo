@@ -322,23 +322,25 @@ impl std::fmt::Display for PeerError {
 
 impl std::error::Error for PeerError {}
 
-fn our_version(
+pub(crate) fn our_version(
     peer: impl Into<crate::net::RemoteAddr>,
     timestamp: i64,
     nonce: u64,
     relay: crate::tx_relay::Relay,
+    services: crate::protocol::ServiceFlags,
+    start_height: i32,
 ) -> crate::protocol::Version {
     let unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let addr_recv = peer.into().socket_addr().unwrap_or(unspecified);
     crate::protocol::Version {
         version: crate::protocol::PROTOCOL_VERSION,
-        services: crate::protocol::ServiceFlags::NONE,
+        services,
         timestamp,
         addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_recv),
-        addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, unspecified),
+        addr_from: crate::protocol::Address::new(services, unspecified),
         nonce,
         user_agent: crate::protocol::UserAgent::elo(),
-        start_height: 0,
+        start_height,
         relay: relay == crate::tx_relay::Relay::Transactions,
     }
 }
@@ -347,6 +349,7 @@ fn our_version(
 enum State {
     AwaitingVersion {
         nonce: u64,
+        inbound_version: Option<Vec<u8>>,
     },
     AwaitingVerack {
         theirs: crate::protocol::Version,
@@ -373,22 +376,64 @@ pub(crate) enum HandshakeMachineStep {
 impl HandshakeMachine {
     pub(crate) const MESSAGE_COUNT_MAX: u32 = MESSAGE_COUNT_MAX;
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn begin(
         peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
         relay: crate::tx_relay::Relay,
     ) -> (HandshakeMachine, HandshakeOutbound) {
-        let ours = our_version(peer, timestamp, nonce, relay);
+        Self::begin_with_local(
+            peer,
+            timestamp,
+            nonce,
+            relay,
+            crate::protocol::ServiceFlags::NONE,
+            0,
+        )
+    }
+
+    pub(crate) fn begin_with_local(
+        peer: impl Into<crate::net::RemoteAddr>,
+        timestamp: i64,
+        nonce: u64,
+        relay: crate::tx_relay::Relay,
+        services: crate::protocol::ServiceFlags,
+        start_height: i32,
+    ) -> (HandshakeMachine, HandshakeOutbound) {
+        let ours = our_version(peer, timestamp, nonce, relay, services, start_height);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
         let mut input = payload.as_slice();
         assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
         assert!(input.is_empty());
         (
-            HandshakeMachine(State::AwaitingVersion { nonce }),
+            HandshakeMachine(State::AwaitingVersion {
+                nonce,
+                inbound_version: None,
+            }),
             HandshakeOutbound::Version(payload),
         )
+    }
+
+    pub(crate) fn begin_inbound(
+        peer: impl Into<crate::net::RemoteAddr>,
+        timestamp: i64,
+        nonce: u64,
+        relay: crate::tx_relay::Relay,
+        services: crate::protocol::ServiceFlags,
+        start_height: i32,
+    ) -> HandshakeMachine {
+        let ours = our_version(peer, timestamp, nonce, relay, services, start_height);
+        let mut payload = Vec::new();
+        ours.encode(&mut payload);
+        let mut input = payload.as_slice();
+        assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
+        assert!(input.is_empty());
+        HandshakeMachine(State::AwaitingVersion {
+            nonce,
+            inbound_version: Some(payload),
+        })
     }
 
     pub(crate) fn receive(
@@ -396,7 +441,10 @@ impl HandshakeMachine {
         message: &crate::transport::Message,
     ) -> Result<HandshakeMachineStep, HandshakeError> {
         match self.0 {
-            State::AwaitingVersion { nonce } => {
+            State::AwaitingVersion {
+                nonce,
+                inbound_version,
+            } => {
                 if message.msg_type() != crate::protocol::VERSION {
                     return Err(HandshakeError::PreHandshakeMessage);
                 }
@@ -407,10 +455,11 @@ impl HandshakeMachine {
                     tx_id_kind: crate::tx_relay::IdKind::Txid,
                     messages_left: const { std::num::NonZeroU32::new(MESSAGE_COUNT_MAX - 1).unwrap() },
                 });
-                Ok(HandshakeMachineStep::Reply(
-                    machine,
-                    HandshakeOutbound::FeaturesAndVerack,
-                ))
+                let outbound = match inbound_version {
+                    Some(payload) => HandshakeOutbound::VersionAndFeaturesAndVerack(payload),
+                    None => HandshakeOutbound::FeaturesAndVerack,
+                };
+                Ok(HandshakeMachineStep::Reply(machine, outbound))
             }
             State::AwaitingVerack {
                 theirs,
@@ -452,6 +501,7 @@ impl HandshakeMachine {
 pub(crate) enum HandshakeOutbound {
     Version(Vec<u8>),
     FeaturesAndVerack,
+    VersionAndFeaturesAndVerack(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -460,8 +510,12 @@ pub(crate) enum PeerOutbound {
     Pong(u64),
     SendHeaders,
     GetAddr,
+    Addr(crate::addr_relay::AddrReply),
     GetHeaders(crate::protocol::GetHeaders),
+    Headers(crate::protocol::Headers),
     GetData(crate::protocol::GetData),
+    Block(Vec<u8>),
+    NotFound(crate::protocol::NotFound),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     Relay(crate::tx_relay::Outbound),
 }
@@ -4686,6 +4740,8 @@ pub(crate) mod fuzz {
                 0,
                 their_nonce,
                 crate::tx_relay::Relay::Transactions,
+                crate::protocol::ServiceFlags::NONE,
+                0,
             );
             theirs.version = super::PROTOCOL_VERSION_MIN + i32::from(self.signed_byte());
             theirs.services = match services_selector.checked_sub(1) {

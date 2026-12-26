@@ -631,6 +631,7 @@ impl PartialV2Packet {
 #[derive(Debug)]
 pub(crate) struct V2KeyExchange {
     network: crate::chainparams::Network,
+    role: crate::bip324::Role,
     key_pair: crate::bip324::KeyPair,
     our_garbage: Vec<u8>,
     their_key: [u8; crate::bip324::ELLSWIFT_PUBKEY_LEN],
@@ -640,6 +641,7 @@ pub(crate) struct V2KeyExchange {
 #[derive(Debug)]
 pub(crate) struct V2KeyReceived {
     network: crate::chainparams::Network,
+    role: crate::bip324::Role,
     key_pair: crate::bip324::KeyPair,
     our_garbage: Vec<u8>,
     their_key: [u8; crate::bip324::ELLSWIFT_PUBKEY_LEN],
@@ -647,11 +649,9 @@ pub(crate) struct V2KeyReceived {
 
 impl V2KeyReceived {
     pub(crate) fn derive_reply(self) -> ([u8; V2_HANDSHAKE_REPLY_LEN], V2Handshake) {
-        let mut cipher = self.key_pair.derive_cipher(
-            &self.their_key,
-            self.network,
-            crate::bip324::Role::Initiator,
-        );
+        let mut cipher = self
+            .key_pair
+            .derive_cipher(&self.their_key, self.network, self.role);
         let mut reply = [0u8; V2_HANDSHAKE_REPLY_LEN];
         let (term_out, version_out) = reply.split_at_mut(crate::bip324::GARBAGE_TERMINATOR_LEN);
         term_out.copy_from_slice(cipher.send_garbage_terminator());
@@ -688,7 +688,7 @@ pub(crate) struct V2VersionRecv {
 
 #[derive(Debug)]
 pub(crate) enum V2Handshake {
-    Key(V2KeyExchange),
+    Key(Box<V2KeyExchange>),
     Garbage(Box<V2GarbageScan>),
     Version(Box<V2VersionRecv>),
 }
@@ -721,8 +721,9 @@ impl V2VersionRecv {
 }
 
 impl V2Handshake {
-    pub(crate) fn start(
+    fn start_with_role(
         network: crate::chainparams::Network,
+        role: crate::bip324::Role,
         key_pair: crate::bip324::KeyPair,
         garbage: Vec<u8>,
     ) -> (Self, Vec<u8>) {
@@ -734,15 +735,32 @@ impl V2Handshake {
         assert!(initial.len() >= crate::bip324::ELLSWIFT_PUBKEY_LEN);
         assert!(initial.len() <= crate::bip324::ELLSWIFT_PUBKEY_LEN + GARBAGE_LEN_MAX);
         (
-            Self::Key(V2KeyExchange {
+            Self::Key(Box::new(V2KeyExchange {
                 network,
+                role,
                 key_pair,
                 our_garbage: garbage,
                 their_key: [0; crate::bip324::ELLSWIFT_PUBKEY_LEN],
                 filled: 0,
-            }),
+            })),
             initial,
         )
+    }
+
+    pub(crate) fn start(
+        network: crate::chainparams::Network,
+        key_pair: crate::bip324::KeyPair,
+        garbage: Vec<u8>,
+    ) -> (Self, Vec<u8>) {
+        Self::start_with_role(network, crate::bip324::Role::Initiator, key_pair, garbage)
+    }
+
+    pub(crate) fn start_responder(
+        network: crate::chainparams::Network,
+        key_pair: crate::bip324::KeyPair,
+        garbage: Vec<u8>,
+    ) -> (Self, Vec<u8>) {
+        Self::start_with_role(network, crate::bip324::Role::Responder, key_pair, garbage)
     }
 
     pub(crate) fn should_reconnect_v1(&self, sent_bytes: usize) -> bool {
@@ -761,6 +779,7 @@ impl V2Handshake {
                 if key.filled == key.their_key.len() {
                     Ok(V2HandshakeStep::KeyReceived(V2KeyReceived {
                         network: key.network,
+                        role: key.role,
                         key_pair: key.key_pair,
                         our_garbage: key.our_garbage,
                         their_key: key.their_key,
@@ -1071,6 +1090,16 @@ impl PartialV1Frame {
         }
     }
 
+    pub(crate) fn with_prefix(prefix: &[u8]) -> Self {
+        assert!(prefix.len() < MESSAGE_HEADER_SIZE);
+        let mut bytes = [0; MESSAGE_HEADER_SIZE];
+        bytes[..prefix.len()].copy_from_slice(prefix);
+        Self::Header {
+            bytes,
+            filled: prefix.len(),
+        }
+    }
+
     pub(crate) fn at_boundary(&self) -> bool {
         matches!(self, Self::Header { filled: 0, .. })
     }
@@ -1173,6 +1202,13 @@ impl PeerFraming {
         Self::V1 {
             network,
             frame: PartialV1Frame::new(),
+        }
+    }
+
+    pub(crate) fn v1_with_prefix(network: crate::chainparams::Network, prefix: &[u8]) -> Self {
+        Self::V1 {
+            network,
+            frame: PartialV1Frame::with_prefix(prefix),
         }
     }
 
