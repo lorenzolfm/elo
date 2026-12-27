@@ -14,7 +14,7 @@ pub const SUBSCRIPTIONS_PER_CONNECTION_MAX: usize = 4_096;
 
 pub const REQUEST_LINE_BYTES_MAX: usize = 1_048_576;
 
-pub const BATCH_REQUESTS_MAX: usize = 64;
+pub const BATCH_REQUESTS_MAX: usize = SUBSCRIPTIONS_PER_CONNECTION_MAX;
 
 pub const SCRIPT_HASH_CANDIDATES_MAX: usize = 10_000;
 
@@ -55,7 +55,7 @@ const _: () = assert!(LISTEN_BACKLOG as usize == CONNECTIONS_MAX);
 const _: () = assert!(CONNECTIONS_MAX >= 1);
 const _: () = assert!(SUBSCRIPTIONS_PER_CONNECTION_MAX >= 1);
 const _: () = assert!(REQUEST_LINE_BYTES_MAX >= 2 * crate::policy::STANDARD_TX_WEIGHT_MAX);
-const _: () = assert!(BATCH_REQUESTS_MAX >= 1);
+const _: () = assert!(BATCH_REQUESTS_MAX >= SUBSCRIPTIONS_PER_CONNECTION_MAX);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX >= 1);
 const _: () = assert!(SCRIPT_HASH_CANDIDATES_MAX <= crate::txindex::ELECTRUM_PREFIX_CANDIDATES_MAX);
 const _: () = assert!(RESPONSE_BYTES_MAX >= REQUEST_LINE_BYTES_MAX);
@@ -2019,11 +2019,14 @@ async fn handle_mempool_fee_histogram(server: &Server) -> Result<Value, RpcError
 pub mod fuzz {
     use super::*;
 
+    const FUZZ_LINES_MAX: usize = 64;
+    const _: () = assert!(FUZZ_LINES_MAX >= 1);
+
     pub fn electrum(data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        for line in data.split(|&byte| byte == b'\n').take(BATCH_REQUESTS_MAX) {
+        for line in data.split(|&byte| byte == b'\n').take(FUZZ_LINES_MAX) {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() || line.len() > REQUEST_LINE_BYTES_MAX {
                 continue;
@@ -2386,6 +2389,128 @@ mod tests {
                 .unwrap();
             drop(reader);
             drop(writer);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_server_enforces_batch_request_limits_and_response_size_cap() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let ping_batch = |count: usize| -> String {
+                let mut out = String::with_capacity(count * 36 + 2);
+                out.push('[');
+                for id in 0..count {
+                    if id > 0 {
+                        out.push(',');
+                    }
+                    write!(out, r#"{{"id":{id},"method":"server.ping"}}"#)
+                        .expect("writing to String is infallible");
+                }
+                out.push(']');
+                out
+            };
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            let above_legacy_cap = send_rpc(&mut reader, &mut writer, &ping_batch(65)).await;
+            let Value::Array(ref items_65) = above_legacy_cap else {
+                panic!("expected batch array for 65 items");
+            };
+            assert_eq!(items_65.len(), 65);
+            assert_eq!(field(&items_65[64], "id").as_i64(), Some(64));
+            assert!(field(&items_65[64], "result").is_null());
+
+            let at_max = send_rpc(&mut reader, &mut writer, &ping_batch(BATCH_REQUESTS_MAX)).await;
+            let Value::Array(ref items_max) = at_max else {
+                panic!("expected batch array at BATCH_REQUESTS_MAX");
+            };
+            assert_eq!(items_max.len(), BATCH_REQUESTS_MAX);
+            assert_eq!(
+                field(&items_max[BATCH_REQUESTS_MAX - 1], "id").as_i64(),
+                Some(
+                    i64::try_from(BATCH_REQUESTS_MAX - 1).expect("batch request index fits in i64")
+                )
+            );
+            assert!(field(&items_max[BATCH_REQUESTS_MAX - 1], "result").is_null());
+
+            let over_max = send_rpc(
+                &mut reader,
+                &mut writer,
+                &ping_batch(BATCH_REQUESTS_MAX + 1),
+            )
+            .await;
+            assert_eq!(
+                field(field(&over_max, "error"), "code").as_i64(),
+                Some(ERR_INVALID_REQUEST)
+            );
+            assert_eq!(
+                field(field(&over_max, "error"), "message").as_str(),
+                Some("batch exceeds maximum length")
+            );
+
+            shutdown_tx
+                .send(true)
+                .expect("server is listening for shutdown");
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            drop(reader);
+            drop(writer);
+
+            let (small_listener, small_bound) = listen(addr).unwrap();
+            let (small_shutdown_tx, small_shutdown_rx) = tokio::sync::watch::channel(false);
+            let small_server = Server::new(handle.clone(), test_clock).with_limits(16, 16, 512);
+            let small_serve_task =
+                tokio::spawn(small_server.serve(small_listener, small_shutdown_rx));
+
+            let small_stream = tokio::net::TcpStream::connect(small_bound).await.unwrap();
+            let (small_read_half, mut small_writer) = small_stream.into_split();
+            let mut small_reader = tokio::io::BufReader::new(small_read_half);
+
+            let oversized_response =
+                send_rpc(&mut small_reader, &mut small_writer, &ping_batch(20)).await;
+            assert_eq!(
+                field(field(&oversized_response, "error"), "code").as_i64(),
+                Some(ERR_ELECTRUM)
+            );
+            assert_eq!(
+                field(field(&oversized_response, "error"), "message").as_str(),
+                Some("response exceeds maximum size")
+            );
+
+            small_shutdown_tx
+                .send(true)
+                .expect("small server is listening for shutdown");
+            tokio::time::timeout(std::time::Duration::from_secs(2), small_serve_task)
+                .await
+                .expect("small server shutdown timed out")
+                .unwrap();
+            drop(small_reader);
+            drop(small_writer);
             owner.shutdown_without_flush().await.unwrap();
         });
     }
