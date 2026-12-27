@@ -3354,6 +3354,9 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             total_blocks - run.start_blocks,
             "seed={seed}: final start downloaded more than blocks after last commit ({})",
@@ -3389,6 +3392,9 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             0,
             "seed={seed}: clean restart downloaded blocks"
@@ -3595,6 +3601,9 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             branch_b_tip - effective_start,
             "seed={seed}: reorg recovery downloaded blocks below fork/commit ({effective_start})"
@@ -4111,7 +4120,7 @@ fn pong_from(bitcoind: &Bitcoind, elo: &Elo, ends: usize) {
     assert_eq!(all.len(), ends, "elo ended the connection: {all:?}");
 }
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 22] = [
     "version",
     "verack",
     "ping",
@@ -4130,6 +4139,10 @@ const COMMANDS: [&str; 18] = [
     "tx",
     "notfound",
     "feefilter",
+    "sendcmpct",
+    "cmpctblock",
+    "getblocktxn",
+    "blocktxn",
 ];
 
 fn per_message_bytes(bitcoind: &Bitcoind, field: &str) -> Vec<(String, u64)> {
