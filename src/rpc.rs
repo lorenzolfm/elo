@@ -55,7 +55,7 @@ const LISTEN_BACKLOG: u32 = 32;
 
 const _: () = assert!(LISTEN_BACKLOG as usize == EXCHANGES_MAX);
 
-const BATCH_REQUESTS_MAX: usize = 64;
+const BATCH_REQUESTS_MAX: usize = 4_096;
 
 const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
 
@@ -7453,6 +7453,16 @@ mod tests {
         );
         assert!(field(&items[1], "id").is_null());
 
+        let electrs_batch = format!(
+            "[{}]",
+            vec![r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount"}"#; 1_000].join(",")
+        );
+        let electrs_reply = call(&electrs_batch);
+        let crate::json::Value::Array(ref electrs_items) = electrs_reply else {
+            panic!("expected array");
+        };
+        assert_eq!(electrs_items.len(), 1_000);
+
         let at_limit = format!(
             "[{}]",
             vec![r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount"}"#; super::BATCH_REQUESTS_MAX]
@@ -9859,8 +9869,11 @@ mod tests {
             "Basic {}",
             encode_base64(cookie_credentials(&server).as_bytes())
         );
+        const CONCURRENT_BATCH_ITEMS: usize = 64;
+        const _: () = assert!(CONCURRENT_BATCH_ITEMS <= super::BATCH_REQUESTS_MAX);
+
         let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
-        let batch_items: Vec<String> = (0..super::BATCH_REQUESTS_MAX)
+        let batch_items: Vec<String> = (0..CONCURRENT_BATCH_ITEMS)
             .map(|id| {
                 format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{hash_1}",1]}}"#
@@ -9925,7 +9938,7 @@ mod tests {
             let crate::json::Value::Array(ref items) = parsed else {
                 panic!("expected batch array");
             };
-            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            assert_eq!(items.len(), CONCURRENT_BATCH_ITEMS);
             for item in items {
                 assert_eq!(
                     field(field(item, "result"), "size").as_i64(),
@@ -9999,7 +10012,7 @@ mod tests {
             let crate::json::Value::Array(ref items) = parsed else {
                 panic!("expected batch array");
             };
-            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            assert_eq!(items.len(), CONCURRENT_BATCH_ITEMS);
             for item in items {
                 assert_eq!(field(field(item, "result"), "hash").as_str(), Some(hash_1.as_str()));
             }

@@ -711,7 +711,7 @@ Missing or invalid credentials return `401` regardless of body length. Request b
 body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
 `Transfer-Encoding: chunked`. A chunked body has at most 65,536 chunks, chunk size lines of at most 256 bytes
 and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
-with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 64 requests or 16 MiB of serialized replies
+with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 4,096 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
 [wait request](#waiting-for-blocks) waits or [`gettxoutsetinfo`](#unspent-outputs) reads. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
