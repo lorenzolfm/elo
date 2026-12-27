@@ -534,10 +534,7 @@ mod tests {
             (
                 truc(&[output(&dusty, u32::MAX)], &[VALUE - 1_000]),
                 crate::mempool_accept::RejectDetail::MissingEphemeralSpend {
-                    outpoint: OutPoint {
-                        txid: dusty.txid(),
-                        vout: 1,
-                    },
+                    outpoint: crate::transaction::NonNullOutPoint::from_txid_vout(dusty.txid(), 1),
                 },
                 "missing-ephemeral-spends",
                 format!(
