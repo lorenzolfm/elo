@@ -1179,28 +1179,241 @@ fn check_top_nav_links_visible(html: &str, css: &str) -> Result<(), String> {
     check_css_top_nav_visibility(css)
 }
 
+const STILL_STACKED_MEDIA: &str = "@media (max-width: 1024px), (max-aspect-ratio: 120/100)";
+const STILL_HERO_MEDIA: &str = "@media (max-width: 759px), (max-aspect-ratio: 86/100)";
+const STILL_COLUMN_MAX_WIDTH: &str = "min(50vw, 1100px)";
+const STILL_ARTWORK_WIDTH_CAP: &str = "min(40vw, 83.333vh) auto";
+const HTML_SECTIONS_MAX: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldColor {
+    White,
+    Blue,
+    Orange,
+}
+
+impl FieldColor {
+    fn from_html_attr(value: &str) -> Result<Self, String> {
+        assert!(!value.is_empty());
+        assert_eq!(value, value.trim());
+        match value {
+            "white" => Ok(Self::White),
+            "blue" => Ok(Self::Blue),
+            "orange" => Ok(Self::Orange),
+            other => Err(format!("unknown data-field color '{other}'")),
+        }
+    }
+
+    fn css_var(self) -> &'static str {
+        match self {
+            Self::White => "var(--white)",
+            Self::Blue => "var(--blue)",
+            Self::Orange => "var(--orange)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StillSection {
+    id: &'static str,
+    selector: &'static str,
+    field: FieldColor,
+    desktop_image: &'static str,
+    flat_image: &'static str,
+}
+
+impl StillSection {
+    fn desktop_background(self) -> String {
+        assert!(!self.desktop_image.is_empty());
+        assert!(self.desktop_image.ends_with(".webp"));
+        format!(
+            "{} url(stills/{}) right 0 top 0 / {STILL_ARTWORK_WIDTH_CAP} fixed no-repeat",
+            self.field.css_var(),
+            self.desktop_image,
+        )
+    }
+
+    fn flat_background_image(self) -> String {
+        assert!(!self.flat_image.is_empty());
+        assert!(self.flat_image.ends_with("-flat.webp"));
+        format!("url(stills/{})", self.flat_image)
+    }
+}
+
+const STILL_SECTIONS: [StillSection; 8] = [
+    StillSection {
+        id: "headers",
+        selector: ".still #headers",
+        field: FieldColor::White,
+        desktop_image: "headers.webp",
+        flat_image: "headers-flat.webp",
+    },
+    StillSection {
+        id: "blocks",
+        selector: ".still #blocks",
+        field: FieldColor::Blue,
+        desktop_image: "blue.webp",
+        flat_image: "blue-flat.webp",
+    },
+    StillSection {
+        id: "broken",
+        selector: ".still #broken",
+        field: FieldColor::White,
+        desktop_image: "broken.webp",
+        flat_image: "broken-flat.webp",
+    },
+    StillSection {
+        id: "limits",
+        selector: ".still #limits",
+        field: FieldColor::Orange,
+        desktop_image: "orange.webp",
+        flat_image: "orange-flat.webp",
+    },
+    StillSection {
+        id: "plug",
+        selector: ".still #plug",
+        field: FieldColor::Blue,
+        desktop_image: "blue.webp",
+        flat_image: "blue-flat.webp",
+    },
+    StillSection {
+        id: "code",
+        selector: ".still #code",
+        field: FieldColor::White,
+        desktop_image: "white.webp",
+        flat_image: "white-flat.webp",
+    },
+    StillSection {
+        id: "status",
+        selector: ".still #status",
+        field: FieldColor::Blue,
+        desktop_image: "status.webp",
+        flat_image: "status-flat.webp",
+    },
+    StillSection {
+        id: "install",
+        selector: ".still #install",
+        field: FieldColor::Orange,
+        desktop_image: "orange.webp",
+        flat_image: "orange-flat.webp",
+    },
+];
+
+fn css_block_property_bounded<'a>(
+    mut css: &'a str,
+    selector: &str,
+    property: &str,
+    blocks_checked: &mut usize,
+) -> Result<Option<&'a str>, String> {
+    assert!(!selector.is_empty());
+    assert_eq!(selector, selector.trim());
+    assert!(!property.is_empty());
+    assert_eq!(property, property.trim());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+
+    let mut value = None;
+    while let Some((selectors, after_open)) = css.split_once('{') {
+        *blocks_checked += 1;
+        if *blocks_checked > CSS_BLOCKS_MAX {
+            return Err(format!(
+                "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+            ));
+        }
+        let body = find_block(css, "{");
+        assert!(body.len() < after_open.len());
+        assert_eq!(after_open.as_bytes()[body.len()], b'}');
+        css = &after_open[body.len() + 1..];
+        if !selectors
+            .split(',')
+            .any(|candidate| candidate.trim() == selector)
+        {
+            continue;
+        }
+        for declaration in body.split(';') {
+            let Some((name, candidate)) = declaration.split_once(':') else {
+                continue;
+            };
+            if name.trim() == property {
+                value = Some(candidate.trim());
+            }
+        }
+    }
+    Ok(value)
+}
+
 fn css_media_property<'a>(
     mut css: &'a str,
     media_query: &str,
     selector: &str,
     property: &str,
-) -> Option<&'a str> {
+) -> Result<Option<&'a str>, String> {
+    assert!(!css.is_empty());
     assert!(!media_query.is_empty());
+    assert_eq!(media_query, media_query.trim());
     assert!(!selector.is_empty());
+    assert_eq!(selector, selector.trim());
     assert!(!property.is_empty());
+    assert_eq!(property, property.trim());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+
     let mut value = None;
+    let mut blocks_checked = 0usize;
     while let Some((prelude, after_open)) = css.split_once('{') {
+        blocks_checked += 1;
+        if blocks_checked > CSS_BLOCKS_MAX {
+            return Err(format!(
+                "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+            ));
+        }
         let body = find_block(css, "{");
+        assert!(body.len() < after_open.len());
+        assert_eq!(after_open.as_bytes()[body.len()], b'}');
         css = &after_open[body.len() + 1..];
         let prelude = prelude.rsplit(';').next().unwrap_or(prelude).trim();
         if prelude != media_query {
             continue;
         }
-        if let Some(found) = css_base_property(body, selector, property) {
+        if let Some(found) =
+            css_block_property_bounded(body, selector, property, &mut blocks_checked)?
+        {
             value = Some(found);
         }
     }
-    value
+    Ok(value)
+}
+
+fn check_css_base_declarations_bounded(
+    css: &str,
+    declarations: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    assert!(!css.is_empty());
+    assert!(!declarations.is_empty());
+    for &(selector, property, expected) in declarations {
+        let mut blocks_checked = 0usize;
+        let actual = css_block_property_bounded(css, selector, property, &mut blocks_checked)?;
+        if actual != Some(expected) {
+            return Err(format!(
+                "site/styles.css {selector} expected '{property}: {expected}', got {actual:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_css_base_absent(css: &str, forbidden: &[(&str, &str)]) -> Result<(), String> {
+    assert!(!css.is_empty());
+    assert!(!forbidden.is_empty());
+    for &(selector, property) in forbidden {
+        let mut blocks_checked = 0usize;
+        if let Some(value) =
+            css_block_property_bounded(css, selector, property, &mut blocks_checked)?
+        {
+            return Err(format!(
+                "site/styles.css {selector} must not declare '{property}', got '{value}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_css_media_declarations(
@@ -1208,9 +1421,11 @@ fn check_css_media_declarations(
     media_query: &str,
     declarations: &[(&str, &str, &str)],
 ) -> Result<(), String> {
+    assert!(!css.is_empty());
+    assert!(!media_query.is_empty());
     assert!(!declarations.is_empty());
     for &(selector, property, expected) in declarations {
-        let actual = css_media_property(css, media_query, selector, property);
+        let actual = css_media_property(css, media_query, selector, property)?;
         if actual != Some(expected) {
             return Err(format!(
                 "site/styles.css {media_query} {selector} expected '{property}: {expected}', got {actual:?}"
@@ -1220,77 +1435,169 @@ fn check_css_media_declarations(
     Ok(())
 }
 
-fn check_still_contrast_layout(css: &str) -> Result<(), String> {
+fn check_css_media_absent(
+    css: &str,
+    media_query: &str,
+    forbidden: &[(&str, &str)],
+) -> Result<(), String> {
     assert!(!css.is_empty());
-    let stacked_media = "@media (max-width: 1024px), (max-aspect-ratio: 120/100)";
-    let hero_media = "@media (max-width: 759px), (max-aspect-ratio: 86/100)";
+    assert!(!media_query.is_empty());
+    assert!(!forbidden.is_empty());
+    for &(selector, property) in forbidden {
+        if let Some(value) = css_media_property(css, media_query, selector, property)? {
+            return Err(format!(
+                "site/styles.css {media_query} {selector} must not declare '{property}', got '{value}'"
+            ));
+        }
+    }
+    Ok(())
+}
 
-    check_css_base_declarations(
+fn check_still_html_sections(html: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    const { assert!(HTML_SECTIONS_MAX > STILL_SECTIONS.len()) };
+
+    let mut saw_hero = false;
+    let mut seen_sections = std::collections::BTreeMap::new();
+    let mut section_count = 0usize;
+    for chunk in html.split("<section").skip(1) {
+        if !chunk.starts_with(|ch: char| ch.is_ascii_whitespace() || ch == '>') {
+            continue;
+        }
+        section_count += 1;
+        if section_count > HTML_SECTIONS_MAX {
+            return Err(format!(
+                "site/index.html exceeds section bound {HTML_SECTIONS_MAX}"
+            ));
+        }
+        let (tag, _) = chunk.split_once('>').ok_or("unclosed <section> tag")?;
+        let id = extract_html_attr(tag, "id")
+            .ok_or_else(|| format!("<section{tag}> is missing an id attribute"))?;
+        let raw_field = extract_html_attr(tag, "data-field")
+            .ok_or_else(|| format!("<section id=\"{id}\"> is missing data-field"))?;
+        let field = FieldColor::from_html_attr(raw_field)?;
+        let class = extract_html_attr(tag, "class").unwrap_or("");
+        if class.split_ascii_whitespace().any(|token| token == "hero") {
+            if id != "start" || field != FieldColor::Orange {
+                return Err(format!(
+                    "hero section expected id='start' data-field='orange', got id='{id}' field={field:?}"
+                ));
+            }
+            if saw_hero {
+                return Err("site/index.html defines multiple hero sections".to_owned());
+            }
+            saw_hero = true;
+            continue;
+        }
+        if seen_sections.insert(id, field).is_some() {
+            return Err(format!("duplicate section id '{id}' in site/index.html"));
+        }
+    }
+    if !saw_hero {
+        return Err("site/index.html is missing the hero section".to_owned());
+    }
+    let expected: std::collections::BTreeMap<&str, FieldColor> = STILL_SECTIONS
+        .iter()
+        .map(|section| (section.id, section.field))
+        .collect();
+    assert_eq!(expected.len(), STILL_SECTIONS.len());
+    if seen_sections != expected {
+        return Err(format!(
+            "site/index.html still sections drifted: actual={seen_sections:?}, expected={expected:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_still_section_backgrounds(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+    const { assert!(!STILL_SECTIONS.is_empty()) };
+
+    for section in STILL_SECTIONS {
+        let desktop_background = section.desktop_background();
+        let flat_image = section.flat_background_image();
+        check_css_base_declarations_bounded(
+            css,
+            &[(section.selector, "background", &desktop_background)],
+        )?;
+        check_css_base_absent(
+            css,
+            &[
+                (section.selector, "background-size"),
+                (section.selector, "background-position"),
+                (section.selector, "background-attachment"),
+                (section.selector, "background-repeat"),
+                (section.selector, "background-image"),
+                (section.selector, "background-color"),
+            ],
+        )?;
+        check_css_media_declarations(
+            css,
+            STILL_STACKED_MEDIA,
+            &[
+                (section.selector, "background-attachment", "scroll"),
+                (section.selector, "background-position", "top left"),
+                (section.selector, "background-size", "100% auto"),
+                (section.selector, "background-image", &flat_image),
+            ],
+        )?;
+        check_css_media_absent(
+            css,
+            STILL_STACKED_MEDIA,
+            &[(section.selector, "background")],
+        )?;
+        check_css_media_absent(
+            css,
+            STILL_HERO_MEDIA,
+            &[
+                (section.selector, "background"),
+                (section.selector, "background-attachment"),
+                (section.selector, "background-position"),
+                (section.selector, "background-size"),
+                (section.selector, "background-image"),
+                (section.selector, "background-color"),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!css.is_empty());
+
+    check_still_html_sections(html)?;
+
+    check_css_base_declarations_bounded(
         css,
         &[
             (".still .top nav", "background", "var(--orange)"),
             (".still .top nav", "box-shadow", "0 0 0 10px var(--orange)"),
-            (".still .stage > *", "max-width", "min(50vw, 1100px)"),
-            (".still .inside", "max-width", "min(50vw, 1100px)"),
+            (".still .stage > *", "max-width", STILL_COLUMN_MAX_WIDTH),
+            (".still .inside", "max-width", STILL_COLUMN_MAX_WIDTH),
             (
                 ".still #limits .stage > *",
                 "max-width",
-                "min(50vw, 1100px)",
+                STILL_COLUMN_MAX_WIDTH,
             ),
-            (".still #limits h2", "max-width", "min(50vw, 1100px)"),
+            (".still #limits h2", "max-width", STILL_COLUMN_MAX_WIDTH),
             (
                 ".still #status .stage > div",
                 "max-width",
-                "min(50vw, 1100px)",
+                STILL_COLUMN_MAX_WIDTH,
             ),
+            (".still .hero h1", "max-width", "none"),
+            (".still .threaded", "left", "55%"),
+            (".still .threaded", "width", "45%"),
         ],
     )?;
+    check_css_base_absent(css, &[(".still .top nav", "background-color")])?;
 
-    let sections = [
-        (".still #headers", "url(stills/headers-flat.webp)"),
-        (".still #blocks", "url(stills/blue-flat.webp)"),
-        (".still #plug", "url(stills/blue-flat.webp)"),
-        (".still #broken", "url(stills/broken-flat.webp)"),
-        (".still #limits", "url(stills/orange-flat.webp)"),
-        (".still #install", "url(stills/orange-flat.webp)"),
-        (".still #code", "url(stills/white-flat.webp)"),
-        (".still #status", "url(stills/status-flat.webp)"),
-    ];
-    for (selector, flat_image) in sections {
-        let background = css_base_property(css, selector, "background")
-            .ok_or_else(|| format!("site/styles.css {selector} is missing 'background'"))?;
-        if !background.contains("min(40vw, 83.333vh) auto") {
-            return Err(format!(
-                "site/styles.css {selector} desktop background must cap width to 'min(40vw, 83.333vh) auto', got '{background}'"
-            ));
-        }
-        if background.contains("auto 100vh") {
-            return Err(format!(
-                "site/styles.css {selector} desktop background must not use 'auto 100vh'"
-            ));
-        }
-        if let Some(size) = css_base_property(css, selector, "background-size")
-            && size != "min(40vw, 83.333vh) auto"
-        {
-            return Err(format!(
-                "site/styles.css {selector} overrides background-size to '{size}'"
-            ));
-        }
-        check_css_media_declarations(
-            css,
-            stacked_media,
-            &[
-                (selector, "background-attachment", "scroll"),
-                (selector, "background-position", "top left"),
-                (selector, "background-size", "100% auto"),
-                (selector, "background-image", flat_image),
-            ],
-        )?;
-    }
+    check_still_section_backgrounds(css)?;
 
     check_css_media_declarations(
         css,
-        stacked_media,
+        STILL_STACKED_MEDIA,
         &[
             (".still .pin", "padding-top", "58vw"),
             (".still .install", "padding-top", "58vw"),
@@ -1301,19 +1608,34 @@ fn check_still_contrast_layout(css: &str) -> Result<(), String> {
             (".still #status .stage > div", "max-width", "none"),
         ],
     )?;
-
-    if let Some(value) = css_media_property(css, stacked_media, ".still .stage > *", "max-width") {
-        return Err(format!(
-            "site/styles.css {stacked_media} must not override '.still .stage > *' max-width ('{value}') so hero lede stays bounded"
-        ));
-    }
+    check_css_media_absent(
+        css,
+        STILL_STACKED_MEDIA,
+        &[
+            (".still .stage > *", "max-width"),
+            (".still .lede", "max-width"),
+            (".still .top nav", "background"),
+            (".still .top nav", "background-color"),
+        ],
+    )?;
 
     check_css_media_declarations(
         css,
-        hero_media,
+        STILL_HERO_MEDIA,
         &[
             (".still .top nav", "box-shadow", "0 0 0 5px var(--orange)"),
             (".still .lede", "max-width", "64%"),
+        ],
+    )?;
+    check_css_media_absent(
+        css,
+        STILL_HERO_MEDIA,
+        &[
+            (".still .top nav", "background"),
+            (".still .top nav", "background-color"),
+            (".still .pin", "padding-top"),
+            (".still .install", "padding-top"),
+            (".still .stage > *", "max-width"),
         ],
     )
 }
@@ -1632,14 +1954,16 @@ fn site_top_nav_visibility_detects_drift() {
 
 #[test]
 fn site_still_separates_text_and_artwork() {
+    let html = manifest_file("site/index.html");
     let css = manifest_file("site/styles.css");
-    check_still_contrast_layout(&css).unwrap();
+    check_still_contrast_layout(&html, &css).unwrap();
 }
 
 #[test]
 fn site_still_contrast_layout_detects_drift() {
+    let html = manifest_file("site/index.html");
     let css = manifest_file("site/styles.css");
-    check_still_contrast_layout(&css).unwrap();
+    check_still_contrast_layout(&html, &css).unwrap();
 
     for (from, to) in [
         (
@@ -1654,6 +1978,15 @@ fn site_still_contrast_layout_detects_drift() {
         ),
         ("min(40vw, 83.333vh) auto", "auto 100vh"),
         (
+            "right 0 top 0 / min(40vw, 83.333vh) auto",
+            "left 0 top 0 / min(40vw, 83.333vh) auto",
+        ),
+        ("fixed no-repeat;", "fixed repeat;"),
+        (
+            "left: 55%; top: -14.84%; width: 45%;",
+            "left: 35%; top: -14.84%; width: 45%;",
+        ),
+        (
             "@media (max-width: 1024px), (max-aspect-ratio: 120/100)",
             "@media (max-width: 759px), (max-aspect-ratio: 86/100)",
         ),
@@ -1667,7 +2000,7 @@ fn site_still_contrast_layout_detects_drift() {
     ] {
         let drifted = mutated(&css, from, to);
         assert!(
-            check_still_contrast_layout(&drifted).is_err(),
+            check_still_contrast_layout(&html, &drifted).is_err(),
             "'{from}' to '{to}'"
         );
     }
@@ -1675,11 +2008,41 @@ fn site_still_contrast_layout_detects_drift() {
     for extra in [
         ".still #limits .stage > * { max-width: 62vw; }",
         ".still #headers { background-size: auto 100vh; }",
+        ".still #headers { background-position: left top; }",
+        ".still #headers { background-repeat: repeat; }",
         ".still .top nav { background: transparent; }",
+        ".still .top nav { background-color: transparent; }",
+        "@media (max-width: 1024px), (max-aspect-ratio: 120/100) { .still #headers { background: var(--white) url(stills/headers.webp) right 0 top 0 / auto 100vh fixed no-repeat; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .top nav { background: transparent; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still .pin { padding-top: 0; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .still #headers { background-size: cover; } }",
     ] {
         let overridden = format!("{css}\n{extra}");
-        assert!(check_still_contrast_layout(&overridden).is_err(), "{extra}");
+        assert!(
+            check_still_contrast_layout(&html, &overridden).is_err(),
+            "{extra}"
+        );
     }
+
+    let extra_section = mutated(
+        &html,
+        "</main>",
+        "<section id=\"extra\" class=\"pin\" data-field=\"white\"></section></main>",
+    );
+    assert!(check_still_contrast_layout(&extra_section, &css).is_err());
+
+    let field_drift = mutated(
+        &html,
+        "<section id=\"headers\" class=\"pin long\" data-keep=\"in\" data-field=\"white\"",
+        "<section id=\"headers\" class=\"pin long\" data-keep=\"in\" data-field=\"blue\"",
+    );
+    assert!(check_still_contrast_layout(&field_drift, &css).is_err());
+
+    let too_many_blocks = format!(
+        "{css}\n{}",
+        ".unused { color: red; }\n".repeat(CSS_BLOCKS_MAX)
+    );
+    assert!(check_still_contrast_layout(&html, &too_many_blocks).is_err());
 }
 
 #[test]
