@@ -3117,6 +3117,7 @@ pub(crate) fn write_table_to_grid<G: GridWriter>(
     })
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_indexed_table_entries_from_grid<G: GridBlockReader>(
     grid: &G,
     index_address: crate::grid::BlockAddress,
@@ -4196,13 +4197,22 @@ enum OwnedTableLookup {
 fn read_verified_single_block<G: GridBlockReader>(
     grid: &G,
     root: crate::grid::BlockPointer,
-    meta: &TableMeta,
+    expected_entry_count: usize,
+    expected_min_key: crate::transaction::NonNullOutPoint,
+    expected_max_key: crate::transaction::NonNullOutPoint,
 ) -> Result<Vec<TableEntry>, ForestError> {
-    assert_eq!(
-        meta.storage.as_descriptor(),
-        TableStorage::SingleBlock { root }
-    );
-    assert!(u32_to_usize(meta.entry_count.get()) <= TABLE_DATA_ENTRIES_MAX);
+    assert!(expected_entry_count >= 1);
+    assert!(expected_entry_count <= TABLE_DATA_ENTRIES_MAX);
+    let valid_expected_bounds = if expected_entry_count == 1 {
+        expected_min_key == expected_max_key
+    } else {
+        expected_min_key < expected_max_key
+    };
+    if !valid_expected_bounds {
+        return Err(ForestError::Corrupt(
+            ForestCorruptReason::TableDataBoundsMismatch,
+        ));
+    }
     let payload = grid.read_block(root, crate::grid::UserBlockKind::TableData)?;
     let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
     let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
@@ -4210,16 +4220,19 @@ fn read_verified_single_block<G: GridBlockReader>(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     };
-    if entries.len() != u32_to_usize(meta.entry_count.get()) {
+    if entries.len() != expected_entry_count {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataCountMismatch,
         ));
     }
-    if first.outpoint() != meta.min_key || last.outpoint() != meta.max_key {
+    if first.outpoint() != expected_min_key || last.outpoint() != expected_max_key {
         return Err(ForestError::Corrupt(
             ForestCorruptReason::TableDataBoundsMismatch,
         ));
     }
+    assert_eq!(entries.len(), expected_entry_count);
+    assert_eq!(first.outpoint(), expected_min_key);
+    assert_eq!(last.outpoint(), expected_max_key);
     Ok(entries)
 }
 
@@ -4394,13 +4407,20 @@ fn lookup_table_on_grid<G: GridBlockReader>(
     Ok(lookup)
 }
 
+#[cfg(any(test, fuzzing))]
 fn read_table_entries_with_blocks<G: GridBlockReader>(
     grid: &G,
     meta: &TableMeta,
 ) -> Result<(Vec<TableEntry>, Vec<crate::grid::BlockAddress>), ForestError> {
     match meta.storage.as_descriptor() {
         TableStorage::SingleBlock { root } => {
-            let entries = read_verified_single_block(grid, root, meta)?;
+            let entries = read_verified_single_block(
+                grid,
+                root,
+                u32_to_usize(meta.entry_count.get()),
+                meta.min_key,
+                meta.max_key,
+            )?;
             Ok((entries, vec![root.address]))
         }
         TableStorage::Indexed {
@@ -6004,20 +6024,27 @@ fn prefetch_from_reader<G: GridReader + Sync>(
     })
 }
 
-struct LevelCursor<'a> {
-    tables: &'a [std::sync::Arc<TableMeta>],
-    table_index: usize,
-    entries: Vec<TableEntry>,
-    entry_index: usize,
+enum LevelCursor<'a> {
+    Entries {
+        entries: Vec<TableEntry>,
+        entry_index: usize,
+    },
+    Table {
+        reader: Box<StreamingTableReader<'a>>,
+        remaining_tables: &'a [std::sync::Arc<TableMeta>],
+    },
+    Exhausted,
 }
 
 impl<'a> LevelCursor<'a> {
     fn from_entries(entries: Vec<TableEntry>) -> LevelCursor<'static> {
-        LevelCursor {
-            tables: &[],
-            table_index: 0,
-            entries,
-            entry_index: 0,
+        if entries.is_empty() {
+            LevelCursor::Exhausted
+        } else {
+            LevelCursor::Entries {
+                entries,
+                entry_index: 0,
+            }
         }
     }
 
@@ -6025,43 +6052,70 @@ impl<'a> LevelCursor<'a> {
         grid: &G,
         tables: &'a [std::sync::Arc<TableMeta>],
     ) -> Result<LevelCursor<'a>, ForestError> {
-        let mut cursor = LevelCursor {
-            tables,
-            table_index: 0,
-            entries: Vec::new(),
-            entry_index: 0,
+        let Some((meta, remaining_tables)) = tables.split_first() else {
+            return Ok(LevelCursor::Exhausted);
         };
-        cursor.load_next_table(grid)?;
-        Ok(cursor)
-    }
-
-    fn load_next_table<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
-        self.entries.clear();
-        self.entry_index = 0;
-        let remaining = self.tables.len().saturating_sub(self.table_index);
-        for _ in 0..remaining {
-            let meta = &self.tables[self.table_index];
-            self.table_index += 1;
-            let (entries, _) = read_table_entries_with_blocks(grid, meta)?;
-            if !entries.is_empty() {
-                self.entries = entries;
-                break;
-            }
-        }
-        Ok(())
+        let mut reader = StreamingTableReader::from_table_meta(meta)?;
+        reader.fill_next_entry(grid)?;
+        assert!(reader.peek_entry().is_some());
+        Ok(LevelCursor::Table {
+            reader: Box::new(reader),
+            remaining_tables,
+        })
     }
 
     fn current(&self) -> Option<&TableEntry> {
-        self.entries.get(self.entry_index)
+        match self {
+            LevelCursor::Entries {
+                entries,
+                entry_index,
+            } => {
+                assert!(*entry_index < entries.len());
+                Some(&entries[*entry_index])
+            }
+            LevelCursor::Table { reader, .. } => {
+                let entry = reader
+                    .peek_entry()
+                    .expect("active table cursor has peeked entry");
+                Some(entry)
+            }
+            LevelCursor::Exhausted => None,
+        }
     }
 
     fn advance<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
-        assert!(self.entry_index < self.entries.len());
-        self.entry_index += 1;
-        if self.entry_index >= self.entries.len() {
-            self.load_next_table(grid)?;
+        match self {
+            LevelCursor::Entries {
+                entries,
+                entry_index,
+            } => {
+                assert!(*entry_index < entries.len());
+                *entry_index += 1;
+                if *entry_index == entries.len() {
+                    *self = LevelCursor::Exhausted;
+                }
+                Ok(())
+            }
+            LevelCursor::Table {
+                reader,
+                remaining_tables,
+            } => {
+                let next_tables = *remaining_tables;
+                if let Err(error) = reader.advance(grid) {
+                    *self = LevelCursor::Exhausted;
+                    return Err(error);
+                }
+                if reader.peek_entry().is_none() {
+                    assert_eq!(reader.yielded_entries(), reader.entry_count());
+                    *self = LevelCursor::Exhausted;
+                    *self = LevelCursor::from_tables(grid, next_tables)?;
+                }
+                Ok(())
+            }
+            LevelCursor::Exhausted => {
+                panic!("cannot advance exhausted level cursor");
+            }
         }
-        Ok(())
     }
 }
 
@@ -6109,21 +6163,21 @@ fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
         }
     }
     if !nursery_entries.is_empty() {
-        cursors.push(LevelCursor::from_entries(nursery_entries));
+        let cursor = LevelCursor::from_entries(nursery_entries);
+        assert!(cursor.current().is_some());
+        cursors.push(cursor);
     }
     for table in manifest.levels[0].iter() {
         let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))
             .map_err(CoinVisitError::Forest)?;
-        if cursor.current().is_some() {
-            cursors.push(cursor);
-        }
+        assert!(cursor.current().is_some());
+        cursors.push(cursor);
     }
     for level in &manifest.levels[1..] {
         if !level.is_empty() {
             let cursor = LevelCursor::from_tables(grid, level).map_err(CoinVisitError::Forest)?;
-            if cursor.current().is_some() {
-                cursors.push(cursor);
-            }
+            assert!(cursor.current().is_some());
+            cursors.push(cursor);
         }
     }
 
@@ -6459,15 +6513,13 @@ struct PreparedInputTable {
 }
 
 fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestError> {
+    let source = StreamingTableSource::from_table_meta(meta)?;
     match &meta.storage {
         TableMetaStorage::SingleBlock { root } => {
-            let entry_count = u32_to_usize(meta.entry_count.get());
-            assert!(entry_count <= TABLE_DATA_ENTRIES_MAX);
-            if entry_count == 1 {
-                assert_eq!(meta.min_key, meta.max_key);
-            } else {
-                assert!(meta.min_key < meta.max_key);
-            }
+            assert!(matches!(
+                source.storage,
+                StreamingTableStorage::SingleBlock { .. }
+            ));
             let mut release_blocks = Vec::with_capacity(1 + meta.filter_blocks.len());
             release_blocks.push(root.address);
             for pointer in &meta.filter_blocks {
@@ -6476,60 +6528,22 @@ fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestErr
             assert_eq!(release_blocks.len(), 1 + meta.filter_blocks.len());
             Ok(PreparedInputTable {
                 storage: PreparedInputStorage::SingleBlock { root: *root },
-                entry_count,
+                entry_count: source.entry_count,
                 byte_size: meta.byte_size,
-                min_key: meta.min_key,
-                max_key: meta.max_key,
+                min_key: source.min_key,
+                max_key: source.max_key,
                 release_blocks,
             })
         }
         TableMetaStorage::Indexed { index_root, index } => {
+            assert!(matches!(
+                source.storage,
+                StreamingTableStorage::Indexed { .. }
+            ));
             let chunk_count = index.chunks.len();
-            if !(2..=TABLE_INDEX_CHUNKS_MAX).contains(&chunk_count) {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataCountMismatch,
-                ));
-            }
-            let entry_count = u32_to_usize(meta.entry_count.get());
-            if index.total_entries != meta.entry_count.get()
-                || entry_count < chunk_count
-                || entry_count > chunk_count * TABLE_DATA_ENTRIES_MAX
-            {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataCountMismatch,
-                ));
-            }
-            if index.min_key != meta.min_key || index.max_key() != meta.max_key {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableDataBoundsMismatch,
-                ));
-            }
-            let mut seen_addresses = std::collections::BTreeSet::new();
-            let root_inserted = seen_addresses.insert(index_root.address);
-            assert!(root_inserted);
-            let mut previous_last: Option<crate::transaction::NonNullOutPoint> = None;
             let mut release_blocks = Vec::with_capacity(1 + chunk_count + meta.filter_blocks.len());
             release_blocks.push(index_root.address);
-            for (chunk_idx, chunk) in index.chunks.iter().enumerate() {
-                if chunk_idx == 0 {
-                    if chunk.last_key < index.min_key {
-                        return Err(ForestError::Corrupt(
-                            ForestCorruptReason::TableIndexUnsorted,
-                        ));
-                    }
-                } else if let Some(prev) = previous_last
-                    && chunk.last_key <= prev
-                {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableIndexUnsorted,
-                    ));
-                }
-                previous_last = Some(chunk.last_key);
-                if !seen_addresses.insert(chunk.pointer.address) {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableIndexDuplicateAddress,
-                    ));
-                }
+            for chunk in &index.chunks {
                 release_blocks.push(chunk.pointer.address);
             }
             for pointer in &meta.filter_blocks {
@@ -6543,52 +6557,231 @@ fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestErr
                 storage: PreparedInputStorage::Indexed {
                     index: std::sync::Arc::clone(index),
                 },
-                entry_count,
+                entry_count: source.entry_count,
                 byte_size: meta.byte_size,
-                min_key: meta.min_key,
-                max_key: meta.max_key,
+                min_key: source.min_key,
+                max_key: source.max_key,
                 release_blocks,
             })
         }
     }
 }
 
+#[derive(Clone, Copy)]
+enum StreamingTableStorage<'a> {
+    SingleBlock { root: crate::grid::BlockPointer },
+    Indexed { index: &'a TableIndex },
+}
+
+#[derive(Clone, Copy)]
+struct StreamingTableSource<'a> {
+    storage: StreamingTableStorage<'a>,
+    entry_count: usize,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
+}
+
+impl<'a> StreamingTableSource<'a> {
+    fn from_prepared(table: &'a PreparedInputTable) -> StreamingTableSource<'a> {
+        assert!(table.entry_count >= 1);
+        if table.entry_count == 1 {
+            assert_eq!(table.min_key, table.max_key);
+        } else {
+            assert!(table.min_key < table.max_key);
+        }
+        let storage = match &table.storage {
+            PreparedInputStorage::SingleBlock { root } => {
+                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
+                StreamingTableStorage::SingleBlock { root: *root }
+            }
+            PreparedInputStorage::Indexed { index } => {
+                assert!(index.chunks.len() >= 2);
+                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
+                assert_eq!(index.min_key, table.min_key);
+                assert_eq!(index.max_key(), table.max_key);
+                StreamingTableStorage::Indexed { index }
+            }
+        };
+        StreamingTableSource {
+            storage,
+            entry_count: table.entry_count,
+            min_key: table.min_key,
+            max_key: table.max_key,
+        }
+    }
+
+    fn from_table_meta(meta: &'a TableMeta) -> Result<StreamingTableSource<'a>, ForestError> {
+        let entry_count = u32_to_usize(meta.entry_count.get());
+        assert!(entry_count >= 1);
+        let storage = match &meta.storage {
+            TableMetaStorage::SingleBlock { root } => {
+                if entry_count > TABLE_DATA_ENTRIES_MAX {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataCountMismatch,
+                    ));
+                }
+                let valid_keys = if entry_count == 1 {
+                    meta.min_key == meta.max_key
+                } else {
+                    meta.min_key < meta.max_key
+                };
+                if !valid_keys {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataBoundsMismatch,
+                    ));
+                }
+                StreamingTableStorage::SingleBlock { root: *root }
+            }
+            TableMetaStorage::Indexed { index_root, index } => {
+                let chunk_count = index.chunks.len();
+                if !(2..=TABLE_INDEX_CHUNKS_MAX).contains(&chunk_count) {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataCountMismatch,
+                    ));
+                }
+                if index.total_entries != meta.entry_count.get()
+                    || entry_count < chunk_count
+                    || entry_count > chunk_count * TABLE_DATA_ENTRIES_MAX
+                {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataCountMismatch,
+                    ));
+                }
+                if index.min_key != meta.min_key || index.max_key() != meta.max_key {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableDataBoundsMismatch,
+                    ));
+                }
+                let mut seen_addresses = std::collections::BTreeSet::new();
+                let root_inserted = seen_addresses.insert(index_root.address);
+                assert!(root_inserted);
+                let mut previous_last: Option<crate::transaction::NonNullOutPoint> = None;
+                for (chunk_idx, chunk) in index.chunks.iter().enumerate() {
+                    if chunk_idx == 0 {
+                        if chunk.last_key < index.min_key {
+                            return Err(ForestError::Corrupt(
+                                ForestCorruptReason::TableIndexUnsorted,
+                            ));
+                        }
+                    } else if let Some(prev) = previous_last
+                        && chunk.last_key <= prev
+                    {
+                        return Err(ForestError::Corrupt(
+                            ForestCorruptReason::TableIndexUnsorted,
+                        ));
+                    }
+                    previous_last = Some(chunk.last_key);
+                    if !seen_addresses.insert(chunk.pointer.address) {
+                        return Err(ForestError::Corrupt(
+                            ForestCorruptReason::TableIndexDuplicateAddress,
+                        ));
+                    }
+                }
+                assert!(meta.min_key < meta.max_key);
+                StreamingTableStorage::Indexed { index }
+            }
+        };
+        Ok(StreamingTableSource {
+            storage,
+            entry_count,
+            min_key: meta.min_key,
+            max_key: meta.max_key,
+        })
+    }
+}
+
+enum StreamingTableState<'a> {
+    SingleBlock {
+        root: crate::grid::BlockPointer,
+        loaded: bool,
+    },
+    Indexed {
+        index: &'a TableIndex,
+        next_read_chunk: usize,
+        next_decode_chunk: usize,
+        pending_payloads: std::collections::VecDeque<Vec<u8>>,
+    },
+}
+
 struct StreamingTableReader<'a> {
-    table: &'a PreparedInputTable,
-    single_loaded: bool,
-    next_read_chunk: usize,
-    next_decode_chunk: usize,
+    state: StreamingTableState<'a>,
+    entry_count: usize,
+    min_key: crate::transaction::NonNullOutPoint,
+    max_key: crate::transaction::NonNullOutPoint,
     decoded_entries_total: usize,
     yielded_entries: usize,
     yielded_bytes: u64,
     max_key_limit: Option<crate::transaction::NonNullOutPoint>,
-    pending_payloads: std::collections::VecDeque<Vec<u8>>,
     current_iter: std::vec::IntoIter<TableEntry>,
     peeked: Option<TableEntry>,
 }
 
 impl<'a> StreamingTableReader<'a> {
-    fn new(
-        table: &'a PreparedInputTable,
+    fn from_source(
+        table: StreamingTableSource<'a>,
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     ) -> StreamingTableReader<'a> {
         assert!(table.entry_count >= 1);
-        assert!(table.min_key <= table.max_key);
+        if table.entry_count == 1 {
+            assert_eq!(table.min_key, table.max_key);
+        } else {
+            assert!(table.min_key < table.max_key);
+        }
+        let state = match table.storage {
+            StreamingTableStorage::SingleBlock { root } => {
+                assert!(table.entry_count <= TABLE_DATA_ENTRIES_MAX);
+                StreamingTableState::SingleBlock {
+                    root,
+                    loaded: false,
+                }
+            }
+            StreamingTableStorage::Indexed { index } => {
+                assert!(index.chunks.len() >= 2);
+                assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+                assert_eq!(u32_to_usize(index.total_entries), table.entry_count);
+                let queue_capacity = index
+                    .chunks
+                    .len()
+                    .min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+                StreamingTableState::Indexed {
+                    index,
+                    next_read_chunk: 0,
+                    next_decode_chunk: 0,
+                    pending_payloads: std::collections::VecDeque::with_capacity(queue_capacity),
+                }
+            }
+        };
         StreamingTableReader {
-            table,
-            single_loaded: false,
-            next_read_chunk: 0,
-            next_decode_chunk: 0,
+            state,
+            entry_count: table.entry_count,
+            min_key: table.min_key,
+            max_key: table.max_key,
             decoded_entries_total: 0,
             yielded_entries: 0,
             yielded_bytes: 0,
             max_key_limit,
-            pending_payloads: std::collections::VecDeque::with_capacity(
-                crate::grid::GRID_IO_BATCH_BLOCKS_MAX,
-            ),
             current_iter: Vec::new().into_iter(),
             peeked: None,
         }
+    }
+
+    fn new(
+        table: &'a PreparedInputTable,
+        max_key_limit: Option<crate::transaction::NonNullOutPoint>,
+    ) -> StreamingTableReader<'a> {
+        Self::from_source(StreamingTableSource::from_prepared(table), max_key_limit)
+    }
+
+    fn from_table_meta(meta: &'a TableMeta) -> Result<StreamingTableReader<'a>, ForestError> {
+        Ok(Self::from_source(
+            StreamingTableSource::from_table_meta(meta)?,
+            None,
+        ))
+    }
+
+    fn entry_count(&self) -> usize {
+        self.entry_count
     }
 
     fn clear_max_key_limit(&mut self) {
@@ -6603,93 +6796,181 @@ impl<'a> StreamingTableReader<'a> {
         self.yielded_bytes
     }
 
-    fn fill_next_entry<G: GridReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    #[cfg(test)]
+    fn buffered_entry_count(&self) -> usize {
+        self.current_iter.len() + usize::from(self.peeked.is_some())
+    }
+
+    #[cfg(test)]
+    fn pending_payload_count(&self) -> usize {
+        match &self.state {
+            StreamingTableState::SingleBlock { .. } => 0,
+            StreamingTableState::Indexed {
+                pending_payloads, ..
+            } => pending_payloads.len(),
+        }
+    }
+
+    fn peek_entry(&self) -> Option<&TableEntry> {
+        assert!(self.max_key_limit.is_none());
+        self.peeked.as_ref()
+    }
+
+    fn consume_peeked(&mut self) -> TableEntry {
+        let entry = self.peeked.take().expect("peeked entry present");
+        assert!(self.yielded_entries < self.entry_count);
+        assert!(entry.outpoint() >= self.min_key);
+        assert!(entry.outpoint() <= self.max_key);
+        let entry_bytes = encoded_table_entry_size(&entry);
+        assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
+        self.yielded_entries += 1;
+        self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
+        assert_eq!(
+            self.yielded_entries + self.current_iter.len(),
+            self.decoded_entries_total
+        );
+        entry
+    }
+
+    fn advance<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+        assert!(self.max_key_limit.is_none());
+        assert!(self.peeked.is_some());
+        let previous_outpoint = self.consume_peeked().outpoint();
+        self.fill_next_entry(grid)?;
+        if let Some(next) = self.peeked.as_ref() {
+            assert!(next.outpoint() > previous_outpoint);
+            assert!(next.outpoint() >= self.min_key);
+            assert!(next.outpoint() <= self.max_key);
+        } else {
+            assert_eq!(self.yielded_entries, self.entry_count);
+        }
+        Ok(())
+    }
+
+    fn fill_next_entry<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+        assert_eq!(
+            self.yielded_entries + self.current_iter.len() + usize::from(self.peeked.is_some()),
+            self.decoded_entries_total
+        );
         if self.peeked.is_some() {
             return Ok(());
         }
         if let Some(entry) = self.current_iter.next() {
+            assert!(entry.outpoint() >= self.min_key);
+            assert!(entry.outpoint() <= self.max_key);
             self.peeked = Some(entry);
             return Ok(());
         }
-        match &self.table.storage {
-            PreparedInputStorage::SingleBlock { root } => {
-                if self.single_loaded {
+        match &mut self.state {
+            StreamingTableState::SingleBlock { root, loaded } => {
+                if *loaded {
+                    assert_eq!(self.decoded_entries_total, self.entry_count);
                     return Ok(());
                 }
-                self.single_loaded = true;
-                let payload = grid.read_block(*root, crate::grid::UserBlockKind::TableData)?;
-                let entries = decode_table_data_block(&payload).map_err(ForestError::Corrupt)?;
-                let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataBoundsMismatch,
-                    ));
-                };
-                if entries.len() != self.table.entry_count {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataCountMismatch,
-                    ));
-                }
-                if first.outpoint() != self.table.min_key || last.outpoint() != self.table.max_key {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataBoundsMismatch,
-                    ));
-                }
+                let root = *root;
+                *loaded = true;
+                let entries = read_verified_single_block(
+                    grid,
+                    root,
+                    self.entry_count,
+                    self.min_key,
+                    self.max_key,
+                )?;
                 self.decoded_entries_total = entries.len();
+                assert_eq!(self.decoded_entries_total, self.entry_count);
                 self.current_iter = entries.into_iter();
-                self.peeked = self.current_iter.next();
-                assert!(self.peeked.is_some());
+                let first = self
+                    .current_iter
+                    .next()
+                    .expect("verified single block is non-empty");
+                assert_eq!(first.outpoint(), self.min_key);
+                assert!(first.outpoint() <= self.max_key);
+                self.peeked = Some(first);
                 Ok(())
             }
-            PreparedInputStorage::Indexed { index } => {
-                if self.next_decode_chunk >= index.chunks.len() {
+            StreamingTableState::Indexed {
+                index,
+                next_read_chunk,
+                next_decode_chunk,
+                pending_payloads,
+            } => {
+                let chunk_count = index.chunks.len();
+                assert!(chunk_count >= 2);
+                assert!(chunk_count <= TABLE_INDEX_CHUNKS_MAX);
+                assert!(*next_decode_chunk <= *next_read_chunk);
+                assert!(*next_read_chunk <= chunk_count);
+                assert_eq!(
+                    *next_decode_chunk + pending_payloads.len(),
+                    *next_read_chunk
+                );
+                if *next_decode_chunk == chunk_count {
+                    assert!(pending_payloads.is_empty());
+                    assert_eq!(self.decoded_entries_total, self.entry_count);
                     return Ok(());
                 }
-                if self.pending_payloads.is_empty() {
-                    let batch_end = (self.next_read_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX)
-                        .min(index.chunks.len());
-                    let mut pointers = Vec::with_capacity(batch_end - self.next_read_chunk);
-                    for chunk in &index.chunks[self.next_read_chunk..batch_end] {
-                        pointers.push(chunk.pointer);
+                if pending_payloads.is_empty() {
+                    assert_eq!(*next_read_chunk, *next_decode_chunk);
+                    let batch_end =
+                        (*next_read_chunk + crate::grid::GRID_IO_BATCH_BLOCKS_MAX).min(chunk_count);
+                    let batch_len = batch_end - *next_read_chunk;
+                    assert!(batch_len >= 1);
+                    assert!(batch_len <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+                    let mut pointers = [index.chunks[*next_read_chunk].pointer;
+                        crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
+                    for (slot, chunk) in pointers[..batch_len]
+                        .iter_mut()
+                        .zip(&index.chunks[*next_read_chunk..batch_end])
+                    {
+                        *slot = chunk.pointer;
                     }
-                    let payloads =
-                        grid.read_blocks(&pointers, crate::grid::UserBlockKind::TableData)?;
-                    assert_eq!(payloads.len(), pointers.len());
-                    self.next_read_chunk = batch_end;
-                    self.pending_payloads.extend(payloads);
+                    let payloads = grid.read_blocks(
+                        &pointers[..batch_len],
+                        crate::grid::UserBlockKind::TableData,
+                    )?;
+                    assert_eq!(payloads.len(), batch_len);
+                    *next_read_chunk = batch_end;
+                    pending_payloads.extend(payloads);
                 }
-                let payload = self
-                    .pending_payloads
+                let payload = pending_payloads
                     .pop_front()
                     .expect("non-empty batch produces payload");
-                let chunk_index = self.next_decode_chunk;
-                self.next_decode_chunk += 1;
+                let chunk_index = *next_decode_chunk;
+                *next_decode_chunk += 1;
                 let entries = decode_verified_indexed_chunk_payload(index, chunk_index, &payload)?;
                 self.decoded_entries_total = self
                     .decoded_entries_total
                     .checked_add(entries.len())
                     .expect("decoded entry count fits in usize");
                 let expected_total = u32_to_usize(index.total_entries);
-                if self.decoded_entries_total > expected_total {
-                    return Err(ForestError::Corrupt(
-                        ForestCorruptReason::TableDataCountMismatch,
-                    ));
-                }
-                if self.next_decode_chunk == index.chunks.len()
-                    && self.decoded_entries_total != expected_total
-                {
+                assert_eq!(expected_total, self.entry_count);
+                let remaining_chunks = chunk_count - *next_decode_chunk;
+                let min_final_total = self
+                    .decoded_entries_total
+                    .checked_add(remaining_chunks)
+                    .expect("minimum final entry count fits in usize");
+                let max_final_total = self
+                    .decoded_entries_total
+                    .checked_add(remaining_chunks * TABLE_DATA_ENTRIES_MAX)
+                    .expect("maximum final entry count fits in usize");
+                if min_final_total > expected_total || max_final_total < expected_total {
                     return Err(ForestError::Corrupt(
                         ForestCorruptReason::TableDataCountMismatch,
                     ));
                 }
                 self.current_iter = entries.into_iter();
-                self.peeked = self.current_iter.next();
-                assert!(self.peeked.is_some());
+                let first = self
+                    .current_iter
+                    .next()
+                    .expect("verified indexed chunk is non-empty");
+                assert!(first.outpoint() >= self.min_key);
+                assert!(first.outpoint() <= self.max_key);
+                self.peeked = Some(first);
                 Ok(())
             }
         }
     }
 
-    fn peek_outpoint<G: GridReader>(
+    fn peek_outpoint<G: GridBlockReader>(
         &mut self,
         grid: &G,
     ) -> Result<Option<crate::transaction::NonNullOutPoint>, ForestError> {
@@ -6697,8 +6978,8 @@ impl<'a> StreamingTableReader<'a> {
         let Some(outpoint) = self.peeked.as_ref().map(TableEntry::outpoint) else {
             return Ok(None);
         };
-        assert!(outpoint >= self.table.min_key);
-        assert!(outpoint <= self.table.max_key);
+        assert!(outpoint >= self.min_key);
+        assert!(outpoint <= self.max_key);
         if let Some(limit) = self.max_key_limit
             && outpoint > limit
         {
@@ -6707,7 +6988,10 @@ impl<'a> StreamingTableReader<'a> {
         Ok(Some(outpoint))
     }
 
-    fn take_entry<G: GridReader>(&mut self, grid: &G) -> Result<Option<TableEntry>, ForestError> {
+    fn take_entry<G: GridBlockReader>(
+        &mut self,
+        grid: &G,
+    ) -> Result<Option<TableEntry>, ForestError> {
         self.fill_next_entry(grid)?;
         if let Some(limit) = self.max_key_limit
             && let Some(entry) = self.peeked.as_ref()
@@ -6715,26 +6999,22 @@ impl<'a> StreamingTableReader<'a> {
         {
             return Ok(None);
         }
-        if let Some(entry) = self.peeked.take() {
+        if self.peeked.is_some() {
+            let entry = self.consume_peeked();
             if let Some(limit) = self.max_key_limit {
                 assert!(entry.outpoint() <= limit);
             }
-            assert!(self.yielded_entries < self.table.entry_count);
-            let entry_bytes = encoded_table_entry_size(&entry);
-            assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
-            self.yielded_entries += 1;
-            self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
             Ok(Some(entry))
         } else {
             Ok(None)
         }
     }
 
-    fn verify_exhausted<G: GridReader>(&mut self, grid: &G) -> Result<(), ForestError> {
+    fn verify_exhausted<G: GridBlockReader>(&mut self, grid: &G) -> Result<(), ForestError> {
         self.clear_max_key_limit();
         self.fill_next_entry(grid)?;
         assert!(self.peeked.is_none());
-        assert_eq!(self.yielded_entries, self.table.entry_count);
+        assert_eq!(self.yielded_entries, self.entry_count);
         Ok(())
     }
 }
@@ -18718,6 +18998,833 @@ mod tests {
                 super::ForestError::Table(super::TableError::UnsortedOrDuplicateEntries)
             ))
         ));
+    }
+
+    struct CountingBlockReader<'a, G> {
+        inner: &'a G,
+        table_index_reads: std::cell::Cell<usize>,
+        table_data_reads: std::cell::Cell<usize>,
+        read_blocks_calls: std::cell::Cell<usize>,
+        max_batch_len: std::cell::Cell<usize>,
+    }
+
+    impl<'a, G> CountingBlockReader<'a, G> {
+        fn new(inner: &'a G) -> CountingBlockReader<'a, G> {
+            CountingBlockReader {
+                inner,
+                table_index_reads: std::cell::Cell::new(0),
+                table_data_reads: std::cell::Cell::new(0),
+                read_blocks_calls: std::cell::Cell::new(0),
+                max_batch_len: std::cell::Cell::new(0),
+            }
+        }
+
+        fn record_kind(&self, kind: crate::grid::UserBlockKind, count: usize) {
+            match kind {
+                crate::grid::UserBlockKind::TableIndex => {
+                    self.table_index_reads
+                        .set(self.table_index_reads.get() + count);
+                }
+                crate::grid::UserBlockKind::TableData => {
+                    self.table_data_reads
+                        .set(self.table_data_reads.get() + count);
+                }
+                crate::grid::UserBlockKind::Manifest
+                | crate::grid::UserBlockKind::Filter
+                | crate::grid::UserBlockKind::Forest => {}
+            }
+        }
+    }
+
+    impl<G: crate::grid::GridBlockReader> crate::grid::GridBlockReader for CountingBlockReader<'_, G> {
+        fn read_block_into<'a>(
+            &self,
+            pointer: crate::grid::BlockPointer,
+            expected_kind: crate::grid::UserBlockKind,
+            scratch: &'a mut crate::storage::AlignedSectorBuf,
+        ) -> Result<&'a [u8], crate::grid::GridError> {
+            self.record_kind(expected_kind, 1);
+            self.inner.read_block_into(pointer, expected_kind, scratch)
+        }
+
+        fn read_blocks(
+            &self,
+            pointers: &[crate::grid::BlockPointer],
+            expected_kind: crate::grid::UserBlockKind,
+        ) -> Result<Vec<Vec<u8>>, crate::grid::GridError> {
+            self.read_blocks_calls.set(self.read_blocks_calls.get() + 1);
+            self.max_batch_len
+                .set(self.max_batch_len.get().max(pointers.len()));
+            self.record_kind(expected_kind, pointers.len());
+            self.inner.read_blocks(pointers, expected_kind)
+        }
+    }
+
+    #[test]
+    fn scan_streams_indexed_and_single_block_tables_without_table_index_reads() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(crate::storage::FileId::UtxoGrid, 2048);
+
+        let l0_indexed_table = make_sorted_table(10_000, 1_500, 220, false);
+        let l1_combined = make_sorted_table(20_000, 1_516, 220, false);
+        let l1_all_entries = l1_combined.entries().to_vec();
+        let l1_indexed_table = super::Table::build(l1_all_entries[..1_500].to_vec()).unwrap();
+        let l1_single_table = super::Table::build(l1_all_entries[1_500..].to_vec()).unwrap();
+
+        let shadowed_l0_op = l0_indexed_table.entries()[0].outpoint();
+        let tombstoned_l0_op = l0_indexed_table.entries()[1].outpoint();
+        let nursery_tombstoned_op = l0_indexed_table.entries()[2].outpoint();
+        let shadowed_coin = make_coin(77_777, vec![0x51, 0x52], 99, true, 999_999);
+        let nursery_coin_op = make_outpoint(999_999, 0);
+        let nursery_coin = make_coin(88_888, vec![0x51; 20], 100, false, 1_000_000);
+
+        let mut l0_override_entries = vec![
+            super::TableEntry::new(
+                shadowed_l0_op,
+                super::TableValue::Coin(shadowed_coin.clone()),
+            ),
+            super::TableEntry::new(tombstoned_l0_op, super::TableValue::Tombstone),
+        ];
+        l0_override_entries.sort_by_key(super::TableEntry::outpoint);
+        let l0_single_table = super::Table::build(l0_override_entries).unwrap();
+
+        let (l0_single_meta, l0_indexed_meta, l1_indexed_meta, l1_single_meta) = {
+            let mut writer = grid.as_writer(&mut storage);
+            (
+                super::write_table_meta_to_grid(&mut writer, 1, &l0_single_table).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 2, &l0_indexed_table).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 3, &l1_indexed_table).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 4, &l1_single_table).unwrap(),
+            )
+        };
+        assert!(!l0_single_meta.is_indexed());
+        assert!(l0_indexed_meta.is_indexed());
+        assert!(l1_indexed_meta.is_indexed());
+        assert!(!l1_single_meta.is_indexed());
+
+        let expected_data_blocks = usize::try_from(
+            l0_single_meta.data_block_count()
+                + l0_indexed_meta.data_block_count()
+                + l1_indexed_meta.data_block_count()
+                + l1_single_meta.data_block_count(),
+        )
+        .unwrap();
+
+        let mut manifest = super::LevelManifest::empty();
+        manifest.next_table_id = 5;
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(l0_single_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(l0_indexed_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).push(l1_indexed_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).push(l1_single_meta);
+
+        let mut nursery_entries = vec![
+            super::TableEntry::new(nursery_tombstoned_op, super::TableValue::Tombstone),
+            super::TableEntry::new(
+                nursery_coin_op,
+                super::TableValue::Coin(nursery_coin.clone()),
+            ),
+        ];
+        nursery_entries.sort_by_key(super::TableEntry::outpoint);
+
+        let mut expected_map = std::collections::BTreeMap::new();
+        for entry in l1_single_table
+            .entries()
+            .iter()
+            .chain(l1_indexed_table.entries().iter())
+            .chain(l0_indexed_table.entries().iter())
+            .chain(l0_single_table.entries().iter())
+            .chain(nursery_entries.iter())
+        {
+            match &entry.value {
+                super::TableValue::Coin(coin) => {
+                    expected_map.insert(entry.outpoint(), coin.clone());
+                }
+                super::TableValue::Tombstone => {
+                    expected_map.remove(&entry.outpoint());
+                }
+            }
+        }
+        let expected: Vec<_> = expected_map.into_iter().collect();
+
+        let grid_reader = grid.as_reader(&storage);
+        let counting_reader = CountingBlockReader::new(&grid_reader);
+        let mut scanned = Vec::new();
+        super::for_each_coin_from_reader(
+            &counting_reader,
+            nursery_entries,
+            &manifest,
+            |op, coin| {
+                scanned.push((op, coin.clone()));
+            },
+        )
+        .unwrap();
+
+        assert_eq!(counting_reader.table_index_reads.get(), 0);
+        assert!(counting_reader.read_blocks_calls.get() > 0);
+        assert!(counting_reader.max_batch_len.get() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+        assert_eq!(counting_reader.table_data_reads.get(), expected_data_blocks);
+        assert_eq!(scanned, expected);
+    }
+
+    #[test]
+    fn scan_first_coin_reads_at_most_one_batch_per_active_cursor() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(crate::storage::FileId::UtxoGrid, 4096);
+
+        let l0_a = make_sorted_table(1_000, 3_000, 220, false);
+        let l0_b = make_sorted_table(50_000, 3_000, 220, false);
+        let l1_a = make_sorted_table(100_000, 3_000, 220, false);
+        let l1_b = make_sorted_table(200_000, 3_000, 220, false);
+
+        let (l0_a_meta, l0_b_meta, l1_a_meta, l1_b_meta) = {
+            let mut writer = grid.as_writer(&mut storage);
+            (
+                super::write_table_meta_to_grid(&mut writer, 1, &l0_a).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 2, &l0_b).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 3, &l1_a).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 4, &l1_b).unwrap(),
+            )
+        };
+        for meta in [&l0_a_meta, &l0_b_meta, &l1_a_meta, &l1_b_meta] {
+            assert!(
+                usize::try_from(meta.data_block_count()).unwrap()
+                    > 2 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+            );
+        }
+
+        let initial_tables_blocks = usize::try_from(
+            l0_a_meta.data_block_count()
+                + l0_b_meta.data_block_count()
+                + l1_a_meta.data_block_count(),
+        )
+        .unwrap();
+
+        let mut manifest = super::LevelManifest::empty();
+        manifest.next_table_id = 5;
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(l0_a_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[0]).push(l0_b_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).push(l1_a_meta);
+        std::sync::Arc::make_mut(&mut manifest.levels[1]).push(l1_b_meta);
+
+        let grid_reader = grid.as_reader(&storage);
+        let counting_reader = CountingBlockReader::new(&grid_reader);
+        let mut yielded = 0usize;
+        let result = super::try_for_each_coin_from_reader(
+            &counting_reader,
+            Vec::new(),
+            &manifest,
+            |_, _| -> Result<(), ()> {
+                yielded += 1;
+                Err(())
+            },
+        );
+        assert!(matches!(result, Err(super::CoinVisitError::Visit(()))));
+        assert_eq!(yielded, 1);
+        assert_eq!(counting_reader.table_index_reads.get(), 0);
+        assert_eq!(counting_reader.read_blocks_calls.get(), 3);
+        assert_eq!(
+            counting_reader.max_batch_len.get(),
+            crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+        );
+        assert_eq!(
+            counting_reader.table_data_reads.get(),
+            3 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+        );
+        assert!(counting_reader.table_data_reads.get() < initial_tables_blocks);
+    }
+
+    #[test]
+    fn scan_streaming_rejects_corrupt_counts_unsorted_keys_and_mismatched_bounds() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(crate::storage::FileId::UtxoGrid, 2048);
+
+        let indexed_table = make_sorted_table(10_000, 1_500, 220, false);
+        let single_table = make_sorted_table(50_000, 16, 40, false);
+        let (indexed_meta, single_meta) = {
+            let mut writer = grid.as_writer(&mut storage);
+            (
+                super::write_table_meta_to_grid(&mut writer, 1, &indexed_table).unwrap(),
+                super::write_table_meta_to_grid(&mut writer, 2, &single_table).unwrap(),
+            )
+        };
+        let super::TableMetaStorage::Indexed { index_root, index } = &indexed_meta.storage else {
+            panic!("expected indexed table");
+        };
+        assert!(index.chunks.len() >= 3);
+
+        let overlap_table = super::Table::build(vec![
+            super::TableEntry::new(index.chunks[0].last_key, super::TableValue::Tombstone),
+            super::TableEntry::new(index.chunks[1].last_key, super::TableValue::Tombstone),
+        ])
+        .unwrap();
+        let overlap_pointer = {
+            let mut writer = grid.as_writer(&mut storage);
+            let written = super::write_table_to_grid(&mut writer, &overlap_table).unwrap();
+            match written.storage {
+                super::TableMetaStorage::SingleBlock { root } => root,
+                super::TableMetaStorage::Indexed { .. } => panic!("expected single block"),
+            }
+        };
+
+        let make_indexed_meta = |mut_index: super::TableIndex,
+                                 entry_count: std::num::NonZeroU32,
+                                 min_key: crate::transaction::NonNullOutPoint,
+                                 max_key: crate::transaction::NonNullOutPoint|
+         -> std::sync::Arc<super::TableMeta> {
+            std::sync::Arc::new(super::TableMeta {
+                id: indexed_meta.id,
+                storage: super::TableMetaStorage::Indexed {
+                    index_root: *index_root,
+                    index: std::sync::Arc::new(mut_index),
+                },
+                entry_count,
+                byte_size: indexed_meta.byte_size,
+                min_key,
+                max_key,
+                filter_len: indexed_meta.filter_len,
+                filter_blocks: indexed_meta.filter_blocks.clone(),
+                filter: indexed_meta.filter.clone(),
+            })
+        };
+
+        let run_scan =
+            |meta: std::sync::Arc<super::TableMeta>| -> (Result<(), super::ForestError>, usize, usize) {
+                let mut manifest = super::LevelManifest::empty();
+                manifest.next_table_id = 3;
+                std::sync::Arc::make_mut(&mut manifest.levels[0]).push(meta);
+                let reader = grid.as_reader(&storage);
+                let counting_reader = CountingBlockReader::new(&reader);
+                let result = super::for_each_coin_from_reader(
+                    &counting_reader,
+                    Vec::new(),
+                    &manifest,
+                    |_, _| {},
+                );
+                (
+                    result,
+                    counting_reader.table_index_reads.get(),
+                    counting_reader.table_data_reads.get(),
+                )
+            };
+
+        let mut too_many_index = (**index).clone();
+        too_many_index.total_entries -= 1;
+        let too_many_meta = make_indexed_meta(
+            too_many_index,
+            std::num::NonZeroU32::new(indexed_meta.entry_count.get() - 1).unwrap(),
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, _) = run_scan(too_many_meta);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut too_few_index = (**index).clone();
+        too_few_index.total_entries += 1;
+        let too_few_meta = make_indexed_meta(
+            too_few_index,
+            std::num::NonZeroU32::new(indexed_meta.entry_count.get() + 1).unwrap(),
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, _) = run_scan(too_few_meta);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut empty_chunks_index = (**index).clone();
+        empty_chunks_index.chunks.clear();
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            empty_chunks_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut one_chunk_index = (**index).clone();
+        one_chunk_index.chunks.truncate(1);
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            one_chunk_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut too_many_chunks_index = (**index).clone();
+        let extra_chunks = super::TABLE_INDEX_CHUNKS_MAX + 1 - too_many_chunks_index.chunks.len();
+        for _ in 0..extra_chunks {
+            too_many_chunks_index.chunks.push(index.chunks[0].clone());
+        }
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            too_many_chunks_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mismatched_meta_count = make_indexed_meta(
+            (**index).clone(),
+            std::num::NonZeroU32::new(indexed_meta.entry_count.get() + 1).unwrap(),
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, data_reads) = run_scan(mismatched_meta_count);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut below_chunk_count_index = (**index).clone();
+        let below_count = u32::try_from(index.chunks.len() - 1).unwrap();
+        below_chunk_count_index.total_entries = below_count;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            below_chunk_count_index,
+            std::num::NonZeroU32::new(below_count).unwrap(),
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mut above_chunk_cap_index = (**index).clone();
+        let above_cap =
+            u32::try_from(index.chunks.len() * super::TABLE_DATA_ENTRIES_MAX + 1).unwrap();
+        above_chunk_cap_index.total_entries = above_cap;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            above_chunk_cap_index,
+            std::num::NonZeroU32::new(above_cap).unwrap(),
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let mismatched_meta_min_bounds = make_indexed_meta(
+            (**index).clone(),
+            indexed_meta.entry_count,
+            make_outpoint(1, 0),
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, data_reads) = run_scan(mismatched_meta_min_bounds);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let mismatched_meta_max_bounds = make_indexed_meta(
+            (**index).clone(),
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            make_outpoint(1, 0),
+        );
+        let (res, idx_reads, data_reads) = run_scan(mismatched_meta_max_bounds);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let smallest_key = crate::transaction::NonNullOutPoint::from_txid_vout(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0u8; 32]),
+            0,
+        );
+        assert!(smallest_key < indexed_meta.min_key);
+        assert!(smallest_key < single_meta.min_key);
+
+        let mut first_before_min_index = (**index).clone();
+        first_before_min_index.chunks[0].last_key = smallest_key;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            first_before_min_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexUnsorted
+            ))
+        );
+
+        let mut unsorted_chunks_index = (**index).clone();
+        unsorted_chunks_index.chunks[0].last_key = unsorted_chunks_index.chunks[1].last_key;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            unsorted_chunks_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexUnsorted
+            ))
+        );
+
+        let mut inverted_bounds_index = (**index).clone();
+        inverted_bounds_index.chunks.last_mut().unwrap().last_key = smallest_key;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            inverted_bounds_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            smallest_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexUnsorted
+            ))
+        );
+
+        let mut dup_chunk_addr_index = (**index).clone();
+        dup_chunk_addr_index.chunks[1].pointer = dup_chunk_addr_index.chunks[0].pointer;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            dup_chunk_addr_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexDuplicateAddress
+            ))
+        );
+
+        let mut bad_chunk_bound_index = (**index).clone();
+        bad_chunk_bound_index.chunks[0].last_key = bad_chunk_bound_index.min_key;
+        let bad_chunk_bound_meta = make_indexed_meta(
+            bad_chunk_bound_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, _) = run_scan(bad_chunk_bound_meta);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let mut unsorted_data_index = (**index).clone();
+        unsorted_data_index.chunks[1].pointer = overlap_pointer;
+        let (res, idx_reads, data_reads) = run_scan(make_indexed_meta(
+            unsorted_data_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        ));
+        assert_eq!(idx_reads, 0);
+        assert!(data_reads > 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataUnsorted
+            ))
+        );
+
+        let mut dup_addr_index = (**index).clone();
+        dup_addr_index.chunks[0].pointer.address = index_root.address;
+        let dup_addr_meta = make_indexed_meta(
+            dup_addr_index,
+            indexed_meta.entry_count,
+            indexed_meta.min_key,
+            indexed_meta.max_key,
+        );
+        let (res, idx_reads, data_reads) = run_scan(dup_addr_meta);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexDuplicateAddress
+            ))
+        );
+
+        let single_bad_count = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: std::num::NonZeroU32::new(single_meta.entry_count.get() + 1).unwrap(),
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: single_meta.max_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, _) = run_scan(single_bad_count);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let single_over_max_entries = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: std::num::NonZeroU32::new(
+                u32::try_from(super::TABLE_DATA_ENTRIES_MAX + 1).unwrap(),
+            )
+            .unwrap(),
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: single_meta.max_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_over_max_entries);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        );
+
+        let single_bad_min_bounds = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: single_meta.entry_count,
+            byte_size: single_meta.byte_size,
+            min_key: smallest_key,
+            max_key: single_meta.max_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_bad_min_bounds);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 1);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let single_inverted_bounds = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: single_meta.entry_count,
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: smallest_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_inverted_bounds);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let largest_key = crate::transaction::NonNullOutPoint::from_txid_vout(
+            bitcoin_hashes::sha256d::Hash::from_byte_array([0xffu8; 32]),
+            0,
+        );
+        assert!(largest_key > single_meta.max_key);
+        let single_bad_max_bounds = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: single_meta.entry_count,
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: largest_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_bad_max_bounds);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 1);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let single_equal_bounds_multi_entry = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: single_meta.entry_count,
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: single_meta.min_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_equal_bounds_multi_entry);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+
+        let single_mismatched_one_entry = std::sync::Arc::new(super::TableMeta {
+            id: single_meta.id,
+            storage: single_meta.storage.clone(),
+            entry_count: std::num::NonZeroU32::new(1).unwrap(),
+            byte_size: single_meta.byte_size,
+            min_key: single_meta.min_key,
+            max_key: single_meta.max_key,
+            filter_len: single_meta.filter_len,
+            filter_blocks: single_meta.filter_blocks.clone(),
+            filter: single_meta.filter.clone(),
+        });
+        let (res, idx_reads, data_reads) = run_scan(single_mismatched_one_entry);
+        assert_eq!(idx_reads, 0);
+        assert_eq!(data_reads, 0);
+        assert_eq!(
+            res,
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        );
+    }
+
+    #[test]
+    fn scan_streaming_bounds_peak_decoded_entries_to_single_chunk_with_identical_stats() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let mut grid = crate::grid::ExternalGrid::new_empty(crate::storage::FileId::UtxoGrid, 2048);
+
+        let indexed_table = make_sorted_table(10_000, 3_000, 220, false);
+        let meta = {
+            let mut writer = grid.as_writer(&mut storage);
+            super::write_table_meta_to_grid(&mut writer, 1, &indexed_table).unwrap()
+        };
+        assert!(
+            usize::try_from(meta.data_block_count()).unwrap()
+                > 2 * crate::grid::GRID_IO_BATCH_BLOCKS_MAX
+        );
+
+        let reader = grid.as_reader(&storage);
+        let (baseline_entries, _) = super::read_table_entries_with_blocks(&reader, &meta).unwrap();
+        let baseline_count = baseline_entries.len();
+        let baseline_bytes: u64 = baseline_entries
+            .iter()
+            .map(|entry| u64::try_from(super::encoded_table_entry_size(entry)).unwrap())
+            .sum();
+        let baseline_amount: i64 = baseline_entries
+            .iter()
+            .filter_map(|entry| match &entry.value {
+                super::TableValue::Coin(coin) => Some(coin.value().satoshis()),
+                super::TableValue::Tombstone => None,
+            })
+            .sum();
+
+        let mut cursor =
+            super::LevelCursor::from_tables(&reader, std::slice::from_ref(&meta)).unwrap();
+        let mut peak_decoded_entries = 0usize;
+        let mut peak_pending_payloads = 0usize;
+        let mut streamed_count = 0usize;
+        let mut streamed_amount = 0i64;
+        let mut last_yielded_bytes = 0u64;
+
+        for _ in 0..=baseline_count {
+            let Some(entry) = cursor.current() else {
+                break;
+            };
+            if let super::LevelCursor::Table { reader: active, .. } = &cursor {
+                peak_decoded_entries = peak_decoded_entries.max(active.buffered_entry_count());
+                peak_pending_payloads = peak_pending_payloads.max(active.pending_payload_count());
+                assert!(active.yielded_bytes() >= last_yielded_bytes);
+                last_yielded_bytes = active.yielded_bytes();
+            }
+            streamed_count += 1;
+            if let super::TableValue::Coin(coin) = &entry.value {
+                streamed_amount += coin.value().satoshis();
+            }
+            cursor.advance(&reader).unwrap();
+        }
+
+        assert!(cursor.current().is_none());
+        assert_eq!(streamed_count, baseline_count);
+        assert_eq!(streamed_amount, baseline_amount);
+        assert!(last_yielded_bytes > 0);
+        assert!(last_yielded_bytes < baseline_bytes);
+        assert!(peak_decoded_entries <= super::TABLE_DATA_ENTRIES_MAX);
+        assert!(peak_decoded_entries < baseline_count / 4);
+        assert!(peak_pending_payloads < crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
     }
 
     #[derive(Debug, Default)]
