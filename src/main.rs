@@ -761,10 +761,7 @@ async fn run_opened(
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
-                rpc_options.auth.cookie(),
-                &rpc_options.allow_list,
-                &rpc_options.whitelist,
-                rpc_options.rest,
+                rpc_options,
             ))
         }
     };
@@ -777,16 +774,18 @@ async fn run_opened(
     };
     let rpc = match rpc {
         None => None,
-        Some((server, rpc_listener, address, cookie, allow_list, whitelist, rest)) => {
+        Some((server, rpc_listener, address, rpc_options)) => {
             log(&elo::logging::Event::Rpc {
                 address,
-                cookie,
-                allow_list,
-                whitelist,
-                rest,
+                cookie: rpc_options.auth.cookie(),
+                allow_list: &rpc_options.allow_list,
+                whitelist: &rpc_options.whitelist,
+                rest: rpc_options.rest,
             })
             .map_err(RunFailure::Stdout)?;
-            if let Some(event) = rpc_exposed_event(address, allow_list, rest) {
+            if let Some(event) =
+                rpc_exposed_event(address, &rpc_options.allow_list, rpc_options.rest)
+            {
                 log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
@@ -1434,13 +1433,14 @@ fn rpc_exposed_event(
     allow_list: &elo::rpc::RpcAllowList,
     rest: bool,
 ) -> Option<elo::logging::Event<'static>> {
+    assert_ne!(address.port(), 0);
     if address.ip().to_canonical().is_loopback() {
         return None;
     }
-    if !allow_list.allows_non_loopback() {
-        return None;
+    match allow_list.scope() {
+        elo::rpc::RpcAllowScope::Loopback => None,
+        elo::rpc::RpcAllowScope::Remote => Some(elo::logging::Event::RpcExposed { address, rest }),
     }
-    Some(elo::logging::Event::RpcExposed { address, rest })
 }
 
 fn zmq_exposed_events(

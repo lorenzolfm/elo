@@ -589,7 +589,8 @@ start at the replayed state. The two reorg counters start at 0.
 With `--rpc`, elo serves JSON-RPC at `POST /` (and `GET /rest/...` when `--rest` is enabled).
 The flag takes a port on `127.0.0.1`, or an address and a port, such as `127.0.0.1:8332`. Port 0
 takes a free port. Before it dials, elo logs an `rpc` line with the bound address, the path of the
-cookie file, if any, and, with `--rest`, `rest=true`. Any other path gets `404`, and another method
+cookie file, if any, `rest=true` with `--rest`, and the access-control posture (`allowip`,
+`allowip_count`, `whitelist_rules`, and `default_allow`). Any other path gets `404`, and another method
 on `/` gets `405` with `Allow: POST`.
 
 Keep RPC on loopback. HTTP Basic sends the credentials over unencrypted HTTP.

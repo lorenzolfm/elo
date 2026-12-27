@@ -9,6 +9,15 @@ const _: () = assert!(BANNED_MAX >= 1);
 
 const IPV4_BITS: u8 = 32;
 const IPV6_BITS: u8 = 128;
+const IPV4_LOOPBACK_NETWORK: u32 = u32::from_be_bytes([127, 0, 0, 0]);
+const IPV4_LOOPBACK_PREFIX: u8 = 8;
+const IPV6_LOOPBACK_NETWORK: u128 = 1;
+
+const _: () = assert!(IPV4_LOOPBACK_PREFIX <= IPV4_BITS);
+const _: () = assert!(
+    IPV4_LOOPBACK_NETWORK & (u32::MAX << (IPV4_BITS - IPV4_LOOPBACK_PREFIX))
+        == IPV4_LOOPBACK_NETWORK
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Range {
@@ -85,14 +94,14 @@ impl Subnet {
 
     pub(crate) const fn loopback_v4() -> Subnet {
         Subnet(Range::Ipv4 {
-            network: u32::from_be_bytes([127, 0, 0, 0]),
-            prefix: 8,
+            network: IPV4_LOOPBACK_NETWORK,
+            prefix: IPV4_LOOPBACK_PREFIX,
         })
     }
 
     pub(crate) const fn loopback_v6() -> Subnet {
         Subnet(Range::Ipv6 {
-            network: 1,
+            network: IPV6_LOOPBACK_NETWORK,
             prefix: IPV6_BITS,
         })
     }
@@ -116,12 +125,18 @@ impl Subnet {
             Range::Ipv4 { network, prefix } => {
                 assert!(prefix <= IPV4_BITS);
                 assert_eq!(network & ipv4_mask(prefix), network);
-                prefix >= 8 && (network & ipv4_mask(8)) == u32::from_be_bytes([127, 0, 0, 0])
+                prefix >= IPV4_LOOPBACK_PREFIX
+                    && (network & ipv4_mask(IPV4_LOOPBACK_PREFIX)) == IPV4_LOOPBACK_NETWORK
             }
             Range::Ipv6 { network, prefix } => {
                 assert!(prefix <= IPV6_BITS);
                 assert_eq!(network & ipv6_mask(prefix), network);
-                prefix == IPV6_BITS && network == 1
+                assert!(
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(network))
+                        .to_canonical()
+                        .is_ipv6()
+                );
+                prefix == IPV6_BITS && network == IPV6_LOOPBACK_NETWORK
             }
             Range::Onion(_) => false,
         }
@@ -465,6 +480,7 @@ mod tests {
             "127.0.0.1/32",
             "127.0.0.0/16",
             "127.255.255.255/32",
+            "::ffff:127.0.0.0/8",
             "::ffff:127.0.0.1",
             "::ffff:127.0.0.1/32",
             "::1",
@@ -475,12 +491,15 @@ mod tests {
         }
         for text in [
             "126.0.0.0/7",
+            "127.0.0.1/7",
             "0.0.0.0/0",
             "128.0.0.0/8",
             "10.0.0.0/8",
             "192.0.2.1/32",
+            "::ffff:126.0.0.0/7",
             "::ffff:192.0.2.1",
             "::/127",
+            "::1/127",
             "::/0",
             "::2/128",
             "2001:db8::/32",

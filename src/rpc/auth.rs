@@ -42,6 +42,21 @@ impl std::fmt::Display for RpcAllowIp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcAllowScope {
+    Loopback,
+    Remote,
+}
+
+impl RpcAllowScope {
+    pub const fn name(self) -> &'static str {
+        match self {
+            RpcAllowScope::Loopback => "loopback",
+            RpcAllowScope::Remote => "remote",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpcAllowList {
     entries: Vec<RpcAllowIp>,
@@ -67,16 +82,19 @@ impl RpcAllowList {
         self.entries.iter().any(|subnet| subnet.contains(ip))
     }
 
-    pub fn allows_non_loopback(&self) -> bool {
+    pub fn scope(&self) -> RpcAllowScope {
         assert!(!self.entries.is_empty());
         assert!(self.entries.len() <= RPC_ALLOWIP_MAX);
-        self.entries.iter().any(|subnet| !subnet.is_loopback())
+        if self.entries.iter().all(|subnet| subnet.is_loopback()) {
+            RpcAllowScope::Loopback
+        } else {
+            RpcAllowScope::Remote
+        }
     }
 
-    pub fn entry_count(&self) -> usize {
-        assert!(!self.entries.is_empty());
+    pub fn entry_count(&self) -> std::num::NonZeroUsize {
         assert!(self.entries.len() <= RPC_ALLOWIP_MAX);
-        self.entries.len()
+        std::num::NonZeroUsize::new(self.entries.len()).expect("RpcAllowList is never empty")
     }
 }
 
@@ -563,8 +581,9 @@ mod tests {
     #[test]
     fn allow_list_and_whitelist_report_loopback_reachability_and_counts() {
         let default_allow_list = super::RpcAllowList::loopback();
-        assert!(!default_allow_list.allows_non_loopback());
-        assert_eq!(default_allow_list.entry_count(), 2);
+        assert_eq!(default_allow_list.scope(), super::RpcAllowScope::Loopback);
+        assert_eq!(default_allow_list.scope().name(), "loopback");
+        assert_eq!(default_allow_list.entry_count().get(), 2);
 
         let loopback_subsets = super::RpcAllowList::new(vec![
             super::RpcAllowIp::parse("127.0.0.1/32").unwrap(),
@@ -572,8 +591,8 @@ mod tests {
             super::RpcAllowIp::parse("::ffff:127.0.0.1").unwrap(),
             super::RpcAllowIp::parse("::1/128").unwrap(),
         ]);
-        assert!(!loopback_subsets.allows_non_loopback());
-        assert_eq!(loopback_subsets.entry_count(), 4);
+        assert_eq!(loopback_subsets.scope(), super::RpcAllowScope::Loopback);
+        assert_eq!(loopback_subsets.entry_count().get(), 4);
 
         for remote in ["126.0.0.0/7", "0.0.0.0/0", "::/127", "10.0.0.0/24"] {
             let entry = super::RpcAllowIp::parse(remote).unwrap();
@@ -582,8 +601,9 @@ mod tests {
                 super::RpcAllowIp::parse("127.0.0.1").unwrap(),
                 entry,
             ]);
-            assert!(mixed.allows_non_loopback(), "{remote}");
-            assert_eq!(mixed.entry_count(), 2, "{remote}");
+            assert_eq!(mixed.scope(), super::RpcAllowScope::Remote, "{remote}");
+            assert_eq!(mixed.scope().name(), "remote", "{remote}");
+            assert_eq!(mixed.entry_count().get(), 2, "{remote}");
         }
 
         let default_whitelist = super::RpcWhitelist::default();

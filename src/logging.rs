@@ -531,12 +531,7 @@ impl Event<'_> {
                 if rest {
                     line.field("rest", true);
                 }
-                let allowip = if allow_list.allows_non_loopback() {
-                    "remote"
-                } else {
-                    "loopback"
-                };
-                line.field("allowip", allowip);
+                line.field("allowip", allow_list.scope().name());
                 line.field("allowip_count", allow_list.entry_count());
                 line.field("whitelist_rules", whitelist.rule_count());
                 line.field("default_allow", whitelist.default_allow());
