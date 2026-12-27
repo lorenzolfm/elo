@@ -640,17 +640,22 @@ pub mod fuzz {
                 0,
             );
             let keys = super::siphash_keys(&cmpct_block.header(), cmpct_block.nonce());
+            let mut wanted: std::collections::HashSet<crate::protocol::ShortTxId> =
+                cmpct_block.short_ids().iter().copied().collect();
             let mut mempool_matches = Vec::new();
             for prefilled in cmpct_block.prefilled_txns().iter().take(4) {
                 let mut raw = Vec::new();
                 prefilled.transaction().encode(&mut raw);
                 let wtxid = prefilled.transaction().wtxid();
                 manager.record_recent_tx(wtxid, raw.clone());
-                mempool_matches.push(super::MempoolMatch {
-                    short_id: super::short_tx_id(keys, wtxid),
-                    wtxid,
-                    raw,
-                });
+                let short_id = super::short_tx_id(keys, wtxid);
+                if wanted.remove(&short_id) {
+                    mempool_matches.push(super::MempoolMatch {
+                        short_id,
+                        wtxid,
+                        raw,
+                    });
+                }
             }
             let _ = manager.init_compact_block(
                 peer,
@@ -1145,5 +1150,56 @@ mod tests {
         assert_eq!(manager.partial_count(), 1);
         manager.clear();
         assert_eq!(manager.partial_count(), 0);
+    }
+
+    #[test]
+    fn fuzz_compact_block_handles_corpus_and_fewer_short_ids_than_prefilled() {
+        for entry in std::fs::read_dir("fuzz/corpus/compact_block").unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            super::fuzz::compact_block(&bytes);
+        }
+
+        let header = sample_header(23);
+        let nonce = 77u64;
+        let keys = super::siphash_keys(&header, nonce);
+        let coinbase = sample_coinbase(1);
+        let tx = sample_spend_tx(8, 25_000);
+        let coinbase_sid = super::short_tx_id(keys, coinbase.wtxid());
+
+        let prefilled_only = crate::protocol::CmpctBlock::new(
+            header,
+            nonce,
+            Vec::new(),
+            vec![crate::protocol::PrefilledTransaction::new(
+                0,
+                coinbase.clone(),
+            )],
+        )
+        .unwrap();
+        let mut encoded = Vec::new();
+        prefilled_only.encode(&mut encoded);
+        super::fuzz::compact_block(&encoded);
+
+        let fewer_short_ids = crate::protocol::CmpctBlock::new(
+            header,
+            nonce,
+            vec![coinbase_sid],
+            vec![
+                crate::protocol::PrefilledTransaction::new(0, coinbase),
+                crate::protocol::PrefilledTransaction::new(2, tx.clone()),
+            ],
+        )
+        .unwrap();
+        encoded.clear();
+        fewer_short_ids.encode(&mut encoded);
+        super::fuzz::compact_block(&encoded);
+
+        let block_txn = crate::protocol::BlockTxn {
+            block_hash: header.hash(),
+            transactions: vec![tx],
+        };
+        encoded.clear();
+        block_txn.encode(&mut encoded);
+        super::fuzz::compact_block(&encoded);
     }
 }
