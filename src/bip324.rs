@@ -511,20 +511,29 @@ fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; T
     poly1305.finalize()
 }
 
-fn check_split_cipher_len(
+struct SplitCipherLens {
     plain1_len: usize,
     plain2_len: usize,
     cipher_len: usize,
-) -> Result<usize, Error> {
-    let plain_len = plain1_len.saturating_add(plain2_len);
-    let expected_len = plain_len.saturating_add(TAG_LEN);
-    if cipher_len != expected_len {
-        return Err(Error::LengthMismatch {
-            expected: expected_len,
-            actual: cipher_len,
-        });
+}
+
+fn check_split_cipher_len(lens: SplitCipherLens) -> Result<usize, Error> {
+    let plain_len = lens.plain1_len.checked_add(lens.plain2_len);
+    let expected_len = plain_len.and_then(|len| len.checked_add(TAG_LEN));
+    match (plain_len, expected_len) {
+        (Some(plain_len), Some(expected_len)) if lens.cipher_len == expected_len => {
+            assert_eq!(plain_len - lens.plain1_len, lens.plain2_len);
+            assert_eq!(lens.cipher_len - plain_len, TAG_LEN);
+            Ok(plain_len)
+        }
+        _ => Err(Error::LengthMismatch {
+            expected: lens
+                .plain1_len
+                .saturating_add(lens.plain2_len)
+                .saturating_add(TAG_LEN),
+            actual: lens.cipher_len,
+        }),
     }
-    Ok(plain_len)
 }
 
 pub(crate) struct AeadChaCha20Poly1305 {
@@ -546,15 +555,16 @@ impl AeadChaCha20Poly1305 {
         &mut self,
         aad: &[u8],
         ciphertext: &[u8],
-        tag_in: &[u8],
+        tag_in: &[u8; TAG_LEN],
         nonce: Nonce96,
     ) -> Result<(), Error> {
-        assert_eq!(tag_in.len(), TAG_LEN);
         self.chacha20.seek(nonce, 0);
         let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
         if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
             return Err(Error::AuthenticationFailed);
         }
+        assert_eq!(self.chacha20.input[8], 1);
+        assert_eq!(self.chacha20.buffer_left, 0);
         Ok(())
     }
 
@@ -577,17 +587,22 @@ impl AeadChaCha20Poly1305 {
         nonce: Nonce96,
         cipher: &mut [u8],
     ) -> Result<(), Error> {
-        let plain_len = check_split_cipher_len(plain1.len(), plain2.len(), cipher.len())?;
-        let (ciphertext, tag_out) = cipher.split_at_mut(plain_len);
-        assert_eq!(tag_out.len(), TAG_LEN);
+        let plain_len = check_split_cipher_len(SplitCipherLens {
+            plain1_len: plain1.len(),
+            plain2_len: plain2.len(),
+            cipher_len: cipher.len(),
+        })?;
+        let (ciphertext, tag_out) = cipher
+            .split_last_chunk_mut::<TAG_LEN>()
+            .expect("checked cipher length includes tag");
+        assert_eq!(ciphertext.len(), plain_len);
         let (ct1, ct2) = ciphertext.split_at_mut(plain1.len());
         assert_eq!(ct2.len(), plain2.len());
         self.chacha20.seek(nonce, 1);
         self.chacha20.crypt_same_len(plain1, ct1);
         self.chacha20.crypt_same_len(plain2, ct2);
         self.chacha20.seek(nonce, 0);
-        let tag = compute_tag(&mut self.chacha20, aad, ciphertext);
-        tag_out.copy_from_slice(&tag);
+        *tag_out = compute_tag(&mut self.chacha20, aad, ciphertext);
         Ok(())
     }
 
@@ -611,9 +626,18 @@ impl AeadChaCha20Poly1305 {
         plain1: &mut [u8],
         plain2: &mut [u8],
     ) -> Result<(), Error> {
-        let plain_len = check_split_cipher_len(plain1.len(), plain2.len(), cipher.len())?;
-        let (ciphertext, tag_in) = cipher.split_at(plain_len);
+        let plain_len = check_split_cipher_len(SplitCipherLens {
+            plain1_len: plain1.len(),
+            plain2_len: plain2.len(),
+            cipher_len: cipher.len(),
+        })?;
+        let (ciphertext, tag_in) = cipher
+            .split_last_chunk::<TAG_LEN>()
+            .expect("checked cipher length includes tag");
+        assert_eq!(ciphertext.len(), plain_len);
         self.verify_tag(aad, ciphertext, tag_in, nonce)?;
+        assert_eq!(self.chacha20.input[8], 1);
+        assert_eq!(self.chacha20.buffer_left, 0);
         let (ct1, ct2) = ciphertext.split_at(plain1.len());
         assert_eq!(ct2.len(), plain2.len());
         self.chacha20.crypt_same_len(ct1, plain1);
@@ -627,14 +651,15 @@ impl AeadChaCha20Poly1305 {
         aad: &[u8],
         nonce: Nonce96,
     ) -> Result<(), Error> {
-        let Some(plain_len) = buffer.len().checked_sub(TAG_LEN) else {
+        let Some((ciphertext, tag_in)) = buffer.split_last_chunk_mut::<TAG_LEN>() else {
             return Err(Error::LengthMismatch {
                 expected: TAG_LEN,
                 actual: buffer.len(),
             });
         };
-        let (ciphertext, tag_in) = buffer.split_at_mut(plain_len);
         self.verify_tag(aad, ciphertext, tag_in, nonce)?;
+        assert_eq!(self.chacha20.input[8], 1);
+        assert_eq!(self.chacha20.buffer_left, 0);
         self.chacha20.crypt_in_place(ciphertext);
         Ok(())
     }
@@ -754,8 +779,17 @@ impl FsChaCha20Poly1305 {
     {
         let nonce = self.current_nonce();
         let result = decrypt(&mut self.aead, nonce);
-        if matches!(result, Ok(()) | Err(Error::AuthenticationFailed)) {
-            self.next_packet();
+        match result {
+            Ok(()) | Err(Error::AuthenticationFailed) => {
+                self.next_packet();
+                assert_ne!(self.current_nonce(), nonce);
+            }
+            Err(Error::LengthMismatch { .. }) => {
+                assert_eq!(self.current_nonce(), nonce);
+            }
+            Err(Error::ContentsTooLong { .. }) => {
+                unreachable!("AEAD decryption never returns ContentsTooLong");
+            }
         }
         result
     }
@@ -781,6 +815,7 @@ impl FsChaCha20Poly1305 {
         self.aead
             .encrypt_split(plain1, plain2, aad, nonce, cipher)?;
         self.next_packet();
+        assert_ne!(self.current_nonce(), nonce);
         Ok(())
     }
 
@@ -2887,6 +2922,36 @@ mod tests {
             Err(super::Error::LengthMismatch {
                 expected: super::TAG_LEN + 2,
                 actual: super::TAG_LEN,
+            })
+        );
+        assert_eq!(
+            super::check_split_cipher_len(super::SplitCipherLens {
+                plain1_len: 3,
+                plain2_len: 4,
+                cipher_len: 7 + super::TAG_LEN,
+            }),
+            Ok(7)
+        );
+        assert_eq!(
+            super::check_split_cipher_len(super::SplitCipherLens {
+                plain1_len: usize::MAX,
+                plain2_len: 1,
+                cipher_len: usize::MAX,
+            }),
+            Err(super::Error::LengthMismatch {
+                expected: usize::MAX,
+                actual: usize::MAX,
+            })
+        );
+        assert_eq!(
+            super::check_split_cipher_len(super::SplitCipherLens {
+                plain1_len: usize::MAX - 5,
+                plain2_len: 0,
+                cipher_len: usize::MAX,
+            }),
+            Err(super::Error::LengthMismatch {
+                expected: usize::MAX,
+                actual: usize::MAX,
             })
         );
     }
