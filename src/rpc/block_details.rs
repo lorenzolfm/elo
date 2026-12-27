@@ -80,14 +80,33 @@ fn intra_block_outputs_inserted() -> usize {
 
 #[derive(Clone, Copy)]
 struct EarlierTransaction<'a> {
-    raw: &'a [u8],
+    span: crate::transaction::RawTransactionSpan<'a>,
     generated: bool,
+}
+
+struct DecodedTransaction<'a> {
+    hashed: crate::transaction::HashedTransaction,
+    raw: &'a [u8],
+}
+
+impl<'a> DecodedTransaction<'a> {
+    fn from_identified(
+        transaction: crate::transaction::IdentifiedRawTransaction<'a>,
+    ) -> DecodedTransaction<'a> {
+        let raw = transaction.raw();
+        let hashed = decode_identified(transaction);
+        assert_eq!(hashed.txid(), transaction.txid());
+        assert_eq!(
+            hashed.size_without_witness() + hashed.witness_bytes(),
+            raw.len()
+        );
+        DecodedTransaction { hashed, raw }
+    }
 }
 
 struct ScannedBlock<'a> {
     fields: Vec<(String, Value)>,
-    first: crate::transaction::HashedTransaction,
-    first_raw: &'a [u8],
+    first: DecodedTransaction<'a>,
     rest: Vec<crate::transaction::IdentifiedRawTransaction<'a>>,
     intra_block_spent: std::collections::HashSet<crate::transaction::OutPoint>,
 }
@@ -136,10 +155,10 @@ impl BlockWithSpent {
         let ScannedBlock {
             fields,
             first,
-            first_raw,
             rest,
             intra_block_spent,
         } = scan_block(&raw, info)?;
+        assert!(first.hashed.transaction().coinbase_input().is_some());
         let height = super::usize_to_u64(info.height);
         let mut coins = spent_coins(spent);
         let mut head = Value::Object(fields).to_json();
@@ -147,16 +166,23 @@ impl BlockWithSpent {
         assert_eq!(closing, Some('}'));
         out.write_str(&head)?;
         out.write_str(",\"tx\":[")?;
-        let first_fields = transaction_fields(&first, first_raw, &mut coins, network, details)?;
+        let first_fields =
+            transaction_fields(&first.hashed, first.raw, &mut coins, network, details)?;
         Value::Object(first_fields).write_to(out)?;
-        insert_outputs(&mut coins, &first, height, true, &intra_block_spent);
+        insert_outputs(&mut coins, &first.hashed, height, true, &intra_block_spent);
         for raw_transaction in rest {
             out.write_str(",")?;
-            let hashed = decode_identified(raw_transaction);
+            let decoded = DecodedTransaction::from_identified(raw_transaction);
             let fields =
-                transaction_fields(&hashed, raw_transaction.raw(), &mut coins, network, details)?;
+                transaction_fields(&decoded.hashed, decoded.raw, &mut coins, network, details)?;
             Value::Object(fields).write_to(out)?;
-            insert_outputs(&mut coins, &hashed, height, false, &intra_block_spent);
+            insert_outputs(
+                &mut coins,
+                &decoded.hashed,
+                height,
+                false,
+                &intra_block_spent,
+            );
         }
         out.write_str("]}")?;
         Ok(())
@@ -187,17 +213,31 @@ impl BlockWithSpent {
         if count == 0 {
             return Err("Block data has no transactions");
         }
-        if let crate::chain::HeaderStatus::Connected {
-            tx_count: Some(tx_count),
-            ..
-        } = info.status
-            && super::usize_to_u64(count) != u64::from(tx_count.get())
-        {
-            return Err("Block data transaction count mismatch");
-        }
+        check_tx_count(info.status, count)?;
         let height = super::usize_to_u64(info.height);
+        let coinbase_span = scan_coinbase_span(&mut input)?;
+        let coinbase = coinbase_span.identify();
+        if coinbase.txid() == txid {
+            let decoded = DecodedTransaction::from_identified(coinbase);
+            assert_eq!(decoded.hashed.txid(), txid);
+            assert!(decoded.hashed.transaction().coinbase_input().is_some());
+            let mut coins = SpentCoins::new();
+            let details = TransactionDetails::FeeAndPrevouts;
+            let mut fields =
+                transaction_fields(&decoded.hashed, decoded.raw, &mut coins, network, details)?;
+            let location = super::TransactionLocation::in_block(&info, source);
+            fields.extend(super::location_fields(location));
+            return Ok(Some(Value::Object(fields)));
+        }
         let mut earlier = std::collections::HashMap::new();
-        for index in 0..count {
+        earlier.insert(
+            coinbase.txid(),
+            EarlierTransaction {
+                span: coinbase_span,
+                generated: true,
+            },
+        );
+        for _ in 1..count {
             let span = crate::transaction::scan_raw(&mut input)
                 .map_err(|_| "Block data could not be decoded")?;
             let identified = span.identify();
@@ -205,18 +245,19 @@ impl BlockWithSpent {
                 earlier.insert(
                     identified.txid(),
                     EarlierTransaction {
-                        raw: identified.raw(),
-                        generated: index == 0,
+                        span,
+                        generated: false,
                     },
                 );
                 continue;
             }
-            let hashed = decode_identified(identified);
-            let mut coins = spent_coins_for_inputs(spent, hashed.transaction().inputs());
-            resolve_intra_block_inputs(&hashed, height, &mut coins, &mut earlier)?;
+            let decoded = DecodedTransaction::from_identified(identified);
+            assert_eq!(decoded.hashed.txid(), txid);
+            let mut coins = spent_coins_for_inputs(spent, decoded.hashed.transaction().inputs());
+            resolve_intra_block_inputs(&decoded.hashed, height, &mut coins, &mut earlier);
             let details = TransactionDetails::FeeAndPrevouts;
             let mut fields =
-                transaction_fields(&hashed, identified.raw(), &mut coins, network, details)?;
+                transaction_fields(&decoded.hashed, decoded.raw, &mut coins, network, details)?;
             let location = super::TransactionLocation::in_block(&info, source);
             fields.extend(super::location_fields(location));
             return Ok(Some(Value::Object(fields)));
@@ -224,6 +265,7 @@ impl BlockWithSpent {
         if !input.is_empty() {
             return Err("Block data could not be decoded");
         }
+        assert!(earlier.len() <= count);
         Ok(None)
     }
 }
@@ -251,6 +293,43 @@ pub(super) fn mempool_transaction_json(
     transaction_fields(&hashed, &raw, &mut coins, network, details).map(Value::Object)
 }
 
+fn check_tx_count(status: crate::chain::HeaderStatus, count: usize) -> Result<(), &'static str> {
+    assert!(count > 0);
+    if let crate::chain::HeaderStatus::Connected {
+        tx_count: Some(tx_count),
+        ..
+    } = status
+        && super::usize_to_u64(count) != u64::from(tx_count.get())
+    {
+        return Err("Block data transaction count mismatch");
+    }
+    Ok(())
+}
+
+fn scan_coinbase_span<'a>(
+    input: &mut &'a [u8],
+) -> Result<crate::transaction::RawTransactionSpan<'a>, &'static str> {
+    let mut input_count = 0_usize;
+    let mut first_input_is_null = false;
+    let span = crate::transaction::scan_raw_with_inputs_and_outputs(
+        input,
+        |outpoint| {
+            if input_count == 0 {
+                first_input_is_null = outpoint.is_null();
+            }
+            input_count += 1;
+        },
+        |_| {},
+    )
+    .map_err(|_| "Block data could not be decoded")?;
+    if input_count != 1 || !first_input_is_null {
+        return Err("Block data has no coinbase input");
+    }
+    assert_eq!(input_count, 1);
+    assert!(first_input_is_null);
+    Ok(span)
+}
+
 fn scan_block<'a>(
     raw: &'a [u8],
     info: crate::chain::HeaderInfo,
@@ -260,13 +339,30 @@ fn scan_block<'a>(
         .map_err(|_| "Block data could not be decoded")?;
     let count = crate::serialize::read_compact_size(&mut input)
         .map_err(|_| "Block data could not be decoded")?;
+    if count == 0 {
+        if !input.is_empty() {
+            return Err("Block data could not be decoded");
+        }
+        if header.hash() != info.hash {
+            return Err("Block data hash mismatch");
+        }
+        return Err("Block data has no transactions");
+    }
     let mut size_without_witness = raw.len() - input.len();
     let mut witness_bytes = 0_usize;
-    let mut first_identified = None;
-    let mut rest = Vec::new();
-    let mut seen_txids = std::collections::HashSet::new();
+    let capacity = count.min(
+        input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
+    );
+    let first_span =
+        crate::transaction::scan_raw(&mut input).map_err(|_| "Block data could not be decoded")?;
+    size_without_witness += first_span.size_without_witness();
+    witness_bytes += first_span.witness_bytes();
+    let first_identified = first_span.identify();
+    let mut rest = Vec::with_capacity(capacity.saturating_sub(1));
+    let mut seen_txids = std::collections::HashSet::with_capacity(capacity);
+    seen_txids.insert(first_identified.txid());
     let mut intra_block_spent = std::collections::HashSet::new();
-    for _ in 0..count {
+    for _ in 1..count {
         let span = crate::transaction::scan_raw_with_inputs_and_outputs(
             &mut input,
             |outpoint| {
@@ -281,94 +377,33 @@ fn scan_block<'a>(
         witness_bytes += span.witness_bytes();
         let identified = span.identify();
         seen_txids.insert(identified.txid());
-        if first_identified.is_none() {
-            first_identified = Some(identified);
-        } else {
-            rest.push(identified);
-        }
+        rest.push(identified);
     }
     if !input.is_empty() {
         return Err("Block data could not be decoded");
     }
-    assert_eq!(usize::from(first_identified.is_some()) + rest.len(), count);
+    assert_eq!(rest.len() + 1, count);
     assert_eq!(size_without_witness + witness_bytes, raw.len());
+    assert!(size_without_witness > crate::block::BLOCK_HEADER_SIZE);
+    assert!(matches!(witness_bytes, 0 | 4..));
     if header.hash() != info.hash {
         return Err("Block data hash mismatch");
     }
-    let Some(first_identified) = first_identified else {
-        return Err("Block data has no transactions");
-    };
-    let first = decode_identified(first_identified);
+    let first = DecodedTransaction::from_identified(first_identified);
     let coinbase_in = first
+        .hashed
         .transaction()
         .coinbase_input()
         .ok_or("Block data has no coinbase input")?;
-    if let crate::chain::HeaderStatus::Connected {
-        tx_count: Some(tx_count),
-        ..
-    } = info.status
-        && super::usize_to_u64(count) != u64::from(tx_count.get())
-    {
-        return Err("Block data transaction count mismatch");
-    }
-    let fields = block_header_and_coinbase_fields(
-        info,
-        size_without_witness,
-        witness_bytes,
-        first.transaction(),
-        coinbase_in,
-    );
+    check_tx_count(info.status, count)?;
+    let sizes = super::BlockSizes::from_base_and_witness(size_without_witness, witness_bytes);
+    let fields = super::block_summary_fields(info, sizes, first.hashed.transaction(), coinbase_in);
     Ok(ScannedBlock {
         fields,
         first,
-        first_raw: first_identified.raw(),
         rest,
         intra_block_spent,
     })
-}
-
-fn block_header_and_coinbase_fields(
-    info: crate::chain::HeaderInfo,
-    size_without_witness: usize,
-    witness_bytes: usize,
-    first: &crate::transaction::Transaction,
-    coinbase_in: &crate::transaction::TxIn,
-) -> Vec<(String, Value)> {
-    let size_with_witness = size_without_witness.saturating_add(witness_bytes);
-    let weight = size_without_witness
-        .saturating_mul(crate::transaction::WITNESS_SCALE_FACTOR - 1)
-        .saturating_add(size_with_witness);
-    let sizes = [
-        ("strippedsize", size_without_witness),
-        ("size", size_with_witness),
-        ("weight", weight),
-    ];
-    let mut coinbase_fields = Vec::with_capacity(5);
-    coinbase_fields.push(field(
-        "version",
-        Value::unsigned(u64::from(first.version())),
-    ));
-    coinbase_fields.push(field(
-        "locktime",
-        Value::unsigned(u64::from(first.lock_time().to_u32())),
-    ));
-    coinbase_fields.push(field(
-        "sequence",
-        Value::unsigned(u64::from(coinbase_in.sequence)),
-    ));
-    coinbase_fields.push(field(
-        "coinbase",
-        Value::String(hex_lower(&coinbase_in.script_sig)),
-    ));
-    if let Some(witness_item) = coinbase_in.witness.single_item() {
-        coinbase_fields.push(field("witness", Value::String(hex_lower(witness_item))));
-    }
-    let mut fields = super::header_fields(info);
-    for (name, size) in sizes {
-        fields.push(field(name, Value::unsigned(super::usize_to_u64(size))));
-    }
-    fields.push(field("coinbase_tx", Value::Object(coinbase_fields)));
-    fields
 }
 
 fn decode_identified(
@@ -379,13 +414,12 @@ fn decode_identified(
     transaction.decode()
 }
 
-fn decode_raw_transaction(
-    input: &mut &[u8],
-) -> Result<crate::transaction::Transaction, &'static str> {
+fn decode_raw_span(
+    span: crate::transaction::RawTransactionSpan<'_>,
+) -> crate::transaction::Transaction {
     #[cfg(test)]
     DECODED_TRANSACTIONS.set(DECODED_TRANSACTIONS.get() + 1);
-    <crate::transaction::Transaction as crate::serialize::Decode>::decode(input)
-        .map_err(|_| "Block data could not be decoded")
+    span.decode_transaction()
 }
 
 fn spent_coins(spent: crate::undo::UndoCoins) -> SpentCoins {
@@ -399,13 +433,19 @@ fn spent_coins_for_inputs(
     spent: crate::undo::UndoCoins,
     inputs: &[crate::transaction::TxIn],
 ) -> SpentCoins {
+    if inputs.is_empty() {
+        return SpentCoins::new();
+    }
     let needed: std::collections::HashSet<_> =
         inputs.iter().map(|input| input.previous_output).collect();
-    spent
+    assert!(needed.len() <= inputs.len());
+    let coins: SpentCoins = spent
         .into_iter()
         .filter(|(outpoint, _)| needed.contains(&outpoint.outpoint()))
         .map(|(outpoint, coin)| (outpoint.outpoint(), SpentCoin::from(coin)))
-        .collect()
+        .collect();
+    assert!(coins.len() <= needed.len());
+    coins
 }
 
 fn resolve_intra_block_inputs(
@@ -413,38 +453,45 @@ fn resolve_intra_block_inputs(
     height: u64,
     coins: &mut SpentCoins,
     earlier: &mut std::collections::HashMap<bitcoin_hashes::sha256d::Hash, EarlierTransaction<'_>>,
-) -> Result<(), &'static str> {
+) {
     let inputs = hashed.transaction().inputs();
+    if earlier.is_empty() || inputs.is_empty() {
+        return;
+    }
+    let coins_before = coins.len();
+    let mut needed_by_parent: std::collections::HashMap<_, (_, Vec<u32>)> =
+        std::collections::HashMap::new();
     for input in inputs {
         let previous = input.previous_output;
-        let Some(parent) = earlier.remove(&previous.txid) else {
-            continue;
-        };
-        let mut raw = parent.raw;
-        let transaction = decode_raw_transaction(&mut raw)?;
-        assert!(raw.is_empty());
+        if let Some((_, vouts)) = needed_by_parent.get_mut(&previous.txid) {
+            vouts.push(previous.vout);
+        } else if let Some(parent) = earlier.remove(&previous.txid) {
+            needed_by_parent.insert(previous.txid, (parent, vec![previous.vout]));
+        }
+    }
+    assert!(needed_by_parent.len() <= inputs.len());
+    for (txid, (parent, vouts)) in needed_by_parent {
+        let transaction = decode_raw_span(parent.span);
         let outputs = transaction.outputs();
-        for needed in inputs {
-            if needed.previous_output.txid != previous.txid {
-                continue;
-            }
-            let Some(output) = usize::try_from(needed.previous_output.vout)
+        for vout in vouts {
+            let Some(output) = usize::try_from(vout)
                 .ok()
                 .and_then(|index| outputs.get(index))
             else {
                 continue;
             };
-            coins
-                .entry(needed.previous_output)
-                .or_insert_with(|| SpentCoin {
+            coins.insert(
+                crate::transaction::OutPoint { txid, vout },
+                SpentCoin {
                     generated: parent.generated,
                     height,
                     value: output.value,
                     script_pubkey: output.script_pubkey.clone(),
-                });
+                },
+            );
         }
     }
-    Ok(())
+    assert!(coins.len() <= coins_before + inputs.len());
 }
 
 fn insert_outputs(
@@ -454,24 +501,30 @@ fn insert_outputs(
     generated: bool,
     intra_block_spent: &std::collections::HashSet<crate::transaction::OutPoint>,
 ) {
-    let txid = hashed.txid();
-    for (vout, output) in (0_u32..).zip(hashed.transaction().outputs()) {
-        let outpoint = crate::transaction::OutPoint { txid, vout };
-        if !intra_block_spent.contains(&outpoint) {
-            continue;
-        }
-        #[cfg(test)]
-        INTRA_BLOCK_OUTPUTS_INSERTED.set(INTRA_BLOCK_OUTPUTS_INSERTED.get() + 1);
-        coins.insert(
-            outpoint,
-            SpentCoin {
-                generated,
-                height,
-                value: output.value,
-                script_pubkey: output.script_pubkey.clone(),
-            },
-        );
+    let outputs = hashed.transaction().outputs();
+    if intra_block_spent.is_empty() || outputs.is_empty() {
+        return;
     }
+    let coins_before = coins.len();
+    let txid = hashed.txid();
+    for (vout, output) in (0_u32..).zip(outputs) {
+        let outpoint = crate::transaction::OutPoint { txid, vout };
+        if intra_block_spent.contains(&outpoint) {
+            #[cfg(test)]
+            INTRA_BLOCK_OUTPUTS_INSERTED.set(INTRA_BLOCK_OUTPUTS_INSERTED.get() + 1);
+            coins.insert(
+                outpoint,
+                SpentCoin {
+                    generated,
+                    height,
+                    value: output.value,
+                    script_pubkey: output.script_pubkey.clone(),
+                },
+            );
+        }
+    }
+    assert!(coins.len() >= coins_before);
+    assert!(coins.len() <= coins_before + outputs.len());
 }
 
 fn transaction_fields(
@@ -1211,12 +1264,56 @@ mod tests {
         };
         assert_eq!(
             super::BlockWithSpent {
-                raw: no_coinbase_raw,
+                raw: no_coinbase_raw.clone(),
                 spent: block.spent.clone(),
                 info: single_tx_info,
                 network: NETWORK,
             }
             .into_json(super::TransactionDetails::Fee),
+            Err("Block data has no coinbase input")
+        );
+        assert_eq!(
+            super::BlockWithSpent {
+                raw: no_coinbase_raw,
+                spent: block.spent.clone(),
+                info: single_tx_info,
+                network: NETWORK,
+            }
+            .transaction_json(target, TransactionSource::Explicit),
+            Err("Block data has no coinbase input")
+        );
+
+        let two_input_coinbase = transaction(
+            &[
+                outpoint(
+                    bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    u32::MAX,
+                ),
+                block.first.inputs()[0].previous_output,
+            ],
+            &[5_000_000_000],
+        );
+        let mut two_input_coinbase_raw = block.info.header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut two_input_coinbase_raw, 1);
+        crate::serialize::Encode::encode(&two_input_coinbase, &mut two_input_coinbase_raw);
+        assert_eq!(
+            super::BlockWithSpent {
+                raw: two_input_coinbase_raw.clone(),
+                spent: block.spent.clone(),
+                info: single_tx_info,
+                network: NETWORK,
+            }
+            .into_json(super::TransactionDetails::Fee),
+            Err("Block data has no coinbase input")
+        );
+        assert_eq!(
+            super::BlockWithSpent {
+                raw: two_input_coinbase_raw,
+                spent: block.spent.clone(),
+                info: single_tx_info,
+                network: NETWORK,
+            }
+            .transaction_json(two_input_coinbase.txid(), TransactionSource::Explicit),
             Err("Block data has no coinbase input")
         );
 
@@ -1272,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_synthetic_block_timing() {
+    fn large_synthetic_block_avoids_redundant_hashing_decoding_and_output_insertion() {
         let tx_count = 3_000_usize;
         let coinbase = transaction(
             &[outpoint(
@@ -1392,5 +1489,91 @@ mod tests {
         assert!(!early.to_json().is_empty());
         assert!(!mid.to_json().is_empty());
         assert!(!late.to_json().is_empty());
+    }
+
+    #[test]
+    fn transaction_json_resolves_many_intra_block_parents_once_each() {
+        let parents_count = 200_usize;
+        let coinbase = transaction(
+            &[outpoint(
+                bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                u32::MAX,
+            )],
+            &[5_000_000_000],
+        );
+        let mut txs = Vec::with_capacity(parents_count + 2);
+        txs.push(coinbase);
+        let mut spent = Vec::with_capacity(parents_count);
+        let mut consolidation_inputs = Vec::with_capacity(parents_count * 2);
+        for index in 0..parents_count {
+            let external = outpoint(
+                bitcoin_hashes::sha256d::Hash::hash(&(index as u64).to_le_bytes()),
+                0,
+            );
+            let coin = crate::utxo_forest::ForestCoin::new(
+                crate::transaction::Amount::from_satoshis(1_000).unwrap(),
+                crate::transaction::SpendableScript::new(vec![0x52]).unwrap(),
+                std::num::NonZeroU32::new(40).unwrap(),
+                false,
+                crate::utxo_forest::OutNum::new(0).unwrap(),
+            );
+            spent.push((
+                crate::transaction::NonNullOutPoint::new(external).unwrap(),
+                coin,
+            ));
+            let parent = transaction(&[external], &[400, 300]);
+            let parent_txid = parent.txid();
+            consolidation_inputs.push(outpoint(parent_txid, 0));
+            consolidation_inputs.push(outpoint(parent_txid, 1));
+            txs.push(parent);
+        }
+        let consolidation =
+            transaction(&consolidation_inputs, &[(parents_count as i64) * 700 - 500]);
+        let consolidation_txid = consolidation.txid();
+        txs.push(consolidation);
+
+        let header = NETWORK.genesis();
+        let mut raw = header.to_bytes().to_vec();
+        crate::serialize::write_compact_size(&mut raw, txs.len());
+        for tx in &txs {
+            crate::serialize::Encode::encode(tx, &mut raw);
+        }
+        let info = crate::chain::HeaderInfo {
+            header,
+            hash: header.hash(),
+            status: crate::chain::HeaderStatus::Connected {
+                confirmations: std::num::NonZeroU64::MIN,
+                tx_count: Some(std::num::NonZeroU32::new(txs.len() as u32).unwrap()),
+                next_hash: None,
+            },
+            height: 150,
+            median_time: header.time,
+            target: [0xff; 32],
+            chain_work: crate::pow::Work::ZERO,
+            prev_hash: None,
+        };
+
+        let hashes_before = crate::transaction::txid_hashes();
+        let decoded_before = super::decoded_transactions();
+        let value = super::BlockWithSpent {
+            raw,
+            spent,
+            info,
+            network: NETWORK,
+        }
+        .transaction_json(
+            consolidation_txid,
+            super::super::TransactionSource::Explicit,
+        )
+        .unwrap()
+        .unwrap()
+        .to_json();
+        assert_eq!(crate::transaction::txid_hashes() - hashes_before, txs.len());
+        assert_eq!(
+            super::decoded_transactions() - decoded_before,
+            parents_count + 1
+        );
+        assert!(value.contains("\"fee\":0.00000500"));
+        assert_eq!(value.matches("\"prevout\":").count(), parents_count * 2);
     }
 }

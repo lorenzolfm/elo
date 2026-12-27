@@ -554,7 +554,7 @@ impl BlockSummary {
     }
 }
 
-fn weight_from_base(base: usize, witness: usize) -> usize {
+pub(crate) fn weight_from_base(base: usize, witness: usize) -> usize {
     assert!(base > BLOCK_HEADER_SIZE);
     assert!(matches!(witness, 0 | 4..));
     let total = base.saturating_add(witness);
