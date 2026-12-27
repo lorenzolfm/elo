@@ -765,10 +765,12 @@ progress continue. Send the request again later.
 | `Blockchain` | `getorphantxs ( verbosity )` | Returns transactions waiting in the orphanage for missing parents. |
 | `Blockchain` | `getrawmempool ( verbose )` | Returns the transactions in the mempool, the best fee rate first. |
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
+| `Blockchain` | `gettxoutproof ["txid",...] ( "blockhash" )` | Returns a hex-encoded proof that "txid" was included in a block. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
 | `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
+| `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitfornewblock ( timeout "current_tip" )` | Waits until the best block changes, and returns it. Returns the current best block on timeout or shutdown. Not available in a batch. |

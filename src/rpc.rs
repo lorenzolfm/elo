@@ -171,10 +171,12 @@ enum RpcMethod {
     GetOrphanTxs,
     GetRawMempool,
     GetTxOut,
+    GetTxOutProof,
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
     LoadTxOutSet,
     PruneBlockchain,
+    VerifyTxOutProof,
     Help,
     Stop,
     Uptime,
@@ -492,10 +494,12 @@ impl RpcMethod {
         RpcMethod::GetOrphanTxs,
         RpcMethod::GetRawMempool,
         RpcMethod::GetTxOut,
+        RpcMethod::GetTxOutProof,
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
         RpcMethod::LoadTxOutSet,
         RpcMethod::PruneBlockchain,
+        RpcMethod::VerifyTxOutProof,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
         RpcMethod::Wait(WaitMethod::NewBlock),
@@ -792,11 +796,13 @@ For verbose = true:
             RpcMethod::GetMempoolInfo => mempool::GET_MEMPOOL_INFO_HELP,
             RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
-            RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
             RpcMethod::DumpTxOutSet => utxo::DUMP_TX_OUT_SET_HELP,
             RpcMethod::GetChainStates => utxo::GET_CHAIN_STATES_HELP,
+            RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
+            RpcMethod::GetTxOutProof => utxo::GET_TX_OUT_PROOF_HELP,
             RpcMethod::GetTxOutSetInfo => utxo::GET_TX_OUT_SET_INFO_HELP,
             RpcMethod::LoadTxOutSet => utxo::LOAD_TX_OUT_SET_HELP,
+            RpcMethod::VerifyTxOutProof => utxo::VERIFY_TX_OUT_PROOF_HELP,
             RpcMethod::GetTxSpendingPrevout => mempool::GET_TX_SPENDING_PREVOUT_HELP,
             RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
             RpcMethod::SubmitPackage => mempool::SUBMIT_PACKAGE_HELP,
@@ -2773,7 +2779,9 @@ impl Server {
             RpcMethod::GetOrphanTxs => self.get_orphan_txs(params).await?,
             RpcMethod::GetRawMempool => self.get_raw_mempool(params).await?,
             RpcMethod::GetTxOut => self.get_tx_out(params).await?,
+            RpcMethod::GetTxOutProof => self.get_tx_out_proof(params).await?,
             RpcMethod::GetTxSpendingPrevout => self.get_tx_spending_prevout(params).await?,
+            RpcMethod::VerifyTxOutProof => self.verify_tx_out_proof(params).await?,
             RpcMethod::SendRawTransaction => self.send_raw_transaction(params).await?,
             RpcMethod::SubmitPackage => self.submit_package(params).await?,
             RpcMethod::TestMempoolAccept => self.test_mempool_accept(params).await?,
@@ -11951,7 +11959,10 @@ mod tests {
         electrumindex: false,
     };
 
-    fn blocks_with_spends(spends_count: usize, padding: usize) -> Vec<crate::block::Block> {
+    pub(super) fn blocks_with_spends(
+        spends_count: usize,
+        padding: usize,
+    ) -> Vec<crate::block::Block> {
         use crate::mempool_accept::support::{OP_TRUE, witness, witness_script_hash};
         use crate::submission::support::{NETWORK, block_on};
         let spend = |txid, vout, witness, outputs| {
@@ -12007,7 +12018,7 @@ mod tests {
         blocks
     }
 
-    fn connect_and_index(
+    pub(super) fn connect_and_index(
         chain: &crate::chain_owner::test_support::TestChain,
         blocks: &[crate::block::Block],
     ) -> crate::index::IndexRunner {
@@ -12027,7 +12038,7 @@ mod tests {
         })
     }
 
-    fn servers_with_and_without_txindex(
+    pub(super) fn servers_with_and_without_txindex(
         chain: &crate::chain_owner::test_support::TestChain,
     ) -> (super::Server, super::Server) {
         let plain = start_server(chain, temp_cookie("block-lookup-plain")).unwrap();
