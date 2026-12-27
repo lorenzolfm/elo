@@ -75,6 +75,7 @@ pub(crate) struct Config {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RequestHead<'a> {
+    pub(crate) peer: std::net::SocketAddr,
     pub(crate) method: &'a str,
     pub(crate) target: &'a str,
     pub(crate) authorization: Option<&'a str>,
@@ -411,7 +412,7 @@ pub(crate) async fn serve_until<E>(
         config,
         |_| true,
         |_| Ok(()),
-        |_| HeadDecision::ReadBody(config.body_length_max),
+        |_| Ok(HeadDecision::ReadBody(config.body_length_max)),
         async |request| Ok(Answer::Reply(answer(request))),
         failed,
         should_stop,
@@ -513,7 +514,7 @@ pub(crate) async fn serve_until_async<'a, E>(
     config: Config,
     peer_allowed: impl Fn(std::net::SocketAddr) -> bool,
     peer_denied: impl Fn(PeerDenial) -> Result<(), E>,
-    check_head: impl Fn(RequestHead<'_>) -> HeadDecision,
+    check_head: impl Fn(RequestHead<'_>) -> Result<HeadDecision, E>,
     answer: impl AsyncFn(Request<'_>) -> Result<Answer<'a>, E>,
     failed: impl Fn(Failure) -> Result<(), E>,
     should_stop: impl Fn() -> bool,
@@ -609,6 +610,7 @@ pub(crate) async fn serve_until_async<'a, E>(
                             future: Box::pin(async move {
                                 exchange(
                                     &mut stream,
+                                    peer,
                                     config,
                                     check_head,
                                     answer,
@@ -665,8 +667,9 @@ pub(crate) async fn serve_until_async<'a, E>(
 
 async fn exchange<'a, E>(
     stream: &mut tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
     config: Config,
-    check_head: &impl Fn(RequestHead<'_>) -> HeadDecision,
+    check_head: &impl Fn(RequestHead<'_>) -> Result<HeadDecision, E>,
     answer: &impl AsyncFn(Request<'_>) -> Result<Answer<'a>, E>,
     should_stop: impl Fn() -> bool,
     phase: &std::cell::Cell<ExchangePhase>,
@@ -684,6 +687,7 @@ async fn exchange<'a, E>(
             config.exchange_timeout,
             exchange_once_async(
                 stream,
+                peer,
                 config,
                 check_head,
                 answer,
@@ -767,8 +771,9 @@ async fn read_until_closed(
 #[expect(clippy::too_many_arguments)]
 async fn exchange_once_async<'a, E>(
     stream: &mut tokio::net::TcpStream,
+    peer: std::net::SocketAddr,
     config: Config,
-    check_head: &impl Fn(RequestHead<'_>) -> HeadDecision,
+    check_head: &impl Fn(RequestHead<'_>) -> Result<HeadDecision, E>,
     answer: &impl AsyncFn(Request<'_>) -> Result<Answer<'a>, E>,
     should_stop: &impl Fn() -> bool,
     force_close: bool,
@@ -778,10 +783,13 @@ async fn exchange_once_async<'a, E>(
     let refused = match read_head(stream, pending, phase).await {
         Ok(head) => match parse_head(&head) {
             Ok(parsed) => match check_head(RequestHead {
+                peer,
                 method: parsed.method,
                 target: parsed.target,
                 authorization: parsed.authorization,
-            }) {
+            })
+            .map_err(ExchangeOnceError::Callback)?
+            {
                 HeadDecision::Respond(response) => response,
                 HeadDecision::ReadBody(body_length_max) => {
                     assert!(body_length_max >= config.body_length_max);
@@ -1378,11 +1386,12 @@ mod tests {
         let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
         client.write_all(sent).await.unwrap();
         client.shutdown().await.unwrap();
-        let (mut server, _) = listener.accept().await.unwrap();
+        let (mut server, peer) = listener.accept().await.unwrap();
         let result = super::exchange(
             &mut server,
+            peer,
             config,
-            &|_| super::HeadDecision::ReadBody(config.body_length_max),
+            &|_| Ok(super::HeadDecision::ReadBody(config.body_length_max)),
             &async |request| {
                 Ok::<_, std::convert::Infallible>(super::Answer::Reply(handler(request)))
             },
@@ -2599,15 +2608,19 @@ mod tests {
             let address = listener.local_addr().unwrap();
 
             let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
-            let (mut server, _) = listener.accept().await.unwrap();
+            let (mut server, peer) = listener.accept().await.unwrap();
             let echo_async = async |request: super::Request<'_>| {
                 Ok::<_, std::convert::Infallible>(super::Answer::Reply(echo(request)))
             };
             let phase = std::cell::Cell::new(super::ExchangePhase::Active);
-            let check_head =
-                |_: super::RequestHead<'_>| super::HeadDecision::ReadBody(config.body_length_max);
+            let check_head = |_: super::RequestHead<'_>| {
+                Ok::<_, std::convert::Infallible>(super::HeadDecision::ReadBody(
+                    config.body_length_max,
+                ))
+            };
             let server_task = super::exchange(
                 &mut server,
+                peer,
                 config,
                 &check_head,
                 &echo_async,
@@ -3033,7 +3046,7 @@ mod tests {
                 config,
                 |_| true,
                 |_| Ok(()),
-                |_| super::HeadDecision::ReadBody(0),
+                |_| Ok(super::HeadDecision::ReadBody(0)),
                 async |request| {
                     Ok(match request.target {
                         "/wait" => {
@@ -3133,7 +3146,7 @@ mod tests {
                 config,
                 |_| true,
                 |_| Ok(()),
-                |_| super::HeadDecision::ReadBody(config.body_length_max),
+                |_| Ok(super::HeadDecision::ReadBody(config.body_length_max)),
                 async |request| {
                     tokio::task::yield_now().await;
                     if request.target == "/stop" {
@@ -3369,7 +3382,7 @@ mod tests {
                 |_| true,
                 |_| Ok(()),
                 |head| {
-                    if head.target != "/" {
+                    Ok(if head.target != "/" {
                         super::HeadDecision::Respond(super::Response::NotFound)
                     } else if head.method != "POST" {
                         super::HeadDecision::Respond(super::Response::MethodNotAllowed {
@@ -3381,7 +3394,7 @@ mod tests {
                         })
                     } else {
                         super::HeadDecision::ReadBody(config.body_length_max)
-                    }
+                    })
                 },
                 async |request| {
                     answered.set(answered.get() + 1);
@@ -3497,7 +3510,7 @@ mod tests {
                 config,
                 |_| true,
                 |_| Ok(()),
-                |_| super::HeadDecision::Respond(super::Response::NotFound),
+                |_| Ok(super::HeadDecision::Respond(super::Response::NotFound)),
                 async |_| unreachable!("the head guard refuses each request"),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 || false,
@@ -3595,7 +3608,7 @@ mod tests {
                     denials.borrow_mut().push(denial);
                     Ok(())
                 },
-                |_| super::HeadDecision::ReadBody(0),
+                |_| Ok(super::HeadDecision::ReadBody(0)),
                 async |request| Ok(super::Answer::Reply(answer(request))),
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 || false,
@@ -3692,5 +3705,74 @@ mod tests {
             assert!(scrape(address).await.ends_with("\r\n\r\nGET /"));
         });
         assert_eq!(failures, []);
+    }
+
+    #[test]
+    fn check_head_receives_accepted_peer_and_propagates_callback_error() {
+        block_on(async {
+            let listener = super::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let seen_peers = std::cell::RefCell::new(Vec::new());
+            let fail_next = std::cell::Cell::new(false);
+            let serve = super::serve_until_async(
+                listener,
+                default_config(),
+                |_| true,
+                |_| Ok(()),
+                |head| {
+                    seen_peers.borrow_mut().push(head.peer);
+                    if fail_next.get() {
+                        Err("head-callback-failed")
+                    } else {
+                        Ok(super::HeadDecision::Respond(
+                            super::Response::Unauthorized {
+                                authenticate: "Basic realm=\"jsonrpc\"",
+                            },
+                        ))
+                    }
+                },
+                async |_| unreachable!("refused head never reaches answer"),
+                |_| Ok(()),
+                || false,
+            );
+            let client_peers = std::cell::RefCell::new(Vec::new());
+            let clients = async {
+                let mut first = tokio::net::TcpStream::connect(address).await.unwrap();
+                client_peers.borrow_mut().push(first.local_addr().unwrap());
+                first
+                    .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                let mut reply = String::new();
+                first.read_to_string(&mut reply).await.unwrap();
+                assert!(
+                    reply.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                    "{reply}"
+                );
+
+                fail_next.set(true);
+                let mut second = tokio::net::TcpStream::connect(address).await.unwrap();
+                client_peers.borrow_mut().push(second.local_addr().unwrap());
+                second
+                    .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+                drop(second);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut clients = std::pin::pin!(clients);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    let _ = clients.as_mut().poll(context);
+                    serve.as_mut().poll(context)
+                }),
+            )
+            .await
+            .expect("serve must abort immediately when check_head returns Err");
+            assert_eq!(result, Err("head-callback-failed"));
+            assert_eq!(*seen_peers.borrow(), *client_peers.borrow());
+        });
     }
 }

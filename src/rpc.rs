@@ -1558,14 +1558,16 @@ pub enum DenialReason {
     AllowIpDropped,
     Whitelist,
     WhitelistDefault,
+    Auth,
 }
 
 impl DenialReason {
-    pub const ALL: [DenialReason; 4] = [
+    pub const ALL: [DenialReason; 5] = [
         DenialReason::AllowIp,
         DenialReason::AllowIpDropped,
         DenialReason::Whitelist,
         DenialReason::WhitelistDefault,
+        DenialReason::Auth,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -1574,6 +1576,7 @@ impl DenialReason {
             DenialReason::AllowIpDropped => "allowip_dropped",
             DenialReason::Whitelist => "whitelist",
             DenialReason::WhitelistDefault => "whitelist_default",
+            DenialReason::Auth => "auth",
         }
     }
 
@@ -1583,6 +1586,7 @@ impl DenialReason {
             DenialReason::AllowIpDropped => 1,
             DenialReason::Whitelist => 2,
             DenialReason::WhitelistDefault => 3,
+            DenialReason::Auth => 4,
         }
     }
 }
@@ -1601,6 +1605,7 @@ pub enum Denial<'a> {
     AllowIpDropped { peer: std::net::SocketAddr },
     Whitelist { user: &'a str, method: &'a str },
     WhitelistDefault { user: &'a str, method: &'a str },
+    Auth { peer: std::net::SocketAddr },
 }
 
 impl Denial<'_> {
@@ -1610,6 +1615,7 @@ impl Denial<'_> {
             Denial::AllowIpDropped { .. } => DenialReason::AllowIpDropped,
             Denial::Whitelist { .. } => DenialReason::Whitelist,
             Denial::WhitelistDefault { .. } => DenialReason::WhitelistDefault,
+            Denial::Auth { .. } => DenialReason::Auth,
         }
     }
 }
@@ -2047,7 +2053,7 @@ impl Server {
                 };
                 denied(denial)
             },
-            |head| self.check_head(head),
+            |head| self.check_head(head, &denied),
             async |request| self.answer_with_denial(request, &denied).await,
             |failure| failed(Failure::of(failure)),
             || self.is_stopping(),
@@ -2055,30 +2061,41 @@ impl Server {
         .await
     }
 
-    fn check_head(&self, head: crate::http::RequestHead<'_>) -> crate::http::HeadDecision {
-        match self.route(head) {
-            Ok(route) => crate::http::HeadDecision::ReadBody(route.body_length_max()),
-            Err(response) => crate::http::HeadDecision::Respond(response),
+    fn check_head<E>(
+        &self,
+        head: crate::http::RequestHead<'_>,
+        on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
+    ) -> Result<crate::http::HeadDecision, E> {
+        match self.route(head.method, head.target, head.authorization) {
+            Ok(route) => Ok(crate::http::HeadDecision::ReadBody(route.body_length_max())),
+            Err(response) => {
+                if matches!(response, crate::http::Response::Unauthorized { .. }) {
+                    on_denial(Denial::Auth { peer: head.peer })?;
+                }
+                Ok(crate::http::HeadDecision::Respond(response))
+            }
         }
     }
 
     fn route(
         &self,
-        head: crate::http::RequestHead<'_>,
+        method: &str,
+        target: &str,
+        authorization: Option<&str>,
     ) -> Result<Route<'_>, crate::http::Response> {
-        if self.rest && head.target.starts_with(crate::rest::PREFIX) {
-            if head.method != "GET" {
+        if self.rest && target.starts_with(crate::rest::PREFIX) {
+            if method != "GET" {
                 return Err(crate::http::Response::MethodNotAllowed { allow: "GET" });
             }
             return Ok(Route::Rest);
         }
-        if head.target != "/" {
+        if target != "/" {
             return Err(crate::http::Response::NotFound);
         }
-        if head.method != "POST" {
+        if method != "POST" {
             return Err(crate::http::Response::MethodNotAllowed { allow: "POST" });
         }
-        let Some(user) = self.authorized(head.authorization) else {
+        let Some(user) = self.authorized(authorization) else {
             return Err(crate::http::Response::Unauthorized {
                 authenticate: WWW_AUTHENTICATE,
             });
@@ -2130,12 +2147,7 @@ impl Server {
         request: crate::http::Request<'_>,
         on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
     ) -> Result<crate::http::Answer<'_>, E> {
-        let head = crate::http::RequestHead {
-            method: request.method,
-            target: request.target,
-            authorization: request.authorization,
-        };
-        match self.route(head) {
+        match self.route(request.method, request.target, request.authorization) {
             Ok(Route::Rest) => Ok(crate::rest::answer(
                 &self.chain,
                 &self.block_reads,
@@ -6753,12 +6765,16 @@ mod tests {
             }
         );
         assert_eq!(
-            server.check_head(crate::http::RequestHead {
-                method: "GET",
-                target: "/rest/chaininfo.json",
-                authorization: Some(&basic_auth(&server)),
-            }),
-            crate::http::HeadDecision::ReadBody(super::BODY_LENGTH_MAX)
+            server.check_head(
+                crate::http::RequestHead {
+                    peer: "127.0.0.1:40000".parse().unwrap(),
+                    method: "GET",
+                    target: "/rest/chaininfo.json",
+                    authorization: Some(&basic_auth(&server)),
+                },
+                &|_| Ok::<(), std::convert::Infallible>(()),
+            ),
+            Ok(crate::http::HeadDecision::ReadBody(super::BODY_LENGTH_MAX))
         );
         for method in ["POST", "HEAD", "PUT"] {
             assert_eq!(
@@ -14163,8 +14179,10 @@ mod tests {
                 |failure| -> Result<(), super::Failure> { Err(failure) },
                 |denial| -> Result<(), super::Failure> {
                     let entry = match denial {
-                        super::Denial::AllowIp { .. } | super::Denial::AllowIpDropped { .. } => {
-                            unreachable!("local loopback is allowed")
+                        super::Denial::AllowIp { .. }
+                        | super::Denial::AllowIpDropped { .. }
+                        | super::Denial::Auth { .. } => {
+                            unreachable!("local loopback with valid credentials is allowed")
                         }
                         super::Denial::Whitelist { user, method }
                         | super::Denial::WhitelistDefault { user, method } => {
@@ -14398,6 +14416,279 @@ mod tests {
                     |line| line.starts_with("level=warn event=rpc_denied reason=allowip peer=")
                 )
             );
+        });
+    }
+
+    #[test]
+    fn denial_reason_auth_metadata_and_denial_mapping() {
+        let peer: std::net::SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(super::DenialReason::ALL.len(), 5);
+        assert_eq!(super::DenialReason::ALL[4], super::DenialReason::Auth);
+        assert_eq!(super::DenialReason::Auth.name(), "auth");
+        assert_eq!(super::DenialReason::Auth.index(), 4);
+        assert_eq!(
+            super::Denial::Auth { peer }.reason(),
+            super::DenialReason::Auth
+        );
+    }
+
+    #[test]
+    fn tcp_server_reports_auth_denials_and_rate_limits_without_leaking_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+        let alice_auth = super::RpcAuth::parse(
+            "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e",
+        )
+        .unwrap();
+        let config = super::AuthConfig::new(None, vec![alice_auth]).unwrap();
+        let server = start_server(&chain, config).unwrap().with_rest(true);
+        let wrong_basic = encode_base64(b"alice:wrong-secret-password");
+
+        runtime.block_on(async {
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let limiter = super::DenialLogLimiter::default();
+            let now = std::cell::Cell::new(tokio::time::Instant::now());
+            let logs = std::cell::RefCell::new(Vec::new());
+            let recorded_peers = std::cell::RefCell::new(Vec::new());
+            let serve = server.serve(
+                listener,
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                |denial| -> Result<(), super::Failure> {
+                    metrics.rpc_denied(denial.reason());
+                    match denial {
+                        super::Denial::Auth { peer } => recorded_peers.borrow_mut().push(peer),
+                        other => panic!("unexpected denial: {other:?}"),
+                    }
+                    if let super::DenialLogDecision::Emit { suppressed } = limiter.check(now.get())
+                    {
+                        let mut out = Vec::new();
+                        crate::logging::Event::RpcDenied { denial, suppressed }
+                            .write(&mut out)
+                            .unwrap();
+                        logs.borrow_mut().push(String::from_utf8(out).unwrap());
+                    }
+                    Ok(())
+                },
+            );
+            let sent_peers = std::cell::RefCell::new(Vec::new());
+            let check = async {
+                let send_raw = async |raw: &str| {
+                    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                    let local = stream.local_addr().unwrap();
+                    stream.write_all(raw.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).await.unwrap();
+                    (local, reply)
+                };
+
+                let probes = [
+                    String::from(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    ),
+                    String::from(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    ),
+                    String::from(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic !!!not-base64!!!\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    ),
+                    format!(
+                        "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {wrong_basic}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    ),
+                ];
+
+                for index in 0..10 {
+                    let probe = &probes[index % probes.len()];
+                    let (local, reply) = send_raw(probe).await;
+                    assert!(
+                        reply.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                        "{reply}"
+                    );
+                    assert!(
+                        reply.contains("WWW-Authenticate: Basic realm=\"jsonrpc\"\r\n"),
+                        "{reply}"
+                    );
+                    sent_peers.borrow_mut().push(local);
+                }
+
+                let (_, rest_reply) = send_raw(
+                    "GET /rest/chaininfo.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(rest_reply.starts_with("HTTP/1.1 200 OK\r\n"), "{rest_reply}");
+
+                let (_, not_found_reply) = send_raw(
+                    "POST /other HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                )
+                .await;
+                assert!(
+                    not_found_reply.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                    "{not_found_reply}"
+                );
+
+                let (_, method_not_allowed_reply) = send_raw(
+                    "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+                assert!(
+                    method_not_allowed_reply.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+                    "{method_not_allowed_reply}"
+                );
+
+                now.set(now.get() + super::DENIAL_LOG_WINDOW);
+                let (local, reply) = send_raw(&probes[3]).await;
+                assert!(
+                    reply.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+                    "{reply}"
+                );
+                sent_peers.borrow_mut().push(local);
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+
+            assert_eq!(*recorded_peers.borrow(), *sent_peers.borrow());
+
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_rpc_denials_total{reason=\"auth\"} 11\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_rpc_denials_total{reason=\"allowip\"} 0\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_rpc_denials_total{reason=\"allowip_dropped\"} 0\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_rpc_denials_total{reason=\"whitelist\"} 0\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_rpc_denials_total{reason=\"whitelist_default\"} 0\n"),
+                "{text}"
+            );
+
+            let logs = logs.borrow();
+            assert_eq!(
+                logs.len(),
+                usize::try_from(super::DENIAL_LOG_BURST_MAX.get()).unwrap() + 1
+            );
+            for (index, line) in logs.iter().enumerate() {
+                assert!(
+                    line.starts_with("level=warn event=rpc_denied reason=auth peer="),
+                    "{line}"
+                );
+                assert!(!line.contains("secret-token"), "{line}");
+                assert!(!line.contains("wrong-secret-password"), "{line}");
+                assert!(!line.contains("alice"), "{line}");
+                assert!(!line.contains("Authorization"), "{line}");
+                if index < usize::try_from(super::DENIAL_LOG_BURST_MAX.get()).unwrap() {
+                    let expected_peer = sent_peers.borrow()[index];
+                    assert_eq!(
+                        *line,
+                        format!("level=warn event=rpc_denied reason=auth peer={expected_peer}\n")
+                    );
+                } else {
+                    let expected_peer = sent_peers.borrow()[10];
+                    assert_eq!(
+                        *line,
+                        format!(
+                            "level=warn event=rpc_denied reason=auth peer={expected_peer} suppressed=2\n"
+                        )
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn serve_aborts_immediately_on_auth_denial_callback_error_while_wait_is_active() {
+        use tokio::io::AsyncWriteExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let alice_auth = super::RpcAuth::parse(
+            "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e",
+        )
+        .unwrap();
+        let config = super::AuthConfig::new(None, vec![alice_auth]).unwrap();
+        let server = start_server(&chain, config).unwrap();
+        let alice = encode_base64(b"alice:correct:horse");
+
+        runtime.block_on(async {
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let denied_peer = std::cell::Cell::new(None);
+            let serve = server.serve(
+                listener,
+                |_| Ok(()),
+                |denial| {
+                    match denial {
+                        super::Denial::Auth { peer } => denied_peer.set(Some(peer)),
+                        other => panic!("unexpected denial: {other:?}"),
+                    }
+                    Err("auth-denial-log-failed")
+                },
+            );
+            let expected_peer = std::cell::Cell::new(None);
+            let clients = async {
+                let wait_body =
+                    r#"{"jsonrpc":"2.0","id":1,"method":"waitfornewblock","params":[0]}"#;
+                let wait_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {alice}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{wait_body}",
+                    wait_body.len()
+                );
+                let mut waiter = tokio::net::TcpStream::connect(address).await.unwrap();
+                waiter.write_all(wait_req.as_bytes()).await.unwrap();
+                while server.waits.available_permits() == crate::http::WAITS_MAX {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+
+                let mut denied = tokio::net::TcpStream::connect(address).await.unwrap();
+                expected_peer.set(Some(denied.local_addr().unwrap()));
+                denied
+                    .write_all(
+                        b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+                drop((waiter, denied));
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut clients = std::pin::pin!(clients);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                std::future::poll_fn(|context| {
+                    let _ = clients.as_mut().poll(context);
+                    serve.as_mut().poll(context)
+                }),
+            )
+            .await
+            .expect("serve must not hang on active wait when auth denial callback fails");
+            assert_eq!(result, Err("auth-denial-log-failed"));
+            assert_eq!(denied_peer.get(), expected_peer.get());
         });
     }
 
