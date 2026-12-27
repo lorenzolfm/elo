@@ -7904,6 +7904,248 @@ fn zmq_publishes_transactions_on_mempool_accept_and_block_connect() {
 }
 
 #[test]
+fn zmq_sequence_matches_bitcoind_byte_for_byte_on_regtest() {
+    let bitcoind_zmq_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bitcoind_zmq_addr = bitcoind_zmq_listener.local_addr().unwrap();
+    drop(bitcoind_zmq_listener);
+    let bitcoind_zmq_arg = format!("-zmqpubsequence=tcp://{bitcoind_zmq_addr}");
+    let bitcoind = Bitcoind::start_with(&[&bitcoind_zmq_arg]);
+
+    let two_days_ago = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 24 * 60 * 60;
+    bitcoind.cli(&["setmocktime", &two_days_ago.to_string()]);
+    bitcoind.cli(&["generatetodescriptor", "100", WITNESS_OP_TRUE]);
+    bitcoind.cli(&["setmocktime", "0"]);
+    let coinbase_block_hash = bitcoind.cli(&["getblockhash", "1"]);
+    let coinbase_block = bitcoind.cli(&["getblock", coinbase_block_hash.trim_end(), "1"]);
+    let coin = SpendableCoin {
+        txid_little_endian: decode_hex_32(&reverse_hex(array_string(&coinbase_block, "tx", 0))),
+        vout: 0,
+        value: regtest_subsidy(1),
+        kind: SpendableKind::P2wsh,
+    };
+
+    let elo_datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-zmq-sequence-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&elo_datadir.0).unwrap();
+    let mut elo = Process(
+        std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .arg("--datadir")
+            .arg(&elo_datadir.0)
+            .arg("--rpc")
+            .arg("127.0.0.1:0")
+            .arg("--peer")
+            .arg(bitcoind.peer.to_string())
+            .arg("--zmqpubsequence")
+            .arg("127.0.0.1:0")
+            .arg("regtest")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stdout = lines(elo.0.stdout.take().unwrap());
+
+    let mut rpc_addr = None;
+    let mut elo_sequence_addr = None;
+    let mut synced = false;
+    let deadline = std::time::Instant::now() + READY_TIMEOUT;
+    while rpc_addr.is_none() || elo_sequence_addr.is_none() || !synced {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for elo zmq sequence, rpc, and tip"
+        );
+        let line = stdout.recv_timeout(remaining).unwrap();
+        if line.contains("event=rpc ") {
+            for part in line.split_whitespace() {
+                if let Some(value) = part.strip_prefix("address=") {
+                    rpc_addr = Some(value.to_owned());
+                }
+            }
+        }
+        if line.contains("event=zmq ") {
+            let mut topic = None;
+            let mut address = None;
+            for part in line.split_whitespace() {
+                if let Some(value) = part.strip_prefix("topic=") {
+                    topic = Some(value.to_owned());
+                } else if let Some(value) = part.strip_prefix("address=") {
+                    address = Some(value.to_owned());
+                }
+            }
+            if topic.as_deref() == Some("sequence") {
+                elo_sequence_addr = address;
+            }
+        }
+        if line.contains("event=block ") && line.contains(" height=100 ") {
+            synced = true;
+        }
+    }
+
+    let elo_sequence_addr = elo_sequence_addr.unwrap();
+    let rpc_port: u16 = rpc_addr
+        .as_deref()
+        .unwrap()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+    let cookie = elo_datadir.0.join("regtest/.cookie");
+    let rpc_port_arg = format!("-rpcport={rpc_port}");
+    let cookie_arg = format!("-rpccookiefile={}", cookie.display());
+    let elo_cli = |args: &[&str]| {
+        let output = cli_command(
+            &[
+                "-regtest",
+                "-rpcconnect=127.0.0.1",
+                &rpc_port_arg,
+                &cookie_arg,
+            ],
+            args,
+        );
+        assert!(
+            output.status.success(),
+            "elo cli {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let notifications = elo_cli(&["getzmqnotifications"]);
+    assert_eq!(
+        notifications,
+        format!(
+            "[\n  {{\n    \"type\": \"pubsequence\",\n    \"address\": \"tcp://{elo_sequence_addr}\",\n    \"hwm\": 1000\n  }}\n]\n"
+        )
+    );
+
+    let mut bitcoind_sub = zmtp_connect(&bitcoind_zmq_addr.to_string(), b"sequence");
+    let mut elo_sub = zmtp_connect(&elo_sequence_addr, b"sequence");
+
+    let mined_101 = bitcoind.cli(&["generatetodescriptor", "1", WITNESS_OP_TRUE]);
+    let block_101_hash = mined_101
+        .split('"')
+        .find(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap()
+        .to_owned();
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 0));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 33);
+    assert_eq!(elo_body[32], b'C');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), block_101_hash);
+
+    let (tx1_hex, tx1_le) = build_raw_tx(
+        &[coin],
+        &[(
+            coin.value - 1_000,
+            OutputKind::Spendable(SpendableKind::P2wsh),
+        )],
+    );
+    let tx1_hex_id = bytes_to_display_hex(&tx1_le);
+    assert_eq!(
+        elo_cli(&["sendrawtransaction", &tx1_hex]).trim(),
+        tx1_hex_id
+    );
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 1));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 41);
+    assert_eq!(elo_body[32], b'A');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), tx1_hex_id);
+    assert_eq!(u64::from_le_bytes(elo_body[33..41].try_into().unwrap()), 1);
+
+    let (tx2_hex, tx2_le) = build_raw_tx(
+        &[coin],
+        &[(
+            coin.value - 5_000,
+            OutputKind::Spendable(SpendableKind::P2wsh),
+        )],
+    );
+    let tx2_hex_id = bytes_to_display_hex(&tx2_le);
+    assert_eq!(
+        elo_cli(&["sendrawtransaction", &tx2_hex]).trim(),
+        tx2_hex_id
+    );
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 2));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 41);
+    assert_eq!(elo_body[32], b'R');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), tx1_hex_id);
+    assert_eq!(u64::from_le_bytes(elo_body[33..41].try_into().unwrap()), 2);
+
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 3));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 41);
+    assert_eq!(elo_body[32], b'A');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), tx2_hex_id);
+    assert_eq!(u64::from_le_bytes(elo_body[33..41].try_into().unwrap()), 3);
+
+    let txs_arg = format!("[\"{tx2_hex}\"]");
+    let generated_102 = bitcoind.cli(&["generateblock", WITNESS_OP_TRUE, &txs_arg]);
+    let block_102_hash = generated_102
+        .split('"')
+        .find(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap()
+        .to_owned();
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 4));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 33);
+    assert_eq!(elo_body[32], b'C');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), block_102_hash);
+
+    bitcoind.cli(&["invalidateblock", &block_102_hash]);
+    let reorg_blocks = bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
+    let reorg_hashes: Vec<String> = reorg_blocks
+        .split('"')
+        .filter(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(reorg_hashes.len(), 2);
+
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 5));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 33);
+    assert_eq!(elo_body[32], b'D');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), block_102_hash);
+
+    for (offset, expected_hash) in reorg_hashes.iter().enumerate() {
+        let expected_seq = 6 + u32::try_from(offset).unwrap();
+        let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+        let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+        assert_eq!(
+            (elo_topic.as_slice(), elo_seq),
+            (b"sequence".as_slice(), expected_seq)
+        );
+        assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+        assert_eq!(elo_body.len(), 33);
+        assert_eq!(elo_body[32], b'C');
+        assert_eq!(bytes_to_hex(&elo_body[..32]), *expected_hash);
+    }
+
+    elo.signal("SIGTERM");
+    assert_eq!(elo.exit_code(), Some(0));
+}
+
+#[test]
 fn electrum_server_matches_bitcoind_and_electrs_on_regtest() {
     use std::io::{BufRead, Write};
 

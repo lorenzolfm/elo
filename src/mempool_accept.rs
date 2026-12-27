@@ -1520,6 +1520,7 @@ impl crate::mempool::Mempool {
                 }
             }
         }
+        let _ = self.take_sequence_events();
         Ok(())
     }
 

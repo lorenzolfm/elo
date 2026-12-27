@@ -2788,6 +2788,35 @@ impl ChainInner {
         sender.publish_transaction(transaction, is_initial_download);
     }
 
+    fn publish_zmq_block_disconnects(
+        &mut self,
+        hashes: &[bitcoin_hashes::sha256d::Hash],
+        is_initial_download: bool,
+    ) {
+        let Some(sender) = &mut self.zmq_sender else {
+            return;
+        };
+        sender.publish_block_disconnects(hashes, is_initial_download);
+    }
+
+    pub(crate) fn publish_zmq_mempool_events(&mut self, events: &[crate::mempool::SequenceEvent]) {
+        assert!(!self.has_uncommitted_batch());
+        if events.is_empty() {
+            return;
+        }
+        let Some(sender) = &mut self.zmq_sender else {
+            return;
+        };
+        let best_block = header_at(&self.below_tip, &self.tip, self.utxo.height());
+        let is_initial_download = is_initial_download(
+            self.connected_work,
+            self.work_min,
+            best_block.time,
+            sender.clock(),
+        );
+        sender.publish_mempool_events(events, is_initial_download);
+    }
+
     pub(crate) fn publish_snapshot(&self) {
         if let Some(tx) = &self.snapshot_tx {
             let snapshot = if self.has_uncommitted_batch() {
@@ -4278,6 +4307,16 @@ impl ChainInner {
                 false
             }
             ValidatedUpdate::Reorg(validated) => {
+                let connected_before = self.utxo.height();
+                let was_initial_download = self.zmq_sender.as_ref().is_some_and(|sender| {
+                    let best_block = self.header_at(connected_before);
+                    is_initial_download(
+                        self.connected_work,
+                        self.work_min,
+                        best_block.time,
+                        sender.clock(),
+                    )
+                });
                 let mut should_compact_after_reorg = false;
                 match validated.action {
                     ReorgAction::Memory => {
@@ -4385,6 +4424,17 @@ impl ChainInner {
                     self.utxo.best_block(),
                     self.header_at(self.utxo.height()).hash()
                 );
+                let connected_after = self.utxo.height();
+                assert!(connected_after <= connected_before);
+                let disconnected_hashes: Vec<_> =
+                    if self.zmq_sender.is_some() && connected_after < connected_before {
+                        ((connected_after + 1)..=connected_before)
+                            .rev()
+                            .map(|height| self.header_at(height).hash())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 self.truncate_headers_to(validated.fork_height);
                 assert_eq!(self.work, validated.work_at_fork);
                 self.extend_store(
@@ -4402,6 +4452,9 @@ impl ChainInner {
                     self.header_at(self.utxo.height()).hash()
                 );
                 self.publish_snapshot();
+                if !disconnected_hashes.is_empty() {
+                    self.publish_zmq_block_disconnects(&disconnected_hashes, was_initial_download);
+                }
                 should_compact_after_reorg
             }
         }
@@ -18198,11 +18251,14 @@ mod tests {
             let mut raw_block = Vec::new();
             block.encode(&mut raw_block);
             let coinbase = &block.transactions.as_ref().unwrap().first;
+            let mut sequence_connect = reversed(block.header.hash());
+            sequence_connect.push(b'C');
             for (topic, body) in [
                 (crate::zmq::Topic::RawBlock, raw_block),
                 (crate::zmq::Topic::HashBlock, reversed(block.header.hash())),
                 (crate::zmq::Topic::RawTx, raw_tx(coinbase)),
                 (crate::zmq::Topic::HashTx, reversed(coinbase.txid())),
+                (crate::zmq::Topic::Sequence, sequence_connect),
             ] {
                 assert_eq!(published.take(), Some((topic, body, sequence)));
             }
@@ -18231,6 +18287,187 @@ mod tests {
             );
         }
         assert_eq!(hashtx_published.take(), None);
+    }
+
+    #[test]
+    fn zmq_sequence_emits_disconnects_before_connects_on_shallow_and_deep_reorgs_and_ignores_trials()
+     {
+        fn sequence_body(hash: bitcoin_hashes::sha256d::Hash, label: u8) -> Vec<u8> {
+            let mut body = hash.to_byte_array().to_vec();
+            body.reverse();
+            body.push(label);
+            body
+        }
+
+        fn branch_from(
+            network: crate::chainparams::Network,
+            mut prev: crate::block::BlockHeader,
+            start_height: usize,
+            count: usize,
+            salt: u32,
+        ) -> Vec<crate::block::Block> {
+            let mut blocks = Vec::with_capacity(count);
+            for offset in 0..count {
+                let height = start_height + offset;
+                let mut script_sig =
+                    crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                        .as_slice()
+                        .to_vec();
+                script_sig.extend_from_slice(&(salt + height as u32).to_le_bytes());
+                let coinbase = crate::transaction::Transaction::new(
+                    1,
+                    vec![crate::transaction::TxIn {
+                        previous_output: crate::transaction::OutPoint {
+                            txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                            vout: u32::MAX,
+                        },
+                        script_sig,
+                        sequence: u32::MAX,
+                        witness: crate::transaction::Witness::default(),
+                    }],
+                    vec![crate::transaction::TxOut {
+                        value: 50_0000_0000 >> (height / 150),
+                        script_pubkey: vec![0x51; 32],
+                    }],
+                    0,
+                )
+                .unwrap();
+                let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                    version: crate::fixtures::HEADER_VERSION,
+                    prev: prev.hash(),
+                    merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                    time: prev.time + 1,
+                    ..network.genesis()
+                });
+                prev = header;
+                blocks.push(crate::block::Block {
+                    header,
+                    transactions: Some(crate::block::Transactions {
+                        first: coinbase,
+                        rest: Vec::new(),
+                    }),
+                });
+            }
+            blocks
+        }
+
+        let network = crate::chainparams::Network::Regtest;
+        let old_branch = branch_from(network, network.genesis(), 1, 150, 2_000);
+        let old_headers: Vec<_> = old_branch.iter().map(|block| block.header).collect();
+        let clock = || u64::from(crate::chainparams::Network::Regtest.genesis().time) + 2_000;
+
+        let (sender, mut published) =
+            crate::zmq::test_support::channel_with_topics(&[crate::zmq::Topic::Sequence], clock);
+        let mut chain = regtest_with(&old_headers);
+        chain.inner.borrow_mut().attach_zmq(sender);
+
+        for (index, block) in old_branch.iter().enumerate() {
+            let checked = decode_checked(&chain, index + 1, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+            assert_eq!(
+                published.take(),
+                Some((
+                    crate::zmq::Topic::Sequence,
+                    sequence_body(block.header.hash(), b'C'),
+                    u32::try_from(index).unwrap(),
+                ))
+            );
+        }
+        assert_eq!(published.take(), None);
+
+        let mut next_seq = 150u32;
+
+        let shallow_alt = branch_from(network, old_headers[148], 150, 2, 10_000);
+        let shallow_headers: Vec<_> = shallow_alt.iter().map(|block| block.header).collect();
+        let mut trial_raw = Vec::new();
+        crate::serialize::Encode::encode(&shallow_alt[0], &mut trial_raw);
+        let mut trial_position = chain
+            .block_position(std::num::NonZeroUsize::new(150).unwrap())
+            .unwrap();
+        trial_position.hash = shallow_alt[0].header.hash();
+        let trial_checked =
+            crate::block::CheckedBlock::decode_raw(trial_position, &trial_raw).unwrap();
+        chain
+            .inner
+            .borrow_mut()
+            .trial_connect(149, &shallow_headers[..1], &[&trial_checked])
+            .unwrap();
+        assert_eq!(published.take(), None);
+
+        assert_eq!(
+            on_locator(&mut chain, &shallow_headers),
+            Ok(super::Extended::Reorged {
+                full: false,
+                fork_height: 149,
+            })
+        );
+        assert_eq!(
+            published.take(),
+            Some((
+                crate::zmq::Topic::Sequence,
+                sequence_body(old_headers[149].hash(), b'D'),
+                next_seq,
+            ))
+        );
+        next_seq += 1;
+        assert_eq!(published.take(), None);
+
+        for (offset, block) in shallow_alt.iter().enumerate() {
+            let checked = decode_checked(&chain, 150 + offset, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+            assert_eq!(
+                published.take(),
+                Some((
+                    crate::zmq::Topic::Sequence,
+                    sequence_body(block.header.hash(), b'C'),
+                    next_seq,
+                ))
+            );
+            next_seq += 1;
+        }
+        assert_eq!(published.take(), None);
+
+        let deep_alt = branch_from(network, network.genesis(), 1, 152, 20_000);
+        let deep_headers: Vec<_> = deep_alt.iter().map(|block| block.header).collect();
+        assert_eq!(
+            on_locator(&mut chain, &deep_headers),
+            Ok(super::Extended::Reorged {
+                full: false,
+                fork_height: 0,
+            })
+        );
+
+        let expected_disconnected: Vec<_> = old_headers[..149]
+            .iter()
+            .chain(shallow_headers.iter())
+            .rev()
+            .map(crate::block::BlockHeader::hash)
+            .collect();
+        assert_eq!(expected_disconnected.len(), 151);
+        for hash in expected_disconnected {
+            assert_eq!(
+                published.take(),
+                Some((
+                    crate::zmq::Topic::Sequence,
+                    sequence_body(hash, b'D'),
+                    next_seq,
+                ))
+            );
+            next_seq += 1;
+        }
+        assert_eq!(published.take(), None);
+
+        let first_deep = decode_checked(&chain, 1, &deep_alt[0]);
+        chain.connect_blocks(&first_deep, &[]).unwrap();
+        assert_eq!(
+            published.take(),
+            Some((
+                crate::zmq::Topic::Sequence,
+                sequence_body(deep_headers[0].hash(), b'C'),
+                next_seq,
+            ))
+        );
+        assert_eq!(published.take(), None);
     }
 
     #[test]

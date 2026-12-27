@@ -160,10 +160,11 @@ pub(crate) struct MempoolDesk {
 
 impl MempoolDesk {
     pub(crate) fn new(
-        mempool: crate::mempool::Mempool,
+        mut mempool: crate::mempool::Mempool,
         chain: &mut crate::chain::ChainInner,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     ) -> MempoolDesk {
+        let _ = mempool.take_sequence_events();
         MempoolDesk {
             mempool,
             follower: crate::mempool_follow::MempoolFollower::new(chain),
@@ -176,7 +177,14 @@ impl MempoolDesk {
         chain: &mut crate::chain::ChainInner,
         clock: u64,
     ) -> Option<crate::mempool_follow::Wipe> {
-        self.follower.follow(chain, &mut self.mempool, clock)
+        let wipe = self.follower.follow(chain, &mut self.mempool, clock);
+        self.publish_zmq_sequence_events(chain);
+        wipe
+    }
+
+    fn publish_zmq_sequence_events(&mut self, chain: &mut crate::chain::ChainInner) {
+        let events = self.mempool.take_sequence_events();
+        chain.publish_zmq_mempool_events(&events);
     }
 
     fn announce(&self, txid: Hash) {
@@ -231,6 +239,7 @@ impl MempoolDesk {
                         .expect("accepted transaction is in mempool");
                     chain.publish_zmq_transaction(&entry.transaction);
                 }
+                self.publish_zmq_sequence_events(chain);
                 let _ = reply.send(result);
             }
             MempoolCommand::Send {
@@ -253,6 +262,7 @@ impl MempoolDesk {
                         chain.publish_zmq_transaction(&entry.transaction);
                     }
                 }
+                self.publish_zmq_sequence_events(chain);
                 let _ = reply.send(result);
             }
             MempoolCommand::SubmitPackage {
@@ -275,6 +285,7 @@ impl MempoolDesk {
                         }
                     }
                 }
+                self.publish_zmq_sequence_events(chain);
                 let _ = reply.send(result);
             }
             MempoolCommand::Test {

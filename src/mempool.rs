@@ -211,6 +211,25 @@ pub(crate) struct LockPoints {
     pub(crate) highest_input: Option<InputBlock>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceEventKind {
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SequenceEvent {
+    pub(crate) kind: SequenceEventKind,
+    pub(crate) txid: Hash,
+    pub(crate) sequence: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemovalKind {
+    Block,
+    NonBlock,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScriptDelta {
     Affected(std::sync::Arc<[ScriptHash]>),
@@ -650,6 +669,8 @@ pub(crate) struct Mempool {
     stats: tokio::sync::watch::Sender<Stats>,
     deltas: tokio::sync::broadcast::Sender<ScriptDelta>,
     pending_deltas: PendingScriptDeltas,
+    next_sequence: u64,
+    pending_sequence_events: Vec<SequenceEvent>,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
 }
@@ -799,6 +820,8 @@ impl Mempool {
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
             deltas: tokio::sync::broadcast::Sender::new(MEMPOOL_DELTAS_MAX),
             pending_deltas: PendingScriptDeltas::Empty,
+            next_sequence: 1,
+            pending_sequence_events: Vec::new(),
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
         }
@@ -810,6 +833,23 @@ impl Mempool {
 
     pub(crate) fn deltas_sender(&self) -> tokio::sync::broadcast::Sender<ScriptDelta> {
         self.deltas.clone()
+    }
+
+    pub(crate) fn take_sequence_events(&mut self) -> Vec<SequenceEvent> {
+        std::mem::take(&mut self.pending_sequence_events)
+    }
+
+    fn record_sequence_event(&mut self, kind: SequenceEventKind, txid: Hash) {
+        let sequence = self.next_sequence;
+        assert!(sequence >= 1);
+        self.next_sequence = sequence
+            .checked_add(1)
+            .expect("mempool sequence number does not overflow u64");
+        self.pending_sequence_events.push(SequenceEvent {
+            kind,
+            txid,
+            sequence,
+        });
     }
 
     pub(crate) fn script_hash_txs(&self, script_hash: ScriptHash) -> Vec<ScriptHashTx> {
@@ -968,7 +1008,7 @@ impl Mempool {
         for transaction in transactions {
             let txid = transaction.txid();
             if let Some(id) = self.entries.id(txid) {
-                self.evict([id]);
+                self.evict([id], RemovalKind::Block);
                 continue;
             }
             let conflicts: Vec<TxId> = transaction
@@ -1020,7 +1060,7 @@ impl Mempool {
 
     pub(crate) fn clear_on_fault(&mut self) -> u64 {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
-        let evicted = self.evict(ids);
+        let evicted = self.evict(ids, RemovalKind::NonBlock);
         self.evictions.fault = self.evictions.fault.saturating_add(evicted);
         self.pending_deltas.reset();
         self.publish();
@@ -1295,7 +1335,10 @@ impl Mempool {
         let expired = self
             .graph
             .descendants(&expired, crate::txgraph::Level::Main)?;
-        self.evictions.expiry = self.evictions.expiry.saturating_add(self.evict(expired));
+        self.evictions.expiry = self
+            .evictions
+            .expiry
+            .saturating_add(self.evict(expired, RemovalKind::NonBlock));
         self.graph.do_work(POST_CHANGE_COST)?;
         while self.bytes() > self.bytes_max {
             let Some(worst) = self.graph.worst_main_chunk()? else {
@@ -1305,7 +1348,10 @@ impl Mempool {
             let min_fee = evicted_sat_per_kvb(worst.feerate)
                 .saturating_add(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB);
             self.min_fee.raise(min_fee, now);
-            self.evictions.size = self.evictions.size.saturating_add(self.evict(worst.txs));
+            self.evictions.size = self
+                .evictions
+                .size
+                .saturating_add(self.evict(worst.txs, RemovalKind::NonBlock));
         }
         assert!(self.bytes() <= self.bytes_max);
         let half_life = self.half_life();
@@ -1314,11 +1360,11 @@ impl Mempool {
         Ok(())
     }
 
-    fn evict(&mut self, ids: impl IntoIterator<Item = TxId>) -> u64 {
+    fn evict(&mut self, ids: impl IntoIterator<Item = TxId>, kind: RemovalKind) -> u64 {
         let mut evicted = 0;
         for id in ids {
             self.graph.remove_transaction(id);
-            self.forget(id);
+            self.forget(id, kind);
             evicted += 1;
         }
         evicted
@@ -1329,15 +1375,18 @@ impl Mempool {
             return Ok(0);
         }
         let ids = self.graph.descendants(ids, crate::txgraph::Level::Main)?;
-        Ok(self.evict(ids))
+        Ok(self.evict(ids, RemovalKind::NonBlock))
     }
 
-    fn forget(&mut self, id: TxId) {
+    fn forget(&mut self, id: TxId, kind: RemovalKind) {
         let entry = self.entries.remove(id);
         self.pending_deltas.record(entry_script_hashes(&entry));
         let txid = entry.transaction.txid();
         self.estimator.remove(txid);
         self.unbroadcast.remove(&txid);
+        if kind == RemovalKind::NonBlock {
+            self.record_sequence_event(SequenceEventKind::Removed, txid);
+        }
     }
 
     fn bytes(&mut self) -> usize {
@@ -1589,12 +1638,15 @@ impl ChangeSet<'_> {
         self.pool.graph.commit_staging()?;
         let mut replaced = 0;
         for &id in &self.removed {
-            self.pool.forget(id);
+            self.pool.forget(id, RemovalKind::NonBlock);
             replaced += 1;
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
+            let txid = entry.transaction.txid();
             self.pool.pending_deltas.record(entry_script_hashes(&entry));
             self.pool.entries.insert(id, entry);
+            self.pool
+                .record_sequence_event(SequenceEventKind::Added, txid);
         }
         let evictions = &mut self.pool.evictions;
         evictions.replaced = evictions.replaced.saturating_add(replaced);
@@ -2983,5 +3035,165 @@ mod tests {
             seeds += 1;
         }
         assert!(seeds >= 8, "{seeds}");
+    }
+
+    #[test]
+    fn sequence_events_track_all_additions_and_non_block_removals_monotonically() {
+        let mut mempool = pool(100_000);
+
+        let a = spend(&[(txid(1), 0)], 1, 0);
+        let b = spend(&[(txid(2), 0)], 1, 0);
+        let c = spend(&[(txid(3), 0)], 1, 0);
+        let d = spend(&[(txid(4), 0)], 1, 0);
+        let e = spend(&[(txid(5), 0)], 1, 0);
+        let a_txid = a.txid();
+        let b_txid = b.txid();
+        let c_txid = c.txid();
+        let d_txid = d.txid();
+        let e_txid = e.txid();
+
+        assert_eq!(try_add(&mut mempool, &a, 1_000, 100), Ok(()));
+        assert_eq!(try_add(&mut mempool, &b, 2_000, 100), Ok(()));
+        assert_eq!(try_add(&mut mempool, &c, 3_000, 100), Ok(()));
+        assert_eq!(try_add(&mut mempool, &d, 4_000, 100), Ok(()));
+        assert_eq!(try_add(&mut mempool, &e, 5_000, 100), Ok(()));
+        assert_eq!(
+            mempool.take_sequence_events(),
+            vec![
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: a_txid,
+                    sequence: 1,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: b_txid,
+                    sequence: 2,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: c_txid,
+                    sequence: 3,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: d_txid,
+                    sequence: 4,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: e_txid,
+                    sequence: 5,
+                },
+            ]
+        );
+        assert!(mempool.take_sequence_events().is_empty());
+
+        let confirmed_a = super::UnconfirmedTransaction::new(a.clone())
+            .unwrap()
+            .checked()
+            .clone();
+        let conflicting_b = super::UnconfirmedTransaction::new(spend(&[(txid(2), 0)], 2, 0))
+            .unwrap()
+            .checked()
+            .clone();
+        mempool
+            .connect_block(1, &[confirmed_a, conflicting_b], 100)
+            .unwrap();
+        assert_eq!(
+            mempool.take_sequence_events(),
+            vec![super::SequenceEvent {
+                kind: super::SequenceEventKind::Removed,
+                txid: b_txid,
+                sequence: 6,
+            }]
+        );
+
+        let replacement_c = spend(&[(txid(3), 0)], 2, 0);
+        let replacement_c_txid = replacement_c.txid();
+        let mut changes = mempool.change_set().unwrap();
+        changes.remove(c_txid).unwrap();
+        changes.add(entry(replacement_c, 6_000, 4, 100)).unwrap();
+        changes.commit(100).unwrap();
+        assert_eq!(
+            mempool.take_sequence_events(),
+            vec![
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Removed,
+                    txid: c_txid,
+                    sequence: 7,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: replacement_c_txid,
+                    sequence: 8,
+                },
+            ]
+        );
+
+        mempool.evict_unspendable(&[d_txid]).unwrap();
+        assert_eq!(
+            mempool.take_sequence_events(),
+            vec![super::SequenceEvent {
+                kind: super::SequenceEventKind::Removed,
+                txid: d_txid,
+                sequence: 9,
+            }]
+        );
+
+        let expired_time = 100 + super::EXPIRY_SECS + 1;
+        let fresh = spend(&[(txid(6), 0)], 1, 0);
+        let fresh_txid = fresh.txid();
+        assert_eq!(try_add(&mut mempool, &fresh, 7_000, expired_time), Ok(()));
+        let events = mempool.take_sequence_events();
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            super::SequenceEvent {
+                kind: super::SequenceEventKind::Added,
+                txid: fresh_txid,
+                sequence: 10,
+            }
+        );
+        assert_eq!(events[1].kind, super::SequenceEventKind::Removed);
+        assert_eq!(events[2].kind, super::SequenceEventKind::Removed);
+        assert_eq!(events[1].sequence, 11);
+        assert_eq!(events[2].sequence, 12);
+        let expired_txids: std::collections::BTreeSet<_> =
+            events[1..].iter().map(|event| event.txid).collect();
+        assert_eq!(
+            expired_txids,
+            std::collections::BTreeSet::from([e_txid, replacement_c_txid])
+        );
+
+        assert_eq!(mempool.clear_on_fault(), 1);
+        assert_eq!(
+            mempool.take_sequence_events(),
+            vec![super::SequenceEvent {
+                kind: super::SequenceEventKind::Removed,
+                txid: fresh_txid,
+                sequence: 13,
+            }]
+        );
+
+        let mut small = pool(1);
+        let low = spend(&[(txid(10), 0)], 1, 0);
+        let low_txid = low.txid();
+        assert_eq!(try_add(&mut small, &low, 1_000, 100), Ok(()));
+        assert_eq!(
+            small.take_sequence_events(),
+            vec![
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Added,
+                    txid: low_txid,
+                    sequence: 1,
+                },
+                super::SequenceEvent {
+                    kind: super::SequenceEventKind::Removed,
+                    txid: low_txid,
+                    sequence: 2,
+                },
+            ]
+        );
     }
 }

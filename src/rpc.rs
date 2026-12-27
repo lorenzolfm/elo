@@ -14290,6 +14290,10 @@ mod tests {
                         std::net::Ipv4Addr::LOCALHOST,
                         0,
                     ))),
+                    sequence: Some(std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))),
                 },
                 || 0,
             )
@@ -14298,10 +14302,16 @@ mod tests {
             publisher.notifications()
         });
         let bound: Vec<_> = notifications.iter().collect();
-        assert_eq!(bound.len(), 4);
+        assert_eq!(bound.len(), 5);
         let expected_ephemeral: Vec<_> = bound
             .iter()
-            .zip(["pubrawblock", "pubhashblock", "pubrawtx", "pubhashtx"])
+            .zip([
+                "pubrawblock",
+                "pubhashblock",
+                "pubrawtx",
+                "pubhashtx",
+                "pubsequence",
+            ])
             .map(|(notification, expected_type)| {
                 assert_ne!(notification.address().port(), 0);
                 (expected_type, format!("tcp://{}", notification.address()))
@@ -14319,7 +14329,7 @@ mod tests {
         let crate::json::Value::Array(ephemeral_items) = field(&ephemeral_reply, "result") else {
             panic!("expected array");
         };
-        assert_eq!(ephemeral_items.len(), 4);
+        assert_eq!(ephemeral_items.len(), 5);
         for (item, (expected_type, expected_address)) in
             ephemeral_items.iter().zip(expected_ephemeral.iter())
         {
