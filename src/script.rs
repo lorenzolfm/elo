@@ -542,7 +542,6 @@ pub(crate) fn is_p2sh(script: &crate::transaction::SpendableScript) -> bool {
     p2sh_hash(bounded_script::BoundedScript::from_spendable(script)).is_some()
 }
 
-#[cfg(test)]
 pub(crate) fn p2sh_script(hash: [u8; P2SH_HASH_SIZE as usize]) -> Vec<u8> {
     let mut script = Vec::with_capacity(P2SH_SCRIPT_SIZE);
     script.push(OP_HASH160);

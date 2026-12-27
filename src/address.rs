@@ -25,6 +25,12 @@ const BASE58_PAYLOAD_LENGTH: usize = 1 + HASH_LENGTH;
 
 const HASH_LENGTH: usize = 20;
 
+const WITNESS_V0_SCRIPTHASH_LENGTH: usize = 32;
+
+const WITNESS_V1_TAPROOT_LENGTH: usize = 32;
+
+const PAY_TO_ANCHOR_PROGRAM: [u8; 2] = [0x4e, 0x73];
+
 const VERSION_PUBKEY_HASH_MAINNET: u8 = 0;
 
 const VERSION_SCRIPT_HASH_MAINNET: u8 = 5;
@@ -41,20 +47,141 @@ const PROGRAM_LENGTH_MAX: usize = 40;
 
 const _: () = assert!(BASE58_PAYLOAD_LENGTH + BASE58_CHECKSUM_LENGTH == 25);
 const _: () = assert!(BECH32_LENGTH_MAX == 76);
+const _: () = assert!(BASE58_LENGTH_MAX < BECH32_LENGTH_MAX);
+const _: () = assert!(PAY_TO_ANCHOR_PROGRAM.len() == PROGRAM_LENGTH_MIN);
 
-pub(crate) fn regtest_script_pubkey(address: &str) -> Option<Vec<u8>> {
-    segwit_script_pubkey(address.as_bytes()).or_else(|| base58_script_pubkey(address.as_bytes()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UnknownWitnessProgram {
+    version: u8,
+    program: Vec<u8>,
 }
 
-pub(crate) fn from_script_pubkey(
-    script: &[u8],
-    network: crate::chainparams::Network,
-) -> Option<String> {
+impl UnknownWitnessProgram {
+    pub(crate) fn version(&self) -> u8 {
+        assert!((1..=WITNESS_VERSION_MAX).contains(&self.version));
+        self.version
+    }
+
+    pub(crate) fn program(&self) -> &[u8] {
+        assert!((PROGRAM_LENGTH_MIN..=PROGRAM_LENGTH_MAX).contains(&self.program.len()));
+        &self.program
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AddressPayload {
+    PubKeyHash([u8; HASH_LENGTH]),
+    ScriptHash([u8; HASH_LENGTH]),
+    WitnessV0KeyHash([u8; HASH_LENGTH]),
+    WitnessV0ScriptHash([u8; WITNESS_V0_SCRIPTHASH_LENGTH]),
+    WitnessV1Taproot([u8; WITNESS_V1_TAPROOT_LENGTH]),
+    PayToAnchor,
+    WitnessUnknown(UnknownWitnessProgram),
+}
+
+impl AddressPayload {
+    pub(crate) fn script_pubkey(&self) -> Vec<u8> {
+        use crate::script::{
+            OP_0, OP_1, OP_1_OFFSET, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160,
+        };
+        let hash_push = u8::try_from(HASH_LENGTH).expect("a hash fits in a direct push");
+        match self {
+            Self::PubKeyHash(hash) => {
+                let mut script = Vec::with_capacity(HASH_LENGTH + 5);
+                script.extend_from_slice(&[OP_DUP, OP_HASH160, hash_push]);
+                script.extend_from_slice(hash);
+                script.extend_from_slice(&[OP_EQUALVERIFY, OP_CHECKSIG]);
+                assert_eq!(script.len(), HASH_LENGTH + 5);
+                script
+            }
+            Self::ScriptHash(hash) => {
+                let mut script = Vec::with_capacity(HASH_LENGTH + 3);
+                script.extend_from_slice(&[OP_HASH160, hash_push]);
+                script.extend_from_slice(hash);
+                script.push(OP_EQUAL);
+                assert_eq!(script.len(), HASH_LENGTH + 3);
+                script
+            }
+            Self::WitnessV0KeyHash(hash) => {
+                let mut script = Vec::with_capacity(HASH_LENGTH + 2);
+                script.extend_from_slice(&[OP_0, hash_push]);
+                script.extend_from_slice(hash);
+                assert_eq!(script.len(), HASH_LENGTH + 2);
+                script
+            }
+            Self::WitnessV0ScriptHash(hash) => {
+                let push = u8::try_from(WITNESS_V0_SCRIPTHASH_LENGTH)
+                    .expect("a witness script hash fits in a direct push");
+                let mut script = Vec::with_capacity(WITNESS_V0_SCRIPTHASH_LENGTH + 2);
+                script.extend_from_slice(&[OP_0, push]);
+                script.extend_from_slice(hash);
+                assert_eq!(script.len(), WITNESS_V0_SCRIPTHASH_LENGTH + 2);
+                script
+            }
+            Self::WitnessV1Taproot(key) => {
+                let push = u8::try_from(WITNESS_V1_TAPROOT_LENGTH)
+                    .expect("a taproot key fits in a direct push");
+                let mut script = Vec::with_capacity(WITNESS_V1_TAPROOT_LENGTH + 2);
+                script.extend_from_slice(&[OP_1, push]);
+                script.extend_from_slice(key);
+                assert_eq!(script.len(), WITNESS_V1_TAPROOT_LENGTH + 2);
+                script
+            }
+            Self::PayToAnchor => {
+                let push = u8::try_from(PAY_TO_ANCHOR_PROGRAM.len())
+                    .expect("an anchor program fits in a direct push");
+                let mut script = Vec::with_capacity(PAY_TO_ANCHOR_PROGRAM.len() + 2);
+                script.extend_from_slice(&[OP_1, push]);
+                script.extend_from_slice(&PAY_TO_ANCHOR_PROGRAM);
+                assert_eq!(script.len(), PAY_TO_ANCHOR_PROGRAM.len() + 2);
+                script
+            }
+            Self::WitnessUnknown(unknown) => {
+                let version = unknown.version();
+                let program = unknown.program();
+                let push =
+                    u8::try_from(program.len()).expect("a witness program fits in a direct push");
+                let mut script = Vec::with_capacity(program.len() + 2);
+                script.extend_from_slice(&[OP_1_OFFSET + version, push]);
+                script.extend_from_slice(program);
+                assert_eq!(script.len(), program.len() + 2);
+                script
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedAddress {
+    address: String,
+    payload: AddressPayload,
+}
+
+impl DecodedAddress {
+    pub(crate) fn address(&self) -> &str {
+        assert!(!self.address.is_empty());
+        assert!(self.address.len() <= BECH32_LENGTH_MAX);
+        &self.address
+    }
+
+    pub(crate) fn payload(&self) -> &AddressPayload {
+        &self.payload
+    }
+
+    pub(crate) fn script_pubkey(&self) -> Vec<u8> {
+        self.payload.script_pubkey()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddressError {
+    pub(crate) reason: &'static str,
+    pub(crate) locations: Vec<usize>,
+}
+
+fn network_params(network: crate::chainparams::Network) -> (&'static str, u8, u8) {
     use crate::chainparams::Network;
-    use crate::script::{
-        OP_1_OFFSET, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, WitnessProgram,
-    };
-    let (hrp, version_pubkey_hash, version_script_hash) = match network {
+    match network {
         Network::Mainnet => (
             HRP_MAINNET,
             VERSION_PUBKEY_HASH_MAINNET,
@@ -64,7 +191,49 @@ pub(crate) fn from_script_pubkey(
             (HRP_TESTNET, VERSION_PUBKEY_HASH, VERSION_SCRIPT_HASH)
         }
         Network::Regtest => (HRP_REGTEST, VERSION_PUBKEY_HASH, VERSION_SCRIPT_HASH),
+    }
+}
+
+pub(crate) fn decode(
+    address: &str,
+    network: crate::chainparams::Network,
+) -> Result<DecodedAddress, AddressError> {
+    if address.is_empty() {
+        return Err(AddressError {
+            reason: "Invalid address",
+            locations: Vec::new(),
+        });
+    }
+    let (hrp, version_pubkey_hash, version_script_hash) = network_params(network);
+    if has_bech32_prefix(address, hrp) {
+        return decode_segwit(address, hrp);
+    }
+    if [HRP_MAINNET, HRP_TESTNET, HRP_REGTEST]
+        .into_iter()
+        .any(|candidate| has_bech32_prefix(address, candidate))
+    {
+        return Err(AddressError {
+            reason: "Invalid prefix for Bech32 address",
+            locations: Vec::new(),
+        });
+    }
+    decode_base58(address, version_pubkey_hash, version_script_hash)
+}
+
+pub(crate) fn regtest_script_pubkey(address: &str) -> Option<Vec<u8>> {
+    decode(address, crate::chainparams::Network::Regtest)
+        .ok()
+        .map(|decoded| decoded.script_pubkey())
+}
+
+pub(crate) fn from_script_pubkey(
+    script: &[u8],
+    network: crate::chainparams::Network,
+) -> Option<String> {
+    use crate::script::{
+        OP_1_OFFSET, OP_CHECKSIG, OP_DUP, OP_EQUAL, OP_EQUALVERIFY, OP_HASH160, WitnessProgram,
     };
+    let (hrp, version_pubkey_hash, version_script_hash) = network_params(network);
     match script {
         [
             OP_DUP,
@@ -92,53 +261,128 @@ pub(crate) fn from_script_pubkey(
     }
 }
 
-fn segwit_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
-    if address.len() > BECH32_LENGTH_MAX {
-        return None;
+fn has_bech32_prefix(address: &str, hrp: &str) -> bool {
+    let bytes = address.as_bytes();
+    bytes.len() > hrp.len()
+        && bytes[..hrp.len()].eq_ignore_ascii_case(hrp.as_bytes())
+        && bytes[hrp.len()] == b'1'
+}
+
+fn decode_segwit(address: &str, hrp: &str) -> Result<DecodedAddress, AddressError> {
+    assert!(has_bech32_prefix(address, hrp));
+    let max_len = hrp.len() + 2 + (PROGRAM_LENGTH_MAX * 8).div_ceil(5) + BECH32_CHECKSUM_LENGTH;
+    assert!(max_len <= BECH32_LENGTH_MAX);
+    if address.len() > max_len {
+        return Err(AddressError {
+            reason: "Invalid length for Bech32 address",
+            locations: Vec::new(),
+        });
     }
-    let has_lower = address.iter().any(u8::is_ascii_lowercase);
-    let has_upper = address.iter().any(u8::is_ascii_uppercase);
+    let bytes = address.as_bytes();
+    let has_lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let has_upper = bytes.iter().any(u8::is_ascii_uppercase);
     if has_lower && has_upper {
-        return None;
+        return Err(AddressError {
+            reason: "Mixed case in Bech32 address",
+            locations: Vec::new(),
+        });
     }
-    let address = address.to_ascii_lowercase();
-    let data = address
-        .strip_prefix(HRP_REGTEST.as_bytes())?
-        .strip_prefix(b"1")?;
-    let values = data
-        .iter()
-        .map(|byte| {
-            let index = BECH32_CHARSET.iter().position(|symbol| symbol == byte)?;
-            u8::try_from(index).ok()
-        })
-        .collect::<Option<Vec<u8>>>()?;
-    let (payload, _) = values.split_last_chunk::<BECH32_CHECKSUM_LENGTH>()?;
-    let (&version, program) = payload.split_first()?;
+    let canonical = address.to_ascii_lowercase();
+    assert!(canonical.len() <= max_len);
+    let data = &canonical[hrp.len() + 1..];
+    let mut values = Vec::with_capacity(data.len());
+    let mut invalid_locations = Vec::new();
+    for (index, ch) in data.chars().enumerate() {
+        let byte = u8::try_from(ch).ok();
+        let position =
+            byte.and_then(|byte| BECH32_CHARSET.iter().position(|symbol| *symbol == byte));
+        if let Some(position) = position {
+            values.push(u8::try_from(position).expect("bech32 charset fits in u8"));
+        } else {
+            invalid_locations.push(hrp.len() + 1 + index);
+        }
+    }
+    assert!(invalid_locations.len() <= max_len);
+    if !invalid_locations.is_empty() {
+        return Err(AddressError {
+            reason: "Invalid character in Bech32 address",
+            locations: invalid_locations,
+        });
+    }
+    let Some((payload, _)) = values.split_last_chunk::<BECH32_CHECKSUM_LENGTH>() else {
+        return Err(AddressError {
+            reason: "Invalid length for Bech32 address",
+            locations: Vec::new(),
+        });
+    };
+    let Some((&version, program_values)) = payload.split_first() else {
+        return Err(AddressError {
+            reason: "Invalid length for Bech32 address",
+            locations: Vec::new(),
+        });
+    };
+    if version > WITNESS_VERSION_MAX {
+        return Err(AddressError {
+            reason: "Invalid witness version",
+            locations: Vec::new(),
+        });
+    }
     let constant = if version == 0 {
         BECH32_CONSTANT
     } else {
         BECH32M_CONSTANT
     };
-    if bech32_polymod(HRP_REGTEST.as_bytes(), &values) != constant || version > WITNESS_VERSION_MAX
-    {
-        return None;
+    if bech32_polymod(hrp.as_bytes(), &values) != constant {
+        let reason = if version == 0 {
+            "Invalid Bech32 checksum"
+        } else {
+            "Invalid Bech32m checksum"
+        };
+        return Err(AddressError {
+            reason,
+            locations: Vec::new(),
+        });
     }
-    let program = bytes_from_base32(program)?;
-    if program.len() < PROGRAM_LENGTH_MIN || program.len() > PROGRAM_LENGTH_MAX {
-        return None;
-    }
-    if version == 0 && program.len() != HASH_LENGTH && program.len() != 32 {
-        return None;
-    }
-    let version_opcode = if version == 0 {
-        0
-    } else {
-        crate::script::OP_1_OFFSET + version
+    let Some(program) = bytes_from_base32(program_values) else {
+        return Err(AddressError {
+            reason: "Invalid padding in Bech32 address",
+            locations: Vec::new(),
+        });
     };
-    let push = u8::try_from(program.len()).expect("a witness program fits in a direct push");
-    let mut script = vec![version_opcode, push];
-    script.extend_from_slice(&program);
-    Some(script)
+    if !(PROGRAM_LENGTH_MIN..=PROGRAM_LENGTH_MAX).contains(&program.len()) {
+        return Err(AddressError {
+            reason: "Invalid witness program length",
+            locations: Vec::new(),
+        });
+    }
+    let payload = if version == 0 {
+        if let Ok(hash) = <[u8; HASH_LENGTH]>::try_from(program.as_slice()) {
+            AddressPayload::WitnessV0KeyHash(hash)
+        } else if let Ok(hash) = <[u8; WITNESS_V0_SCRIPTHASH_LENGTH]>::try_from(program.as_slice())
+        {
+            AddressPayload::WitnessV0ScriptHash(hash)
+        } else {
+            return Err(AddressError {
+                reason: "Invalid witness program length",
+                locations: Vec::new(),
+            });
+        }
+    } else if version == 1 {
+        if let Ok(key) = <[u8; WITNESS_V1_TAPROOT_LENGTH]>::try_from(program.as_slice()) {
+            AddressPayload::WitnessV1Taproot(key)
+        } else if program.as_slice() == PAY_TO_ANCHOR_PROGRAM {
+            AddressPayload::PayToAnchor
+        } else {
+            AddressPayload::WitnessUnknown(UnknownWitnessProgram { version, program })
+        }
+    } else {
+        assert!((2..=WITNESS_VERSION_MAX).contains(&version));
+        AddressPayload::WitnessUnknown(UnknownWitnessProgram { version, program })
+    };
+    Ok(DecodedAddress {
+        address: canonical,
+        payload,
+    })
 }
 
 fn bech32_polymod(hrp: &[u8], data: &[u8]) -> u32 {
@@ -182,35 +426,62 @@ fn bytes_from_base32(values: &[u8]) -> Option<Vec<u8>> {
     (bits < 5 && accumulator == 0).then_some(bytes)
 }
 
-fn base58_script_pubkey(address: &[u8]) -> Option<Vec<u8>> {
-    let payload = base58check_payload(address)?;
-    let (&version, hash) = payload.split_first()?;
-    assert_eq!(hash.len(), HASH_LENGTH);
-    let push = u8::try_from(HASH_LENGTH).expect("a hash fits in a direct push");
-    let mut script = Vec::with_capacity(HASH_LENGTH + 5);
-    match version {
-        VERSION_PUBKEY_HASH => {
-            script.extend_from_slice(&[crate::script::OP_DUP, crate::script::OP_HASH160, push]);
-            script.extend_from_slice(hash);
-            script.extend_from_slice(&[crate::script::OP_EQUALVERIFY, crate::script::OP_CHECKSIG]);
-        }
-        VERSION_SCRIPT_HASH => {
-            script.extend_from_slice(&[crate::script::OP_HASH160, push]);
-            script.extend_from_slice(hash);
-            script.push(crate::script::OP_EQUAL);
-        }
-        _ => return None,
+fn decode_base58(
+    address: &str,
+    version_pubkey_hash: u8,
+    version_script_hash: u8,
+) -> Result<DecodedAddress, AddressError> {
+    if address.len() > BASE58_LENGTH_MAX {
+        return Err(AddressError {
+            reason: "Invalid length for Base58-encoded address",
+            locations: Vec::new(),
+        });
     }
-    Some(script)
+    assert!(address.len() <= BASE58_LENGTH_MAX);
+    let invalid_locations: Vec<usize> = address
+        .chars()
+        .enumerate()
+        .filter_map(|(index, ch)| {
+            let is_valid = u8::try_from(ch)
+                .ok()
+                .is_some_and(|byte| BASE58_ALPHABET.contains(&byte));
+            (!is_valid).then_some(index)
+        })
+        .collect();
+    assert!(invalid_locations.len() <= BASE58_LENGTH_MAX);
+    if !invalid_locations.is_empty() {
+        return Err(AddressError {
+            reason: "Invalid character in Base58-encoded address",
+            locations: invalid_locations,
+        });
+    }
+    let payload = base58check_payload(address.as_bytes())?;
+    let (&version, hash) = payload.split_first().expect("base58 payload is non-empty");
+    let hash: [u8; HASH_LENGTH] = hash.try_into().expect("base58 payload has a 20-byte hash");
+    let payload = if version == version_pubkey_hash {
+        AddressPayload::PubKeyHash(hash)
+    } else if version == version_script_hash {
+        AddressPayload::ScriptHash(hash)
+    } else {
+        return Err(AddressError {
+            reason: "Invalid prefix for Base58-encoded address",
+            locations: Vec::new(),
+        });
+    };
+    Ok(DecodedAddress {
+        address: String::from(address),
+        payload,
+    })
 }
 
-fn base58check_payload(address: &[u8]) -> Option<[u8; BASE58_PAYLOAD_LENGTH]> {
-    if address.len() > BASE58_LENGTH_MAX {
-        return None;
-    }
+fn base58check_payload(address: &[u8]) -> Result<[u8; BASE58_PAYLOAD_LENGTH], AddressError> {
+    assert!(address.len() <= BASE58_LENGTH_MAX);
     let mut decoded = [0_u8; BASE58_PAYLOAD_LENGTH + BASE58_CHECKSUM_LENGTH];
     for symbol in address {
-        let digit = BASE58_ALPHABET.iter().position(|byte| byte == symbol)?;
+        let digit = BASE58_ALPHABET
+            .iter()
+            .position(|byte| byte == symbol)
+            .expect("base58 alphabet checked before decoding");
         let mut carry = u32::try_from(digit).expect("a base58 digit fits in u32");
         for byte in decoded.iter_mut().rev() {
             carry += u32::from(*byte) * 58;
@@ -218,17 +489,32 @@ fn base58check_payload(address: &[u8]) -> Option<[u8; BASE58_PAYLOAD_LENGTH]> {
             carry >>= 8;
         }
         if carry != 0 {
-            return None;
+            return Err(AddressError {
+                reason: "Invalid length for Base58-encoded address",
+                locations: Vec::new(),
+            });
         }
     }
     let zeros = decoded.iter().take_while(|byte| **byte == 0).count();
     let ones = address.iter().take_while(|symbol| **symbol == b'1').count();
     if zeros != ones {
-        return None;
+        return Err(AddressError {
+            reason: "Invalid length for Base58-encoded address",
+            locations: Vec::new(),
+        });
     }
-    let (payload, checksum) = decoded.split_first_chunk::<BASE58_PAYLOAD_LENGTH>()?;
+    let (payload, checksum) = decoded
+        .split_first_chunk::<BASE58_PAYLOAD_LENGTH>()
+        .expect("decoded base58 buffer holds payload and checksum");
     let hash = bitcoin_hashes::sha256d::Hash::hash(payload).to_byte_array();
-    hash.starts_with(checksum).then_some(*payload)
+    if hash.starts_with(checksum) {
+        Ok(*payload)
+    } else {
+        Err(AddressError {
+            reason: "Invalid checksum in Base58-encoded address",
+            locations: Vec::new(),
+        })
+    }
 }
 
 fn base32_from_bytes(bytes: &[u8]) -> Vec<u8> {
@@ -298,10 +584,19 @@ fn base58_address(version: u8, hash: &[u8; HASH_LENGTH]) -> String {
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod fuzz {
     pub fn address(data: &[u8]) {
-        if let Ok(text) = std::str::from_utf8(data)
-            && let Some(script) = super::regtest_script_pubkey(text)
-        {
-            assert_eq!(encoded(&script), canonical(text));
+        if let Ok(text) = std::str::from_utf8(data) {
+            match super::decode(text, crate::chainparams::Network::Regtest) {
+                Ok(decoded) => {
+                    let script = decoded.script_pubkey();
+                    assert_eq!(decoded.address(), canonical(text));
+                    assert_eq!(encoded(&script), decoded.address());
+                    assert_eq!(super::regtest_script_pubkey(text), Some(script));
+                }
+                Err(error) => {
+                    assert!(error.locations.len() <= super::BECH32_LENGTH_MAX);
+                    assert_eq!(super::regtest_script_pubkey(text), None);
+                }
+            }
         }
         let Some((&kind, rest)) = data.split_first() else {
             return;
@@ -496,5 +791,162 @@ mod tests {
         assert_eq!(super::bytes_from_base32(&[0; 3]), None);
         assert_eq!(super::bytes_from_base32(&[0; 9]), None);
         assert_eq!(super::regtest_script_pubkey(""), None);
+    }
+
+    #[test]
+    fn decode_supports_all_networks_and_returns_metadata() {
+        use crate::chainparams::Network;
+
+        let p2pkh = crate::fixtures::hex("76a914243f1394f44554f4ce3fd68649c19adc483ce92488ac");
+        let p2sh = crate::fixtures::hex("a9144e9f39ca4688ff102128ea4ccda34105324305b087");
+        let p2wpkh = crate::fixtures::hex("0014751e76e8199196d454941c45d1b3a323f1433bd6");
+        let p2wsh = crate::fixtures::hex(
+            "00201863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262",
+        );
+        let p2tr = crate::fixtures::hex(
+            "512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        );
+        let anchor = crate::fixtures::hex("51024e73");
+        let witness_v1_unknown = crate::fixtures::hex("5104deadbeef");
+        let witness_v2 = crate::fixtures::hex("5204deadbeef");
+
+        for network in [
+            Network::Mainnet,
+            Network::Testnet4,
+            Network::Signet,
+            Network::Regtest,
+        ] {
+            for (script, expected_payload, uppercase_witness) in [
+                (
+                    &p2pkh,
+                    super::AddressPayload::PubKeyHash(p2pkh[3..23].try_into().unwrap()),
+                    false,
+                ),
+                (
+                    &p2sh,
+                    super::AddressPayload::ScriptHash(p2sh[2..22].try_into().unwrap()),
+                    false,
+                ),
+                (
+                    &p2wpkh,
+                    super::AddressPayload::WitnessV0KeyHash(p2wpkh[2..].try_into().unwrap()),
+                    true,
+                ),
+                (
+                    &p2wsh,
+                    super::AddressPayload::WitnessV0ScriptHash(p2wsh[2..].try_into().unwrap()),
+                    true,
+                ),
+                (
+                    &p2tr,
+                    super::AddressPayload::WitnessV1Taproot(p2tr[2..].try_into().unwrap()),
+                    true,
+                ),
+                (&anchor, super::AddressPayload::PayToAnchor, true),
+                (
+                    &witness_v1_unknown,
+                    super::AddressPayload::WitnessUnknown(super::UnknownWitnessProgram {
+                        version: 1,
+                        program: witness_v1_unknown[2..].to_vec(),
+                    }),
+                    true,
+                ),
+                (
+                    &witness_v2,
+                    super::AddressPayload::WitnessUnknown(super::UnknownWitnessProgram {
+                        version: 2,
+                        program: witness_v2[2..].to_vec(),
+                    }),
+                    true,
+                ),
+            ] {
+                let encoded = super::from_script_pubkey(script, network).unwrap();
+                let decoded = super::decode(&encoded, network).unwrap();
+                assert_eq!(decoded.address(), encoded);
+                assert_eq!(decoded.script_pubkey(), *script);
+                assert_eq!(decoded.payload(), &expected_payload);
+                if uppercase_witness {
+                    let upper = encoded.to_ascii_uppercase();
+                    let decoded_upper = super::decode(&upper, network).unwrap();
+                    assert_eq!(decoded_upper.address(), encoded);
+                    assert_eq!(decoded_upper.script_pubkey(), *script);
+                    assert_eq!(decoded_upper.payload(), &expected_payload);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decode_reports_diagnostics_and_error_locations() {
+        use crate::chainparams::Network;
+
+        let wrong_bech32_prefix = super::decode(
+            "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Network::Regtest,
+        )
+        .unwrap_err();
+        assert_eq!(
+            wrong_bech32_prefix.reason,
+            "Invalid prefix for Bech32 address"
+        );
+        assert!(wrong_bech32_prefix.locations.is_empty());
+
+        let wrong_base58_prefix =
+            super::decode("1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2", Network::Regtest).unwrap_err();
+        assert_eq!(
+            wrong_base58_prefix.reason,
+            "Invalid prefix for Base58-encoded address"
+        );
+
+        let mixed_case = super::decode(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7Kygt080",
+            Network::Regtest,
+        )
+        .unwrap_err();
+        assert_eq!(mixed_case.reason, "Mixed case in Bech32 address");
+
+        let bad_bech32_char = super::decode(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7bygt080",
+            Network::Regtest,
+        )
+        .unwrap_err();
+        assert_eq!(
+            bad_bech32_char.reason,
+            "Invalid character in Bech32 address"
+        );
+        assert_eq!(bad_bech32_char.locations, vec![37]);
+
+        let bad_base58_char =
+            super::decode("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRf0", Network::Regtest).unwrap_err();
+        assert_eq!(
+            bad_base58_char.reason,
+            "Invalid character in Base58-encoded address"
+        );
+        assert_eq!(bad_base58_char.locations, vec![33]);
+
+        let oversized_invalid_base58 =
+            super::decode(&"0".repeat(1_000), Network::Regtest).unwrap_err();
+        assert_eq!(
+            oversized_invalid_base58.reason,
+            "Invalid length for Base58-encoded address"
+        );
+        assert!(oversized_invalid_base58.locations.is_empty());
+
+        let bad_base58_checksum =
+            super::decode("mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfo", Network::Regtest).unwrap_err();
+        assert_eq!(
+            bad_base58_checksum.reason,
+            "Invalid checksum in Base58-encoded address"
+        );
+
+        let bad_bech32_checksum = super::decode(
+            "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt08q",
+            Network::Regtest,
+        )
+        .unwrap_err();
+        assert_eq!(bad_bech32_checksum.reason, "Invalid Bech32 checksum");
+
+        let empty = super::decode("", Network::Mainnet).unwrap_err();
+        assert_eq!(empty.reason, "Invalid address");
     }
 }
