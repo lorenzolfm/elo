@@ -47,13 +47,7 @@ pub fn save(
     anchors: &[crate::net::NetSocketAddr],
 ) -> Result<(), std::io::Error> {
     let encoded = encode(network, anchors);
-    let tmp_path = dir.join(FILENAME_TMP);
-    let mut file = std::fs::File::create(&tmp_path)?;
-    std::io::Write::write_all(&mut file, &encoded)?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp_path, dir.join(FILENAME))?;
-    std::fs::File::open(dir)?.sync_all()
+    crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, &encoded)
 }
 
 #[cfg(test)]
@@ -532,5 +526,37 @@ mod tests {
         assert_eq!(super::decode(custom, &written), Ok(peers(&addresses)));
         assert!(super::decode(signet, &written).is_err());
         assert!(super::decode(custom, &super::encode(signet, &addresses)).is_err());
+    }
+
+    #[test]
+    fn save_writes_owner_only_permissions_even_over_preexisting_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("permissions");
+        let net = crate::chainparams::Network::Regtest;
+        let path = dir.join(super::FILENAME);
+        let tmp_path = dir.join(super::FILENAME_TMP);
+        let anchors = [v4(10, 18444), v6(2, 18444)];
+
+        super::save(&dir, net, &anchors).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp_path.exists());
+        assert_eq!(super::load(&dir, net).unwrap(), peers(&anchors));
+
+        std::fs::write(&tmp_path, b"stale").unwrap();
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&tmp_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        super::save(&dir, net, &anchors).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!tmp_path.exists());
+        assert_eq!(super::load(&dir, net).unwrap(), peers(&anchors));
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
