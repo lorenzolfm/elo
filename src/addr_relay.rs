@@ -250,6 +250,9 @@ impl GetAddrCache {
             slot => {
                 let addresses = addrman.get_addr(GETADDR_MAX_ADDRESSES, GETADDR_MAX_PCT, now, rng);
                 assert!(addresses.len() <= GETADDR_MAX_ADDRESSES);
+                if addresses.is_empty() {
+                    return Vec::new();
+                }
                 let jitter = rng.next_u64() % GETADDR_CACHE_TTL_JITTER_SECS;
                 let ttl = GETADDR_CACHE_TTL_MIN_SECS + jitter;
                 assert!(ttl >= GETADDR_CACHE_TTL_MIN_SECS);
@@ -260,10 +263,11 @@ impl GetAddrCache {
                 })
             }
         };
+        assert!(!cached.addresses.is_empty());
         assert!(cached.addresses.len() <= GETADDR_MAX_ADDRESSES);
         let mut reply = cached.addresses.clone();
         shuffle(&mut reply, rng);
-        assert!(reply.len() <= GETADDR_MAX_ADDRESSES);
+        assert_eq!(reply.len(), cached.addresses.len());
         reply
     }
 }
@@ -319,8 +323,6 @@ enum InboundGetAddr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PeerAddrKind {
-    #[cfg(test)]
-    BlockRelayOnly,
     Outbound {
         bucket: AddrBucket,
     },
@@ -344,13 +346,6 @@ impl PeerAddrRelay {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) const fn block_relay_only() -> Self {
-        Self {
-            kind: PeerAddrKind::BlockRelayOnly,
-        }
-    }
-
     pub(crate) fn inbound(peer_addr: crate::net::NetAddr, format: AddrFormat, now: u64) -> Self {
         Self {
             kind: PeerAddrKind::Inbound {
@@ -368,12 +363,10 @@ impl PeerAddrRelay {
         format: AddrFormat,
         payload: &[u8],
         now: u64,
-    ) -> Result<Option<Received>, AddrError> {
+    ) -> Result<Received, AddrError> {
         match &mut self.kind {
-            #[cfg(test)]
-            PeerAddrKind::BlockRelayOnly => check_ignored_addr_count(payload).map(|()| None),
             PeerAddrKind::Outbound { bucket } | PeerAddrKind::Inbound { bucket, .. } => {
-                bucket.receive_payload(format, payload, now).map(Some)
+                bucket.receive_payload(format, payload, now)
             }
         }
     }
@@ -1607,7 +1600,6 @@ mod tests {
         let mut peer_v1 = super::PeerAddrRelay::inbound(peer_ip, super::AddrFormat::V1, now);
         let mut peer_v2 = super::PeerAddrRelay::inbound(peer_ip, super::AddrFormat::V2, now);
         let mut outbound = super::PeerAddrRelay::outbound_full(now);
-        let mut block_only = super::PeerAddrRelay::block_relay_only();
 
         let reply_v1 = peer_v1
             .on_getaddr(&mut cache, &addrman, now, &mut rng)
@@ -1642,10 +1634,37 @@ mod tests {
                 .on_getaddr(&mut cache, &addrman, now, &mut rng)
                 .is_none()
         );
-        assert!(
-            block_only
-                .on_getaddr(&mut cache, &addrman, now, &mut rng)
-                .is_none()
+    }
+
+    #[test]
+    fn getaddr_cache_does_not_cache_empty_addrman_reply() {
+        struct LocalRng(u64);
+        impl crate::addrman::AddrRng for LocalRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                self.0
+            }
+        }
+        let mut rng = LocalRng(0xbeef);
+        let mut addrman = crate::addrman::AddrMan::new(
+            [9_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
         );
+        let now = 1_700_000_000;
+        let mut cache = super::GetAddrCache::new();
+        let empty = cache.reply(super::AddrNetwork::Ipv4, &addrman, now, &mut rng);
+        assert!(empty.is_empty());
+
+        let source = crate::net::NetAddr::from(std::net::Ipv4Addr::new(9, 9, 9, 9));
+        for octet in 1_u8..=8 {
+            let addr = crate::net::NetSocketAddr::from(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(23, octet, 0, 1),
+                8333,
+            )));
+            addrman.add(addr, 1, now + 1, source, 0, now + 1, &mut rng);
+        }
+        let populated = cache.reply(super::AddrNetwork::Ipv4, &addrman, now + 1, &mut rng);
+        assert!(!populated.is_empty());
     }
 }

@@ -244,10 +244,6 @@ enum ChainCommand {
         count_max: usize,
         reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
     },
-    ReadRawBlock {
-        hash: bitcoin_hashes::sha256d::Hash,
-        reply: tokio::sync::oneshot::Sender<Result<Vec<u8>, crate::chain::ReadStoredBlockError>>,
-    },
     ConnectedTipHeader {
         reply: tokio::sync::oneshot::Sender<(usize, crate::block::BlockHeader)>,
     },
@@ -551,7 +547,6 @@ impl ChainCommand {
             | ChainCommand::HeaderInfo { .. }
             | ChainCommand::ConnectedHeaders { .. }
             | ChainCommand::HeadersForLocator { .. }
-            | ChainCommand::ReadRawBlock { .. }
             | ChainCommand::ConnectedTipHeader { .. }
             | ChainCommand::HeadersWithCheckpoint { .. }
             | ChainCommand::BlockReadPlan { .. }
@@ -1134,14 +1129,6 @@ impl ChainHandle {
             reply,
         })
         .await
-    }
-
-    pub(crate) async fn read_raw_block(
-        &self,
-        hash: bitcoin_hashes::sha256d::Hash,
-    ) -> Result<Result<Vec<u8>, crate::chain::ReadStoredBlockError>, ChainCallError> {
-        self.call(|reply| ChainCommand::ReadRawBlock { hash, reply })
-            .await
     }
 
     pub(crate) async fn block_read_plan(
@@ -2826,9 +2813,6 @@ impl Owner {
                 reply,
             } => {
                 let _ = reply.send(inner.headers_for_locator(&locator, hash_stop, count_max));
-            }
-            ChainCommand::ReadRawBlock { hash, reply } => {
-                let _ = reply.send(inner.read_raw_block(hash));
             }
             ChainCommand::ConnectedTipHeader { reply } => {
                 let _ = reply.send(inner.connected_tip_header());

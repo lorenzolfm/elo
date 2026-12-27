@@ -79,7 +79,7 @@ const _: () = assert!(BATCH_JOIN_OFFLOAD_BYTES <= BATCH_RESPONSE_BYTES_MAX);
 const _: () = assert!(EMPTY_BATCH_RESPONSE.len() <= BATCH_RESPONSE_BYTES_MAX);
 const _: () = assert!(BATCH_RESPONSE_END.len() < BATCH_RESPONSE_BYTES_MAX);
 
-const PEERS_COUNT_MAX: usize = 128;
+const PEERS_COUNT_MAX: usize = crate::p2p_bounds::PEERS_COUNT_MAX;
 
 const RPC_INVALID_REQUEST: i64 = -32600;
 const RPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -1322,7 +1322,6 @@ pub struct PeerInfo {
     time_offset: i64,
     session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
     connection_type: ConnectionType,
-    inbound: bool,
     relays_transactions: bool,
     mapped_as: Option<std::num::NonZeroU32>,
     starting_height: i32,
@@ -1338,7 +1337,7 @@ pub struct PeerInfo {
 }
 
 impl PeerInfo {
-    pub fn outbound(
+    fn new(
         id: u64,
         address: impl Into<crate::net::RemoteAddr>,
         version: &crate::protocol::Version,
@@ -1360,7 +1359,6 @@ impl PeerInfo {
             time_offset,
             session_id,
             connection_type,
-            inbound: connection_type.is_inbound(),
             relays_transactions: connection_type.relays_transactions() && version.relay(),
             mapped_as,
             starting_height: version.start_height(),
@@ -1376,6 +1374,27 @@ impl PeerInfo {
         }
     }
 
+    pub fn outbound(
+        id: u64,
+        address: impl Into<crate::net::RemoteAddr>,
+        version: &crate::protocol::Version,
+        conntime: u64,
+        session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
+        connection_type: ConnectionType,
+        mapped_as: Option<std::num::NonZeroU32>,
+    ) -> PeerInfo {
+        assert!(!connection_type.is_inbound());
+        Self::new(
+            id,
+            address,
+            version,
+            conntime,
+            session_id,
+            connection_type,
+            mapped_as,
+        )
+    }
+
     pub fn inbound(
         id: u64,
         address: impl Into<crate::net::RemoteAddr>,
@@ -1384,7 +1403,7 @@ impl PeerInfo {
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         mapped_as: Option<std::num::NonZeroU32>,
     ) -> PeerInfo {
-        Self::outbound(
+        Self::new(
             id,
             address,
             version,
@@ -1396,7 +1415,7 @@ impl PeerInfo {
     }
 
     pub const fn is_inbound(&self) -> bool {
-        self.inbound
+        self.connection_type.is_inbound()
     }
 
     pub fn set_synced_headers(&mut self, height: usize) {
@@ -3685,7 +3704,7 @@ impl Server {
                     ),
                     (
                         String::from("inbound"),
-                        crate::json::Value::Bool(peer.inbound),
+                        crate::json::Value::Bool(peer.connection_type.is_inbound()),
                     ),
                     (
                         String::from("startingheight"),
@@ -14505,6 +14524,40 @@ mod tests {
             field(&entries[1], "connection_type").as_str(),
             Some("outbound-full-relay")
         );
+
+        let full_peers: Vec<_> = (0..crate::p2p_bounds::PEERS_COUNT_MAX)
+            .map(|idx| {
+                super::PeerInfo::inbound(
+                    u64::try_from(idx + 1).unwrap(),
+                    crate::net::RemoteAddr::Socket(
+                        format!("127.0.0.1:{}", 41_000 + idx).parse().unwrap(),
+                    ),
+                    &version,
+                    1_700_000_001,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+        let full_server = super::Server::start_with_handle_and_proxy(
+            chain.handle.clone(),
+            super::AuthConfig::new(Some(temp_cookie("inbound_rpc_full")), Vec::new()).unwrap(),
+            std::time::Instant::now(),
+            move || full_peers.clone(),
+            || false,
+            crate::net::ProxyConfig::default(),
+        )
+        .unwrap();
+        let full_info = full_server.get_network_info();
+        assert_eq!(
+            field(&full_info, "connections_in").as_i64(),
+            Some(i64::try_from(crate::p2p_bounds::PEERS_COUNT_MAX).unwrap())
+        );
+        let full_peer_info = full_server.get_peer_info();
+        let crate::json::Value::Array(ref full_entries) = full_peer_info else {
+            panic!("expected array");
+        };
+        assert_eq!(full_entries.len(), crate::p2p_bounds::PEERS_COUNT_MAX);
     }
 
     #[test]

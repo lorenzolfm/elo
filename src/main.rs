@@ -713,7 +713,10 @@ async fn run_opened(
         peer_config = peer_config.with_max_connections(listen.max_connections.get());
     }
     let peer_manager = elo::peer_manager::PeerManager::new(peer_config, addrman);
-    let local_services = if options.listen.is_some() {
+    let listen_active = options
+        .listen
+        .filter(|_| peer_manager.inbound_slots_limit() > 0);
+    let local_services = if listen_active.is_some() {
         let mut services = if options
             .storage
             .as_ref()
@@ -730,8 +733,7 @@ async fn run_opened(
     } else {
         elo::net::ServiceFlags::NONE
     };
-    let p2p_listener = options
-        .listen
+    let p2p_listener = listen_active
         .map(|listen| {
             let listener = elo::net::listen_p2p(listen.bind)
                 .map_err(|error| RunFailure::Fatal(format!("p2p: {}: {error}", listen.bind)))?;

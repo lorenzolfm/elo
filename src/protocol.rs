@@ -442,6 +442,7 @@ impl GetHeaders {
         let hash_stop =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetHeadersError::Payload)?;
         assert_eq!(locator.len(), count);
+        assert!(locator.len() <= LOCATOR_HASHES_COUNT_MAX);
         Ok(Self { locator, hash_stop })
     }
 
@@ -456,6 +457,7 @@ impl GetHeaders {
 
 impl Encode for GetHeaders {
     fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.locator.len() <= LOCATOR_HASHES_COUNT_MAX);
         PROTOCOL_VERSION.encode(out);
         crate::serialize::write_compact_size(out, self.locator.len());
         for hash in &self.locator {
@@ -858,6 +860,7 @@ pub(crate) fn decode_getdata_items(input: &mut &[u8]) -> Result<Vec<InvItem>, In
         items.push(InvItem { inv_type, hash });
     }
     assert_eq!(items.len(), count);
+    assert!(items.len() <= INV_COUNT_MAX);
     Ok(items)
 }
 

@@ -629,7 +629,8 @@ impl Metrics {
     }
 
     pub(crate) fn set_peer_pool(&self, pool: PeerPoolSnapshot) {
-        assert!(pool.slots.total() <= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(pool.slots.total() <= crate::peer_manager::PEERS_COUNT_MAX);
+        assert!(pool.slots.outbound() <= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX);
         assert!(pool.outbound_asns <= pool.slots.automatic());
         assert!(pool.discouraged <= crate::misbehavior::DISCOURAGED_MAX);
         self.peer_pool.set(pool);
@@ -2967,5 +2968,24 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
 
         drop(chain);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_pool_accepts_full_inbound_capacity_up_to_peers_count_max() {
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let metrics = super::Metrics::from_handle(&chain.handle);
+        metrics.set_peer_pool(super::PeerPoolSnapshot {
+            slots: crate::peer_manager::SlotCounts {
+                full_outbound: 8,
+                block_relay_only: 2,
+                manual: 8,
+                inbound: crate::peer_manager::PEERS_COUNT_MAX - 18,
+            },
+            outbound_asns: 10,
+            discouraged: 0,
+        });
+        let text = metrics.text();
+        assert!(text.contains("elo_peers_connected{role=\"inbound\"} 117\n"));
     }
 }

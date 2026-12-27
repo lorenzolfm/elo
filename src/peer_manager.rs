@@ -245,12 +245,10 @@ pub struct PeerManagerConfig {
 
 impl PeerManagerConfig {
     fn max_outbound_with_extra(&self) -> usize {
-        match &self.policy {
+        let count = match &self.policy {
             ValidatedPolicy::Automatic {
                 full_slots,
                 block_relay_slots,
-                manual_peers,
-                named_manual_slots,
                 ..
             } => {
                 let extra = if *full_slots > 0 {
@@ -258,17 +256,17 @@ impl PeerManagerConfig {
                 } else {
                     0
                 };
-                full_slots + extra + block_relay_slots + manual_peers.len() + named_manual_slots
+                full_slots + extra + block_relay_slots + MANUAL_PEERS_MAX
             }
-            ValidatedPolicy::ConnectOnly {
-                peers,
-                named_manual_slots,
-            } => peers.len() + named_manual_slots,
-        }
+            ValidatedPolicy::ConnectOnly { .. } => MANUAL_PEERS_MAX,
+        };
+        assert!(count <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        count
     }
 
     pub fn with_inbound_slots(mut self, inbound_slots: usize) -> Result<Self, ConfigError> {
-        let limit = crate::p2p_bounds::PEERS_COUNT_MAX - self.max_outbound_with_extra();
+        let reserved = self.max_outbound_with_extra();
+        let limit = crate::p2p_bounds::PEERS_COUNT_MAX - reserved;
         if inbound_slots > limit {
             return Err(ConfigError::TooManyInboundSlots {
                 count: inbound_slots,
@@ -276,6 +274,7 @@ impl PeerManagerConfig {
             });
         }
         self.inbound_slots = inbound_slots;
+        assert!(reserved + self.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
         Ok(self)
     }
 
@@ -283,8 +282,11 @@ impl PeerManagerConfig {
         let reserved = self.max_outbound_with_extra();
         let limit = crate::p2p_bounds::PEERS_COUNT_MAX - reserved;
         let inbound_slots = max_connections.saturating_sub(reserved).min(limit);
-        self.with_inbound_slots(inbound_slots)
-            .expect("clamped inbound slots fit within PEERS_COUNT_MAX")
+        let configured = self
+            .with_inbound_slots(inbound_slots)
+            .expect("clamped inbound slots fit within PEERS_COUNT_MAX");
+        assert!(reserved + configured.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        configured
     }
     #[cfg(any(test, fuzzing))]
     pub(crate) fn with_recovered_anchors(
@@ -886,9 +888,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         self.inbound_slots
     }
 
-    pub fn is_banned(&mut self, addr: crate::net::NetAddr, now_secs: u64) -> bool {
+    pub fn is_banned_or_discouraged(&mut self, addr: crate::net::NetAddr, now_secs: u64) -> bool {
         self.bans.drop_expired(now_secs);
-        self.bans.contains(addr)
+        let canonical = addr.to_canonical();
+        self.bans.contains(canonical) || self.discouraged.contains(canonical)
     }
 
     pub(crate) fn on_getaddr(
@@ -1690,6 +1693,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             }
         }
         let max_count = group_counts.values().copied().max()?;
+        assert!(max_count >= 1);
         let mut best: Option<(u64, PeerId)> = None;
         for (&peer_id, active) in &self.peers {
             if active.role != ActiveRole::Inbound {
@@ -1703,7 +1707,11 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                 best = Some(key);
             }
         }
-        best.map(|(_, peer_id)| peer_id)
+        let victim = best.map(|(_, peer_id)| peer_id);
+        if let Some(peer_id) = victim {
+            assert_eq!(self.peers[&peer_id].role, ActiveRole::Inbound);
+        }
+        victim
     }
 
     fn on_inbound_connected(
@@ -1735,6 +1743,13 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             actions.push(PeerAction::Disconnect {
                 peer,
                 reason: DisconnectReason::Banned,
+            });
+            return;
+        }
+        if self.discouraged.contains(canonical.addr()) {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::Discouraged,
             });
             return;
         }
@@ -1776,6 +1791,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             },
         );
         assert!(inserted.is_none());
+        assert!(self.slot_counts().inbound <= self.inbound_slots);
+        assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
     }
 
     fn on_dial_failed(&mut self, addr: crate::net::NetSocketAddr, role: PeerRole, now_secs: u64) {
@@ -1806,11 +1823,10 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             return;
         };
         let received = match active.addr_relay.as_mut() {
-            Some(relay) => match relay.relay.on_addr_payload(format, payload, now_secs) {
-                Ok(Some(received)) => Ok((relay, received)),
-                Ok(None) => return,
-                Err(error) => Err(error),
-            },
+            Some(relay) => relay
+                .relay
+                .on_addr_payload(format, payload, now_secs)
+                .map(|received| (relay, received)),
             None => match crate::addr_relay::check_ignored_addr_count(payload) {
                 Ok(()) => return,
                 Err(error) => Err(error),
@@ -6051,6 +6067,78 @@ mod tests {
         assert!(mgr.peer(super::PeerId::new(5)).is_none());
         assert_eq!(mgr.slot_counts().inbound, 4);
         assert_eq!(mgr.slot_counts().outbound(), 1);
+    }
+
+    #[test]
+    fn inbound_rejects_discouraged_and_reserves_manual_slots_under_max_connections() {
+        let mut rng = TestRng::new(92);
+        let addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let config = super::PeerManagerConfig::default_automatic()
+            .with_max_connections(super::PEERS_COUNT_MAX);
+        let mut mgr = super::PeerManager::new(config, addrman);
+        assert_eq!(mgr.inbound_slots_limit(), super::INBOUND_PEERS_MAX);
+
+        let bad_addr = v4(77, 10, 0, 9, 41000);
+        mgr.discouraged.discourage(bad_addr.addr());
+        assert!(mgr.is_banned_or_discouraged(bad_addr.addr(), 1_000));
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(1),
+                addr: bad_addr,
+                addr_format: super::AddrFormat::V2,
+                now_secs: 1_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+                reason: super::DisconnectReason::Discouraged,
+            }]
+        );
+
+        for index in 0..super::INBOUND_PEERS_MAX {
+            actions.clear();
+            let peer = super::PeerId::new(u64::try_from(index + 10).unwrap());
+            let octet_b = u8::try_from(index + 1).unwrap();
+            mgr.handle(
+                super::PeerEvent::InboundConnected {
+                    peer,
+                    addr: v4(80, octet_b, 0, 1, 40000),
+                    addr_format: super::AddrFormat::V2,
+                    now_secs: 1_001 + u64::try_from(index).unwrap(),
+                },
+                &mut rng,
+                &mut actions,
+            );
+            assert!(actions.is_empty());
+        }
+        for index in 0..super::MANUAL_PEERS_MAX {
+            let addr = v4(90, u8::try_from(index + 1).unwrap(), 0, 1, 8333);
+            mgr.add_manual_peer(Some(addr));
+            actions.clear();
+            let peer = super::PeerId::new(u64::try_from(index + 500).unwrap());
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer,
+                    addr,
+                    role: super::PeerRole::Manual,
+                    now_secs: 2_000 + u64::try_from(index).unwrap(),
+                },
+                &mut rng,
+                &mut actions,
+            );
+            assert_eq!(actions, [super::PeerAction::SendGetAddr { peer }]);
+        }
+        assert_eq!(mgr.slot_counts().inbound, super::INBOUND_PEERS_MAX);
+        assert_eq!(mgr.slot_counts().manual, super::MANUAL_PEERS_MAX);
+        assert!(mgr.slot_counts().total() <= super::PEERS_COUNT_MAX);
     }
 
     #[test]

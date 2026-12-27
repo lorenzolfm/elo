@@ -2178,6 +2178,11 @@ async fn v2_responder_handshake_stream(
     network: crate::chainparams::Network,
     initial_received: &[u8],
 ) -> Result<(tokio::net::TcpStream, Box<crate::transport::V2Transport>), HandshakeError> {
+    assert!(!initial_received.is_empty());
+    assert!(
+        initial_received.len()
+            <= crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE
+    );
     let (key_pair, garbage) = match tokio::task::spawn_blocking(v2_entropy).await {
         Ok(result) => result.map_err(HandshakeError::Entropy)?,
         Err(error) => panic!("v2 entropy task failed: {error}"),
@@ -2229,14 +2234,17 @@ async fn accept_transport(
     network: crate::chainparams::Network,
     transport: Transport,
 ) -> Result<PeerSocket, HandshakeError> {
+    const V1_PREFIX_LEN: usize =
+        crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE;
+    const { assert!(V1_PREFIX_LEN < crate::transport::MESSAGE_HEADER_SIZE) };
     if transport == Transport::V1Only {
         return Ok(PeerSocket::v1(stream, network));
     }
-    let mut v1_prefix = [0u8; crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE];
+    let mut v1_prefix = [0u8; V1_PREFIX_LEN];
     v1_prefix[..crate::chainparams::MAGIC_SIZE].copy_from_slice(&network.magic());
     v1_prefix[crate::chainparams::MAGIC_SIZE..]
         .copy_from_slice(crate::protocol::VERSION.as_bytes());
-    let mut received = [0u8; crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE];
+    let mut received = [0u8; V1_PREFIX_LEN];
     let mut filled = 0;
     while filled < v1_prefix.len() {
         let count = stream
@@ -2247,12 +2255,14 @@ async fn accept_transport(
             return Err(HandshakeError::Closed);
         }
         filled += count;
+        assert!(filled <= v1_prefix.len());
         if received[..filled] != v1_prefix[..filled] {
             let (stream, v2) =
                 v2_responder_handshake_stream(stream, network, &received[..filled]).await?;
             return Ok(PeerSocket::v2(stream, v2));
         }
     }
+    assert_eq!(filled, V1_PREFIX_LEN);
     Ok(PeerSocket::v1_with_prefix(stream, network, &received))
 }
 
@@ -2345,18 +2355,16 @@ fn salt_words() -> std::io::Result<([u64; 2], usize)> {
     ))
 }
 
-pub(crate) const OWNER_INBOX_CAPACITY: usize = 256;
+pub(crate) const OWNER_INBOX_CAPACITY: usize = 1024;
 
 pub(crate) const PEER_INBOX_MESSAGES_MAX: usize = 2;
 
 pub(crate) const PEER_OUTBOX_CAPACITY: usize = 64;
 
-const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * 4);
+const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::PEERS_COUNT_MAX * 4);
 const _: () = assert!(PEER_INBOX_MESSAGES_MAX >= 1);
-const _: () = assert!(
-    crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * PEER_INBOX_MESSAGES_MAX
-        < OWNER_INBOX_CAPACITY
-);
+const _: () =
+    assert!(crate::peer_manager::PEERS_COUNT_MAX * PEER_INBOX_MESSAGES_MAX < OWNER_INBOX_CAPACITY);
 const _: () = assert!(PEER_OUTBOX_CAPACITY >= 16);
 
 struct PeerReceiveSlot {
@@ -2900,50 +2908,67 @@ impl PeerSocket {
         &mut self,
         outbound: &crate::net_processing::PeerOutbound,
     ) -> Result<(crate::protocol::MessageType, usize), RunError> {
-        let (msg_type, payload) = match outbound {
-            crate::net_processing::PeerOutbound::Ping(nonce) => {
-                (crate::protocol::PING, nonce_payload(*nonce))
-            }
-            crate::net_processing::PeerOutbound::Pong(nonce) => {
-                (crate::protocol::PONG, nonce_payload(*nonce))
-            }
-            crate::net_processing::PeerOutbound::SendHeaders => {
-                (crate::protocol::SENDHEADERS, Vec::new())
-            }
-            crate::net_processing::PeerOutbound::GetAddr => (crate::protocol::GETADDR, Vec::new()),
-            crate::net_processing::PeerOutbound::Addr(reply) => {
-                (reply.msg_type(), reply.encode_payload())
-            }
-            crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
-                let mut payload = Vec::new();
-                get_headers.encode(&mut payload);
-                (crate::protocol::GETHEADERS, payload)
-            }
-            crate::net_processing::PeerOutbound::Headers(headers) => {
-                let mut payload = Vec::new();
-                headers.encode(&mut payload);
-                (crate::protocol::HEADERS, payload)
-            }
-            crate::net_processing::PeerOutbound::GetData(get_data) => {
-                let mut payload = Vec::new();
-                get_data.encode(&mut payload);
-                (crate::protocol::GETDATA, payload)
-            }
-            crate::net_processing::PeerOutbound::Block(raw_block) => {
-                (crate::protocol::BLOCK, raw_block.clone())
-            }
-            crate::net_processing::PeerOutbound::NotFound(not_found) => {
-                let mut payload = Vec::new();
-                not_found.encode(&mut payload);
-                (crate::protocol::NOTFOUND, payload)
-            }
-            crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
-                let mut payload = Vec::new();
-                get_block_txn.encode(&mut payload);
-                (crate::protocol::GETBLOCKTXN, payload)
-            }
-            crate::net_processing::PeerOutbound::Relay(outbound) => outbound.payload(),
-        };
+        let (msg_type, payload): (crate::protocol::MessageType, std::borrow::Cow<'_, [u8]>) =
+            match outbound {
+                crate::net_processing::PeerOutbound::Ping(nonce) => (
+                    crate::protocol::PING,
+                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
+                ),
+                crate::net_processing::PeerOutbound::Pong(nonce) => (
+                    crate::protocol::PONG,
+                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
+                ),
+                crate::net_processing::PeerOutbound::SendHeaders => (
+                    crate::protocol::SENDHEADERS,
+                    std::borrow::Cow::Borrowed(&[]),
+                ),
+                crate::net_processing::PeerOutbound::GetAddr => {
+                    (crate::protocol::GETADDR, std::borrow::Cow::Borrowed(&[]))
+                }
+                crate::net_processing::PeerOutbound::Addr(reply) => (
+                    reply.msg_type(),
+                    std::borrow::Cow::Owned(reply.encode_payload()),
+                ),
+                crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
+                    let mut payload = Vec::new();
+                    get_headers.encode(&mut payload);
+                    (
+                        crate::protocol::GETHEADERS,
+                        std::borrow::Cow::Owned(payload),
+                    )
+                }
+                crate::net_processing::PeerOutbound::Headers(headers) => {
+                    let mut payload = Vec::new();
+                    headers.encode(&mut payload);
+                    (crate::protocol::HEADERS, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::GetData(get_data) => {
+                    let mut payload = Vec::new();
+                    get_data.encode(&mut payload);
+                    (crate::protocol::GETDATA, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::Block(raw_block) => (
+                    crate::protocol::BLOCK,
+                    std::borrow::Cow::Borrowed(raw_block.as_slice()),
+                ),
+                crate::net_processing::PeerOutbound::NotFound(not_found) => {
+                    let mut payload = Vec::new();
+                    not_found.encode(&mut payload);
+                    (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
+                    let mut payload = Vec::new();
+                    get_block_txn.encode(&mut payload);
+                    (
+                        crate::protocol::GETBLOCKTXN,
+                        std::borrow::Cow::Owned(payload),
+                    )
+                }
+                crate::net_processing::PeerOutbound::Relay(outbound) => {
+                    let (msg_type, payload) = outbound.payload();
+                    (msg_type, std::borrow::Cow::Owned(payload))
+                }
+            };
         let send = self.send(msg_type, &payload);
         match tokio::time::timeout(SEND_TIMEOUT, send).await {
             Ok(Ok(wire_length)) => Ok((msg_type, wire_length)),
