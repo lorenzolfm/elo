@@ -263,7 +263,7 @@ const RPC_FAILURES: Definition = Definition::counter(
 
 const RPC_DENIALS: Definition = Definition::counter(
     "elo_rpc_denials_total",
-    "The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, or whitelist_default.",
+    "The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, whitelist_default, or auth.",
 );
 
 const ZMQ_CONNECTIONS: Definition = Definition::gauge(
@@ -1430,7 +1430,7 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 ";
 
     const EXPECTED_RPC_DENIALS_HEAD: &str = "\
-# HELP elo_rpc_denials_total The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, or whitelist_default.
+# HELP elo_rpc_denials_total The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, whitelist_default, or auth.
 # TYPE elo_rpc_denials_total counter
 ";
 
@@ -1681,12 +1681,14 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
         allowip_dropped: u8,
         whitelist: u8,
         whitelist_default: u8,
+        auth: u8,
     ) -> String {
         format!(
             "elo_rpc_denials_total{{reason=\"allowip\"}} {allowip}\n\
              elo_rpc_denials_total{{reason=\"allowip_dropped\"}} {allowip_dropped}\n\
              elo_rpc_denials_total{{reason=\"whitelist\"}} {whitelist}\n\
-             elo_rpc_denials_total{{reason=\"whitelist_default\"}} {whitelist_default}\n"
+             elo_rpc_denials_total{{reason=\"whitelist_default\"}} {whitelist_default}\n\
+             elo_rpc_denials_total{{reason=\"auth\"}} {auth}\n"
         )
     }
 
@@ -1777,7 +1779,7 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
             traffic(2, [0; 23]),
             traffic(3, [0; 23]),
             rpc_failures(0, 0, 0, 0),
-            rpc_denials(0, 0, 0, 0),
+            rpc_denials(0, 0, 0, 0, 0),
             failures(0, 0, 0, 0)
         );
         assert_eq!(metrics().text(), expected);
@@ -2719,8 +2721,11 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
         for _ in 0..4 {
             metrics.rpc_denied(crate::rpc::DenialReason::WhitelistDefault);
         }
+        for _ in 0..5 {
+            metrics.rpc_denied(crate::rpc::DenialReason::Auth);
+        }
         let text = metrics.text();
-        assert!(text.contains(&rpc_denials(1, 2, 3, 4)), "{text}");
+        assert!(text.contains(&rpc_denials(1, 2, 3, 4, 5)), "{text}");
         assert!(text.contains(&rpc_failures(0, 0, 0, 0)), "{text}");
     }
 

@@ -561,7 +561,8 @@ impl Event<'_> {
                 line.field("reason", denial.reason().name());
                 match denial {
                     crate::rpc::Denial::AllowIp { peer }
-                    | crate::rpc::Denial::AllowIpDropped { peer } => {
+                    | crate::rpc::Denial::AllowIpDropped { peer }
+                    | crate::rpc::Denial::Auth { peer } => {
                         line.field("peer", peer);
                     }
                     crate::rpc::Denial::Whitelist { user, method }
@@ -1937,6 +1938,26 @@ mod tests {
             "level=warn event=rpc_denied reason=allowip_dropped peer=192.0.2.10:54321 suppressed=17\n"
         );
         assert!(dropped.len() <= super::LINE_LENGTH_MAX);
+
+        let auth = line(super::Event::RpcDenied {
+            denial: crate::rpc::Denial::Auth { peer },
+            suppressed: None,
+        });
+        assert_eq!(
+            auth,
+            "level=warn event=rpc_denied reason=auth peer=192.0.2.10:54321\n"
+        );
+        assert!(auth.len() <= super::LINE_LENGTH_MAX);
+
+        let auth_suppressed = line(super::Event::RpcDenied {
+            denial: crate::rpc::Denial::Auth { peer },
+            suppressed: std::num::NonZeroU64::new(9),
+        });
+        assert_eq!(
+            auth_suppressed,
+            "level=warn event=rpc_denied reason=auth peer=192.0.2.10:54321 suppressed=9\n"
+        );
+        assert!(auth_suppressed.len() <= super::LINE_LENGTH_MAX);
 
         let whitelist = line(super::Event::RpcDenied {
             denial: crate::rpc::Denial::Whitelist {
