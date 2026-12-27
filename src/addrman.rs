@@ -752,15 +752,20 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         G: Clone,
     {
         let path = dir.join(FILENAME);
-        let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+            crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+            crate::peer_file::BoundedRead::Missing => {
                 return Ok((
                     Self::new(fresh_secret_key, network, mapper),
                     LoadOutcome::Missing,
                 ));
             }
-            Err(error) => return Err(error),
+            crate::peer_file::BoundedRead::TooLarge => {
+                return Ok((
+                    Self::new(fresh_secret_key, network, mapper),
+                    LoadOutcome::Corrupt,
+                ));
+            }
         };
         match Self::decode(network, mapper.clone(), &bytes) {
             Ok(am) => Ok((am, LoadOutcome::Loaded)),

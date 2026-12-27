@@ -123,12 +123,14 @@ pub(crate) fn load(
     network: crate::chainparams::Network,
 ) -> std::io::Result<LoadResult> {
     let path = dir.join(FILENAME);
-    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+        crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+        crate::peer_file::BoundedRead::Missing => {
             return Ok(LoadResult::Missing);
         }
-        Err(error) => return Err(error),
+        crate::peer_file::BoundedRead::TooLarge => {
+            return Ok(LoadResult::Corrupt(DecodeError::TooLarge));
+        }
     };
     Ok(match decode(network, &bytes) {
         Ok(entries) => LoadResult::Loaded(entries),

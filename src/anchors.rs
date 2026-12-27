@@ -87,10 +87,12 @@ pub fn prepare(
     network: crate::chainparams::Network,
 ) -> std::io::Result<(Vec<crate::net::PeerAddress>, PendingRemoval)> {
     let path = dir.join(FILENAME);
-    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
+    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+        crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+        crate::peer_file::BoundedRead::Missing => return Ok(Default::default()),
+        crate::peer_file::BoundedRead::TooLarge => {
+            return Ok((Vec::new(), PendingRemoval(Removal::Corrupt(path))));
+        }
     };
     Ok(match decode(network, &bytes) {
         Ok(anchors) => (anchors, PendingRemoval(Removal::Loaded(path))),
