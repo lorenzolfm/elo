@@ -479,12 +479,8 @@ fn parse_tx_out_proof(
             format!("argument must be hexadecimal string (not '{proof_hex}')"),
         )
     })?;
-    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw).ok_or_else(|| {
-        super::RpcError::new(
-            super::RPC_DESERIALIZATION_ERROR,
-            "MerkleBlock decode failed",
-        )
-    })?;
+    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw)
+        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "MerkleBlock decode failed"))?;
     let Some(extracted) = merkle_block.partial_tree.extract_matches() else {
         return Ok(ParsedTxOutProof::Invalid);
     };
@@ -1484,7 +1480,7 @@ mod tests {
                 "verifytxoutproof",
                 &format!(r#"["{with_trailing}"]"#)
             )),
-            (-22, String::from("MerkleBlock decode failed"))
+            (-1, String::from("MerkleBlock decode failed"))
         );
         assert_eq!(
             err(&call(&plain, "verifytxoutproof", r#"["zz"]"#)),

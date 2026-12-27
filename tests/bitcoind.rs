@@ -7474,7 +7474,7 @@ fn txoutproof_matches_bitcoind_with_blockhash_and_txindex() {
             "error code: -5",
         ),
         (&["verifytxoutproof", "zz"], "error code: -8"),
-        (&["verifytxoutproof", "00"], "error code: -22"),
+        (&["verifytxoutproof", "00"], "error code: -1"),
     ] {
         assert_eq!(error_code(elo_rpc(args)), code, "{args:?}");
         assert_eq!(error_code(bitcoind.rpc(args)), code, "{args:?}");
