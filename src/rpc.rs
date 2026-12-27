@@ -13,8 +13,8 @@ mod utxo;
 
 pub use auth::{
     AuthConfig, RPC_ALLOWIP_FORMAT, RPC_ALLOWIP_MAX, RPC_AUTH_FORMAT, RPC_AUTH_MAX,
-    RPC_WHITELIST_FORMAT, RPC_WHITELIST_MAX, RpcAllowIp, RpcAllowList, RpcAuth, RpcWhitelist,
-    RpcWhitelistEntry, RpcWhitelistParseError,
+    RPC_WHITELIST_FORMAT, RPC_WHITELIST_MAX, RpcAllowIp, RpcAllowList, RpcAllowScope, RpcAuth,
+    RpcWhitelist, RpcWhitelistEntry, RpcWhitelistParseError,
 };
 
 const COOKIE_USER: &str = "__cookie__";
@@ -6060,6 +6060,12 @@ pub(crate) mod fuzz {
         if let Some(allowip) = super::RpcAllowIp::parse(text) {
             let canonical = allowip.to_string();
             assert_eq!(super::RpcAllowIp::parse(&canonical), Some(allowip));
+            if allowip.is_loopback() {
+                assert!(
+                    !allowip.contains(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)))
+                );
+                assert!(!allowip.contains(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)));
+            }
         }
         if let Ok(entry) = super::RpcWhitelistEntry::parse(text) {
             let canonical = entry.to_text();

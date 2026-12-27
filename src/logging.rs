@@ -174,6 +174,8 @@ pub enum Event<'a> {
     Rpc {
         address: std::net::SocketAddr,
         cookie: Option<&'a std::path::Path>,
+        allow_list: &'a crate::rpc::RpcAllowList,
+        whitelist: &'a crate::rpc::RpcWhitelist,
         rest: bool,
     },
     RpcExposed {
@@ -518,6 +520,8 @@ impl Event<'_> {
             Event::Rpc {
                 address,
                 cookie,
+                allow_list,
+                whitelist,
                 rest,
             } => {
                 line.field("address", address);
@@ -527,6 +531,10 @@ impl Event<'_> {
                 if rest {
                     line.field("rest", true);
                 }
+                line.field("allowip", allow_list.scope().name());
+                line.field("allowip_count", allow_list.entry_count());
+                line.field("whitelist_rules", whitelist.rule_count());
+                line.field("default_allow", whitelist.default_allow());
             }
             Event::RpcExposed { address, rest } => {
                 line.field("address", address);
@@ -967,6 +975,20 @@ mod tests {
         let asmap_path = std::path::Path::new("/var/lib/elo/ip_asn.dat");
         let destination =
             crate::net::Destination::Address(crate::net::PeerAddress::new(PEER).unwrap());
+        let loopback_allow_list = crate::rpc::RpcAllowList::loopback();
+        let remote_allow_list = crate::rpc::RpcAllowList::new(vec![
+            crate::rpc::RpcAllowIp::parse("127.0.0.1").unwrap(),
+            crate::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
+            crate::rpc::RpcAllowIp::parse("::1").unwrap(),
+        ]);
+        let default_whitelist = crate::rpc::RpcWhitelist::default();
+        let strict_whitelist = crate::rpc::RpcWhitelist::new(
+            &[
+                crate::rpc::RpcWhitelistEntry::parse("alice:getblockcount").unwrap(),
+                crate::rpc::RpcWhitelistEntry::parse("bob:").unwrap(),
+            ],
+            false,
+        );
         for (event, expected) in [
             (
                 super::Event::Asmap {
@@ -1137,41 +1159,59 @@ mod tests {
                 super::Event::Rpc {
                     address: PEER,
                     cookie: Some(std::path::Path::new("/var/lib/elo/regtest/.cookie")),
+                    allow_list: &loopback_allow_list,
+                    whitelist: &default_whitelist,
                     rest: false,
                 },
-                "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie",
+                "level=info event=rpc address=127.0.0.1:18444 \
+                 cookie=/var/lib/elo/regtest/.cookie allowip=loopback allowip_count=2 \
+                 whitelist_rules=0 default_allow=true",
             ),
             (
                 super::Event::Rpc {
                     address: PEER,
                     cookie: Some(std::path::Path::new("/var/lib/my elo/.cookie")),
+                    allow_list: &loopback_allow_list,
+                    whitelist: &default_whitelist,
                     rest: false,
                 },
-                "level=info event=rpc address=127.0.0.1:18444 cookie=\"/var/lib/my elo/.cookie\"",
+                "level=info event=rpc address=127.0.0.1:18444 \
+                 cookie=\"/var/lib/my elo/.cookie\" allowip=loopback allowip_count=2 \
+                 whitelist_rules=0 default_allow=true",
             ),
             (
                 super::Event::Rpc {
                     address: PEER,
                     cookie: None,
+                    allow_list: &loopback_allow_list,
+                    whitelist: &default_whitelist,
                     rest: false,
                 },
-                "level=info event=rpc address=127.0.0.1:18444",
+                "level=info event=rpc address=127.0.0.1:18444 allowip=loopback allowip_count=2 \
+                 whitelist_rules=0 default_allow=true",
             ),
             (
                 super::Event::Rpc {
                     address: PEER,
                     cookie: None,
+                    allow_list: &remote_allow_list,
+                    whitelist: &strict_whitelist,
                     rest: true,
                 },
-                "level=info event=rpc address=127.0.0.1:18444 rest=true",
+                "level=info event=rpc address=127.0.0.1:18444 rest=true allowip=remote \
+                 allowip_count=3 whitelist_rules=2 default_allow=false",
             ),
             (
                 super::Event::Rpc {
                     address: PEER,
                     cookie: Some(std::path::Path::new("/var/lib/elo/regtest/.cookie")),
+                    allow_list: &remote_allow_list,
+                    whitelist: &strict_whitelist,
                     rest: true,
                 },
-                "level=info event=rpc address=127.0.0.1:18444 cookie=/var/lib/elo/regtest/.cookie rest=true",
+                "level=info event=rpc address=127.0.0.1:18444 \
+                 cookie=/var/lib/elo/regtest/.cookie rest=true allowip=remote allowip_count=3 \
+                 whitelist_rules=2 default_allow=false",
             ),
             (
                 super::Event::RpcExposed {

@@ -761,8 +761,7 @@ async fn run_opened(
                     .with_standalone(options.peers.is_standalone()),
                 rpc_listener,
                 address,
-                rpc_options.auth.cookie(),
-                rpc_options.rest,
+                rpc_options,
             ))
         }
     };
@@ -775,14 +774,18 @@ async fn run_opened(
     };
     let rpc = match rpc {
         None => None,
-        Some((server, rpc_listener, address, cookie, rest)) => {
+        Some((server, rpc_listener, address, rpc_options)) => {
             log(&elo::logging::Event::Rpc {
                 address,
-                cookie,
-                rest,
+                cookie: rpc_options.auth.cookie(),
+                allow_list: &rpc_options.allow_list,
+                whitelist: &rpc_options.whitelist,
+                rest: rpc_options.rest,
             })
             .map_err(RunFailure::Stdout)?;
-            if let Some(event) = rpc_exposed_event(address, rest) {
+            if let Some(event) =
+                rpc_exposed_event(address, &rpc_options.allow_list, rpc_options.rest)
+            {
                 log(&event).map_err(RunFailure::Stdout)?;
             }
             Some((server, rpc_listener))
@@ -1427,12 +1430,16 @@ impl std::fmt::Display for ParseError {
 
 fn rpc_exposed_event(
     address: std::net::SocketAddr,
+    allow_list: &elo::rpc::RpcAllowList,
     rest: bool,
 ) -> Option<elo::logging::Event<'static>> {
+    assert_ne!(address.port(), 0);
     if address.ip().to_canonical().is_loopback() {
-        None
-    } else {
-        Some(elo::logging::Event::RpcExposed { address, rest })
+        return None;
+    }
+    match allow_list.scope() {
+        elo::rpc::RpcAllowScope::Loopback => None,
+        elo::rpc::RpcAllowScope::Remote => Some(elo::logging::Event::RpcExposed { address, rest }),
     }
 }
 
@@ -4086,11 +4093,25 @@ mod tests {
     }
 
     #[test]
-    fn rpc_exposure_warning_excludes_native_and_mapped_loopback() {
+    fn rpc_exposure_warning_requires_non_loopback_address_and_allow_list() {
+        let loopback_default = elo::rpc::RpcAllowList::loopback();
+        let loopback_subset = elo::rpc::RpcAllowList::new(vec![
+            elo::rpc::RpcAllowIp::parse("127.0.0.1/32").unwrap(),
+            elo::rpc::RpcAllowIp::parse("::ffff:127.0.0.1").unwrap(),
+            elo::rpc::RpcAllowIp::parse("::1/128").unwrap(),
+        ]);
+        let remote_allow_list = elo::rpc::RpcAllowList::new(vec![
+            elo::rpc::RpcAllowIp::parse("127.0.0.1").unwrap(),
+            elo::rpc::RpcAllowIp::parse("10.0.0.0/24").unwrap(),
+        ]);
+
         for rest in [false, true] {
             for loopback in ["127.0.0.1:8332", "[::1]:8332", "[::ffff:127.0.0.1]:8332"] {
-                let event = super::rpc_exposed_event(loopback.parse().unwrap(), rest);
-                assert!(event.is_none(), "{loopback}");
+                let address = loopback.parse().unwrap();
+                for allow_list in [&loopback_default, &loopback_subset, &remote_allow_list] {
+                    let event = super::rpc_exposed_event(address, allow_list, rest);
+                    assert!(event.is_none(), "{loopback}");
+                }
             }
             for exposed in [
                 "0.0.0.0:8332",
@@ -4099,7 +4120,11 @@ mod tests {
                 "[::ffff:192.0.2.1]:8332",
             ] {
                 let exposed = exposed.parse().unwrap();
-                let event = super::rpc_exposed_event(exposed, rest);
+                for allow_list in [&loopback_default, &loopback_subset] {
+                    let event = super::rpc_exposed_event(exposed, allow_list, rest);
+                    assert!(event.is_none(), "{exposed}");
+                }
+                let event = super::rpc_exposed_event(exposed, &remote_allow_list, rest);
                 let Some(elo::logging::Event::RpcExposed {
                     address,
                     rest: rest_logged,
