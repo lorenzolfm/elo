@@ -31,6 +31,12 @@ const TXPOS_DATA_PAYLOAD_MAX: usize = SECTOR_SIZE - TXPOS_DATA_HEADER_SIZE - DIG
 
 const TXPOS_DATA_PACK_MAX: usize = 2976;
 
+const TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE: usize = 2;
+
+const TXPOS_DATA_CHUNK_PACKED_MIN: usize = TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE + 1;
+
+const TXPOS_DATA_CHUNKS_MAX: usize = TXPOS_DATA_PACK_MAX / TXPOS_DATA_CHUNK_PACKED_MIN;
+
 const TXPOS_DATA_TAIL_HEADER_SIZE: usize = 16;
 
 const TXPOS_DATA_SECTORS_MAX: u64 = (u32::MAX as u64) + 1;
@@ -78,6 +84,9 @@ const _: () = assert!(
 
 const _: () = assert!(TXPOS_DATA_PAYLOAD_MAX == 3992);
 const _: () = assert!(TXPOS_DATA_PACK_MAX <= TXPOS_DATA_PAYLOAD_MAX);
+const _: () = assert!(TXPOS_DATA_CHUNK_PACKED_MIN == 3);
+const _: () = assert!(TXPOS_DATA_CHUNKS_MAX == 992);
+const _: () = assert!(TXPOS_DATA_CHUNKS_MAX <= u32::MAX as usize);
 const _: () = assert!(
     TXPOS_DATA_TAIL_HEADER_SIZE + TXPOS_DATA_PACK_MAX + crate::txindex::TXPOS_CHUNK_BYTES_MAX
         <= SECTOR_SIZE
@@ -7439,12 +7448,73 @@ fn encode_txpos_data_sector(
     (sector, digest, dir_entries)
 }
 
-fn decode_txpos_data_sector_chunks<B: SectorBytes>(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifiedTxposDataSector<'a> {
+    first_chunk_index: u64,
+    chunk_count: std::num::NonZeroU32,
+    digest: [u8; DIGEST_SIZE],
+    payload: &'a [u8],
+}
+
+impl<'a> VerifiedTxposDataSector<'a> {
+    fn first_chunk_index(self) -> u64 {
+        self.first_chunk_index
+    }
+
+    fn chunk_count(self) -> std::num::NonZeroU32 {
+        self.chunk_count
+    }
+
+    fn digest(self) -> [u8; DIGEST_SIZE] {
+        self.digest
+    }
+
+    fn chunk_slice(self, dir: TxposDirEntry) -> Option<&'a [u8]> {
+        assert!(dir.len >= 1);
+        assert!(usize::from(dir.len) <= crate::txindex::TXPOS_CHUNK_BYTES_MAX);
+        let offset = usize::from(dir.offset);
+        let prefix_start = offset.checked_sub(TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE)?;
+        let end = offset + usize::from(dir.len);
+        if end > self.payload.len() {
+            return None;
+        }
+        let stored_len = u16::from_le_bytes(read_array(&self.payload[prefix_start..offset]));
+        if stored_len != dir.len {
+            return None;
+        }
+        Some(&self.payload[offset..end])
+    }
+
+    fn decode_chunks(self) -> Vec<Vec<u8>> {
+        let count = usize::try_from(self.chunk_count.get()).expect("chunk count fits in usize");
+        assert!(count <= TXPOS_DATA_CHUNKS_MAX);
+        let mut chunks = Vec::with_capacity(count);
+        let mut rest = self.payload;
+        for _ in 0..count {
+            let (len_bytes, after_len) = rest
+                .split_at_checked(TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE)
+                .expect("verified txpos data sector has chunk length prefix");
+            let len = usize::from(u16::from_le_bytes(read_array(len_bytes)));
+            assert!(len >= 1);
+            assert!(len <= crate::txindex::TXPOS_CHUNK_BYTES_MAX);
+            let (chunk, next) = after_len
+                .split_at_checked(len)
+                .expect("verified txpos data sector has chunk payload");
+            chunks.push(chunk.to_vec());
+            rest = next;
+        }
+        assert!(rest.is_empty());
+        assert_eq!(chunks.len(), count);
+        chunks
+    }
+}
+
+fn verify_txpos_data_sector<B: SectorBytes>(
     network: crate::chainparams::Network,
     expected_sector_index: u64,
     expected_prev_digest: [u8; DIGEST_SIZE],
     sector: &B,
-) -> Option<(u64, Vec<Vec<u8>>, [u8; DIGEST_SIZE])> {
+) -> Option<VerifiedTxposDataSector<'_>> {
     let bytes = sector.sector_bytes();
     if bytes[0..4] != TXPOS_DATA_SECTOR_MAGIC {
         return None;
@@ -7457,25 +7527,24 @@ fn decode_txpos_data_sector_chunks<B: SectorBytes>(
     if network_magic != network.magic() {
         return None;
     }
-    let chunk_count = u32::from_le_bytes(read_array(&bytes[12..16])) as usize;
+    let chunk_count = std::num::NonZeroU32::new(u32::from_le_bytes(read_array(&bytes[12..16])))?;
     let sector_index = u64::from_le_bytes(read_array(&bytes[16..24]));
-    if chunk_count == 0
-        || sector_index != expected_sector_index
-        || u32::try_from(sector_index).is_err()
-    {
+    if sector_index != expected_sector_index || u32::try_from(sector_index).is_err() {
         return None;
     }
     let prev_digest = read_array::<DIGEST_SIZE>(&bytes[24..56]);
     if prev_digest != expected_prev_digest {
         return None;
     }
-    let used_bytes = u32::from_le_bytes(read_array(&bytes[56..60])) as usize;
+    let used_bytes = usize::try_from(u32::from_le_bytes(read_array(&bytes[56..60])))
+        .expect("u32 used bytes fit in usize");
     if bytes[60..64] != [0; 4] || used_bytes == 0 || used_bytes > TXPOS_DATA_PACK_MAX {
         return None;
     }
     let first_chunk_index = u64::from_le_bytes(read_array(&bytes[64..72]));
     let payload_end = TXPOS_DATA_HEADER_SIZE + used_bytes;
     let body_end = SECTOR_SIZE - DIGEST_SIZE;
+    assert!(payload_end <= body_end);
     if !bytes[payload_end..body_end].iter().all(|&byte| byte == 0) {
         return None;
     }
@@ -7483,22 +7552,45 @@ fn decode_txpos_data_sector_chunks<B: SectorBytes>(
     if sha256_bytes(&bytes[..body_end]) != stored_digest {
         return None;
     }
-    let mut chunks = Vec::new();
-    let mut rest = &bytes[TXPOS_DATA_HEADER_SIZE..payload_end];
-    for _ in 0..chunk_count {
-        let (len_bytes, after_len) = rest.split_at_checked(2)?;
+    let chunk_count_usize =
+        usize::try_from(chunk_count.get()).expect("u32 chunk count fits in usize");
+    let payload = &bytes[TXPOS_DATA_HEADER_SIZE..payload_end];
+    let mut rest = payload;
+    for _ in 0..chunk_count_usize {
+        let (len_bytes, after_len) = rest.split_at_checked(TXPOS_DATA_CHUNK_LEN_PREFIX_SIZE)?;
         let len = usize::from(u16::from_le_bytes(read_array(len_bytes)));
         if len == 0 || len > crate::txindex::TXPOS_CHUNK_BYTES_MAX {
             return None;
         }
-        let (chunk, next) = after_len.split_at_checked(len)?;
-        chunks.push(chunk.to_vec());
+        let (_, next) = after_len.split_at_checked(len)?;
         rest = next;
     }
     if !rest.is_empty() {
         return None;
     }
-    Some((first_chunk_index, chunks, stored_digest))
+    assert!(chunk_count_usize <= TXPOS_DATA_CHUNKS_MAX);
+    Some(VerifiedTxposDataSector {
+        first_chunk_index,
+        chunk_count,
+        digest: stored_digest,
+        payload,
+    })
+}
+
+#[cfg(any(test, fuzzing))]
+fn decode_txpos_data_sector_chunks<B: SectorBytes>(
+    network: crate::chainparams::Network,
+    expected_sector_index: u64,
+    expected_prev_digest: [u8; DIGEST_SIZE],
+    sector: &B,
+) -> Option<(u64, Vec<Vec<u8>>, [u8; DIGEST_SIZE])> {
+    let verified =
+        verify_txpos_data_sector(network, expected_sector_index, expected_prev_digest, sector)?;
+    Some((
+        verified.first_chunk_index(),
+        verified.decode_chunks(),
+        verified.digest(),
+    ))
 }
 
 fn pad_bytes_to_sectors(bytes: &[u8]) -> Vec<Sector> {
@@ -9125,27 +9217,37 @@ impl TxposTables<'_> {
         Ok(entries[chunk_usize % TXPOS_DIR_PER_SECTOR])
     }
 
-    fn data_sector(
+    fn with_verified_data_sector<T>(
         self,
         sector_index: usize,
         read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
-    ) -> Result<(u64, Vec<Vec<u8>>, Sector), ReadBlockError> {
+        on_verified: impl FnOnce(VerifiedTxposDataSector<'_>) -> Result<T, ReadBlockError>,
+    ) -> Result<T, ReadBlockError> {
+        assert!(sector_index < self.data_sector_digests.len());
         let expected = MetaSectorRead::new(self.data_sector_digests, sector_index);
         let sector = read_index_sector(expected.index, |index, out| {
             read(FileId::TxposData, index, out)
         })?;
-        let Some((first_chunk_index, chunks, digest)) = decode_txpos_data_sector_chunks(
-            self.network,
-            expected.index,
-            expected.prev_digest,
-            &sector,
-        ) else {
+        let Some(verified) =
+            verify_txpos_data_sector(self.network, expected.index, expected.prev_digest, &sector)
+        else {
             return Err(ReadBlockError::Corrupt);
         };
-        if digest != expected.expected_digest {
+        if verified.digest() != expected.expected_digest {
             return Err(ReadBlockError::Corrupt);
         }
-        Ok((first_chunk_index, chunks, sector))
+        assert_eq!(verified.digest(), expected.expected_digest);
+        on_verified(verified)
+    }
+
+    fn data_sector(
+        self,
+        sector_index: usize,
+        read: impl FnOnce(FileId, u64, &mut Sector) -> Result<(), StorageError>,
+    ) -> Result<(u64, Vec<Vec<u8>>), ReadBlockError> {
+        self.with_verified_data_sector(sector_index, read, |verified| {
+            Ok((verified.first_chunk_index(), verified.decode_chunks()))
+        })
     }
 
     fn persisted_tx_pos(
@@ -9171,11 +9273,10 @@ impl TxposTables<'_> {
             if sector_index >= self.data_sector_digests.len() {
                 return Err(ReadBlockError::Corrupt);
             }
-            let (_, _, sector) = self.data_sector(sector_index, &read)?;
-            let start = TXPOS_DATA_HEADER_SIZE + usize::from(dir.offset);
-            let end = start + usize::from(dir.len);
-            assert!(end <= SECTOR_SIZE - DIGEST_SIZE);
-            decode_full_txpos_chunk(&sector.0[start..end])?[slot]
+            self.with_verified_data_sector(sector_index, &read, |verified| {
+                let chunk_bytes = verified.chunk_slice(dir).ok_or(ReadBlockError::Corrupt)?;
+                Ok(decode_full_txpos_chunk(chunk_bytes)?[slot])
+            })?
         };
         if u64::from(pos.block_height) >= self.cursor.height_count() {
             return Err(ReadBlockError::Corrupt);
@@ -10463,22 +10564,19 @@ impl HeaderStore {
             FileId::TxposData,
             active_txpos_data_sectors,
             |sector_index, sector| {
-                let Some((first_chunk_index, chunks, digest)) = decode_txpos_data_sector_chunks(
-                    network,
-                    sector_index,
-                    txpos_data_prev_digest,
-                    sector,
-                ) else {
+                let Some(verified) =
+                    verify_txpos_data_sector(network, sector_index, txpos_data_prev_digest, sector)
+                else {
                     return Err(OpenError::Corrupt(CorruptReason::TxposDataSector));
                 };
-                if first_chunk_index != expected_chunk_index {
+                if verified.first_chunk_index() != expected_chunk_index {
                     return Err(OpenError::Corrupt(CorruptReason::TxposDataSector));
                 }
                 expected_chunk_index = expected_chunk_index
-                    .checked_add(chunks.len() as u64)
+                    .checked_add(u64::from(verified.chunk_count().get()))
                     .ok_or(OpenError::Corrupt(CorruptReason::TxposDataSector))?;
-                txpos_data_sector_digests.push(digest);
-                txpos_data_prev_digest = digest;
+                txpos_data_sector_digests.push(verified.digest());
+                txpos_data_prev_digest = verified.digest();
                 Ok(())
             },
         )?;
@@ -13545,7 +13643,7 @@ impl HeaderStore {
     fn read_txpos_data_sector_verified(
         &self,
         sector_index: usize,
-    ) -> Result<(u64, Vec<Vec<u8>>, Sector), ReadBlockError> {
+    ) -> Result<(u64, Vec<Vec<u8>>), ReadBlockError> {
         self.txpos_tables()
             .data_sector(sector_index, |file, index, out| {
                 self.read_sector_into(file, index, out)
@@ -13994,7 +14092,7 @@ impl HeaderStore {
                     &io,
                 ));
             }
-            let (first_chunk_index, sector_chunks, _) = match self
+            let (first_chunk_index, sector_chunks) = match self
                 .read_txpos_data_sector_verified(cut_sector)
             {
                 Ok(decoded) => decoded,
@@ -17862,9 +17960,18 @@ pub(crate) mod fuzz {
             assert_eq!(reencoded_digest, digest);
         }
 
+        let verified_txpos_data =
+            super::verify_txpos_data_sector(network, sector_index, prev_digest, sector);
         if let Some((first_chunk_index, chunks, digest)) =
             super::decode_txpos_data_sector_chunks(network, sector_index, prev_digest, sector)
         {
+            let verified = verified_txpos_data.expect("verified sector matches decoded sector");
+            assert_eq!(verified.first_chunk_index(), first_chunk_index);
+            assert_eq!(
+                usize::try_from(verified.chunk_count().get()),
+                Ok(chunks.len())
+            );
+            assert_eq!(verified.digest(), digest);
             let (reencoded, reencoded_digest, dir_rows) = super::encode_txpos_data_sector(
                 network,
                 sector_index,
@@ -17875,6 +17982,11 @@ pub(crate) mod fuzz {
             assert_eq!(reencoded, *sector);
             assert_eq!(reencoded_digest, digest);
             assert_eq!(dir_rows.len(), chunks.len());
+            for (dir_row, chunk) in dir_rows.iter().zip(&chunks) {
+                assert_eq!(verified.chunk_slice(*dir_row), Some(chunk.as_slice()));
+            }
+        } else {
+            assert_eq!(verified_txpos_data, None);
         }
     }
 
@@ -29287,6 +29399,17 @@ mod tests {
             super::decode_txpos_data_sector_chunks(network, 0, [0; super::DIGEST_SIZE], &data_sec),
             Some((0, vec![encoded_chunk_64.clone()], data_digest))
         );
+        let verified_data =
+            super::verify_txpos_data_sector(network, 0, [0; super::DIGEST_SIZE], &data_sec)
+                .unwrap();
+        assert_eq!(
+            (
+                verified_data.first_chunk_index(),
+                verified_data.chunk_count().get(),
+                verified_data.digest(),
+            ),
+            (0, 1, data_digest)
+        );
         let reseal_data = |mut s: super::Sector| {
             let body_end = super::SECTOR_SIZE - super::DIGEST_SIZE;
             let d = super::sha256_bytes(&s.0[..body_end]);
@@ -29313,6 +29436,21 @@ mod tests {
                 exact_pack_digest,
             ))
         );
+        let verified_exact_pack = super::verify_txpos_data_sector(
+            network,
+            0,
+            [0; super::DIGEST_SIZE],
+            &exact_pack_data_sec,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                verified_exact_pack.first_chunk_index(),
+                verified_exact_pack.chunk_count().get(),
+                verified_exact_pack.digest(),
+            ),
+            (0, 3, exact_pack_digest)
+        );
         let (exact_chunk_data_sec, exact_chunk_digest, _) = super::encode_txpos_data_sector(
             network,
             0,
@@ -29332,6 +29470,21 @@ mod tests {
                 vec![vec![0x44; crate::txindex::TXPOS_CHUNK_BYTES_MAX]],
                 exact_chunk_digest,
             ))
+        );
+        let verified_exact_chunk = super::verify_txpos_data_sector(
+            network,
+            0,
+            [0; super::DIGEST_SIZE],
+            &exact_chunk_data_sec,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                verified_exact_chunk.first_chunk_index(),
+                verified_exact_chunk.chunk_count().get(),
+                verified_exact_chunk.digest(),
+            ),
+            (0, 1, exact_chunk_digest)
         );
         let mut over_pack_data_sec = exact_pack_data_sec;
         over_pack_data_sec.0[12..16].copy_from_slice(&4u32.to_le_bytes());
@@ -29354,6 +29507,15 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            super::verify_txpos_data_sector(
+                network,
+                0,
+                [0; super::DIGEST_SIZE],
+                &over_pack_data_sec,
+            )
+            .is_none()
+        );
         let mut over_chunk_data_sec = exact_chunk_data_sec;
         let bad_chunk_len = crate::txindex::TXPOS_CHUNK_BYTES_MAX + 2;
         over_chunk_data_sec.0[56..60].copy_from_slice(&((bad_chunk_len + 2) as u32).to_le_bytes());
@@ -29362,6 +29524,15 @@ mod tests {
         let over_chunk_data_sec = reseal_data(over_chunk_data_sec);
         assert!(
             super::decode_txpos_data_sector_chunks(
+                network,
+                0,
+                [0; super::DIGEST_SIZE],
+                &over_chunk_data_sec,
+            )
+            .is_none()
+        );
+        assert!(
+            super::verify_txpos_data_sector(
                 network,
                 0,
                 [0; super::DIGEST_SIZE],
@@ -29413,6 +29584,11 @@ mod tests {
                     .is_none(),
                 "data_mutators[{idx}]"
             );
+            assert!(
+                super::verify_txpos_data_sector(network, 0, [0; super::DIGEST_SIZE], &bad)
+                    .is_none(),
+                "verify data_mutators[{idx}]"
+            );
         }
         let mut bad_digest_data = data_sec;
         bad_digest_data.0[super::SECTOR_SIZE - 1] ^= 1;
@@ -29424,6 +29600,10 @@ mod tests {
                 &bad_digest_data
             )
             .is_none()
+        );
+        assert!(
+            super::verify_txpos_data_sector(network, 0, [0; super::DIGEST_SIZE], &bad_digest_data)
+                .is_none()
         );
 
         let reseal_sb = |mut sectors: [super::Sector; 10],
@@ -29740,6 +29920,15 @@ mod tests {
         oversized_idx_sector.0[body_end..].copy_from_slice(&digest);
         assert!(
             super::decode_txpos_data_sector_chunks(
+                network,
+                big_sector_index,
+                [0x11; super::DIGEST_SIZE],
+                &oversized_idx_sector,
+            )
+            .is_none()
+        );
+        assert!(
+            super::verify_txpos_data_sector(
                 network,
                 big_sector_index,
                 [0x11; super::DIGEST_SIZE],
@@ -34904,5 +35093,219 @@ mod tests {
         }
         assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
         drop(guards);
+    }
+
+    #[test]
+    fn txpos_data_sector_verify_benchmark_avoids_chunk_allocations() {
+        let network = crate::chainparams::Network::Regtest;
+        let chunk_positions: Vec<crate::txindex::TxPos> = (0..crate::txindex::TXPOS_CHUNK_TXS)
+            .map(|i| crate::txindex::TxPos {
+                block_height: 10_000 + (i as u32 / 8),
+                offset: 81 + ((i as u32 % 8) * 225),
+                len: 225,
+            })
+            .collect();
+        let encoded_chunk = crate::txindex::encode_txpos_chunk(&chunk_positions);
+        let chunk_stride = 2 + encoded_chunk.len();
+        let chunks_per_sector = super::TXPOS_DATA_PACK_MAX / chunk_stride;
+        assert!(chunks_per_sector >= 10);
+        let packed_chunks = vec![encoded_chunk; chunks_per_sector];
+        let prev_digest = [0x5Au8; super::DIGEST_SIZE];
+        let (sector, expected_digest, _) =
+            super::encode_txpos_data_sector(network, 7, prev_digest, 128, &packed_chunks);
+
+        let (decode_first, decoded_chunks, decode_digest) =
+            super::decode_txpos_data_sector_chunks(network, 7, prev_digest, &sector).unwrap();
+        let verified = super::verify_txpos_data_sector(network, 7, prev_digest, &sector).unwrap();
+        assert_eq!(verified.first_chunk_index(), decode_first);
+        assert_eq!(
+            usize::try_from(verified.chunk_count().get()).unwrap(),
+            decoded_chunks.len()
+        );
+        assert_eq!(verified.digest(), decode_digest);
+        assert_eq!(verified.digest(), expected_digest);
+
+        let iterations = 4_000usize;
+        let decode_start = std::time::Instant::now();
+        let mut decode_chunks_total = 0usize;
+        for _ in 0..iterations {
+            let (_, chunks, digest) = super::decode_txpos_data_sector_chunks(
+                network,
+                7,
+                prev_digest,
+                std::hint::black_box(&sector),
+            )
+            .unwrap();
+            decode_chunks_total += chunks.len();
+            std::hint::black_box(digest);
+        }
+        let decode_elapsed = decode_start.elapsed();
+
+        let verify_start = std::time::Instant::now();
+        let mut verify_chunks_total = 0usize;
+        for _ in 0..iterations {
+            let verified = super::verify_txpos_data_sector(
+                network,
+                7,
+                prev_digest,
+                std::hint::black_box(&sector),
+            )
+            .unwrap();
+            verify_chunks_total += usize::try_from(verified.chunk_count().get()).unwrap();
+            std::hint::black_box(verified.digest());
+        }
+        let verify_elapsed = verify_start.elapsed();
+
+        assert_eq!(verify_chunks_total, decode_chunks_total);
+        eprintln!(
+            "txpos_data_sector_verify_benchmark: chunks_per_sector={chunks_per_sector} iterations={iterations} decode_us={:.2} verify_us={:.2} speedup={:.2}x",
+            decode_elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
+            verify_elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
+            decode_elapsed.as_secs_f64() / verify_elapsed.as_secs_f64().max(1e-9),
+        );
+    }
+
+    #[test]
+    fn txpos_tables_verified_data_sector_rejects_digest_mismatch() {
+        let network = crate::chainparams::Network::Regtest;
+        let chunks0 = vec![vec![1u8, 2u8, 3u8], vec![4u8, 5u8]];
+        let (sector0, digest0, dir0) =
+            super::encode_txpos_data_sector(network, 0, [0; super::DIGEST_SIZE], 0, &chunks0);
+        let chunks1 = vec![vec![9u8, 8u8, 7u8, 6u8]];
+        let (sector1, digest1, dir1) =
+            super::encode_txpos_data_sector(network, 1, digest0, 2, &chunks1);
+        let mut wrong_digest = digest0;
+        wrong_digest[0] ^= 1;
+        let tail = super::TxposDataTail::empty();
+        let tables_ok = super::TxposTables {
+            network,
+            cursor: super::TxposCursor::Empty,
+            dir_sector_digests: &[],
+            dir_tail: &[],
+            data_sector_digests: &[digest0, digest1],
+            data_tail: &tail,
+        };
+        let verified_meta = tables_ok
+            .with_verified_data_sector(
+                0,
+                |file, index, out| {
+                    assert_eq!(file, super::FileId::TxposData);
+                    assert_eq!(index, 0);
+                    *out = sector0;
+                    Ok(())
+                },
+                |verified| {
+                    assert_eq!(verified.chunk_slice(dir0[0]), Some(chunks0[0].as_slice()));
+                    assert_eq!(verified.chunk_slice(dir0[1]), Some(chunks0[1].as_slice()));
+                    assert_eq!(
+                        verified.chunk_slice(super::TxposDirEntry {
+                            data_sector: 0,
+                            offset: 0,
+                            len: 1,
+                        }),
+                        None
+                    );
+                    assert_eq!(
+                        verified.chunk_slice(super::TxposDirEntry {
+                            data_sector: 0,
+                            offset: 1,
+                            len: 1,
+                        }),
+                        None
+                    );
+                    assert_eq!(
+                        verified.chunk_slice(super::TxposDirEntry {
+                            data_sector: 0,
+                            offset: dir0[1].offset,
+                            len: dir0[1].len + 1,
+                        }),
+                        None
+                    );
+                    assert_eq!(
+                        verified.chunk_slice(super::TxposDirEntry {
+                            data_sector: 0,
+                            offset: dir0[0].offset,
+                            len: dir0[0].len - 1,
+                        }),
+                        None
+                    );
+                    Ok((
+                        verified.first_chunk_index(),
+                        verified.chunk_count().get(),
+                        verified.digest(),
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(verified_meta, (0, 2, digest0));
+
+        let (first1, decoded1) = tables_ok
+            .data_sector(1, |file, index, out| {
+                assert_eq!(file, super::FileId::TxposData);
+                assert_eq!(index, 1);
+                *out = sector1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(first1, 2);
+        assert_eq!(decoded1, chunks1);
+
+        let verified1_chunk = tables_ok
+            .with_verified_data_sector(
+                1,
+                |_, _, out| {
+                    *out = sector1;
+                    Ok(())
+                },
+                |verified| {
+                    Ok(verified
+                        .chunk_slice(dir1[0])
+                        .expect("valid dir entry slice")
+                        .to_vec())
+                },
+            )
+            .unwrap();
+        assert_eq!(verified1_chunk, chunks1[0]);
+
+        let tables_bad_digest = super::TxposTables {
+            network,
+            cursor: super::TxposCursor::Empty,
+            dir_sector_digests: &[],
+            dir_tail: &[],
+            data_sector_digests: &[wrong_digest],
+            data_tail: &tail,
+        };
+        assert!(matches!(
+            tables_bad_digest.with_verified_data_sector(
+                0,
+                |_, _, out| {
+                    *out = sector0;
+                    Ok(())
+                },
+                |_| Ok(()),
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+        assert!(matches!(
+            tables_bad_digest.data_sector(0, |_, _, out| {
+                *out = sector0;
+                Ok(())
+            }),
+            Err(super::ReadBlockError::Corrupt)
+        ));
+
+        let mut corrupt_sector = sector0;
+        corrupt_sector.0[super::SECTOR_SIZE - 1] ^= 1;
+        assert!(matches!(
+            tables_ok.with_verified_data_sector(
+                0,
+                |_, _, out| {
+                    *out = corrupt_sector;
+                    Ok(())
+                },
+                |_| Ok(()),
+            ),
+            Err(super::ReadBlockError::Corrupt)
+        ));
     }
 }
