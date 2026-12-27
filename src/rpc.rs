@@ -4505,7 +4505,7 @@ pub(crate) fn transaction_head_fields(
     ]
 }
 
-pub(crate) use mempool::package_result_json;
+pub(crate) use mempool::{package_result_json, package_tx_reject_message};
 
 pub(crate) fn verbose_transaction_json(
     hashed: &crate::transaction::HashedTransaction,

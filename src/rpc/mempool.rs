@@ -675,21 +675,29 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
             entries.push((String::from("other-wtxid"), hash_value(*other_wtxid)));
         }
         PackageTxOutcome::Rejected(reject) => {
-            let message = match reject {
-                crate::mempool_accept::PackageTxReject::Policy(reject) => reject.to_string(),
-                crate::mempool_accept::PackageTxReject::FeeTooHigh(fee_too_high) => {
-                    fee_too_high_details(*fee_too_high)
-                }
-            };
-            entries.push((String::from("error"), crate::json::Value::String(message)));
+            entries.push((
+                String::from("error"),
+                crate::json::Value::String(package_tx_reject_message(reject)),
+            ));
         }
     }
     crate::json::Value::Object(entries)
 }
 
+pub(crate) fn package_tx_reject_message(reject: &crate::mempool_accept::PackageTxReject) -> String {
+    match reject {
+        crate::mempool_accept::PackageTxReject::Policy(reject) => reject.to_string(),
+        crate::mempool_accept::PackageTxReject::FeeTooHigh(fee_too_high) => {
+            fee_too_high_details(*fee_too_high)
+        }
+    }
+}
+
 pub(crate) fn package_result_json(
     result: &crate::mempool_accept::PackageResult,
 ) -> crate::json::Value {
+    assert!(result.tx_results().len() <= PACKAGE_COUNT_MAX);
+    assert!(!result.package_msg().is_empty());
     let tx_results = result
         .tx_results()
         .iter()
