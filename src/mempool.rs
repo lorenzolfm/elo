@@ -217,6 +217,44 @@ pub(crate) enum ScriptDelta {
     Reset,
 }
 
+#[derive(Debug, Default)]
+enum PendingScriptDeltas {
+    #[default]
+    Empty,
+    Affected(std::collections::BTreeSet<ScriptHash>),
+    Reset,
+}
+
+impl PendingScriptDeltas {
+    fn record(&mut self, hashes: impl IntoIterator<Item = ScriptHash>) {
+        match self {
+            PendingScriptDeltas::Reset => {}
+            PendingScriptDeltas::Affected(set) => set.extend(hashes),
+            PendingScriptDeltas::Empty => {
+                let set: std::collections::BTreeSet<ScriptHash> = hashes.into_iter().collect();
+                if !set.is_empty() {
+                    *self = PendingScriptDeltas::Affected(set);
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = PendingScriptDeltas::Reset;
+    }
+
+    fn take(&mut self) -> Option<ScriptDelta> {
+        match std::mem::take(self) {
+            PendingScriptDeltas::Empty => None,
+            PendingScriptDeltas::Reset => Some(ScriptDelta::Reset),
+            PendingScriptDeltas::Affected(set) => {
+                assert!(!set.is_empty());
+                Some(ScriptDelta::Affected(set.into_iter().collect()))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScriptHashOutput {
     pub(crate) vout: u32,
@@ -329,6 +367,10 @@ impl Entries {
         assert_eq!(self.txids.insert(transaction.txid(), id), None);
         assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
         assert!(self.times.insert((entry.time, id)));
+        assert!(
+            entry.input_coins.is_empty()
+                || entry.input_coins.len() == transaction.checked().inputs_count().get()
+        );
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
@@ -354,6 +396,10 @@ impl Entries {
         assert_eq!(self.txids.remove(&transaction.txid()), Some(id));
         assert_eq!(self.wtxids.remove(&transaction.wtxid()), Some(id));
         assert!(self.times.remove(&(entry.time, id)));
+        assert!(
+            entry.input_coins.is_empty()
+                || entry.input_coins.len() == transaction.checked().inputs_count().get()
+        );
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
@@ -603,8 +649,7 @@ pub(crate) struct Mempool {
     errors: Errors,
     stats: tokio::sync::watch::Sender<Stats>,
     deltas: tokio::sync::broadcast::Sender<ScriptDelta>,
-    pending_deltas: std::collections::BTreeSet<ScriptHash>,
-    pending_reset: bool,
+    pending_deltas: PendingScriptDeltas,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
 }
@@ -753,8 +798,7 @@ impl Mempool {
             errors: Errors::default(),
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
             deltas: tokio::sync::broadcast::Sender::new(MEMPOOL_DELTAS_MAX),
-            pending_deltas: std::collections::BTreeSet::new(),
-            pending_reset: false,
+            pending_deltas: PendingScriptDeltas::Empty,
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
         }
@@ -978,8 +1022,7 @@ impl Mempool {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
         let evicted = self.evict(ids);
         self.evictions.fault = self.evictions.fault.saturating_add(evicted);
-        self.pending_reset = true;
-        self.pending_deltas.clear();
+        self.pending_deltas.reset();
         self.publish();
         evicted
     }
@@ -1279,7 +1322,7 @@ impl Mempool {
 
     fn forget(&mut self, id: TxId) {
         let entry = self.entries.remove(id);
-        self.pending_deltas.extend(entry_script_hashes(&entry));
+        self.pending_deltas.record(entry_script_hashes(&entry));
         let txid = entry.transaction.txid();
         self.estimator.remove(txid);
         self.unbroadcast.remove(&txid);
@@ -1316,15 +1359,8 @@ impl Mempool {
             errors: self.errors,
         };
         self.stats.send_replace(stats);
-        if self.pending_reset {
-            self.pending_reset = false;
-            self.pending_deltas.clear();
-            let _ = self.deltas.send(ScriptDelta::Reset);
-        } else if !self.pending_deltas.is_empty() {
-            let affected: std::sync::Arc<[ScriptHash]> = std::mem::take(&mut self.pending_deltas)
-                .into_iter()
-                .collect();
-            let _ = self.deltas.send(ScriptDelta::Affected(affected));
+        if let Some(delta) = self.pending_deltas.take() {
+            let _ = self.deltas.send(delta);
         }
     }
 
@@ -1545,7 +1581,7 @@ impl ChangeSet<'_> {
             replaced += 1;
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
-            self.pool.pending_deltas.extend(entry_script_hashes(&entry));
+            self.pool.pending_deltas.record(entry_script_hashes(&entry));
             self.pool.entries.insert(id, entry);
         }
         let evictions = &mut self.pool.evictions;

@@ -903,9 +903,6 @@ async fn run_opened(
         )
         .await;
         let _ = electrum_shutdown_tx.send(true);
-        if let Some(task) = electrum_task {
-            let _ = task.await;
-        }
         if let Either::Second(Either::Second(Err(signal))) = &done {
             stopping.begin(Stopped::Signal(*signal), first_phase);
             if let Some(server) = &rpc_server {
@@ -913,6 +910,9 @@ async fn run_opened(
                 let finish = tokio::time::timeout(RPC_WAITS_FINISH_TIMEOUT, finish);
                 let _ = signals.during(stopping, finish).await;
             }
+        }
+        if let Some(task) = electrum_task {
+            let _ = signals.during(stopping, task).await;
         }
         done
     };

@@ -230,15 +230,14 @@ enum ChainCommand {
         count_max: usize,
         reply: tokio::sync::oneshot::Sender<Vec<crate::chain::HeaderInfo>>,
     },
-    HeadersRange {
+    ConnectedTipHeader {
+        reply: tokio::sync::oneshot::Sender<(usize, crate::block::BlockHeader)>,
+    },
+    HeadersWithCheckpoint {
         start_height: usize,
         count: usize,
-        reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
-    },
-    HeaderMerkleBranch {
-        target_height: usize,
-        cp_height: usize,
-        reply: tokio::sync::oneshot::Sender<Option<crate::merkle::Branch>>,
+        checkpoint_height: Option<std::num::NonZeroUsize>,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::HeadersWithCheckpoint>>,
     },
     BlockReadPlan {
         hash: bitcoin_hashes::sha256d::Hash,
@@ -487,8 +486,8 @@ impl ChainCommand {
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
             | ChainCommand::ConnectedHeaders { .. }
-            | ChainCommand::HeadersRange { .. }
-            | ChainCommand::HeaderMerkleBranch { .. }
+            | ChainCommand::ConnectedTipHeader { .. }
+            | ChainCommand::HeadersWithCheckpoint { .. }
             | ChainCommand::BlockReadPlan { .. }
             | ChainCommand::BlockReadPlanByHeight { .. }
             | ChainCommand::FilterHeight { .. }
@@ -989,27 +988,23 @@ impl ChainHandle {
             .await
     }
 
-    pub(crate) async fn headers_range(
+    pub(crate) async fn connected_tip_header(
+        &self,
+    ) -> Result<(usize, crate::block::BlockHeader), ChainCallError> {
+        self.call(|reply| ChainCommand::ConnectedTipHeader { reply })
+            .await
+    }
+
+    pub(crate) async fn headers_with_checkpoint(
         &self,
         start_height: usize,
         count: usize,
-    ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
-        self.call(|reply| ChainCommand::HeadersRange {
+        checkpoint_height: Option<std::num::NonZeroUsize>,
+    ) -> Result<Option<crate::chain::HeadersWithCheckpoint>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeadersWithCheckpoint {
             start_height,
             count,
-            reply,
-        })
-        .await
-    }
-
-    pub(crate) async fn header_merkle_branch(
-        &self,
-        target_height: usize,
-        cp_height: usize,
-    ) -> Result<Option<crate::merkle::Branch>, ChainCallError> {
-        self.call(|reply| ChainCommand::HeaderMerkleBranch {
-            target_height,
-            cp_height,
+            checkpoint_height,
             reply,
         })
         .await
@@ -1260,6 +1255,9 @@ impl ChainHandle {
                 Err(error) => return self.settle_tx_index_error(error, epoch).await,
             };
         if candidates.is_empty() {
+            if self.tx_index_read_epoch().await? != Some(epoch) {
+                return Ok(IndexReadAttempt::Stale);
+            }
             return Ok(IndexReadAttempt::Settled(Ok(
                 crate::chain::ConfirmedScriptHashState::default(),
             )));
@@ -1278,7 +1276,13 @@ impl ChainHandle {
             crate::chain::resolve_and_verify_electrum_candidates(script_hash, &resolved)
         });
         match read.await {
-            Ok(state) => Ok(IndexReadAttempt::Settled(Ok(state))),
+            Ok(state) => {
+                if self.tx_index_read_epoch().await? != Some(epoch) {
+                    Ok(IndexReadAttempt::Stale)
+                } else {
+                    Ok(IndexReadAttempt::Settled(Ok(state)))
+                }
+            }
             Err(error) => self.settle_tx_index_error(error, epoch).await,
         }
     }
@@ -2513,19 +2517,20 @@ impl Owner {
             } => {
                 let _ = reply.send(inner.connected_headers(first, count_max));
             }
-            ChainCommand::HeadersRange {
+            ChainCommand::ConnectedTipHeader { reply } => {
+                let _ = reply.send(inner.connected_tip_header());
+            }
+            ChainCommand::HeadersWithCheckpoint {
                 start_height,
                 count,
+                checkpoint_height,
                 reply,
             } => {
-                let _ = reply.send(inner.headers_range(start_height, count));
-            }
-            ChainCommand::HeaderMerkleBranch {
-                target_height,
-                cp_height,
-                reply,
-            } => {
-                let _ = reply.send(inner.header_merkle_branch(target_height, cp_height));
+                let _ = reply.send(inner.headers_with_checkpoint(
+                    start_height,
+                    count,
+                    checkpoint_height,
+                ));
             }
             ChainCommand::BlockReadPlan { hash, reply } => {
                 let _ = reply.send(inner.block_read_plan(hash));

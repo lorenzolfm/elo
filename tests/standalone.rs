@@ -1252,13 +1252,24 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
     );
     assert!(unsub2.contains("\"result\":false"), "{unsub2}");
 
+    let expected_dest_confirmed_status = {
+        let payload = format!("{child_txid}:102:");
+        let digest = bitcoin_hashes::sha256::Hash::hash(payload.as_bytes());
+        let mut out = String::with_capacity(64);
+        for byte in digest.as_byte_array() {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    };
     let _ = elo.result(
         "generateblock",
         &format!(r#"["{}",["{parent_hex}","{child_hex}"]]"#, ADDRESSES[0].0),
     );
     let mut saw_header_102 = false;
+    let mut saw_dest_confirmed = false;
     let notif_deadline = std::time::Instant::now() + TIMEOUT;
-    while !saw_header_102 {
+    while !saw_header_102 || !saw_dest_confirmed {
         assert!(std::time::Instant::now() < notif_deadline);
         let msg = electrum_read_line(&mut reader);
         if msg.contains("\"method\":\"blockchain.headers.subscribe\"")
@@ -1266,26 +1277,25 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
         {
             saw_header_102 = true;
         }
+        if msg.contains("\"method\":\"blockchain.scripthash.subscribe\"")
+            && msg.contains(&dest_sh)
+            && msg.contains(&expected_dest_confirmed_status)
+        {
+            saw_dest_confirmed = true;
+        }
     }
 
-    let confirm_deadline = std::time::Instant::now() + TIMEOUT;
-    loop {
-        let dest_bal = electrum_call(
-            &mut reader,
-            &mut writer,
-            &format!(
-                r#"{{"jsonrpc":"2.0","id":25,"method":"blockchain.scripthash.get_balance","params":["{dest_sh}"]}}"#
-            ),
-        );
-        if dest_bal.contains("\"confirmed\":4999980000,\"unconfirmed\":0") {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < confirm_deadline,
-            "timed out waiting for dest_sh confirmation: {dest_bal}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    let dest_bal = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":25,"method":"blockchain.scripthash.get_balance","params":["{dest_sh}"]}}"#
+        ),
+    );
+    assert!(
+        dest_bal.contains("\"confirmed\":4999980000,\"unconfirmed\":0"),
+        "{dest_bal}"
+    );
 
     elo.generate(1, ADDRESSES[2].0);
     let mut saw_header_103 = false;

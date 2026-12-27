@@ -563,6 +563,8 @@ const UNDO_RAW_SIZE_MIN: u32 = crate::undo::UNDO_RAW_SIZE_MIN;
 
 const UNDO_RAW_SIZE_MAX: usize = (DEFAULT_SEGMENT_SECTORS_MAX as usize) * SECTOR_SIZE;
 
+pub(crate) const UNDO_RAW_SIZE_MAX_U32: u32 = UNDO_RAW_SIZE_MAX as u32;
+
 const FILTER_RAW_SIZE_MIN: u32 = 1;
 
 const FILTER_RAW_SIZE_MAX: usize = crate::blockfilter::FILTER_BYTES_MAX;

@@ -3246,39 +3246,51 @@ impl ChainInner {
         )
     }
 
-    pub(crate) fn headers_range(
+    pub(crate) fn connected_tip_header(&self) -> (usize, crate::block::BlockHeader) {
+        let height = self.connected_height();
+        (height, *self.header_at(height))
+    }
+
+    pub(crate) fn headers_with_checkpoint(
         &self,
         start_height: usize,
         count: usize,
-    ) -> Vec<crate::block::BlockHeader> {
-        let tip_height = self.below_tip.len();
-        if start_height > tip_height || count == 0 {
-            return Vec::new();
-        }
-        let available = tip_height - start_height + 1;
-        let take = count.min(available);
-        let mut headers = Vec::with_capacity(take);
-        for height in start_height..start_height + take {
-            headers.push(*self.header_at(height));
-        }
-        assert_eq!(headers.len(), take);
-        headers
-    }
-
-    pub(crate) fn header_merkle_branch(
-        &self,
-        target_height: usize,
-        cp_height: usize,
-    ) -> Option<crate::merkle::Branch> {
-        if target_height > cp_height || cp_height > self.below_tip.len() {
+        checkpoint_height: Option<std::num::NonZeroUsize>,
+    ) -> Option<HeadersWithCheckpoint> {
+        let tip_height = self.connected_height();
+        if let Some(cp) = checkpoint_height
+            && cp.get() > tip_height
+        {
             return None;
         }
-        let count = cp_height + 1;
-        let mut hashes = Vec::with_capacity(count);
-        for height in 0..count {
-            hashes.push(self.header_at(height).hash().to_byte_array());
-        }
-        Some(crate::merkle::branch(hashes, target_height))
+        let headers = if start_height > tip_height || count == 0 {
+            Vec::new()
+        } else {
+            let available = tip_height - start_height + 1;
+            let take = count.min(available);
+            let mut headers = Vec::with_capacity(take);
+            for height in start_height..start_height + take {
+                headers.push(*self.header_at(height));
+            }
+            assert_eq!(headers.len(), take);
+            headers
+        };
+        let checkpoint_hashes = checkpoint_height.map(|cp| {
+            let cp_height = cp.get();
+            assert!(cp_height <= tip_height);
+            let hash_count = cp_height + 1;
+            let mut hashes = Vec::with_capacity(hash_count);
+            for height in 0..cp_height {
+                hashes.push(self.header_at(height + 1).prev.to_byte_array());
+            }
+            hashes.push(self.header_at(cp_height).hash().to_byte_array());
+            assert_eq!(hashes.len(), hash_count);
+            hashes
+        });
+        Some(HeadersWithCheckpoint {
+            headers,
+            checkpoint_hashes,
+        })
     }
 
     pub(crate) fn block_read_plan_by_height(
@@ -6552,6 +6564,12 @@ impl ElectrumLookupPlan {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct HeadersWithCheckpoint {
+    pub(crate) headers: Vec<crate::block::BlockHeader>,
+    pub(crate) checkpoint_hashes: Option<Vec<[u8; 32]>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfirmedHistoryTx {
     pub(crate) txid: bitcoin_hashes::sha256d::Hash,
@@ -6858,15 +6876,18 @@ pub(crate) fn resolve_and_verify_tx_candidates(
     Ok(None)
 }
 
-const ELECTRUM_UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
-
 pub(crate) fn resolve_and_verify_electrum_candidates(
     target_script_hash: bitcoin_hashes::sha256::Hash,
     candidates: &[ResolvedTxCandidate],
 ) -> Result<ConfirmedScriptHashState, crate::index::IndexError> {
     let mut state = ConfirmedScriptHashState::default();
     let mut block_prevouts: Option<BlockPrevoutScriptHashes> = None;
+    let mut previous_tx_num: Option<u64> = None;
     for candidate in candidates {
+        if let Some(prev) = previous_tx_num {
+            assert!(prev < candidate.location.tx_num);
+        }
+        previous_tx_num = Some(candidate.location.tx_num);
         let block_source = match &candidate.block_source {
             BlockReadSource::Genesis(network) => TxBlockBytesSource::Genesis(*network),
             BlockReadSource::Stored(plan) => {
@@ -6909,7 +6930,7 @@ pub(crate) fn resolve_and_verify_electrum_candidates(
             let prevouts = match block_prevouts.take() {
                 Some(prevouts) if prevouts.height == height_nz => prevouts,
                 _ => {
-                    let stored = match plan.read_with_undo(ELECTRUM_UNDO_LENGTH_MAX) {
+                    let stored = match plan.read_with_undo(crate::storage::UNDO_RAW_SIZE_MAX_U32) {
                         Ok(Some(stored)) => stored,
                         Ok(None) => {
                             return Err(crate::index::IndexError::new(
@@ -6946,6 +6967,7 @@ pub(crate) fn resolve_and_verify_electrum_candidates(
             });
         }
     }
+    assert!(state.history.len() <= candidates.len());
     Ok(state)
 }
 

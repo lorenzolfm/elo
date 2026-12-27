@@ -1026,6 +1026,10 @@ fn prepare_entry(
             )
         })
         .collect();
+    assert_eq!(
+        input_coins.len(),
+        transaction.checked().inputs_count().get()
+    );
     let entry = crate::mempool::Entry {
         transaction,
         fee,
