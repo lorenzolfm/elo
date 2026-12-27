@@ -698,6 +698,10 @@ fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
 
     let log = elo.stop();
     assert_dialed_nothing(&log);
+    assert!(
+        !log.iter().any(|line| line.contains("event=mempool_save")),
+        "{log:?}"
+    );
     assert!(mempool_path.exists());
     assert!(!mempool_tmp.exists());
     let saved_with_all = std::fs::read(&mempool_path).unwrap();
@@ -726,6 +730,12 @@ fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
     elo.result("generateblock", &format!(r#"["raw(51)",["{other_txid}"]]"#));
     let log = elo.stop();
     assert_dialed_nothing(&log);
+    assert!(
+        log.iter().any(|line| {
+            line == "level=info event=mempool_reload loaded=3 expired=0 rejected=0 errors=0"
+        }),
+        "{log:?}"
+    );
 
     std::fs::write(&mempool_path, &saved_with_all).unwrap();
     let elo = Elo::start(&datadir, &[]);
@@ -742,6 +752,12 @@ fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
     assert_eq!(entry_time(&reloaded_child), child_time);
     let log = elo.stop();
     assert_dialed_nothing(&log);
+    assert!(
+        log.iter().any(|line| {
+            line == "level=info event=mempool_reload loaded=2 expired=0 rejected=1 errors=0"
+        }),
+        "{log:?}"
+    );
 
     std::fs::write(&mempool_path, b"corrupt-mempool-file").unwrap();
     let elo = Elo::start(&datadir, &[]);
@@ -752,7 +768,26 @@ fn mempool_persists_across_restart_skips_confirmed_and_warns_on_corrupt_file() {
     let log = elo.stop();
     assert!(
         log.iter().any(|line| {
-            line == "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt"
+            line == "level=warn event=peer_cache file=mempool.dat action=reset reason=too_short"
+        }),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter().any(|line| line.contains("event=mempool_reload")),
+        "{log:?}"
+    );
+
+    let mut bad_checksum = saved_with_all.clone();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0xff;
+    std::fs::write(&mempool_path, &bad_checksum).unwrap();
+    let elo = Elo::start(&datadir, &[]);
+    let info = elo.result("getmempoolinfo", "[]");
+    assert!(info.contains("\"size\":0,"), "{info}");
+    let log = elo.stop();
+    assert!(
+        log.iter().any(|line| {
+            line == "level=warn event=peer_cache file=mempool.dat action=reset reason=checksum_mismatch"
         }),
         "{log:?}"
     );

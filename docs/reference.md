@@ -476,9 +476,11 @@ level=info event=stop signal=SIGTERM
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
+| `mempool_reload` | `info` | `loaded` `expired` `rejected` `errors`: summary of transactions reloaded from `mempool.dat` at startup |
+| `mempool_save` | `warn` | `saved` `omitted` `bytes`: `mempool.dat` hit its 300 MB limit on shutdown and omitted the lowest fee-rate transactions |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`; `reason` is `corrupt` for `addrman.dat`, `anchors.dat` and `fee_estimates.dat`, and the specific decode failure such as `too_short`, `too_large`, `bad_magic`, `wrong_network`, or `checksum_mismatch` for `mempool.dat`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
 | `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
@@ -1073,8 +1075,11 @@ last restart.
 With `--datadir`, a clean stop (a signal or the `stop` RPC) writes the mempool to
 `<path>/<network>/mempool.dat`, in a checksummed format of elo that Bitcoin Core cannot read. Only the
 owner can read the file, because it shows which transactions came from `sendrawtransaction`. It is at
-most 300 MB, and the transactions with the lowest fee rates are left out above that. A crash or a
-signal before elo is ready does not change the file.
+most 300 MB, and the transactions with the lowest fee rates are left out above that, logging a
+`mempool_save` warning with the `saved`, `omitted`, and `bytes` counts. On startup, elo logs a
+`mempool_reload` summary when `mempool.dat` loads, or a `peer_cache` reset warning with the specific
+decode failure reason when the file cannot be decoded. A crash or a signal before elo is ready does
+not change the file.
 
 On the next start, before it is ready, elo checks each transaction in the file again with the rules
 for a new transaction. It drops those that are confirmed, invalid, below the minimum fee rate or older

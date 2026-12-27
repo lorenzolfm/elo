@@ -1060,6 +1060,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         anchors_dir: Option<&std::path::Path>,
         on_phase: impl Fn(crate::logging::StopPhase),
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
+    ) -> Result<(), ShutdownError> {
+        self.shutdown_with_log_and_mempool_limit(anchors_dir, None, on_phase, on_log)
+            .await
+    }
+
+    async fn shutdown_with_log_and_mempool_limit(
+        &mut self,
+        anchors_dir: Option<&std::path::Path>,
+        mempool_file_bytes_max: Option<usize>,
+        on_phase: impl Fn(crate::logging::StopPhase),
         mut on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
     ) -> Result<(), ShutdownError> {
         let now = self.now_secs(tokio::time::Instant::now());
@@ -1098,7 +1109,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         for addr in connected_addrs {
             self.peer_manager.record_peer_connected(addr, now);
         }
-        let warning = if let Some(handle) = self.in_flight_addrman_save.take() {
+        let mut warning = if let Some(handle) = self.in_flight_addrman_save.take() {
             let result = handle.await.expect("addrman save task panicked");
             self.handle_addrman_saved(result, &mut on_log)
         } else {
@@ -1128,12 +1139,21 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             };
             let mempool_dir = dir.clone();
             let network = self.chain.network();
-            tokio::task::spawn_blocking(move || {
-                crate::mempool_persist::save(&mempool_dir, network, &entries)
+            let report = tokio::task::spawn_blocking(move || match mempool_file_bytes_max {
+                Some(len_max) => {
+                    crate::mempool_persist::save_within(&mempool_dir, network, &entries, len_max)
+                }
+                None => crate::mempool_persist::save(&mempool_dir, network, &entries),
             })
             .await
             .expect("mempool save task panicked")
             .map_err(ShutdownError::Mempool)?;
+            if report.omitted > 0 {
+                let logged = on_log(&crate::logging::Event::MempoolSave(report));
+                if warning.is_ok() {
+                    warning = logged;
+                }
+            }
 
             let fee_snapshot = match self.chain.fee_estimator_snapshot().await {
                 Ok(snapshot) => snapshot,
@@ -8560,6 +8580,124 @@ mod tests {
                     assert!(matches!(shutdown, Err(super::ShutdownError::AddrMan(_))));
                     std::fs::remove_dir(&blocked).unwrap();
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn shutdown_warns_when_mempool_save_truncates() {
+        runtime().block_on(async {
+            let dir = TempDir::new("shutdown-mempool-truncate");
+            let chain = crate::mempool_accept::support::core_chain();
+            let network = chain.snapshot().network();
+            let chain = crate::chain_owner::test_support::TestChain::from_inner(chain);
+            let mut accepted = 0_u64;
+            for (_, hex, expected) in crate::fixtures::mempool_accept::TRANSACTIONS {
+                if expected != "ok" {
+                    continue;
+                }
+                let transaction = crate::fixtures::transaction(hex);
+                let sent = chain
+                    .handle
+                    .send_transaction(transaction, 0, 7)
+                    .await
+                    .unwrap();
+                if matches!(sent, Ok(crate::mempool_accept::Sent::Accepted)) {
+                    accepted += 1;
+                    if accepted == 2 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(accepted, 2);
+
+            let metrics = crate::metrics::Metrics::from_handle(&chain.handle);
+            let rpc_peers = super::RpcPeers::default();
+            let rpc_peers_stale = super::RpcStaleTip::default();
+            let mode = super::PeerMode::Automatic {
+                manual_peers: Vec::new(),
+            };
+            let make_node = || {
+                let addrman =
+                    crate::addrman::AddrMan::new([19; 32], network, LoopbackOctetGroup::distinct());
+                new_test_node(
+                    &chain,
+                    crate::peer_manager::PeerManager::new(
+                        mode.build_policy(Vec::new()).unwrap(),
+                        addrman,
+                    ),
+                    DetRng(19),
+                    &mode,
+                    crate::net::Transport::V1Only,
+                    &metrics,
+                    &rpc_peers,
+                    &rpc_peers_stale,
+                    Some(dir.path().to_path_buf()),
+                )
+            };
+
+            let mut full_events = Vec::new();
+            {
+                let mut node = make_node();
+                node.shutdown_with_log(
+                    None,
+                    |_| {},
+                    |event| {
+                        let mut buf = Vec::new();
+                        event.write(&mut buf).unwrap();
+                        full_events.push(String::from_utf8(buf).unwrap());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert!(full_events.is_empty(), "{full_events:?}");
+            let full_len = std::fs::metadata(dir.path().join("mempool.dat"))
+                .unwrap()
+                .len() as usize;
+
+            let mut truncated_events = Vec::new();
+            {
+                let mut node = make_node();
+                node.shutdown_with_log_and_mempool_limit(
+                    None,
+                    Some(full_len - 1),
+                    |_| {},
+                    |event| {
+                        let mut buf = Vec::new();
+                        event.write(&mut buf).unwrap();
+                        truncated_events.push(String::from_utf8(buf).unwrap());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let truncated_len = std::fs::metadata(dir.path().join("mempool.dat"))
+                .unwrap()
+                .len();
+            assert_eq!(
+                truncated_events,
+                vec![format!(
+                    "level=warn event=mempool_save saved=1 omitted=1 bytes={truncated_len}\n"
+                )]
+            );
+            let (reloaded, outcome) = crate::mempool_persist::load(dir.path(), network).unwrap();
+            assert_eq!(outcome, crate::mempool_persist::LoadOutcome::Loaded);
+            assert_eq!(reloaded.len(), 1);
+
+            {
+                let mut node = make_node();
+                let err = node
+                    .shutdown_with_log_and_mempool_limit(
+                        None,
+                        Some(full_len - 1),
+                        |_| {},
+                        |_| Err(std::io::Error::other("broken pipe")),
+                    )
+                    .await;
+                assert!(matches!(err, Err(super::ShutdownError::Stdout(_))));
             }
         });
     }

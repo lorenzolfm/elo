@@ -698,6 +698,7 @@ pub struct ChainHandle {
     snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
     mempool_load_outcome: crate::mempool_persist::LoadOutcome,
+    mempool_reload_report: crate::mempool_persist::ReloadReport,
     fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
     compaction: tokio::sync::watch::Receiver<CompactionState>,
     announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
@@ -757,6 +758,7 @@ impl ChainOwner {
             snapshot_rx,
             mempool_rx,
             crate::mempool_persist::LoadOutcome::Missing,
+            crate::mempool_persist::ReloadReport::default(),
             crate::fee_persist::LoadOutcome::Missing,
             compaction_rx,
             announcements,
@@ -775,6 +777,7 @@ impl ChainOwner {
         snapshot: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
         mempool: tokio::sync::watch::Receiver<crate::mempool::Stats>,
         mempool_load_outcome: crate::mempool_persist::LoadOutcome,
+        mempool_reload_report: crate::mempool_persist::ReloadReport,
         fee_estimates_load_outcome: crate::fee_persist::LoadOutcome,
         compaction: tokio::sync::watch::Receiver<CompactionState>,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
@@ -787,6 +790,7 @@ impl ChainOwner {
             snapshot,
             mempool,
             mempool_load_outcome,
+            mempool_reload_report,
             fee_estimates_load_outcome,
             compaction,
             announcements,
@@ -881,7 +885,7 @@ impl ChainOwner {
                     on_event,
                 );
                 match opened {
-                    Ok((mut inner, mempool_outcome, fee_estimates_outcome)) => {
+                    Ok((mut inner, mempool_outcome, reload_report, fee_estimates_outcome)) => {
                         if let Err(error) = inner.configure_prune_mode(prune_mode) {
                             let _ = open_tx.send(Err(OpenChainProgressError::Open(
                                 OpenChainError::Open(error),
@@ -892,7 +896,12 @@ impl ChainOwner {
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
                         if open_tx
-                            .send(Ok((snapshot_rx, mempool_outcome, fee_estimates_outcome)))
+                            .send(Ok((
+                                snapshot_rx,
+                                mempool_outcome,
+                                reload_report,
+                                fee_estimates_outcome,
+                            )))
                             .is_err()
                         {
                             return;
@@ -912,12 +921,13 @@ impl ChainOwner {
             .map_err(|error| OpenChainProgressError::Open(OpenChainError::Spawn(error)))?;
 
         let failure = match open_rx.await {
-            Ok(Ok((snapshot, mempool_outcome, fee_estimates_outcome))) => {
+            Ok(Ok((snapshot, mempool_outcome, reload_report, fee_estimates_outcome))) => {
                 return Ok(Self::with_handle(
                     cmd_tx,
                     snapshot,
                     mempool_rx,
                     mempool_outcome,
+                    reload_report,
                     fee_estimates_outcome,
                     compaction_rx,
                     announcements,
@@ -1014,6 +1024,10 @@ impl ChainHandle {
 
     pub fn mempool_load_outcome(&self) -> crate::mempool_persist::LoadOutcome {
         self.mempool_load_outcome
+    }
+
+    pub fn mempool_reload_report(&self) -> crate::mempool_persist::ReloadReport {
+        self.mempool_reload_report
     }
 
     pub fn fee_estimates_load_outcome(&self) -> crate::fee_persist::LoadOutcome {
@@ -2492,6 +2506,7 @@ fn open_chain_and_mempool<E>(
     (
         crate::chain::ChainInner,
         crate::mempool_persist::LoadOutcome,
+        crate::mempool_persist::ReloadReport,
         crate::fee_persist::LoadOutcome,
     ),
     OpenChainProgressError<E>,
@@ -2515,10 +2530,14 @@ fn open_chain_and_mempool<E>(
     }
     let (entries, mempool_outcome) = crate::mempool_persist::load(dir, network)
         .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?;
-    mempool.reload(&mut inner, entries, clock, || {
+    let report = mempool.reload(&mut inner, entries, clock, || {
         on_event(OpenEvent::MempoolEntry)
     })?;
-    Ok((inner, mempool_outcome, fee_outcome))
+    assert!(
+        mempool_outcome == crate::mempool_persist::LoadOutcome::Loaded
+            || report == crate::mempool_persist::ReloadReport::default()
+    );
+    Ok((inner, mempool_outcome, report, fee_outcome))
 }
 
 struct Unpark(std::thread::Thread);
@@ -3886,6 +3905,15 @@ mod tests {
             assert_eq!(
                 handle.mempool_load_outcome(),
                 crate::mempool_persist::LoadOutcome::Loaded
+            );
+            assert_eq!(
+                handle.mempool_reload_report(),
+                crate::mempool_persist::ReloadReport {
+                    loaded: 0,
+                    expired: 0,
+                    rejected: 1,
+                    errors: 0,
+                }
             );
             owner.shutdown().await.unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), file);
