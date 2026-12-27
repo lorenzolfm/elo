@@ -147,6 +147,14 @@ pub(crate) enum MempoolCommand {
         short_ids: Vec<crate::protocol::ShortTxId>,
         reply: Reply<crate::compact_block::MempoolMatchOutcome>,
     },
+    Prioritise {
+        txid: Hash,
+        fee_delta: i64,
+        reply: Reply<Result<(), crate::mempool::PrioritiseError>>,
+    },
+    Prioritised {
+        reply: Reply<Vec<crate::mempool::PrioritisedTransaction>>,
+    },
 }
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
@@ -201,6 +209,14 @@ impl MempoolDesk {
     ) -> Option<crate::mempool_follow::Wipe> {
         self.follower
             .reset_to_chain(chain, &mut self.mempool, clock)
+    }
+
+    pub(crate) fn block_template(
+        &mut self,
+        height: usize,
+        prev_median_time_past: u64,
+    ) -> Result<crate::mempool::TemplateSelection, crate::mempool::Error> {
+        self.mempool.block_template(height, prev_median_time_past)
     }
 
     fn announce_entry(&self, entry: &crate::mempool::Entry) {
@@ -434,6 +450,16 @@ impl MempoolDesk {
                 reply,
             } => {
                 let _ = reply.send(self.match_compact_short_ids(keys, &short_ids));
+            }
+            MempoolCommand::Prioritise {
+                txid,
+                fee_delta,
+                reply,
+            } => {
+                let _ = reply.send(self.mempool.prioritise_transaction(txid, fee_delta));
+            }
+            MempoolCommand::Prioritised { reply } => {
+                let _ = reply.send(self.mempool.prioritised_transactions());
             }
         }
         assert!(!self.mempool.has_pending_sequence_events());

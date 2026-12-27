@@ -2615,6 +2615,7 @@ elo_zmq_failures_total{kind=\"timeout\"} 0
             accepts: 8,
             rejects,
             errors: crate::mempool::Errors { sync: 2, accept: 4 },
+            updates: 0,
         });
         metrics.record_tx_relay_lagged_announcements(17);
         let now = std::time::Instant::now();

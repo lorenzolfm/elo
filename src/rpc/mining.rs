@@ -1,0 +1,1427 @@
+use crate::json::hex_lower;
+
+const RPC_CLIENT_NOT_CONNECTED: i64 = -9;
+const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
+
+const NETWORK_HASH_PS_NBLOCKS_DEFAULT: i64 = 120;
+const NETWORK_HASH_PS_HEIGHT_DEFAULT: i64 = -1;
+
+const TEMPLATE_RULES_MAX: usize = 64;
+const TEMPLATE_CAPABILITIES_MAX: usize = 64;
+const LONGPOLLID_LENGTH_MAX: usize = 64 + 20;
+
+const TAPROOT_HEIGHT_MAINNET: usize = 709_632;
+
+const _: () = assert!(TEMPLATE_RULES_MAX >= 1);
+const _: () = assert!(TEMPLATE_CAPABILITIES_MAX >= 1);
+const _: () = assert!(LONGPOLLID_LENGTH_MAX == 84);
+const _: () =
+    assert!(TAPROOT_HEIGHT_MAINNET > crate::chainparams::Network::Mainnet.segwit_height());
+
+const GET_BLOCK_TEMPLATE_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "template_request",
+    aliases: &[],
+    arg_type: "json object",
+    requirement: super::Requirement::Optional { default: "{}" },
+    description: "Format of the template: {\"mode\": \"template\"|\"proposal\", \"capabilities\": [...], \"rules\": [\"segwit\", ...], \"longpollid\": \"str\", \"data\": \"hex\"}",
+}];
+
+const GET_NETWORK_HASH_PS_ARGS: [super::HelpArg; 2] = [
+    super::HelpArg {
+        name: "nblocks",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional { default: "120" },
+        description: "The number of blocks, or -1 for blocks since last difficulty change",
+    },
+    super::HelpArg {
+        name: "height",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional { default: "-1" },
+        description: "To estimate at the time of the given height",
+    },
+];
+
+const PRIORITISE_TRANSACTION_ARGS: [super::HelpArg; 3] = [
+    super::HelpArg {
+        name: "txid",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "The transaction id as 64 hexadecimal digits",
+    },
+    super::HelpArg {
+        name: "dummy",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Optional { default: "null" },
+        description: "API-compatibility for previous API. Must be zero or null",
+    },
+    super::HelpArg {
+        name: "fee_delta",
+        aliases: &[],
+        arg_type: "numeric",
+        requirement: super::Requirement::Required,
+        description: "The fee value (in satoshis) to add (or subtract, if negative)",
+    },
+];
+
+pub(super) const GET_BLOCK_TEMPLATE_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "getblocktemplate",
+    synopsis: "getblocktemplate ( \"template_request\" )",
+    description: "Returns data needed to construct a block to work on, or validates a block proposal when mode is \"proposal\".",
+    args: &GET_BLOCK_TEMPLATE_ARGS,
+    result: "\
+{
+  \"capabilities\": [ \"str\", ... ], (json array) Supported client capabilities
+  \"version\": n,                     (numeric) The preferred block version
+  \"rules\": [ \"str\", ... ],        (json array) Specific block rules that are to be enforced
+  \"vbavailable\": { ... },           (json object) Set of pending, supported versionbit softfork deployments
+  \"vbrequired\": n,                  (numeric) Bit mask of versionbits the server requires set in submissions
+  \"previousblockhash\": \"hex\",     (string) The hash of current highest block
+  \"transactions\": [                 (json array) Contents of non-coinbase transactions that should be included in the next block
+    {
+      \"data\": \"hex\",              (string) Transaction data encoded in hexadecimal
+      \"txid\": \"hex\",              (string) Transaction id encoded in little-endian hexadecimal
+      \"hash\": \"hex\",              (string) Hash encoded in little-endian hexadecimal (including witness data)
+      \"depends\": [ n, ... ],        (json array) Array of 1-based indexes of transactions in this array that this transaction depends on
+      \"fee\": n,                     (numeric) Difference in value between transaction inputs and outputs (in satoshis)
+      \"sigops\": n,                  (numeric) Total sigops cost of this transaction
+      \"weight\": n                   (numeric) Weight of this transaction
+    },
+    ...
+  ],
+  \"coinbaseaux\": { ... },           (json object) Data that should be included in the coinbase's scriptSig content
+  \"coinbasevalue\": n,               (numeric) Maximum allowable input to coinbase transaction, including the generation award and transaction fees (in satoshis)
+  \"longpollid\": \"str\",            (string) An id to include with a request to longpoll on an update to this template
+  \"target\": \"hex\",                (string) The hash target
+  \"mintime\": n,                     (numeric) The minimum timestamp appropriate for the next block time, expressed in UNIX epoch time
+  \"mutable\": [ \"str\", ... ],      (json array) List of ways the block template may be changed
+  \"noncerange\": \"hex\",            (string) A range of valid nonces
+  \"sigoplimit\": n,                  (numeric) Limit of sigops in blocks
+  \"sizelimit\": n,                   (numeric) Limit of block size
+  \"weightlimit\": n,                 (numeric) Limit of block weight
+  \"curtime\": n,                     (numeric) Current timestamp in UNIX epoch time
+  \"bits\": \"hex\",                  (string) Compressed target of next block
+  \"height\": n,                      (numeric) The height of the next block
+  \"default_witness_commitment\": \"hex\" (string, optional) A valid witness commitment for the unmodified block template
+}
+
+Or null / \"str\" when mode is \"proposal\".",
+};
+
+pub(super) const GET_MINING_INFO_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "getmininginfo",
+    synopsis: "getmininginfo",
+    description: "Returns a json object containing mining-related information.",
+    args: &[],
+    result: "\
+{
+  \"blocks\": n,                      (numeric) The current block
+  \"currentblockweight\": n,          (numeric, optional) The block weight (including reserved weight for block header, txs count and coinbase tx) of the last assembled block
+  \"currentblocktx\": n,              (numeric, optional) The number of block transactions (excluding coinbase) of the last assembled block
+  \"bits\": \"hex\",                  (string) The current nBits, compact representation of the block difficulty target
+  \"difficulty\": n,                  (numeric) The current difficulty
+  \"target\": \"hex\",                (string) The current target
+  \"networkhashps\": n,               (numeric) The network hashes per second
+  \"pooledtx\": n,                    (numeric) The size of the mempool
+  \"chain\": \"str\",                 (string) Current network name (main, testnet4, signet, regtest)
+  \"signet_challenge\": \"hex\",      (string, optional) The block challenge (aka. block script), in hexadecimal (only present if the current network is a signet)
+  \"next\": {                         (json object) The next block
+    \"height\": n,                    (numeric) The next height
+    \"bits\": \"hex\",                (string) The next target nBits
+    \"difficulty\": n,                (numeric) The next difficulty
+    \"target\": \"hex\"               (string) The next target
+  },
+  \"warnings\": [ \"str\", ... ]      (json array) Any network and blockchain warnings
+}",
+};
+
+pub(super) const GET_NETWORK_HASH_PS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "getnetworkhashps",
+    synopsis: "getnetworkhashps ( nblocks height )",
+    description: "Returns the estimated network hashes per second based on the last n blocks.",
+    args: &GET_NETWORK_HASH_PS_ARGS,
+    result: "n    (numeric) Hashes per second estimated",
+};
+
+pub(super) const GET_PRIORITISED_TRANSACTIONS_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "getprioritisedtransactions",
+    synopsis: "getprioritisedtransactions",
+    description: "Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool.",
+    args: &[],
+    result: "\
+{
+  \"<txid>\": {                       (json object) Prioritised transaction id
+    \"fee_delta\": n,                 (numeric) Transaction fee delta in satoshis
+    \"in_mempool\": bool,             (boolean) Whether this transaction is currently in mempool
+    \"modified_fee\": n               (numeric, optional) Modified fee in satoshis. Only returned if in_mempool=true
+  },
+  ...
+}",
+};
+
+pub(super) const PRIORITISE_TRANSACTION_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Mining,
+    name: "prioritisetransaction",
+    synopsis: "prioritisetransaction \"txid\" ( dummy ) fee_delta",
+    description: "Accepts the transaction into mined blocks at a higher (or lower) priority.",
+    args: &PRIORITISE_TRANSACTION_ARGS,
+    result: "true    (boolean) Returns true",
+};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LastTemplateStats {
+    pub(super) tx_count: usize,
+    pub(super) weight: usize,
+}
+
+enum TemplateRequest {
+    Template {
+        has_segwit_rule: bool,
+        longpoll: Option<LongPollTarget>,
+    },
+    Proposal {
+        data: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LongPollTarget {
+    prev_hash: bitcoin_hashes::sha256d::Hash,
+    mempool_updates: u64,
+}
+
+impl super::Server {
+    pub(super) async fn answer_block_template(
+        &self,
+        params: super::Params,
+        reply: super::ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        let request = match parse_template_request(params) {
+            Ok(request) => request,
+            Err(error) => {
+                return super::reply_singleton(reply, async |_| Err(error.into()))
+                    .await
+                    .into();
+            }
+        };
+        match request {
+            TemplateRequest::Proposal { data } => {
+                return super::reply_singleton(reply, async |target| {
+                    let value = self.check_proposal(data).await?;
+                    super::encode_reply(&value, target)
+                })
+                .await
+                .into();
+            }
+            TemplateRequest::Template {
+                has_segwit_rule,
+                longpoll,
+            } => {
+                if let Err(error) = self.check_template_readiness(has_segwit_rule) {
+                    return super::reply_singleton(reply, async |_| Err(error.into()))
+                        .await
+                        .into();
+                }
+                if let Some(target_poll) = longpoll {
+                    let current_hash = self.chain.snapshot().best_block_hash();
+                    let current_updates = self.chain.watch_mempool().borrow().updates;
+                    if current_hash == target_poll.prev_hash
+                        && current_updates == target_poll.mempool_updates
+                        && !self.is_stopping()
+                    {
+                        let permit = match self.wait_permit() {
+                            Ok(permit) => permit,
+                            Err(error) => {
+                                return super::reply_singleton(reply, async |_| Err(error.into()))
+                                    .await
+                                    .into();
+                            }
+                        };
+                        return crate::http::Answer::Wait(crate::http::Wait {
+                            permit,
+                            reply: Box::pin(super::reply_singleton(reply, async move |target| {
+                                self.wait_for_template_change(target_poll).await?;
+                                self.check_template_readiness(has_segwit_rule)?;
+                                let value = self.build_block_template().await?;
+                                super::encode_reply(&value, target)
+                            })),
+                        });
+                    }
+                }
+                super::reply_singleton(reply, async |target| {
+                    let value = self.build_block_template().await?;
+                    super::encode_reply(&value, target)
+                })
+                .await
+                .into()
+            }
+        }
+    }
+
+    pub(super) async fn get_block_template_in_batch(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        match parse_template_request(params)? {
+            TemplateRequest::Proposal { data } => self.check_proposal(data).await,
+            TemplateRequest::Template {
+                has_segwit_rule,
+                longpoll,
+            } => {
+                if longpoll.is_some() {
+                    return Err(super::RpcError::new(
+                        super::RPC_INVALID_REQUEST,
+                        "getblocktemplate with longpollid is not available in a batch",
+                    ));
+                }
+                self.check_template_readiness(has_segwit_rule)?;
+                self.build_block_template().await
+            }
+        }
+    }
+
+    fn check_template_readiness(&self, has_segwit_rule: bool) -> Result<(), super::RpcError> {
+        let network = self.chain.network();
+        let clock = crate::net::clock();
+        if network != crate::chainparams::Network::Regtest {
+            if (self.peers)().is_empty() {
+                return Err(super::RpcError::new(
+                    RPC_CLIENT_NOT_CONNECTED,
+                    "elo is not connected!",
+                ));
+            }
+            if self.chain.snapshot().is_initial_download(clock) {
+                return Err(super::RpcError::new(
+                    RPC_CLIENT_IN_INITIAL_DOWNLOAD,
+                    "elo is in initial sync and waiting for blocks...",
+                ));
+            }
+        }
+        let next_height = self.chain.snapshot().block_count().saturating_add(1);
+        if next_height >= network.segwit_height() && !has_segwit_rule {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "getblocktemplate must be called with the segwit rule set (call with {\"rules\": [\"segwit\"]})",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn wait_for_template_change(
+        &self,
+        target: LongPollTarget,
+    ) -> Result<(), super::RpcError> {
+        let mut stop = self.stop.subscribe();
+        let stopped = async {
+            let _ = stop.wait_for(|stopping| *stopping).await;
+        };
+        let changed = async {
+            let mut snapshots = self.chain.watch_receiver();
+            let mut mempool = self.chain.watch_mempool();
+            loop {
+                if snapshots.borrow_and_update().best_block_hash() != target.prev_hash {
+                    return Ok(());
+                }
+                if mempool.borrow_and_update().updates != target.mempool_updates {
+                    return Ok(());
+                }
+                match crate::http::unless(snapshots.changed(), mempool.changed()).await {
+                    Ok(Ok(())) | Err(Ok(())) => {}
+                    Ok(Err(_)) | Err(Err(_)) => {
+                        return Err(super::RpcError::new(
+                            super::RPC_MISC_ERROR,
+                            "Server is shutting down",
+                        ));
+                    }
+                }
+            }
+        };
+        match crate::http::unless(changed, stopped).await {
+            Ok(result) => result,
+            Err(()) => Err(super::RpcError::new(
+                super::RPC_MISC_ERROR,
+                "Server is shutting down",
+            )),
+        }
+    }
+
+    async fn check_proposal(&self, data: String) -> Result<crate::json::Value, super::RpcError> {
+        let block = super::run_blocking(move || {
+            super::hex_bytes(&data)
+                .and_then(|raw| crate::block::Block::decode_exact(&raw))
+                .ok_or_else(|| {
+                    super::RpcError::new(super::RPC_DESERIALIZATION_ERROR, "Block decode failed")
+                })
+        })
+        .await??;
+        let segwit_height = self.chain.network().segwit_height();
+        let next_height = self.chain.snapshot().block_count().saturating_add(1);
+        let has_segwit = next_height >= segwit_height;
+        let raw = super::run_blocking(move || {
+            let mut block = block;
+            if has_segwit {
+                crate::mining::fill_witness_reserved_value(&mut block);
+            }
+            crate::mining::encode_block(&block)
+        })
+        .await?;
+        let clock = crate::net::clock();
+        match self
+            .chain
+            .check_block_proposal(raw, clock)
+            .await
+            .map_err(super::chain_unavailable)?
+        {
+            Ok(()) => Ok(crate::json::Value::Null),
+            Err(crate::submission::SubmitError::Reject(reject)) => {
+                Ok(crate::json::Value::String(reject.to_string()))
+            }
+            Err(crate::submission::SubmitError::Storage(_)) => Err(super::RpcError::new(
+                super::RPC_INTERNAL_ERROR,
+                "Block proposal check failed due to storage error",
+            )),
+        }
+    }
+
+    async fn build_block_template(&self) -> Result<crate::json::Value, super::RpcError> {
+        let clock = crate::net::clock();
+        let (base, selection) = self
+            .chain
+            .block_template(clock)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|_| {
+                super::RpcError::new(
+                    super::RPC_INTERNAL_ERROR,
+                    "Failed to assemble block template",
+                )
+            })?;
+
+        let tx_count = selection.transactions.len();
+        let assembled_weight = selection.total_weight.saturating_add(4_000);
+        if let Ok(mut guard) = self.last_template.lock() {
+            *guard = Some(LastTemplateStats {
+                tx_count,
+                weight: assembled_weight,
+            });
+        }
+
+        let network = base.network;
+        let height = base.height.get();
+        let subsidy = crate::utxo::block_subsidy(network, base.height);
+        let coinbase_value = subsidy
+            .checked_add(selection.total_fees)
+            .expect("the subsidy plus the fees of a valid block is money");
+        let target = crate::pow::target_bytes(base.bits, network)
+            .expect("mining base bits produce a valid target");
+
+        let mut rules = Vec::new();
+        if height >= network.csv_height().get() {
+            rules.push(crate::json::Value::String(String::from("csv")));
+        }
+        let segwit_active = height >= network.segwit_height();
+        if segwit_active {
+            rules.push(crate::json::Value::String(String::from("!segwit")));
+        }
+        if network != crate::chainparams::Network::Mainnet || height >= TAPROOT_HEIGHT_MAINNET {
+            rules.push(crate::json::Value::String(String::from("taproot")));
+        }
+
+        let default_witness_commitment = segwit_active.then(|| {
+            let script = crate::block::witness_commitment_script(
+                selection.transactions.iter().map(|tx| tx.wtxid),
+                crate::mining::WITNESS_RESERVED_VALUE,
+            );
+            hex_lower(&script)
+        });
+
+        let transactions: Vec<crate::json::Value> = selection
+            .transactions
+            .iter()
+            .map(|tx| {
+                let depends = tx
+                    .depends
+                    .iter()
+                    .map(|&index| crate::json::Value::unsigned(super::usize_to_u64(index)))
+                    .collect();
+                super::object([
+                    ("data", crate::json::Value::String(hex_lower(&tx.raw))),
+                    (
+                        "txid",
+                        crate::json::Value::String(crate::chain::hash_display(tx.txid).to_string()),
+                    ),
+                    (
+                        "hash",
+                        crate::json::Value::String(
+                            crate::chain::hash_display(tx.wtxid).to_string(),
+                        ),
+                    ),
+                    ("depends", crate::json::Value::Array(depends)),
+                    ("fee", crate::json::Value::integer(tx.fee_sats)),
+                    (
+                        "sigops",
+                        crate::json::Value::unsigned(super::usize_to_u64(tx.sigops_cost)),
+                    ),
+                    (
+                        "weight",
+                        crate::json::Value::unsigned(super::usize_to_u64(tx.weight)),
+                    ),
+                ])
+            })
+            .collect();
+
+        let prev_hash_hex = crate::chain::hash_display(base.prev_hash).to_string();
+        let longpollid = format!("{prev_hash_hex}{}", selection.updates);
+
+        let mut fields = vec![
+            (
+                String::from("capabilities"),
+                crate::json::Value::Array(vec![crate::json::Value::String(String::from(
+                    "proposal",
+                ))]),
+            ),
+            (
+                String::from("version"),
+                crate::json::Value::integer(i64::from(crate::mining::BLOCK_VERSION)),
+            ),
+            (String::from("rules"), crate::json::Value::Array(rules)),
+            (
+                String::from("vbavailable"),
+                crate::json::Value::Object(Vec::new()),
+            ),
+            (String::from("vbrequired"), crate::json::Value::unsigned(0)),
+            (
+                String::from("previousblockhash"),
+                crate::json::Value::String(prev_hash_hex),
+            ),
+            (
+                String::from("transactions"),
+                crate::json::Value::Array(transactions),
+            ),
+            (
+                String::from("coinbaseaux"),
+                crate::json::Value::Object(Vec::new()),
+            ),
+            (
+                String::from("coinbasevalue"),
+                crate::json::Value::integer(coinbase_value.satoshis()),
+            ),
+            (
+                String::from("longpollid"),
+                crate::json::Value::String(longpollid),
+            ),
+            (
+                String::from("target"),
+                crate::json::Value::String(hex_lower(&target)),
+            ),
+            (
+                String::from("mintime"),
+                crate::json::Value::unsigned(u64::from(base.time_min)),
+            ),
+            (
+                String::from("mutable"),
+                crate::json::Value::Array(vec![
+                    crate::json::Value::String(String::from("time")),
+                    crate::json::Value::String(String::from("transactions")),
+                    crate::json::Value::String(String::from("prevblock")),
+                ]),
+            ),
+            (
+                String::from("noncerange"),
+                crate::json::Value::String(String::from("00000000ffffffff")),
+            ),
+            (
+                String::from("sigoplimit"),
+                crate::json::Value::unsigned(super::usize_to_u64(crate::block::SIGOPS_COST_MAX)),
+            ),
+            (
+                String::from("sizelimit"),
+                crate::json::Value::unsigned(super::usize_to_u64(
+                    crate::transaction::BLOCK_WEIGHT_MAX,
+                )),
+            ),
+            (
+                String::from("weightlimit"),
+                crate::json::Value::unsigned(super::usize_to_u64(
+                    crate::transaction::BLOCK_WEIGHT_MAX,
+                )),
+            ),
+            (
+                String::from("curtime"),
+                crate::json::Value::unsigned(u64::from(base.time)),
+            ),
+            (
+                String::from("bits"),
+                crate::json::Value::String(format!("{:08x}", base.bits)),
+            ),
+            (
+                String::from("height"),
+                crate::json::Value::unsigned(super::usize_to_u64(height)),
+            ),
+        ];
+        if let Some(commitment) = default_witness_commitment {
+            fields.push((
+                String::from("default_witness_commitment"),
+                crate::json::Value::String(commitment),
+            ));
+        }
+        Ok(crate::json::Value::Object(fields))
+    }
+
+    pub(super) async fn get_mining_info(&self) -> Result<crate::json::Value, super::RpcError> {
+        let clock = crate::net::clock();
+        let info = self.chain.snapshot().blockchain_info(clock);
+        let next = self.mining_base_at(clock).await?;
+        let networkhashps = self
+            .chain
+            .network_hash_ps(
+                NETWORK_HASH_PS_NBLOCKS_DEFAULT,
+                NETWORK_HASH_PS_HEIGHT_DEFAULT,
+            )
+            .await
+            .map_err(super::chain_unavailable)?;
+        let pooledtx = self.chain.watch_mempool().borrow().transactions;
+        let peers = (self.peers)();
+        let warnings = self.warnings(&peers);
+        let next_target = crate::pow::target_bytes(next.bits, next.network)
+            .expect("mining base bits produce a valid target");
+
+        let mut fields = vec![(
+            String::from("blocks"),
+            crate::json::Value::unsigned(super::usize_to_u64(info.blocks)),
+        )];
+        if let Ok(guard) = self.last_template.lock()
+            && let Some(stats) = *guard
+        {
+            fields.push((
+                String::from("currentblockweight"),
+                crate::json::Value::unsigned(super::usize_to_u64(stats.weight)),
+            ));
+            fields.push((
+                String::from("currentblocktx"),
+                crate::json::Value::unsigned(super::usize_to_u64(stats.tx_count)),
+            ));
+        }
+        fields.extend([
+            (
+                String::from("bits"),
+                crate::json::Value::String(format!("{:08x}", info.bits)),
+            ),
+            (
+                String::from("difficulty"),
+                crate::json::Value::float(crate::pow::difficulty(info.bits)),
+            ),
+            (
+                String::from("target"),
+                crate::json::Value::String(hex_lower(&info.target)),
+            ),
+            (
+                String::from("networkhashps"),
+                crate::json::Value::float(networkhashps),
+            ),
+            (
+                String::from("pooledtx"),
+                crate::json::Value::unsigned(super::usize_to_u64(pooledtx)),
+            ),
+            (
+                String::from("chain"),
+                crate::json::Value::String(String::from(info.network.rpc_chain_name())),
+            ),
+        ]);
+        if let Some(challenge) = info.network.signet_challenge() {
+            fields.push((
+                String::from("signet_challenge"),
+                crate::json::Value::String(hex_lower(challenge.as_slice())),
+            ));
+        }
+        fields.push((
+            String::from("next"),
+            super::object([
+                (
+                    "height",
+                    crate::json::Value::unsigned(super::usize_to_u64(next.height.get())),
+                ),
+                (
+                    "bits",
+                    crate::json::Value::String(format!("{:08x}", next.bits)),
+                ),
+                (
+                    "difficulty",
+                    crate::json::Value::float(crate::pow::difficulty(next.bits)),
+                ),
+                (
+                    "target",
+                    crate::json::Value::String(hex_lower(&next_target)),
+                ),
+            ]),
+        ));
+        fields.push((
+            String::from("warnings"),
+            crate::json::Value::Array(warnings),
+        ));
+        Ok(crate::json::Value::Object(fields))
+    }
+
+    pub(super) async fn get_network_hash_ps(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [nblocks_value, height_value] = super::take_params(params, &GET_NETWORK_HASH_PS_ARGS)?;
+        let nblocks = match nblocks_value.filter(|value| !value.is_null()) {
+            None => NETWORK_HASH_PS_NBLOCKS_DEFAULT,
+            Some(value) => i64::from(super::int_param(&value)?),
+        };
+        let height = match height_value.filter(|value| !value.is_null()) {
+            None => NETWORK_HASH_PS_HEIGHT_DEFAULT,
+            Some(value) => i64::from(super::int_param(&value)?),
+        };
+        let hashps = self
+            .chain
+            .network_hash_ps(nblocks, height)
+            .await
+            .map_err(super::chain_unavailable)?;
+        Ok(crate::json::Value::float(hashps))
+    }
+
+    pub(super) async fn prioritise_transaction(
+        &self,
+        params: super::Params,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let [txid_value, dummy_value, fee_delta_value] =
+            super::take_params(params, &PRIORITISE_TRANSACTION_ARGS)?;
+        let txid = super::require_hash_param(txid_value.as_ref(), "txid")?;
+        if let Some(dummy) = dummy_value.filter(|value| !value.is_null()) {
+            match dummy {
+                crate::json::Value::Number(ref text) => {
+                    let parsed: f64 = text.as_str().parse().map_err(|_| {
+                        super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not a number as expected",
+                        )
+                    })?;
+                    if parsed != 0.0 {
+                        return Err(super::RpcError::new(
+                            super::RPC_INVALID_PARAMETER,
+                            "Priority is no longer supported, dummy argument to prioritisetransaction must be 0.",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(super::RpcError::new(
+                        super::RPC_TYPE_ERROR,
+                        "JSON value is not a number as expected",
+                    ));
+                }
+            }
+        }
+        let fee_delta = fee_delta_value
+            .ok_or_else(|| {
+                super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: fee_delta")
+            })?
+            .as_i64()
+            .ok_or_else(|| {
+                super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not an integer as expected",
+                )
+            })?;
+        self.chain
+            .prioritise_transaction(txid, fee_delta)
+            .await
+            .map_err(super::chain_unavailable)?
+            .map_err(|error| match error {
+                crate::mempool::PrioritiseError::FeeOutOfRange => {
+                    super::RpcError::new(super::RPC_INVALID_PARAMETER, "Fee delta out of range")
+                }
+                crate::mempool::PrioritiseError::TooManyDeltas => super::RpcError::new(
+                    super::RPC_MISC_ERROR,
+                    format!(
+                        "Too many prioritised transactions, at most {} allowed",
+                        crate::mempool::FEE_DELTAS_MAX
+                    ),
+                ),
+                crate::mempool::PrioritiseError::Graph(_) => super::RpcError::new(
+                    super::RPC_INTERNAL_ERROR,
+                    "Failed to update mempool fee delta",
+                ),
+            })?;
+        Ok(crate::json::Value::Bool(true))
+    }
+
+    pub(super) async fn get_prioritised_transactions(
+        &self,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let entries = self
+            .chain
+            .prioritised_transactions()
+            .await
+            .map_err(super::chain_unavailable)?;
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let mut fields = vec![
+                (
+                    String::from("fee_delta"),
+                    crate::json::Value::integer(entry.fee_delta),
+                ),
+                (
+                    String::from("in_mempool"),
+                    crate::json::Value::Bool(entry.modified_fee.is_some()),
+                ),
+            ];
+            if let Some(modified_fee) = entry.modified_fee {
+                fields.push((
+                    String::from("modified_fee"),
+                    crate::json::Value::integer(modified_fee),
+                ));
+            }
+            items.push((
+                crate::chain::hash_display(entry.txid).to_string(),
+                crate::json::Value::Object(fields),
+            ));
+        }
+        Ok(crate::json::Value::Object(items))
+    }
+}
+
+fn parse_template_request(params: super::Params) -> Result<TemplateRequest, super::RpcError> {
+    let [request_value] = super::take_params(params, &GET_BLOCK_TEMPLATE_ARGS)?;
+    let entries: &[(String, crate::json::Value)] =
+        match request_value.as_ref().filter(|value| !value.is_null()) {
+            None => &[],
+            Some(crate::json::Value::Object(entries)) => entries.as_slice(),
+            Some(_) => {
+                return Err(super::RpcError::new(
+                    super::RPC_TYPE_ERROR,
+                    "JSON value is not an object as expected",
+                ));
+            }
+        };
+
+    let mut mode = String::from("template");
+    let mut has_segwit_rule = false;
+    let mut longpoll = None;
+    let mut data = None;
+
+    for (key, value) in entries {
+        match key.as_str() {
+            "mode" => {
+                if !value.is_null() {
+                    mode = super::parse_str_param(value)?.to_owned();
+                }
+            }
+            "capabilities" => {
+                if !value.is_null() {
+                    let crate::json::Value::Array(items) = value else {
+                        return Err(super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not an array as expected",
+                        ));
+                    };
+                    if items.len() > TEMPLATE_CAPABILITIES_MAX {
+                        return Err(super::RpcError::new(
+                            super::RPC_INVALID_PARAMETER,
+                            "Too many capabilities",
+                        ));
+                    }
+                    for item in items {
+                        let _ = super::parse_str_param(item)?;
+                    }
+                }
+            }
+            "rules" => {
+                if !value.is_null() {
+                    let crate::json::Value::Array(items) = value else {
+                        return Err(super::RpcError::new(
+                            super::RPC_TYPE_ERROR,
+                            "JSON value is not an array as expected",
+                        ));
+                    };
+                    if items.len() > TEMPLATE_RULES_MAX {
+                        return Err(super::RpcError::new(
+                            super::RPC_INVALID_PARAMETER,
+                            "Too many rules",
+                        ));
+                    }
+                    for item in items {
+                        if super::parse_str_param(item)? == "segwit" {
+                            has_segwit_rule = true;
+                        }
+                    }
+                }
+            }
+            "longpollid" => {
+                if !value.is_null() {
+                    let text = super::parse_str_param(value)?;
+                    longpoll = Some(parse_longpollid(text)?);
+                }
+            }
+            "data" if !value.is_null() => {
+                data = Some(super::parse_str_param(value)?.to_owned());
+            }
+            "data" => {}
+            _ => {}
+        }
+    }
+
+    match mode.as_str() {
+        "template" => Ok(TemplateRequest::Template {
+            has_segwit_rule,
+            longpoll,
+        }),
+        "proposal" => {
+            let data = data.ok_or_else(|| {
+                super::RpcError::new(super::RPC_INVALID_PARAMETER, "Missing data")
+            })?;
+            Ok(TemplateRequest::Proposal { data })
+        }
+        _ => Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid mode",
+        )),
+    }
+}
+
+fn parse_longpollid(text: &str) -> Result<LongPollTarget, super::RpcError> {
+    if text.len() < 65 || text.len() > LONGPOLLID_LENGTH_MAX {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid longpollid",
+        ));
+    }
+    let (hash_hex, seq_str) = text.split_at(64);
+    let prev_hash = super::parse_hash_argument("longpollid", hash_hex)?;
+    let mempool_updates = seq_str
+        .parse::<u64>()
+        .map_err(|_| super::RpcError::new(super::RPC_INVALID_PARAMETER, "Invalid longpollid"))?;
+    Ok(LongPollTarget {
+        prev_hash,
+        mempool_updates,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{
+        basic_auth, field, has_field, ok_json, post, start_server, temp_cookie,
+    };
+    use crate::serialize::Decode;
+
+    fn rpc_call(server: &super::super::Server, method: &str, params: &str) -> crate::json::Value {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        ok_json(post(server, Some(&basic_auth(server)), &body))
+    }
+
+    fn rpc_result(server: &super::super::Server, method: &str, params: &str) -> crate::json::Value {
+        let reply = rpc_call(server, method, params);
+        assert!(!has_field(&reply, "error"), "{method}: {reply:?}");
+        field(&reply, "result").clone()
+    }
+
+    fn rpc_error(server: &super::super::Server, method: &str, params: &str) -> (i64, String) {
+        let reply = rpc_call(server, method, params);
+        let error = field(&reply, "error");
+        (
+            field(error, "code").as_i64().unwrap(),
+            field(error, "message").as_str().unwrap().to_owned(),
+        )
+    }
+
+    fn build_block_from_template(
+        template: &crate::json::Value,
+        mine_pow: bool,
+    ) -> crate::block::Block {
+        let version = i32::try_from(field(template, "version").as_i64().unwrap()).unwrap();
+        let prev_hex = field(template, "previousblockhash").as_str().unwrap();
+        let prev = super::super::parse_hash_argument("prev", prev_hex).unwrap();
+        let height = std::num::NonZeroUsize::new(
+            usize::try_from(field(template, "height").as_i64().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let curtime = u32::try_from(field(template, "curtime").as_i64().unwrap()).unwrap();
+        let bits = u32::from_str_radix(field(template, "bits").as_str().unwrap(), 16).unwrap();
+        let coinbase_value = field(template, "coinbasevalue").as_i64().unwrap();
+        let commitment_hex = field(template, "default_witness_commitment")
+            .as_str()
+            .unwrap();
+        let commitment = super::super::hex_bytes(commitment_hex).unwrap();
+
+        let crate::json::Value::Array(tx_items) = field(template, "transactions") else {
+            panic!("transactions is not an array");
+        };
+        let mut rest = Vec::with_capacity(tx_items.len());
+        for item in tx_items {
+            let raw = super::super::hex_bytes(field(item, "data").as_str().unwrap()).unwrap();
+            let tx = crate::transaction::Transaction::decode(&mut raw.as_slice()).unwrap();
+            rest.push(tx);
+        }
+
+        let mut script_sig = crate::block::encode_bip34_height(height)
+            .as_slice()
+            .to_vec();
+        script_sig.push(crate::script::OP_0);
+        let coinbase = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint::NULL,
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::from_reserved_value(
+                    crate::mining::WITNESS_RESERVED_VALUE,
+                ),
+            }],
+            vec![
+                crate::transaction::TxOut {
+                    value: coinbase_value,
+                    script_pubkey: vec![crate::script::OP_1],
+                },
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: commitment,
+                },
+            ],
+            0,
+        )
+        .unwrap();
+
+        let txids = std::iter::once(&coinbase)
+            .chain(&rest)
+            .map(|tx| tx.txid().to_byte_array())
+            .collect();
+        let header = crate::block::BlockHeader {
+            version,
+            prev,
+            merkle_root: crate::merkle::root(txids).hash,
+            time: curtime,
+            bits,
+            nonce: 0,
+        };
+        let header = if mine_pow {
+            let mut mined = header;
+            let mut found = None;
+            for nonce in 0..=u32::MAX {
+                mined.nonce = nonce;
+                if crate::pow::proven(&mined, crate::chainparams::Network::Regtest).is_some() {
+                    found = Some(mined);
+                    break;
+                }
+            }
+            found.expect("regtest nonce found")
+        } else {
+            let mut bad = header;
+            for nonce in 0..=u32::MAX {
+                bad.nonce = nonce;
+                if crate::pow::proven(&bad, crate::chainparams::Network::Regtest).is_none() {
+                    break;
+                }
+            }
+            bad
+        };
+        crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest,
+            }),
+        }
+    }
+
+    async fn join2<A, B, FA, FB>(a: FA, b: FB) -> (A, B)
+    where
+        FA: std::future::Future<Output = A>,
+        FB: std::future::Future<Output = B>,
+    {
+        let mut a = std::pin::pin!(a);
+        let mut b = std::pin::pin!(b);
+        let mut out_a = None;
+        let mut out_b = None;
+        std::future::poll_fn(|cx| {
+            if out_a.is_none()
+                && let std::task::Poll::Ready(value) = a.as_mut().poll(cx)
+            {
+                out_a = Some(value);
+            }
+            if out_b.is_none()
+                && let std::task::Poll::Ready(value) = b.as_mut().poll(cx)
+            {
+                out_b = Some(value);
+            }
+            if out_a.is_some() && out_b.is_some() {
+                std::task::Poll::Ready((out_a.take().unwrap(), out_b.take().unwrap()))
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await
+    }
+
+    #[test]
+    fn getblocktemplate_builds_valid_segwit_block_and_proposal_mode_validates_without_connecting() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let (submitter, mut submissions) = crate::submission::channel();
+        let server = start_server(&chain, temp_cookie("gbt-segwit"))
+            .unwrap()
+            .with_submitter(submitter);
+
+        let (code, _) = rpc_error(&server, "getblocktemplate", "[]");
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+
+        let (code, _) = rpc_error(&server, "getblocktemplate", r#"[{"mode":"unknown"}]"#);
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+
+        let template = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        assert_eq!(
+            field(&template, "version").as_i64(),
+            Some(i64::from(crate::mining::BLOCK_VERSION))
+        );
+        assert_eq!(
+            field(&template, "sigoplimit").as_i64(),
+            Some(i64::try_from(crate::block::SIGOPS_COST_MAX).unwrap())
+        );
+        assert_eq!(
+            field(&template, "weightlimit").as_i64(),
+            Some(i64::try_from(crate::transaction::BLOCK_WEIGHT_MAX).unwrap())
+        );
+        assert!(has_field(&template, "default_witness_commitment"));
+        assert!(has_field(&template, "longpollid"));
+        assert!(has_field(&template, "target"));
+        assert!(has_field(&template, "mintime"));
+        assert!(has_field(&template, "curtime"));
+        assert!(has_field(&template, "bits"));
+        assert!(has_field(&template, "coinbasevalue"));
+
+        let height_before = chain.handle.snapshot().block_count();
+        let unmined_proposal = build_block_from_template(&template, false);
+        let proposal_hex = super::hex_lower(&crate::mining::encode_block(&unmined_proposal));
+        let proposal_result = rpc_result(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"mode":"proposal","data":"{proposal_hex}"}}]"#),
+        );
+        assert!(proposal_result.is_null());
+        assert_eq!(chain.handle.snapshot().block_count(), height_before);
+
+        let mut bad_cb = unmined_proposal.clone();
+        let orig_cb = &bad_cb.transactions.as_ref().unwrap().first;
+        let mut bad_outputs = orig_cb.outputs().to_vec();
+        bad_outputs[0].value += 1;
+        let bad_cb_tx = crate::transaction::Transaction::new(
+            orig_cb.version(),
+            orig_cb.inputs().to_vec(),
+            bad_outputs,
+            0,
+        )
+        .unwrap();
+        bad_cb.transactions.as_mut().unwrap().first = bad_cb_tx;
+        let txids = std::iter::once(&bad_cb.transactions.as_ref().unwrap().first)
+            .chain(&bad_cb.transactions.as_ref().unwrap().rest)
+            .map(|tx| tx.txid().to_byte_array())
+            .collect();
+        bad_cb.header.merkle_root = crate::merkle::root(txids).hash;
+        let bad_hex = super::hex_lower(&crate::mining::encode_block(&bad_cb));
+        let bad_result = rpc_result(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"mode":"proposal","data":"{bad_hex}"}}]"#),
+        );
+        assert_eq!(bad_result.as_str(), Some("bad-cb-amount"));
+
+        let mut wrong_prev = unmined_proposal;
+        wrong_prev.header.prev = bitcoin_hashes::sha256d::Hash::from_byte_array([0xaa; 32]);
+        let wrong_prev_hex = super::hex_lower(&crate::mining::encode_block(&wrong_prev));
+        let wrong_prev_result = rpc_result(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"mode":"proposal","data":"{wrong_prev_hex}"}}]"#),
+        );
+        assert_eq!(
+            wrong_prev_result.as_str(),
+            Some("inconclusive-not-best-prevblk")
+        );
+
+        let mined = build_block_from_template(&template, true);
+        let mined_hex = super::hex_lower(&crate::mining::encode_block(&mined));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let handle = chain.handle.clone();
+        let submitted = runtime.block_on(async {
+            let submit_task = async {
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"submitblock","params":["{mined_hex}"]}}"#
+                );
+                let answer = server
+                    .answer(crate::http::Request {
+                        method: "POST",
+                        target: "/",
+                        authorization: Some(&basic_auth(&server)),
+                        body: body.as_bytes(),
+                    })
+                    .await;
+                let crate::http::Answer::Reply(response) = answer else {
+                    panic!("submitblock waited");
+                };
+                ok_json(response)
+            };
+            let forward_task = async {
+                let submission = std::future::poll_fn(|cx| submissions.poll_next(cx))
+                    .await
+                    .unwrap();
+                let (crate::submission::SubmissionPayload::Block(raw), reply) =
+                    submission.into_parts()
+                else {
+                    panic!("expected block submission");
+                };
+                let result = handle
+                    .submit_block(raw, crate::net::clock())
+                    .await
+                    .unwrap()
+                    .map(|_| ())
+                    .map_err(|error| match error {
+                        crate::submission::SubmitError::Reject(reject) => reject,
+                        crate::submission::SubmitError::Storage(_) => {
+                            crate::submission::Reject::Inconclusive
+                        }
+                    });
+                reply.send(result);
+            };
+            let (reply, ()) = join2(submit_task, forward_task).await;
+            reply
+        });
+        assert!(!has_field(&submitted, "error"), "{submitted:?}");
+        assert!(field(&submitted, "result").is_null());
+        assert_eq!(chain.handle.snapshot().block_count(), height_before + 1);
+    }
+
+    #[test]
+    fn getblocktemplate_rejects_disconnected_and_ibd_on_non_regtest() {
+        let signet_chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Signet);
+        let disconnected = start_server(&signet_chain, temp_cookie("gbt-signet-disconn")).unwrap();
+        let (code, _) = rpc_error(
+            &disconnected,
+            "getblocktemplate",
+            r#"[{"rules":["segwit"]}]"#,
+        );
+        assert_eq!(code, super::RPC_CLIENT_NOT_CONNECTED);
+
+        let connected_ibd = super::super::Server::start_with_handle(
+            signet_chain.handle.clone(),
+            temp_cookie("gbt-signet-ibd"),
+            std::time::Instant::now(),
+            || {
+                let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 38333));
+                let version = crate::protocol::Version {
+                    version: 70016,
+                    services: crate::protocol::ServiceFlags::NONE,
+                    timestamp: 1_700_000_000,
+                    addr_recv: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NONE,
+                        addr,
+                    ),
+                    addr_from: crate::protocol::Address::new(
+                        crate::protocol::ServiceFlags::NONE,
+                        addr,
+                    ),
+                    nonce: 1,
+                    user_agent: crate::protocol::UserAgent::try_from(b"/elo/".to_vec()).unwrap(),
+                    start_height: 0,
+                    relay: true,
+                };
+                vec![super::super::PeerInfo::outbound(
+                    1,
+                    addr,
+                    &version,
+                    1_700_000_000,
+                    None,
+                    super::super::ConnectionType::OutboundFullRelay,
+                    None,
+                )]
+            },
+            || false,
+        )
+        .unwrap();
+        let (code, _) = rpc_error(
+            &connected_ibd,
+            "getblocktemplate",
+            r#"[{"rules":["segwit"]}]"#,
+        );
+        assert_eq!(code, super::RPC_CLIENT_IN_INITIAL_DOWNLOAD);
+
+        let mining_info = rpc_result(&disconnected, "getmininginfo", "[]");
+        assert_eq!(field(&mining_info, "chain").as_str(), Some("signet"));
+        assert!(has_field(&mining_info, "signet_challenge"));
+    }
+
+    #[test]
+    fn getblocktemplate_longpoll_waits_and_wakes_on_prioritise_tip_change_and_shutdown() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("gbt-longpoll")).unwrap();
+        let initial = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        let longpollid = field(&initial, "longpollid").as_str().unwrap().to_owned();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let auth = basic_auth(&server);
+        let poll_body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{longpollid}"}}]}}"#
+        );
+
+        let woken = runtime.block_on(async {
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: poll_body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("expected longpoll request to enter Wait phase");
+            };
+            let handle = chain.handle.clone();
+            let trigger = async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+                handle
+                    .prioritise_transaction(txid, 1_000)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+            let (response, ()) = join2(wait.reply, trigger).await;
+            ok_json(response)
+        });
+        assert!(!has_field(&woken, "error"), "{woken:?}");
+        let after_prioritise_id = field(field(&woken, "result"), "longpollid")
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(after_prioritise_id, longpollid);
+
+        let mined = build_block_from_template(field(&woken, "result"), true);
+        let mined_raw = crate::mining::encode_block(&mined);
+        let tip_body = format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{after_prioritise_id}"}}]}}"#
+        );
+        let tip_woken = runtime.block_on(async {
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: tip_body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("expected longpoll request to enter Wait phase");
+            };
+            let handle = chain.handle.clone();
+            let trigger = async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                handle
+                    .submit_block(mined_raw, crate::net::clock())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            };
+            let (response, ()) = join2(wait.reply, trigger).await;
+            ok_json(response)
+        });
+        assert!(!has_field(&tip_woken, "error"), "{tip_woken:?}");
+        let after_tip_id = field(field(&tip_woken, "result"), "longpollid")
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(after_tip_id, after_prioritise_id);
+
+        let shutdown_body = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{after_tip_id}"}}]}}"#
+        );
+        let shutdown_reply = runtime.block_on(async {
+            let answer = server
+                .answer(crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: shutdown_body.as_bytes(),
+                })
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("expected longpoll request to enter Wait phase");
+            };
+            let stopper = async {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                server.stop();
+            };
+            let (response, ()) = join2(wait.reply, stopper).await;
+            ok_json(response)
+        });
+        assert!(has_field(&shutdown_reply, "error"), "{shutdown_reply:?}");
+    }
+
+    #[test]
+    fn prioritisetransaction_getprioritisedtransactions_getmininginfo_and_getnetworkhashps() {
+        let chain = crate::chain_owner::test_support::TestChain::from_inner(
+            crate::mempool_accept::support::core_chain(),
+        );
+        let server = start_server(&chain, temp_cookie("mining-rpcs")).unwrap();
+
+        let mining_before = rpc_result(&server, "getmininginfo", "[]");
+        assert_eq!(field(&mining_before, "chain").as_str(), Some("regtest"));
+        assert!(!has_field(&mining_before, "currentblockweight"));
+        assert!(!has_field(&mining_before, "currentblocktx"));
+        assert!(has_field(&mining_before, "blocks"));
+        assert!(has_field(&mining_before, "bits"));
+        assert!(has_field(&mining_before, "difficulty"));
+        assert!(has_field(&mining_before, "target"));
+        assert!(has_field(&mining_before, "networkhashps"));
+        assert!(has_field(&mining_before, "pooledtx"));
+        assert!(has_field(&mining_before, "next"));
+        assert!(has_field(&mining_before, "warnings"));
+
+        let _ = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
+        let mining_after = rpc_result(&server, "getmininginfo", "[]");
+        assert!(has_field(&mining_after, "currentblockweight"));
+        assert_eq!(field(&mining_after, "currentblocktx").as_i64(), Some(0));
+
+        let hashps = rpc_result(&server, "getnetworkhashps", "[120, -1]");
+        assert!(hashps.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_genesis = rpc_result(&server, "getnetworkhashps", "[120, 0]");
+        assert_eq!(hashps_genesis.to_json().parse::<f64>().unwrap(), 0.0);
+
+        let txid_hex = "11".repeat(32);
+        let (code, _) = rpc_error(
+            &server,
+            "prioritisetransaction",
+            &format!(r#"["{txid_hex}", 1, 500]"#),
+        );
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+
+        let ok = rpc_result(
+            &server,
+            "prioritisetransaction",
+            &format!(r#"["{txid_hex}", null, 1234]"#),
+        );
+        assert_eq!(ok.as_bool(), Some(true));
+
+        let prioritised = rpc_result(&server, "getprioritisedtransactions", "[]");
+        let entry = field(&prioritised, &txid_hex);
+        assert_eq!(field(entry, "fee_delta").as_i64(), Some(1234));
+        assert_eq!(field(entry, "in_mempool").as_bool(), Some(false));
+        assert!(!has_field(entry, "modified_fee"));
+    }
+}

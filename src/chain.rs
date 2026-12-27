@@ -983,6 +983,7 @@ pub(crate) struct MiningBase {
     pub(crate) height: std::num::NonZeroUsize,
     pub(crate) prev_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) time: u32,
+    pub(crate) time_min: u32,
     pub(crate) bits: u32,
     pub(crate) recent_times: RecentTimes,
 }
@@ -1003,6 +1004,7 @@ impl MiningBase {
             height: self.height.saturating_add(1),
             prev_hash: header.hash(),
             time: time_min.max(u32::try_from(clock).unwrap_or(u32::MAX)),
+            time_min,
             recent_times,
             ..self
         }
@@ -6624,9 +6626,86 @@ impl ChainInner {
             height,
             prev_hash: prev.hash(),
             time,
+            time_min,
             bits,
             recent_times,
         }
+    }
+
+    pub(crate) fn check_proposal_header(
+        &self,
+        header: crate::block::BlockHeader,
+        clock: u64,
+    ) -> Result<BlockPosition, ExtendError> {
+        let network = self.network();
+        let connected_height = self.connected_height();
+        let base = self.header_at(connected_height);
+        if header.prev != base.hash() {
+            return Err(ExtendError::NotOnTip);
+        }
+        let ancestors = Ancestors {
+            below_tip: &self.below_tip[..connected_height],
+            tip: base,
+            batch: &[],
+        };
+        if crate::pow::required_bits(network, ancestors, header.time) != Some(header.bits) {
+            return Err(ExtendError::WrongBits);
+        }
+        if header.time <= ancestors.median_time_past() {
+            return Err(ExtendError::TimeTooOld);
+        }
+        if header.time < crate::pow::timewarp_time_min(network, ancestors) {
+            return Err(ExtendError::TimeTimewarpAttack);
+        }
+        if u64::from(header.time) > time_max(clock) {
+            return Err(ExtendError::TimeTooNew);
+        }
+        if header.version < network.version_min(ancestors.height_above()) {
+            return Err(ExtendError::VersionTooLow);
+        }
+        Ok(BlockPosition {
+            network,
+            height: std::num::NonZeroUsize::MIN.saturating_add(connected_height),
+            hash: header.hash(),
+            prev_median_time_past: ancestors.median_time_past(),
+        })
+    }
+
+    pub(crate) fn network_hash_ps(&self, nblocks: i64, height: i64) -> f64 {
+        const DIFFICULTY_ADJUSTMENT_INTERVAL: usize = 2016;
+        let tip_height = self.connected_height();
+        let pb_height = match usize::try_from(height) {
+            Ok(h) if h < tip_height => h,
+            _ => tip_height,
+        };
+        if pb_height == 0 {
+            return 0.0;
+        }
+        let lookup = if nblocks <= 0 {
+            (pb_height % DIFFICULTY_ADJUSTMENT_INTERVAL) + 1
+        } else {
+            usize::try_from(nblocks).unwrap_or(pb_height)
+        }
+        .min(pb_height);
+        assert!(lookup >= 1);
+        assert!(lookup <= pb_height);
+
+        let mut min_time = i64::from(self.header_at(pb_height).time);
+        let mut max_time = min_time;
+        for step in 1..=lookup {
+            let block_time = i64::from(self.header_at(pb_height - step).time);
+            min_time = min_time.min(block_time);
+            max_time = max_time.max(block_time);
+        }
+        if min_time == max_time {
+            return 0.0;
+        }
+        let work_diff = self
+            .work_at(pb_height)
+            .minus(self.work_at(pb_height - lookup));
+        let time_diff = (max_time - min_time) as f64;
+        assert!(time_diff > 0.0);
+        work_diff.to_f64() / time_diff
     }
 
     pub(crate) fn trial_connect(
@@ -6742,6 +6821,75 @@ impl ChainInner {
         assert_eq!(self.connected_work, self.work_at(connected_before));
         assert_eq!(self.tip(), tip_before);
         result
+    }
+
+    pub(crate) fn trial_connect_proposal(
+        &mut self,
+        header: crate::block::BlockHeader,
+        block: &crate::block::CheckedBlock,
+    ) -> Result<crate::transaction::Amount, ConnectBlocksError> {
+        assert!(!matches!(self.store, StoreState::CommitInFlight));
+        assert!(self.can_change());
+        self.ensure_healthy().map_err(ConnectBlocksError::Storage)?;
+        let connected_before = self.utxo.height();
+        let tip_before = self.tip();
+        let connected_work_before = self.connected_work;
+        let connected_tx_total_before = self.connected_tx_total;
+        assert_eq!(header.prev, self.header_hash_at(connected_before));
+        assert_eq!(header.hash(), block.position().hash());
+
+        let headers_above = self.swap_proposal_header_above(connected_before, header);
+        let result = self
+            .connect_batch_in_memory(block, &[], false)
+            .map(|batch| {
+                self.rollback_batch(batch.rollbacks);
+                batch
+                    .fees
+                    .last()
+                    .copied()
+                    .expect("a trial connects its last block")
+            });
+        assert_eq!(self.utxo.height(), connected_before);
+        let headers_trial = self.swap_headers_above(connected_before, &headers_above);
+        assert_eq!(headers_trial, [header]);
+
+        self.connected_work = connected_work_before;
+        assert_eq!(self.connected_height(), connected_before);
+        assert_eq!(self.connected_tx_total, connected_tx_total_before);
+        assert_eq!(self.connected_work, self.work_at(connected_before));
+        assert_eq!(self.tip(), tip_before);
+        result
+    }
+
+    fn swap_proposal_header_above(
+        &mut self,
+        fork_height: usize,
+        header: crate::block::BlockHeader,
+    ) -> Vec<crate::block::BlockHeader> {
+        let tip_height = self.below_tip.len();
+        assert!(fork_height <= tip_height);
+        let replaced = if fork_height < tip_height {
+            let above = self.below_tip[fork_height + 1..]
+                .iter()
+                .copied()
+                .chain(std::iter::once(self.tip))
+                .collect();
+            self.truncate_headers_to(fork_height);
+            above
+        } else {
+            Vec::new()
+        };
+        let mut work_cache = crate::pow::WorkCache::new(self.network());
+        let header_work = stored_work_cached(&mut work_cache, &header);
+        let prev_work = self.work;
+        self.below_tip
+            .push(std::mem::replace(&mut self.tip, header));
+        self.below_tip_work.push(prev_work);
+        let tip_height = self.below_tip.len();
+        assert_eq!(self.header_heights.insert(header.hash(), tip_height), None);
+        self.work = prev_work.saturating_add(header_work);
+        assert_eq!(self.below_tip_work.len(), self.below_tip.len());
+        replaced
     }
 
     fn swap_headers_above(
