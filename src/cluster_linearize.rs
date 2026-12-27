@@ -57,6 +57,10 @@ impl TxSet {
         self.0.count_ones() as usize
     }
 
+    fn slots(self) -> usize {
+        (u64::BITS - self.0.leading_zeros()) as usize
+    }
+
     pub(crate) fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -706,12 +710,15 @@ pub(crate) fn cost_max(max_cost: u64) -> u64 {
 
 #[derive(Clone, Copy)]
 struct TxData {
-    dep_top_idx: [usize; CLUSTER_COUNT_MAX],
+    dep_top_idx: [u8; CLUSTER_COUNT_MAX],
     parents: TxSet,
     children: TxSet,
     active_children: TxSet,
-    chunk_idx: usize,
+    chunk_idx: u8,
 }
+
+const _: () = assert!(CLUSTER_COUNT_MAX <= u8::MAX as usize);
+const _: () = assert!(std::mem::size_of::<TxData>() <= 96);
 
 impl Default for TxData {
     fn default() -> TxData {
@@ -751,7 +758,7 @@ impl<'a> SpanningForestState<'a> {
     fn new(depgraph: &'a DepGraph, rng_seed: u64) -> SpanningForestState<'a> {
         let transaction_idxs = depgraph.positions();
         let num_transactions = transaction_idxs.count();
-        let mut tx_data = vec![TxData::default(); CLUSTER_COUNT_MAX];
+        let mut tx_data = vec![TxData::default(); transaction_idxs.slots()];
         let mut set_info = vec![SetInfo::default(); num_transactions];
         let mut reachable = vec![(TxSet::EMPTY, TxSet::EMPTY); num_transactions];
         let mut num_deps = 0;
@@ -762,7 +769,7 @@ impl<'a> SpanningForestState<'a> {
                 tx_data[parent].children.insert(tx_idx);
             }
             num_deps += parents.count();
-            tx_data[tx_idx].chunk_idx = chunk_idx;
+            tx_data[tx_idx].chunk_idx = u8::try_from(chunk_idx).expect("chunk index fits in u8");
             set_info[chunk_idx] = SetInfo::single(depgraph, tx_idx);
         }
         for (chunk_idx, tx_idx) in transaction_idxs.into_iter().enumerate() {
@@ -806,7 +813,7 @@ impl<'a> SpanningForestState<'a> {
     fn update_tops(&mut self, txns: TxSet, member: usize, update: impl Fn(SetInfo) -> SetInfo) {
         for tx_idx in txns {
             for dep_child_idx in self.tx_data[tx_idx].active_children {
-                let top_idx = self.tx_data[tx_idx].dep_top_idx[dep_child_idx];
+                let top_idx = usize::from(self.tx_data[tx_idx].dep_top_idx[dep_child_idx]);
                 if self.set_info[top_idx].transactions.contains(member) {
                     self.set_info[top_idx] = update(self.set_info[top_idx]);
                 }
@@ -815,12 +822,13 @@ impl<'a> SpanningForestState<'a> {
     }
 
     fn activate(&mut self, parent_idx: usize, child_idx: usize) -> usize {
-        let parent_chunk_idx = self.tx_data[parent_idx].chunk_idx;
-        let child_chunk_idx = self.tx_data[child_idx].chunk_idx;
+        let parent_chunk_idx = usize::from(self.tx_data[parent_idx].chunk_idx);
+        let child_chunk_idx = usize::from(self.tx_data[child_idx].chunk_idx);
         let top_info = self.set_info[parent_chunk_idx];
         let bottom_info = self.set_info[child_chunk_idx];
+        let child_chunk = u8::try_from(child_chunk_idx).expect("chunk index fits in u8");
         for tx_idx in top_info.transactions {
-            self.tx_data[tx_idx].chunk_idx = child_chunk_idx;
+            self.tx_data[tx_idx].chunk_idx = child_chunk;
         }
         self.update_tops(top_info.transactions, parent_idx, |top| top | bottom_info);
         self.update_tops(bottom_info.transactions, child_idx, |top| top | top_info);
@@ -832,7 +840,8 @@ impl<'a> SpanningForestState<'a> {
             (bottom_up | top_up) - merged.transactions,
             (bottom_down | top_down) - merged.transactions,
         );
-        self.tx_data[parent_idx].dep_top_idx[child_idx] = parent_chunk_idx;
+        self.tx_data[parent_idx].dep_top_idx[child_idx] =
+            u8::try_from(parent_chunk_idx).expect("chunk index fits in u8");
         self.tx_data[parent_idx].active_children.insert(child_idx);
         self.chunk_idxs.remove(parent_chunk_idx);
         self.cost
@@ -851,16 +860,17 @@ impl<'a> SpanningForestState<'a> {
     }
 
     fn deactivate(&mut self, parent_idx: usize, child_idx: usize) -> (usize, usize) {
-        let parent_chunk_idx = self.tx_data[parent_idx].dep_top_idx[child_idx];
-        let child_chunk_idx = self.tx_data[parent_idx].chunk_idx;
+        let parent_chunk_idx = usize::from(self.tx_data[parent_idx].dep_top_idx[child_idx]);
+        let child_chunk_idx = usize::from(self.tx_data[parent_idx].chunk_idx);
         self.tx_data[parent_idx].active_children.remove(child_idx);
         self.chunk_idxs.insert(parent_chunk_idx);
         let ntx = self.set_info[child_chunk_idx].transactions.count();
         let top_info = self.set_info[parent_chunk_idx];
         let bottom_info = self.set_info[child_chunk_idx] - top_info;
         self.set_info[child_chunk_idx] = bottom_info;
+        let parent_chunk = u8::try_from(parent_chunk_idx).expect("chunk index fits in u8");
         for tx_idx in top_info.transactions {
-            self.tx_data[tx_idx].chunk_idx = parent_chunk_idx;
+            self.tx_data[tx_idx].chunk_idx = parent_chunk;
         }
         self.update_tops(top_info.transactions, parent_idx, |top| top - bottom_info);
         self.update_tops(bottom_info.transactions, child_idx, |top| top - top_info);
@@ -901,7 +911,7 @@ impl<'a> SpanningForestState<'a> {
         let mut steps = 0;
         while let Some(first) = todo.first() {
             steps += 1;
-            let reached_idx = self.tx_data[first].chunk_idx;
+            let reached_idx = usize::from(self.tx_data[first].chunk_idx);
             let reached = self.set_info[reached_idx];
             todo -= reached.transactions;
             let order = if downward {
@@ -973,7 +983,8 @@ impl<'a> SpanningForestState<'a> {
         let mut seen = 0;
         for tx_idx in chunk_info.transactions {
             for child_idx in self.tx_data[tx_idx].active_children {
-                let dep_top = self.set_info[self.tx_data[tx_idx].dep_top_idx[child_idx]];
+                let dep_top =
+                    self.set_info[usize::from(self.tx_data[tx_idx].dep_top_idx[child_idx])];
                 if dep_top.feerate.higher(chunk_info.feerate) && self.rng.keep(&mut seen) {
                     candidate = Some((tx_idx, child_idx));
                 }
@@ -998,7 +1009,7 @@ impl<'a> SpanningForestState<'a> {
                 continue;
             }
             loaded.insert(tx_idx);
-            let mut chunk_idx = self.tx_data[tx_idx].chunk_idx;
+            let mut chunk_idx = usize::from(self.tx_data[tx_idx].chunk_idx);
             while let Some(merged_idx) = self.merge_step(chunk_idx, false) {
                 chunk_idx = merged_idx;
             }
@@ -1088,7 +1099,8 @@ impl<'a> SpanningForestState<'a> {
         let mut have_any = false;
         for tx_idx in chunk_info.transactions {
             for child_idx in self.tx_data[tx_idx].active_children {
-                let dep_top = self.set_info[self.tx_data[tx_idx].dep_top_idx[child_idx]];
+                let dep_top =
+                    self.set_info[usize::from(self.tx_data[tx_idx].dep_top_idx[child_idx])];
                 if dep_top.feerate.lower(chunk_info.feerate) {
                     continue;
                 }
@@ -1166,7 +1178,7 @@ impl<'a> SpanningForestState<'a> {
         let mut tx_deps = [0usize; CLUSTER_COUNT_MAX];
         for child_idx in self.transaction_idxs {
             let parents = self.tx_data[child_idx].parents;
-            let child_chunk_idx = self.tx_data[child_idx].chunk_idx;
+            let child_chunk_idx = usize::from(self.tx_data[child_idx].chunk_idx);
             tx_deps[child_idx] = parents.count();
             chunk_deps[child_chunk_idx] +=
                 (parents - self.set_info[child_chunk_idx].transactions).count();
@@ -1224,7 +1236,7 @@ impl<'a> SpanningForestState<'a> {
                     if tx_deps[child_idx] == 0 && chunk_txns.contains(child_idx) {
                         ready_tx.insert(child_idx);
                     }
-                    let child_chunk_idx = self.tx_data[child_idx].chunk_idx;
+                    let child_chunk_idx = usize::from(self.tx_data[child_idx].chunk_idx);
                     if child_chunk_idx != chunk_idx {
                         chunk_deps[child_chunk_idx] = chunk_deps[child_chunk_idx].saturating_sub(1);
                         if chunk_deps[child_chunk_idx] == 0 {
@@ -3034,5 +3046,82 @@ mod tests {
         assert!((0..100).all(|_| rng.below(3) < 3));
         let bits: Vec<bool> = (0..64).map(|_| rng.bit()).collect();
         assert!(bits.contains(&true) && bits.contains(&false));
+    }
+
+    #[test]
+    fn tx_data_layout_and_active_slot_sizing() {
+        assert_eq!(std::mem::size_of::<super::TxData>(), 96);
+        assert_eq!(super::TxSet::EMPTY.slots(), 0);
+        assert_eq!(super::TxSet::singleton(0).slots(), 1);
+        assert_eq!(super::TxSet::fill(2).slots(), 2);
+        assert_eq!(super::TxSet::singleton(63).slots(), 64);
+        assert_eq!(super::TxSet::fill(super::CLUSTER_COUNT_MAX).slots(), 64);
+
+        let empty = super::DepGraph::new();
+        assert_eq!(super::SpanningForestState::new(&empty, 0).tx_data.len(), 0);
+        let empty_res = super::linearize(&empty, u64::MAX, 0, support::index_order, &[]);
+        assert!(empty_res.optimal);
+        assert!(empty_res.linearization.is_empty());
+
+        let dense_two = graph(&[((1, 1), &[]), ((10, 1), &[0])]);
+        assert_eq!(
+            super::SpanningForestState::new(&dense_two, 1).tx_data.len(),
+            2
+        );
+        let dense_res = super::linearize(&dense_two, u64::MAX, 1, support::index_order, &[]);
+        assert!(dense_res.optimal);
+        assert_eq!(dense_res.linearization, [0, 1]);
+
+        let mut sparse = super::DepGraph::new();
+        for index in 0..super::CLUSTER_COUNT_MAX {
+            let fee = match index {
+                0 => 1,
+                58 => 2,
+                61 => 10,
+                63 => 20,
+                _ => 1,
+            };
+            sparse.add_transaction(super::FeeFrac::new(fee, 1)).unwrap();
+        }
+        sparse
+            .add_dependencies(super::TxSet::singleton(58), 63)
+            .unwrap();
+        sparse
+            .add_dependencies(super::TxSet::singleton(0), 61)
+            .unwrap();
+        let keep = set(&[0, 58, 61, 63]);
+        sparse.remove_transactions(super::TxSet::fill(super::CLUSTER_COUNT_MAX) - keep);
+        assert_eq!(sparse.positions(), keep);
+        assert_eq!(
+            super::SpanningForestState::new(&sparse, 7).tx_data.len(),
+            64
+        );
+        let sparse_res = super::linearize(&sparse, u64::MAX, 7, support::index_order, &[]);
+        assert!(sparse_res.optimal);
+        assert!(sparse.is_topological(&sparse_res.linearization));
+        assert_eq!(sparse_res.linearization, [58, 63, 0, 61]);
+        let exhaustive = support::exhaustive_linearize(&sparse);
+        assert_eq!(
+            super::chunk_linearization(&sparse, &sparse_res.linearization),
+            super::chunk_linearization(&sparse, &exhaustive)
+        );
+
+        let mut single_high = super::DepGraph::new();
+        for _ in 0..super::CLUSTER_COUNT_MAX {
+            single_high
+                .add_transaction(super::FeeFrac::new(5, 1))
+                .unwrap();
+        }
+        single_high.remove_transactions(super::TxSet::fill(super::CLUSTER_COUNT_MAX - 1));
+        assert_eq!(single_high.positions(), super::TxSet::singleton(63));
+        assert_eq!(
+            super::SpanningForestState::new(&single_high, 9)
+                .tx_data
+                .len(),
+            64
+        );
+        let single_res = super::linearize(&single_high, u64::MAX, 9, support::index_order, &[]);
+        assert!(single_res.optimal);
+        assert_eq!(single_res.linearization, [63]);
     }
 }
