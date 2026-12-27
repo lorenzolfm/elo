@@ -198,12 +198,20 @@ impl MempoolDesk {
             .reset_to_chain(chain, &mut self.mempool, clock)
     }
 
-    fn announce(&self, txid: Hash) {
-        if let Some(entry) = self.mempool.get(txid) {
-            let _ = self
-                .announcements
-                .send(crate::tx_relay::Announcement::of(entry));
-        }
+    fn announce_entry(&self, entry: &crate::mempool::Entry) {
+        let _ = self
+            .announcements
+            .send(crate::tx_relay::Announcement::of(entry));
+    }
+
+    fn notify_accepted(&self, txid: Hash, chain: &mut crate::chain::ChainInner) {
+        let entry = self
+            .mempool
+            .get(txid)
+            .expect("accepted transaction is in mempool");
+        assert_eq!(entry.transaction.txid(), txid);
+        self.announce_entry(entry);
+        chain.publish_zmq_transaction(&entry.transaction);
     }
 
     fn find(&self, hash: crate::protocol::TxHash) -> Option<&crate::mempool::Entry> {
@@ -243,12 +251,7 @@ impl MempoolDesk {
                 let txid = transaction.txid();
                 let result = self.mempool.accept(chain, *transaction, clock);
                 if result.is_ok() {
-                    self.announce(txid);
-                    let entry = self
-                        .mempool
-                        .get(txid)
-                        .expect("accepted transaction is in mempool");
-                    chain.publish_zmq_transaction(&entry.transaction);
+                    self.notify_accepted(txid, chain);
                 }
                 self.publish_zmq_sequence_events(chain);
                 let _ = reply.send(result);
@@ -263,15 +266,19 @@ impl MempoolDesk {
                 let result = self
                     .mempool
                     .send(chain, *transaction, sat_per_kvb_max, clock);
-                if let Ok(sent) = result {
-                    self.announce(txid);
-                    if sent == crate::mempool_accept::Sent::Accepted {
+                match result {
+                    Ok(crate::mempool_accept::Sent::Accepted) => {
+                        self.notify_accepted(txid, chain);
+                    }
+                    Ok(crate::mempool_accept::Sent::AlreadyInMempool) => {
                         let entry = self
                             .mempool
                             .get(txid)
-                            .expect("accepted transaction is in mempool");
-                        chain.publish_zmq_transaction(&entry.transaction);
+                            .expect("already-in-mempool transaction is in mempool");
+                        assert_eq!(entry.transaction.txid(), txid);
+                        self.announce_entry(entry);
                     }
+                    Err(_) => {}
                 }
                 self.publish_zmq_sequence_events(chain);
                 let _ = reply.send(result);
@@ -287,12 +294,14 @@ impl MempoolDesk {
                     self.mempool
                         .accept_package(chain, transactions, sat_per_kvb_max, clock);
                 if let Ok(package) = &result {
-                    for &txid in package.accepted_txids() {
+                    let accepted = package.accepted_txids();
+                    assert!(accepted.len() <= crate::mempool_accept::PACKAGE_COUNT_MAX);
+                    for &txid in accepted {
                         if self.mempool.get(txid).is_some() {
                             if mark_unbroadcast {
                                 self.mempool.mark_unbroadcast(txid);
                             }
-                            self.announce(txid);
+                            self.notify_accepted(txid, chain);
                         }
                     }
                 }
