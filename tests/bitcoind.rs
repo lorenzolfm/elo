@@ -7361,6 +7361,130 @@ fn utxo_queries_match_bitcoind_on_a_running_node() {
 }
 
 #[test]
+fn txoutproof_matches_bitcoind_with_blockhash_and_txindex() {
+    let bitcoind = Bitcoind::start_with(&["-txindex=1"]);
+    let peer = bitcoind.peer.to_string();
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]).trim_end().to_owned();
+    let block_1 = bitcoind.cli(&["getblock", &hash_1, "1"]);
+    let cb1_txid = array_string(&block_1, "tx", 0).to_owned();
+    let cb1_txid_le = reverse_hex(&cb1_txid);
+    let hash_2 = bitcoind.cli(&["getblockhash", "2"]).trim_end().to_owned();
+    let block_2 = bitcoind.cli(&["getblock", &hash_2, "1"]);
+    let cb2_txid = array_string(&block_2, "tx", 0).to_owned();
+    let cb2_txid_le = reverse_hex(&cb2_txid);
+
+    let spend_1 =
+        format!("0200000001{cb1_txid_le}0000000000ffffffff0100e1f50500000000015100000000");
+    let spend_2 =
+        format!("0200000001{cb2_txid_le}0000000000ffffffff0100e1f50500000000015100000000");
+    let multi_json = bitcoind.cli(&[
+        "generateblock",
+        "raw(53)",
+        &format!(r#"["{spend_1}","{spend_2}"]"#),
+    ]);
+    let multi_hash = string_field(&multi_json, "hash").to_owned();
+    let multi_block = bitcoind.cli(&["getblock", &multi_hash, "1"]);
+    let multi_cb = array_string(&multi_block, "tx", 0).to_owned();
+    let multi_tx1 = array_string(&multi_block, "tx", 1).to_owned();
+    let multi_tx2 = array_string(&multi_block, "tx", 2).to_owned();
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-txoutproof-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&datadir.0).unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        &datadir.0.display().to_string(),
+        "--txindex",
+        "--rpc",
+        "127.0.0.1:0",
+        "--peer",
+        &peer,
+        "regtest",
+    ]);
+    let rpc_event = elo.event("rpc", SYNC_TIMEOUT);
+    let (rpc_addr, _) = rpc_event
+        .strip_prefix("level=info event=rpc address=")
+        .unwrap()
+        .split_once(" cookie=")
+        .unwrap();
+    let rpc_address: std::net::SocketAddr = rpc_addr.parse().unwrap();
+    let elo_rpc = |args: &[&str]| {
+        cli_command(
+            &[
+                "-regtest",
+                &format!("-datadir={}", datadir.0.display()),
+                &format!("-rpcport={}", rpc_address.port()),
+            ],
+            args,
+        )
+    };
+    let elo_cli = |args: &[&str]| {
+        let output = elo_rpc(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bitcoin-cli {args:?}: {stderr}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let _ = elo.tip_at(bitcoind.peer, 103, &multi_hash);
+    let _ = elo.index_at("txpos", 103);
+    let _ = elo.index_at("txid", 103);
+
+    let single_txids = format!(r#"["{cb1_txid}"]"#);
+    let multi_txids = format!(r#"["{multi_tx2}","{multi_cb}"]"#);
+    let all_multi_txids = format!(r#"["{multi_cb}","{multi_tx1}","{multi_tx2}"]"#);
+
+    for args in [
+        &["gettxoutproof", &single_txids, &hash_1] as &[&str],
+        &["gettxoutproof", &single_txids],
+        &["gettxoutproof", &multi_txids, &multi_hash],
+        &["gettxoutproof", &multi_txids],
+        &["gettxoutproof", &all_multi_txids, &multi_hash],
+    ] {
+        let expected_proof = bitcoind.cli(args);
+        let actual_proof = elo_cli(args);
+        assert_eq!(actual_proof, expected_proof, "{args:?}");
+
+        let proof_hex = actual_proof.trim_end();
+        assert_eq!(
+            elo_cli(&["verifytxoutproof", proof_hex]),
+            bitcoind.cli(&["verifytxoutproof", proof_hex]),
+            "verifytxoutproof {args:?}"
+        );
+    }
+
+    let error_code = |output: std::process::Output| {
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        String::from(stderr.lines().next().unwrap())
+    };
+    let cross_block_txids = format!(r#"["{cb1_txid}","{multi_tx1}"]"#);
+    let dup_txids = format!(r#"["{cb1_txid}","{cb1_txid}"]"#);
+    for (args, code) in [
+        (&["gettxoutproof", "[]"] as &[&str], "error code: -8"),
+        (&["gettxoutproof", &dup_txids], "error code: -8"),
+        (
+            &["gettxoutproof", &cross_block_txids, &multi_hash],
+            "error code: -5",
+        ),
+        (&["verifytxoutproof", "zz"], "error code: -8"),
+        (&["verifytxoutproof", "00"], "error code: -1"),
+    ] {
+        assert_eq!(error_code(elo_rpc(args)), code, "{args:?}");
+        assert_eq!(error_code(bitcoind.rpc(args)), code, "{args:?}");
+    }
+
+    elo.process.signal("TERM");
+    assert_eq!(elo.process.exit_code(), Some(0));
+}
+
+#[test]
 fn replacements_get_the_answers_of_bitcoind() {
     let pair = RelayPair::start(3);
     let (first_hex, first, first_coin) = pair.spend(&[pair.coins[0]], 1_000);
