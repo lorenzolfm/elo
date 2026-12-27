@@ -2253,6 +2253,18 @@ impl<'a> RawTransactionSpan<'a> {
             txid: self.txid(),
         }
     }
+
+    pub(crate) fn decode_transaction(self) -> Transaction {
+        let mut input = self.raw;
+        let transaction =
+            Transaction::decode(&mut input).expect("validated raw transaction span decodes");
+        assert!(input.is_empty());
+        debug_assert_eq!(
+            transaction.size_without_witness(),
+            self.size_without_witness()
+        );
+        transaction
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

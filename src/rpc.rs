@@ -5008,11 +5008,11 @@ pub(crate) fn block_fields(
     if summary.header.hash() != info.hash {
         return Err("Block data hash mismatch");
     }
-    let sizes = [
-        ("strippedsize", summary.size_without_witness()),
-        ("size", summary.size_with_witness()),
-        ("weight", summary.weight()),
-    ];
+    let sizes = BlockSizes {
+        stripped: summary.size_without_witness(),
+        total: summary.size_with_witness(),
+        weight: summary.weight(),
+    };
     let transactions = summary
         .transactions
         .ok_or("Block data has no transactions")?;
@@ -5029,14 +5029,55 @@ pub(crate) fn block_fields(
         return Err("Block data transaction count mismatch");
     }
 
+    let fields = block_summary_fields(info, sizes, &transactions.first, coinbase_in);
+    Ok((fields, transactions.txids))
+}
+
+#[derive(Clone, Copy)]
+struct BlockSizes {
+    stripped: usize,
+    total: usize,
+    weight: usize,
+}
+
+impl BlockSizes {
+    fn from_base_and_witness(size_without_witness: usize, witness_bytes: usize) -> BlockSizes {
+        assert!(size_without_witness > crate::block::BLOCK_HEADER_SIZE);
+        assert!(matches!(witness_bytes, 0 | 4..));
+        let total = size_without_witness.saturating_add(witness_bytes);
+        let weight = crate::block::weight_from_base(size_without_witness, witness_bytes);
+        BlockSizes {
+            stripped: size_without_witness,
+            total,
+            weight,
+        }
+    }
+}
+
+fn block_summary_fields(
+    info: crate::chain::HeaderInfo,
+    sizes: BlockSizes,
+    first: &crate::transaction::Transaction,
+    coinbase_in: &crate::transaction::TxIn,
+) -> Vec<(String, crate::json::Value)> {
+    assert!(sizes.stripped > crate::block::BLOCK_HEADER_SIZE);
+    assert!(sizes.total >= sizes.stripped);
+    assert!(sizes.weight >= sizes.total);
+    assert!(coinbase_in.previous_output.is_null());
+    let sizes = [
+        ("strippedsize", sizes.stripped),
+        ("size", sizes.total),
+        ("weight", sizes.weight),
+    ];
+
     let mut coinbase_fields = Vec::with_capacity(5);
     coinbase_fields.push((
         String::from("version"),
-        crate::json::Value::unsigned(u64::from(transactions.first.version())),
+        crate::json::Value::unsigned(u64::from(first.version())),
     ));
     coinbase_fields.push((
         String::from("locktime"),
-        crate::json::Value::unsigned(u64::from(transactions.first.lock_time().to_u32())),
+        crate::json::Value::unsigned(u64::from(first.lock_time().to_u32())),
     ));
     coinbase_fields.push((
         String::from("sequence"),
@@ -5064,7 +5105,7 @@ pub(crate) fn block_fields(
         String::from("coinbase_tx"),
         crate::json::Value::Object(coinbase_fields),
     ));
-    Ok((fields, transactions.txids))
+    fields
 }
 
 fn execute_get_block_details(
