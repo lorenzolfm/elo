@@ -48,6 +48,8 @@ fn extract_fuzz_targets(fuzz_cargo_toml: &str) -> std::collections::BTreeSet<Str
 const CODE_BLOCKS_MAX: usize = 32;
 const ARIA_LABEL_IDS_MAX: usize = 4;
 const NON_TEXT_CONTRAST_MIN: f64 = 3.0;
+const CSS_BLOCKS_MAX: usize = 512;
+const CSS_NESTING_MAX: usize = 8;
 
 const NUMBER_WORDS: [&str; 13] = [
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -901,40 +903,246 @@ fn check_focus_outline_contrast(html: &str, css: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_css_top_nav_visibility(mut css: &str) -> Result<(), String> {
-    while let Some((prelude, after_open)) = css.split_once('{') {
-        let body = find_block(css, "{");
-        css = &after_open[body.len() + 1..];
-        let prelude = prelude.trim();
-        if prelude.starts_with('@') {
-            if body.contains('{') {
-                check_css_top_nav_visibility(body)?;
-            }
-            continue;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CssHideEffect {
+    DisplayNone,
+    VisibilityHidden,
+    VisibilityCollapse,
+    ContentVisibilityHidden,
+    OpacityZero,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllowedTopBarHide {
+    HeightDisplayNone,
+    HeightOpacityZero,
+    GoneUnfocusedVisibilityHidden,
+}
+
+impl AllowedTopBarHide {
+    fn permits(self, effect: CssHideEffect) -> bool {
+        match self {
+            Self::HeightDisplayNone => effect == CssHideEffect::DisplayNone,
+            Self::HeightOpacityZero => effect == CssHideEffect::OpacityZero,
+            Self::GoneUnfocusedVisibilityHidden => effect == CssHideEffect::VisibilityHidden,
         }
-        for selector in prelude.split(',').map(str::trim) {
-            let targets_nav = selector.contains("nav")
-                || (selector.contains(".top")
-                    && !selector.contains(".height")
-                    && !selector.contains(".gone"));
-            if !targets_nav {
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopNavSelectorKind {
+    Unrelated,
+    AllowedHide(AllowedTopBarHide),
+    TargetsNav,
+}
+
+fn is_css_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+}
+
+fn css_selector_has_element(selector: &str, element: &str) -> bool {
+    assert!(!selector.is_empty());
+    assert!(!element.is_empty());
+    assert!(element.bytes().all(|byte| byte.is_ascii_lowercase()));
+    let lower = selector.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(element) {
+        let start = offset + pos;
+        let end = start + element.len();
+        assert!(end <= bytes.len());
+        let prev_ok = start == 0
+            || (!is_css_ident_byte(bytes[start - 1])
+                && bytes[start - 1] != b'.'
+                && bytes[start - 1] != b'#');
+        let next_ok = end == bytes.len() || !is_css_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn css_selector_has_class(selector: &str, class_name: &str) -> bool {
+    assert!(!selector.is_empty());
+    assert!(!class_name.is_empty());
+    assert!(class_name.bytes().all(|byte| byte.is_ascii_lowercase()));
+    let pattern = format!(".{class_name}");
+    let lower = selector.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = lower[offset..].find(&pattern) {
+        let end = offset + pos + pattern.len();
+        assert!(end <= bytes.len());
+        if end == bytes.len() || !is_css_ident_byte(bytes[end]) {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn strip_css_important(value: &str) -> &str {
+    assert!(!value.is_empty());
+    assert_eq!(value, value.trim());
+    if let Some((before, after)) = value.rsplit_once('!')
+        && after.trim().eq_ignore_ascii_case("important")
+    {
+        return before.trim();
+    }
+    value
+}
+
+fn parse_css_hide_effect(name: &str, value: &str) -> Option<CssHideEffect> {
+    assert!(!name.is_empty());
+    assert_eq!(name, name.trim());
+    let cleaned = strip_css_important(value);
+    if name.eq_ignore_ascii_case("display") && cleaned.eq_ignore_ascii_case("none") {
+        return Some(CssHideEffect::DisplayNone);
+    }
+    if name.eq_ignore_ascii_case("visibility") {
+        if cleaned.eq_ignore_ascii_case("hidden") {
+            return Some(CssHideEffect::VisibilityHidden);
+        }
+        if cleaned.eq_ignore_ascii_case("collapse") {
+            return Some(CssHideEffect::VisibilityCollapse);
+        }
+        return None;
+    }
+    if name.eq_ignore_ascii_case("content-visibility") && cleaned.eq_ignore_ascii_case("hidden") {
+        return Some(CssHideEffect::ContentVisibilityHidden);
+    }
+    if name.eq_ignore_ascii_case("opacity") {
+        let number = cleaned.strip_suffix('%').unwrap_or(cleaned);
+        if let Ok(parsed) = number.parse::<f64>()
+            && parsed <= 0.0
+        {
+            return Some(CssHideEffect::OpacityZero);
+        }
+    }
+    None
+}
+
+fn classify_top_nav_selector(selector: &str) -> TopNavSelectorKind {
+    assert!(!selector.is_empty());
+    assert_eq!(selector, selector.trim());
+    match selector {
+        ".top .height" | ".live .top .height" => {
+            return TopNavSelectorKind::AllowedHide(AllowedTopBarHide::HeightDisplayNone);
+        }
+        ".live .top .height.away" => {
+            return TopNavSelectorKind::AllowedHide(AllowedTopBarHide::HeightOpacityZero);
+        }
+        ".live .top.gone:not(:focus-within)" => {
+            return TopNavSelectorKind::AllowedHide(
+                AllowedTopBarHide::GoneUnfocusedVisibilityHidden,
+            );
+        }
+        _ => {}
+    }
+    let lower = selector.to_ascii_lowercase();
+    let targets_nav = css_selector_has_element(selector, "nav")
+        || css_selector_has_element(selector, "header")
+        || css_selector_has_class(selector, "top")
+        || (lower.contains("aria-label") && lower.contains("site"))
+        || lower.contains("reference.md")
+        || lower.contains("docs/reference")
+        || lower == "a"
+        || lower == "*";
+    if targets_nav {
+        TopNavSelectorKind::TargetsNav
+    } else {
+        TopNavSelectorKind::Unrelated
+    }
+}
+
+fn check_css_top_nav_visibility(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+    const { assert!(CSS_NESTING_MAX > 0) };
+
+    let mut stack = vec![(css, 0usize)];
+    let mut blocks_checked = 0usize;
+    let mut top_nav_wraps = false;
+
+    while let Some((mut slice, depth)) = stack.pop() {
+        assert!(depth <= CSS_NESTING_MAX);
+        while let Some((raw_prelude, after_open)) = slice.split_once('{') {
+            blocks_checked += 1;
+            if blocks_checked > CSS_BLOCKS_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+                ));
+            }
+            let body = find_block(slice, "{");
+            assert!(body.len() < after_open.len());
+            assert_eq!(after_open.as_bytes()[body.len()], b'}');
+            slice = &after_open[body.len() + 1..];
+
+            let prelude = raw_prelude.rsplit(';').next().unwrap_or(raw_prelude).trim();
+            if prelude.is_empty() {
                 continue;
             }
-            for declaration in body.split(';') {
-                let Some((name, value)) = declaration.split_once(':') else {
+            if prelude.starts_with('@') {
+                if body.contains('{') {
+                    let next_depth = depth + 1;
+                    if next_depth > CSS_NESTING_MAX {
+                        return Err(format!(
+                            "site/styles.css exceeds CSS nesting bound {CSS_NESTING_MAX}"
+                        ));
+                    }
+                    stack.push((body, next_depth));
+                }
+                continue;
+            }
+
+            for selector in prelude.split(',').map(str::trim) {
+                if selector.is_empty() {
                     continue;
-                };
-                let name = name.trim();
-                let value = value.trim();
-                let hides = (name == "display" && value == "none")
-                    || (name == "visibility" && value == "hidden");
-                if hides {
-                    return Err(format!(
-                        "site/styles.css hides top navigation with '{selector} {{ {name}: {value}; }}'"
-                    ));
+                }
+                let kind = classify_top_nav_selector(selector);
+                for declaration in body.split(';') {
+                    let Some((name, value)) = declaration.split_once(':') else {
+                        continue;
+                    };
+                    let name = name.trim();
+                    let value = value.trim();
+                    if name.is_empty() || value.is_empty() {
+                        continue;
+                    }
+                    if selector == ".top nav" && name.eq_ignore_ascii_case("flex-wrap") {
+                        let cleaned = strip_css_important(value);
+                        if cleaned.eq_ignore_ascii_case("wrap") {
+                            top_nav_wraps = true;
+                        } else if cleaned.eq_ignore_ascii_case("nowrap") {
+                            return Err(format!(
+                                "site/styles.css disables wrapping on top navigation with '{selector} {{ {name}: {value}; }}'"
+                            ));
+                        }
+                    }
+                    let Some(effect) = parse_css_hide_effect(name, value) else {
+                        continue;
+                    };
+                    match kind {
+                        TopNavSelectorKind::Unrelated => {}
+                        TopNavSelectorKind::AllowedHide(allowed) if allowed.permits(effect) => {}
+                        TopNavSelectorKind::AllowedHide(_) | TopNavSelectorKind::TargetsNav => {
+                            return Err(format!(
+                                "site/styles.css hides top navigation with '{selector} {{ {name}: {value}; }}'"
+                            ));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    if blocks_checked == 0 {
+        return Err("site/styles.css has no CSS rules".to_owned());
+    }
+    if !top_nav_wraps {
+        return Err("site/styles.css does not set 'flex-wrap: wrap' on '.top nav'".to_owned());
     }
     Ok(())
 }
@@ -943,7 +1151,24 @@ fn check_top_nav_links_visible(html: &str, css: &str) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!css.is_empty());
     let header = extract_tag_inner(html, "<header class=\"top\"", "</header>")?;
-    let nav = extract_tag_inner(header, "<nav aria-label=\"Site\">", "</nav>")?;
+    let (header_attrs, header_body) = header
+        .split_once('>')
+        .ok_or("unclosed <header class=\"top\"> tag")?;
+    let header_hidden = header_attrs.split_ascii_whitespace().any(|attr| {
+        attr.eq_ignore_ascii_case("hidden") || attr.to_ascii_lowercase().starts_with("hidden=")
+    });
+    if header_hidden {
+        return Err("site/index.html hides <header class=\"top\"> with hidden".to_owned());
+    }
+    if extract_html_attr(header_attrs, "aria-hidden") == Some("true") {
+        return Err(
+            "site/index.html hides <header class=\"top\"> with aria-hidden=\"true\"".to_owned(),
+        );
+    }
+    if extract_html_attr(header_attrs, "style").is_some() {
+        return Err("site/index.html sets inline style on <header class=\"top\">".to_owned());
+    }
+    let nav = extract_tag_inner(header_body, "<nav aria-label=\"Site\">", "</nav>")?;
     let reference_link =
         "<a href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\">Reference</a>";
     if !nav.contains(reference_link) {
@@ -1199,19 +1424,53 @@ fn site_top_nav_visibility_detects_drift() {
     let html = manifest_file("site/index.html");
     let css = manifest_file("site/styles.css");
 
-    let missing_reference = mutated(
-        &html,
-        "<a href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\">Reference</a>",
-        "",
-    );
-    assert!(check_top_nav_links_visible(&missing_reference, &css).is_err());
+    for (from, to) in [
+        (
+            "<a href=\"https://github.com/lorenzolfm/elo/blob/main/docs/reference.md\">Reference</a>",
+            "",
+        ),
+        (
+            "<header class=\"top\" data-over=\"orange\">",
+            "<header class=\"top\" hidden data-over=\"orange\">",
+        ),
+        (
+            "<header class=\"top\" data-over=\"orange\">",
+            "<header class=\"top\" aria-hidden=\"true\" data-over=\"orange\">",
+        ),
+        (
+            "<header class=\"top\" data-over=\"orange\">",
+            "<header class=\"top\" style=\"display: none\" data-over=\"orange\">",
+        ),
+        (
+            "<nav aria-label=\"Site\">",
+            "<nav aria-label=\"Site\" hidden>",
+        ),
+    ] {
+        let drifted = mutated(&html, from, to);
+        assert!(check_top_nav_links_visible(&drifted, &css).is_err(), "{to}");
+    }
 
     for extra in [
         "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .top nav a:nth-child(2) { display: none; } }",
         "@media (max-width: 345px) { .top nav a:nth-child(2) { visibility: hidden; } }",
+        "@media (max-width: 759px) { @supports (display: flex) { .top nav { display: none; } } }",
+        "@charset \"utf-8\"; .top nav { display: none; }",
         ".top nav a:nth-child(2) { display: none; }",
+        ".top nav a:nth-child(2) { display: none !important; }",
+        ".top nav a:nth-child(2) { DISPLAY: NONE; }",
+        ".top nav a:nth-child(2) { visibility: collapse; }",
+        ".top nav a:nth-child(2) { content-visibility: hidden; }",
+        ".top nav a:nth-child(2) { opacity: 0; }",
         ".top nav { display: none; }",
         ".top a { display: none; }",
+        "header { display: none; }",
+        "header a:nth-child(2) { display: none; }",
+        ".live .top.gone { visibility: hidden; }",
+        ".live .top.gone:not(:focus-within) { display: none; }",
+        ".top .height ~ a { display: none; }",
+        "[aria-label=\"Site\"] { display: none; }",
+        "a[href*=\"reference.md\"] { display: none; }",
+        "@media (max-width: 345px) { .top nav { flex-wrap: nowrap; } }",
     ] {
         let hidden = format!("{css}\n{extra}");
         assert!(
@@ -1219,6 +1478,17 @@ fn site_top_nav_visibility_detects_drift() {
             "{extra}"
         );
     }
+
+    let without_wrap = mutated(&css, "flex-wrap: wrap; ", "");
+    assert!(check_top_nav_links_visible(&html, &without_wrap).is_err());
+
+    let deep_nesting = format!(
+        "{css}\n{}{}{}",
+        "@media all { ".repeat(CSS_NESTING_MAX + 1),
+        ".unused { color: red; }",
+        " }".repeat(CSS_NESTING_MAX + 1),
+    );
+    assert!(check_top_nav_links_visible(&html, &deep_nesting).is_err());
 }
 
 #[test]
