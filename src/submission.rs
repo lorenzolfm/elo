@@ -303,33 +303,44 @@ fn check_on_branch(
 }
 
 fn block_refs(branch: &[SharedBlock]) -> Vec<&crate::block::CheckedBlock> {
+    assert!(!branch.is_empty());
     branch.iter().map(std::convert::AsRef::as_ref).collect()
 }
 
-fn trial_connect_pooled(
+fn trial_connect_pooled<'a, 'b>(
     chain: &mut crate::chain::ChainInner,
     pool: &mut BlockPool,
     fork_height: usize,
     headers: &[crate::block::BlockHeader],
-    blocks: &[&crate::block::CheckedBlock],
+    blocks: &'b [&'a crate::block::CheckedBlock],
     index_submitted: usize,
-) -> Result<usize, SubmitError> {
+) -> Result<&'b [&'a crate::block::CheckedBlock], SubmitError> {
+    assert!(!blocks.is_empty());
+    assert!(blocks.len() <= POOL_BLOCKS_MAX + 1);
+    assert_eq!(headers.len(), blocks.len());
+    assert!(fork_height <= chain.connected_height());
     assert!(index_submitted < blocks.len());
-    match chain.trial_connect(fork_height, headers, blocks) {
-        Ok(_) => Ok(blocks.len()),
+    let valid = match chain.trial_connect(fork_height, headers, blocks) {
+        Ok(_) => blocks,
         Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
             assert!(index < blocks.len());
             for invalid in &blocks[index..] {
                 pool.remove(invalid.position().hash());
+                assert!(pool.get(invalid.position().hash()).is_none());
             }
             match index.cmp(&index_submitted) {
-                std::cmp::Ordering::Less => Err(Reject::Inconclusive.into()),
-                std::cmp::Ordering::Equal => Err(Reject::Connect(error).into()),
-                std::cmp::Ordering::Greater => Ok(index),
+                std::cmp::Ordering::Less => return Err(Reject::Inconclusive.into()),
+                std::cmp::Ordering::Equal => return Err(Reject::Connect(error).into()),
+                std::cmp::Ordering::Greater => &blocks[..index],
             }
         }
-        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
-    }
+        Err(crate::chain::ConnectBlocksError::Storage(error)) => {
+            return Err(SubmitError::Storage(error));
+        }
+    };
+    assert!(valid.len() > index_submitted);
+    assert!(valid.len() <= blocks.len());
+    Ok(valid)
 }
 
 fn trial_connect(
@@ -338,6 +349,10 @@ fn trial_connect(
     headers: &[crate::block::BlockHeader],
     blocks: &[&crate::block::CheckedBlock],
 ) -> Result<crate::transaction::Amount, SubmitError> {
+    assert!(!blocks.is_empty());
+    assert!(blocks.len() <= BRANCH_BLOCKS_MAX);
+    assert_eq!(headers.len(), blocks.len());
+    assert!(fork_height <= chain.connected_height());
     match chain.trial_connect(fork_height, headers, blocks) {
         Ok(fees) => Ok(fees),
         Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
@@ -423,7 +438,7 @@ fn submit_known(
     let headers: Vec<crate::block::BlockHeader> =
         branch.iter().map(|block| block.header()).collect();
     let blocks = block_refs(&branch);
-    let valid_len = trial_connect_pooled(
+    let valid = trial_connect_pooled(
         chain,
         pool,
         connected_height,
@@ -433,7 +448,7 @@ fn submit_known(
     )?;
     Ok(Accepted {
         fork_height: None,
-        connected: connect(chain, &blocks[..valid_len])?,
+        connected: connect(chain, valid)?,
     })
 }
 
@@ -475,17 +490,14 @@ pub(crate) fn submit(
         return Err(Reject::Inconclusive.into());
     }
     let blocks = block_refs(&branch);
-    let valid_len = trial_connect_pooled(
-        chain,
-        pool,
-        fork_height,
-        &headers,
-        &blocks,
-        blocks.len() - 1,
-    )?;
-    assert_eq!(valid_len, blocks.len());
+    let index_submitted = blocks
+        .len()
+        .checked_sub(1)
+        .expect("a submitted branch has a block");
+    let valid = trial_connect_pooled(chain, pool, fork_height, &headers, &blocks, index_submitted)?;
+    assert_eq!(valid.len(), blocks.len());
 
-    commit_and_connect(chain, fork_height, headers, &blocks)
+    commit_and_connect(chain, fork_height, headers, valid)
 }
 
 pub(crate) fn submit_branch(
