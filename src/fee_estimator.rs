@@ -35,11 +35,30 @@ const LONG: Horizon = Horizon {
     sufficient_txs: 0.1,
 };
 
+pub(crate) const SHORT_PERIODS: usize = SHORT.periods;
+pub(crate) const MEDIUM_PERIODS: usize = MEDIUM.periods;
+pub(crate) const LONG_PERIODS: usize = LONG.periods;
+
+pub(crate) const BUCKETS_COUNT: usize = 237;
+
 pub(crate) const TARGET_MAX: usize = LONG.target_max();
 
+pub(crate) const STALE_GAP_MAX: usize = TARGET_MAX;
+
 const _: () = assert!(TARGET_MAX == 1_008);
+const _: () = assert!(STALE_GAP_MAX == 1_008);
+const _: () = assert!(SHORT_PERIODS == 12);
+const _: () = assert!(MEDIUM_PERIODS == 24);
+const _: () = assert!(LONG_PERIODS == 42);
+const _: () = assert!(BUCKETS_COUNT == 237);
 const _: () = assert!(SHORT.target_max() < MEDIUM.target_max());
 const _: () = assert!(MEDIUM.target_max() < LONG.target_max());
+const _: () = assert!(SHORT.decay > 0.0);
+const _: () = assert!(SHORT.decay < 1.0);
+const _: () = assert!(MEDIUM.decay > 0.0);
+const _: () = assert!(MEDIUM.decay < 1.0);
+const _: () = assert!(LONG.decay > 0.0);
+const _: () = assert!(LONG.decay < 1.0);
 
 #[derive(Clone, Copy, Debug)]
 struct Horizon {
@@ -89,13 +108,58 @@ impl Stats {
         for (old, waiting) in self.waiting_old.iter_mut().zip(&mut self.waiting[slot]) {
             *old += std::mem::take(waiting);
         }
-        let decay = self.horizon.decay;
+        self.decay();
+    }
+
+    fn decay(&mut self) {
+        self.scale(self.horizon.decay);
+    }
+
+    fn decay_by(&mut self, blocks: usize) {
+        assert!(blocks <= STALE_GAP_MAX);
+        if blocks == 0 {
+            return;
+        }
+        let exponent = i32::try_from(blocks).expect("stale gap fits in i32");
+        let factor = self.horizon.decay.powi(exponent);
+        self.scale(factor);
+    }
+
+    fn scale(&mut self, factor: f64) {
+        assert!(factor.is_finite());
+        assert!(factor > 0.0);
+        assert!(factor < 1.0);
         self.confirmed
             .iter_mut()
             .chain(&mut self.rate_sums)
             .chain(self.confirmed_within.iter_mut().flatten())
             .chain(self.failed_within.iter_mut().flatten())
-            .for_each(|average| *average *= decay);
+            .for_each(|average| *average *= factor);
+    }
+
+    fn snapshot(&self) -> SavedHorizon {
+        SavedHorizon::new(
+            self.horizon.periods,
+            self.confirmed.len(),
+            self.confirmed.clone(),
+            self.rate_sums.clone(),
+            self.confirmed_within.clone(),
+            self.failed_within.clone(),
+        )
+    }
+
+    fn from_saved(horizon: Horizon, buckets_count: usize, saved: SavedHorizon) -> Stats {
+        assert_eq!(saved.periods(), horizon.periods);
+        assert_eq!(saved.buckets_count(), buckets_count);
+        Stats {
+            horizon,
+            confirmed: saved.confirmed,
+            rate_sums: saved.rate_sums,
+            confirmed_within: saved.confirmed_within,
+            failed_within: saved.failed_within,
+            waiting: vec![vec![0; buckets_count]; horizon.target_max()],
+            waiting_old: vec![0; buckets_count],
+        }
     }
 
     fn add(&mut self, height: usize, bucket: usize) {
@@ -215,6 +279,182 @@ pub(crate) struct Estimate {
     pub(crate) target: usize,
 }
 
+fn assert_non_negative_finite_slice(values: &[f64]) {
+    for &value in values {
+        assert!(value.is_finite(), "{value}");
+        assert!(!value.is_sign_negative(), "{value}");
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedHorizon {
+    confirmed: Vec<f64>,
+    rate_sums: Vec<f64>,
+    confirmed_within: Vec<Vec<f64>>,
+    failed_within: Vec<Vec<f64>>,
+}
+
+impl SavedHorizon {
+    pub(crate) fn new(
+        periods: usize,
+        buckets_count: usize,
+        confirmed: Vec<f64>,
+        rate_sums: Vec<f64>,
+        confirmed_within: Vec<Vec<f64>>,
+        failed_within: Vec<Vec<f64>>,
+    ) -> SavedHorizon {
+        assert!(periods >= 1);
+        assert!(buckets_count >= 1);
+        assert_eq!(confirmed.len(), buckets_count);
+        assert_eq!(rate_sums.len(), buckets_count);
+        assert_eq!(confirmed_within.len(), periods);
+        assert_eq!(failed_within.len(), periods);
+        assert_non_negative_finite_slice(&confirmed);
+        assert_non_negative_finite_slice(&rate_sums);
+        for row in &confirmed_within {
+            assert_eq!(row.len(), buckets_count);
+            assert_non_negative_finite_slice(row);
+        }
+        for row in &failed_within {
+            assert_eq!(row.len(), buckets_count);
+            assert_non_negative_finite_slice(row);
+        }
+        SavedHorizon {
+            confirmed,
+            rate_sums,
+            confirmed_within,
+            failed_within,
+        }
+    }
+
+    pub(crate) fn periods(&self) -> usize {
+        self.confirmed_within.len()
+    }
+
+    pub(crate) fn buckets_count(&self) -> usize {
+        self.confirmed.len()
+    }
+
+    pub(crate) fn confirmed(&self) -> &[f64] {
+        &self.confirmed
+    }
+
+    pub(crate) fn rate_sums(&self) -> &[f64] {
+        &self.rate_sums
+    }
+
+    pub(crate) fn confirmed_within(&self) -> &[Vec<f64>] {
+        &self.confirmed_within
+    }
+
+    pub(crate) fn failed_within(&self) -> &[Vec<f64>] {
+        &self.failed_within
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedHeights {
+    first_height: std::num::NonZeroU64,
+    best_height: u64,
+}
+
+impl ConfirmedHeights {
+    pub(crate) fn new(
+        first_height: std::num::NonZeroU64,
+        best_height: u64,
+    ) -> Option<ConfirmedHeights> {
+        if first_height.get() <= best_height {
+            Some(ConfirmedHeights {
+                first_height,
+                best_height,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn first_height(self) -> std::num::NonZeroU64 {
+        self.first_height
+    }
+
+    pub(crate) fn best_height(self) -> u64 {
+        self.best_height
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedHeights {
+    Tracking { best_height: u64 },
+    Confirmed(ConfirmedHeights),
+}
+
+impl SavedHeights {
+    pub(crate) fn best_height(self) -> u64 {
+        match self {
+            SavedHeights::Tracking { best_height } => best_height,
+            SavedHeights::Confirmed(confirmed) => confirmed.best_height(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedPopulated {
+    heights: SavedHeights,
+    short: SavedHorizon,
+    medium: SavedHorizon,
+    long: SavedHorizon,
+}
+
+impl SavedPopulated {
+    pub(crate) fn new(
+        heights: SavedHeights,
+        short: SavedHorizon,
+        medium: SavedHorizon,
+        long: SavedHorizon,
+    ) -> SavedPopulated {
+        let buckets_count = short.buckets_count();
+        assert!(buckets_count >= 1);
+        assert!(u32::try_from(buckets_count).is_ok());
+        assert_eq!(short.periods(), SHORT_PERIODS);
+        assert_eq!(medium.periods(), MEDIUM_PERIODS);
+        assert_eq!(long.periods(), LONG_PERIODS);
+        assert_eq!(medium.buckets_count(), buckets_count);
+        assert_eq!(long.buckets_count(), buckets_count);
+        SavedPopulated {
+            heights,
+            short,
+            medium,
+            long,
+        }
+    }
+
+    pub(crate) fn heights(&self) -> SavedHeights {
+        self.heights
+    }
+
+    pub(crate) fn buckets_count(&self) -> usize {
+        self.short.buckets_count()
+    }
+
+    pub(crate) fn short(&self) -> &SavedHorizon {
+        &self.short
+    }
+
+    pub(crate) fn medium(&self) -> &SavedHorizon {
+        &self.medium
+    }
+
+    pub(crate) fn long(&self) -> &SavedHorizon {
+        &self.long
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum SavedFeeEstimator {
+    Empty,
+    Populated(Box<SavedPopulated>),
+}
+
 #[derive(Debug)]
 pub(crate) struct FeeEstimator {
     bucket_ends: Vec<f64>,
@@ -241,13 +481,19 @@ fn min_estimate(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
+fn build_bucket_ends() -> Vec<f64> {
+    let mut bucket_ends: Vec<f64> = std::iter::successors(Some(RATE_MIN), |end| {
+        Some(end * RATE_SPACING).filter(|&end| end <= RATE_MAX)
+    })
+    .collect();
+    bucket_ends.push(RATE_INFINITE);
+    assert_eq!(bucket_ends.len(), BUCKETS_COUNT);
+    bucket_ends
+}
+
 impl FeeEstimator {
     pub(crate) fn new() -> FeeEstimator {
-        let mut bucket_ends: Vec<f64> = std::iter::successors(Some(RATE_MIN), |end| {
-            Some(end * RATE_SPACING).filter(|&end| end <= RATE_MAX)
-        })
-        .collect();
-        bucket_ends.push(RATE_INFINITE);
+        let bucket_ends = build_bucket_ends();
         let buckets_count = bucket_ends.len();
         FeeEstimator {
             bucket_ends,
@@ -259,6 +505,78 @@ impl FeeEstimator {
             first_height: None,
             has_data: false,
         }
+    }
+
+    pub(crate) fn snapshot(&self) -> SavedFeeEstimator {
+        assert_eq!(self.bucket_ends.len(), BUCKETS_COUNT);
+        if !self.has_data {
+            assert!(self.first_height.is_none());
+            assert!(self.tracked.is_empty());
+            return SavedFeeEstimator::Empty;
+        }
+        let best_height = u64::try_from(self.best_height).expect("height fits in u64");
+        let heights = match self.first_height {
+            Some(first_height) => {
+                let first_height = u64::try_from(first_height).expect("height fits in u64");
+                let first_height =
+                    std::num::NonZeroU64::new(first_height).expect("first_height is non-zero");
+                let confirmed = ConfirmedHeights::new(first_height, best_height)
+                    .expect("first_height <= best_height");
+                SavedHeights::Confirmed(confirmed)
+            }
+            None => SavedHeights::Tracking { best_height },
+        };
+        SavedFeeEstimator::Populated(Box::new(SavedPopulated::new(
+            heights,
+            self.short.snapshot(),
+            self.medium.snapshot(),
+            self.long.snapshot(),
+        )))
+    }
+
+    pub(crate) fn from_saved(saved: SavedFeeEstimator, connected_height: usize) -> FeeEstimator {
+        let SavedFeeEstimator::Populated(populated) = saved else {
+            return FeeEstimator::new();
+        };
+        assert_eq!(populated.buckets_count(), BUCKETS_COUNT);
+        let Ok(best_height) = usize::try_from(populated.heights.best_height()) else {
+            return FeeEstimator::new();
+        };
+        let first_height = match populated.heights {
+            SavedHeights::Tracking { .. } => None,
+            SavedHeights::Confirmed(confirmed) => {
+                let height = usize::try_from(confirmed.first_height().get())
+                    .expect("first_height <= best_height fits in usize");
+                assert!(height <= best_height);
+                Some(height)
+            }
+        };
+        let Some(gap) = connected_height.checked_sub(best_height) else {
+            return FeeEstimator::new();
+        };
+        if gap > STALE_GAP_MAX {
+            return FeeEstimator::new();
+        }
+
+        let bucket_ends = build_bucket_ends();
+        let buckets_count = bucket_ends.len();
+        let mut estimator = FeeEstimator {
+            bucket_ends,
+            short: Stats::from_saved(SHORT, buckets_count, populated.short),
+            medium: Stats::from_saved(MEDIUM, buckets_count, populated.medium),
+            long: Stats::from_saved(LONG, buckets_count, populated.long),
+            tracked: std::collections::HashMap::new(),
+            best_height: connected_height,
+            first_height,
+            has_data: true,
+        };
+        if gap > 0 {
+            for stats in estimator.all() {
+                stats.decay_by(gap);
+            }
+        }
+        assert_eq!(estimator.best_height, connected_height);
+        estimator
     }
 
     fn all(&mut self) -> [&mut Stats; 3] {
@@ -696,5 +1014,103 @@ mod tests {
             }
         }
         assert!(next.is_none());
+    }
+
+    #[test]
+    fn snapshot_and_from_saved_produce_identical_estimates() {
+        let mut estimator = trained(200);
+        estimator.connect_block(201, std::iter::empty());
+        let saved = estimator.snapshot();
+        let mut restored = FeeEstimator::from_saved(saved, 201);
+        assert_eq!(restored.best_height, 201);
+        assert_eq!(restored.first_height, estimator.first_height);
+        assert!(restored.has_data);
+        assert!(restored.tracked.is_empty());
+
+        for target in [1, 2, 6, 12, 24, 48, 100] {
+            for mode in [Mode::Economical, Mode::Conservative] {
+                assert_eq!(
+                    restored.estimate(target, mode),
+                    estimator.estimate(target, mode),
+                    "target={target} mode={mode:?}"
+                );
+            }
+        }
+
+        restored.connect_block(202, std::iter::empty());
+        assert_eq!(restored.best_height, 202);
+    }
+
+    #[test]
+    fn from_saved_reconciles_forward_gaps_staleness_and_rollbacks_without_panicking() {
+        let estimator = trained(200);
+        let saved = estimator.snapshot();
+
+        let mut forward = FeeEstimator::from_saved(saved.clone(), 210);
+        assert_eq!(forward.best_height, 210);
+        assert!(forward.has_data);
+        let expected_decay = super::SHORT.decay.powi(10);
+        for (after, before) in forward
+            .short
+            .confirmed
+            .iter()
+            .zip(&estimator.short.confirmed)
+        {
+            assert!((*after - *before * expected_decay).abs() < 1e-9);
+        }
+        assert!(forward.estimate(6, Mode::Economical).sat_per_kvb.is_some());
+        forward.connect_block(211, std::iter::empty());
+        assert_eq!(forward.best_height, 211);
+
+        let mut at_limit = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX);
+        assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX);
+        assert!(at_limit.has_data);
+        at_limit.connect_block(200 + super::STALE_GAP_MAX + 1, std::iter::empty());
+        assert_eq!(at_limit.best_height, 200 + super::STALE_GAP_MAX + 1);
+
+        let mut stale = FeeEstimator::from_saved(saved.clone(), 200 + super::STALE_GAP_MAX + 1);
+        assert!(!stale.has_data);
+        assert_eq!(stale.best_height, 0);
+        assert_eq!(stale.estimate(6, Mode::Economical).sat_per_kvb, None);
+        stale.connect_block(200 + super::STALE_GAP_MAX + 2, std::iter::empty());
+        assert_eq!(stale.best_height, 200 + super::STALE_GAP_MAX + 2);
+
+        let mut rolled_back = FeeEstimator::from_saved(saved, 150);
+        assert!(!rolled_back.has_data);
+        assert_eq!(rolled_back.best_height, 0);
+        assert_eq!(rolled_back.estimate(6, Mode::Economical).sat_per_kvb, None);
+        rolled_back.connect_block(151, std::iter::empty());
+        assert_eq!(rolled_back.best_height, 151);
+
+        let empty_saved = FeeEstimator::new().snapshot();
+        assert_eq!(empty_saved, super::SavedFeeEstimator::Empty);
+        let mut restored_empty = FeeEstimator::from_saved(empty_saved, 50);
+        assert!(!restored_empty.has_data);
+        restored_empty.connect_block(51, std::iter::empty());
+        assert_eq!(restored_empty.best_height, 51);
+
+        let mut tracking = FeeEstimator::new();
+        let evicted = txid(0, 1, 0);
+        tracking.add(evicted, 0, RATE_STEP);
+        for height in 1..=5 {
+            tracking.connect_block(height, std::iter::empty());
+        }
+        tracking.remove(evicted);
+        let tracking_saved = tracking.snapshot();
+        assert!(matches!(
+            tracking_saved,
+            super::SavedFeeEstimator::Populated(ref populated)
+                if matches!(populated.heights(), super::SavedHeights::Tracking { best_height: 5 })
+        ));
+        let mut restored_tracking = FeeEstimator::from_saved(tracking_saved, 5);
+        assert!(restored_tracking.has_data);
+        assert_eq!(restored_tracking.best_height, 5);
+        assert_eq!(restored_tracking.first_height, None);
+        assert_eq!(
+            restored_tracking.short.failed_within,
+            tracking.short.failed_within
+        );
+        restored_tracking.connect_block(6, std::iter::empty());
+        assert_eq!(restored_tracking.best_height, 6);
     }
 }

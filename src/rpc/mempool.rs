@@ -171,7 +171,7 @@ pub(super) const ESTIMATE_SMART_FEE_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Util,
     name: "estimatesmartfee",
     synopsis: "estimatesmartfee conf_target ( \"estimate_mode\" )",
-    description: "Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started.",
+    description: "Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks.",
     args: &ESTIMATE_SMART_FEE_ARGS,
     result: "\
 {

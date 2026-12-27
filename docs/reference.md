@@ -277,7 +277,7 @@ elo --datadir /tmp/elo-data --signetchallenge <hex> --signetseednode <host[:port
 
 elo derives the P2P magic from the challenge: the first 4 bytes of the double
 SHA-256 of the script with its compact-size length. This magic goes into the v1
-frames, the BIP324 handshake, the block storage, `addrman.dat`, `anchors.dat` and `mempool.dat`.
+frames, the BIP324 handshake, the block storage, `addrman.dat`, `anchors.dat`, `mempool.dat` and `fee_estimates.dat`.
 The state of a custom signet is in `<datadir>/signet_<magic>/`, with the magic in
 8 hex digits. The challenge of the global signet selects the global signet, with
 its directory `<datadir>/signet/`.
@@ -407,7 +407,7 @@ this host: its async runtime or its signal handlers do not start, it cannot
 listen on the address of `--metrics` or `--rpc`, it cannot write the RPC cookie
 file, a write to stdout fails, a read of `/dev/urandom` fails, its ASMap or
 script pool or index fails, its storage fails or is locked or corrupt, the read
-of `addrman.dat` or `mempool.dat` at a start or its write at a stop hits an I/O fault, or the
+of `addrman.dat`, `mempool.dat` or `fee_estimates.dat` at a start or its write at a stop hits an I/O fault, or the
 read or delete of `anchors.dat` at a start or its write at a stop fails. elo
 also exits with 1 when the peer that you name is on a different network
 (wrong magic), has a protocol version that is too old, or does not serve
@@ -432,7 +432,7 @@ level=info event=stop signal=SIGTERM
 | `event` | `level` | Fields after `event` |
 | --- | --- | --- |
 | `start` | `info` | `version` `network` `transport` `script_threads`: elo is about to open storage. `v2` allows fallback to v1 and `v1` forces v1. With persistent storage, also `datadir`. With in-memory storage, also `storage=memory`. With a loaded configuration file, also `config` `config_source` (`cli` for `--conf`, `auto` for `<datadir>/elo.toml`) |
-| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. With `--electrumindex`, also `electrum`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
+| `ready` | `info` | `headers` `blocks` `hash` `elapsed_ms`: storage, `mempool.dat`, `fee_estimates.dat` and enabled indexes have opened in `elapsed_ms` milliseconds. `headers` is the best header height. `blocks` and `hash` identify the last connected block. With `--blockfilterindex`, also `blockfilter`. With `--txindex`, also `txpos` `txid`. With `--electrumindex`, also `electrum`. These are the stored index heights (0 for a fresh index). Index catch-up and network listeners start later |
 | `asmap` | `info` | `source` `bytes` `version`: the loaded ASMap (`source` is `embedded` or the `--asmap` path) |
 | `proxy` | `info` | `onlynet`: outbound proxy and network routing configuration, emitted at startup when `--proxy`, `--onion`, or `--onlynet` is set. With `--proxy`, also `proxy`. With `--onion`, also `onion` |
 | `bootstrap` | `warn` | `reason`: automatic mode started under `--onlynet onion` with no manual peers, no anchors, and no reachable addresses in `addrman.dat`, or on a custom signet with no seed nodes and none of these |
@@ -460,9 +460,9 @@ level=info event=stop signal=SIGTERM
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
 | `relay_lag` | `warn` | `skipped`: the transaction relay broadcast receiver lagged and skipped `skipped` announcements, at most one line each 5 s |
 | `migrate` | `info` | `phase` `from` `to` `headers` `blocks` `height`: in-place storage format migration (`phase` is `start`, `replay`, `done`, or `recover`; `headers` is emitted for `start`, `done`, and `recover`, and `height` during `replay`) |
-| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat` or `mempool.dat` at startup (`action=reset`) |
+| `peer_cache` | `warn` | `file` `action` `reason`: a periodic `addrman.dat` write failed (`action=save`) or elo reset a corrupt `addrman.dat`, `anchors.dat`, `mempool.dat` or `fee_estimates.dat` at startup (`action=reset`) |
 | `end` | `warn` | `destination` `reason` `wait_ms`: elo dials again after `wait_ms`. `destination` is what the dial looked up or dialed: the peer of the command line, also a name, or the seed, such as `seed.bitcoin.sipa.be.:8333`. `peer` is always the address of a connection |
-| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat` and `mempool.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
+| `stopping` | `info` | `signal` or `reason=rpc` `phase`: elo is stopping. One line when the stop starts and one at each change of `phase`, which is `startup` (before elo is ready), `index_drain` (finish the index batch, with an index only), `utxo_flush` (write the UTXO set to disk) or `peer_cache` (write `anchors.dat`, `addrman.dat`, `mempool.dat` and `fee_estimates.dat`, with `--datadir` only). A signal during the stop, also after a fault, gives a line with that signal and the current `phase`, at most one each second |
 | `exit` | `error` | `reason`: a fault of this host, or a peer that you name that a new dial cannot fix, and elo exits with 1 |
 | `stop` | `info` | `signal` or `reason=rpc`: elo exits with 0 |
 | `panic` | `error` | `reason`: a bug, and elo exits with 101. The full text of the panic, and the backtrace with `RUST_BACKTRACE=1`, go to stderr after the line |
@@ -757,7 +757,7 @@ progress continue. Send the request again later.
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
-| `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks, from the blocks seen since the node started. |
+| `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |
 
@@ -891,9 +891,10 @@ too.
 and `getmempoolcluster` return error `-5` when the transaction is not in the mempool, and
 `getmempoolancestors` and `getmempooldescendants` omit the queried transaction itself.
 `getmempoolfeeratediagram` starts at `(0, 0)` with cumulative weight and fee in BTC.
-`gettxspendingprevout` takes between 1 and 4,096 outputs and has no `options` parameter. `estimatesmartfee` learns from the blocks
-that confirm transactions of the mempool. It gives `errors` in place of `feerate` until it has seen
-enough of them, and again after each restart.
+`gettxspendingprevout` takes between 1 and 4,096 outputs and has no `options` parameter.
+`estimatesmartfee` learns from the blocks that confirm transactions of the mempool and persists its
+statistics to `fee_estimates.dat` across clean restarts. It gives `errors` in place of `feerate`
+until it has seen enough confirmations.
 
 ### Mining
 
@@ -1167,9 +1168,9 @@ a row in `SEED_ENDS`, which holds how the seed ends. To check the rows, run
 `cargo test --lib`. It also fails on the new inputs of a random run, because they have
 no row. `nix build .#elo-fuzz` sees only tracked files.
 
-Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `machines`, `mempool`,
-`mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`, `utxo`,
-`v2_frame` and `zmq`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These
+Unit tests also replay the seeds of `cluster_linearize`, `config_toml`, `fee_persist`, `machines`,
+`mempool`, `mempool_accept`, `mempool_persist`, `policy`, `simulator`, `txgraph`, `utreexo_forest`,
+`utxo`, `v2_frame` and `zmq`. The seeds of `mempool_accept` must reach each outcome in `OUTCOMES`. These
 tests run in `elo-test`, so a rule change that breaks the seeds fails on its pull request. Then add
 a seed for each outcome that is missing.
 

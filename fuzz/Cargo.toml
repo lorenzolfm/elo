@@ -215,6 +215,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fee_persist"
+path = "fuzz_targets/fee_persist.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "zmq"
 path = "fuzz_targets/zmq.rs"
 test = false

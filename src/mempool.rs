@@ -1057,6 +1057,18 @@ impl Mempool {
         estimate
     }
 
+    pub(crate) fn restore_fee_estimator(
+        &mut self,
+        saved: crate::fee_estimator::SavedFeeEstimator,
+        connected_height: usize,
+    ) {
+        self.estimator = crate::fee_estimator::FeeEstimator::from_saved(saved, connected_height);
+    }
+
+    pub(crate) fn fee_estimator_snapshot(&self) -> crate::fee_estimator::SavedFeeEstimator {
+        self.estimator.snapshot()
+    }
+
     pub(crate) fn mark_unbroadcast(&mut self, txid: Hash) {
         assert!(self.get(txid).is_some());
         self.unbroadcast.insert(txid);

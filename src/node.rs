@@ -351,6 +351,7 @@ pub enum ShutdownError {
     Anchors(std::io::Error),
     AddrMan(std::io::Error),
     Mempool(std::io::Error),
+    FeeEstimates(std::io::Error),
     Stdout(std::io::Error),
 }
 
@@ -362,6 +363,7 @@ impl std::fmt::Display for ShutdownError {
             ShutdownError::Anchors(error) => write!(f, "anchors: {error}"),
             ShutdownError::AddrMan(error) => write!(f, "addrman: {error}"),
             ShutdownError::Mempool(error) => write!(f, "mempool: {error}"),
+            ShutdownError::FeeEstimates(error) => write!(f, "fee estimates: {error}"),
             ShutdownError::Stdout(error) => write!(f, "stdout: {error}"),
         }
     }
@@ -1079,14 +1081,29 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     return Err(ShutdownError::ChainClosed);
                 }
             };
-            let dir = dir.clone();
+            let mempool_dir = dir.clone();
             let network = self.chain.network();
             tokio::task::spawn_blocking(move || {
-                crate::mempool_persist::save(&dir, network, &entries)
+                crate::mempool_persist::save(&mempool_dir, network, &entries)
             })
             .await
             .expect("mempool save task panicked")
             .map_err(ShutdownError::Mempool)?;
+
+            let fee_snapshot = match self.chain.fee_estimator_snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(crate::chain_owner::ChainCallError::Closed) => {
+                    return Err(ShutdownError::ChainClosed);
+                }
+            };
+            let fee_dir = dir.clone();
+            let network = self.chain.network();
+            tokio::task::spawn_blocking(move || {
+                crate::fee_persist::save(&fee_dir, network, &fee_snapshot)
+            })
+            .await
+            .expect("fee estimates save task panicked")
+            .map_err(ShutdownError::FeeEstimates)?;
         }
         warning.map_err(ShutdownError::Stdout)
     }
@@ -5246,8 +5263,10 @@ mod tests {
 
         let shut_anchors = super::ShutdownError::Anchors(std::io::Error::other("disk"));
         let shut_addrman = super::ShutdownError::AddrMan(std::io::Error::other("disk"));
+        let shut_fees = super::ShutdownError::FeeEstimates(std::io::Error::other("disk"));
         assert!(format!("{shut_anchors}").starts_with("anchors:"));
         assert!(format!("{shut_addrman}").starts_with("addrman:"));
+        assert!(format!("{shut_fees}").starts_with("fee estimates:"));
     }
 
     #[test]
