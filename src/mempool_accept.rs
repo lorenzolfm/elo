@@ -1524,7 +1524,7 @@ impl crate::mempool::Mempool {
         now: u64,
         mut on_entry: impl FnMut() -> Result<(), E>,
     ) -> Result<crate::mempool_persist::ReloadReport, crate::chain::OpenProgressError<E>> {
-        let total = entries.len() as u64;
+        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
         let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
         let mut report = crate::mempool_persist::ReloadReport::default();
         for saved in entries {

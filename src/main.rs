@@ -658,11 +658,8 @@ async fn run_opened(
         .map_err(RunFailure::Stdout)?;
     }
     match chain.mempool_load_outcome() {
-        elo::mempool_persist::LoadOutcome::Loaded => {
-            log(&elo::logging::Event::MempoolReload(
-                chain.mempool_reload_report(),
-            ))
-            .map_err(RunFailure::Stdout)?;
+        elo::mempool_persist::LoadOutcome::Loaded(report) => {
+            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::Stdout)?;
         }
         elo::mempool_persist::LoadOutcome::Missing => {}
         elo::mempool_persist::LoadOutcome::Corrupt(error) => {

@@ -724,6 +724,8 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     pending_schedule: bool,
     #[cfg(test)]
     decode_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
+    #[cfg(test)]
+    mempool_file_bytes_max: Option<usize>,
     initial_sync_peer: Option<crate::peer_manager::PeerId>,
     transport: crate::net::Transport,
     proxy: crate::net::ProxyConfig,
@@ -847,6 +849,8 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             pending_schedule: false,
             #[cfg(test)]
             decode_pause_gate: None,
+            #[cfg(test)]
+            mempool_file_bytes_max: None,
             initial_sync_peer: None,
             transport,
             proxy,
@@ -1060,17 +1064,6 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         anchors_dir: Option<&std::path::Path>,
         on_phase: impl Fn(crate::logging::StopPhase),
-        on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
-    ) -> Result<(), ShutdownError> {
-        self.shutdown_with_log_and_mempool_limit(anchors_dir, None, on_phase, on_log)
-            .await
-    }
-
-    async fn shutdown_with_log_and_mempool_limit(
-        &mut self,
-        anchors_dir: Option<&std::path::Path>,
-        mempool_file_bytes_max: Option<usize>,
-        on_phase: impl Fn(crate::logging::StopPhase),
         mut on_log: impl FnMut(&crate::logging::Event<'_>) -> std::io::Result<()>,
     ) -> Result<(), ShutdownError> {
         let now = self.now_secs(tokio::time::Instant::now());
@@ -1139,20 +1132,30 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             };
             let mempool_dir = dir.clone();
             let network = self.chain.network();
-            let report = tokio::task::spawn_blocking(move || match mempool_file_bytes_max {
-                Some(len_max) => {
-                    crate::mempool_persist::save_within(&mempool_dir, network, &entries, len_max)
+            #[cfg(test)]
+            let mempool_file_bytes_max = self.mempool_file_bytes_max;
+            let report = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(len_max) = mempool_file_bytes_max {
+                    return crate::mempool_persist::save_within(
+                        &mempool_dir,
+                        network,
+                        &entries,
+                        len_max,
+                    );
                 }
-                None => crate::mempool_persist::save(&mempool_dir, network, &entries),
+                crate::mempool_persist::save(&mempool_dir, network, &entries)
             })
             .await
             .expect("mempool save task panicked")
             .map_err(ShutdownError::Mempool)?;
-            if report.omitted > 0 {
-                let logged = on_log(&crate::logging::Event::MempoolSave(report));
-                if warning.is_ok() {
-                    warning = logged;
-                }
+            if let Some(omitted) = std::num::NonZeroU64::new(report.omitted) {
+                let logged = on_log(&crate::logging::Event::MempoolSave {
+                    saved: report.saved,
+                    omitted,
+                    bytes: report.bytes,
+                });
+                warning = warning.and(logged);
             }
 
             let fee_snapshot = match self.chain.fee_estimator_snapshot().await {
@@ -1182,6 +1185,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         if let Some(pool) = self.decode_pool.as_ref() {
             pool.set_pause_gate(gate);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mempool_file_bytes_max(&mut self, len_max: usize) {
+        self.mempool_file_bytes_max = Some(len_max);
     }
 
     #[cfg(test)]
@@ -8660,9 +8668,9 @@ mod tests {
             let mut truncated_events = Vec::new();
             {
                 let mut node = make_node();
-                node.shutdown_with_log_and_mempool_limit(
+                node.set_mempool_file_bytes_max(full_len - 1);
+                node.shutdown_with_log(
                     None,
-                    Some(full_len - 1),
                     |_| {},
                     |event| {
                         let mut buf = Vec::new();
@@ -8683,22 +8691,24 @@ mod tests {
                     "level=warn event=mempool_save saved=1 omitted=1 bytes={truncated_len}\n"
                 )]
             );
-            let (reloaded, outcome) = crate::mempool_persist::load(dir.path(), network).unwrap();
-            assert_eq!(outcome, crate::mempool_persist::LoadOutcome::Loaded);
+            let crate::mempool_persist::LoadResult::Loaded(reloaded) =
+                crate::mempool_persist::load(dir.path(), network).unwrap()
+            else {
+                panic!("truncated mempool.dat must decode cleanly");
+            };
             assert_eq!(reloaded.len(), 1);
 
+            let fee_path = dir.path().join("fee_estimates.dat");
+            std::fs::remove_file(&fee_path).unwrap();
             {
                 let mut node = make_node();
+                node.set_mempool_file_bytes_max(full_len - 1);
                 let err = node
-                    .shutdown_with_log_and_mempool_limit(
-                        None,
-                        Some(full_len - 1),
-                        |_| {},
-                        |_| Err(std::io::Error::other("broken pipe")),
-                    )
+                    .shutdown_with_log(None, |_| {}, |_| Err(std::io::Error::other("broken pipe")))
                     .await;
                 assert!(matches!(err, Err(super::ShutdownError::Stdout(_))));
             }
+            assert!(fee_path.exists());
         });
     }
 

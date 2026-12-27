@@ -220,7 +220,11 @@ pub enum Event<'a> {
         reason: &'a dyn std::fmt::Display,
     },
     MempoolReload(crate::mempool_persist::ReloadReport),
-    MempoolSave(crate::mempool_persist::SaveReport),
+    MempoolSave {
+        saved: u64,
+        omitted: std::num::NonZeroU64,
+        bytes: u64,
+    },
     RelayLag {
         skipped: u64,
     },
@@ -310,7 +314,7 @@ impl Event<'_> {
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
             Event::MempoolReload(_) => "mempool_reload",
-            Event::MempoolSave(_) => "mempool_save",
+            Event::MempoolSave { .. } => "mempool_save",
             Event::RelayLag { .. } => "relay_lag",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
@@ -353,7 +357,7 @@ impl Event<'_> {
             | Event::ZmqSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
-            | Event::MempoolSave(_)
+            | Event::MempoolSave { .. }
             | Event::RelayLag { .. }
             | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
@@ -608,11 +612,14 @@ impl Event<'_> {
                 line.field("rejected", report.rejected);
                 line.field("errors", report.errors);
             }
-            Event::MempoolSave(report) => {
-                assert!(report.omitted > 0);
-                line.field("saved", report.saved);
-                line.field("omitted", report.omitted);
-                line.field("bytes", report.bytes);
+            Event::MempoolSave {
+                saved,
+                omitted,
+                bytes,
+            } => {
+                line.field("saved", saved);
+                line.field("omitted", omitted);
+                line.field("bytes", bytes);
             }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
             Event::Migrate(event) => match event {
@@ -1354,11 +1361,11 @@ mod tests {
                 "level=info event=mempool_reload loaded=12 expired=3 rejected=2 errors=1",
             ),
             (
-                super::Event::MempoolSave(crate::mempool_persist::SaveReport {
+                super::Event::MempoolSave {
                     saved: 100,
-                    omitted: 5,
+                    omitted: std::num::NonZeroU64::new(5).unwrap(),
                     bytes: 299_999_000,
-                }),
+                },
                 "level=warn event=mempool_save saved=100 omitted=5 bytes=299999000",
             ),
             (
