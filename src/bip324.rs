@@ -17,6 +17,17 @@ pub(crate) const REKEY_INTERVAL: std::num::NonZeroU32 =
     std::num::NonZeroU32::new(224).expect("REKEY_INTERVAL is non-zero");
 const SALT_PREFIX: &[u8] = b"bitcoin_v2_shared_secret";
 const CHACHA20_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+const CHACHA20_PARALLEL_BLOCKS_U32: u32 = 4;
+const CHACHA20_PARALLEL_BLOCKS: usize = CHACHA20_PARALLEL_BLOCKS_U32 as usize;
+const CHACHA20_PARALLEL_LEN: usize = CHACHA20_PARALLEL_BLOCKS * BLOCK_LEN;
+const POLY1305_PARALLEL_BLOCKS: usize = 4;
+const POLY1305_PARALLEL_LEN: usize = POLY1305_PARALLEL_BLOCKS * POLY1305_BLOCK_LEN;
+const POLY1305_MASK44: u64 = (1u64 << 44) - 1;
+const POLY1305_MASK42: u64 = (1u64 << 42) - 1;
+const POLY1305_FULL_BLOCK_HIBIT: u64 = 1u64 << 40;
+const POLY1305_CARRY_MAX: u64 = 1u64 << 52;
+const POLY1305_H1_REDUCED_MAX: u64 = 1u64 << 45;
+const AEAD_STITCH_CHUNK_LEN: usize = 4096;
 const POLY1305_PADDING: [u8; POLY1305_BLOCK_LEN] = [0u8; POLY1305_BLOCK_LEN];
 
 const _: () = assert!(ELLSWIFT_PUBKEY_LEN == 64);
@@ -24,6 +35,16 @@ const _: () = assert!(usize::BITS >= u32::BITS);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(KEY_LEN == size_of::<[u32; 8]>());
 const _: () = assert!(POLY1305_BLOCK_LEN.is_power_of_two());
+const _: () = assert!(CHACHA20_PARALLEL_BLOCKS == 4);
+const _: () = assert!(CHACHA20_PARALLEL_LEN == 256);
+const _: () = assert!(POLY1305_PARALLEL_LEN == 64);
+const _: () = assert!(POLY1305_FULL_BLOCK_HIBIT < POLY1305_MASK42);
+const _: () = assert!(POLY1305_CARRY_MAX <= (u64::MAX - POLY1305_MASK44) / 5);
+const _: () = assert!(
+    POLY1305_MASK44 + ((POLY1305_MASK44 + POLY1305_CARRY_MAX * 5) >> 44) < POLY1305_H1_REDUCED_MAX
+);
+const _: () = assert!(AEAD_STITCH_CHUNK_LEN.is_multiple_of(CHACHA20_PARALLEL_LEN));
+const _: () = assert!(AEAD_STITCH_CHUNK_LEN.is_multiple_of(POLY1305_PARALLEL_LEN));
 const _: () = assert!(PACKET_EXPANSION == 20);
 const _: () = assert!(PACKET_CONTENTS_MAX == 0x00ff_ffff);
 const _: () = assert!(REKEY_INTERVAL.get() == 224);
@@ -81,15 +102,181 @@ fn key_to_words(key: &[u8; KEY_LEN]) -> [u32; 8] {
     words
 }
 
-fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(12);
-    state[a] = state[a].wrapping_add(state[b]);
-    state[d] = (state[d] ^ state[a]).rotate_left(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_left(7);
+#[inline(always)]
+fn add4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].wrapping_add(b[0]),
+        a[1].wrapping_add(b[1]),
+        a[2].wrapping_add(b[2]),
+        a[3].wrapping_add(b[3]),
+    ]
+}
+
+#[inline(always)]
+fn xor4(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+}
+
+#[inline(always)]
+fn rotl4(a: [u32; 4], rot: u32) -> [u32; 4] {
+    [
+        a[0].rotate_left(rot),
+        a[1].rotate_left(rot),
+        a[2].rotate_left(rot),
+        a[3].rotate_left(rot),
+    ]
+}
+
+#[inline(always)]
+fn chacha20_double_round(
+    r0: &mut [u32; 4],
+    r1: &mut [u32; 4],
+    r2: &mut [u32; 4],
+    r3: &mut [u32; 4],
+) {
+    *r0 = add4(*r0, *r1);
+    *r3 = rotl4(xor4(*r3, *r0), 16);
+    *r2 = add4(*r2, *r3);
+    *r1 = rotl4(xor4(*r1, *r2), 12);
+    *r0 = add4(*r0, *r1);
+    *r3 = rotl4(xor4(*r3, *r0), 8);
+    *r2 = add4(*r2, *r3);
+    *r1 = rotl4(xor4(*r1, *r2), 7);
+
+    *r1 = [r1[1], r1[2], r1[3], r1[0]];
+    *r2 = [r2[2], r2[3], r2[0], r2[1]];
+    *r3 = [r3[3], r3[0], r3[1], r3[2]];
+
+    *r0 = add4(*r0, *r1);
+    *r3 = rotl4(xor4(*r3, *r0), 16);
+    *r2 = add4(*r2, *r3);
+    *r1 = rotl4(xor4(*r1, *r2), 12);
+    *r0 = add4(*r0, *r1);
+    *r3 = rotl4(xor4(*r3, *r0), 8);
+    *r2 = add4(*r2, *r3);
+    *r1 = rotl4(xor4(*r1, *r2), 7);
+
+    *r1 = [r1[3], r1[0], r1[1], r1[2]];
+    *r2 = [r2[2], r2[3], r2[0], r2[1]];
+    *r3 = [r3[1], r3[2], r3[3], r3[0]];
+}
+
+#[inline(always)]
+fn chacha20_block_rows(
+    key_row0: [u32; 4],
+    key_row1: [u32; 4],
+    counter_row: [u32; 4],
+) -> [[u32; 4]; 4] {
+    let mut r0 = CHACHA20_CONSTANTS;
+    let mut r1 = key_row0;
+    let mut r2 = key_row1;
+    let mut r3 = counter_row;
+
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+    chacha20_double_round(&mut r0, &mut r1, &mut r2, &mut r3);
+
+    [
+        add4(r0, CHACHA20_CONSTANTS),
+        add4(r1, key_row0),
+        add4(r2, key_row1),
+        add4(r3, counter_row),
+    ]
+}
+
+#[inline(always)]
+fn load_u32x4(bytes: &[u8; 16]) -> [u32; 4] {
+    let (words, remainder) = bytes.as_chunks::<4>();
+    assert!(remainder.is_empty());
+    [
+        u32::from_le_bytes(words[0]),
+        u32::from_le_bytes(words[1]),
+        u32::from_le_bytes(words[2]),
+        u32::from_le_bytes(words[3]),
+    ]
+}
+
+#[inline(always)]
+fn store_u32x4(bytes: &mut [u8; 16], row: [u32; 4]) {
+    let (words, remainder) = bytes.as_chunks_mut::<4>();
+    assert!(remainder.is_empty());
+    words[0] = row[0].to_le_bytes();
+    words[1] = row[1].to_le_bytes();
+    words[2] = row[2].to_le_bytes();
+    words[3] = row[3].to_le_bytes();
+}
+
+#[inline(always)]
+fn write_block_rows(rows: &[[u32; 4]; 4], output: &mut [u8; BLOCK_LEN]) {
+    let (out_rows, remainder) = output.as_chunks_mut::<16>();
+    assert!(remainder.is_empty());
+    store_u32x4(&mut out_rows[0], rows[0]);
+    store_u32x4(&mut out_rows[1], rows[1]);
+    store_u32x4(&mut out_rows[2], rows[2]);
+    store_u32x4(&mut out_rows[3], rows[3]);
+}
+
+#[inline(always)]
+fn xor_block_rows_same_len(
+    rows: &[[u32; 4]; 4],
+    input: &[u8; BLOCK_LEN],
+    output: &mut [u8; BLOCK_LEN],
+) {
+    let (in_rows, in_remainder) = input.as_chunks::<16>();
+    let (out_rows, out_remainder) = output.as_chunks_mut::<16>();
+    assert!(in_remainder.is_empty());
+    assert!(out_remainder.is_empty());
+    store_u32x4(&mut out_rows[0], xor4(load_u32x4(&in_rows[0]), rows[0]));
+    store_u32x4(&mut out_rows[1], xor4(load_u32x4(&in_rows[1]), rows[1]));
+    store_u32x4(&mut out_rows[2], xor4(load_u32x4(&in_rows[2]), rows[2]));
+    store_u32x4(&mut out_rows[3], xor4(load_u32x4(&in_rows[3]), rows[3]));
+}
+
+#[inline(always)]
+fn xor_block_rows_in_place(rows: &[[u32; 4]; 4], data: &mut [u8; BLOCK_LEN]) {
+    let (data_rows, remainder) = data.as_chunks_mut::<16>();
+    assert!(remainder.is_empty());
+    let r0 = xor4(load_u32x4(&data_rows[0]), rows[0]);
+    store_u32x4(&mut data_rows[0], r0);
+    let r1 = xor4(load_u32x4(&data_rows[1]), rows[1]);
+    store_u32x4(&mut data_rows[1], r1);
+    let r2 = xor4(load_u32x4(&data_rows[2]), rows[2]);
+    store_u32x4(&mut data_rows[2], r2);
+    let r3 = xor4(load_u32x4(&data_rows[3]), rows[3]);
+    store_u32x4(&mut data_rows[3], r3);
+}
+
+fn xor_same_len(input: &[u8], keystream: &[u8], output: &mut [u8]) {
+    assert_eq!(input.len(), output.len());
+    assert_eq!(input.len(), keystream.len());
+    let (in_words, in_tail) = input.as_chunks::<8>();
+    let (ks_words, ks_tail) = keystream.as_chunks::<8>();
+    let (out_words, out_tail) = output.as_chunks_mut::<8>();
+    for ((dst, src), key) in out_words.iter_mut().zip(in_words).zip(ks_words) {
+        *dst = (u64::from_le_bytes(*src) ^ u64::from_le_bytes(*key)).to_le_bytes();
+    }
+    for ((dst, src), key) in out_tail.iter_mut().zip(in_tail).zip(ks_tail) {
+        *dst = *src ^ *key;
+    }
+}
+
+fn xor_in_place(data: &mut [u8], keystream: &[u8]) {
+    assert_eq!(data.len(), keystream.len());
+    let (data_words, data_tail) = data.as_chunks_mut::<8>();
+    let (ks_words, ks_tail) = keystream.as_chunks::<8>();
+    for (dst, key) in data_words.iter_mut().zip(ks_words) {
+        *dst = (u64::from_le_bytes(*dst) ^ u64::from_le_bytes(*key)).to_le_bytes();
+    }
+    for (dst, key) in data_tail.iter_mut().zip(ks_tail) {
+        *dst ^= *key;
+    }
 }
 
 impl ChaCha20 {
@@ -121,52 +308,40 @@ impl ChaCha20 {
         self.buffer_left = 0;
     }
 
-    fn next_block(&mut self) -> [u8; BLOCK_LEN] {
-        let mut state = [
-            CHACHA20_CONSTANTS[0],
-            CHACHA20_CONSTANTS[1],
-            CHACHA20_CONSTANTS[2],
-            CHACHA20_CONSTANTS[3],
-            self.input[0],
-            self.input[1],
-            self.input[2],
-            self.input[3],
-            self.input[4],
-            self.input[5],
-            self.input[6],
-            self.input[7],
-            self.input[8],
-            self.input[9],
+    #[inline(always)]
+    fn key_rows(&self) -> ([u32; 4], [u32; 4]) {
+        (
+            [self.input[0], self.input[1], self.input[2], self.input[3]],
+            [self.input[4], self.input[5], self.input[6], self.input[7]],
+        )
+    }
+
+    #[inline(always)]
+    fn advance_counter(&mut self, blocks: u32) {
+        assert!(blocks > 0);
+        let (next_counter, overflow) = self.input[8].overflowing_add(blocks);
+        self.input[8] = next_counter;
+        self.input[9] = self.input[9].wrapping_add(u32::from(overflow));
+    }
+
+    #[inline(always)]
+    fn block_counter_row(&self, offset: u32) -> [u32; 4] {
+        assert!(offset < CHACHA20_PARALLEL_BLOCKS_U32);
+        let (counter, overflow) = self.input[8].overflowing_add(offset);
+        [
+            counter,
+            self.input[9].wrapping_add(u32::from(overflow)),
             self.input[10],
             self.input[11],
-        ];
-        let initial = state;
+        ]
+    }
 
-        for _ in 0..10 {
-            quarter_round(&mut state, 0, 4, 8, 12);
-            quarter_round(&mut state, 1, 5, 9, 13);
-            quarter_round(&mut state, 2, 6, 10, 14);
-            quarter_round(&mut state, 3, 7, 11, 15);
-            quarter_round(&mut state, 0, 5, 10, 15);
-            quarter_round(&mut state, 1, 6, 11, 12);
-            quarter_round(&mut state, 2, 7, 8, 13);
-            quarter_round(&mut state, 3, 4, 9, 14);
-        }
-
+    fn next_block(&mut self) -> [u8; BLOCK_LEN] {
+        let (k0, k1) = self.key_rows();
+        let rows = chacha20_block_rows(k0, k1, self.block_counter_row(0));
         let mut out = [0u8; BLOCK_LEN];
-        let (out_words, remainder) = out.as_chunks_mut::<4>();
-        assert!(remainder.is_empty());
-        assert_eq!(out_words.len(), state.len());
-        for ((dst, final_word), init_word) in out_words.iter_mut().zip(state).zip(initial) {
-            *dst = final_word.wrapping_add(init_word).to_le_bytes();
-        }
-
-        let (next_counter, overflow) = self.input[8].overflowing_add(1);
-        self.input[8] = next_counter;
-        if overflow {
-            self.input[9] = self.input[9].wrapping_add(1);
-        }
-
+        write_block_rows(&rows, &mut out);
+        self.advance_counter(1);
         out
     }
 
@@ -178,7 +353,21 @@ impl ChaCha20 {
         self.buffer_left -= reuse;
         out = &mut out[reuse..];
 
-        let (blocks, tail) = out.as_chunks_mut::<BLOCK_LEN>();
+        let (k0, k1) = self.key_rows();
+        let (par_blocks, par_tail) = out.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
+        for chunk in par_blocks {
+            let (blocks, remainder) = chunk.as_chunks_mut::<BLOCK_LEN>();
+            assert!(remainder.is_empty());
+            assert_eq!(blocks.len(), CHACHA20_PARALLEL_BLOCKS);
+            for (lane, dst) in blocks.iter_mut().enumerate() {
+                let offset = u32::try_from(lane).expect("lane fits in u32");
+                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
+                write_block_rows(&rows, dst);
+            }
+            self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
+        }
+
+        let (blocks, tail) = par_tail.as_chunks_mut::<BLOCK_LEN>();
         for block in blocks {
             *block = self.next_block();
         }
@@ -196,33 +385,47 @@ impl ChaCha20 {
         assert!(self.buffer_left < BLOCK_LEN);
         let reuse = self.buffer_left.min(input.len());
         let start = BLOCK_LEN - self.buffer_left;
-        for ((dst, src), ks) in output[..reuse]
-            .iter_mut()
-            .zip(&input[..reuse])
-            .zip(&self.buffer[start..start + reuse])
-        {
-            *dst = *src ^ *ks;
-        }
+        xor_same_len(
+            &input[..reuse],
+            &self.buffer[start..start + reuse],
+            &mut output[..reuse],
+        );
         self.buffer_left -= reuse;
         input = &input[reuse..];
         output = &mut output[reuse..];
 
-        let (in_blocks, in_tail) = input.as_chunks::<BLOCK_LEN>();
-        let (out_blocks, out_tail) = output.as_chunks_mut::<BLOCK_LEN>();
+        let (k0, k1) = self.key_rows();
+        let (in_par, in_par_tail) = input.as_chunks::<CHACHA20_PARALLEL_LEN>();
+        let (out_par, out_par_tail) = output.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
+        assert_eq!(in_par.len(), out_par.len());
+        assert_eq!(in_par_tail.len(), out_par_tail.len());
+        for (out_chunk, in_chunk) in out_par.iter_mut().zip(in_par) {
+            let (in_blocks, in_remainder) = in_chunk.as_chunks::<BLOCK_LEN>();
+            let (out_blocks, out_remainder) = out_chunk.as_chunks_mut::<BLOCK_LEN>();
+            assert!(in_remainder.is_empty());
+            assert!(out_remainder.is_empty());
+            assert_eq!(in_blocks.len(), CHACHA20_PARALLEL_BLOCKS);
+            assert_eq!(out_blocks.len(), CHACHA20_PARALLEL_BLOCKS);
+            for (lane, (dst, src)) in out_blocks.iter_mut().zip(in_blocks).enumerate() {
+                let offset = u32::try_from(lane).expect("lane fits in u32");
+                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
+                xor_block_rows_same_len(&rows, src, dst);
+            }
+            self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
+        }
+
+        let (in_blocks, in_tail) = in_par_tail.as_chunks::<BLOCK_LEN>();
+        let (out_blocks, out_tail) = out_par_tail.as_chunks_mut::<BLOCK_LEN>();
         assert_eq!(in_blocks.len(), out_blocks.len());
         assert_eq!(in_tail.len(), out_tail.len());
         for (out_block, in_block) in out_blocks.iter_mut().zip(in_blocks) {
             let ks = self.next_block();
-            for ((dst, src), ks_byte) in out_block.iter_mut().zip(in_block).zip(ks) {
-                *dst = *src ^ ks_byte;
-            }
+            xor_same_len(in_block, &ks, out_block);
         }
 
         if !in_tail.is_empty() {
             self.buffer = self.next_block();
-            for ((dst, src), ks_byte) in out_tail.iter_mut().zip(in_tail).zip(&self.buffer) {
-                *dst = *src ^ *ks_byte;
-            }
+            xor_same_len(in_tail, &self.buffer[..in_tail.len()], out_tail);
             self.buffer_left = BLOCK_LEN - in_tail.len();
         }
         assert!(self.buffer_left < BLOCK_LEN);
@@ -232,28 +435,33 @@ impl ChaCha20 {
         assert!(self.buffer_left < BLOCK_LEN);
         let reuse = self.buffer_left.min(data.len());
         let start = BLOCK_LEN - self.buffer_left;
-        for (byte, ks) in data[..reuse]
-            .iter_mut()
-            .zip(&self.buffer[start..start + reuse])
-        {
-            *byte ^= *ks;
-        }
+        xor_in_place(&mut data[..reuse], &self.buffer[start..start + reuse]);
         self.buffer_left -= reuse;
         data = &mut data[reuse..];
 
-        let (blocks, tail) = data.as_chunks_mut::<BLOCK_LEN>();
+        let (k0, k1) = self.key_rows();
+        let (par_blocks, par_tail) = data.as_chunks_mut::<CHACHA20_PARALLEL_LEN>();
+        for chunk in par_blocks {
+            let (blocks, remainder) = chunk.as_chunks_mut::<BLOCK_LEN>();
+            assert!(remainder.is_empty());
+            assert_eq!(blocks.len(), CHACHA20_PARALLEL_BLOCKS);
+            for (lane, block) in blocks.iter_mut().enumerate() {
+                let offset = u32::try_from(lane).expect("lane fits in u32");
+                let rows = chacha20_block_rows(k0, k1, self.block_counter_row(offset));
+                xor_block_rows_in_place(&rows, block);
+            }
+            self.advance_counter(CHACHA20_PARALLEL_BLOCKS_U32);
+        }
+
+        let (blocks, tail) = par_tail.as_chunks_mut::<BLOCK_LEN>();
         for block in blocks {
             let ks = self.next_block();
-            for (byte, ks_byte) in block.iter_mut().zip(ks) {
-                *byte ^= ks_byte;
-            }
+            xor_in_place(block, &ks);
         }
 
         if !tail.is_empty() {
             self.buffer = self.next_block();
-            for (byte, ks_byte) in tail.iter_mut().zip(&self.buffer) {
-                *byte ^= ks_byte;
-            }
+            xor_in_place(tail, &self.buffer[..tail.len()]);
             self.buffer_left = BLOCK_LEN - tail.len();
         }
         assert!(self.buffer_left < BLOCK_LEN);
@@ -272,9 +480,204 @@ impl ChaCha20 {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Poly1305BlockKind {
+    Full,
+    FinalPartial,
+}
+
+impl Poly1305BlockKind {
+    #[inline(always)]
+    const fn hibit(self) -> u64 {
+        match self {
+            Self::Full => POLY1305_FULL_BLOCK_HIBIT,
+            Self::FinalPartial => 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Poly1305Power {
+    r0: u64,
+    r1: u64,
+    r2: u64,
+    s1: u64,
+    s2: u64,
+}
+
+struct Poly1305Powers {
+    r2: Poly1305Power,
+    r3: Poly1305Power,
+    r4: Poly1305Power,
+}
+
+impl Poly1305Powers {
+    fn new(r1: &Poly1305Power) -> Self {
+        let r2 = r1.mul(r1);
+        let r3 = r2.mul(r1);
+        let r4 = r2.mul(&r2);
+        Self { r2, r3, r4 }
+    }
+}
+
+#[inline(always)]
+fn reduce_poly1305_u128(d0: u128, d1: u128, d2: u128) -> [u64; 3] {
+    let c = d0 >> 44;
+    let mut h0 = (d0 as u64) & POLY1305_MASK44;
+    let d1 = d1 + c;
+    let c = d1 >> 44;
+    let mut h1 = (d1 as u64) & POLY1305_MASK44;
+    let d2 = d2 + c;
+    let carry = u64::try_from(d2 >> 42).expect("poly1305 carry fits in u64");
+    assert!(carry < POLY1305_CARRY_MAX);
+    let h2 = (d2 as u64) & POLY1305_MASK42;
+    h0 += carry * 5;
+    let c = h0 >> 44;
+    h0 &= POLY1305_MASK44;
+    h1 += c;
+    assert!(h0 <= POLY1305_MASK44);
+    assert!(h1 < POLY1305_H1_REDUCED_MAX);
+    assert!(h2 <= POLY1305_MASK42);
+    [h0, h1, h2]
+}
+
+fn carry_poly1305_limbs(limbs: [u64; 3]) -> [u64; 3] {
+    let [mut h0, mut h1, mut h2] = limbs;
+    assert!(h0 <= POLY1305_MASK44);
+    assert!(h1 < POLY1305_H1_REDUCED_MAX);
+    assert!(h2 <= POLY1305_MASK42);
+
+    let c = h1 >> 44;
+    h1 &= POLY1305_MASK44;
+    h2 += c;
+    let c = h2 >> 42;
+    h2 &= POLY1305_MASK42;
+    h0 += c * 5;
+    let c = h0 >> 44;
+    h0 &= POLY1305_MASK44;
+    h1 += c;
+    let c = h1 >> 44;
+    h1 &= POLY1305_MASK44;
+    h2 += c;
+
+    assert!(h0 <= POLY1305_MASK44);
+    assert!(h1 <= POLY1305_MASK44);
+    assert!(h2 <= POLY1305_MASK42);
+    [h0, h1, h2]
+}
+
+#[inline(always)]
+fn decode_poly1305_block(block: &[u8; POLY1305_BLOCK_LEN], kind: Poly1305BlockKind) -> [u64; 3] {
+    let lo = u64::from_le_bytes([
+        block[0], block[1], block[2], block[3], block[4], block[5], block[6], block[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        block[8], block[9], block[10], block[11], block[12], block[13], block[14], block[15],
+    ]);
+    let m0 = lo & POLY1305_MASK44;
+    let m1 = ((lo >> 44) | (hi << 20)) & POLY1305_MASK44;
+    let m2 = (hi >> 24) | kind.hibit();
+    [m0, m1, m2]
+}
+
+impl Poly1305Power {
+    fn from_limbs(r0: u64, r1: u64, r2: u64) -> Self {
+        assert!(r0 <= POLY1305_MASK44);
+        assert!(r1 <= POLY1305_MASK44);
+        assert!(r2 <= POLY1305_MASK42);
+        Self {
+            r0,
+            r1,
+            r2,
+            s1: r1 * 20,
+            s2: r2 * 20,
+        }
+    }
+
+    fn mul(&self, rhs: &Self) -> Self {
+        let d0 = u128::from(self.r0) * u128::from(rhs.r0)
+            + u128::from(self.r1) * u128::from(rhs.s2)
+            + u128::from(self.r2) * u128::from(rhs.s1);
+        let d1 = u128::from(self.r0) * u128::from(rhs.r1)
+            + u128::from(self.r1) * u128::from(rhs.r0)
+            + u128::from(self.r2) * u128::from(rhs.s2);
+        let d2 = u128::from(self.r0) * u128::from(rhs.r2)
+            + u128::from(self.r1) * u128::from(rhs.r1)
+            + u128::from(self.r2) * u128::from(rhs.r0);
+
+        let [h0, h1, h2] = carry_poly1305_limbs(reduce_poly1305_u128(d0, d1, d2));
+        Self::from_limbs(h0, h1, h2)
+    }
+}
+
+fn poly1305_process_four_blocks(
+    h: [u64; 3],
+    chunk: &[u8; POLY1305_PARALLEL_LEN],
+    r1: &Poly1305Power,
+    powers: &Poly1305Powers,
+) -> [u64; 3] {
+    let (blocks, remainder) = chunk.as_chunks::<POLY1305_BLOCK_LEN>();
+    assert!(remainder.is_empty());
+    assert_eq!(blocks.len(), POLY1305_PARALLEL_BLOCKS);
+    let p4 = &powers.r4;
+    let p3 = &powers.r3;
+    let p2 = &powers.r2;
+    let p1 = r1;
+    let [m0_0, m0_1, m0_2] = decode_poly1305_block(&blocks[0], Poly1305BlockKind::Full);
+    let [m1_0, m1_1, m1_2] = decode_poly1305_block(&blocks[1], Poly1305BlockKind::Full);
+    let [m2_0, m2_1, m2_2] = decode_poly1305_block(&blocks[2], Poly1305BlockKind::Full);
+    let [m3_0, m3_1, m3_2] = decode_poly1305_block(&blocks[3], Poly1305BlockKind::Full);
+
+    let a0 = h[0] + m0_0;
+    let a1 = h[1] + m0_1;
+    let a2 = h[2] + m0_2;
+
+    let d0 = u128::from(a0) * u128::from(p4.r0)
+        + u128::from(a1) * u128::from(p4.s2)
+        + u128::from(a2) * u128::from(p4.s1)
+        + u128::from(m1_0) * u128::from(p3.r0)
+        + u128::from(m1_1) * u128::from(p3.s2)
+        + u128::from(m1_2) * u128::from(p3.s1)
+        + u128::from(m2_0) * u128::from(p2.r0)
+        + u128::from(m2_1) * u128::from(p2.s2)
+        + u128::from(m2_2) * u128::from(p2.s1)
+        + u128::from(m3_0) * u128::from(p1.r0)
+        + u128::from(m3_1) * u128::from(p1.s2)
+        + u128::from(m3_2) * u128::from(p1.s1);
+
+    let d1 = u128::from(a0) * u128::from(p4.r1)
+        + u128::from(a1) * u128::from(p4.r0)
+        + u128::from(a2) * u128::from(p4.s2)
+        + u128::from(m1_0) * u128::from(p3.r1)
+        + u128::from(m1_1) * u128::from(p3.r0)
+        + u128::from(m1_2) * u128::from(p3.s2)
+        + u128::from(m2_0) * u128::from(p2.r1)
+        + u128::from(m2_1) * u128::from(p2.r0)
+        + u128::from(m2_2) * u128::from(p2.s2)
+        + u128::from(m3_0) * u128::from(p1.r1)
+        + u128::from(m3_1) * u128::from(p1.r0)
+        + u128::from(m3_2) * u128::from(p1.s2);
+
+    let d2 = u128::from(a0) * u128::from(p4.r2)
+        + u128::from(a1) * u128::from(p4.r1)
+        + u128::from(a2) * u128::from(p4.r0)
+        + u128::from(m1_0) * u128::from(p3.r2)
+        + u128::from(m1_1) * u128::from(p3.r1)
+        + u128::from(m1_2) * u128::from(p3.r0)
+        + u128::from(m2_0) * u128::from(p2.r2)
+        + u128::from(m2_1) * u128::from(p2.r1)
+        + u128::from(m2_2) * u128::from(p2.r0)
+        + u128::from(m3_0) * u128::from(p1.r2)
+        + u128::from(m3_1) * u128::from(p1.r1)
+        + u128::from(m3_2) * u128::from(p1.r0);
+
+    reduce_poly1305_u128(d0, d1, d2)
+}
+
 pub(crate) struct Poly1305 {
-    r: [u64; 5],
-    h: [u64; 5],
+    r: Poly1305Power,
+    powers: Option<Poly1305Powers>,
+    h: [u64; 3],
     pad: u128,
     buffer: [u8; POLY1305_BLOCK_LEN],
     leftover: usize,
@@ -317,87 +720,46 @@ impl Poly1305 {
             s15,
         ] = *key;
 
-        let r = [
-            u64::from(u32::from_le_bytes([k0, k1, k2, k3])) & 0x03ff_ffff,
-            (u64::from(u32::from_le_bytes([k3, k4, k5, k6])) >> 2) & 0x03ff_ff03,
-            (u64::from(u32::from_le_bytes([k6, k7, k8, k9])) >> 4) & 0x03ff_c0ff,
-            (u64::from(u32::from_le_bytes([k9, k10, k11, k12])) >> 6) & 0x03f0_3fff,
-            (u64::from(u32::from_le_bytes([k12, k13, k14, k15])) >> 8) & 0x000f_ffff,
-        ];
+        let r_val = u128::from_le_bytes([
+            k0, k1, k2, k3, k4, k5, k6, k7, k8, k9, k10, k11, k12, k13, k14, k15,
+        ]) & 0x0fff_fffc_0fff_fffc_0fff_fffc_0fff_ffff;
+        let r = Poly1305Power::from_limbs(
+            (r_val as u64) & POLY1305_MASK44,
+            ((r_val >> 44) as u64) & POLY1305_MASK44,
+            u64::try_from(r_val >> 88).expect("clamped r top limb fits in u64"),
+        );
         let pad = u128::from_le_bytes([
             s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
         ]);
 
         Self {
             r,
-            h: [0u64; 5],
+            powers: None,
+            h: [0u64; 3],
             pad,
             buffer: [0u8; POLY1305_BLOCK_LEN],
             leftover: 0,
         }
     }
 
-    fn process_block(&mut self, block: &[u8; POLY1305_BLOCK_LEN], is_final: bool) {
-        let [
-            b0,
-            b1,
-            b2,
-            b3,
-            b4,
-            b5,
-            b6,
-            b7,
-            b8,
-            b9,
-            b10,
-            b11,
-            b12,
-            b13,
-            b14,
-            b15,
-        ] = *block;
+    fn process_block(&mut self, block: &[u8; POLY1305_BLOCK_LEN], kind: Poly1305BlockKind) {
+        let [m0, m1, m2] = decode_poly1305_block(block, kind);
+        let h0 = self.h[0] + m0;
+        let h1 = self.h[1] + m1;
+        let h2 = self.h[2] + m2;
+        let r = &self.r;
 
-        let hibit: u64 = if is_final { 0 } else { 1u64 << 24 };
-        let [r0, r1, r2, r3, r4] = self.r;
-        let s1 = r1 * 5;
-        let s2 = r2 * 5;
-        let s3 = r3 * 5;
-        let s4 = r4 * 5;
+        let d0 = u128::from(h0) * u128::from(r.r0)
+            + u128::from(h1) * u128::from(r.s2)
+            + u128::from(h2) * u128::from(r.s1);
+        let d1 = u128::from(h0) * u128::from(r.r1)
+            + u128::from(h1) * u128::from(r.r0)
+            + u128::from(h2) * u128::from(r.s2);
+        let d2 = u128::from(h0) * u128::from(r.r2)
+            + u128::from(h1) * u128::from(r.r1)
+            + u128::from(h2) * u128::from(r.r0);
 
-        let mut h0 = self.h[0] + (u64::from(u32::from_le_bytes([b0, b1, b2, b3])) & 0x03ff_ffff);
-        let mut h1 =
-            self.h[1] + ((u64::from(u32::from_le_bytes([b3, b4, b5, b6])) >> 2) & 0x03ff_ffff);
-        let h2 = self.h[2] + ((u64::from(u32::from_le_bytes([b6, b7, b8, b9])) >> 4) & 0x03ff_ffff);
-        let h3 =
-            self.h[3] + ((u64::from(u32::from_le_bytes([b9, b10, b11, b12])) >> 6) & 0x03ff_ffff);
-        let h4 = self.h[4] + ((u64::from(u32::from_le_bytes([b12, b13, b14, b15])) >> 8) + hibit);
-
-        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
-        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
-        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
-        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
-        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
-
-        let c = d0 >> 26;
-        h0 = d0 & 0x03ff_ffff;
-        let d1 = d1 + c;
-        let c = d1 >> 26;
-        h1 = d1 & 0x03ff_ffff;
-        let d2 = d2 + c;
-        let c = d2 >> 26;
-        let h2 = d2 & 0x03ff_ffff;
-        let d3 = d3 + c;
-        let c = d3 >> 26;
-        let h3 = d3 & 0x03ff_ffff;
-        let d4 = d4 + c;
-        let c = d4 >> 26;
-        let h4 = d4 & 0x03ff_ffff;
-        h0 += c * 5;
-        let c = h0 >> 26;
-        h0 &= 0x03ff_ffff;
-        h1 += c;
-
-        self.h = [h0, h1, h2, h3, h4];
+        self.h = reduce_poly1305_u128(d0, d1, d2);
     }
 
     pub(crate) fn update(&mut self, mut msg: &[u8]) {
@@ -411,13 +773,22 @@ impl Poly1305 {
                 return;
             }
             let block = self.buffer;
-            self.process_block(&block, false);
+            self.process_block(&block, Poly1305BlockKind::Full);
             self.leftover = 0;
         }
 
-        let (blocks, tail) = msg.as_chunks::<POLY1305_BLOCK_LEN>();
+        let (par_chunks, par_tail) = msg.as_chunks::<POLY1305_PARALLEL_LEN>();
+        if !par_chunks.is_empty() {
+            let r1 = &self.r;
+            let powers = self.powers.get_or_insert_with(|| Poly1305Powers::new(r1));
+            for chunk in par_chunks {
+                self.h = poly1305_process_four_blocks(self.h, chunk, r1, powers);
+            }
+        }
+
+        let (blocks, tail) = par_tail.as_chunks::<POLY1305_BLOCK_LEN>();
         for block in blocks {
-            self.process_block(block, false);
+            self.process_block(block, Poly1305BlockKind::Full);
         }
 
         self.buffer[..tail.len()].copy_from_slice(tail);
@@ -431,84 +802,87 @@ impl Poly1305 {
             self.buffer[self.leftover] = 1;
             self.buffer[self.leftover + 1..].fill(0);
             let block = self.buffer;
-            self.process_block(&block, true);
+            self.process_block(&block, Poly1305BlockKind::FinalPartial);
         }
 
-        let [mut h0, mut h1, mut h2, mut h3, mut h4] = self.h;
-
-        let c = h1 >> 26;
-        h1 &= 0x03ff_ffff;
-        h2 += c;
-        let c = h2 >> 26;
-        h2 &= 0x03ff_ffff;
-        h3 += c;
-        let c = h3 >> 26;
-        h3 &= 0x03ff_ffff;
-        h4 += c;
-        let c = h4 >> 26;
-        h4 &= 0x03ff_ffff;
-        h0 += c * 5;
-        let c = h0 >> 26;
-        h0 &= 0x03ff_ffff;
-        h1 += c;
+        let [mut h0, mut h1, mut h2] = carry_poly1305_limbs(self.h);
 
         let mut g0 = h0 + 5;
-        let c = g0 >> 26;
-        g0 &= 0x03ff_ffff;
-        let c = (h1 + c) >> 26;
-        let c = (h2 + c) >> 26;
-        let c = (h3 + c) >> 26;
-        let g4 = h4 + c;
+        let c = g0 >> 44;
+        g0 &= POLY1305_MASK44;
+        let mut g1 = h1 + c;
+        let c = g1 >> 44;
+        g1 &= POLY1305_MASK44;
+        let g2 = h2 + c;
 
-        let mask = 0u64.wrapping_sub(g4 >> 26);
+        let mask = 0u64.wrapping_sub(g2 >> 42);
         h0 ^= (h0 ^ g0) & mask;
-        h1 &= !mask;
-        h2 &= !mask;
-        h3 &= !mask;
-        h4 &= !mask;
+        h1 ^= (h1 ^ g1) & mask;
+        h2 ^= (h2 ^ (g2 & POLY1305_MASK42)) & mask;
 
-        assert!(h0 < (1 << 26));
-        assert!(h1 < (1 << 26));
-        assert!(h2 < (1 << 26));
-        assert!(h3 < (1 << 26));
-        assert!(h4 < (1 << 26));
+        assert!(h0 <= POLY1305_MASK44);
+        assert!(h1 <= POLY1305_MASK44);
+        assert!(h2 <= POLY1305_MASK42);
 
-        let h = u128::from(h0)
-            + (u128::from(h1) << 26)
-            + (u128::from(h2) << 52)
-            + (u128::from(h3) << 78)
-            + (u128::from(h4) << 104);
+        let h = u128::from(h0) + (u128::from(h1) << 44) + (u128::from(h2) << 88);
         h.wrapping_add(self.pad).to_le_bytes()
     }
 }
 
-fn compute_tag(chacha20: &mut ChaCha20, aad: &[u8], ciphertext: &[u8]) -> [u8; TAG_LEN] {
-    assert_eq!(chacha20.input[8], 0);
-    assert_eq!(chacha20.buffer_left, 0);
-    let mut first_block = [0u8; BLOCK_LEN];
-    chacha20.keystream(&mut first_block);
-    assert_eq!(chacha20.input[8], 1);
-    assert_eq!(chacha20.buffer_left, 0);
-    let mut poly_key = [0u8; KEY_LEN];
-    poly_key.copy_from_slice(&first_block[..KEY_LEN]);
+struct AeadMac {
+    poly1305: Poly1305,
+    aad_len: u64,
+    ciphertext_len: u64,
+}
 
-    let mut poly1305 = Poly1305::new(&poly_key);
-    poly1305.update(aad);
-    let aad_pad = aad.len().wrapping_neg() & (POLY1305_BLOCK_LEN - 1);
-    poly1305.update(&POLY1305_PADDING[..aad_pad]);
+impl AeadMac {
+    fn new(chacha20: &mut ChaCha20, nonce: Nonce96, aad: &[u8]) -> Self {
+        chacha20.seek(nonce, 0);
+        assert_eq!(chacha20.input[8], 0);
+        assert_eq!(chacha20.buffer_left, 0);
+        let mut first_block = [0u8; BLOCK_LEN];
+        chacha20.keystream(&mut first_block);
+        assert_eq!(chacha20.input[8], 1);
+        assert_eq!(chacha20.buffer_left, 0);
+        let mut poly_key = [0u8; KEY_LEN];
+        poly_key.copy_from_slice(&first_block[..KEY_LEN]);
 
-    poly1305.update(ciphertext);
-    let cipher_pad = ciphertext.len().wrapping_neg() & (POLY1305_BLOCK_LEN - 1);
-    poly1305.update(&POLY1305_PADDING[..cipher_pad]);
+        let mut poly1305 = Poly1305::new(&poly_key);
+        poly1305.update(aad);
+        let aad_pad = aad.len().wrapping_neg() & (POLY1305_BLOCK_LEN - 1);
+        poly1305.update(&POLY1305_PADDING[..aad_pad]);
+        assert_eq!(poly1305.leftover, 0);
+        Self {
+            poly1305,
+            aad_len: u64::try_from(aad.len()).expect("usize fits in u64"),
+            ciphertext_len: 0,
+        }
+    }
 
-    let mut lengths = [0u8; TAG_LEN];
-    let aad_len = u64::try_from(aad.len()).expect("usize fits in u64");
-    let cipher_len = u64::try_from(ciphertext.len()).expect("usize fits in u64");
-    lengths[..8].copy_from_slice(&aad_len.to_le_bytes());
-    lengths[8..].copy_from_slice(&cipher_len.to_le_bytes());
-    poly1305.update(&lengths);
+    fn update_ciphertext(&mut self, ciphertext: &[u8]) {
+        self.poly1305.update(ciphertext);
+        let chunk_len = u64::try_from(ciphertext.len()).expect("usize fits in u64");
+        self.ciphertext_len = self
+            .ciphertext_len
+            .checked_add(chunk_len)
+            .expect("ciphertext length fits in u64");
+    }
 
-    poly1305.finalize()
+    fn finalize(mut self) -> [u8; TAG_LEN] {
+        let block_mask = u64::try_from(POLY1305_BLOCK_LEN - 1).expect("block mask fits in u64");
+        let cipher_pad = usize::try_from(self.ciphertext_len.wrapping_neg() & block_mask)
+            .expect("poly1305 pad fits in usize");
+        self.poly1305.update(&POLY1305_PADDING[..cipher_pad]);
+        assert_eq!(self.poly1305.leftover, 0);
+
+        let mut lengths = [0u8; TAG_LEN];
+        lengths[..8].copy_from_slice(&self.aad_len.to_le_bytes());
+        lengths[8..].copy_from_slice(&self.ciphertext_len.to_le_bytes());
+        self.poly1305.update(&lengths);
+        assert_eq!(self.poly1305.leftover, 0);
+
+        self.poly1305.finalize()
+    }
 }
 
 struct SplitCipherLens {
@@ -551,6 +925,7 @@ impl AeadChaCha20Poly1305 {
         self.chacha20.set_key(key);
     }
 
+    #[cfg(any(test, fuzzing))]
     fn verify_tag(
         &mut self,
         aad: &[u8],
@@ -558,8 +933,9 @@ impl AeadChaCha20Poly1305 {
         tag_in: &[u8; TAG_LEN],
         nonce: Nonce96,
     ) -> Result<(), Error> {
-        self.chacha20.seek(nonce, 0);
-        let expected_tag = compute_tag(&mut self.chacha20, aad, ciphertext);
+        let mut mac = AeadMac::new(&mut self.chacha20, nonce, aad);
+        mac.update_ciphertext(ciphertext);
+        let expected_tag = mac.finalize();
         if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
             return Err(Error::AuthenticationFailed);
         }
@@ -598,11 +974,22 @@ impl AeadChaCha20Poly1305 {
         assert_eq!(ciphertext.len(), plain_len);
         let (ct1, ct2) = ciphertext.split_at_mut(plain1.len());
         assert_eq!(ct2.len(), plain2.len());
-        self.chacha20.seek(nonce, 1);
-        self.chacha20.crypt_same_len(plain1, ct1);
-        self.chacha20.crypt_same_len(plain2, ct2);
-        self.chacha20.seek(nonce, 0);
-        *tag_out = compute_tag(&mut self.chacha20, aad, ciphertext);
+        let mut mac = AeadMac::new(&mut self.chacha20, nonce, aad);
+        for (plain, ct) in [(plain1, ct1), (plain2, ct2)] {
+            assert_eq!(plain.len(), ct.len());
+            for (plain_chunk, cipher_chunk) in plain
+                .chunks(AEAD_STITCH_CHUNK_LEN)
+                .zip(ct.chunks_mut(AEAD_STITCH_CHUNK_LEN))
+            {
+                self.chacha20.crypt_same_len(plain_chunk, cipher_chunk);
+                mac.update_ciphertext(cipher_chunk);
+            }
+        }
+        assert_eq!(
+            mac.ciphertext_len,
+            u64::try_from(plain_len).expect("usize fits in u64")
+        );
+        *tag_out = mac.finalize();
         Ok(())
     }
 
@@ -657,10 +1044,23 @@ impl AeadChaCha20Poly1305 {
                 actual: buffer.len(),
             });
         };
-        self.verify_tag(aad, ciphertext, tag_in, nonce)?;
-        assert_eq!(self.chacha20.input[8], 1);
-        assert_eq!(self.chacha20.buffer_left, 0);
-        self.chacha20.crypt_in_place(ciphertext);
+        let mut mac = AeadMac::new(&mut self.chacha20, nonce, aad);
+        for chunk in ciphertext.chunks_mut(AEAD_STITCH_CHUNK_LEN) {
+            mac.update_ciphertext(chunk);
+            self.chacha20.crypt_in_place(chunk);
+        }
+        assert_eq!(
+            mac.ciphertext_len,
+            u64::try_from(ciphertext.len()).expect("usize fits in u64")
+        );
+        let expected_tag = mac.finalize();
+        if !bitcoin_hashes::cmp::fixed_time_eq(&expected_tag, tag_in) {
+            self.chacha20.seek(nonce, 1);
+            assert_eq!(self.chacha20.input[8], 1);
+            assert_eq!(self.chacha20.buffer_left, 0);
+            self.chacha20.crypt_in_place(ciphertext);
+            return Err(Error::AuthenticationFailed);
+        }
         Ok(())
     }
 
@@ -1352,6 +1752,10 @@ pub(crate) mod fuzz {
         assert_eq!(dec1, plain1);
         assert_eq!(dec2, plain2);
 
+        let mut in_place = cipher.clone();
+        assert_eq!(aead_dec.decrypt_in_place(&mut in_place, aad, nonce), Ok(()));
+        assert_eq!(&in_place[..plain.len()], plain);
+
         let mut tampered_cipher = cipher.clone();
         let idx = tamper_pos % tampered_cipher.len();
         tampered_cipher[idx] ^= tamper_bit;
@@ -1360,6 +1764,12 @@ pub(crate) mod fuzz {
             aead_dec.decrypt(&tampered_cipher, aad, nonce, &mut scratch),
             Err(super::Error::AuthenticationFailed)
         );
+        let mut tampered_in_place = tampered_cipher.clone();
+        assert_eq!(
+            aead_dec.decrypt_in_place(&mut tampered_in_place, aad, nonce),
+            Err(super::Error::AuthenticationFailed)
+        );
+        assert_eq!(tampered_in_place, tampered_cipher);
 
         if !aad.is_empty() {
             let mut tampered_aad = aad.to_vec();
@@ -3920,5 +4330,182 @@ mod tests {
             &resp_body[super::HEADER_LEN..super::HEADER_LEN + 4],
             b"pong"
         );
+    }
+
+    #[test]
+    fn chacha20_four_block_counter_overflow_and_boundaries() {
+        let key = [0x2bu8; super::KEY_LEN];
+        let nonce = super::Nonce96 {
+            first: 0x00ff_fffe,
+            second: 0x0123_4567_89ab_cdef,
+        };
+        for start_counter in [u32::MAX - 3, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            for len in [0usize, 1, 63, 64, 65, 255, 256, 257, 320, 513] {
+                let plain: Vec<u8> = (0..len)
+                    .map(|i| (i.wrapping_mul(29) ^ 0x5a) as u8)
+                    .collect();
+                let mut expected_ks = vec![0u8; len];
+                for (block_idx, block) in expected_ks.chunks_mut(super::BLOCK_LEN).enumerate() {
+                    let offset = u32::try_from(block_idx).unwrap();
+                    let (counter, overflow) = start_counter.overflowing_add(offset);
+                    let mut single = super::ChaCha20::new(&key);
+                    single.seek(
+                        super::Nonce96 {
+                            first: nonce.first.wrapping_add(u32::from(overflow)),
+                            second: nonce.second,
+                        },
+                        counter,
+                    );
+                    single.keystream(block);
+                }
+                let expected_ct: Vec<u8> = plain
+                    .iter()
+                    .zip(&expected_ks)
+                    .map(|(&p, &k)| p ^ k)
+                    .collect();
+
+                let mut cipher = super::ChaCha20::new(&key);
+                let mut got_ks = vec![0u8; len];
+                cipher.seek(nonce, start_counter);
+                cipher.keystream(&mut got_ks);
+                assert_eq!(got_ks, expected_ks);
+
+                let mut got_ct = vec![0u8; len];
+                cipher.seek(nonce, start_counter);
+                assert_eq!(cipher.crypt(&plain, &mut got_ct), Ok(()));
+                assert_eq!(got_ct, expected_ct);
+
+                let mut in_place = plain.clone();
+                cipher.seek(nonce, start_counter);
+                cipher.crypt_in_place(&mut in_place);
+                assert_eq!(in_place, expected_ct);
+            }
+        }
+    }
+
+    #[test]
+    fn poly1305_multiblock_remainders_and_chunked_updates() {
+        let key: [u8; super::KEY_LEN] = (0..super::KEY_LEN)
+            .map(|i| (i.wrapping_mul(17) + 3) as u8)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let lengths = [
+            0usize, 1, 15, 16, 17, 31, 32, 48, 63, 64, 65, 79, 80, 96, 112, 127, 128, 129, 255,
+            256, 257, 4095, 4096, 4097,
+        ];
+        for len in lengths {
+            let msg: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) + 11) as u8).collect();
+            let mut whole = super::Poly1305::new(&key);
+            whole.update(&msg);
+            let expected = whole.finalize();
+
+            for step in [1usize, 7, 15, 16, 17, 63, 64, 65, 257] {
+                let mut chunked = super::Poly1305::new(&key);
+                for part in msg.chunks(step) {
+                    chunked.update(part);
+                }
+                assert_eq!(chunked.finalize(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn aead_stitched_chunk_boundaries_split_and_tamper_restore() {
+        let key = [0x6du8; super::KEY_LEN];
+        let nonce = super::Nonce96 {
+            first: 42,
+            second: 0x0102_0304_0506_0708,
+        };
+        let mut aead = super::AeadChaCha20Poly1305::new(&key);
+
+        for aad_len in [0usize, 1, 15, 16, 17, 64, 65] {
+            let aad: Vec<u8> = (0..aad_len).map(|i| (i * 13 + 7) as u8).collect();
+            let mut cipher = vec![0u8; super::TAG_LEN];
+            assert_eq!(
+                aead.encrypt_split(&[], &[], &aad, nonce, &mut cipher),
+                Ok(())
+            );
+            let mut single = vec![0u8; super::TAG_LEN];
+            assert_eq!(aead.encrypt(&[], &aad, nonce, &mut single), Ok(()));
+            assert_eq!(cipher, single);
+
+            let mut buf = cipher.clone();
+            assert_eq!(aead.decrypt_in_place(&mut buf, &aad, nonce), Ok(()));
+
+            let mut bad = cipher.clone();
+            bad[super::TAG_LEN - 1] ^= 0x01;
+            let snapshot = bad.clone();
+            assert_eq!(
+                aead.decrypt_in_place(&mut bad, &aad, nonce),
+                Err(super::Error::AuthenticationFailed)
+            );
+            assert_eq!(bad, snapshot);
+        }
+
+        let aad = b"stitched-aead-boundary-aad";
+        let split_cases = [
+            (0usize, 1usize),
+            (1, 0),
+            (1, 15),
+            (1, 63),
+            (1, 64),
+            (1, 255),
+            (1, 256),
+            (1, 4095),
+            (1, 4096),
+            (1, 4097),
+            (1, 8193),
+            (63, 65),
+            (255, 257),
+            (4095, 1),
+            (4095, 4097),
+            (4096, 1),
+            (4096, 4096),
+            (4097, 63),
+            (4097, 4097),
+            (0, 4097),
+            (4097, 0),
+        ];
+
+        for (len1, len2) in split_cases {
+            let total = len1 + len2;
+            let plain: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(41) + 5) as u8).collect();
+            let (plain1, plain2) = plain.split_at(len1);
+
+            let mut cipher_single = vec![0u8; total + super::TAG_LEN];
+            assert_eq!(aead.encrypt(&plain, aad, nonce, &mut cipher_single), Ok(()));
+
+            let mut cipher_split = vec![0u8; total + super::TAG_LEN];
+            assert_eq!(
+                aead.encrypt_split(plain1, plain2, aad, nonce, &mut cipher_split),
+                Ok(())
+            );
+            assert_eq!(cipher_split, cipher_single);
+
+            let mut dec1 = vec![0u8; len1];
+            let mut dec2 = vec![0u8; len2];
+            assert_eq!(
+                aead.decrypt_split(&cipher_split, aad, nonce, &mut dec1, &mut dec2),
+                Ok(())
+            );
+            assert_eq!(dec1, plain1);
+            assert_eq!(dec2, plain2);
+
+            let mut in_place = cipher_split.clone();
+            assert_eq!(aead.decrypt_in_place(&mut in_place, aad, nonce), Ok(()));
+            assert_eq!(&in_place[..total], plain.as_slice());
+
+            for flip_idx in [0usize, total / 2, total - 1, total + super::TAG_LEN - 1] {
+                let mut tampered = cipher_split.clone();
+                tampered[flip_idx] ^= 0x80;
+                let snapshot = tampered.clone();
+                assert_eq!(
+                    aead.decrypt_in_place(&mut tampered, aad, nonce),
+                    Err(super::Error::AuthenticationFailed)
+                );
+                assert_eq!(tampered, snapshot);
+            }
+        }
     }
 }
