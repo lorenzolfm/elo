@@ -264,41 +264,34 @@ dd { margin: 0.9em 0 0; }
 
 .still .hero h1 { position: relative; }
 .still .lede { position: relative; z-index: 1; }
+.still .top nav { background: var(--orange); box-shadow: 0 0 0 10px var(--orange); }
 .still .stage { min-height: 100vh; display: flex; flex-direction: column; gap: 7vh; }
 .still .hero .stage { min-height: 0; overflow: clip; padding-top: 5.63vw; padding-bottom: 12vh; }
-.still .stage > *, .still .inside { max-width: min(56vw, 1100px); }
+.still .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: min(50vw, 1100px); }
 .still .hero h1 { max-width: none; }
 .still .steps { display: grid; gap: clamp(48px, 9vh, 96px); }
 .still .steps > * { min-width: 0; }
 .still .mark { display: grid; gap: 6px; }
 .still .tally { display: grid; gap: 28px; margin-top: auto; }
 .still .count { font-size: clamp(38px, 9vw, 180px); }
-.still #limits .stage > * { max-width: 62vw; }
 .still #limits dt { font-size: clamp(44px, 10.5vw, 210px); }
 .still #plug article:nth-child(2) { background: var(--black); padding: 5vh 32px; margin-left: -32px; }
 .still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
 .still .threaded { display: block; position: absolute; left: 55%; top: -14.84%; width: 45%; }
 .threaded img { display: block; width: 100%; height: auto; }
-.still #limits h2 { max-width: 48vw; }
-.still #status .stage > div { max-width: 50vw; }
 
-.still #headers { background: var(--white) url(stills/headers.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still #blocks, .still #plug { background: var(--blue) url(stills/blue.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still #broken { background: var(--white) url(stills/broken.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still #limits, .still #install { background: var(--orange) url(stills/orange.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still #code { background: var(--white) url(stills/white.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
-.still #status { background: var(--blue) url(stills/status.webp) right 0 top 0 / auto 100vh fixed no-repeat; }
+.still #headers { background: var(--white) url(stills/headers.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
+.still #blocks, .still #plug { background: var(--blue) url(stills/blue.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
+.still #broken { background: var(--white) url(stills/broken.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
+.still #limits, .still #install { background: var(--orange) url(stills/orange.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
+.still #code { background: var(--white) url(stills/white.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
+.still #status { background: var(--blue) url(stills/status.webp) right 0 top 0 / min(40vw, 83.333vh) auto fixed no-repeat; }
 .still footer { --ink: var(--orange); background: var(--black); color: var(--ink); }
 
-@media (max-width: 759px), (max-aspect-ratio: 86/100) {
-  .still .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: none; }
-  .still .stage { min-height: 0; padding-top: 7vh; }
-  .still .hero .stage { padding-top: 22.56vw; min-height: 100svh; }
-  .still .threaded { top: -60.7%; left: 44%; width: calc(56% + var(--edge)); }
-  .still .top nav { background: var(--orange); box-shadow: 0 0 0 5px var(--orange); }
-  .still .lede { margin-top: auto; max-width: 64%; }
-  .still #limits dt { font-size: clamp(44px, 16vw, 180px); }
+@media (max-width: 1024px), (max-aspect-ratio: 120/100) {
+  .still .pin .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: none; }
+  .still .pin .stage { min-height: 0; padding-top: 7vh; }
   .still .pin, .still .install { padding-top: 58vw; }
   .still .install .inside { padding-top: 7vh; }
   .still #headers, .still #blocks, .still #plug, .still #broken, .still #limits, .still #install, .still #code, .still #status { background-attachment: scroll; background-position: top left; background-size: 100% auto; }
@@ -308,6 +301,14 @@ dd { margin: 0.9em 0 0; }
   .still #limits, .still #install { background-image: url(stills/orange-flat.webp); }
   .still #code { background-image: url(stills/white-flat.webp); }
   .still #status { background-image: url(stills/status-flat.webp); }
+}
+
+@media (max-width: 759px), (max-aspect-ratio: 86/100) {
+  .still .hero .stage { padding-top: 22.56vw; min-height: 100svh; }
+  .still .threaded { top: -60.7%; left: 44%; width: calc(56% + var(--edge)); }
+  .still .top nav { box-shadow: 0 0 0 5px var(--orange); }
+  .still .lede { margin-top: auto; max-width: 64%; }
+  .still #limits dt { font-size: clamp(44px, 16vw, 180px); }
 }
 
 @media (max-height: 719px) {
