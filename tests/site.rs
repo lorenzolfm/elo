@@ -1179,6 +1179,145 @@ fn check_top_nav_links_visible(html: &str, css: &str) -> Result<(), String> {
     check_css_top_nav_visibility(css)
 }
 
+fn css_media_property<'a>(
+    mut css: &'a str,
+    media_query: &str,
+    selector: &str,
+    property: &str,
+) -> Option<&'a str> {
+    assert!(!media_query.is_empty());
+    assert!(!selector.is_empty());
+    assert!(!property.is_empty());
+    let mut value = None;
+    while let Some((prelude, after_open)) = css.split_once('{') {
+        let body = find_block(css, "{");
+        css = &after_open[body.len() + 1..];
+        let prelude = prelude.rsplit(';').next().unwrap_or(prelude).trim();
+        if prelude != media_query {
+            continue;
+        }
+        if let Some(found) = css_base_property(body, selector, property) {
+            value = Some(found);
+        }
+    }
+    value
+}
+
+fn check_css_media_declarations(
+    css: &str,
+    media_query: &str,
+    declarations: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    assert!(!declarations.is_empty());
+    for &(selector, property, expected) in declarations {
+        let actual = css_media_property(css, media_query, selector, property);
+        if actual != Some(expected) {
+            return Err(format!(
+                "site/styles.css {media_query} {selector} expected '{property}: {expected}', got {actual:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_still_contrast_layout(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+    let stacked_media = "@media (max-width: 1024px), (max-aspect-ratio: 120/100)";
+    let hero_media = "@media (max-width: 759px), (max-aspect-ratio: 86/100)";
+
+    check_css_base_declarations(
+        css,
+        &[
+            (".still .top nav", "background", "var(--orange)"),
+            (".still .top nav", "box-shadow", "0 0 0 10px var(--orange)"),
+            (".still .stage > *", "max-width", "min(50vw, 1100px)"),
+            (".still .inside", "max-width", "min(50vw, 1100px)"),
+            (
+                ".still #limits .stage > *",
+                "max-width",
+                "min(50vw, 1100px)",
+            ),
+            (".still #limits h2", "max-width", "min(50vw, 1100px)"),
+            (
+                ".still #status .stage > div",
+                "max-width",
+                "min(50vw, 1100px)",
+            ),
+        ],
+    )?;
+
+    let sections = [
+        (".still #headers", "url(stills/headers-flat.webp)"),
+        (".still #blocks", "url(stills/blue-flat.webp)"),
+        (".still #plug", "url(stills/blue-flat.webp)"),
+        (".still #broken", "url(stills/broken-flat.webp)"),
+        (".still #limits", "url(stills/orange-flat.webp)"),
+        (".still #install", "url(stills/orange-flat.webp)"),
+        (".still #code", "url(stills/white-flat.webp)"),
+        (".still #status", "url(stills/status-flat.webp)"),
+    ];
+    for (selector, flat_image) in sections {
+        let background = css_base_property(css, selector, "background")
+            .ok_or_else(|| format!("site/styles.css {selector} is missing 'background'"))?;
+        if !background.contains("min(40vw, 83.333vh) auto") {
+            return Err(format!(
+                "site/styles.css {selector} desktop background must cap width to 'min(40vw, 83.333vh) auto', got '{background}'"
+            ));
+        }
+        if background.contains("auto 100vh") {
+            return Err(format!(
+                "site/styles.css {selector} desktop background must not use 'auto 100vh'"
+            ));
+        }
+        if let Some(size) = css_base_property(css, selector, "background-size")
+            && size != "min(40vw, 83.333vh) auto"
+        {
+            return Err(format!(
+                "site/styles.css {selector} overrides background-size to '{size}'"
+            ));
+        }
+        check_css_media_declarations(
+            css,
+            stacked_media,
+            &[
+                (selector, "background-attachment", "scroll"),
+                (selector, "background-position", "top left"),
+                (selector, "background-size", "100% auto"),
+                (selector, "background-image", flat_image),
+            ],
+        )?;
+    }
+
+    check_css_media_declarations(
+        css,
+        stacked_media,
+        &[
+            (".still .pin", "padding-top", "58vw"),
+            (".still .install", "padding-top", "58vw"),
+            (".still .pin .stage > *", "max-width", "none"),
+            (".still .inside", "max-width", "none"),
+            (".still #limits .stage > *", "max-width", "none"),
+            (".still #limits h2", "max-width", "none"),
+            (".still #status .stage > div", "max-width", "none"),
+        ],
+    )?;
+
+    if let Some(value) = css_media_property(css, stacked_media, ".still .stage > *", "max-width") {
+        return Err(format!(
+            "site/styles.css {stacked_media} must not override '.still .stage > *' max-width ('{value}') so hero lede stays bounded"
+        ));
+    }
+
+    check_css_media_declarations(
+        css,
+        hero_media,
+        &[
+            (".still .top nav", "box-shadow", "0 0 0 5px var(--orange)"),
+            (".still .lede", "max-width", "64%"),
+        ],
+    )
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -1489,6 +1628,58 @@ fn site_top_nav_visibility_detects_drift() {
         " }".repeat(CSS_NESTING_MAX + 1),
     );
     assert!(check_top_nav_links_visible(&html, &deep_nesting).is_err());
+}
+
+#[test]
+fn site_still_separates_text_and_artwork() {
+    let css = manifest_file("site/styles.css");
+    check_still_contrast_layout(&css).unwrap();
+}
+
+#[test]
+fn site_still_contrast_layout_detects_drift() {
+    let css = manifest_file("site/styles.css");
+    check_still_contrast_layout(&css).unwrap();
+
+    for (from, to) in [
+        (
+            ".still .top nav { background: var(--orange); box-shadow: 0 0 0 10px var(--orange); }",
+            "",
+        ),
+        ("box-shadow: 0 0 0 10px var(--orange);", "box-shadow: none;"),
+        ("box-shadow: 0 0 0 5px var(--orange);", "box-shadow: none;"),
+        (
+            "max-width: min(50vw, 1100px);",
+            "max-width: min(56vw, 1100px);",
+        ),
+        ("min(40vw, 83.333vh) auto", "auto 100vh"),
+        (
+            "@media (max-width: 1024px), (max-aspect-ratio: 120/100)",
+            "@media (max-width: 759px), (max-aspect-ratio: 86/100)",
+        ),
+        (".still .pin, .still .install { padding-top: 58vw; }", ""),
+        ("background-size: 100% auto;", "background-size: cover;"),
+        (
+            "background-image: url(stills/headers-flat.webp);",
+            "background-image: url(stills/headers.webp);",
+        ),
+        (".still .pin .stage > *,", ".still .stage > *,"),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_still_contrast_layout(&drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        ".still #limits .stage > * { max-width: 62vw; }",
+        ".still #headers { background-size: auto 100vh; }",
+        ".still .top nav { background: transparent; }",
+    ] {
+        let overridden = format!("{css}\n{extra}");
+        assert!(check_still_contrast_layout(&overridden).is_err(), "{extra}");
+    }
 }
 
 #[test]
