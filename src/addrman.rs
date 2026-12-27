@@ -68,7 +68,6 @@ const FILE_BYTES_MAX: usize = HEADER_BYTES_MAX
     + NEW_CAPACITY * NEW_ENTRY_FIXED_BYTES_MAX
     + NEW_CAPACITY * size_of::<u16>()
     + crate::peer_file::CHECKSUM_LEN;
-const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
 const FLAG_LAST_TRY: u8 = 0x01;
 const FLAG_LAST_COUNT_ATTEMPT: u8 = 0x02;
@@ -110,7 +109,6 @@ const _: () = assert!(ENTRY_COMMON_BYTES_MIN == 33);
 const _: () = assert!(ENTRY_COMMON_BYTES_MAX == 113);
 const _: () = assert!(FILE_BYTES_MIN == 85);
 const _: () = assert!(FILE_BYTES_MAX == 9_453_661);
-const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 const _: () = assert!(NEW_BUCKET_COUNT <= u16::MAX as usize);
 const _: () = assert!(TRIED_CAPACITY <= u32::MAX as usize);
 const _: () = assert!(NEW_CAPACITY <= u32::MAX as usize);
@@ -754,15 +752,20 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         G: Clone,
     {
         let path = dir.join(FILENAME);
-        let bytes = match read_file(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+        let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+            crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+            crate::peer_file::BoundedRead::Missing => {
                 return Ok((
                     Self::new(fresh_secret_key, network, mapper),
                     LoadOutcome::Missing,
                 ));
             }
-            Err(error) => return Err(error),
+            crate::peer_file::BoundedRead::TooLarge => {
+                return Ok((
+                    Self::new(fresh_secret_key, network, mapper),
+                    LoadOutcome::Corrupt,
+                ));
+            }
         };
         match Self::decode(network, mapper.clone(), &bytes) {
             Ok(am) => Ok((am, LoadOutcome::Loaded)),
@@ -1706,30 +1709,8 @@ fn write_encoded(dir: &std::path::Path, encoded: &[u8]) -> Result<(), std::io::E
     crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, encoded)
 }
 
-fn read_file(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
-    assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
-    Ok(bytes)
-}
-
-fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
-    match error {
-        crate::peer_file::DecodeError::TooShort => DecodeError::TooShort,
-        crate::peer_file::DecodeError::TooLarge => DecodeError::TooLarge,
-        crate::peer_file::DecodeError::ChecksumMismatch => DecodeError::ChecksumMismatch,
-        crate::peer_file::DecodeError::BadMagic => DecodeError::BadMagic,
-        crate::peer_file::DecodeError::WrongNetwork => DecodeError::WrongNetwork,
-    }
-}
-
-fn map_addr_error(error: crate::net::TaggedDecodeError) -> DecodeError {
-    match error {
-        crate::net::TaggedDecodeError::TooShort => DecodeError::TooShort,
-        crate::net::TaggedDecodeError::InvalidKind(kind) => DecodeError::InvalidKind(kind),
-    }
-}
+crate::peer_file::impl_envelope_error_mapper!(DecodeError);
+crate::peer_file::impl_addr_error_mapper!(DecodeError);
 
 fn encoded_entry_common_len(entry: &SnapshotEntry) -> usize {
     let mut len = entry.addr.addr().encoded_tagged_len()

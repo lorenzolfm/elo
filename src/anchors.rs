@@ -9,7 +9,6 @@ const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOANCH2";
 const HEADER_LEN: usize = crate::peer_file::ENVELOPE_HEADER_LEN + 1;
 const FILE_BYTES_MIN: usize = 45;
 const FILE_BYTES_MAX: usize = 115;
-const READ_BYTES_MAX: u64 = 116;
 
 const _: () = assert!(FILE_BYTES_MIN == HEADER_LEN + crate::peer_file::CHECKSUM_LEN);
 const _: () = assert!(
@@ -18,7 +17,6 @@ const _: () = assert!(
             + ANCHORS_MAX * (crate::net::NetAddr::ENCODED_TORV3_LEN + size_of::<u16>())
             + crate::peer_file::CHECKSUM_LEN
 );
-const _: () = assert!(READ_BYTES_MAX == FILE_BYTES_MAX as u64 + 1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
@@ -89,23 +87,17 @@ pub fn prepare(
     network: crate::chainparams::Network,
 ) -> std::io::Result<(Vec<crate::net::PeerAddress>, PendingRemoval)> {
     let path = dir.join(FILENAME);
-    let bytes = match read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-        Err(error) => return Err(error),
+    let bytes = match crate::peer_file::read_bounded(&path, FILE_BYTES_MAX)? {
+        crate::peer_file::BoundedRead::Loaded(bytes) => bytes,
+        crate::peer_file::BoundedRead::Missing => return Ok(Default::default()),
+        crate::peer_file::BoundedRead::TooLarge => {
+            return Ok((Vec::new(), PendingRemoval(Removal::Corrupt(path))));
+        }
     };
     Ok(match decode(network, &bytes) {
         Ok(anchors) => (anchors, PendingRemoval(Removal::Loaded(path))),
         Err(_) => (Vec::new(), PendingRemoval(Removal::Corrupt(path))),
     })
-}
-
-fn read(path: &std::path::Path) -> Result<Vec<u8>, std::io::Error> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::with_capacity(FILE_BYTES_MAX + 1);
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, READ_BYTES_MAX), &mut bytes)?;
-    assert!(bytes.len() <= FILE_BYTES_MAX + 1, "{}", bytes.len());
-    Ok(bytes)
 }
 
 #[cfg(any(test, fuzzing))]
@@ -151,22 +143,8 @@ fn encode(network: crate::chainparams::Network, anchors: &[crate::net::NetSocket
     out
 }
 
-fn map_envelope_error(error: crate::peer_file::DecodeError) -> DecodeError {
-    match error {
-        crate::peer_file::DecodeError::TooShort => DecodeError::TooShort,
-        crate::peer_file::DecodeError::TooLarge => DecodeError::TooLarge,
-        crate::peer_file::DecodeError::ChecksumMismatch => DecodeError::ChecksumMismatch,
-        crate::peer_file::DecodeError::BadMagic => DecodeError::BadMagic,
-        crate::peer_file::DecodeError::WrongNetwork => DecodeError::WrongNetwork,
-    }
-}
-
-fn map_addr_error(error: crate::net::TaggedDecodeError) -> DecodeError {
-    match error {
-        crate::net::TaggedDecodeError::TooShort => DecodeError::TooShort,
-        crate::net::TaggedDecodeError::InvalidKind(kind) => DecodeError::InvalidKind(kind),
-    }
-}
+crate::peer_file::impl_envelope_error_mapper!(DecodeError);
+crate::peer_file::impl_addr_error_mapper!(DecodeError);
 
 fn decode(
     network: crate::chainparams::Network,
