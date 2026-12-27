@@ -375,7 +375,6 @@ impl Graph {
         self.put(id, cluster);
     }
 
-    #[cfg(any(test, fuzzing))]
     fn set_fee(&mut self, id: TxId, fee: i64) -> Result<(), Error> {
         let Some(&location) = self.txs.get(&id) else {
             return Ok(());
@@ -844,7 +843,6 @@ impl TxGraph {
         graph.settled = false;
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn set_fee(&mut self, id: TxId, fee: i64) -> Result<(), Error> {
         self.main.set_fee(id, fee)?;
         if let Some(staging) = &mut self.staging {
@@ -1159,7 +1157,6 @@ impl BlockBuilder<'_> {
         self.chunk = self.rest.find(|chunk| !skipped.contains(&chunk.cluster));
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn skip(&mut self) {
         if let Some(chunk) = self.chunk {
             self.skipped.insert(chunk.cluster);

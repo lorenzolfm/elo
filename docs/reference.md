@@ -761,6 +761,11 @@ progress continue. Send the request again later.
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
+| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". |
+| `Mining` | `getmininginfo` | Returns a json object containing mining-related information. |
+| `Mining` | `getnetworkhashps ( nblocks height )` | Returns the estimated network hashes per second based on the last n blocks. |
+| `Mining` | `getprioritisedtransactions` | Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool. |
+| `Mining` | `prioritisetransaction "txid" ( dummy ) fee_delta` | Accepts the transaction into mined blocks at a higher (or lower) priority. |
 | `Mining` | `submitblock "hexdata" ( "dummy" )` | Check a serialized block and connect it when it extends the best chain, or starts a chain with more work. |
 | `Network` | `addnode "node" "command" ( v2transport )` | Adds a manual peer, removes one, or dials a peer once. At most 8 manual peers exist at a time, with those of --peer, --connect and onetry. |
 | `Network` | `clearbanned` | Lifts all bans and forgets all discouraged addresses. |
@@ -951,6 +956,24 @@ work than the current chain or waits for a block below it. elo keeps up to 288 s
 minimum work or while blocks from a peer connect. Submit the block again in that case. elo checks the
 full branch before it changes the chain, so an invalid block leaves the chain, the UTXO set and the
 indexes as they were.
+
+`getblocktemplate` implements BIP 22, BIP 23, BIP 9, and BIP 145 block template assembly. Callers
+must pass `{"rules": ["segwit"]}` when SegWit is active. On non-regtest networks, it returns error
+`-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
+set to the value returned by a previous template, the request waits (exempt from the 30 s exchange
+timeout) until a new tip connects or the mempool changes. With `mode` set to `"proposal"` and `data`
+set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
+work) without connecting it and returns `null` when valid or a reject reason string otherwise.
+
+`prioritisetransaction` adds a signed satoshi fee delta (stored in a bounded table of up to 4,096
+entries) that adjusts transaction priority for block template assembly and updates `fees.modified`
+in mempool RPCs. `getprioritisedtransactions` lists all active fee deltas and whether each
+transaction is currently in the mempool. Deltas are cleared when their transaction confirms.
+
+`getmininginfo` returns chain height, difficulty, target, network hash rate, mempool size, next
+block target parameters, and warnings. `getnetworkhashps` estimates network hashes per second over
+the last `nblocks` blocks (default 120, or `-1` since the last difficulty adjustment) at `height`
+(default `-1` for the current tip).
 
 ## REST
 

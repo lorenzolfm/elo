@@ -2,9 +2,9 @@ use crate::serialize::Encode;
 
 const COINBASE_VERSION: u32 = 2;
 
-const BLOCK_VERSION: i32 = 0x2000_0000;
+pub(crate) const BLOCK_VERSION: i32 = 0x2000_0000;
 
-const WITNESS_RESERVED_VALUE: [u8; 32] = [0; 32];
+pub(crate) const WITNESS_RESERVED_VALUE: [u8; 32] = [0; 32];
 
 const _: () = assert!(BLOCK_VERSION > 4);
 
@@ -151,6 +151,7 @@ mod tests {
                 height: std::num::NonZeroUsize::new(height).unwrap(),
                 prev_hash: bitcoin_hashes::sha256d::Hash::from_byte_array([3; 32]),
                 time: 1_700_000_000,
+                time_min: 1_700_000_000,
                 bits: EASY_BITS,
                 recent_times: crate::chain::RecentTimes::single(1_699_999_999),
             },

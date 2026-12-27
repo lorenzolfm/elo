@@ -8,6 +8,7 @@ use crate::serialize::Decode;
 mod auth;
 pub(crate) mod block_details;
 mod mempool;
+mod mining;
 mod peer_control;
 mod utxo;
 
@@ -179,6 +180,11 @@ enum RpcMethod {
     Uptime,
     GenerateBlock,
     GenerateToAddress,
+    GetBlockTemplate,
+    GetMiningInfo,
+    GetNetworkHashPs,
+    GetPrioritisedTransactions,
+    PrioritiseTransaction,
     SubmitBlock,
     AddNode,
     ClearBanned,
@@ -498,6 +504,11 @@ impl RpcMethod {
         RpcMethod::Uptime,
         RpcMethod::GenerateBlock,
         RpcMethod::GenerateToAddress,
+        RpcMethod::GetBlockTemplate,
+        RpcMethod::GetMiningInfo,
+        RpcMethod::GetNetworkHashPs,
+        RpcMethod::GetPrioritisedTransactions,
+        RpcMethod::PrioritiseTransaction,
         RpcMethod::SubmitBlock,
         RpcMethod::AddNode,
         RpcMethod::ClearBanned,
@@ -853,6 +864,11 @@ For verbose = true:
   ...
 ]",
             },
+            RpcMethod::GetBlockTemplate => mining::GET_BLOCK_TEMPLATE_HELP,
+            RpcMethod::GetMiningInfo => mining::GET_MINING_INFO_HELP,
+            RpcMethod::GetNetworkHashPs => mining::GET_NETWORK_HASH_PS_HELP,
+            RpcMethod::GetPrioritisedTransactions => mining::GET_PRIORITISED_TRANSACTIONS_HELP,
+            RpcMethod::PrioritiseTransaction => mining::PRIORITISE_TRANSACTION_HELP,
             RpcMethod::SubmitBlock => HelpEntry {
                 category: HelpCategory::Mining,
                 name: "submitblock",
@@ -1754,6 +1770,7 @@ pub struct Server {
     waits: tokio::sync::Semaphore,
     block_reads: std::sync::Arc<tokio::sync::Semaphore>,
     generating: tokio::sync::Mutex<()>,
+    last_template: std::sync::Mutex<Option<mining::LastTemplateStats>>,
     submitter: Option<crate::submission::BlockSubmitter>,
     peer_controller: Option<crate::peer_control::PeerController>,
     standalone: bool,
@@ -1820,6 +1837,7 @@ impl Server {
             waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
             block_reads: block_read_slots(),
             generating: tokio::sync::Mutex::new(()),
+            last_template: std::sync::Mutex::new(None),
             submitter: None,
             peer_controller: None,
             standalone: false,
@@ -2141,6 +2159,11 @@ impl Server {
             Some(RpcMethod::LoadTxOutSet) => {
                 return Ok(self
                     .answer_load_tx_out_set(request.params, request.reply)
+                    .await);
+            }
+            Some(RpcMethod::GetBlockTemplate) => {
+                return Ok(self
+                    .answer_block_template(request.params, request.reply)
                     .await);
             }
             _ => {}
@@ -2615,6 +2638,17 @@ impl Server {
             RpcMethod::EstimateSmartFee => self.estimate_smart_fee(params).await?,
             RpcMethod::GenerateBlock => self.generate_block(params).await?,
             RpcMethod::GenerateToAddress => self.generate_to_address(params).await?,
+            RpcMethod::GetBlockTemplate => self.get_block_template_in_batch(params).await?,
+            RpcMethod::GetMiningInfo => {
+                require_no_params(params)?;
+                self.get_mining_info().await?
+            }
+            RpcMethod::GetNetworkHashPs => self.get_network_hash_ps(params).await?,
+            RpcMethod::GetPrioritisedTransactions => {
+                require_no_params(params)?;
+                self.get_prioritised_transactions().await?
+            }
+            RpcMethod::PrioritiseTransaction => self.prioritise_transaction(params).await?,
             RpcMethod::SubmitBlock => self.submit_block(params).await?,
             RpcMethod::AddNode => self.add_node(params).await?,
             RpcMethod::ClearBanned => {
@@ -5800,7 +5834,9 @@ fn takes_a_block(request: &crate::json::Value) -> bool {
         .any(|(_, method)| {
             matches!(
                 method.as_str().and_then(RpcMethod::parse),
-                Some(RpcMethod::SubmitBlock | RpcMethod::GenerateBlock)
+                Some(
+                    RpcMethod::SubmitBlock | RpcMethod::GenerateBlock | RpcMethod::GetBlockTemplate
+                )
             )
         })
 }
@@ -5954,6 +5990,7 @@ pub(crate) mod fuzz {
                 waits: tokio::sync::Semaphore::new(crate::http::WAITS_MAX),
                 block_reads: super::block_read_slots(),
                 generating: tokio::sync::Mutex::new(()),
+                last_template: std::sync::Mutex::new(None),
                 submitter: None,
                 peer_controller: None,
                 standalone: true,

@@ -155,7 +155,7 @@ macro_rules! entry_help_fields {
   \"chunkweight\": n,               (numeric) The weight of this transaction's chunk
   \"fees\": {
     \"base\": n,                    (numeric) The transaction fee in BTC
-    \"modified\": n,                (numeric) The same fee: elo has no fee deltas
+    \"modified\": n,                (numeric) The transaction fee with fee deltas used for mining priority in BTC
     \"ancestor\": n,                (numeric) The fees of in-mempool ancestors, including this one, in BTC
     \"descendant\": n,              (numeric) The fees of in-mempool descendants, including this one, in BTC
     \"chunk\": n                    (numeric) The fees of this transaction's chunk in BTC
@@ -463,7 +463,10 @@ fn entry_json(entry: &crate::mempool::EntryInfo) -> crate::json::Value {
             "fees",
             super::object([
                 ("base", crate::json::Value::btc_amount(entry.fee_sats)),
-                ("modified", crate::json::Value::btc_amount(entry.fee_sats)),
+                (
+                    "modified",
+                    crate::json::Value::btc_amount(entry.modified_fee_sats),
+                ),
                 (
                     "ancestor",
                     crate::json::Value::btc_amount(entry.ancestors.fee_sats),

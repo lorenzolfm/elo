@@ -16,6 +16,7 @@ const _: () = assert!(BRANCH_BLOCKS_MAX >= 1);
 pub(crate) enum Reject {
     Duplicate,
     Inconclusive,
+    ProposalNotBestPrevBlk,
     PrevBlockNotFound,
     Header(crate::chain::ExtendError, i32),
     Body(crate::block::CheckError),
@@ -27,6 +28,7 @@ impl std::fmt::Display for Reject {
         match self {
             Reject::Duplicate => f.write_str("duplicate"),
             Reject::Inconclusive => f.write_str("inconclusive"),
+            Reject::ProposalNotBestPrevBlk => f.write_str("inconclusive-not-best-prevblk"),
             Reject::PrevBlockNotFound => f.write_str("prev-blk-not-found"),
             Reject::Header(error, version) => write_header_reject(f, *error, *version),
             Reject::Body(error) => f.write_str(body_reject(*error)),
@@ -528,6 +530,32 @@ pub(crate) fn check_on_tip(
     }
 }
 
+pub(crate) fn check_proposal_on_tip(
+    chain: &mut crate::chain::ChainInner,
+    raw: &[u8],
+    clock: u64,
+) -> Result<(), SubmitError> {
+    assert!(raw.len() >= crate::block::BLOCK_HEADER_SIZE);
+    let header = decode_header(raw);
+    let connected_height = chain.connected_height();
+    if header.prev != chain.header_hash_at(connected_height) {
+        return Err(Reject::ProposalNotBestPrevBlk.into());
+    }
+    let position = chain
+        .check_proposal_header(header, clock)
+        .map_err(|error| Reject::Header(error, header.version))?;
+    let block = check_body(position, header, raw)?;
+    assert_eq!(block.position().hash(), header.hash());
+    match chain.trial_connect_proposal(header, &block) {
+        Ok(_) => Ok(()),
+        Err(crate::chain::ConnectBlocksError::Block { index, error }) => {
+            assert_eq!(index, 0);
+            Err(Reject::Connect(error).into())
+        }
+        Err(crate::chain::ConnectBlocksError::Storage(error)) => Err(SubmitError::Storage(error)),
+    }
+}
+
 #[cfg(any(test, fuzzing))]
 #[cfg_attr(false, mutants::skip)]
 pub(crate) mod support {
@@ -555,6 +583,7 @@ pub(crate) mod support {
             height: std::num::NonZeroUsize::new(height).unwrap(),
             prev_hash: prev.hash(),
             time: prev.time + 1 + u32::from(tag),
+            time_min: prev.time + 1,
             bits: prev.bits,
             recent_times: crate::chain::RecentTimes::single(prev.time),
         };
@@ -1260,6 +1289,7 @@ mod tests {
                 height: std::num::NonZeroUsize::MIN,
                 prev_hash: genesis.hash(),
                 time: genesis.time + 1 + tag,
+                time_min: genesis.time + 1,
                 bits: genesis.bits,
                 recent_times: crate::chain::RecentTimes::single(genesis.time),
             };

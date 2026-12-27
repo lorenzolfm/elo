@@ -383,12 +383,36 @@ enum ChainCommand {
         clock: u64,
         reply: tokio::sync::oneshot::Sender<crate::chain::MiningBase>,
     },
+    MiningInfo {
+        clock: u64,
+        window: crate::chain::HashRateWindow,
+        reply: tokio::sync::oneshot::Sender<crate::chain::MiningInfo>,
+    },
+    NetworkHashPs {
+        window: crate::chain::HashRateWindow,
+        height: crate::chain::HashRateHeight,
+        reply: tokio::sync::oneshot::Sender<f64>,
+    },
+    BlockTemplate {
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<
+            Result<
+                (crate::chain::MiningBase, crate::mempool::TemplateSelection),
+                crate::mempool::Error,
+            >,
+        >,
+    },
     CheckBlockOnTip {
         raw: Vec<u8>,
         clock: u64,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::transaction::Amount, crate::submission::SubmitError>,
         >,
+    },
+    CheckBlockProposal {
+        raw: Vec<u8>,
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<Result<(), crate::submission::SubmitError>>,
     },
     SubmitBlock {
         raw: Vec<u8>,
@@ -546,7 +570,10 @@ impl ChainCommand {
             | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
-            | ChainCommand::MiningBase { .. } => CommandAccess::CommittedTip,
+            | ChainCommand::MiningBase { .. }
+            | ChainCommand::MiningInfo { .. }
+            | ChainCommand::NetworkHashPs { .. }
+            | ChainCommand::BlockTemplate { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
             | ChainCommand::LoadTxOutSet { .. }
@@ -554,6 +581,7 @@ impl ChainCommand {
             | ChainCommand::RestartIfBelow { .. }
             | ChainCommand::DropUnconnectedHeaders { .. }
             | ChainCommand::CheckBlockOnTip { .. }
+            | ChainCommand::CheckBlockProposal { .. }
             | ChainCommand::SubmitBlock { .. }
             | ChainCommand::SubmitBranch { .. }
             | ChainCommand::NodeSyncingReceive { .. }
@@ -579,9 +607,9 @@ impl ChainCommand {
                 | crate::mempool_desk::MempoolCommand::ScriptHash { .. }
                 | crate::mempool_desk::MempoolCommand::FeeHistogram { .. }
                 | crate::mempool_desk::MempoolCommand::FeeEstimatorSnapshot { .. }
-                | crate::mempool_desk::MempoolCommand::MatchCompactShortIds { .. } => {
-                    CommandAccess::Anytime
-                }
+                | crate::mempool_desk::MempoolCommand::MatchCompactShortIds { .. }
+                | crate::mempool_desk::MempoolCommand::Prioritise { .. }
+                | crate::mempool_desk::MempoolCommand::Prioritised { .. } => CommandAccess::Anytime,
                 crate::mempool_desk::MempoolCommand::RawWithCoins { .. }
                 | crate::mempool_desk::MempoolCommand::Unspent { .. } => {
                     CommandAccess::CommittedTip
@@ -1757,6 +1785,46 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn mining_info(
+        &self,
+        clock: u64,
+        window: crate::chain::HashRateWindow,
+    ) -> Result<crate::chain::MiningInfo, ChainCallError> {
+        self.call(|reply| ChainCommand::MiningInfo {
+            clock,
+            window,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn network_hash_ps(
+        &self,
+        window: crate::chain::HashRateWindow,
+        height: crate::chain::HashRateHeight,
+    ) -> Result<f64, ChainCallError> {
+        self.call(|reply| ChainCommand::NetworkHashPs {
+            window,
+            height,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn block_template(
+        &self,
+        clock: u64,
+    ) -> Result<
+        Result<
+            (crate::chain::MiningBase, crate::mempool::TemplateSelection),
+            crate::mempool::Error,
+        >,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::BlockTemplate { clock, reply })
+            .await
+    }
+
     pub(crate) async fn check_block_on_tip(
         &self,
         raw: Vec<u8>,
@@ -1764,6 +1832,35 @@ impl ChainHandle {
     ) -> Result<Result<crate::transaction::Amount, crate::submission::SubmitError>, ChainCallError>
     {
         self.call(|reply| ChainCommand::CheckBlockOnTip { raw, clock, reply })
+            .await
+    }
+
+    pub(crate) async fn check_block_proposal(
+        &self,
+        raw: Vec<u8>,
+        clock: u64,
+    ) -> Result<Result<(), crate::submission::SubmitError>, ChainCallError> {
+        self.call(|reply| ChainCommand::CheckBlockProposal { raw, clock, reply })
+            .await
+    }
+
+    pub(crate) async fn prioritise_transaction(
+        &self,
+        txid: crate::mempool::Hash,
+        fee_delta: i64,
+    ) -> Result<Result<(), crate::mempool::PrioritiseError>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Prioritise {
+            txid,
+            fee_delta,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn prioritised_transactions(
+        &self,
+    ) -> Result<Vec<crate::mempool::PrioritisedTransaction>, ChainCallError> {
+        self.call_mempool(|reply| crate::mempool_desk::MempoolCommand::Prioritised { reply })
             .await
     }
 
@@ -2863,8 +2960,36 @@ impl Owner {
             ChainCommand::MiningBase { clock, reply } => {
                 let _ = reply.send(inner.mining_base(clock));
             }
+            ChainCommand::MiningInfo {
+                clock,
+                window,
+                reply,
+            } => {
+                let _ = reply.send(inner.mining_info(clock, window));
+            }
+            ChainCommand::NetworkHashPs {
+                window,
+                height,
+                reply,
+            } => {
+                let _ = reply.send(inner.network_hash_ps(window, height));
+            }
+            ChainCommand::BlockTemplate { clock, reply } => {
+                let base = inner.mining_base(clock);
+                let result = self
+                    .desk
+                    .block_template(
+                        base.height.get(),
+                        u64::from(base.recent_times.median_time_past()),
+                    )
+                    .map(|selection| (base, selection));
+                let _ = reply.send(result);
+            }
             ChainCommand::CheckBlockOnTip { raw, clock, reply } => {
                 let _ = reply.send(crate::submission::check_on_tip(inner, &raw, clock));
+            }
+            ChainCommand::CheckBlockProposal { raw, clock, reply } => {
+                let _ = reply.send(crate::submission::check_proposal_on_tip(inner, &raw, clock));
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
                 let mut result =

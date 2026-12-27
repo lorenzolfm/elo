@@ -359,7 +359,6 @@ impl DepGraph {
         Ok(())
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn set_fee(&mut self, index: usize, fee: i64) -> Result<(), Error> {
         if !(-FEE_MAX..=FEE_MAX).contains(&fee) {
             return Err(Error::FeeOutOfRange);

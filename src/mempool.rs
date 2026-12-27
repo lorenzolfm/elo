@@ -9,6 +9,24 @@ pub(crate) const EXPIRY_SECS: u64 = 336 * 60 * 60;
 
 pub(crate) const SPENDING_PREVOUTS_MAX: usize = 4_096;
 
+pub(crate) const FEE_DELTAS_MAX: usize = 4_096;
+
+pub(crate) const BLOCK_RESERVED_WEIGHT: usize = 4_000;
+
+const BLOCK_RESERVED_SIGOPS_COST: usize = 400;
+
+pub(crate) const BLOCK_TEMPLATE_WEIGHT_MAX: usize =
+    crate::transaction::BLOCK_WEIGHT_MAX - BLOCK_RESERVED_WEIGHT;
+
+pub(crate) const BLOCK_TEMPLATE_SIGOPS_MAX: usize =
+    crate::block::SIGOPS_COST_MAX - BLOCK_RESERVED_SIGOPS_COST;
+
+const _: () = assert!(FEE_DELTAS_MAX >= 1);
+const _: () = assert!(BLOCK_RESERVED_WEIGHT == 4_000);
+const _: () = assert!(BLOCK_RESERVED_SIGOPS_COST == 400);
+const _: () = assert!(BLOCK_TEMPLATE_WEIGHT_MAX < crate::transaction::BLOCK_WEIGHT_MAX);
+const _: () = assert!(BLOCK_TEMPLATE_SIGOPS_MAX < crate::block::SIGOPS_COST_MAX);
+
 const HALF_LIFE_SECS: u64 = 12 * 60 * 60;
 
 const REPLACED_CLUSTERS_MAX: usize = 100;
@@ -112,6 +130,59 @@ impl std::fmt::Display for Error {
             Error::Graph(error) => write!(f, "mempool graph: {error}"),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FeeDelta(std::num::NonZeroI64);
+
+impl FeeDelta {
+    fn new(value: i64) -> Option<Self> {
+        let fee_max = crate::cluster_linearize::FEE_MAX;
+        if !(-fee_max..=fee_max).contains(&value) {
+            return None;
+        }
+        std::num::NonZeroI64::new(value).map(Self)
+    }
+
+    fn satoshis(self) -> i64 {
+        let value = self.0.get();
+        let fee_max = crate::cluster_linearize::FEE_MAX;
+        assert!((-fee_max..=fee_max).contains(&value));
+        value
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrioritiseError {
+    FeeOutOfRange,
+    TooManyDeltas,
+    Graph(crate::txgraph::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrioritisedTransaction {
+    pub(crate) txid: Hash,
+    pub(crate) fee_delta: i64,
+    pub(crate) modified_fee: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateTransaction {
+    pub(crate) raw: Vec<u8>,
+    pub(crate) txid: Hash,
+    pub(crate) wtxid: Hash,
+    pub(crate) fee_sats: i64,
+    pub(crate) sigops_cost: usize,
+    pub(crate) weight: usize,
+    pub(crate) depends: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TemplateSelection {
+    pub(crate) transactions: Vec<TemplateTransaction>,
+    pub(crate) total_fees: crate::transaction::Amount,
+    pub(crate) total_weight: usize,
+    pub(crate) updates: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,12 +393,26 @@ impl Entry {
             .any(|input| input.sequence() <= SEQUENCE_REPLACEABLE_MAX)
     }
 
+    #[cfg(test)]
     fn fee_rate(&self) -> crate::cluster_linearize::FeeFrac {
+        self.fee_rate_with_delta(0)
+    }
+
+    fn modified_fee_sats(&self, delta: i64) -> i64 {
+        let fee_max = crate::cluster_linearize::FEE_MAX;
+        let modified = self
+            .fee
+            .satoshis()
+            .saturating_add(delta)
+            .clamp(-fee_max, fee_max);
+        assert!((-fee_max..=fee_max).contains(&modified));
+        modified
+    }
+
+    fn fee_rate_with_delta(&self, delta: i64) -> crate::cluster_linearize::FeeFrac {
         let weight = crate::policy::adjusted_weight(self.transaction.weight, self.sigops_cost);
-        crate::cluster_linearize::FeeFrac::new(
-            self.fee.satoshis(),
-            i32::try_from(weight).unwrap_or(i32::MAX),
-        )
+        let modified = self.modified_fee_sats(delta);
+        crate::cluster_linearize::FeeFrac::new(modified, i32::try_from(weight).unwrap_or(i32::MAX))
     }
 }
 
@@ -617,6 +702,7 @@ pub(crate) struct Stats {
     pub(crate) accepts: u64,
     pub(crate) rejects: crate::mempool_accept::Rejects,
     pub(crate) errors: Errors,
+    pub(crate) updates: u64,
 }
 
 impl Stats {
@@ -635,6 +721,7 @@ impl Stats {
         accepts: 0,
         rejects: crate::mempool_accept::Rejects::NONE,
         errors: Errors { sync: 0, accept: 0 },
+        updates: 0,
     };
 }
 
@@ -665,6 +752,8 @@ pub(crate) struct Mempool {
     bytes_max: usize,
     graph: crate::txgraph::TxGraph,
     entries: Entries,
+    fee_deltas: std::collections::BTreeMap<Hash, FeeDelta>,
+    updates: u64,
     min_fee: MinFee,
     evictions: Evictions,
     accepts: u64,
@@ -698,6 +787,7 @@ pub(crate) struct EntryInfo {
     pub(crate) time: u64,
     pub(crate) height: usize,
     pub(crate) fee_sats: i64,
+    pub(crate) modified_fee_sats: i64,
     pub(crate) ancestors: Total,
     pub(crate) descendants: Total,
     pub(crate) chunk: crate::cluster_linearize::FeeFrac,
@@ -816,6 +906,8 @@ impl Mempool {
             bytes_max: bytes_max.get(),
             graph: crate::txgraph::TxGraph::new(crate::txgraph::LIMITS, seed),
             entries: Entries::default(),
+            fee_deltas: std::collections::BTreeMap::new(),
+            updates: 0,
             min_fee: MinFee::ZERO,
             evictions: Evictions::default(),
             accepts: 0,
@@ -1021,10 +1113,15 @@ impl Mempool {
             .map(crate::transaction::CheckedRegularTransaction::txid)
             .filter(|&txid| entries.id(txid).is_some());
         self.estimator.connect_block(height, confirmed);
+        let mut changed = false;
         for transaction in transactions {
             let txid = transaction.txid();
+            if self.fee_deltas.remove(&txid).is_some() {
+                changed = true;
+            }
             if let Some(id) = self.entries.id(txid) {
                 self.evict([id], RemovalKind::Block);
+                changed = true;
                 continue;
             }
             let conflicts: Vec<TxId> = transaction
@@ -1032,7 +1129,13 @@ impl Mempool {
                 .filter_map(|input| self.entries.spender(input.previous_output().outpoint()))
                 .collect();
             let evicted = self.evict_with_descendants(&conflicts)?;
+            if evicted > 0 {
+                changed = true;
+            }
             self.evictions.conflict = self.evictions.conflict.saturating_add(evicted);
+        }
+        if changed {
+            self.updates = self.updates.saturating_add(1);
         }
         self.graph.do_work(POST_CHANGE_COST)?;
         self.block_connected(now);
@@ -1045,6 +1148,9 @@ impl Mempool {
             .filter_map(|&txid| self.entries.id(txid))
             .collect();
         let evicted = self.evict_with_descendants(&ids)?;
+        if evicted > 0 {
+            self.updates = self.updates.saturating_add(1);
+        }
         self.evictions.reorg = self.evictions.reorg.saturating_add(evicted);
         self.publish();
         Ok(())
@@ -1077,6 +1183,9 @@ impl Mempool {
     pub(crate) fn clear_on_fault(&mut self) -> u64 {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
         let evicted = self.evict(ids, RemovalKind::NonBlock);
+        if evicted > 0 {
+            self.updates = self.updates.saturating_add(1);
+        }
         self.evictions.fault = self.evictions.fault.saturating_add(evicted);
         self.pending_deltas.reset();
         self.publish();
@@ -1151,12 +1260,222 @@ impl Mempool {
         }
     }
 
+    fn fee_delta_sats(&self, txid: Hash) -> i64 {
+        self.fee_deltas
+            .get(&txid)
+            .copied()
+            .map_or(0, FeeDelta::satoshis)
+    }
+
+    fn modified_fee_sats(&self, entry: &Entry) -> i64 {
+        entry.modified_fee_sats(self.fee_delta_sats(entry.transaction.txid()))
+    }
+
     fn total(&self, ids: &std::collections::BTreeSet<TxId>) -> Total {
         let mut total = Total::default();
         for entry in ids.iter().filter_map(|&id| self.entry(id)) {
             total.add(entry);
         }
         total
+    }
+
+    fn modified_total(&self, ids: &std::collections::BTreeSet<TxId>) -> Total {
+        let mut total = Total::default();
+        for entry in ids.iter().filter_map(|&id| self.entry(id)) {
+            total.count += 1;
+            total.virtual_size += entry.virtual_size();
+            total.fee_sats = total.fee_sats.saturating_add(self.modified_fee_sats(entry));
+        }
+        total
+    }
+
+    pub(crate) fn prioritise_transaction(
+        &mut self,
+        txid: Hash,
+        fee_delta: i64,
+    ) -> Result<(), PrioritiseError> {
+        let fee_max = crate::cluster_linearize::FEE_MAX;
+        if !(-fee_max..=fee_max).contains(&fee_delta) {
+            return Err(PrioritiseError::FeeOutOfRange);
+        }
+        if fee_delta == 0 {
+            return Ok(());
+        }
+        let current = self.fee_delta_sats(txid);
+        let next = current
+            .checked_add(fee_delta)
+            .ok_or(PrioritiseError::FeeOutOfRange)?;
+        if !(-fee_max..=fee_max).contains(&next) {
+            return Err(PrioritiseError::FeeOutOfRange);
+        }
+        let next_delta = FeeDelta::new(next);
+        if next_delta.is_some()
+            && !self.fee_deltas.contains_key(&txid)
+            && self.fee_deltas.len() >= FEE_DELTAS_MAX
+        {
+            return Err(PrioritiseError::TooManyDeltas);
+        }
+        let work_result = if let Some(id) = self.entries.id(txid) {
+            let modified = self
+                .entry(id)
+                .expect("indexed tx id exists in mempool")
+                .modified_fee_sats(next);
+            self.graph
+                .set_fee(id, modified)
+                .map_err(PrioritiseError::Graph)?;
+            match next_delta {
+                Some(delta) => {
+                    self.fee_deltas.insert(txid, delta);
+                }
+                None => {
+                    self.fee_deltas.remove(&txid);
+                }
+            }
+            self.graph
+                .do_work(POST_CHANGE_COST)
+                .map_err(PrioritiseError::Graph)
+        } else {
+            match next_delta {
+                Some(delta) => {
+                    self.fee_deltas.insert(txid, delta);
+                }
+                None => {
+                    self.fee_deltas.remove(&txid);
+                }
+            }
+            Ok(true)
+        };
+        assert!(self.fee_deltas.len() <= FEE_DELTAS_MAX);
+        self.updates = self.updates.saturating_add(1);
+        self.publish();
+        work_result?;
+        Ok(())
+    }
+
+    pub(crate) fn prioritised_transactions(&self) -> Vec<PrioritisedTransaction> {
+        assert!(self.fee_deltas.len() <= FEE_DELTAS_MAX);
+        self.fee_deltas
+            .iter()
+            .map(|(&txid, &delta)| {
+                let fee_delta = delta.satoshis();
+                let modified_fee = self
+                    .get(txid)
+                    .map(|entry| entry.modified_fee_sats(fee_delta));
+                PrioritisedTransaction {
+                    txid,
+                    fee_delta,
+                    modified_fee,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn block_template(
+        &mut self,
+        height: usize,
+        prev_median_time_past: u64,
+    ) -> Result<TemplateSelection, Error> {
+        let mut selected_ids: Vec<TxId> = Vec::new();
+        let mut total_weight = 0usize;
+        let mut total_sigops = 0usize;
+        let mut total_fees = crate::transaction::Amount::ZERO;
+        let lock_time_cutoff = u32::try_from(prev_median_time_past).unwrap_or(u32::MAX);
+        let updates = self.updates;
+        {
+            let mut builder = self.graph.block_builder()?;
+            while let Some(chunk) = builder.current() {
+                assert!(chunk.feerate.size > 0);
+                if chunk.feerate.fee < 0 {
+                    break;
+                }
+                let mut chunk_weight = 0usize;
+                let mut chunk_sigops = 0usize;
+                let mut chunk_base_fees = crate::transaction::Amount::ZERO;
+                let mut fits = true;
+                for &id in &chunk.txs {
+                    let entry = self
+                        .entries
+                        .by_id
+                        .get(&id)
+                        .map(Box::as_ref)
+                        .expect("graph tx id exists in mempool");
+                    if height < entry.lock_points.height_min
+                        || prev_median_time_past < entry.lock_points.median_time_past_min
+                        || !entry
+                            .transaction
+                            .checked()
+                            .is_final(height, lock_time_cutoff)
+                    {
+                        fits = false;
+                        break;
+                    }
+                    chunk_weight = chunk_weight.saturating_add(entry.transaction.weight);
+                    chunk_sigops = chunk_sigops.saturating_add(entry.sigops_cost);
+                    let Some(next_chunk_fees) = chunk_base_fees.checked_add(entry.fee) else {
+                        fits = false;
+                        break;
+                    };
+                    chunk_base_fees = next_chunk_fees;
+                }
+                let Some(next_total_fees) = total_fees.checked_add(chunk_base_fees) else {
+                    builder.skip();
+                    continue;
+                };
+                if !fits
+                    || total_weight.saturating_add(chunk_weight) > BLOCK_TEMPLATE_WEIGHT_MAX
+                    || total_sigops.saturating_add(chunk_sigops) > BLOCK_TEMPLATE_SIGOPS_MAX
+                    || selected_ids.len().saturating_add(chunk.txs.len())
+                        >= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX
+                {
+                    builder.skip();
+                    continue;
+                }
+                selected_ids.extend(chunk.txs);
+                total_weight += chunk_weight;
+                total_sigops += chunk_sigops;
+                total_fees = next_total_fees;
+                builder.include();
+            }
+        }
+        assert!(total_weight <= BLOCK_TEMPLATE_WEIGHT_MAX);
+        assert!(total_sigops <= BLOCK_TEMPLATE_SIGOPS_MAX);
+        assert!(selected_ids.len() < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+
+        let mut index_by_txid = std::collections::BTreeMap::new();
+        for (pos, &id) in selected_ids.iter().enumerate() {
+            let entry = self.entry(id).expect("selected tx id exists in mempool");
+            index_by_txid.insert(entry.transaction.txid(), pos + 1);
+        }
+
+        let mut transactions = Vec::with_capacity(selected_ids.len());
+        for (pos, &id) in selected_ids.iter().enumerate() {
+            let entry = self.entry(id).expect("selected tx id exists in mempool");
+            let mut depends: Vec<usize> = entry
+                .transaction
+                .inputs()
+                .filter_map(|outpoint| index_by_txid.get(&outpoint.txid).copied())
+                .collect();
+            depends.sort_unstable();
+            depends.dedup();
+            assert!(depends.iter().all(|&dep| (1..=pos).contains(&dep)));
+            transactions.push(TemplateTransaction {
+                raw: entry
+                    .transaction
+                    .encoded(crate::protocol::TxEncoding::Witness),
+                txid: entry.transaction.txid(),
+                wtxid: entry.transaction.wtxid(),
+                fee_sats: entry.fee.satoshis(),
+                sigops_cost: entry.sigops_cost,
+                weight: entry.transaction.weight,
+                depends,
+            });
+        }
+        Ok(TemplateSelection {
+            transactions,
+            total_fees,
+            total_weight,
+            updates,
+        })
     }
 
     pub(crate) fn describe(&mut self, txid: Hash) -> Result<Option<EntryInfo>, Error> {
@@ -1183,8 +1502,9 @@ impl Mempool {
             time: entry.time,
             height: entry.height,
             fee_sats: entry.fee.satoshis(),
-            ancestors: self.total(&ancestors),
-            descendants: self.total(&descendants),
+            modified_fee_sats: self.modified_fee_sats(entry),
+            ancestors: self.modified_total(&ancestors),
+            descendants: self.modified_total(&descendants),
             chunk,
             depends: self.txids(depends),
             spent_by: self.spenders(txid),
@@ -1351,10 +1671,9 @@ impl Mempool {
         let expired = self
             .graph
             .descendants(&expired, crate::txgraph::Level::Main)?;
-        self.evictions.expiry = self
-            .evictions
-            .expiry
-            .saturating_add(self.evict(expired, RemovalKind::NonBlock));
+        let expired_evicted = self.evict(expired, RemovalKind::NonBlock);
+        self.evictions.expiry = self.evictions.expiry.saturating_add(expired_evicted);
+        let mut size_evicted = 0u64;
         self.graph.do_work(POST_CHANGE_COST)?;
         while self.bytes() > self.bytes_max {
             let Some(worst) = self.graph.worst_main_chunk()? else {
@@ -1364,10 +1683,12 @@ impl Mempool {
             let min_fee = evicted_sat_per_kvb(worst.feerate)
                 .saturating_add(crate::policy::INCREMENTAL_RELAY_FEE_SAT_PER_KVB);
             self.min_fee.raise(min_fee, now);
-            self.evictions.size = self
-                .evictions
-                .size
-                .saturating_add(self.evict(worst.txs, RemovalKind::NonBlock));
+            let evicted = self.evict(worst.txs, RemovalKind::NonBlock);
+            size_evicted = size_evicted.saturating_add(evicted);
+            self.evictions.size = self.evictions.size.saturating_add(evicted);
+        }
+        if expired_evicted > 0 || size_evicted > 0 {
+            self.updates = self.updates.saturating_add(1);
         }
         assert!(self.bytes() <= self.bytes_max);
         let half_life = self.half_life();
@@ -1434,6 +1755,7 @@ impl Mempool {
             accepts: self.accepts,
             rejects: self.rejects,
             errors: self.errors,
+            updates: self.updates,
         };
         self.stats.send_replace(stats);
         if let Some(delta) = self.pending_deltas.take() {
@@ -1625,10 +1947,11 @@ impl ChangeSet<'_> {
             }
         }
         let children = self.child_ids(txid);
+        let delta = self.pool.fee_delta_sats(txid);
         let id = self
             .pool
             .graph
-            .add_transaction(txid.to_byte_array(), entry.fee_rate())?;
+            .add_transaction(txid.to_byte_array(), entry.fee_rate_with_delta(delta))?;
         for parent in parents {
             self.pool.graph.add_dependency(parent, id);
         }
@@ -1657,12 +1980,17 @@ impl ChangeSet<'_> {
             self.pool.forget(id, RemovalKind::NonBlock);
             replaced += 1;
         }
+        let mut added_count = 0usize;
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
             let txid = entry.transaction.txid();
             self.pool.pending_deltas.record(entry_script_hashes(&entry));
             self.pool.entries.insert(id, entry);
             self.pool
                 .record_sequence_event(SequenceEventKind::Added, txid);
+            added_count += 1;
+        }
+        if added_count > 0 || replaced > 0 {
+            self.pool.updates = self.pool.updates.saturating_add(1);
         }
         let evictions = &mut self.pool.evictions;
         evictions.replaced = evictions.replaced.saturating_add(replaced);
@@ -1769,8 +2097,13 @@ pub(crate) mod support {
             assert!(!self.graph.has_staging());
             assert!(!self.graph.is_oversized(main));
             assert_eq!(self.graph.tx_count(main), count);
+            assert!(self.fee_deltas.len() <= super::FEE_DELTAS_MAX);
             for (&id, entry) in &entries.by_id {
-                assert_eq!(self.graph.fee_rate(id), Some(entry.fee_rate()));
+                let delta = self.fee_delta_sats(entry.transaction.txid());
+                assert_eq!(
+                    self.graph.fee_rate(id),
+                    Some(entry.fee_rate_with_delta(delta))
+                );
                 let mut ancestors = std::collections::BTreeSet::from([id]);
                 let mut todo = vec![id];
                 while let Some(child) = todo.pop() {
@@ -1803,6 +2136,7 @@ pub(crate) mod support {
                     accepts: self.accepts,
                     rejects: self.rejects,
                     errors: self.errors,
+                    updates: self.updates,
                 }
             );
         }
@@ -3215,5 +3549,186 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn prioritise_reorders_template_updates_modified_fee_and_clears_on_confirm() {
+        let mut pool = pool(10_000_000);
+        let low = spend(&[(txid(1), 0)], 1, 0);
+        let high = spend(&[(txid(2), 0)], 1, 0);
+        let pre_tx = spend(&[(txid(3), 0)], 1, 0);
+
+        pool.prioritise_transaction(pre_tx.txid(), 50_000).unwrap();
+        let before_add = pool.prioritised_transactions();
+        assert_eq!(before_add.len(), 1);
+        assert_eq!(before_add[0].txid, pre_tx.txid());
+        assert_eq!(before_add[0].fee_delta, 50_000);
+        assert_eq!(before_add[0].modified_fee, None);
+
+        add(&mut pool, &low, 1_000);
+        add(&mut pool, &high, 10_000);
+        add(&mut pool, &pre_tx, 500);
+
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let order: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(order, vec![pre_tx.txid(), high.txid(), low.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 11_500);
+
+        pool.prioritise_transaction(low.txid(), 100_000).unwrap();
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let order: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(order, vec![low.txid(), pre_tx.txid(), high.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 11_500);
+
+        let described = pool.describe(low.txid()).unwrap().unwrap();
+        assert_eq!(described.fee_sats, 1_000);
+        assert_eq!(described.modified_fee_sats, 101_000);
+        assert_eq!(described.ancestors.fee_sats, 101_000);
+        assert_eq!(described.descendants.fee_sats, 101_000);
+
+        pool.prioritise_transaction(low.txid(), -100_000).unwrap();
+        assert!(
+            pool.prioritised_transactions()
+                .iter()
+                .all(|entry| entry.txid != low.txid())
+        );
+
+        let confirmed = vec![
+            crate::transaction::HashedTransaction::new(pre_tx.clone())
+                .into_checked_regular(&mut std::collections::HashSet::new())
+                .unwrap(),
+        ];
+        pool.connect_block(101, &confirmed, 1_700_000_100).unwrap();
+        assert!(pool.prioritised_transactions().is_empty());
+    }
+
+    #[test]
+    fn block_template_skips_non_final_lock_points_and_records_depends() {
+        let mut pool = pool(10_000_000);
+        let parent = spend(&[(txid(1), 0)], 1, 0);
+        let child = spend(&[(parent.txid(), 0)], 1, 0);
+        let locked_height = spend(&[(txid(2), 0)], 1, 0);
+        let locked_mtp = spend(&[(txid(3), 0)], 1, 0);
+        let negative = spend(&[(txid(4), 0)], 1, 0);
+
+        add(&mut pool, &parent, 2_000);
+        add(&mut pool, &child, 8_000);
+        add(&mut pool, &locked_height, 5_000);
+        add(&mut pool, &locked_mtp, 5_000);
+        add(&mut pool, &negative, 1_000);
+
+        pool.set_lock_points(
+            locked_height.txid(),
+            super::LockPoints {
+                height_min: 105,
+                median_time_past_min: 0,
+                highest_input: None,
+            },
+        );
+        pool.set_lock_points(
+            locked_mtp.txid(),
+            super::LockPoints {
+                height_min: 0,
+                median_time_past_min: 2_000_000_000,
+                highest_input: None,
+            },
+        );
+        pool.prioritise_transaction(negative.txid(), -5_000)
+            .unwrap();
+
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(txids, vec![parent.txid(), child.txid()]);
+        assert_eq!(selection.transactions[0].depends, Vec::<usize>::new());
+        assert_eq!(selection.transactions[1].depends, vec![1]);
+        assert_eq!(selection.total_fees.satoshis(), 10_000);
+    }
+
+    #[test]
+    fn prioritise_enforces_fee_deltas_max_bound() {
+        let mut pool = pool(10_000_000);
+        for index in 0..super::FEE_DELTAS_MAX {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let hash = super::Hash::from_byte_array(bytes);
+            pool.prioritise_transaction(hash, 100).unwrap();
+        }
+        let overflow = super::Hash::from_byte_array([0xff; 32]);
+        assert_eq!(
+            pool.prioritise_transaction(overflow, 100),
+            Err(super::PrioritiseError::TooManyDeltas)
+        );
+        assert_eq!(
+            pool.prioritise_transaction(overflow, crate::cluster_linearize::FEE_MAX + 1),
+            Err(super::PrioritiseError::FeeOutOfRange)
+        );
+    }
+
+    #[test]
+    fn pre_prioritised_max_fee_delta_stays_consistent_and_reducible() {
+        let mut pool = pool(10_000_000);
+        let tx = spend(&[(txid(1), 0)], 1, 0);
+        let fee_max = crate::cluster_linearize::FEE_MAX;
+
+        pool.prioritise_transaction(tx.txid(), fee_max).unwrap();
+        add(&mut pool, &tx, 1_000);
+
+        let described = pool.describe(tx.txid()).unwrap().unwrap();
+        assert_eq!(described.fee_sats, 1_000);
+        assert_eq!(described.modified_fee_sats, fee_max);
+        assert_eq!(described.chunk.fee, fee_max);
+        assert_eq!(described.ancestors.fee_sats, fee_max);
+        assert_eq!(described.descendants.fee_sats, fee_max);
+
+        let list = pool.prioritised_transactions();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].fee_delta, fee_max);
+        assert_eq!(list[0].modified_fee, Some(fee_max));
+
+        pool.prioritise_transaction(tx.txid(), -500).unwrap();
+        let list = pool.prioritised_transactions();
+        assert_eq!(list[0].fee_delta, fee_max - 500);
+        assert_eq!(list[0].modified_fee, Some(fee_max));
+
+        pool.prioritise_transaction(tx.txid(), -1_500).unwrap();
+        let described = pool.describe(tx.txid()).unwrap().unwrap();
+        assert_eq!(described.modified_fee_sats, fee_max - 1_000);
+        assert_eq!(described.chunk.fee, fee_max - 1_000);
+    }
+
+    #[test]
+    fn block_template_skips_non_final_absolute_lock_time() {
+        let mut pool = pool(10_000_000);
+        let locked = |source, lock_time| {
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: outpoint(source, 0),
+                    script_sig: vec![0],
+                    sequence: u32::MAX - 1,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![ANYONE, 0x87],
+                }],
+                lock_time,
+            )
+            .unwrap()
+        };
+        let final_tx = locked(txid(1), 99);
+        let locked_height = locked(txid(2), 100);
+        let locked_time = locked(txid(3), 1_700_000_000);
+        let final_sequence_tx = spend(&[(txid(4), 0)], 1, 200);
+
+        add(&mut pool, &final_tx, 1_000);
+        add(&mut pool, &locked_height, 5_000);
+        add(&mut pool, &locked_time, 5_000);
+        add(&mut pool, &final_sequence_tx, 2_000);
+
+        let selection = pool.block_template(100, 1_700_000_000).unwrap();
+        let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
+        assert_eq!(txids, vec![final_sequence_tx.txid(), final_tx.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 3_000);
     }
 }
