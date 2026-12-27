@@ -190,6 +190,7 @@ impl UncheckedSpendScan {
 }
 
 impl BlockSpends {
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }

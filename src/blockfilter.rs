@@ -319,19 +319,32 @@ impl BasicFilter {
         BasicFilter::from_output_scripts_and_undo(&spends, BasicFilter::output_scripts(block), undo)
     }
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_output_scripts_and_undo<'a>(
         spends: &crate::undo::BlockSpends,
         output_scripts: impl IntoIterator<Item = &'a [u8]>,
         undo: &[u8],
     ) -> Result<BasicFilter, crate::undo::UndoError> {
         let undo = crate::undo::decode_undo(spends, undo)?;
-        Ok(BasicFilter::from_scripts(
+        Ok(BasicFilter::from_output_scripts_and_decoded_undo(
             spends.block_hash(),
+            output_scripts,
+            &undo,
+        ))
+    }
+
+    pub(crate) fn from_output_scripts_and_decoded_undo<'a>(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        output_scripts: impl IntoIterator<Item = &'a [u8]>,
+        undo: &crate::undo::DecodedUndo,
+    ) -> BasicFilter {
+        BasicFilter::from_scripts(
+            block_hash,
             output_scripts,
             undo.spent
                 .iter()
                 .map(|(_, coin)| coin.script_pubkey().as_slice()),
-        ))
+        )
     }
 
     fn from_scripts<'output, 'spent>(
