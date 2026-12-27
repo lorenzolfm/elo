@@ -2959,10 +2959,20 @@ async fn connect_plan_for_task(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "connection handshake needs dial target, stream, transport choice, proxy config, network, and traffic logs"
-)]
+struct HandshakeOutcome {
+    v2_fallback: bool,
+    sent: Vec<(crate::protocol::MessageType, usize)>,
+    received: Vec<(crate::protocol::MessageType, usize)>,
+    result: Result<
+        (
+            PeerSocket,
+            crate::protocol::Version,
+            crate::tx_relay::IdKind,
+        ),
+        HandshakeError,
+    >,
+}
+
 async fn run_connection_handshake(
     target: &DialTarget,
     stream: tokio::net::TcpStream,
@@ -2970,24 +2980,17 @@ async fn run_connection_handshake(
     try_v2: bool,
     proxy: ProxyConfig,
     network: crate::chainparams::Network,
-    v2_fallback: &mut bool,
-    sent: &mut Vec<(crate::protocol::MessageType, usize)>,
-    received: &mut Vec<(crate::protocol::MessageType, usize)>,
-) -> Result<
-    (
-        PeerSocket,
-        crate::protocol::Version,
-        crate::tx_relay::IdKind,
-    ),
-    HandshakeError,
-> {
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+) -> HandshakeOutcome {
+    let mut v2_fallback = false;
+    let mut sent = Vec::new();
+    let mut received = Vec::new();
+    let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let address = target.remote_addr();
         let mut socket = if try_v2 {
             match v2_handshake_stream(stream, network).await? {
                 V2Attempt::Ready(stream, v2) => PeerSocket::v2(stream, v2),
                 V2Attempt::FallbackV1 => {
-                    *v2_fallback = true;
+                    v2_fallback = true;
                     let v1_stream = connect_target(target, proxy).await.map_err(|error| {
                         HandshakeError::Connect {
                             address: address.clone(),
@@ -3004,10 +3007,10 @@ async fn run_connection_handshake(
         let (mut machine, outbound) =
             crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce(), relay);
         socket
-            .send_handshake_outbound(&outbound, sent)
+            .send_handshake_outbound(&outbound, &mut sent)
             .await
             .map_err(HandshakeError::Io)?;
-        loop {
+        for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
             let message = socket.receive().await?;
             received.push((message.msg_type(), message.wire_length()));
             match machine
@@ -3017,7 +3020,7 @@ async fn run_connection_handshake(
                 crate::net_processing::HandshakeMachineStep::Wait(next) => machine = next,
                 crate::net_processing::HandshakeMachineStep::Reply(next, outbound) => {
                     socket
-                        .send_handshake_outbound(&outbound, sent)
+                        .send_handshake_outbound(&outbound, &mut sent)
                         .await
                         .map_err(HandshakeError::Io)?;
                     machine = next;
@@ -3031,9 +3034,29 @@ async fn run_connection_handshake(
                 }
             }
         }
+        unreachable!("handshake machine bounds received messages to MESSAGE_COUNT_MAX");
     })
     .await
-    .map_err(|_| HandshakeError::HandshakeTimeout)?
+    {
+        Ok(result) => result,
+        Err(_elapsed) => Err(HandshakeError::HandshakeTimeout),
+    };
+    assert!(!v2_fallback || try_v2);
+    assert!(
+        received.len()
+            <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
+    );
+    if let Ok((ref socket, _, _)) = result {
+        assert_eq!(socket.session_id().is_some(), try_v2 && !v2_fallback);
+        assert!(sent.len() >= 2);
+        assert!(received.len() >= 2);
+    }
+    HandshakeOutcome {
+        v2_fallback,
+        sent,
+        received,
+        result,
+    }
 }
 
 enum ConnLoopEvent {
@@ -3117,22 +3140,9 @@ async fn run_connection(
         };
     let address = target.remote_addr();
     let try_v2 = crate::transport::should_try_v2(transport, None);
-    let mut v2_fallback = false;
-    let mut handshake_sent = Vec::new();
-    let mut handshake_received = Vec::new();
-    let exchanged = run_connection_handshake(
-        &target,
-        stream,
-        role.relay(),
-        try_v2,
-        proxy,
-        network,
-        &mut v2_fallback,
-        &mut handshake_sent,
-        &mut handshake_received,
-    )
-    .await;
-    if v2_fallback {
+    let handshake =
+        run_connection_handshake(&target, stream, role.relay(), try_v2, proxy, network).await;
+    if handshake.v2_fallback {
         assert!(try_v2);
         if to_owner
             .send(ConnToOwner::V2Fallback {
@@ -3144,7 +3154,7 @@ async fn run_connection(
             return;
         }
     }
-    let (mut socket, version, tx_id_kind) = match exchanged {
+    let (mut socket, version, tx_id_kind) = match handshake.result {
         Ok(ready) => ready,
         Err(error) => {
             let _ = to_owner
@@ -3152,8 +3162,8 @@ async fn run_connection(
                     peer_id,
                     destination,
                     role,
-                    handshake_sent,
-                    handshake_received,
+                    handshake_sent: handshake.sent,
+                    handshake_received: handshake.received,
                     error,
                 })
                 .await;
@@ -3171,8 +3181,8 @@ async fn run_connection(
             version,
             tx_id_kind,
             session_id,
-            handshake_sent,
-            handshake_received,
+            handshake_sent: handshake.sent,
+            handshake_received: handshake.received,
             traffic,
         })
         .await
@@ -3762,9 +3772,6 @@ mod tests {
             let stream = tokio::net::TcpStream::connect(peer).await.unwrap();
             tokio::time::pause();
             let start = tokio::time::Instant::now();
-            let mut v2_fallback = false;
-            let mut sent = Vec::new();
-            let mut received = Vec::new();
             let target = super::DialTarget::Address(super::PeerAddress::new(peer).unwrap());
             let handshake = super::run_connection_handshake(
                 &target,
@@ -3773,18 +3780,15 @@ mod tests {
                 try_v2,
                 super::ProxyConfig::default(),
                 crate::chainparams::Network::Regtest,
-                &mut v2_fallback,
-                &mut sent,
-                &mut received,
             );
-            let result = tokio::time::timeout(super::HANDSHAKE_TIMEOUT * 2, handshake)
+            let outcome = tokio::time::timeout(super::HANDSHAKE_TIMEOUT * 2, handshake)
                 .await
                 .expect("handshake deadline was not enforced");
-            assert!(!v2_fallback);
+            assert!(!outcome.v2_fallback);
             assert!(
-                matches!(result, Err(super::HandshakeError::HandshakeTimeout)),
+                matches!(outcome.result, Err(super::HandshakeError::HandshakeTimeout)),
                 "{:?}",
-                result.err()
+                outcome.result.err()
             );
             assert_eq!(
                 start.elapsed().as_secs(),

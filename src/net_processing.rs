@@ -367,6 +367,8 @@ pub(crate) enum HandshakeMachineStep {
 }
 
 impl HandshakeMachine {
+    pub(crate) const MESSAGE_COUNT_MAX: u32 = MESSAGE_COUNT_MAX;
+
     pub(crate) fn begin(
         peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
