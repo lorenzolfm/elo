@@ -2031,6 +2031,8 @@ fn prepare_block(
     prepare_fns: &[PrepareConnectFn],
     job: &BlockJob,
 ) -> Result<Vec<PreparedConsumerBlock>, BlockPrepareError> {
+    assert!(!prepare_fns.is_empty());
+    assert!(prepare_fns.len() <= IndexName::COUNT);
     let (raw_block, raw_undo) = source
         .read(inputs, &job.meta)
         .map_err(|error| BlockPrepareError::from_read(error, job.height))?;
@@ -2057,10 +2059,12 @@ fn prepare_block(
             )));
         }
     };
-    Ok(prepare_fns
+    let prepared: Vec<PreparedConsumerBlock> = prepare_fns
         .iter()
         .map(|prepare| prepare(&connected))
-        .collect())
+        .collect();
+    assert_eq!(prepared.len(), prepare_fns.len());
+    Ok(prepared)
 }
 
 type PreparedJobOutput = (usize, Result<Vec<PreparedConsumerBlock>, BlockPrepareError>);
@@ -2086,12 +2090,8 @@ enum PrepPoolPhase {
     Stopped,
 }
 
-struct PrepPoolState {
-    phase: PrepPoolPhase,
-}
-
 struct SharedPrepPool {
-    state: std::sync::Mutex<PrepPoolState>,
+    phase: std::sync::Mutex<PrepPoolPhase>,
     worker_cv: std::sync::Condvar,
     caller_cv: std::sync::Condvar,
 }
@@ -2099,6 +2099,12 @@ struct SharedPrepPool {
 struct PrepPanicGuard<'a> {
     shared: &'a SharedPrepPool,
     armed: bool,
+}
+
+impl PrepPanicGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for PrepPanicGuard<'_> {
@@ -2109,22 +2115,22 @@ impl Drop for PrepPanicGuard<'_> {
     }
 }
 
-fn lock_prep_state(
-    mutex: &std::sync::Mutex<PrepPoolState>,
-) -> std::sync::MutexGuard<'_, PrepPoolState> {
+fn lock_prep_phase(
+    mutex: &std::sync::Mutex<PrepPoolPhase>,
+) -> std::sync::MutexGuard<'_, PrepPoolPhase> {
     mutex.lock().expect("index prep pool mutex poisoned")
 }
 
 fn wait_prep_condvar<'a>(
     condvar: &std::sync::Condvar,
-    guard: std::sync::MutexGuard<'a, PrepPoolState>,
-) -> std::sync::MutexGuard<'a, PrepPoolState> {
+    guard: std::sync::MutexGuard<'a, PrepPoolPhase>,
+) -> std::sync::MutexGuard<'a, PrepPoolPhase> {
     condvar.wait(guard).expect("index prep pool mutex poisoned")
 }
 
 fn lock_prep_for_cleanup(
-    mutex: &std::sync::Mutex<PrepPoolState>,
-) -> std::sync::MutexGuard<'_, PrepPoolState> {
+    mutex: &std::sync::Mutex<PrepPoolPhase>,
+) -> std::sync::MutexGuard<'_, PrepPoolPhase> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -2132,16 +2138,19 @@ fn lock_prep_for_cleanup(
 }
 
 fn mark_prep_panicked(shared: &SharedPrepPool) {
-    let mut state = lock_prep_for_cleanup(&shared.state);
-    if let PrepPoolPhase::Active(active) = &state.phase {
-        active.batch.next_job.fetch_max(
-            active.batch.jobs.len(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-    state.phase = PrepPoolPhase::Panicked;
+    let previous = {
+        let mut phase = lock_prep_for_cleanup(&shared.phase);
+        if let PrepPoolPhase::Active(active) = &*phase {
+            active.batch.next_job.fetch_max(
+                active.batch.jobs.len(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        std::mem::replace(&mut *phase, PrepPoolPhase::Panicked)
+    };
     shared.worker_cv.notify_all();
     shared.caller_cv.notify_all();
+    drop(previous);
 }
 
 fn active_prep_in_flight(phase: &PrepPoolPhase) -> usize {
@@ -2161,6 +2170,10 @@ fn run_prep_worker_slice(
     jobs: &[BlockJob],
     next_job: &std::sync::atomic::AtomicUsize,
 ) -> Vec<PreparedJobOutput> {
+    assert!(!prepare_fns.is_empty());
+    assert!(prepare_fns.len() <= IndexName::COUNT);
+    assert!(!jobs.is_empty());
+    assert!(jobs.len() <= BATCH_BLOCKS_MAX);
     let mut outputs = Vec::new();
     loop {
         let index = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2168,37 +2181,42 @@ fn run_prep_worker_slice(
             break;
         };
         let output = prepare_block(&mut source, inputs, prepare_fns, job);
-        if output.is_err() {
-            next_job.fetch_max(jobs.len(), std::sync::atomic::Ordering::Relaxed);
-        }
+        let failed = output.is_err();
+        assert!(outputs.len() < jobs.len());
         outputs.push((index, output));
+        if failed {
+            next_job.fetch_max(jobs.len(), std::sync::atomic::Ordering::Relaxed);
+            break;
+        }
     }
+    assert!(outputs.len() <= jobs.len());
     outputs
 }
 
 fn prep_worker_loop(shared: std::sync::Arc<SharedPrepPool>) {
-    let mut panic_guard = PrepPanicGuard {
+    let panic_guard = PrepPanicGuard {
         shared: &shared,
         armed: true,
     };
     loop {
         let (batch, source) = {
-            let mut state = lock_prep_state(&shared.state);
+            let mut phase = lock_prep_phase(&shared.phase);
             loop {
-                match &mut state.phase {
+                match &mut *phase {
                     PrepPoolPhase::Stopped | PrepPoolPhase::Panicked => {
-                        panic_guard.armed = false;
+                        panic_guard.disarm();
                         return;
                     }
                     PrepPoolPhase::Active(active) => {
                         if let Some(source) = active.sources.pop() {
+                            assert!(active.in_flight < INDEX_WORKERS_MAX);
                             active.in_flight += 1;
                             break (std::sync::Arc::clone(&active.batch), source);
                         }
                     }
                     PrepPoolPhase::Idle => {}
                 }
-                state = wait_prep_condvar(&shared.worker_cv, state);
+                phase = wait_prep_condvar(&shared.worker_cv, phase);
             }
         };
         let worker_outputs = run_prep_worker_slice(
@@ -2209,16 +2227,17 @@ fn prep_worker_loop(shared: std::sync::Arc<SharedPrepPool>) {
             &batch.next_job,
         );
         let notify_caller = {
-            let mut state = lock_prep_state(&shared.state);
-            match &mut state.phase {
+            let mut phase = lock_prep_phase(&shared.phase);
+            match &mut *phase {
                 PrepPoolPhase::Active(active) => {
+                    assert!(active.outputs.len() + worker_outputs.len() <= active.batch.jobs.len());
                     active.outputs.extend(worker_outputs);
                     assert!(active.in_flight >= 1);
                     active.in_flight -= 1;
-                    active.in_flight == 0
+                    active.in_flight == 0 && active.sources.is_empty()
                 }
                 PrepPoolPhase::Panicked => {
-                    panic_guard.armed = false;
+                    panic_guard.disarm();
                     return;
                 }
                 PrepPoolPhase::Idle | PrepPoolPhase::Stopped => {
@@ -2238,53 +2257,59 @@ struct PrepWorkerPool {
 }
 
 impl PrepWorkerPool {
-    fn spawn(worker_count: usize) -> Result<PrepWorkerPool, std::io::Error> {
-        assert!(worker_count >= 1);
-        assert!(worker_count < INDEX_WORKERS_MAX);
+    fn spawn(background_count: usize) -> Result<PrepWorkerPool, std::io::Error> {
+        assert!(background_count >= 1);
+        assert!(background_count < INDEX_WORKERS_MAX);
         let shared = std::sync::Arc::new(SharedPrepPool {
-            state: std::sync::Mutex::new(PrepPoolState {
-                phase: PrepPoolPhase::Idle,
-            }),
+            phase: std::sync::Mutex::new(PrepPoolPhase::Idle),
             worker_cv: std::sync::Condvar::new(),
             caller_cv: std::sync::Condvar::new(),
         });
         let mut pool = PrepWorkerPool {
             shared,
-            workers: Vec::with_capacity(worker_count),
+            workers: Vec::with_capacity(background_count),
         };
-        for index in 0..worker_count {
+        for index in 0..background_count {
             let shared = std::sync::Arc::clone(&pool.shared);
             let handle = std::thread::Builder::new()
                 .name(format!("index-prep-{index}"))
                 .spawn(move || prep_worker_loop(shared))?;
             pool.workers.push(handle);
         }
-        assert_eq!(pool.workers.len(), worker_count);
+        assert_eq!(pool.workers.len(), background_count);
         Ok(pool)
     }
 }
 
 impl Drop for PrepWorkerPool {
     fn drop(&mut self) {
-        let panicked = {
-            let mut state = lock_prep_for_cleanup(&self.shared.state);
-            match state.phase {
+        let (panicked, previous) = {
+            let mut phase = lock_prep_for_cleanup(&self.shared.phase);
+            match &*phase {
                 PrepPoolPhase::Idle => {
-                    state.phase = PrepPoolPhase::Stopped;
-                    false
+                    let previous = std::mem::replace(&mut *phase, PrepPoolPhase::Stopped);
+                    (false, Some(previous))
                 }
-                PrepPoolPhase::Panicked => true,
-                PrepPoolPhase::Active(_) | PrepPoolPhase::Stopped => {
+                PrepPoolPhase::Panicked => (true, None),
+                PrepPoolPhase::Active(active) => {
                     assert!(
                         std::thread::panicking(),
-                        "index prep pool dropped in unexpected state"
+                        "index prep pool dropped while batch active"
                     );
-                    state.phase = PrepPoolPhase::Stopped;
-                    false
+                    active.batch.next_job.fetch_max(
+                        active.batch.jobs.len(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let previous = std::mem::replace(&mut *phase, PrepPoolPhase::Panicked);
+                    (true, Some(previous))
+                }
+                PrepPoolPhase::Stopped => {
+                    unreachable!("index prep pool dropped in stopped state");
                 }
             }
         };
         self.shared.worker_cv.notify_all();
+        drop(previous);
         for handle in self.workers.drain(..) {
             let joined = handle.join();
             assert!(
@@ -2312,26 +2337,36 @@ impl IndexPrepPool {
         })
     }
 
+    fn new_or_single_thread(worker_count: usize) -> IndexPrepPool {
+        IndexPrepPool::new(worker_count).unwrap_or_else(|_| IndexPrepPool::single_thread())
+    }
+
     fn single_thread() -> IndexPrepPool {
         IndexPrepPool { workers: None }
     }
 
     fn worker_count(&self) -> usize {
-        match &self.workers {
+        let count = match &self.workers {
             None => 1,
             Some(pool) => pool.workers.len() + 1,
-        }
+        };
+        assert!(count >= 1);
+        assert!(count <= INDEX_WORKERS_MAX);
+        count
     }
 }
 
 fn prepare_blocks(
-    prep_pool: &IndexPrepPool,
+    prep_pool: &mut IndexPrepPool,
     mut sources: Vec<BlockSource>,
     inputs: BatchInputs,
     consumers: &[&mut dyn IndexConsumer],
     jobs: &[BlockJob],
 ) -> Result<Vec<Vec<PreparedConsumerBlock>>, BlockPrepareError> {
     assert!(!jobs.is_empty());
+    assert!(jobs.len() <= BATCH_BLOCKS_MAX);
+    assert!(!consumers.is_empty());
+    assert!(consumers.len() <= IndexName::COUNT);
     assert!(sources.len() <= INDEX_WORKERS_MAX);
     assert!(sources.len() <= prep_pool.worker_count());
     assert!(sources.len() <= jobs.len());
@@ -2349,23 +2384,23 @@ fn prepare_blocks(
         let Some(pool) = &prep_pool.workers else {
             unreachable!("multiple block sources require a multi-worker prep pool");
         };
-        let worker_sources = sources.len();
-        assert!(worker_sources <= pool.workers.len());
+        let worker_source_count = sources.len();
+        assert!(worker_source_count <= pool.workers.len());
         let batch = std::sync::Arc::new(PrepBatch {
             inputs,
             prepare_fns,
             jobs: jobs.to_vec(),
             next_job: std::sync::atomic::AtomicUsize::new(0),
         });
-        let mut panic_guard = PrepPanicGuard {
+        let panic_guard = PrepPanicGuard {
             shared: &pool.shared,
             armed: true,
         };
         {
-            let mut state = lock_prep_state(&pool.shared.state);
-            match state.phase {
+            let mut phase = lock_prep_phase(&pool.shared.phase);
+            match *phase {
                 PrepPoolPhase::Idle => {
-                    state.phase = PrepPoolPhase::Active(ActivePrepBatch {
+                    *phase = PrepPoolPhase::Active(ActivePrepBatch {
                         batch: std::sync::Arc::clone(&batch),
                         sources,
                         in_flight: 0,
@@ -2378,41 +2413,45 @@ fn prepare_blocks(
                 }
             }
         }
-        for _ in 0..worker_sources {
+        for _ in 0..worker_source_count {
             pool.shared.worker_cv.notify_one();
         }
-        let mut own_outputs = run_prep_worker_slice(
+        let own_outputs = run_prep_worker_slice(
             own_source,
             batch.inputs,
             &batch.prepare_fns,
             &batch.jobs,
             &batch.next_job,
         );
-        let worker_outputs = {
-            let mut state = lock_prep_state(&pool.shared.state);
-            match &mut state.phase {
-                PrepPoolPhase::Active(active) => {
-                    active.sources.clear();
-                }
+        let (mut finished_outputs, unused_sources) = {
+            let mut phase = lock_prep_phase(&pool.shared.phase);
+            let unused_sources = match &mut *phase {
+                PrepPoolPhase::Active(active) => std::mem::take(&mut active.sources),
                 PrepPoolPhase::Panicked => panic!("index prep worker thread panicked"),
                 PrepPoolPhase::Idle | PrepPoolPhase::Stopped => {
                     panic!("index prep pool left active state unexpectedly")
                 }
-            }
-            while active_prep_in_flight(&state.phase) > 0 {
-                state = wait_prep_condvar(&pool.shared.caller_cv, state);
+            };
+            while active_prep_in_flight(&phase) > 0 {
+                phase = wait_prep_condvar(&pool.shared.caller_cv, phase);
             }
             let PrepPoolPhase::Active(finished) =
-                std::mem::replace(&mut state.phase, PrepPoolPhase::Idle)
+                std::mem::replace(&mut *phase, PrepPoolPhase::Idle)
             else {
                 unreachable!("index prep pool finished in non-active state");
             };
-            panic_guard.armed = false;
-            finished.outputs
+            assert!(finished.sources.is_empty());
+            assert_eq!(finished.in_flight, 0);
+            panic_guard.disarm();
+            (finished.outputs, unused_sources)
         };
-        own_outputs.extend(worker_outputs);
-        own_outputs
+        drop(unused_sources);
+        assert!(finished_outputs.len() + own_outputs.len() <= jobs.len());
+        finished_outputs.extend(own_outputs);
+        finished_outputs
     };
+    assert!(!outputs.is_empty());
+    assert!(outputs.len() <= jobs.len());
     outputs.sort_unstable_by_key(|&(index, _)| index);
     for (position, (index, _)) in outputs.iter().enumerate() {
         assert_eq!(position, *index);
@@ -2428,7 +2467,7 @@ fn prepare_blocks(
 fn execute_shared_batch(
     consumers: &mut [&mut dyn IndexConsumer],
     batch: ConsumerBatch,
-    prep_pool: &IndexPrepPool,
+    prep_pool: &mut IndexPrepPool,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     match execute_shared_batch_inner(consumers, batch, prep_pool) {
         Ok(commits) => Ok(commits),
@@ -2442,7 +2481,7 @@ fn execute_shared_batch(
 fn execute_shared_batch_inner(
     consumers: &mut [&mut dyn IndexConsumer],
     batch: ConsumerBatch,
-    prep_pool: &IndexPrepPool,
+    prep_pool: &mut IndexPrepPool,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     assert!(!consumers.is_empty());
     let worker_count = prep_pool.worker_count();
@@ -2709,9 +2748,8 @@ fn execute_consumer_batch(
     batch: ConsumerBatch,
 ) -> Result<StepOutcome, IndexError> {
     let mut muts: [&mut dyn IndexConsumer; 1] = [consumer];
-    let prep_pool = IndexPrepPool::new(default_index_worker_count())
-        .unwrap_or_else(|_| IndexPrepPool::single_thread());
-    execute_shared_batch(&mut muts, batch, &prep_pool).map(step_outcome_from_commits)
+    let mut prep_pool = IndexPrepPool::new_or_single_thread(default_index_worker_count());
+    execute_shared_batch(&mut muts, batch, &mut prep_pool).map(step_outcome_from_commits)
 }
 
 #[cfg(test)]
@@ -2739,9 +2777,8 @@ pub(crate) fn step_consumers_on_inner(
     let Some(planned) = prepare_shared_batch_on_inner(chain, &states, batch_max)? else {
         return Ok(Vec::new());
     };
-    let prep_pool = IndexPrepPool::new(default_index_worker_count())
-        .unwrap_or_else(|_| IndexPrepPool::single_thread());
-    let outcome = execute_planned_batch(consumers, planned, &prep_pool);
+    let mut prep_pool = IndexPrepPool::new_or_single_thread(default_index_worker_count());
+    let outcome = execute_planned_batch(consumers, planned, &mut prep_pool);
     chain.publish_snapshot();
     outcome
 }
@@ -2751,7 +2788,7 @@ fn step_consumers_with_pool(
     chain: &crate::chain::Chain,
     consumers: &mut [Box<dyn IndexConsumer>],
     batch_max: usize,
-    prep_pool: &IndexPrepPool,
+    prep_pool: &mut IndexPrepPool,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     let states: Vec<ConsumerState> = consumers
         .iter()
@@ -2768,7 +2805,7 @@ fn step_consumers_with_pool(
 fn execute_planned_batch(
     consumers: &mut [Box<dyn IndexConsumer>],
     planned: PlannedBatch,
-    prep_pool: &IndexPrepPool,
+    prep_pool: &mut IndexPrepPool,
 ) -> Result<Vec<IndexProgress>, IndexError> {
     assert!(!consumers.is_empty());
     assert!(consumers.len() <= IndexName::COUNT);
@@ -2828,25 +2865,27 @@ fn flush_at_tip(
 pub(crate) type IndexPlanReply =
     tokio::sync::oneshot::Receiver<Result<Option<PlannedBatch>, IndexError>>;
 
-type IndexBatchOutput = (
-    Vec<Box<dyn IndexConsumer>>,
-    Result<Vec<IndexProgress>, IndexError>,
-);
+struct RunnerResources {
+    consumers: Vec<Box<dyn IndexConsumer>>,
+    prep_pool: IndexPrepPool,
+}
+
+type IndexBatchOutput = (RunnerResources, Result<Vec<IndexProgress>, IndexError>);
 
 type IndexBatchTask = tokio::task::JoinHandle<IndexBatchOutput>;
 
 enum BatchCompletion {
     Idle {
-        consumers: Vec<Box<dyn IndexConsumer>>,
+        resources: RunnerResources,
         outcome: Result<Vec<IndexProgress>, IndexError>,
     },
     Failed,
 }
 
 enum RunnerState {
-    Idle(Vec<Box<dyn IndexConsumer>>),
+    Idle(RunnerResources),
     Planning {
-        consumers: Vec<Box<dyn IndexConsumer>>,
+        resources: RunnerResources,
         reply: IndexPlanReply,
     },
     Running(IndexBatchTask),
@@ -2861,7 +2900,6 @@ pub struct IndexRunner {
     chain: crate::chain::ChainHandle,
     watch: tokio::sync::watch::Receiver<crate::chain::ChainSnapshot>,
     state: RunnerState,
-    prep_pool: std::sync::Arc<IndexPrepPool>,
     #[cfg(test)]
     batch_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
     _guard: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -2950,15 +2988,14 @@ impl IndexRunner {
                 assert!(!opened.consumers.is_empty());
                 assert!(opened.consumers.len() <= IndexName::COUNT);
                 let watch = chain.watch_receiver();
-                let prep_pool = std::sync::Arc::new(
-                    IndexPrepPool::new(default_index_worker_count())
-                        .unwrap_or_else(|_| IndexPrepPool::single_thread()),
-                );
+                let prep_pool = IndexPrepPool::new_or_single_thread(default_index_worker_count());
                 let runner = IndexRunner {
                     chain,
                     watch,
-                    state: RunnerState::Idle(opened.consumers),
-                    prep_pool,
+                    state: RunnerState::Idle(RunnerResources {
+                        consumers: opened.consumers,
+                        prep_pool,
+                    }),
                     #[cfg(test)]
                     batch_pause_gate: None,
                     _guard: std::sync::Arc::new(guard),
@@ -2995,15 +3032,10 @@ impl IndexRunner {
         self.batch_pause_gate = gate;
     }
 
-    fn start_planned_batch(
-        &mut self,
-        mut consumers: Vec<Box<dyn IndexConsumer>>,
-        planned: PlannedBatch,
-    ) {
-        assert!(!consumers.is_empty());
-        assert!(consumers.len() <= IndexName::COUNT);
+    fn start_planned_batch(&mut self, mut resources: RunnerResources, planned: PlannedBatch) {
+        assert!(!resources.consumers.is_empty());
+        assert!(resources.consumers.len() <= IndexName::COUNT);
         let guard = std::sync::Arc::clone(&self._guard);
-        let prep_pool = std::sync::Arc::clone(&self.prep_pool);
         #[cfg(test)]
         let pause_gate = self.batch_pause_gate.clone();
         let handle = tokio::task::spawn_blocking(move || {
@@ -3012,9 +3044,10 @@ impl IndexRunner {
                 let never_stopped = std::sync::atomic::AtomicBool::new(false);
                 gate.wait_if_paused_for_chain(&never_stopped);
             }
-            let outcome = execute_planned_batch(&mut consumers, planned, &prep_pool);
+            let outcome =
+                execute_planned_batch(&mut resources.consumers, planned, &mut resources.prep_pool);
             drop(guard);
-            (consumers, outcome)
+            (resources, outcome)
         });
         self.state = RunnerState::Running(handle);
     }
@@ -3024,26 +3057,26 @@ impl IndexRunner {
             unreachable!("index batch plan pending");
         };
         let planned = reply.await;
-        let RunnerState::Planning { consumers, .. } =
+        let RunnerState::Planning { resources, .. } =
             std::mem::replace(&mut self.state, RunnerState::Failed)
         else {
             unreachable!("index batch plan pending");
         };
         match planned {
             Ok(Ok(Some(planned))) => {
-                self.start_planned_batch(consumers, planned);
+                self.start_planned_batch(resources, planned);
                 Ok(true)
             }
             Ok(Ok(None)) => {
-                self.state = RunnerState::Idle(consumers);
+                self.state = RunnerState::Idle(resources);
                 Ok(false)
             }
             Ok(Err(error)) => {
-                self.state = RunnerState::Idle(consumers);
+                self.state = RunnerState::Idle(resources);
                 Err(error)
             }
             Err(_) => {
-                self.state = RunnerState::Idle(consumers);
+                self.state = RunnerState::Idle(resources);
                 Err(IndexError::new(IndexErrorKind::ChainClosed))
             }
         }
@@ -3054,10 +3087,10 @@ impl IndexRunner {
             unreachable!("index batch pending");
         };
         let completion = match handle.await {
-            Ok((consumers, outcome)) => {
-                assert!(!consumers.is_empty());
-                assert!(consumers.len() <= IndexName::COUNT);
-                BatchCompletion::Idle { consumers, outcome }
+            Ok((resources, outcome)) => {
+                assert!(!resources.consumers.is_empty());
+                assert!(resources.consumers.len() <= IndexName::COUNT);
+                BatchCompletion::Idle { resources, outcome }
             }
             Err(_) => BatchCompletion::Failed,
         };
@@ -3073,10 +3106,10 @@ impl IndexRunner {
         snapshot_published: bool,
     ) -> Result<Vec<IndexProgress>, IndexError> {
         match completion {
-            BatchCompletion::Idle { consumers, outcome } => {
-                assert!(!consumers.is_empty());
-                assert!(consumers.len() <= IndexName::COUNT);
-                self.state = RunnerState::Idle(consumers);
+            BatchCompletion::Idle { resources, outcome } => {
+                assert!(!resources.consumers.is_empty());
+                assert!(resources.consumers.len() <= IndexName::COUNT);
+                self.state = RunnerState::Idle(resources);
                 match outcome {
                     Err(error) => Err(error),
                     Ok(commits) if snapshot_published => {
@@ -3197,9 +3230,10 @@ impl IndexRunner {
                         IndexErrorKind::BatchTaskFailed,
                     )));
                 }
-                RunnerState::Idle(consumers) => {
+                RunnerState::Idle(resources) => {
                     self.watch.borrow_and_update();
-                    let states: Vec<ConsumerState> = consumers
+                    let states: Vec<ConsumerState> = resources
+                        .consumers
                         .iter()
                         .map(|consumer| ConsumerState::from_consumer(consumer.as_ref()))
                         .collect();
@@ -3211,12 +3245,12 @@ impl IndexRunner {
                         .map_err(|_| {
                             RunError::Index(IndexError::new(IndexErrorKind::ChainClosed))
                         })?;
-                    let RunnerState::Idle(consumers) =
+                    let RunnerState::Idle(resources) =
                         std::mem::replace(&mut self.state, RunnerState::Failed)
                     else {
                         unreachable!("index runner was idle");
                     };
-                    self.state = RunnerState::Planning { consumers, reply };
+                    self.state = RunnerState::Planning { resources, reply };
                 }
                 RunnerState::Planning { .. } => {
                     let started = self.finish_planning().await.map_err(RunError::Index)?;
@@ -4989,8 +5023,9 @@ mod tests {
         };
 
         let planned = plan(&consumers).expect("empty indexes must plan a batch");
-        let prep_pool = super::IndexPrepPool::new(super::default_index_worker_count()).unwrap();
-        let commits = super::execute_planned_batch(&mut consumers, planned, &prep_pool).unwrap();
+        let mut prep_pool = super::IndexPrepPool::new(super::default_index_worker_count()).unwrap();
+        let commits =
+            super::execute_planned_batch(&mut consumers, planned, &mut prep_pool).unwrap();
         assert_eq!(commits.len(), super::IndexName::COUNT);
         assert!(commits.iter().all(|progress| progress.height == 3));
         let store = chain.shared_store().unwrap();
@@ -5897,14 +5932,19 @@ mod tests {
                 let outcome = batch.recv().unwrap();
                 let consumers: Vec<Box<dyn super::IndexConsumer>> =
                     vec![Box::new(RecordingConsumer::new())];
-                (consumers, outcome)
+                (
+                    super::RunnerResources {
+                        consumers,
+                        prep_pool: super::IndexPrepPool::single_thread(),
+                    },
+                    outcome,
+                )
             });
             let mut runner = super::IndexRunner {
                 watch: chain.watch_receiver(),
                 _guard: std::sync::Arc::new(chain.indexes.clone().try_lock_owned().unwrap()),
                 chain,
                 state: super::RunnerState::Running(handle),
-                prep_pool: std::sync::Arc::new(super::IndexPrepPool::single_thread()),
                 batch_pause_gate: None,
             };
             {
@@ -5943,7 +5983,6 @@ mod tests {
                 _guard: std::sync::Arc::new(chain.indexes.clone().try_lock_owned().unwrap()),
                 chain,
                 state: super::RunnerState::Running(handle),
-                prep_pool: std::sync::Arc::new(super::IndexPrepPool::single_thread()),
                 batch_pause_gate: None,
             };
             assert_eq!(runner.drain().await, Err(failed));
@@ -6027,12 +6066,14 @@ mod tests {
                 chain: chain.clone(),
                 state: super::RunnerState::Publishing {
                     completion: super::BatchCompletion::Idle {
-                        consumers,
+                        resources: super::RunnerResources {
+                            consumers,
+                            prep_pool: super::IndexPrepPool::single_thread(),
+                        },
                         outcome: Err(error),
                     },
                     reply: Some(publish_rx),
                 },
-                prep_pool: std::sync::Arc::new(super::IndexPrepPool::single_thread()),
                 batch_pause_gate: None,
             };
             {
@@ -6059,7 +6100,6 @@ mod tests {
                     completion: super::BatchCompletion::Failed,
                     reply: Some(publish_rx),
                 },
-                prep_pool: std::sync::Arc::new(super::IndexPrepPool::single_thread()),
                 batch_pause_gate: None,
             };
             {
@@ -6082,12 +6122,14 @@ mod tests {
                 chain,
                 state: super::RunnerState::Publishing {
                     completion: super::BatchCompletion::Idle {
-                        consumers,
+                        resources: super::RunnerResources {
+                            consumers,
+                            prep_pool: super::IndexPrepPool::single_thread(),
+                        },
                         outcome: Ok(Vec::new()),
                     },
                     reply: None,
                 },
-                prep_pool: std::sync::Arc::new(super::IndexPrepPool::single_thread()),
                 batch_pause_gate: None,
             };
             assert_eq!(closed_runner.drain().await, Err(closed));
@@ -6224,9 +6266,9 @@ mod tests {
                 .unwrap()
         );
 
-        let prep_pool = super::IndexPrepPool::new(super::default_index_worker_count()).unwrap();
+        let mut prep_pool = super::IndexPrepPool::new(super::default_index_worker_count()).unwrap();
         assert_eq!(
-            super::execute_planned_batch(&mut consumers, planned, &prep_pool),
+            super::execute_planned_batch(&mut consumers, planned, &mut prep_pool),
             Ok(Vec::new())
         );
     }
@@ -8711,13 +8753,13 @@ mod tests {
                 super::open_consumers_with_heights(store, ALL_INDEXES_AND_ELECTRUM).0
             })
             .unwrap();
-        let prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
+        let mut prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
         loop {
             let commits = super::step_consumers_with_pool(
                 chain,
                 &mut consumers,
                 super::BATCH_BLOCKS_MAX,
-                &prep_pool,
+                &mut prep_pool,
             )
             .unwrap();
             if commits.is_empty() {
@@ -8835,12 +8877,12 @@ mod tests {
                     super::open_consumers_with_heights(store, ALL_INDEXES_AND_ELECTRUM).0
                 })
                 .unwrap();
-            let prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
+            let mut prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
             let err = super::step_consumers_with_pool(
                 &chain,
                 &mut consumers,
                 super::BATCH_BLOCKS_MAX,
-                &prep_pool,
+                &mut prep_pool,
             )
             .unwrap_err();
             assert_eq!(
@@ -8921,9 +8963,10 @@ mod tests {
             } else {
                 super::BlockPrepareError::Fatal(error)
             };
-            let prep_pool = super::IndexPrepPool::single_thread();
+            let mut prep_pool = super::IndexPrepPool::single_thread();
             assert_eq!(
-                super::prepare_blocks(&prep_pool, vec![source], inputs, &consumers, &jobs).err(),
+                super::prepare_blocks(&mut prep_pool, vec![source], inputs, &consumers, &jobs)
+                    .err(),
                 Some(expected)
             );
             assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -8954,8 +8997,8 @@ mod tests {
 
         storage.read_gate.arm();
         let worker = std::thread::spawn(move || {
-            let prep_pool = super::IndexPrepPool::new(4).unwrap();
-            let outcome = super::execute_planned_batch(&mut consumers, planned, &prep_pool);
+            let mut prep_pool = super::IndexPrepPool::new(4).unwrap();
+            let outcome = super::execute_planned_batch(&mut consumers, planned, &mut prep_pool);
             (consumers, outcome)
         });
 
@@ -9020,6 +9063,7 @@ mod tests {
         inner: Box<dyn crate::storage::SegmentReader>,
         barrier: std::sync::Arc<std::sync::Barrier>,
         caller_tid: std::thread::ThreadId,
+        panic_on_caller: bool,
         panicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
         entered: bool,
     }
@@ -9034,12 +9078,13 @@ mod tests {
             if !self.entered {
                 self.entered = true;
                 self.barrier.wait();
-                if std::thread::current().id() != self.caller_tid
+                let is_caller = std::thread::current().id() == self.caller_tid;
+                if is_caller == self.panic_on_caller
                     && !self
                         .panicked
                         .swap(true, std::sync::atomic::Ordering::SeqCst)
                 {
-                    panic!("injected index prep worker panic");
+                    panic!("injected index prep panic");
                 }
             }
             self.inner.read_sectors(file, start_sector, out)
@@ -9072,7 +9117,7 @@ mod tests {
         let inputs = super::BatchInputs::for_consumers(&consumers);
 
         let worker_count = 3usize;
-        let prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
+        let mut prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
         let weak_shared = std::sync::Arc::downgrade(&prep_pool.workers.as_ref().unwrap().shared);
         let caller_tid = std::thread::current().id();
 
@@ -9095,7 +9140,7 @@ mod tests {
                 })
                 .collect();
             let prepared =
-                super::prepare_blocks(&prep_pool, sources, inputs, &consumers, &jobs).unwrap();
+                super::prepare_blocks(&mut prep_pool, sources, inputs, &consumers, &jobs).unwrap();
             assert_eq!(prepared.len(), jobs.len());
             let seen = tids.lock().unwrap().clone();
             assert_eq!(seen.len(), worker_count);
@@ -9135,7 +9180,7 @@ mod tests {
         let consumers: [&mut dyn super::IndexConsumer; 1] = [&mut consumer];
         let inputs = super::BatchInputs::for_consumers(&consumers);
 
-        let prep_pool = super::IndexPrepPool::new(1).unwrap();
+        let mut prep_pool = super::IndexPrepPool::new(1).unwrap();
         assert!(prep_pool.workers.is_none());
         assert_eq!(prep_pool.worker_count(), 1);
 
@@ -9152,7 +9197,7 @@ mod tests {
             entered: false,
         }));
         let prepared =
-            super::prepare_blocks(&prep_pool, vec![source], inputs, &consumers, &jobs).unwrap();
+            super::prepare_blocks(&mut prep_pool, vec![source], inputs, &consumers, &jobs).unwrap();
         assert_eq!(prepared.len(), jobs.len());
         let seen = tids.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -9184,35 +9229,39 @@ mod tests {
         let consumers: [&mut dyn super::IndexConsumer; 1] = [&mut consumer];
         let inputs = super::BatchInputs::for_consumers(&consumers);
 
-        let worker_count = 3usize;
-        let prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
-        let weak_shared = std::sync::Arc::downgrade(&prep_pool.workers.as_ref().unwrap().shared);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count));
-        let caller_tid = std::thread::current().id();
-        let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sources: Vec<super::BlockSource> = (0..worker_count)
-            .map(|_| {
-                let reader = chain
-                    .with_store(|store| store.segment_reader())
-                    .unwrap()
-                    .unwrap();
-                super::BlockSource::Segments(Box::new(PanickingSegmentReader {
-                    inner: reader,
-                    barrier: std::sync::Arc::clone(&barrier),
-                    caller_tid,
-                    panicked: std::sync::Arc::clone(&panicked),
-                    entered: false,
-                }))
-            })
-            .collect();
+        for panic_on_caller in [false, true] {
+            let worker_count = 3usize;
+            let mut prep_pool = super::IndexPrepPool::new(worker_count).unwrap();
+            let weak_shared =
+                std::sync::Arc::downgrade(&prep_pool.workers.as_ref().unwrap().shared);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(worker_count));
+            let caller_tid = std::thread::current().id();
+            let panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sources: Vec<super::BlockSource> = (0..worker_count)
+                .map(|_| {
+                    let reader = chain
+                        .with_store(|store| store.segment_reader())
+                        .unwrap()
+                        .unwrap();
+                    super::BlockSource::Segments(Box::new(PanickingSegmentReader {
+                        inner: reader,
+                        barrier: std::sync::Arc::clone(&barrier),
+                        caller_tid,
+                        panic_on_caller,
+                        panicked: std::sync::Arc::clone(&panicked),
+                        entered: false,
+                    }))
+                })
+                .collect();
 
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            super::prepare_blocks(&prep_pool, sources, inputs, &consumers, &jobs)
-        }));
-        assert!(result.is_err());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::prepare_blocks(&mut prep_pool, sources, inputs, &consumers, &jobs)
+            }));
+            assert!(result.is_err());
 
-        drop(prep_pool);
-        assert!(weak_shared.upgrade().is_none());
+            drop(prep_pool);
+            assert!(weak_shared.upgrade().is_none());
+        }
     }
 
     #[test]
@@ -10324,9 +10373,10 @@ mod tests {
                 ]
             })
             .unwrap();
-        let prep_pool = super::IndexPrepPool::single_thread();
-        let err = super::step_consumers_with_pool(&bad_chain, &mut bad_consumers, 10, &prep_pool)
-            .unwrap_err();
+        let mut prep_pool = super::IndexPrepPool::single_thread();
+        let err =
+            super::step_consumers_with_pool(&bad_chain, &mut bad_consumers, 10, &mut prep_pool)
+                .unwrap_err();
         assert_eq!(
             err.kind(),
             super::IndexErrorKind::CorruptUndo {
