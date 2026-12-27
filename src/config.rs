@@ -223,6 +223,7 @@ pub struct Section {
     pub txindex: Option<Spanned<bool>>,
     pub electrumindex: Option<Spanned<bool>>,
     pub nursery_bytes: Option<Spanned<NonZeroUsize>>,
+    pub prune: Option<Spanned<crate::storage::PruneMode>>,
     pub mempool_bytes: Option<Spanned<NonZeroUsize>>,
     pub metrics: Option<Spanned<std::net::SocketAddr>>,
     pub rpc: Option<Spanned<std::net::SocketAddr>>,
@@ -346,9 +347,11 @@ pub enum ConfigErrorKind {
         key: &'static str,
         value: String,
     },
+    InvalidPrune(String),
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
+    IncompatibleWithPrune(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
     InvalidRpcAuth,
@@ -466,6 +469,11 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "invalid value '{value}' for '{key}' (expected positive integer)"
             ),
+            ConfigErrorKind::InvalidPrune(value) => write!(
+                f,
+                "invalid value '{value}' for 'prune' (expected 0, 1, or >= {})",
+                crate::storage::PRUNE_TARGET_MIN_MIB
+            ),
             ConfigErrorKind::InvalidScriptThreads(value) => write!(
                 f,
                 "invalid value '{value}' for 'script-threads' (expected 1..={})",
@@ -476,6 +484,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigErrorKind::RequiresTxindex(key) => {
                 write!(f, "'{key}' requires 'txindex'")
+            }
+            ConfigErrorKind::IncompatibleWithPrune(key) => {
+                write!(f, "'{key}' cannot be used with 'prune'")
             }
             ConfigErrorKind::RpcRequiresCredentials => {
                 write!(f, "'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'")
@@ -877,6 +888,7 @@ impl Config {
             txindex: specific.txindex.or(self.global.txindex),
             electrumindex: specific.electrumindex.or(self.global.electrumindex),
             nursery_bytes: specific.nursery_bytes.or(self.global.nursery_bytes),
+            prune: specific.prune.or(self.global.prune),
             mempool_bytes: specific.mempool_bytes.or(self.global.mempool_bytes),
             metrics: specific.metrics.or(self.global.metrics),
             rpc: specific.rpc.or(self.global.rpc),
@@ -1390,6 +1402,14 @@ fn expect_bytes(key: &'static str, value: TomlValue) -> Result<NonZeroUsize, Con
         .map_err(|_| ConfigErrorKind::InvalidBytes { key, value })
 }
 
+fn expect_prune(value: TomlValue) -> Result<crate::storage::PruneMode, ConfigErrorKind> {
+    let value = expect_integer("prune", value)?;
+    let Ok(mib) = value.parse::<u64>() else {
+        return Err(ConfigErrorKind::InvalidPrune(value));
+    };
+    crate::storage::PruneMode::from_mib(mib).ok_or(ConfigErrorKind::InvalidPrune(value))
+}
+
 fn apply_key(
     section: &mut Section,
     key: &str,
@@ -1421,6 +1441,10 @@ fn apply_key(
         "nursery-bytes" => {
             let bytes = expect_bytes("nursery-bytes", value)?;
             set_once(&mut section.nursery_bytes, "nursery-bytes", bytes, line)
+        }
+        "prune" => {
+            let prune = expect_prune(value)?;
+            set_once(&mut section.prune, "prune", prune, line)
         }
         "mempool-bytes" => {
             let bytes = expect_bytes("mempool-bytes", value)?;
@@ -1596,6 +1620,7 @@ pub(crate) mod fuzz {
             txindex,
             electrumindex,
             nursery_bytes,
+            prune,
             mempool_bytes,
             metrics,
             rpc,
@@ -1635,6 +1660,10 @@ pub(crate) mod fuzz {
         if let Some(nursery_bytes) = nursery_bytes {
             assert!(nursery_bytes.line.get() <= line_count);
             assert!(i64::try_from(nursery_bytes.value.get()).is_ok());
+        }
+        if let Some(prune) = prune {
+            assert!(prune.line.get() <= line_count);
+            assert!(i64::try_from(prune.value.mib()).is_ok());
         }
         if let Some(mempool_bytes) = mempool_bytes {
             assert!(mempool_bytes.line.get() <= line_count);
@@ -1755,6 +1784,10 @@ pub(crate) mod fuzz {
         assert_eq!(
             left.nursery_bytes.as_ref().map(|entry| &entry.value),
             right.nursery_bytes.as_ref().map(|entry| &entry.value)
+        );
+        assert_eq!(
+            left.prune.as_ref().map(|entry| &entry.value),
+            right.prune.as_ref().map(|entry| &entry.value)
         );
         assert_eq!(
             left.mempool_bytes.as_ref().map(|entry| &entry.value),
@@ -1938,6 +1971,7 @@ pub(crate) mod fuzz {
             txindex,
             electrumindex,
             nursery_bytes,
+            prune,
             mempool_bytes,
             metrics,
             rpc,
@@ -1990,6 +2024,11 @@ pub(crate) mod fuzz {
         if let Some(nursery_bytes) = nursery_bytes {
             out.push_str("nursery-bytes = ");
             out.push_str(&nursery_bytes.value.to_string());
+            out.push('\n');
+        }
+        if let Some(prune) = prune {
+            out.push_str("prune = ");
+            out.push_str(&prune.value.mib().to_string());
             out.push('\n');
         }
         if let Some(mempool_bytes) = mempool_bytes {
@@ -3983,9 +4022,47 @@ rpc-whitelist-default = true
                     expected: "boolean",
                 },
             ),
+            (
+                String::from("prune = '550'"),
+                1,
+                ConfigErrorKind::InvalidType {
+                    key: "prune",
+                    expected: "integer",
+                },
+            ),
+            (String::from("prune = -1"), 1, ConfigErrorKind::Syntax),
+            (
+                String::from("prune = 2"),
+                1,
+                ConfigErrorKind::InvalidPrune(String::from("2")),
+            ),
+            (
+                String::from("prune = 549"),
+                1,
+                ConfigErrorKind::InvalidPrune(String::from("549")),
+            ),
         ] {
             let err = parse(&text).unwrap_err();
             assert_eq!((err.line, err.kind), (Some(line), kind), "{text}");
+        }
+    }
+
+    #[test]
+    fn prune_config_values_roundtrip() {
+        for (text, expected) in [
+            ("prune = 0\n", crate::storage::PruneMode::Disabled),
+            ("prune = 1\n", crate::storage::PruneMode::Manual),
+            (
+                "prune = 550\n",
+                crate::storage::PruneMode::from_mib(550).unwrap(),
+            ),
+            (
+                "prune = 1024\n",
+                crate::storage::PruneMode::from_mib(1024).unwrap(),
+            ),
+        ] {
+            let parsed = parse(text).unwrap();
+            assert_eq!(parsed.global.prune.map(|s| s.value), Some(expected));
         }
     }
 }

@@ -239,6 +239,10 @@ enum ChainCommand {
     Flush {
         reply: tokio::sync::oneshot::Sender<Result<(), crate::storage::StorageError>>,
     },
+    PruneBlockchain {
+        height_or_timestamp: u64,
+        reply: tokio::sync::oneshot::Sender<Result<u64, crate::chain::PruneBlockchainError>>,
+    },
     FilterHeight {
         reply: tokio::sync::oneshot::Sender<Option<usize>>,
     },
@@ -487,6 +491,7 @@ impl ChainCommand {
                 CommandAccess::CommittedTip
             }
             ChainCommand::Flush { .. }
+            | ChainCommand::PruneBlockchain { .. }
             | ChainCommand::RestartIfBelow { .. }
             | ChainCommand::DropUnconnectedHeaders { .. }
             | ChainCommand::CheckBlockOnTip { .. }
@@ -715,6 +720,30 @@ impl ChainOwner {
         script_pool: crate::script_pool::ScriptPool,
         on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
     ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
+        ChainOwner::open_with_prune_and_progress(
+            network,
+            dir,
+            clock,
+            nursery_bytes_budget,
+            mempool_bytes,
+            crate::storage::PruneMode::Disabled,
+            script_pool,
+            on_event,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_with_prune_and_progress<E: Send + 'static>(
+        network: crate::chainparams::Network,
+        dir: std::path::PathBuf,
+        clock: u64,
+        nursery_bytes_budget: std::num::NonZeroUsize,
+        mempool_bytes: std::num::NonZeroUsize,
+        prune_mode: crate::storage::PruneMode,
+        script_pool: crate::script_pool::ScriptPool,
+        on_event: impl FnMut(OpenEvent) -> Result<(), E> + Send + 'static,
+    ) -> Result<(ChainOwner, ChainHandle), OpenChainProgressError<E>> {
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(CHAIN_COMMAND_CAPACITY);
         let (open_tx, open_rx) = tokio::sync::oneshot::channel();
         let mut mempool = crate::mempool::Mempool::new(mempool_bytes, crate::net::nonce());
@@ -740,6 +769,12 @@ impl ChainOwner {
                 );
                 match opened {
                     Ok((mut inner, outcome)) => {
+                        if let Err(error) = inner.configure_prune_mode(prune_mode) {
+                            let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                                OpenChainError::Open(error),
+                            )));
+                            return;
+                        }
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
@@ -933,6 +968,17 @@ impl ChainHandle {
 
     pub async fn flush(&self) -> Result<Result<(), crate::storage::StorageError>, ChainCallError> {
         self.call(|reply| ChainCommand::Flush { reply }).await
+    }
+
+    pub(crate) async fn prune_blockchain(
+        &self,
+        height_or_timestamp: u64,
+    ) -> Result<Result<u64, crate::chain::PruneBlockchainError>, ChainCallError> {
+        self.call(|reply| ChainCommand::PruneBlockchain {
+            height_or_timestamp,
+            reply,
+        })
+        .await
     }
 
     pub async fn filter_height(&self) -> Result<Option<usize>, ChainCallError> {
@@ -2052,6 +2098,7 @@ struct Owner {
     worker: crate::utxo_worker::UtxoWorker,
     running_job: Option<tokio::sync::oneshot::Receiver<crate::chain::CompletedUtxoJob>>,
     compaction: tokio::sync::watch::Sender<CompactionState>,
+    auto_prune_pending: bool,
     deferred: std::collections::VecDeque<ChainCommand>,
     parked: Option<ParkedReply>,
     stopped: Option<StoppedOwner>,
@@ -2075,6 +2122,7 @@ impl Owner {
             worker,
             running_job: None,
             compaction,
+            auto_prune_pending: false,
             deferred: std::collections::VecDeque::new(),
             parked: None,
             stopped: None,
@@ -2175,6 +2223,13 @@ impl Owner {
                 }
             }
             Ok(None) => {
+                if self.auto_prune_pending {
+                    self.auto_prune_pending = false;
+                    if let Err(error) = self.inner.maybe_auto_prune() {
+                        self.reply_failed(error);
+                        return;
+                    }
+                }
                 self.set_compaction(CompactionState::Idle);
                 self.reply_committed();
                 self.reply_idle();
@@ -2281,6 +2336,12 @@ impl Owner {
                 inner.request_checkpoint();
                 self.park(ParkedReply::Flush(reply));
             }
+            ChainCommand::PruneBlockchain {
+                height_or_timestamp,
+                reply,
+            } => {
+                let _ = reply.send(inner.prune_blockchain(height_or_timestamp));
+            }
             ChainCommand::FilterHeight { reply } => {
                 let height = inner.filter_height();
                 inner.publish_snapshot();
@@ -2337,11 +2398,20 @@ impl Owner {
             }
             ChainCommand::OpenIndexes { config, reply } => {
                 let result = inner
-                    .with_store(|store| crate::index::open_consumers_with_heights(store, config))
-                    .map(|(consumers, heights)| crate::index::OpenedIndexes { consumers, heights })
-                    .ok_or_else(|| {
-                        crate::index::IndexError::new(crate::index::IndexErrorKind::NoStore)
+                    .with_store(|store| {
+                        let (consumers, heights) =
+                            crate::index::open_consumers_with_heights(store, config);
+                        crate::index::check_consumers_against_prune(store, &consumers)?;
+                        Ok(crate::index::OpenedIndexes { consumers, heights })
+                    })
+                    .unwrap_or_else(|| {
+                        Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::NoStore,
+                        ))
                     });
+                if result.is_ok() {
+                    inner.set_index_config(config);
+                }
                 let _ = reply.send(result);
             }
             ChainCommand::PlanIndexBatch { request, reply } => {
@@ -2353,7 +2423,16 @@ impl Owner {
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
+                let prune_error = if self.running_job.is_none() {
+                    inner.maybe_auto_prune_without_publish().err()
+                } else {
+                    self.auto_prune_pending = true;
+                    None
+                };
                 inner.publish_snapshot();
+                if let Some(error) = prune_error {
+                    self.set_compaction(CompactionState::Failed(error));
+                }
                 let _ = reply.send(());
             }
             ChainCommand::RestartIfBelow { work_min, reply } => {

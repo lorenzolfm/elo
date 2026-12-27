@@ -1,6 +1,7 @@
 pub use crate::chain_owner::{
     ChainCallError, ChainHandle, ChainOwner, OpenChainProgressError, OpenEvent,
 };
+pub use crate::storage::{PRUNE_TARGET_MIN_MIB, PruneMode};
 
 const MEDIAN_TIME_HEADERS_COUNT_MAX: usize = 11;
 
@@ -104,6 +105,12 @@ fn verification_progress(
     progress
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BlockchainPruneInfo {
+    pub(crate) prune_height: u64,
+    pub(crate) target_bytes: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BlockchainInfo {
     pub(crate) network: crate::chainparams::Network,
@@ -118,6 +125,7 @@ pub(crate) struct BlockchainInfo {
     pub(crate) initial_block_download: bool,
     pub(crate) verification_progress: f64,
     pub(crate) size_on_disk: u64,
+    pub(crate) prune: Option<BlockchainPruneInfo>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -156,7 +164,15 @@ pub(crate) enum ReadStoredBlockError {
     NotFound,
     NoDatadir,
     NotStored,
+    Pruned,
     ReadFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PruneBlockchainError {
+    NotPruneMode,
+    AutomaticMode,
+    Storage(crate::storage::StorageError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,6 +441,8 @@ pub struct ChainSnapshot {
     work_min: crate::pow::Work,
     connected_tx_total: u64,
     size_on_disk: u64,
+    prune_mode: crate::storage::PruneMode,
+    prune_state: crate::storage::PruneState,
 }
 
 impl ChainSnapshot {
@@ -497,6 +515,12 @@ impl ChainSnapshot {
             headers - blocks,
             clock,
         );
+        let prune = (self.prune_mode.is_enabled() || self.prune_state.is_pruned()).then_some(
+            BlockchainPruneInfo {
+                prune_height: self.prune_state.prune_height(),
+                target_bytes: self.prune_mode.target_bytes(),
+            },
+        );
         BlockchainInfo {
             network: self.network,
             blocks,
@@ -510,6 +534,7 @@ impl ChainSnapshot {
             initial_block_download,
             verification_progress,
             size_on_disk: self.size_on_disk,
+            prune,
         }
     }
 
@@ -636,6 +661,8 @@ pub(crate) struct ChainInner {
     blocks_connected: u64,
     work_min: crate::pow::Work,
     store: StoreState,
+    prune_mode: crate::storage::PruneMode,
+    index_config: crate::index::IndexConfig,
     utxo_io: UtxoIo,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
     zmq_sender: Option<crate::zmq::MessageSender>,
@@ -2705,6 +2732,8 @@ impl ChainInner {
             blocks_connected: 0,
             work_min,
             store: StoreState::Memory,
+            prune_mode: crate::storage::PruneMode::Disabled,
+            index_config: crate::index::IndexConfig::default(),
             utxo_io: UtxoIo::Idle,
             snapshot_tx: None,
             zmq_sender: None,
@@ -2777,23 +2806,33 @@ impl ChainInner {
         }
     }
 
-    fn storage_metrics(&self) -> (u64, ActiveIndexHeights) {
+    fn storage_metrics(&self) -> (u64, ActiveIndexHeights, crate::storage::PruneState) {
         match &self.store {
             StoreState::Persistent(store) => {
                 let guard = lock_header_store(store);
-                (store.size_on_disk(), self.active_indexes(&guard))
+                (
+                    store.size_on_disk(),
+                    self.active_indexes(&guard),
+                    guard.prune_state(),
+                )
             }
-            StoreState::Memory | StoreState::CommitInFlight => Default::default(),
+            StoreState::Memory | StoreState::CommitInFlight => (
+                0,
+                ActiveIndexHeights::default(),
+                crate::storage::PruneState::EMPTY,
+            ),
         }
     }
 
     fn refresh_storage_metrics(&self, published: ChainSnapshot) -> ChainSnapshot {
-        let (size_on_disk, indexes) = self.storage_metrics();
+        let (size_on_disk, indexes, prune_state) = self.storage_metrics();
         let connected_height = published.utxo.height();
         assert!(connected_height <= self.connected_height());
         ChainSnapshot {
             size_on_disk,
             indexes: indexes.up_to(connected_height),
+            prune_mode: self.prune_mode,
+            prune_state,
             ..published
         }
     }
@@ -2808,7 +2847,7 @@ impl ChainInner {
             unreachable!("a header of the chain has bits with no target");
         };
         let best_block_median_time = median_time_past_at(&self.below_tip, &self.tip, blocks);
-        let (size_on_disk, indexes) = self.storage_metrics();
+        let (size_on_disk, indexes, prune_state) = self.storage_metrics();
         ChainSnapshot {
             indexes,
             chain_id: self.id,
@@ -2827,7 +2866,133 @@ impl ChainInner {
             work_min: self.work_min,
             connected_tx_total: self.connected_tx_total,
             size_on_disk,
+            prune_mode: self.prune_mode,
+            prune_state,
         }
+    }
+
+    pub(crate) fn configure_prune_mode(
+        &mut self,
+        prune_mode: crate::storage::PruneMode,
+    ) -> Result<(), crate::storage::OpenError> {
+        if !prune_mode.is_enabled()
+            && let StoreState::Persistent(store) = &self.store
+            && lock_header_store(store).prune_state().is_pruned()
+        {
+            return Err(crate::storage::OpenError::PrunedRequiresPruneMode);
+        }
+        self.prune_mode = prune_mode;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_prune_mode(&mut self, prune_mode: crate::storage::PruneMode) {
+        self.prune_mode = prune_mode;
+    }
+
+    pub(crate) fn set_index_config(&mut self, config: crate::index::IndexConfig) {
+        self.index_config = config;
+    }
+
+    fn prune_index_floor(&self, store: &crate::storage::HeaderStore) -> usize {
+        let mut floor = store.blocks_height();
+        if self.index_config.blockfilterindex {
+            let height = store
+                .persisted_filter_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash))
+                .unwrap_or(0);
+            floor = floor.min(height);
+        }
+        if self.index_config.txindex {
+            let txpos_height = store
+                .persisted_txpos_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash))
+                .unwrap_or(0);
+            let txid_height = store
+                .persisted_txid_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash))
+                .unwrap_or(0);
+            floor = floor.min(txpos_height).min(txid_height);
+        }
+        if self.index_config.electrumindex {
+            let electrum_height = store
+                .persisted_electrum_tip()
+                .and_then(|tip| self.active_index_height(tip.height, tip.block_hash))
+                .unwrap_or(0);
+            floor = floor.min(electrum_height);
+        }
+        floor
+    }
+
+    pub(crate) fn maybe_auto_prune_without_publish(
+        &mut self,
+    ) -> Result<bool, crate::storage::StorageError> {
+        let Some(target_bytes) = self.prune_mode.target_bytes() else {
+            return Ok(false);
+        };
+        let StoreState::Persistent(store) = &self.store else {
+            return Ok(false);
+        };
+        let mut guard = lock_header_store(store);
+        if guard.is_commit_in_flight() {
+            return Ok(false);
+        }
+        let before = guard.prune_state();
+        let floor = self.prune_index_floor(&guard);
+        let _ = guard.prune_blocks(floor, Some(target_bytes))?;
+        Ok(guard.prune_state() != before)
+    }
+
+    pub(crate) fn maybe_auto_prune(&mut self) -> Result<(), crate::storage::StorageError> {
+        if self.maybe_auto_prune_without_publish()? {
+            self.publish_snapshot();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prune_blockchain(
+        &mut self,
+        height_or_timestamp: u64,
+    ) -> Result<u64, PruneBlockchainError> {
+        const PRUNE_TIMESTAMP_THRESHOLD: u64 = 1_000_000_000;
+        const PRUNE_TIMESTAMP_MARGIN_SECONDS: u64 = 2 * 60 * 60;
+        match self.prune_mode {
+            crate::storage::PruneMode::Disabled => return Err(PruneBlockchainError::NotPruneMode),
+            crate::storage::PruneMode::Automatic(_) => {
+                return Err(PruneBlockchainError::AutomaticMode);
+            }
+            crate::storage::PruneMode::Manual => {}
+        }
+        let StoreState::Persistent(store) = &self.store else {
+            return Err(PruneBlockchainError::NotPruneMode);
+        };
+        let target_height = if height_or_timestamp > PRUNE_TIMESTAMP_THRESHOLD {
+            let cutoff = height_or_timestamp.saturating_sub(PRUNE_TIMESTAMP_MARGIN_SECONDS);
+            let connected = self.connected_height();
+            let mut max_time = u64::from(self.header_at(0).time);
+            let mut resolved = 0usize;
+            for height in 1..=connected {
+                max_time = max_time.max(u64::from(self.header_at(height).time));
+                if max_time <= cutoff {
+                    resolved = height;
+                } else {
+                    break;
+                }
+            }
+            resolved
+        } else {
+            usize::try_from(height_or_timestamp).unwrap_or(usize::MAX)
+        };
+        let prune_height = {
+            let mut guard = lock_header_store(store);
+            let floor = self.prune_index_floor(&guard);
+            let max_height = target_height.min(floor);
+            guard
+                .prune_blocks(max_height, None)
+                .map_err(PruneBlockchainError::Storage)?
+        };
+        self.publish_snapshot();
+        Ok(prune_height)
     }
 
     pub(crate) fn is_commit_in_flight(&self) -> bool {
@@ -3123,7 +3288,7 @@ impl ChainInner {
             };
             let height = usize::try_from(pos.block_height).expect("block height fits in usize");
             assert!(height < txpos_count);
-            if height > connected_height {
+            if height > connected_height || store.is_height_pruned(height) {
                 continue;
             }
             let header = self.header_at(height);
@@ -3203,7 +3368,7 @@ impl ChainInner {
             };
             let height = usize::try_from(pos.block_height).expect("block height fits in usize");
             assert!(height < store.txpos_count());
-            if height > self.connected_height() {
+            if height > self.connected_height() || store.is_height_pruned(height) {
                 continue;
             }
             let expected_hash = self.header_at(height).hash();
@@ -3287,7 +3452,7 @@ impl ChainInner {
             };
             let height = usize::try_from(pos.block_height).expect("block height fits in usize");
             assert!(height < store.txpos_count());
-            if height > self.connected_height() {
+            if height > self.connected_height() || store.is_height_pruned(height) {
                 continue;
             }
             let expected_hash = self.header_at(height).hash();
@@ -3680,14 +3845,25 @@ impl ChainInner {
         let new_work = work_at_fork.saturating_add(work_branch);
         let count = headers.len();
         let expected_len = fork_height + count;
-        if let Some(committed_height) = self
+        if let Some((committed_height, prune_state)) = self
             .store
             .lock_if_persistent()
-            .map(|store| store.blocks_height())
+            .map(|store| (store.blocks_height(), store.prune_state()))
         {
+            const { assert!(usize::BITS <= u64::BITS) };
             let current_height = self.utxo.height();
             let (action, new_utxo) = if fork_height >= current_height {
                 (ReorgAction::None, None)
+            } else if fork_height > 0 && (fork_height as u64) <= prune_state.prune_height() {
+                let io = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cannot reorg into pruned blocks",
+                );
+                return Err(ExtendError::Storage(crate::storage::StorageError::from_io(
+                    crate::storage::FileId::BlockSegment(prune_state.blk_min_segment()),
+                    crate::storage::Operation::Read,
+                    &io,
+                )));
             } else {
                 match fork_height.cmp(&committed_height) {
                     std::cmp::Ordering::Equal => {
@@ -4842,6 +5018,7 @@ impl ChainInner {
                     return Err(error);
                 }
                 self.publish_batch(batch);
+                self.maybe_auto_prune()?;
                 self.utxo_io = UtxoIo::CompactionReady;
                 Ok(())
             }
@@ -5734,8 +5911,20 @@ impl ChainInner {
             panic!("read_disconnect_step requires persistent store");
         };
         let height = height_nz.get();
-        let (meta, raw_block, raw_undo) =
-            match lock_header_store(store).read_block_and_undo(height_nz) {
+        let (meta, raw_block, raw_undo) = {
+            let guard = lock_header_store(store);
+            if guard.is_height_pruned(height) {
+                let io = std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "cannot disconnect pruned block",
+                );
+                return Err(crate::storage::StorageError::from_io(
+                    crate::storage::FileId::BlockSegment(guard.prune_state().blk_min_segment()),
+                    crate::storage::Operation::Read,
+                    &io,
+                ));
+            }
+            match guard.read_block_and_undo(height_nz) {
                 Ok(data) => data,
                 Err(crate::storage::ReadBlockError::Io(error)) => return Err(error),
                 Err(crate::storage::ReadBlockError::Corrupt) => {
@@ -5746,7 +5935,8 @@ impl ChainInner {
                         &io,
                     ));
                 }
-            };
+            }
+        };
         let Some(position) = self.block_position(height_nz) else {
             let io = std::io::Error::from(std::io::ErrorKind::InvalidData);
             return Err(crate::storage::StorageError::from_io(
@@ -5941,6 +6131,9 @@ impl ChainInner {
                 if height.get() <= connected_height {
                     let guard = lock_header_store(store);
                     assert_eq!(guard.staged_blocks_height(), connected_height);
+                    if guard.is_height_pruned(height.get()) {
+                        return Err(ReadStoredBlockError::Pruned);
+                    }
                     guard
                 } else {
                     return Err(ReadStoredBlockError::NotStored);
@@ -7243,6 +7436,8 @@ mod tests {
             blocks_connected: 0,
             work_min: crate::pow::chain_work_min(network),
             store: super::StoreState::Memory,
+            prune_mode: crate::storage::PruneMode::Disabled,
+            index_config: crate::index::IndexConfig::default(),
             utxo_io: super::UtxoIo::Idle,
             snapshot_tx: None,
             zmq_sender: None,
@@ -11049,6 +11244,14 @@ mod tests {
             crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::remove_segments_below(&mut self.inner, kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             std::sync::Arc::new(self.clone())
         }
@@ -14706,6 +14909,14 @@ mod tests {
                 panic!("remove_segments_above is not used by off-lock utxo grid compaction");
             }
 
+            fn remove_segments_below(
+                &mut self,
+                _kind: crate::storage::SegmentKind,
+                _min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                panic!("remove_segments_below is not used by off-lock utxo grid compaction");
+            }
+
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
             }
@@ -14822,6 +15033,14 @@ mod tests {
                 max_segment: u32,
             ) -> Result<(), crate::storage::StorageError> {
                 self.inner.remove_segments_above(kind, max_segment)
+            }
+
+            fn remove_segments_below(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_below(kind, min_segment)
             }
 
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -15254,6 +15473,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             crate::storage::Storage::remove_segments_above(&mut self.inner, kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            crate::storage::Storage::remove_segments_below(&mut self.inner, kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -16362,6 +16589,14 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
@@ -16461,6 +16696,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -16842,6 +17085,14 @@ mod tests {
                 self.inner.remove_segments_above(kind, max_segment)
             }
 
+            fn remove_segments_below(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_below(kind, min_segment)
+            }
+
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
             }
@@ -16937,6 +17188,14 @@ mod tests {
                 max_segment: u32,
             ) -> Result<(), crate::storage::StorageError> {
                 self.inner.remove_segments_above(kind, max_segment)
+            }
+
+            fn remove_segments_below(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_below(kind, min_segment)
             }
 
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -17831,5 +18090,286 @@ mod tests {
         )
         .unwrap();
         assert_eq!(committed.blocks_connected(), 40);
+    }
+
+    #[test]
+    fn chain_prune_blockchain_enforces_modes_index_floor_and_pruned_reads() {
+        let network = crate::chainparams::Network::Regtest;
+        let total_blocks = 20;
+        let blocks = coinbase_blocks(network, total_blocks);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(headers.last().unwrap().time);
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks) {
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.inner.borrow_mut().checkpoint_utxo().unwrap();
+
+        assert_eq!(
+            chain.inner.borrow_mut().prune_blockchain(10),
+            Err(super::PruneBlockchainError::NotPruneMode)
+        );
+        chain
+            .inner
+            .borrow_mut()
+            .set_prune_mode(crate::storage::PruneMode::from_mib(550).unwrap());
+        assert_eq!(
+            chain.inner.borrow_mut().prune_blockchain(10),
+            Err(super::PruneBlockchainError::AutomaticMode)
+        );
+        chain
+            .inner
+            .borrow_mut()
+            .set_prune_mode(crate::storage::PruneMode::Manual);
+        assert_eq!(chain.inner.borrow_mut().prune_blockchain(10).unwrap(), 0);
+
+        let ts_target = u64::from(blocks[total_blocks - 1].header.time) + 10_000;
+        assert!(ts_target > 1_000_000_000);
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .prune_blockchain(ts_target)
+                .unwrap(),
+            0
+        );
+
+        let floor_without_indexes = {
+            let inner = chain.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let guard = super::lock_header_store(store);
+            inner.prune_index_floor(&guard)
+        };
+        assert_eq!(floor_without_indexes, total_blocks);
+
+        chain
+            .inner
+            .borrow_mut()
+            .set_index_config(crate::index::IndexConfig {
+                blockfilterindex: true,
+                txindex: false,
+                electrumindex: false,
+            });
+        let floor_with_blockfilter = {
+            let inner = chain.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let guard = super::lock_header_store(store);
+            inner.prune_index_floor(&guard)
+        };
+        assert_eq!(floor_with_blockfilter, 0);
+    }
+
+    #[test]
+    fn prune_index_floor_ignores_unflushed_filter_buffer_and_blocks_pruned_reopen_or_reorg() {
+        let network = crate::chainparams::Network::Regtest;
+        let total_blocks = crate::storage::PRUNE_KEEP_BLOCKS + 10;
+        let mut blocks = Vec::with_capacity(total_blocks);
+        let mut prev = network.genesis();
+        let base_time = prev.time + 10_000;
+        for height in 1..=total_blocks {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 50_0000_0000_i64 >> (height / 150),
+                    script_pubkey: vec![0x51; 32],
+                }],
+                0,
+            )
+            .unwrap();
+            let block_time = if height == 5 {
+                base_time + 5_000
+            } else {
+                base_time + (height as u32)
+            };
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                time: block_time,
+                bits: network.genesis().bits,
+                nonce: 0,
+            });
+            prev = header;
+            blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            });
+        }
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(base_time) + 20_000;
+        let shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut chain =
+            super::Chain::open_with_storage(network, Box::new(shared.clone()), clock).unwrap();
+        {
+            let inner = chain.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let mut guard = super::lock_header_store(store);
+            guard.set_segment_sectors_max(1);
+            guard.set_filter_buffer_budget(64 * 1024 * 1024, 1024);
+        }
+        chain
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks) {
+            let checked = decode_checked(&chain, height, block);
+            chain.connect_blocks(&checked, &[]).unwrap();
+        }
+        chain.inner.borrow_mut().checkpoint_utxo().unwrap();
+
+        chain
+            .inner
+            .borrow_mut()
+            .set_index_config(crate::index::IndexConfig {
+                blockfilterindex: true,
+                txindex: false,
+                electrumindex: false,
+            });
+        let (mut consumers, _) = chain
+            .inner
+            .borrow()
+            .with_store(|store| {
+                crate::index::open_consumers_with_heights(
+                    store,
+                    crate::index::IndexConfig {
+                        blockfilterindex: true,
+                        txindex: false,
+                        electrumindex: false,
+                    },
+                )
+            })
+            .unwrap();
+        let _ =
+            crate::index::step_consumers_on_inner(&mut chain.inner.borrow_mut(), &mut consumers, 4)
+                .unwrap();
+        let (buffered_count, floor_before_flush) = {
+            let inner = chain.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let guard = super::lock_header_store(store);
+            (guard.filter_count(), inner.prune_index_floor(&guard))
+        };
+        assert!(buffered_count > 1);
+        assert_eq!(floor_before_flush, 0);
+
+        chain.inner.borrow_mut().flush_indexes().unwrap();
+        let floor_after_flush = {
+            let inner = chain.inner.borrow();
+            let super::StoreState::Persistent(store) = &inner.store else {
+                panic!("expected persistent store");
+            };
+            let guard = super::lock_header_store(store);
+            inner.prune_index_floor(&guard)
+        };
+        assert_eq!(floor_after_flush, buffered_count - 1);
+
+        chain
+            .inner
+            .borrow_mut()
+            .set_index_config(crate::index::IndexConfig::default());
+        chain
+            .inner
+            .borrow_mut()
+            .configure_prune_mode(crate::storage::PruneMode::Manual)
+            .unwrap();
+
+        let cutoff_after_4 = u64::from(base_time) + 100 + 2 * 60 * 60;
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .prune_blockchain(cutoff_after_4)
+                .unwrap(),
+            4
+        );
+        assert_eq!(chain.inner.borrow_mut().prune_blockchain(6).unwrap(), 6);
+        assert_eq!(
+            chain
+                .inner
+                .borrow_mut()
+                .configure_prune_mode(crate::storage::PruneMode::Disabled),
+            Err(crate::storage::OpenError::PrunedRequiresPruneMode)
+        );
+        chain
+            .inner
+            .borrow()
+            .with_store(|store| {
+                let (filter_consumers, _) = crate::index::open_consumers_with_heights(
+                    store,
+                    crate::index::IndexConfig {
+                        blockfilterindex: true,
+                        txindex: false,
+                        electrumindex: false,
+                    },
+                );
+                assert!(matches!(
+                    crate::index::check_consumers_against_prune(store, &filter_consumers)
+                        .unwrap_err()
+                        .kind(),
+                    crate::index::IndexErrorKind::PrunedBlocks {
+                        index: crate::index::IndexName::BlockFilter,
+                        tip_height,
+                        prune_height: 6,
+                    } if tip_height < 6
+                ));
+            })
+            .unwrap();
+
+        let mut alt_headers = headers[..6].to_vec();
+        let mut alt_prev = headers[5];
+        for step in 0..(total_blocks - 6 + 2) {
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: alt_prev.hash(),
+                merkle_root: [0x77_u8; 32],
+                time: alt_prev.time.max(base_time + 5_000) + 1 + (step as u32),
+                bits: network.genesis().bits,
+                nonce: 0,
+            });
+            alt_prev = header;
+            alt_headers.push(header);
+        }
+        let reorg_clock = u64::from(alt_prev.time) + 100;
+        let reorg_err = chain
+            .extend_on_locator(
+                crate::fixtures::headers_batch(&alt_headers),
+                reorg_clock,
+                crate::pow::chain_work_min(network),
+            )
+            .unwrap_err();
+        assert!(matches!(reorg_err, super::ExtendError::Storage(_)));
     }
 }

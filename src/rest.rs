@@ -385,6 +385,9 @@ fn read_failure(error: crate::chain::ReadStoredBlockError, name: &str) -> Failur
         ReadStoredBlockError::NotStored => {
             Failure::not_found(format!("{name} not available (not fully downloaded)"))
         }
+        ReadStoredBlockError::Pruned => {
+            Failure::not_found(format!("{name} not available (pruned data)"))
+        }
         ReadStoredBlockError::ReadFailed => Failure::internal(format!("I/O error reading {name}")),
     }
 }
@@ -414,6 +417,11 @@ mod tests {
                 ReadStoredBlockError::NotStored,
                 ErrorStatus::NotFound,
                 "ab not available (not fully downloaded)\r\n",
+            ),
+            (
+                ReadStoredBlockError::Pruned,
+                ErrorStatus::NotFound,
+                "ab not available (pruned data)\r\n",
             ),
             (
                 ReadStoredBlockError::ReadFailed,

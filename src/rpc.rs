@@ -166,6 +166,7 @@ enum RpcMethod {
     GetTxOut,
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
+    PruneBlockchain,
     Help,
     Stop,
     Uptime,
@@ -278,6 +279,14 @@ const GET_BLOCK_HASH_ARGS: [HelpArg; 1] = [HelpArg {
     arg_type: "numeric",
     requirement: Requirement::Required,
     description: "The integer height from 0 through the current block count",
+}];
+
+const PRUNE_BLOCKCHAIN_ARGS: [HelpArg; 1] = [HelpArg {
+    name: "height",
+    aliases: &[],
+    arg_type: "numeric",
+    requirement: Requirement::Required,
+    description: "The block height to prune up to, or a UNIX epoch timestamp to prune blocks at least 2 hours older",
 }];
 
 const GET_BLOCK_HEADER_ARGS: [HelpArg; 2] = [
@@ -470,6 +479,7 @@ impl RpcMethod {
         RpcMethod::GetTxOut,
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
+        RpcMethod::PruneBlockchain,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
         RpcMethod::Wait(WaitMethod::NewBlock),
@@ -652,7 +662,10 @@ For verbosity = 3:
   \"initialblockdownload\": bool,  (boolean) Estimate of whether this node is in Initial Block Download mode
   \"chainwork\": \"hex\",            (string) Total amount of work in active chain, in hexadecimal
   \"size_on_disk\": n,             (numeric) Estimated size of the block and undo files on disk in bytes
-  \"pruned\": bool,                (boolean) Whether blocks are subject to pruning (always false)
+  \"pruned\": bool,                (boolean) Whether blocks are subject to pruning
+  \"pruneheight\": n,              (numeric, optional) Height of the last block pruned, plus one (only present if pruning is enabled)
+  \"automatic_pruning\": bool,     (boolean, optional) Whether automatic pruning is enabled (only present if pruning is enabled)
+  \"prune_target_size\": n,        (numeric, optional) The target size used by pruning in bytes (only present if automatic pruning is enabled)
   \"signet_challenge\": \"hex\",     (string, optional) The block challenge (aka. block script) (only present on signet)
   \"warnings\": [                  (json array) Any network and blockchain warnings
     \"str\",
@@ -667,6 +680,14 @@ For verbosity = 3:
                 description: "Returns the height of the most-work fully-validated chain.",
                 args: &[],
                 result: "n    (numeric) The current block count.",
+            },
+            RpcMethod::PruneBlockchain => HelpEntry {
+                category: HelpCategory::Blockchain,
+                name: "pruneblockchain",
+                synopsis: "pruneblockchain height",
+                description: "Deletes block and undo files up to a specified height or timestamp.",
+                args: &PRUNE_BLOCKCHAIN_ARGS,
+                result: "n    (numeric) Height of the last block pruned.",
             },
             RpcMethod::GetBlockFilter => HelpEntry {
                 category: HelpCategory::Blockchain,
@@ -2528,6 +2549,7 @@ impl Server {
                 require_no_params(params)?;
                 self.get_blockchain_info()
             }
+            RpcMethod::PruneBlockchain => self.prune_blockchain(params).await?,
             RpcMethod::GetChainTips => {
                 require_no_params(params)?;
                 self.get_chain_tips()
@@ -2692,6 +2714,43 @@ impl Server {
         Ok(crate::json::Value::String(
             crate::chain::hash_display(hash).to_string(),
         ))
+    }
+
+    async fn prune_blockchain(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        let [height_value] = take_params(params, &PRUNE_BLOCKCHAIN_ARGS)?;
+        let height_value = height_value
+            .ok_or_else(|| RpcError::new(RPC_MISC_ERROR, "Missing parameter: height"))?;
+        let Some(height) = height_value.as_i64() else {
+            return Err(RpcError::new(
+                RPC_TYPE_ERROR,
+                "JSON value is not an integer as expected",
+            ));
+        };
+        let Ok(height) = u64::try_from(height) else {
+            return Err(RpcError::new(
+                RPC_INVALID_PARAMETER,
+                "Negative block height.",
+            ));
+        };
+        let pruned_height = self
+            .chain
+            .prune_blockchain(height)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(|error| match error {
+                crate::chain::PruneBlockchainError::NotPruneMode => RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Cannot prune blocks because node is not in prune mode.",
+                ),
+                crate::chain::PruneBlockchainError::AutomaticMode => RpcError::new(
+                    RPC_MISC_ERROR,
+                    "Cannot prune blocks because node is in automatic pruning mode.",
+                ),
+                crate::chain::PruneBlockchainError::Storage(_) => {
+                    RpcError::new(RPC_INTERNAL_ERROR, "Failed to prune blocks")
+                }
+            })?;
+        Ok(crate::json::Value::unsigned(pruned_height))
     }
 
     async fn submit_block(&self, params: Params) -> Result<crate::json::Value, RpcError> {
@@ -3018,8 +3077,32 @@ impl Server {
                 String::from("size_on_disk"),
                 crate::json::Value::unsigned(info.size_on_disk),
             ),
-            (String::from("pruned"), crate::json::Value::Bool(false)),
+            (
+                String::from("pruned"),
+                crate::json::Value::Bool(info.prune.is_some()),
+            ),
         ];
+        if let Some(prune) = info.prune {
+            let pruneheight = if prune.prune_height == 0 {
+                0
+            } else {
+                prune.prune_height.saturating_add(1)
+            };
+            fields.push((
+                String::from("pruneheight"),
+                crate::json::Value::unsigned(pruneheight),
+            ));
+            fields.push((
+                String::from("automatic_pruning"),
+                crate::json::Value::Bool(prune.target_bytes.is_some()),
+            ));
+            if let Some(target_size) = prune.target_bytes {
+                fields.push((
+                    String::from("prune_target_size"),
+                    crate::json::Value::unsigned(target_size),
+                ));
+            }
+        }
         if let Some(challenge) = info.network.signet_challenge() {
             fields.push((
                 String::from("signet_challenge"),
@@ -4481,6 +4564,9 @@ fn read_stored_block_error(error: crate::chain::ReadStoredBlockError) -> RpcErro
         }
         crate::chain::ReadStoredBlockError::NotStored => {
             RpcError::new(RPC_MISC_ERROR, "Block not available (not stored)")
+        }
+        crate::chain::ReadStoredBlockError::Pruned => {
+            RpcError::new(RPC_MISC_ERROR, "Block not available (pruned data)")
         }
         crate::chain::ReadStoredBlockError::ReadFailed => {
             RpcError::new(RPC_INTERNAL_ERROR, "Block data could not be read")
@@ -9539,6 +9625,14 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             std::sync::Arc::new(self.clone())
         }
@@ -10989,6 +11083,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -14703,5 +14805,97 @@ mod tests {
                 "{params}"
             );
         }
+    }
+
+    #[test]
+    fn pruneblockchain_and_getblockchaininfo_prune_fields_and_pruned_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_chain = |mode: crate::storage::PruneMode| {
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let mut inner = crate::chain::Chain::open_with_storage(
+                crate::chainparams::Network::Regtest,
+                Box::new(shared),
+                1_700_000_000,
+            )
+            .unwrap()
+            .into_inner();
+            inner.set_prune_mode(mode);
+            crate::chain_owner::test_support::TestChain::from_inner(inner)
+        };
+        let int_param = |n: i64| {
+            super::Params::Positional(vec![crate::json::parse(n.to_string().as_bytes()).unwrap()])
+        };
+
+        let disabled_chain = make_chain(crate::storage::PruneMode::Disabled);
+        let disabled_server =
+            start_server(&disabled_chain, temp_cookie("rpc-prune-disabled")).unwrap();
+        let disabled_info = disabled_server.get_blockchain_info();
+        assert_eq!(field(&disabled_info, "pruned").as_bool(), Some(false));
+        let crate::json::Value::Object(disabled_fields) = &disabled_info else {
+            panic!("expected an object");
+        };
+        assert!(!disabled_fields.iter().any(|(k, _)| k == "pruneheight"));
+        assert!(
+            !disabled_fields
+                .iter()
+                .any(|(k, _)| k == "automatic_pruning")
+        );
+        assert!(
+            !disabled_fields
+                .iter()
+                .any(|(k, _)| k == "prune_target_size")
+        );
+        let disabled_err = rt
+            .block_on(disabled_server.prune_blockchain(int_param(10)))
+            .unwrap_err();
+        assert_eq!(disabled_err.code, super::RPC_MISC_ERROR);
+
+        let manual_chain = make_chain(crate::storage::PruneMode::Manual);
+        let manual_server = start_server(&manual_chain, temp_cookie("rpc-prune-manual")).unwrap();
+        let manual_info = manual_server.get_blockchain_info();
+        assert_eq!(field(&manual_info, "pruned").as_bool(), Some(true));
+        assert_eq!(field(&manual_info, "pruneheight").as_i64(), Some(0));
+        assert_eq!(
+            field(&manual_info, "automatic_pruning").as_bool(),
+            Some(false)
+        );
+        let crate::json::Value::Object(manual_fields) = &manual_info else {
+            panic!("expected an object");
+        };
+        assert!(!manual_fields.iter().any(|(k, _)| k == "prune_target_size"));
+        let pruned_height = rt
+            .block_on(manual_server.prune_blockchain(int_param(10)))
+            .unwrap();
+        assert_eq!(pruned_height.as_i64(), Some(0));
+        let neg_err = rt
+            .block_on(manual_server.prune_blockchain(int_param(-1)))
+            .unwrap_err();
+        assert_eq!(neg_err.code, super::RPC_INVALID_PARAMETER);
+
+        let auto_mode = crate::storage::PruneMode::from_mib(550).unwrap();
+        let auto_chain = make_chain(auto_mode);
+        let auto_server = start_server(&auto_chain, temp_cookie("rpc-prune-auto")).unwrap();
+        let auto_info = auto_server.get_blockchain_info();
+        assert_eq!(field(&auto_info, "pruned").as_bool(), Some(true));
+        assert_eq!(field(&auto_info, "pruneheight").as_i64(), Some(0));
+        assert_eq!(field(&auto_info, "automatic_pruning").as_bool(), Some(true));
+        assert_eq!(
+            field(&auto_info, "prune_target_size").as_i64(),
+            Some((550 * crate::storage::MIB_BYTES) as i64)
+        );
+        let auto_err = rt
+            .block_on(auto_server.prune_blockchain(int_param(10)))
+            .unwrap_err();
+        assert_eq!(auto_err.code, super::RPC_MISC_ERROR);
+
+        let pruned_rpc_err =
+            super::read_stored_block_error(crate::chain::ReadStoredBlockError::Pruned);
+        assert_eq!(pruned_rpc_err.code, super::RPC_MISC_ERROR);
+        assert_eq!(pruned_rpc_err.message, "Block not available (pruned data)");
     }
 }

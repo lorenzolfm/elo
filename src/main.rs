@@ -47,6 +47,11 @@ Options:
   --nursery-bytes <bytes>
       UTXO nursery memory budget in bytes (positive integer). Requires --datadir.
       Default: 67108864 (64 MiB).
+  --prune <MiB>
+      Reduce storage requirements by deleting old block and undo segments.
+      0 disables pruning (default), 1 enables manual pruning via pruneblockchain,
+      and >= 550 enables automatic pruning to target <MiB> MiB. Requires --datadir.
+      Cannot be combined with --txindex or --electrumindex.
   --mempool-bytes <bytes>
       Mempool memory bound in bytes (positive integer).
       Default: 300000000 (300 MB).
@@ -185,7 +190,7 @@ Options may appear before or after the network argument. Use -- to end option pa
 
 Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
-flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes,
+flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
 rpc-whitelist, rpc-whitelist-default, rest, zmqpubrawblock, zmqpubhashblock,
 zmqpubrawtx, zmqpubhashtx, v1,
@@ -269,6 +274,7 @@ struct StorageOptions {
     txindex: bool,
     electrumindex: bool,
     nursery_bytes: std::num::NonZeroUsize,
+    prune: elo::chain::PruneMode,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -355,27 +361,26 @@ async fn run(options: Options) -> std::process::ExitCode {
             let network_dir = storage.datadir.join(options.network.dir_name());
             let cancelled = std::sync::Arc::new(std::sync::OnceLock::new());
             let stop_opening = cancelled.clone();
-            let mut opening = std::pin::pin!(
-                elo::chain::ChainOwner::open_with_nursery_bytes_and_progress(
-                    options.network,
-                    network_dir.clone(),
-                    clock(),
-                    storage.nursery_bytes,
-                    options.mempool_bytes,
-                    script_pool,
-                    move |event| {
-                        if let Some(&signal) = stop_opening.get() {
-                            return Err(Either::First(signal));
+            let mut opening = std::pin::pin!(elo::chain::ChainOwner::open_with_prune_and_progress(
+                options.network,
+                network_dir.clone(),
+                clock(),
+                storage.nursery_bytes,
+                options.mempool_bytes,
+                storage.prune,
+                script_pool,
+                move |event| {
+                    if let Some(&signal) = stop_opening.get() {
+                        return Err(Either::First(signal));
+                    }
+                    match event {
+                        elo::chain::OpenEvent::Migration(event) => {
+                            log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
                         }
-                        match event {
-                            elo::chain::OpenEvent::Migration(event) => {
-                                log(&elo::logging::Event::Migrate(event)).map_err(Either::Second)
-                            }
-                            elo::chain::OpenEvent::MempoolEntry => Ok(()),
-                        }
-                    },
-                )
-            );
+                        elo::chain::OpenEvent::MempoolEntry => Ok(()),
+                    }
+                },
+            ));
             let opened = match signals.unless(opening.as_mut()).await {
                 Ok(opened) => opened,
                 Err(signal) => {
@@ -1170,6 +1175,7 @@ enum ParseError {
         flag: &'static str,
         value: String,
     },
+    InvalidPrune(String),
     InvalidScriptThreads(String),
     MissingNetwork,
     UnknownNetwork(String),
@@ -1203,6 +1209,7 @@ enum ParseError {
     RestRequiresRpc,
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
+    IncompatibleWithPrune(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
     SignetOnly(&'static str),
     InvalidSignetChallenge(elo::chainparams::SignetChallengeError),
@@ -1260,6 +1267,11 @@ impl std::fmt::Display for ParseError {
             ParseError::InvalidBytes { flag, value } => write!(
                 f,
                 "invalid value '{value}' for '{flag}' (expected positive integer)"
+            ),
+            ParseError::InvalidPrune(value) => write!(
+                f,
+                "invalid value '{value}' for '--prune' (expected 0, 1, or >= {})",
+                elo::chain::PRUNE_TARGET_MIN_MIB
             ),
             ParseError::InvalidScriptThreads(value) => write!(
                 f,
@@ -1340,6 +1352,9 @@ impl std::fmt::Display for ParseError {
             ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
             ParseError::RequiresTxindex(flag) => write!(f, "'{flag}' requires '--txindex'"),
+            ParseError::IncompatibleWithPrune(flag) => {
+                write!(f, "'{flag}' cannot be used with '--prune'")
+            }
             ParseError::CookieOverwritesConfig(path) => {
                 write!(
                     f,
@@ -1635,6 +1650,16 @@ fn parse_bytes(
     text.parse().map_err(|_| invalid())
 }
 
+fn parse_prune(value: &std::ffi::OsStr) -> Result<elo::chain::PruneMode, ParseError> {
+    let invalid = || ParseError::InvalidPrune(value.to_string_lossy().into_owned());
+    let text = value.to_str().ok_or_else(invalid)?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let mib: u64 = text.parse().map_err(|_| invalid())?;
+    elo::chain::PruneMode::from_mib(mib).ok_or_else(invalid)
+}
+
 fn parse_script_threads(
     value: &std::ffi::OsStr,
 ) -> Result<elo::script_pool::ScriptThreads, ParseError> {
@@ -1765,6 +1790,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut txindex = None;
     let mut electrumindex = None;
     let mut nursery_bytes: Option<std::num::NonZeroUsize> = None;
+    let mut prune: Option<elo::chain::PruneMode> = None;
     let mut mempool_bytes: Option<std::num::NonZeroUsize> = None;
     let mut metrics = None;
     let mut rpc_address = None;
@@ -1892,6 +1918,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--nursery-bytes", inline, args, &mut index)?;
                         nursery_bytes = Some(parse_bytes("--nursery-bytes", value)?);
+                    }
+                    b"--prune" => {
+                        if prune.is_some() {
+                            return Err(ParseError::DuplicateFlag("--prune"));
+                        }
+                        let value = take_value("--prune", inline, args, &mut index)?;
+                        prune = Some(parse_prune(value)?);
                     }
                     b"--mempool-bytes" => {
                         if mempool_bytes.is_some() {
@@ -2297,6 +2330,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut txindex = txindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut electrumindex = electrumindex.map(|enabled| (enabled, OptionSource::Cli));
     let mut nursery_bytes = nursery_bytes.map(|bytes| (bytes, OptionSource::Cli));
+    let mut prune = prune.map(|mode| (mode, OptionSource::Cli));
     let mut rpc_address = rpc_address.map(|address| (address, OptionSource::Cli));
     let mut rpc_cookie = rpc_cookie.map(|path| (path, OptionSource::Cli));
     let mut rpc_auth = rpc_auth.map(|users| (users, OptionSource::Cli));
@@ -2354,6 +2388,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .nursery_bytes
                 .map(|entry| (entry.value, source(entry.line)))
         });
+        prune = prune.or_else(|| section.prune.map(|entry| (entry.value, source(entry.line))));
         mempool_bytes = mempool_bytes.or_else(|| section.mempool_bytes.map(|entry| entry.value));
         metrics = metrics.or_else(|| section.metrics.map(|entry| entry.value));
         rpc_address =
@@ -2447,6 +2482,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 ConfigErrorKind::RequiresTxindex("electrumindex"),
             ));
         }
+        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
+        if prune_mode.is_enabled()
+            && let Some(txindex_source) = txindex
+        {
+            return Err(txindex_source.error(
+                ParseError::IncompatibleWithPrune("--txindex"),
+                ConfigErrorKind::IncompatibleWithPrune("txindex"),
+            ));
+        }
         Some((
             StorageOptions {
                 datadir,
@@ -2455,6 +2499,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 electrumindex: electrumindex.is_some(),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
+                prune: prune_mode,
             },
             source,
         ))
@@ -2481,6 +2526,12 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             return Err(source.error(
                 ParseError::RequiresDatadir("--nursery-bytes"),
                 ConfigErrorKind::RequiresDatadir("nursery-bytes"),
+            ));
+        }
+        if let Some((_, source)) = prune {
+            return Err(source.error(
+                ParseError::RequiresDatadir("--prune"),
+                ConfigErrorKind::RequiresDatadir("prune"),
             ));
         }
         None
@@ -3100,6 +3151,7 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(options.metrics, None);
@@ -3155,6 +3207,7 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(first.metrics, Some(localhost(9332)));
@@ -3627,6 +3680,7 @@ mod tests {
                 txindex: false,
                 electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(
@@ -4352,6 +4406,7 @@ mod tests {
                 txindex: true,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         let both = parse_options(&[
@@ -4372,6 +4427,7 @@ mod tests {
                 txindex: true,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(
@@ -5117,6 +5173,7 @@ no-asmap = false
                 txindex: true,
                 electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(1_048_576).unwrap(),
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(main_opts.mempool_bytes.get(), 20_000_000);
@@ -5229,6 +5286,7 @@ no-asmap = true
                 txindex: true,
                 electrumindex: false,
                 nursery_bytes: std::num::NonZeroUsize::new(4096).unwrap(),
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(main_opts.mempool_bytes.get(), 8192);
@@ -5604,6 +5662,7 @@ no-asmap = true
                 txindex: false,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(main_opts.transport, elo::net::Transport::V2FallbackV1);
@@ -5687,6 +5746,7 @@ no-asmap = true
                 txindex: false,
                 electrumindex: false,
                 nursery_bytes: elo::chain::DEFAULT_NURSERY_BYTES_BUDGET,
+                prune: elo::chain::PruneMode::Disabled,
             })
         );
         assert_eq!(opts.transport, elo::net::Transport::V2FallbackV1);
@@ -7025,6 +7085,173 @@ rpc-whitelist-default = true
                 "{conf}:3: unknown RPC user 'alcie' for 'rpc-whitelist' (expected a user of 'rpc-auth', or __cookie__ with a cookie file)"
             )
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prune_cli_and_config_flags_validate_and_override() {
+        let disabled = parse_options(&[
+            "--no-conf",
+            "--datadir",
+            "/tmp/elo",
+            "--prune",
+            "0",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            disabled.storage.as_ref().map(|s| s.prune),
+            Some(elo::chain::PruneMode::Disabled)
+        );
+
+        let manual = parse_options(&[
+            "--no-conf",
+            "--datadir",
+            "/tmp/elo",
+            "--prune",
+            "1",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            manual.storage.as_ref().map(|s| s.prune),
+            Some(elo::chain::PruneMode::Manual)
+        );
+
+        let auto = parse_options(&[
+            "--no-conf",
+            "--datadir",
+            "/tmp/elo",
+            "--prune=550",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            auto.storage.as_ref().map(|s| s.prune),
+            Some(elo::chain::PruneMode::from_mib(550).unwrap())
+        );
+
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "100",
+                "mainnet"
+            ]),
+            Err(super::ParseError::InvalidPrune(String::from("100")))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "549",
+                "mainnet"
+            ]),
+            Err(super::ParseError::InvalidPrune(String::from("549")))
+        );
+        assert_eq!(
+            parse_options(&["--no-conf", "--prune", "550", "mainnet"]),
+            Err(super::ParseError::RequiresDatadir("--prune"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "1",
+                "--prune",
+                "550",
+                "mainnet",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--prune"))
+        );
+
+        let dir = temp_dir("prune-conf-override");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(&conf_path, "datadir = '/tmp/elo'\nprune = 600\n").unwrap();
+        let conf = conf_path.to_str().unwrap();
+
+        let from_conf = parse_options(&["--conf", conf, "mainnet"]).unwrap();
+        assert_eq!(
+            from_conf.storage.as_ref().map(|s| s.prune),
+            Some(elo::chain::PruneMode::from_mib(600).unwrap())
+        );
+
+        let overridden = parse_options(&["--conf", conf, "--prune", "0", "mainnet"]).unwrap();
+        assert_eq!(
+            overridden.storage.as_ref().map(|s| s.prune),
+            Some(elo::chain::PruneMode::Disabled)
+        );
+
+        let no_datadir_conf = dir.join("no-datadir.toml");
+        std::fs::write(&no_datadir_conf, "prune = 550\n").unwrap();
+        let no_datadir_str = no_datadir_conf.to_str().unwrap();
+        assert!(parse_result(&["--conf", no_datadir_str, "mainnet"]).is_err());
+
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--txindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::IncompatibleWithPrune("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "1",
+                "--txindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::IncompatibleWithPrune("--txindex"))
+        );
+        assert!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "0",
+                "--txindex",
+                "mainnet",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--blockfilterindex",
+                "mainnet",
+            ])
+            .is_ok()
+        );
+
+        let txindex_prune_conf = dir.join("txindex-prune.toml");
+        std::fs::write(
+            &txindex_prune_conf,
+            "datadir = '/tmp/elo'\ntxindex = true\nprune = 550\n",
+        )
+        .unwrap();
+        let txindex_prune_str = txindex_prune_conf.to_str().unwrap();
+        assert!(parse_result(&["--conf", txindex_prune_str, "mainnet"]).is_err());
+        assert!(parse_options(&["--conf", txindex_prune_str, "--prune", "0", "mainnet"]).is_ok());
+        assert!(parse_options(&["--conf", txindex_prune_str, "--no-txindex", "mainnet"]).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

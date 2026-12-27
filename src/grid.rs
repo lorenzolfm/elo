@@ -3223,6 +3223,14 @@ pub(crate) mod sim {
             self.0.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            _kind: crate::storage::SegmentKind,
+            _min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            panic!("remove_segments_below is not used by off-lock index preparation");
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.0.block_sector_reader()
         }
@@ -3289,6 +3297,14 @@ pub(crate) mod sim {
             panic!("remove_segments_above is not used by off-lock utxo grid compaction");
         }
 
+        fn remove_segments_below(
+            &mut self,
+            _kind: crate::storage::SegmentKind,
+            _min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            panic!("remove_segments_below is not used by off-lock utxo grid compaction");
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.0.block_sector_reader()
         }
@@ -3353,6 +3369,14 @@ pub(crate) mod sim {
             _max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             panic!("remove_segments_above is not used by off-lock block staging or checkpoint");
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            _kind: crate::storage::SegmentKind,
+            _min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            panic!("remove_segments_below is not used by off-lock block staging or checkpoint");
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -3520,6 +3544,35 @@ pub(crate) mod sim {
                         crate::storage::SegmentKind::Filter,
                         crate::storage::FileId::FilterSegment(segment)
                     ) if segment > max_segment
+                )
+            });
+            Ok(())
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            assert!(matches!(
+                kind,
+                crate::storage::SegmentKind::Block | crate::storage::SegmentKind::Undo
+            ));
+            let mut state = self.lock_state();
+            state.maybe_fail(
+                crate::storage::FileId::Directory,
+                crate::storage::Operation::Remove,
+            )?;
+            state.files.retain(|&file, _| {
+                !matches!(
+                    (kind, file),
+                    (
+                        crate::storage::SegmentKind::Block,
+                        crate::storage::FileId::BlockSegment(segment)
+                    ) | (
+                        crate::storage::SegmentKind::Undo,
+                        crate::storage::FileId::UndoSegment(segment)
+                    ) if segment < min_segment
                 )
             });
             Ok(())
@@ -6328,6 +6381,14 @@ mod tests {
                 max_segment: u32,
             ) -> Result<(), crate::storage::StorageError> {
                 self.inner.remove_segments_above(kind, max_segment)
+            }
+
+            fn remove_segments_below(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_below(kind, min_segment)
             }
 
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
