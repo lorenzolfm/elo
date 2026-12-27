@@ -50,6 +50,11 @@ const ARIA_LABEL_IDS_MAX: usize = 4;
 const NON_TEXT_CONTRAST_MIN: f64 = 3.0;
 const CSS_BLOCKS_MAX: usize = 512;
 const CSS_NESTING_MAX: usize = 8;
+const CSS_PAREN_DEPTH_MAX: usize = 16;
+const CSS_SHORTHAND_TOKENS_MAX: usize = 64;
+const CSS_PREFERRED_TERMS_MAX: usize = 8;
+const CLAMP_RATIO_MAX: f64 = 2.5;
+const CLAMP_RATIO_EPSILON: f64 = 1e-9;
 
 const NUMBER_WORDS: [&str; 13] = [
     "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
@@ -785,7 +790,11 @@ fn check_reflow_and_button_wrapping(css: &str) -> Result<(), String> {
     check_css_base_declarations(
         css,
         &[
-            ("h2", "font-size", "clamp(33px, min(4.7vw, 8.8vh), 92px)"),
+            (
+                "h2",
+                "font-size",
+                "clamp(2.0625rem, 1.375rem + 2.6vw, 5rem)",
+            ),
             ("h2", "overflow-wrap", "break-word"),
             (".command button", "max-width", "100%"),
             (".command button", "text-align", "center"),
@@ -1177,6 +1186,714 @@ fn check_top_nav_links_visible(html: &str, css: &str) -> Result<(), String> {
         ));
     }
     check_css_top_nav_visibility(css)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FontProperty {
+    FontSize,
+    Font,
+}
+
+impl FontProperty {
+    fn parse(name: &str) -> Option<Self> {
+        assert!(!name.is_empty());
+        assert_eq!(name, name.trim());
+        if name.eq_ignore_ascii_case("font-size") {
+            Some(Self::FontSize)
+        } else if name.eq_ignore_ascii_case("font") {
+            Some(Self::Font)
+        } else {
+            None
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::FontSize => "font-size",
+            Self::Font => "font",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PositiveRem(f64);
+
+#[derive(Clone, Copy, Debug)]
+struct PositiveVw(f64);
+
+#[derive(Clone, Copy, Debug)]
+struct RemAnchoredPreferred {
+    rem_offset: PositiveRem,
+    vw_slope: PositiveVw,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FluidClamp {
+    min: PositiveRem,
+    preferred: RemAnchoredPreferred,
+    max: PositiveRem,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FontSize {
+    CssWideKeyword,
+    FixedRem(PositiveRem),
+    FluidClamp(FluidClamp),
+}
+
+fn strip_ascii_unit_suffix<'a>(token: &'a str, unit: &str) -> Option<&'a str> {
+    assert!(!unit.is_empty());
+    assert!(unit.is_ascii());
+    let bytes = token.as_bytes();
+    let unit_len = unit.len();
+    if bytes.len() <= unit_len {
+        return None;
+    }
+    let split_at = bytes.len() - unit_len;
+    if !bytes[split_at..].eq_ignore_ascii_case(unit.as_bytes()) {
+        return None;
+    }
+    assert!(token.is_char_boundary(split_at));
+    Some(&token[..split_at])
+}
+
+fn parse_positive_css_number(raw: &str) -> Option<f64> {
+    if raw.is_empty() || raw != raw.trim() {
+        return None;
+    }
+    let first = *raw.as_bytes().first()?;
+    if !first.is_ascii_digit() && first != b'.' && first != b'+' {
+        return None;
+    }
+    let value = raw.parse::<f64>().ok()?;
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    assert!(value.is_finite());
+    assert!(value > 0.0);
+    Some(value)
+}
+
+impl PositiveRem {
+    fn parse(token: &str) -> Option<Self> {
+        let trimmed = token.trim();
+        let number = strip_ascii_unit_suffix(trimmed, "rem")?;
+        let value = parse_positive_css_number(number)?;
+        assert!(value.is_finite());
+        assert!(value > 0.0);
+        Some(Self(value))
+    }
+
+    fn new(value: f64) -> Self {
+        assert!(value.is_finite());
+        assert!(value > 0.0);
+        Self(value)
+    }
+
+    fn value(self) -> f64 {
+        assert!(self.0.is_finite());
+        assert!(self.0 > 0.0);
+        self.0
+    }
+}
+
+impl PositiveVw {
+    fn parse(token: &str) -> Option<Self> {
+        let trimmed = token.trim();
+        for unit in ["svw", "lvw", "dvw", "vw"] {
+            if let Some(number) = strip_ascii_unit_suffix(trimmed, unit) {
+                let value = parse_positive_css_number(number)?;
+                assert!(value.is_finite());
+                assert!(value > 0.0);
+                return Some(Self(value));
+            }
+        }
+        None
+    }
+
+    fn new(value: f64) -> Self {
+        assert!(value.is_finite());
+        assert!(value > 0.0);
+        Self(value)
+    }
+
+    fn value(self) -> f64 {
+        assert!(self.0.is_finite());
+        assert!(self.0 > 0.0);
+        self.0
+    }
+}
+
+fn is_css_wide_keyword(value: &str) -> bool {
+    assert!(!value.is_empty());
+    assert_eq!(value, value.trim());
+    value.eq_ignore_ascii_case("inherit")
+        || value.eq_ignore_ascii_case("initial")
+        || value.eq_ignore_ascii_case("unset")
+        || value.eq_ignore_ascii_case("revert")
+        || value.eq_ignore_ascii_case("revert-layer")
+}
+
+fn extract_matching_paren(input: &str, open_index: usize) -> Result<(&str, usize), String> {
+    const { assert!(CSS_PAREN_DEPTH_MAX > 0) };
+    assert!(open_index < input.len());
+    assert_eq!(input.as_bytes()[open_index], b'(');
+    let mut depth = 0usize;
+    for (offset, byte) in input[open_index..].bytes().enumerate() {
+        match byte {
+            b'(' => {
+                depth += 1;
+                if depth > CSS_PAREN_DEPTH_MAX {
+                    return Err(format!(
+                        "parenthesis depth exceeds bound {CSS_PAREN_DEPTH_MAX} in '{input}'"
+                    ));
+                }
+            }
+            b')' => {
+                assert!(depth > 0);
+                depth -= 1;
+                if depth == 0 {
+                    let close_index = open_index + offset;
+                    assert!(close_index > open_index);
+                    assert_eq!(input.as_bytes()[close_index], b')');
+                    return Ok((&input[open_index + 1..close_index], close_index));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err(format!("unclosed '(' in '{input}'"))
+}
+
+fn split_top_level_commas(input: &str) -> Result<Vec<&str>, String> {
+    const { assert!(CSS_PAREN_DEPTH_MAX > 0) };
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, byte) in input.bytes().enumerate() {
+        match byte {
+            b'(' => {
+                depth += 1;
+                if depth > CSS_PAREN_DEPTH_MAX {
+                    return Err(format!(
+                        "parenthesis depth exceeds bound {CSS_PAREN_DEPTH_MAX} in '{input}'"
+                    ));
+                }
+            }
+            b')' => {
+                if depth == 0 {
+                    return Err(format!("unbalanced ')' in '{input}'"));
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                parts.push(input[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return Err(format!("unbalanced '(' in '{input}'"));
+    }
+    parts.push(input[start..].trim());
+    assert!(!parts.is_empty());
+    Ok(parts)
+}
+
+fn unwrap_css_function<'a>(value: &'a str, name: &str) -> Result<Option<&'a str>, String> {
+    assert!(!name.is_empty());
+    assert!(name.is_ascii());
+    let trimmed = value.trim();
+    let prefix_len = name.len() + 1;
+    if trimmed.len() < prefix_len
+        || !trimmed.as_bytes()[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+        || trimmed.as_bytes()[name.len()] != b'('
+    {
+        return Ok(None);
+    }
+    let (inner, close_index) = extract_matching_paren(trimmed, name.len())?;
+    if close_index + 1 != trimmed.len() {
+        return Err(format!("trailing tokens after {name}() in '{trimmed}'"));
+    }
+    Ok(Some(inner))
+}
+
+fn split_css_addition_terms(input: &str) -> Result<Vec<&str>, String> {
+    const { assert!(CSS_PREFERRED_TERMS_MAX > 0) };
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("empty preferred expression".to_owned());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut terms = Vec::new();
+    let mut start = 0usize;
+    for index in 0..bytes.len() {
+        if bytes[index] == b'+'
+            && index > 0
+            && index + 1 < bytes.len()
+            && bytes[index - 1].is_ascii_whitespace()
+            && bytes[index + 1].is_ascii_whitespace()
+        {
+            terms.push(trimmed[start..index].trim());
+            if terms.len() >= CSS_PREFERRED_TERMS_MAX {
+                return Err(format!(
+                    "preferred expression exceeds term bound {CSS_PREFERRED_TERMS_MAX}: '{input}'"
+                ));
+            }
+            start = index + 1;
+        }
+    }
+    terms.push(trimmed[start..].trim());
+    assert!(!terms.is_empty());
+    assert!(terms.len() <= CSS_PREFERRED_TERMS_MAX);
+    Ok(terms)
+}
+
+impl RemAnchoredPreferred {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let mut expr = raw.trim();
+        if let Some(inner) = unwrap_css_function(expr, "calc")? {
+            expr = inner.trim();
+        }
+        let terms = split_css_addition_terms(expr)?;
+        let mut rem_total = 0.0f64;
+        let mut vw_total = 0.0f64;
+        for term in terms {
+            if let Some(rem) = PositiveRem::parse(term) {
+                rem_total += rem.value();
+            } else if let Some(vw) = PositiveVw::parse(term) {
+                vw_total += vw.value();
+            } else {
+                return Err(format!(
+                    "clamp() preferred value must be a sum of positive rem and viewport-width terms, got '{raw}'"
+                ));
+            }
+        }
+        if rem_total <= 0.0 || !rem_total.is_finite() {
+            return Err(format!(
+                "clamp() preferred value must include a positive rem offset, got '{raw}'"
+            ));
+        }
+        if vw_total <= 0.0 || !vw_total.is_finite() {
+            return Err(format!(
+                "clamp() preferred value must include a positive viewport-width slope, got '{raw}'"
+            ));
+        }
+        let preferred = Self {
+            rem_offset: PositiveRem::new(rem_total),
+            vw_slope: PositiveVw::new(vw_total),
+        };
+        assert!(preferred.rem_offset.value() > 0.0);
+        assert!(preferred.vw_slope.value() > 0.0);
+        Ok(preferred)
+    }
+}
+
+impl FluidClamp {
+    fn parse(size: &str) -> Result<Self, String> {
+        const { assert!(CLAMP_RATIO_MAX > 1.0) };
+        const { assert!(CLAMP_RATIO_MAX <= 2.5) };
+        const { assert!(CLAMP_RATIO_EPSILON > 0.0) };
+        const { assert!(CLAMP_RATIO_EPSILON < 1e-6) };
+
+        let inner = unwrap_css_function(size, "clamp")?
+            .ok_or_else(|| format!("malformed clamp() expression '{size}'"))?;
+        let parts = split_top_level_commas(inner)?;
+        let [min_raw, preferred_raw, max_raw] = parts.as_slice() else {
+            return Err(format!("clamp() must have 3 arguments, got '{size}'"));
+        };
+        let min = PositiveRem::parse(min_raw).ok_or_else(|| {
+            format!("clamp() minimum must be a positive rem value, got '{min_raw}'")
+        })?;
+        let max = PositiveRem::parse(max_raw).ok_or_else(|| {
+            format!("clamp() maximum must be a positive rem value, got '{max_raw}'")
+        })?;
+        if max.value() < min.value() {
+            return Err(format!(
+                "clamp() maximum {}rem is smaller than minimum {}rem",
+                max.value(),
+                min.value()
+            ));
+        }
+        if max.value() > min.value() * CLAMP_RATIO_MAX + CLAMP_RATIO_EPSILON {
+            return Err(format!(
+                "clamp() ratio {}rem / {}rem exceeds {CLAMP_RATIO_MAX}",
+                max.value(),
+                min.value()
+            ));
+        }
+        let preferred = RemAnchoredPreferred::parse(preferred_raw)?;
+        assert!(min.value() <= max.value());
+        assert!(max.value() <= min.value() * CLAMP_RATIO_MAX + CLAMP_RATIO_EPSILON);
+        Ok(Self {
+            min,
+            preferred,
+            max,
+        })
+    }
+}
+
+fn tokenize_font_shorthand(value: &str) -> Result<Vec<&str>, String> {
+    const { assert!(CSS_SHORTHAND_TOKENS_MAX > 0) };
+    const { assert!(CSS_PAREN_DEPTH_MAX > 0) };
+    assert!(!value.is_empty());
+    assert_eq!(value, value.trim());
+
+    let bytes = value.as_bytes();
+    let mut tokens = Vec::new();
+    let mut token_start: Option<usize> = None;
+    let mut paren_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (index, &byte) in bytes.iter().enumerate() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => {
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+                quote = Some(byte);
+            }
+            b'(' => {
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+                paren_depth += 1;
+                if paren_depth > CSS_PAREN_DEPTH_MAX {
+                    return Err(format!(
+                        "parenthesis depth exceeds bound {CSS_PAREN_DEPTH_MAX} in '{value}'"
+                    ));
+                }
+            }
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(format!("unbalanced ')' in '{value}'"));
+                }
+                paren_depth -= 1;
+            }
+            b'/' if paren_depth == 0 => {
+                if let Some(start) = token_start.take() {
+                    tokens.push(&value[start..index]);
+                }
+                tokens.push(&value[index..index + 1]);
+            }
+            b if b.is_ascii_whitespace() && paren_depth == 0 => {
+                if let Some(start) = token_start.take() {
+                    tokens.push(&value[start..index]);
+                }
+            }
+            _ => {
+                if token_start.is_none() {
+                    token_start = Some(index);
+                }
+            }
+        }
+        if tokens.len() > CSS_SHORTHAND_TOKENS_MAX {
+            return Err(format!(
+                "font shorthand exceeds token bound {CSS_SHORTHAND_TOKENS_MAX}: '{value}'"
+            ));
+        }
+    }
+    if quote.is_some() {
+        return Err(format!("unclosed quote in font shorthand '{value}'"));
+    }
+    if paren_depth != 0 {
+        return Err(format!("unbalanced '(' in font shorthand '{value}'"));
+    }
+    if let Some(start) = token_start {
+        tokens.push(&value[start..]);
+    }
+    if tokens.len() > CSS_SHORTHAND_TOKENS_MAX {
+        return Err(format!(
+            "font shorthand exceeds token bound {CSS_SHORTHAND_TOKENS_MAX}: '{value}'"
+        ));
+    }
+    assert!(!tokens.is_empty());
+    Ok(tokens)
+}
+
+fn is_font_shorthand_prefix_token(token: &str) -> bool {
+    assert!(!token.is_empty());
+    if token.eq_ignore_ascii_case("normal")
+        || token.eq_ignore_ascii_case("italic")
+        || token.eq_ignore_ascii_case("oblique")
+        || token.eq_ignore_ascii_case("small-caps")
+        || token.eq_ignore_ascii_case("bold")
+        || token.eq_ignore_ascii_case("bolder")
+        || token.eq_ignore_ascii_case("lighter")
+        || token.eq_ignore_ascii_case("ultra-condensed")
+        || token.eq_ignore_ascii_case("extra-condensed")
+        || token.eq_ignore_ascii_case("condensed")
+        || token.eq_ignore_ascii_case("semi-condensed")
+        || token.eq_ignore_ascii_case("semi-expanded")
+        || token.eq_ignore_ascii_case("expanded")
+        || token.eq_ignore_ascii_case("extra-expanded")
+        || token.eq_ignore_ascii_case("ultra-expanded")
+    {
+        return true;
+    }
+    parse_positive_css_number(token).is_some_and(|weight| weight <= 1000.0)
+}
+
+fn is_css_angle_token(token: &str) -> bool {
+    assert!(!token.is_empty());
+    let unsigned = token.strip_prefix('-').unwrap_or(token);
+    for unit in ["grad", "turn", "deg", "rad"] {
+        if let Some(number) = strip_ascii_unit_suffix(unsigned, unit)
+            && !number.is_empty()
+            && number == number.trim()
+            && number.parse::<f64>().is_ok_and(f64::is_finite)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_font_shorthand_size(value: &str) -> Result<&str, String> {
+    let tokens = tokenize_font_shorthand(value)?;
+    if let Some(slash_index) = tokens.iter().position(|&token| token == "/") {
+        if slash_index == 0 || slash_index + 2 >= tokens.len() {
+            return Err(format!("malformed font shorthand '{value}'"));
+        }
+        return Ok(tokens[slash_index - 1]);
+    }
+    let mut index = 0usize;
+    let mut after_oblique = false;
+    while index < tokens.len() {
+        let token = tokens[index];
+        if after_oblique && is_css_angle_token(token) {
+            after_oblique = false;
+            index += 1;
+            continue;
+        }
+        if is_font_shorthand_prefix_token(token) {
+            after_oblique = token.eq_ignore_ascii_case("oblique");
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    if index + 1 >= tokens.len() {
+        return Err(format!("could not parse font size in shorthand '{value}'"));
+    }
+    Ok(tokens[index])
+}
+
+impl FontSize {
+    fn parse(property: FontProperty, raw_value: &str) -> Result<Self, String> {
+        assert!(!raw_value.is_empty());
+        assert_eq!(raw_value, raw_value.trim());
+        let cleaned = strip_css_important(raw_value);
+        if cleaned.is_empty() {
+            return Err(format!("empty font size in '{raw_value}'"));
+        }
+        if is_css_wide_keyword(cleaned) {
+            return Ok(Self::CssWideKeyword);
+        }
+        let size = match property {
+            FontProperty::FontSize => cleaned,
+            FontProperty::Font => extract_font_shorthand_size(cleaned)?,
+        };
+        if size.len() >= 6 && size.as_bytes()[..6].eq_ignore_ascii_case(b"clamp(") {
+            let clamp = FluidClamp::parse(size)?;
+            assert!(clamp.preferred.rem_offset.value() > 0.0);
+            assert!(clamp.min.value() <= clamp.max.value());
+            return Ok(Self::FluidClamp(clamp));
+        }
+        if let Some(rem) = PositiveRem::parse(size) {
+            assert!(rem.value() > 0.0);
+            return Ok(Self::FixedRem(rem));
+        }
+        Err(format!(
+            "must use rem or rem-anchored clamp(), got '{raw_value}'"
+        ))
+    }
+}
+
+fn find_next_css_block(slice: &str) -> Result<Option<(&str, &str, &str)>, String> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut open_index = None;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => {
+                open_index = Some(index);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(open_index) = open_index else {
+        return Ok(None);
+    };
+    assert_eq!(bytes[open_index], b'{');
+
+    let mut depth = 0usize;
+    quote = None;
+    escaped = false;
+    for (offset, &byte) in bytes[open_index..].iter().enumerate() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'{' => depth += 1,
+            b'}' => {
+                assert!(depth > 0);
+                depth -= 1;
+                if depth == 0 {
+                    let close_index = open_index + offset;
+                    assert!(close_index > open_index);
+                    assert_eq!(bytes[close_index], b'}');
+                    return Ok(Some((
+                        &slice[..open_index],
+                        &slice[open_index + 1..close_index],
+                        &slice[close_index + 1..],
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("unclosed '{' in site/styles.css".to_owned())
+}
+
+fn check_css_declarations_typography(
+    selector: &str,
+    declarations: &str,
+    font_declarations_checked: &mut usize,
+) -> Result<(), String> {
+    assert!(!selector.is_empty());
+    let checked_before = *font_declarations_checked;
+    for declaration in declarations.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        let Some(property) = FontProperty::parse(name) else {
+            continue;
+        };
+        *font_declarations_checked += 1;
+        let parsed = FontSize::parse(property, value).map_err(|reason| {
+            format!("site/styles.css {selector} {}: {reason}", property.as_str())
+        })?;
+        match parsed {
+            FontSize::CssWideKeyword => {}
+            FontSize::FixedRem(rem) => assert!(rem.value() > 0.0),
+            FontSize::FluidClamp(clamp) => {
+                assert!(clamp.min.value() <= clamp.max.value());
+                assert!(clamp.preferred.rem_offset.value() > 0.0);
+                assert!(clamp.preferred.vw_slope.value() > 0.0);
+            }
+        }
+    }
+    assert!(*font_declarations_checked >= checked_before);
+    Ok(())
+}
+
+struct CssBlock<'a> {
+    context: Option<&'a str>,
+    body: &'a str,
+    depth: usize,
+}
+
+fn check_text_resize_typography(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+    const { assert!(CSS_NESTING_MAX > 0) };
+
+    let mut stack = vec![CssBlock {
+        context: None,
+        body: css,
+        depth: 0,
+    }];
+    let mut blocks_checked = 0usize;
+    let mut font_declarations_checked = 0usize;
+
+    while let Some(block) = stack.pop() {
+        assert!(block.depth <= CSS_NESTING_MAX);
+        let mut remaining = block.body;
+        while let Some((before_open, nested_body, after_close)) = find_next_css_block(remaining)? {
+            blocks_checked += 1;
+            if blocks_checked > CSS_BLOCKS_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+                ));
+            }
+            let (preceding_decls, raw_prelude) = match before_open.rsplit_once(';') {
+                Some((decls, prelude)) => (Some(decls), prelude),
+                None => (None, before_open),
+            };
+            if let (Some(owner), Some(decls)) = (block.context, preceding_decls) {
+                check_css_declarations_typography(owner, decls, &mut font_declarations_checked)?;
+            }
+            let nested_prelude = raw_prelude.trim();
+            let next_depth = if block.context.is_some() {
+                block.depth + 1
+            } else {
+                0
+            };
+            if next_depth > CSS_NESTING_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS nesting bound {CSS_NESTING_MAX}"
+                ));
+            }
+            let context = if nested_prelude.is_empty() {
+                "<anonymous>"
+            } else {
+                nested_prelude
+            };
+            stack.push(CssBlock {
+                context: Some(context),
+                body: nested_body,
+                depth: next_depth,
+            });
+            remaining = after_close;
+        }
+        if let Some(owner) = block.context {
+            check_css_declarations_typography(owner, remaining, &mut font_declarations_checked)?;
+        }
+    }
+
+    if font_declarations_checked == 0 {
+        return Err("site/styles.css has no font-size or font declarations".to_owned());
+    }
+    Ok(())
 }
 
 const STILL_STACKED_MEDIA: &str = "@media (max-width: 1024px), (max-aspect-ratio: 120/100)";
@@ -1752,12 +2469,13 @@ fn site_headings_and_buttons_reflow() {
 
 #[test]
 fn site_reflow_checks_detect_drift() {
-    let css = "h2 { font-size: clamp(33px, min(4.7vw, 8.8vh), 92px); overflow-wrap: break-word; }
+    let css =
+        "h2 { font-size: clamp(2.0625rem, 1.375rem + 2.6vw, 5rem); overflow-wrap: break-word; }
                .command button { max-width: 100%; text-align: center; overflow-wrap: anywhere; }";
     check_reflow_and_button_wrapping(css).unwrap();
 
     for declaration in [
-        "font-size: clamp(33px, min(4.7vw, 8.8vh), 92px);",
+        "font-size: clamp(2.0625rem, 1.375rem + 2.6vw, 5rem);",
         "overflow-wrap: break-word;",
         "max-width: 100%;",
         "text-align: center;",
@@ -1774,7 +2492,7 @@ fn site_reflow_checks_detect_drift() {
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let overridden = format!("{css} .command button {{ overflow-wrap: normal; }}");
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
-    let overridden = mutated(css, "33px", "46px");
+    let overridden = mutated(css, "2.0625rem", "2.875rem");
     assert!(check_reflow_and_button_wrapping(&overridden).is_err());
     let print_only = format!("@media print {{ {css} }}");
     assert!(check_reflow_and_button_wrapping(&print_only).is_err());
@@ -1950,6 +2668,95 @@ fn site_top_nav_visibility_detects_drift() {
         " }".repeat(CSS_NESTING_MAX + 1),
     );
     assert!(check_top_nav_links_visible(&html, &deep_nesting).is_err());
+}
+
+#[test]
+fn site_typography_uses_rem_anchored_fluid_sizing() {
+    let css = manifest_file("site/styles.css");
+    check_text_resize_typography(&css).unwrap();
+}
+
+#[test]
+fn site_typography_resize_checks_detect_drift() {
+    let css = manifest_file("site/styles.css");
+    check_text_resize_typography(&css).unwrap();
+
+    for valid in [
+        "h2 { font-size: clamp(2rem, 2vw + 1rem, 5rem); }",
+        "h2 { font-size: clamp(2rem, calc(1rem + 2svw), 5rem); }",
+        "p { font: 500 1.0625rem Archivo, sans-serif; }",
+        "p { font: oblique 14deg 700 1.0625rem Archivo, sans-serif; }",
+        "p { font: 500 100% 1.0625rem / 1.4 Archivo, sans-serif; }",
+        "code { font: inherit !important; }",
+    ] {
+        let extended = format!("{css}\n{valid}");
+        check_text_resize_typography(&extended).unwrap_or_else(|err| {
+            panic!("rejected valid '{valid}': {err}");
+        });
+    }
+
+    for extra in [
+        "p { font-size: 16px; }",
+        "p { FONT-SIZE: 16px !important; }",
+        "p { font-size: 2 rem; }",
+        "p { font-size: a€x; }",
+        "p { font-size: !important; }",
+        "p { font: 700 17px/1 Archivo, sans-serif; }",
+        "p { font: 700 17px Archivo, sans-serif; }",
+        "p { font: 500 16px / clamp(1rem, 1rem + 1vw, 2rem) sans-serif; }",
+        "p { font: 500 calc(clamp(1rem, 1rem + 1vw, 2rem) + 4px) / 1.4 sans-serif; }",
+        "p { font: 500 16px \"clamp(1rem, 1rem + 1vw, 2rem)\"; }",
+        "p { font: 500 clamp(17px, 0.62vw + 13.2px, 26px) / 1.4 Archivo, sans-serif; }",
+        "p { font: 500 1rem; }",
+        "h2 { font-size: clamp(2rem, 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1.5rem, 5rem); }",
+        "h2 { font-size: clamp(2rem, 0rem + 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 0vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, -1rem + 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, -(1rem) + 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 0 * 1rem + 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem - 1rem + 4vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem - 2vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem+2vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, min(4.7vw, 8.8vh), 5rem); }",
+        "h2 { font-size: clamp(2rem, max(0.01rem, 10vw), 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 3vh, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 3vmin, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 3vmax, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 3svmin, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 3dvb, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 12pt, 5rem); }",
+        "h2 { font-size: clamp(2rem, 16px + 2vw, 5rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 2vw, 5.001rem); }",
+        "h2 { font-size: clamp(3rem, 1rem + 2vw, 2rem); }",
+        "h2 { font-size: clamp(2rem, 1rem + 2vw); }",
+        "h2 { font-size: clamp(2rem, 1rem + 2vw, 5rem) extra; }",
+        "h2 { font-size: 5vw; }",
+        "h2 { font-size: 5vh; }",
+        "main { h2 { font-size: 16px; } }",
+        "h2 { @media (max-width: 759px) { font-size: 28px; } }",
+        "@media (max-width: 759px) { h2 { font-size: 28px; } }",
+        "@media (max-width: 759px) { dt { font-size: clamp(2.75rem, 16vw, 6rem); } }",
+        "@media (max-width: 345px) { .top { font-size: 14px; } }",
+        "@media (max-width: 759px) { @supports (display: grid) { body { font-size: 16px; } } }",
+        "body { font-size: 1rem;",
+    ] {
+        let drifted = format!("{css}\n{extra}");
+        assert!(
+            check_text_resize_typography(&drifted).is_err(),
+            "accepted {extra}"
+        );
+    }
+
+    let deep_nesting = format!(
+        "{css}\n{}{}{}",
+        "@media all { ".repeat(CSS_NESTING_MAX + 1),
+        ".unused { color: red; }",
+        " }".repeat(CSS_NESTING_MAX + 1),
+    );
+    assert!(check_text_resize_typography(&deep_nesting).is_err());
+
+    assert!(check_text_resize_typography("body { color: black; }").is_err());
 }
 
 #[test]
