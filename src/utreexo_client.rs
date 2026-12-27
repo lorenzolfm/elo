@@ -339,11 +339,23 @@ impl UtreexoClientConfig {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkKind {
+    ProofHashes(usize),
+    LeafData(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestKind {
     Full,
     Targets,
-    ProofHashes { chunk_index: usize },
-    LeafData { chunk_index: usize },
+    Chunk(ChunkKind),
+}
+
+#[derive(Clone, Copy)]
+enum PeerEviction {
+    Disconnected { now: std::time::Instant },
+    Malformed { now: std::time::Instant },
+    Rotated,
 }
 
 #[derive(Clone, Debug)]
@@ -708,6 +720,70 @@ struct PartialChunksState {
 }
 
 impl PartialChunksState {
+    fn chunk(&self, kind: ChunkKind) -> &ChunkRange {
+        match kind {
+            ChunkKind::ProofHashes(index) => {
+                assert!(index < self.hash_chunks.len());
+                &self.hash_chunks[index]
+            }
+            ChunkKind::LeafData(index) => {
+                assert!(index < self.leaf_chunks.len());
+                &self.leaf_chunks[index]
+            }
+        }
+    }
+
+    fn chunk_mut(&mut self, kind: ChunkKind) -> &mut ChunkRange {
+        match kind {
+            ChunkKind::ProofHashes(index) => {
+                assert!(index < self.hash_chunks.len());
+                &mut self.hash_chunks[index]
+            }
+            ChunkKind::LeafData(index) => {
+                assert!(index < self.leaf_chunks.len());
+                &mut self.leaf_chunks[index]
+            }
+        }
+    }
+
+    fn next_pending_chunk_request(
+        &self,
+        block_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<(ChunkKind, crate::protocol::GetUtreexoProof)> {
+        let (chunk_kind, chunk) = self
+            .hash_chunks
+            .iter()
+            .enumerate()
+            .find(|(_, chunk)| chunk.status == ChunkStatus::Pending)
+            .map(|(index, chunk)| (ChunkKind::ProofHashes(index), chunk))
+            .or_else(|| {
+                self.leaf_chunks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, chunk)| chunk.status == ChunkStatus::Pending)
+                    .map(|(index, chunk)| (ChunkKind::LeafData(index), chunk))
+            })?;
+        assert_eq!(chunk.status, ChunkStatus::Pending);
+        assert!(chunk.start < chunk.end);
+        let bitmap = crate::protocol::bitmap_from_range(chunk.start, chunk.end);
+        let (hash_bitmap, leaf_bitmap, expect_message) = match chunk_kind {
+            ChunkKind::ProofHashes(_) => (
+                bitmap,
+                Vec::new(),
+                "proof hash chunk bitmap is within bounds",
+            ),
+            ChunkKind::LeafData(_) => (
+                Vec::new(),
+                bitmap,
+                "leaf data chunk bitmap is within bounds",
+            ),
+        };
+        let request =
+            crate::protocol::GetUtreexoProof::partial(block_hash, 0, hash_bitmap, leaf_bitmap)
+                .expect(expect_message);
+        Some((chunk_kind, request))
+    }
+
     fn all_done(&self) -> bool {
         self.hash_chunks
             .iter()
@@ -810,17 +886,8 @@ impl BlockSyncEntry {
                 *in_flight = None;
                 self.failed_peers.insert(peer);
             }
-            (
-                FetchState::PartialChunks(chunks),
-                RequestKind::ProofHashes { chunk_index } | RequestKind::LeafData { chunk_index },
-            ) => {
-                let chunk = match kind {
-                    RequestKind::ProofHashes { .. } => &mut chunks.hash_chunks[chunk_index],
-                    RequestKind::LeafData { .. } => &mut chunks.leaf_chunks[chunk_index],
-                    RequestKind::Full | RequestKind::Targets => {
-                        unreachable!("matched partial chunk request kind")
-                    }
-                };
+            (FetchState::PartialChunks(chunks), RequestKind::Chunk(chunk_kind)) => {
+                let chunk = chunks.chunk_mut(chunk_kind);
                 assert_eq!(chunk.status, ChunkStatus::InFlight(peer));
                 chunk.status = ChunkStatus::Pending;
                 self.failed_peers.insert(peer);
@@ -829,10 +896,7 @@ impl BlockSyncEntry {
                     self.abandon_partial_chunks(false);
                 }
             }
-            (
-                FetchState::AbandoningChunks { .. },
-                RequestKind::ProofHashes { .. } | RequestKind::LeafData { .. },
-            ) => {
+            (FetchState::AbandoningChunks { .. }, RequestKind::Chunk(_)) => {
                 self.drain_abandoned_peer(peer);
             }
             _ => unreachable!("in-flight request kind matches entry fetch state"),
@@ -921,25 +985,13 @@ impl UtreexoClient {
                     (FetchState::NeedTargets { in_flight }, RequestKind::Targets) => {
                         assert_eq!(*in_flight, Some(peer_key));
                     }
-                    (
-                        FetchState::PartialChunks(chunks),
-                        RequestKind::ProofHashes { chunk_index },
-                    ) => {
+                    (FetchState::PartialChunks(chunks), RequestKind::Chunk(chunk_kind)) => {
                         assert_eq!(
-                            chunks.hash_chunks[chunk_index].status,
+                            chunks.chunk(chunk_kind).status,
                             ChunkStatus::InFlight(peer_key)
                         );
                     }
-                    (FetchState::PartialChunks(chunks), RequestKind::LeafData { chunk_index }) => {
-                        assert_eq!(
-                            chunks.leaf_chunks[chunk_index].status,
-                            ChunkStatus::InFlight(peer_key)
-                        );
-                    }
-                    (
-                        FetchState::AbandoningChunks { remaining },
-                        RequestKind::ProofHashes { .. } | RequestKind::LeafData { .. },
-                    ) => {
+                    (FetchState::AbandoningChunks { remaining }, RequestKind::Chunk(_)) => {
                         assert!(remaining.contains(&peer_key));
                     }
                     _ => panic!("in-flight request does not match queue entry state"),
@@ -1160,16 +1212,10 @@ impl UtreexoClient {
                         assert!(in_flight.is_none());
                         *in_flight = Some(peer_key);
                     }
-                    (
-                        FetchState::PartialChunks(chunks),
-                        RequestKind::ProofHashes { chunk_index },
-                    ) => {
-                        assert_eq!(chunks.hash_chunks[chunk_index].status, ChunkStatus::Pending);
-                        chunks.hash_chunks[chunk_index].status = ChunkStatus::InFlight(peer_key);
-                    }
-                    (FetchState::PartialChunks(chunks), RequestKind::LeafData { chunk_index }) => {
-                        assert_eq!(chunks.leaf_chunks[chunk_index].status, ChunkStatus::Pending);
-                        chunks.leaf_chunks[chunk_index].status = ChunkStatus::InFlight(peer_key);
+                    (FetchState::PartialChunks(chunks), RequestKind::Chunk(chunk_kind)) => {
+                        let chunk = chunks.chunk_mut(chunk_kind);
+                        assert_eq!(chunk.status, ChunkStatus::Pending);
+                        chunk.status = ChunkStatus::InFlight(peer_key);
                     }
                     _ => unreachable!("planned request matches fetch state"),
                 }
@@ -1253,49 +1299,13 @@ impl UtreexoClient {
                     only_peer,
                     prefer_verified,
                 )?;
-                if let Some((chunk_index, chunk)) = chunks
-                    .hash_chunks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, chunk)| chunk.status == ChunkStatus::Pending)
-                {
-                    let bitmap = crate::protocol::bitmap_from_range(chunk.start, chunk.end);
-                    let request = crate::protocol::GetUtreexoProof::partial(
-                        block_hash,
-                        0,
-                        bitmap,
-                        Vec::new(),
-                    )
-                    .expect("proof hash chunk bitmap is within bounds");
-                    return Some((
-                        peer_key,
-                        RequestKind::ProofHashes { chunk_index },
-                        request,
-                        block_hash,
-                    ));
-                }
-                if let Some((chunk_index, chunk)) = chunks
-                    .leaf_chunks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, chunk)| chunk.status == ChunkStatus::Pending)
-                {
-                    let bitmap = crate::protocol::bitmap_from_range(chunk.start, chunk.end);
-                    let request = crate::protocol::GetUtreexoProof::partial(
-                        block_hash,
-                        0,
-                        Vec::new(),
-                        bitmap,
-                    )
-                    .expect("leaf data chunk bitmap is within bounds");
-                    return Some((
-                        peer_key,
-                        RequestKind::LeafData { chunk_index },
-                        request,
-                        block_hash,
-                    ));
-                }
-                None
+                let (chunk_kind, request) = chunks.next_pending_chunk_request(block_hash)?;
+                Some((
+                    peer_key,
+                    RequestKind::Chunk(chunk_kind),
+                    request,
+                    block_hash,
+                ))
             }
             FetchState::Full { in_flight: Some(_) }
             | FetchState::NeedTargets { in_flight: Some(_) }
@@ -1318,6 +1328,109 @@ impl UtreexoClient {
         }
     }
 
+    fn finish_step(&self, mut step: ClientStep) -> ClientStep {
+        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
+        step.next_deadline = self.next_deadline();
+        self.assert_invariants();
+        step
+    }
+
+    fn record_peer_failure(
+        &mut self,
+        peer_key: PeerKey,
+        in_flight: &InFlightRequest,
+        reason: ProofFailureReason,
+        now: std::time::Instant,
+        step: &mut ClientStep,
+        rotated: &mut std::collections::BTreeSet<PeerKey>,
+    ) {
+        let connected = self
+            .peers
+            .connected
+            .get(&peer_key)
+            .expect("failed request peer is connected");
+        assert!(!connected.in_flight.contains_key(&in_flight.block_hash));
+        assert!(self.peers.history.contains_key(&peer_key));
+        if self
+            .peers
+            .record_penalty(peer_key, reason, in_flight.kind == RequestKind::Full, now)
+        {
+            rotated.insert(peer_key);
+        }
+        step.failures.push(ProofFailureEvent {
+            peer: peer_key.addr(),
+            height: in_flight.height,
+            block_hash: in_flight.block_hash,
+            reason,
+        });
+    }
+
+    fn evict_peer(&mut self, peer_key: PeerKey, eviction: PeerEviction, step: &mut ClientStep) {
+        let Some(removed) = self.peers.connected.remove(&peer_key) else {
+            return;
+        };
+        let (reason, abandon_on_targets_peer, skip_abandoning_events, notify_disconnect) =
+            match eviction {
+                PeerEviction::Disconnected { .. } => {
+                    (ProofFailureReason::Disconnected, false, true, false)
+                }
+                PeerEviction::Malformed { .. } => {
+                    (ProofFailureReason::MalformedReply, true, false, true)
+                }
+                PeerEviction::Rotated => (
+                    ProofFailureReason::Disconnected,
+                    self.peers.is_refuted(peer_key),
+                    true,
+                    true,
+                ),
+            };
+        let mut had_active_in_flight = false;
+        for (block_hash, in_flight) in removed.in_flight {
+            assert_eq!(in_flight.block_hash, block_hash);
+            let entry = self
+                .queue
+                .get_mut(&in_flight.height)
+                .expect("in-flight request height is queued");
+            assert_eq!(entry.block.block_hash, block_hash);
+            if skip_abandoning_events && matches!(entry.state, FetchState::AbandoningChunks { .. })
+            {
+                entry.drain_abandoned_peer(peer_key);
+                continue;
+            }
+            entry.record_request_failure(peer_key, in_flight.kind, false, abandon_on_targets_peer);
+            had_active_in_flight = true;
+            step.failures.push(ProofFailureEvent {
+                peer: peer_key.addr(),
+                height: in_flight.height,
+                block_hash: in_flight.block_hash,
+                reason,
+            });
+        }
+        match eviction {
+            PeerEviction::Disconnected { now } => {
+                if had_active_in_flight {
+                    assert!(self.peers.history.contains_key(&peer_key));
+                    let _ = self.peers.record_penalty(peer_key, reason, false, now);
+                }
+            }
+            PeerEviction::Malformed { now } => {
+                let rotated = self.peers.record_penalty(peer_key, reason, false, now);
+                assert!(rotated);
+                assert!(self.peers.is_refuted(peer_key));
+            }
+            PeerEviction::Rotated => {
+                assert!(matches!(
+                    self.peers.history.get(&peer_key),
+                    Some(PeerHistoryState::Cooldown { .. })
+                ));
+            }
+        }
+        self.abandon_orphaned_partial_chunks(peer_key);
+        if notify_disconnect {
+            step.disconnect_peers.push(peer_key.addr());
+        }
+    }
+
     pub(crate) fn remove_peer(
         &mut self,
         peer: std::net::SocketAddr,
@@ -1325,40 +1438,12 @@ impl UtreexoClient {
     ) -> ClientStep {
         self.assert_invariants();
         let mut step = ClientStep::default();
-        let key = PeerKey::new(peer);
-        let Some(removed) = self.peers.connected.remove(&key) else {
-            step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-            step.next_deadline = self.next_deadline();
-            return step;
-        };
-        let mut had_active_in_flight = false;
-        for (_, in_flight) in removed.in_flight {
-            let Some(entry) = self.queue.get_mut(&in_flight.height) else {
-                continue;
-            };
-            if matches!(entry.state, FetchState::AbandoningChunks { .. }) {
-                entry.drain_abandoned_peer(key);
-                continue;
-            }
-            had_active_in_flight = true;
-            entry.record_request_failure(key, in_flight.kind, false, false);
-            step.failures.push(ProofFailureEvent {
-                peer: key.addr(),
-                height: in_flight.height,
-                block_hash: in_flight.block_hash,
-                reason: ProofFailureReason::Disconnected,
-            });
-        }
-        if had_active_in_flight {
-            let _ = self
-                .peers
-                .record_penalty(key, ProofFailureReason::Disconnected, false, now);
-        }
-        self.abandon_orphaned_partial_chunks(key);
-        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-        step.next_deadline = self.next_deadline();
-        self.assert_invariants();
-        step
+        self.evict_peer(
+            PeerKey::new(peer),
+            PeerEviction::Disconnected { now },
+            &mut step,
+        );
+        self.finish_step(step)
     }
 
     pub(crate) fn on_timeout(&mut self, now: std::time::Instant) -> ClientStep {
@@ -1383,24 +1468,17 @@ impl UtreexoClient {
             if let Some(entry) = self.queue.get_mut(&in_flight.height) {
                 entry.record_request_failure(peer_key, in_flight.kind, false, false);
             }
-            let should_rotate =
-                self.peers
-                    .record_penalty(peer_key, ProofFailureReason::Timeout, false, now);
-            if should_rotate {
-                rotated.insert(peer_key);
-            }
-            step.failures.push(ProofFailureEvent {
-                peer: peer_key.addr(),
-                height: in_flight.height,
-                block_hash: in_flight.block_hash,
-                reason: ProofFailureReason::Timeout,
-            });
+            self.record_peer_failure(
+                peer_key,
+                &in_flight,
+                ProofFailureReason::Timeout,
+                now,
+                &mut step,
+                &mut rotated,
+            );
         }
         self.evict_rotated_peers(&rotated, &mut step);
-        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-        step.next_deadline = self.next_deadline();
-        self.assert_invariants();
-        step
+        self.finish_step(step)
     }
 
     pub(crate) fn on_notfound(
@@ -1431,24 +1509,17 @@ impl UtreexoClient {
                 }
                 entry.record_request_failure(peer_key, in_flight.kind, is_full, false);
             }
-            let should_rotate =
-                self.peers
-                    .record_penalty(peer_key, ProofFailureReason::NotFound, is_full, now);
-            if should_rotate {
-                rotated.insert(peer_key);
-            }
-            step.failures.push(ProofFailureEvent {
-                peer: peer_key.addr(),
-                height: in_flight.height,
-                block_hash: in_flight.block_hash,
-                reason: ProofFailureReason::NotFound,
-            });
+            self.record_peer_failure(
+                peer_key,
+                &in_flight,
+                ProofFailureReason::NotFound,
+                now,
+                &mut step,
+                &mut rotated,
+            );
         }
         self.evict_rotated_peers(&rotated, &mut step);
-        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-        step.next_deadline = self.next_deadline();
-        self.assert_invariants();
-        step
+        self.finish_step(step)
     }
 
     pub(crate) fn on_malformed_reply(
@@ -1458,32 +1529,12 @@ impl UtreexoClient {
     ) -> ClientStep {
         self.assert_invariants();
         let mut step = ClientStep::default();
-        let peer_key = PeerKey::new(peer);
-        let Some(removed) = self.peers.connected.remove(&peer_key) else {
-            step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-            step.next_deadline = self.next_deadline();
-            return step;
-        };
-        for (_, in_flight) in removed.in_flight {
-            if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                entry.record_request_failure(peer_key, in_flight.kind, false, true);
-            }
-            step.failures.push(ProofFailureEvent {
-                peer: peer_key.addr(),
-                height: in_flight.height,
-                block_hash: in_flight.block_hash,
-                reason: ProofFailureReason::MalformedReply,
-            });
-        }
-        let _ = self
-            .peers
-            .record_penalty(peer_key, ProofFailureReason::MalformedReply, false, now);
-        self.abandon_orphaned_partial_chunks(peer_key);
-        step.disconnect_peers.push(peer_key.addr());
-        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-        step.next_deadline = self.next_deadline();
-        self.assert_invariants();
-        step
+        self.evict_peer(
+            PeerKey::new(peer),
+            PeerEviction::Malformed { now },
+            &mut step,
+        );
+        self.finish_step(step)
     }
 
     pub(crate) fn on_uproof(
@@ -1502,26 +1553,20 @@ impl UtreexoClient {
             .get_mut(&peer_key)
             .and_then(|connected| connected.in_flight.remove(&block_hash))
         else {
-            step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-            step.next_deadline = self.next_deadline();
-            return step;
+            return self.finish_step(step);
         };
 
         let height = in_flight.height;
         let part_limit = self.effective_part_payload_limit();
-        let Some(entry) = self.queue.get_mut(&height) else {
-            step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-            step.next_deadline = self.next_deadline();
-            return step;
-        };
+        let entry = self
+            .queue
+            .get_mut(&height)
+            .expect("in-flight request height is queued");
         assert_eq!(entry.block.block_hash, block_hash);
 
         if matches!(entry.state, FetchState::AbandoningChunks { .. }) {
             entry.drain_abandoned_peer(peer_key);
-            step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-            step.next_deadline = self.next_deadline();
-            self.assert_invariants();
-            return step;
+            return self.finish_step(step);
         }
 
         let outcome = match in_flight.kind {
@@ -1542,20 +1587,9 @@ impl UtreexoClient {
                     },
                 }
             }
-            RequestKind::ProofHashes { chunk_index } => handle_chunk_uproof(
-                entry,
-                peer_key,
-                &in_flight.request,
-                &reply,
-                ChunkKind::ProofHashes(chunk_index),
-            ),
-            RequestKind::LeafData { chunk_index } => handle_chunk_uproof(
-                entry,
-                peer_key,
-                &in_flight.request,
-                &reply,
-                ChunkKind::LeafData(chunk_index),
-            ),
+            RequestKind::Chunk(chunk_kind) => {
+                handle_chunk_uproof(entry, peer_key, &in_flight.request, &reply, chunk_kind)
+            }
         };
 
         let mut rotated = std::collections::BTreeSet::new();
@@ -1571,38 +1605,16 @@ impl UtreexoClient {
                 abandon_assembly,
             } => {
                 entry.record_request_failure(peer_key, in_flight.kind, false, abandon_assembly);
-                let should_rotate = self.peers.record_penalty(peer_key, reason, false, now);
-                if should_rotate {
-                    rotated.insert(peer_key);
-                }
-                step.failures.push(ProofFailureEvent {
-                    peer: peer_key.addr(),
-                    height,
-                    block_hash,
+                self.record_peer_failure(
+                    peer_key,
+                    &in_flight,
                     reason,
-                });
+                    now,
+                    &mut step,
+                    &mut rotated,
+                );
             }
             ChunkOutcome::AmbiguousMismatch { reason } => {
-                if let FetchState::PartialChunks(chunks) = &mut entry.state {
-                    match in_flight.kind {
-                        RequestKind::ProofHashes { chunk_index } => {
-                            let chunk = &mut chunks.hash_chunks[chunk_index];
-                            assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
-                            chunk.status = ChunkStatus::Pending;
-                        }
-                        RequestKind::LeafData { chunk_index } => {
-                            let chunk = &mut chunks.leaf_chunks[chunk_index];
-                            assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
-                            chunk.status = ChunkStatus::Pending;
-                        }
-                        RequestKind::Full | RequestKind::Targets => {
-                            unreachable!("ambiguous mismatch only occurs on chunk replies");
-                        }
-                    }
-                    entry.abandon_partial_chunks(true);
-                } else {
-                    unreachable!("ambiguous mismatch only occurs in PartialChunks state");
-                }
                 step.failures.push(ProofFailureEvent {
                     peer: peer_key.addr(),
                     height,
@@ -1613,10 +1625,7 @@ impl UtreexoClient {
         }
 
         self.evict_rotated_peers(&rotated, &mut step);
-        step.blocks_waiting_on_proof = self.blocks_waiting_on_proof();
-        step.next_deadline = self.next_deadline();
-        self.assert_invariants();
-        step
+        self.finish_step(step)
     }
 
     fn drain_ready_blocks(
@@ -1707,35 +1716,9 @@ impl UtreexoClient {
         step: &mut ClientStep,
     ) {
         for &peer_key in rotated {
-            let Some(removed) = self.peers.connected.remove(&peer_key) else {
-                continue;
-            };
-            let refuted = self.peers.is_refuted(peer_key);
-            for (_, in_flight) in removed.in_flight {
-                if let Some(entry) = self.queue.get_mut(&in_flight.height) {
-                    if matches!(entry.state, FetchState::AbandoningChunks { .. }) {
-                        entry.drain_abandoned_peer(peer_key);
-                        continue;
-                    }
-                    entry.record_request_failure(peer_key, in_flight.kind, false, refuted);
-                }
-                step.failures.push(ProofFailureEvent {
-                    peer: peer_key.addr(),
-                    height: in_flight.height,
-                    block_hash: in_flight.block_hash,
-                    reason: ProofFailureReason::Disconnected,
-                });
-            }
-            self.abandon_orphaned_partial_chunks(peer_key);
-            step.disconnect_peers.push(peer_key.addr());
+            self.evict_peer(peer_key, PeerEviction::Rotated, step);
         }
     }
-}
-
-#[derive(Clone, Copy)]
-enum ChunkKind {
-    ProofHashes(usize),
-    LeafData(usize),
 }
 
 enum ChunkOutcome {
@@ -1867,6 +1850,10 @@ fn handle_chunk_uproof(
                 | crate::utreexo_bridge::AssemblyError::ConflictingLeafData { .. }
         );
         if is_ambiguous && !is_targets_peer {
+            let chunk = chunks.chunk_mut(kind);
+            assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
+            chunk.status = ChunkStatus::Pending;
+            entry.abandon_partial_chunks(true);
             return ChunkOutcome::AmbiguousMismatch { reason };
         }
         return ChunkOutcome::PeerFailure {
@@ -1874,18 +1861,9 @@ fn handle_chunk_uproof(
             abandon_assembly: is_targets_peer,
         };
     }
-    match kind {
-        ChunkKind::ProofHashes(index) => {
-            let chunk = &mut chunks.hash_chunks[index];
-            assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
-            chunk.status = ChunkStatus::Done;
-        }
-        ChunkKind::LeafData(index) => {
-            let chunk = &mut chunks.leaf_chunks[index];
-            assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
-            chunk.status = ChunkStatus::Done;
-        }
-    }
+    let chunk = chunks.chunk_mut(kind);
+    assert_eq!(chunk.status, ChunkStatus::InFlight(peer_key));
+    chunk.status = ChunkStatus::Done;
     chunks.contributors.insert(peer_key);
 
     if chunks.all_done() {
