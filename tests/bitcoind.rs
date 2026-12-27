@@ -8134,7 +8134,7 @@ fn zmq_sequence_matches_bitcoind_byte_for_byte_on_regtest() {
     assert_eq!(bytes_to_hex(&elo_body[..32]), block_103_hash);
 
     bitcoind.cli(&["invalidateblock", &block_103_hash]);
-    let reorg_blocks = bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
+    let reorg_blocks = bitcoind.cli(&["generatetodescriptor", "2", "raw(52)"]);
     let reorg_hashes: Vec<String> = reorg_blocks
         .split('"')
         .filter(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
