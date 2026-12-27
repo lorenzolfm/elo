@@ -430,121 +430,433 @@ impl From<&AddrEntry> for SnapshotEntry {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct NewPlacement {
-    bucket: u16,
-    pos: u8,
-}
-
-impl NewPlacement {
-    const ZERO: Self = Self { bucket: 0, pos: 0 };
-}
-
-#[derive(Clone, Copy, Debug)]
-struct NewPlacements {
-    slots: [NewPlacement; NEW_BUCKETS_PER_ADDRESS],
-    len: u8,
-}
-
-impl NewPlacements {
-    const EMPTY: Self = Self {
-        slots: [NewPlacement::ZERO; NEW_BUCKETS_PER_ADDRESS],
-        len: 0,
-    };
-
-    fn single(bucket: usize, pos: usize) -> Self {
-        let mut placements = Self::EMPTY;
-        placements.insert(bucket, pos);
-        placements
+mod record {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct NewPlacement {
+        bucket: u16,
+        pos: u8,
     }
 
-    fn len(&self) -> usize {
-        let len = usize::from(self.len);
-        assert!(len <= NEW_BUCKETS_PER_ADDRESS);
-        len
-    }
+    impl NewPlacement {
+        const ZERO: Self = Self { bucket: 0, pos: 0 };
 
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn as_slice(&self) -> &[NewPlacement] {
-        &self.slots[..self.len()]
-    }
-
-    fn buckets(&self) -> [u16; NEW_BUCKETS_PER_ADDRESS] {
-        let mut out = [0_u16; NEW_BUCKETS_PER_ADDRESS];
-        for (dst, placement) in out.iter_mut().zip(self.as_slice()) {
-            *dst = placement.bucket;
+        pub(super) fn new(bucket: usize, pos: usize) -> Self {
+            assert!(bucket < super::NEW_BUCKET_COUNT);
+            assert!(pos < super::BUCKET_SIZE);
+            Self {
+                bucket: u16::try_from(bucket).expect("NEW_BUCKET_COUNT fits in u16"),
+                pos: u8::try_from(pos).expect("BUCKET_SIZE fits in u8"),
+            }
         }
-        out
-    }
 
-    fn insert(&mut self, bucket: usize, pos: usize) {
-        assert!(bucket < NEW_BUCKET_COUNT);
-        assert!(pos < BUCKET_SIZE);
-        let bucket_u16 = u16::try_from(bucket).expect("NEW_BUCKET_COUNT fits in u16");
-        let pos_u8 = u8::try_from(pos).expect("BUCKET_SIZE fits in u8");
-        let len = self.len();
-        assert!(len < NEW_BUCKETS_PER_ADDRESS);
-        let Err(idx) = self.slots[..len].binary_search_by_key(&bucket_u16, |p| p.bucket) else {
-            panic!("duplicate new placement for bucket {bucket}");
-        };
-        self.slots.copy_within(idx..len, idx + 1);
-        self.slots[idx] = NewPlacement {
-            bucket: bucket_u16,
-            pos: pos_u8,
-        };
-        self.len += 1;
-        assert!(self.as_slice().is_sorted_by(|a, b| a.bucket < b.bucket));
-    }
+        pub(super) fn bucket(self) -> usize {
+            let bucket = usize::from(self.bucket);
+            assert!(bucket < super::NEW_BUCKET_COUNT);
+            bucket
+        }
 
-    fn remove(&mut self, bucket: usize, pos: usize) {
-        assert!(bucket < NEW_BUCKET_COUNT);
-        assert!(pos < BUCKET_SIZE);
-        let bucket_u16 = u16::try_from(bucket).expect("NEW_BUCKET_COUNT fits in u16");
-        let pos_u8 = u8::try_from(pos).expect("BUCKET_SIZE fits in u8");
-        let len = self.len();
-        let Ok(idx) = self.slots[..len].binary_search_by_key(&bucket_u16, |p| p.bucket) else {
-            panic!("missing new placement for bucket {bucket}");
-        };
-        assert_eq!(self.slots[idx].pos, pos_u8);
-        self.slots.copy_within(idx + 1..len, idx);
-        self.len -= 1;
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct EntryRecord {
-    entry: AddrEntry,
-    new_placements: NewPlacements,
-}
-
-impl EntryRecord {
-    fn tried(entry: AddrEntry) -> Self {
-        assert_eq!(entry.table, Table::Tried);
-        Self {
-            entry,
-            new_placements: NewPlacements::EMPTY,
+        pub(super) fn pos(self) -> usize {
+            let pos = usize::from(self.pos);
+            assert!(pos < super::BUCKET_SIZE);
+            pos
         }
     }
 
-    fn new(entry: AddrEntry, new_placements: NewPlacements) -> Self {
-        let Table::New { refs } = entry.table else {
-            panic!("new record must be in Table::New");
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct NewBuckets {
+        refs: super::BucketRefCount,
+        buckets: [u16; super::NEW_BUCKETS_PER_ADDRESS],
+    }
+
+    impl NewBuckets {
+        pub(super) fn refs(&self) -> super::BucketRefCount {
+            self.refs
+        }
+
+        pub(super) fn as_slice(&self) -> &[u16] {
+            let ref_count = self.refs.as_usize();
+            let active = &self.buckets[..ref_count];
+            assert!(active.is_sorted_by(|a, b| a < b));
+            assert!(
+                active
+                    .iter()
+                    .all(|&bucket| usize::from(bucket) < super::NEW_BUCKET_COUNT)
+            );
+            assert!(self.buckets[ref_count..].iter().all(|&bucket| bucket == 0));
+            active
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct NewPlacements {
+        slots: [NewPlacement; super::NEW_BUCKETS_PER_ADDRESS],
+        len: u8,
+    }
+
+    impl NewPlacements {
+        pub(super) const EMPTY: Self = Self {
+            slots: [NewPlacement::ZERO; super::NEW_BUCKETS_PER_ADDRESS],
+            len: 0,
         };
-        assert_eq!(new_placements.len(), usize::from(refs.get()));
-        Self {
-            entry,
-            new_placements,
+
+        pub(super) fn single(placement: NewPlacement) -> Self {
+            let mut placements = Self::EMPTY;
+            placements.insert(placement);
+            assert_eq!(placements.len(), 1);
+            placements
+        }
+
+        pub(super) fn len(&self) -> usize {
+            let len = usize::from(self.len);
+            assert!(len <= super::NEW_BUCKETS_PER_ADDRESS);
+            len
+        }
+
+        pub(super) fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        pub(super) fn as_slice(&self) -> &[NewPlacement] {
+            &self.slots[..self.len()]
+        }
+
+        pub(super) fn buckets(&self) -> NewBuckets {
+            let active = self.as_slice();
+            let refs = std::num::NonZeroU8::new(self.len)
+                .expect("cannot build snapshot buckets from empty new placements");
+            assert!(active.is_sorted_by(|a, b| a.bucket < b.bucket));
+            let mut buckets = [0_u16; super::NEW_BUCKETS_PER_ADDRESS];
+            for (slot, placement) in buckets.iter_mut().zip(active) {
+                assert!(usize::from(placement.bucket) < super::NEW_BUCKET_COUNT);
+                *slot = placement.bucket;
+            }
+            let result = NewBuckets {
+                refs: super::BucketRefCount::new(refs),
+                buckets,
+            };
+            assert_eq!(result.as_slice().len(), active.len());
+            result
+        }
+
+        pub(super) fn insert(&mut self, placement: NewPlacement) {
+            assert!(usize::from(placement.bucket) < super::NEW_BUCKET_COUNT);
+            assert!(usize::from(placement.pos) < super::BUCKET_SIZE);
+            let len = self.len();
+            assert!(len < super::NEW_BUCKETS_PER_ADDRESS);
+            let Err(insert_index) =
+                self.slots[..len].binary_search_by_key(&placement.bucket, |p| p.bucket)
+            else {
+                panic!("duplicate new placement for bucket {}", placement.bucket);
+            };
+            self.slots.copy_within(insert_index..len, insert_index + 1);
+            self.slots[insert_index] = placement;
+            self.len += 1;
+            assert!(self.as_slice().is_sorted_by(|a, b| a.bucket < b.bucket));
+            assert!(
+                self.slots[self.len()..]
+                    .iter()
+                    .all(|&slot| slot == NewPlacement::ZERO)
+            );
+        }
+
+        pub(super) fn remove(&mut self, placement: NewPlacement) {
+            assert!(usize::from(placement.bucket) < super::NEW_BUCKET_COUNT);
+            assert!(usize::from(placement.pos) < super::BUCKET_SIZE);
+            let len = self.len();
+            assert!(len > 0);
+            let Ok(remove_index) =
+                self.slots[..len].binary_search_by_key(&placement.bucket, |p| p.bucket)
+            else {
+                panic!("missing new placement for bucket {}", placement.bucket);
+            };
+            assert_eq!(self.slots[remove_index].pos, placement.pos);
+            self.slots.copy_within(remove_index + 1..len, remove_index);
+            self.slots[len - 1] = NewPlacement::ZERO;
+            self.len -= 1;
+            assert!(self.as_slice().is_sorted_by(|a, b| a.bucket < b.bucket));
+            assert!(
+                self.slots[self.len()..]
+                    .iter()
+                    .all(|&slot| slot == NewPlacement::ZERO)
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum NewRemoval {
+        Remaining,
+        Last,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum EntryPlacements<'a> {
+        Tried,
+        New(&'a [NewPlacement]),
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct EntryRecord {
+        entry: super::AddrEntry,
+        new_placements: NewPlacements,
+    }
+
+    impl EntryRecord {
+        pub(super) fn tried(entry: super::AddrEntry) -> Self {
+            assert_eq!(entry.table, super::Table::Tried);
+            Self {
+                entry,
+                new_placements: NewPlacements::EMPTY,
+            }
+        }
+
+        pub(super) fn new(entry: super::AddrEntry, new_placements: NewPlacements) -> Self {
+            let super::Table::New { refs } = entry.table else {
+                panic!("new record must be in Table::New");
+            };
+            let refs = super::BucketRefCount::new(refs);
+            assert_eq!(new_placements.len(), refs.as_usize());
+            assert!(
+                new_placements
+                    .as_slice()
+                    .is_sorted_by(|a, b| a.bucket < b.bucket)
+            );
+            Self {
+                entry,
+                new_placements,
+            }
+        }
+
+        pub(super) fn entry(&self) -> &super::AddrEntry {
+            &self.entry
+        }
+
+        pub(super) fn placements(&self) -> EntryPlacements<'_> {
+            match self.entry.table {
+                super::Table::Tried => {
+                    assert!(self.new_placements.is_empty());
+                    EntryPlacements::Tried
+                }
+                super::Table::New { refs } => {
+                    let refs = super::BucketRefCount::new(refs);
+                    let placements = self.new_placements.as_slice();
+                    assert_eq!(placements.len(), refs.as_usize());
+                    EntryPlacements::New(placements)
+                }
+            }
+        }
+
+        pub(super) fn new_buckets(&self) -> NewBuckets {
+            let super::Table::New { refs } = self.entry.table else {
+                panic!("tried record has no new buckets");
+            };
+            let refs = super::BucketRefCount::new(refs);
+            assert_eq!(self.new_placements.len(), refs.as_usize());
+            self.new_placements.buckets()
+        }
+
+        pub(super) fn set_last_seen(&mut self, last_seen: u64) {
+            self.entry.last_seen = last_seen;
+        }
+
+        pub(super) fn set_services(&mut self, services: u64) {
+            assert!(super::is_acceptable_services(services));
+            self.entry.services = services;
+        }
+
+        pub(super) fn record_good(&mut self, now: u64) -> super::Table {
+            self.entry.last_success = Some(now);
+            self.entry.last_try = Some(now);
+            self.entry.attempts = 0;
+            self.entry.table
+        }
+
+        pub(super) fn record_attempt(
+            &mut self,
+            count_failure: bool,
+            last_good: Option<u64>,
+            now: u64,
+        ) {
+            self.entry.last_try = Some(now);
+            let failure_uncounted =
+                self.entry
+                    .last_count_attempt
+                    .is_none_or(|last_count_attempt| {
+                        last_good.is_some_and(|last_good| last_count_attempt < last_good)
+                    });
+            if count_failure && failure_uncounted {
+                self.entry.last_count_attempt = Some(now);
+                self.entry.attempts = self.entry.attempts.saturating_add(1);
+            }
+        }
+
+        pub(super) fn add_new_placement(&mut self, placement: NewPlacement) {
+            let super::Table::New { refs } = self.entry.table else {
+                panic!("cannot add new placement to tried record");
+            };
+            assert_eq!(self.new_placements.len(), usize::from(refs.get()));
+            assert!(usize::from(refs.get()) < super::NEW_BUCKETS_PER_ADDRESS);
+            self.new_placements.insert(placement);
+            let next_refs = refs
+                .checked_add(1)
+                .expect("NEW_BUCKETS_PER_ADDRESS fits in NonZeroU8");
+            assert_eq!(self.new_placements.len(), usize::from(next_refs.get()));
+            self.entry.table = super::Table::New { refs: next_refs };
+        }
+
+        pub(super) fn remove_new_placement(&mut self, placement: NewPlacement) -> NewRemoval {
+            let super::Table::New { refs } = self.entry.table else {
+                panic!("new slot holds a tried entry");
+            };
+            assert_eq!(self.new_placements.len(), usize::from(refs.get()));
+            match std::num::NonZeroU8::new(refs.get() - 1) {
+                Some(next_refs) => {
+                    self.new_placements.remove(placement);
+                    assert_eq!(self.new_placements.len(), usize::from(next_refs.get()));
+                    self.entry.table = super::Table::New { refs: next_refs };
+                    NewRemoval::Remaining
+                }
+                None => {
+                    assert_eq!(self.new_placements.as_slice(), &[placement]);
+                    NewRemoval::Last
+                }
+            }
+        }
+
+        pub(super) fn promote_to_tried(&mut self) -> Option<NewPlacements> {
+            let super::Table::New { refs } = self.entry.table else {
+                assert!(self.new_placements.is_empty());
+                return None;
+            };
+            assert_eq!(self.new_placements.len(), usize::from(refs.get()));
+            let placements = self.new_placements;
+            self.entry.table = super::Table::Tried;
+            self.new_placements = NewPlacements::EMPTY;
+            Some(placements)
+        }
+
+        pub(super) fn demote_to_new(&mut self, placement: NewPlacement) {
+            assert_eq!(self.entry.table, super::Table::Tried);
+            assert!(self.new_placements.is_empty());
+            self.entry.table = super::Table::New {
+                refs: std::num::NonZeroU8::MIN,
+            };
+            self.new_placements = NewPlacements::single(placement);
+            assert_eq!(self.new_placements.len(), 1);
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear_try_and_success(&mut self) {
+            self.entry.last_success = None;
+            self.entry.last_try = None;
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{NewBuckets, NewPlacement, NewPlacements};
+
+        #[test]
+        fn placements_remove_zeroes_vacated_tail_slots_and_preserves_equality() {
+            let p1 = NewPlacement::new(10, 3);
+            let p2 = NewPlacement::new(20, 7);
+            let p3 = NewPlacement::new(30, 11);
+
+            let mut mutated = NewPlacements::EMPTY;
+            mutated.insert(p3);
+            mutated.insert(p1);
+            mutated.insert(p2);
+            mutated.remove(p2);
+            assert_eq!(mutated.as_slice(), &[p1, p3]);
+            assert_eq!(mutated.slots[2], NewPlacement::ZERO);
+
+            let mut direct = NewPlacements::EMPTY;
+            direct.insert(p1);
+            direct.insert(p3);
+            assert_eq!(mutated, direct);
+
+            mutated.remove(p1);
+            mutated.remove(p3);
+            assert_eq!(mutated, NewPlacements::EMPTY);
+        }
+
+        #[test]
+        fn placements_and_buckets_reject_invalid_invariants() {
+            assert!(
+                std::panic::catch_unwind(|| NewPlacement::new(super::super::NEW_BUCKET_COUNT, 0))
+                    .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| NewPlacement::new(0, super::super::BUCKET_SIZE))
+                    .is_err()
+            );
+
+            assert!(std::panic::catch_unwind(|| NewPlacements::EMPTY.buckets()).is_err());
+
+            let mut dup = NewPlacements::single(NewPlacement::new(5, 1));
+            assert!(std::panic::catch_unwind(move || dup.insert(NewPlacement::new(5, 2))).is_err());
+
+            let mut wrong_pos = NewPlacements::single(NewPlacement::new(5, 1));
+            assert!(
+                std::panic::catch_unwind(move || wrong_pos.remove(NewPlacement::new(5, 2)))
+                    .is_err()
+            );
+
+            let mut missing = NewPlacements::single(NewPlacement::new(5, 1));
+            assert!(
+                std::panic::catch_unwind(move || missing.remove(NewPlacement::new(6, 1))).is_err()
+            );
+
+            let mut full = NewPlacements::EMPTY;
+            for idx in 0..super::super::NEW_BUCKETS_PER_ADDRESS {
+                full.insert(NewPlacement::new(idx, idx));
+            }
+            assert!(
+                std::panic::catch_unwind(move || {
+                    full.insert(NewPlacement::new(super::super::NEW_BUCKETS_PER_ADDRESS, 0));
+                })
+                .is_err()
+            );
+
+            let two = super::super::BucketRefCount::new(std::num::NonZeroU8::new(2).unwrap());
+            let bad_range = NewBuckets {
+                refs: two,
+                buckets: [
+                    0,
+                    u16::try_from(super::super::NEW_BUCKET_COUNT).unwrap(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            };
+            assert!(std::panic::catch_unwind(|| bad_range.as_slice()).is_err());
+
+            let unsorted = NewBuckets {
+                refs: two,
+                buckets: [9, 4, 0, 0, 0, 0, 0, 0],
+            };
+            assert!(std::panic::catch_unwind(|| unsorted.as_slice()).is_err());
+
+            let duplicate = NewBuckets {
+                refs: two,
+                buckets: [4, 4, 0, 0, 0, 0, 0, 0],
+            };
+            assert!(std::panic::catch_unwind(|| duplicate.as_slice()).is_err());
+
+            let dirty_tail = NewBuckets {
+                refs: two,
+                buckets: [4, 9, 1, 0, 0, 0, 0, 0],
+            };
+            assert!(std::panic::catch_unwind(|| dirty_tail.as_slice()).is_err());
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SnapshotNewEntry {
-    refs: BucketRefCount,
-    buckets: [u16; NEW_BUCKETS_PER_ADDRESS],
+    buckets: record::NewBuckets,
     entry: SnapshotEntry,
 }
 
@@ -573,14 +885,9 @@ impl Snapshot {
             exact_len += encoded_entry_common_len(entry);
         }
         for new_entry in &self.new_entries {
-            let ref_count = new_entry.refs.as_usize();
-            let active_buckets = &new_entry.buckets[..ref_count];
-            assert!(active_buckets.is_sorted_by(|a, b| a < b));
-            assert!(
-                active_buckets
-                    .iter()
-                    .all(|&bucket| usize::from(bucket) < NEW_BUCKET_COUNT)
-            );
+            let active_buckets = new_entry.buckets.as_slice();
+            let ref_count = active_buckets.len();
+            assert_eq!(ref_count, new_entry.buckets.refs().as_usize());
             total_bucket_refs += ref_count;
             exact_len +=
                 encoded_entry_common_len(&new_entry.entry) + 1 + ref_count * size_of::<u16>();
@@ -613,8 +920,8 @@ impl Snapshot {
                 assert!(is_acceptable(new_entry.entry.addr, self.network));
                 assert!(is_acceptable_services(new_entry.entry.services));
                 encode_entry_common(out, &new_entry.entry);
-                out.push(new_entry.refs.get());
-                for &bucket in &new_entry.buckets[..new_entry.refs.as_usize()] {
+                out.push(new_entry.buckets.refs().get());
+                for &bucket in new_entry.buckets.as_slice() {
                     out.extend_from_slice(&bucket.to_le_bytes());
                 }
             }
@@ -786,7 +1093,7 @@ pub struct AddrMan<G: crate::netgroup::GroupMapper> {
     last_good: Option<u64>,
     new_table: BucketTable,
     tried_table: BucketTable,
-    entries: std::collections::BTreeMap<AddrId, EntryRecord>,
+    entries: std::collections::BTreeMap<AddrId, record::EntryRecord>,
     addr_to_id: std::collections::BTreeMap<crate::net::NetSocketAddr, AddrId>,
     tried_collisions: std::collections::BTreeSet<AddrId>,
     generation: u64,
@@ -861,22 +1168,19 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
 
         let mut tried_entries = Vec::with_capacity(tried_count);
         let mut new_entries = Vec::with_capacity(new_count);
-        for id in self.addr_to_id.values() {
+        for (&addr, id) in &self.addr_to_id {
             let record = self.entries.get(id).expect("addr_to_id matches entries");
-            let snapshot_entry = SnapshotEntry::from(&record.entry);
-            match record.entry.table {
-                Table::Tried => {
-                    assert!(record.new_placements.is_empty());
+            assert_eq!(record.entry().addr, addr);
+            let snapshot_entry = SnapshotEntry::from(record.entry());
+            match record.placements() {
+                record::EntryPlacements::Tried => {
                     assert!(tried_entries.len() < tried_count);
                     tried_entries.push(snapshot_entry);
                 }
-                Table::New { refs } => {
-                    let refs = BucketRefCount::new(refs);
-                    assert_eq!(record.new_placements.len(), refs.as_usize());
+                record::EntryPlacements::New(_) => {
                     assert!(new_entries.len() < new_count);
                     new_entries.push(SnapshotNewEntry {
-                        refs,
-                        buckets: record.new_placements.buckets(),
+                        buckets: record.new_buckets(),
                         entry: snapshot_entry,
                     });
                 }
@@ -972,7 +1276,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
                 let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
                 am.tried_table.set_slot(bucket, pos, id, network);
-                assert!(am.entries.insert(id, EntryRecord::tried(entry)).is_none());
+                assert!(
+                    am.entries
+                        .insert(id, record::EntryRecord::tried(entry))
+                        .is_none()
+                );
                 assert!(am.addr_to_id.insert(entry.addr, id).is_none());
                 am.tried_table.count_entry(network);
             } else {
@@ -1000,7 +1308,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             }
             entry.table = Table::New { refs };
 
-            let mut placements = NewPlacements::EMPTY;
+            let mut placements = record::NewPlacements::EMPTY;
             let mut prev_bucket: Option<u16> = None;
             for _ in 0..refs_raw {
                 let bucket_u16 = take_u16_le(&mut cursor)?;
@@ -1016,23 +1324,19 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 if am.new_table.slot(bucket, pos).is_some() {
                     return Err(DecodeError::BucketCollision);
                 }
-                placements.insert(bucket, pos);
+                placements.insert(record::NewPlacement::new(bucket, pos));
             }
 
             let id = AddrId(am.next_id);
             am.next_id = am.next_id.checked_add(1).expect("addrman id overflow");
             let network = crate::addr_relay::AddrNetwork::from_net_addr(entry.addr.addr());
             for placement in placements.as_slice() {
-                am.new_table.set_slot(
-                    usize::from(placement.bucket),
-                    usize::from(placement.pos),
-                    id,
-                    network,
-                );
+                am.new_table
+                    .set_slot(placement.bucket(), placement.pos(), id, network);
             }
             assert!(
                 am.entries
-                    .insert(id, EntryRecord::new(entry, placements))
+                    .insert(id, record::EntryRecord::new(entry, placements))
                     .is_none()
             );
             assert!(am.addr_to_id.insert(entry.addr, id).is_none());
@@ -1059,12 +1363,16 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                     entry.table = Table::New {
                         refs: std::num::NonZeroU8::MIN,
                     };
+                    let placement = record::NewPlacement::new(bucket, pos);
                     am.new_table.set_slot(bucket, pos, id, network);
                     assert!(
                         am.entries
                             .insert(
                                 id,
-                                EntryRecord::new(entry, NewPlacements::single(bucket, pos))
+                                record::EntryRecord::new(
+                                    entry,
+                                    record::NewPlacements::single(placement)
+                                )
                             )
                             .is_none()
                     );
@@ -1123,7 +1431,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
     pub fn get(&self, addr: impl Into<crate::net::NetSocketAddr>) -> Option<&AddrEntry> {
         let canonical = canonical_socket(addr);
         let id = self.addr_to_id.get(&canonical)?;
-        self.entries.get(id).map(|record| &record.entry)
+        self.entries.get(id).map(record::EntryRecord::entry)
     }
 
     #[cfg(test)]
@@ -1133,7 +1441,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let mut share = TableShare::default();
         let mut expected_new_slots = 0_usize;
         for record in self.entries.values() {
-            let entry = &record.entry;
+            let entry = record.entry();
             let matched = matches(entry);
             match entry.table {
                 Table::New { refs } => {
@@ -1158,7 +1466,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             for id in bucket.iter().flatten() {
                 used = true;
                 new_slots += 1;
-                let entry = &self.entries.get(id).expect("new bucket id exists").entry;
+                let entry = self.entries.get(id).expect("new bucket id exists").entry();
                 assert!(matches!(entry.table, Table::New { .. }));
                 if matches(entry) {
                     matched = true;
@@ -1178,7 +1486,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             for id in bucket.iter().flatten() {
                 used = true;
                 tried_slots += 1;
-                let entry = &self.entries.get(id).expect("tried bucket id exists").entry;
+                let entry = self
+                    .entries
+                    .get(id)
+                    .expect("tried bucket id exists")
+                    .entry();
                 assert_eq!(entry.table, Table::Tried);
                 if matches(entry) {
                     matched = true;
@@ -1247,34 +1559,36 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                     let Some(record) = self.entries.get_mut(&existing_id) else {
                         return false;
                     };
-                    let entry = &mut record.entry;
                     let currently_online = now.saturating_sub(last_seen) < ONLINE_WINDOW_SECS;
                     let update_interval = if currently_online {
                         UPDATE_INTERVAL_ONLINE_SECS
                     } else {
                         UPDATE_INTERVAL_OFFLINE_SECS
                     };
-                    if entry
+                    if record
+                        .entry()
                         .last_seen
                         .saturating_add(update_interval)
                         .saturating_add(penalty)
                         < last_seen
                     {
-                        entry.last_seen = last_seen.saturating_sub(penalty);
+                        record.set_last_seen(last_seen.saturating_sub(penalty));
                         mutated = true;
                     }
-                    let new_services = entry.services | services;
-                    if is_acceptable_services(new_services) && new_services != entry.services {
-                        entry.services = new_services;
+                    let new_services = record.entry().services | services;
+                    if is_acceptable_services(new_services)
+                        && new_services != record.entry().services
+                    {
+                        record.set_services(new_services);
                         mutated = true;
                     }
-                    if last_seen <= entry.last_seen {
+                    if last_seen <= record.entry().last_seen {
                         None
-                    } else if let Table::New { refs } = entry.table
+                    } else if let Table::New { refs } = record.entry().table
                         && usize::from(refs.get()) < NEW_BUCKETS_PER_ADDRESS
                         && rng.next_u64().is_multiple_of(1_u64 << refs.get())
                     {
-                        Some((existing_id, refs))
+                        Some(existing_id)
                     } else {
                         None
                     }
@@ -1295,32 +1609,30 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let pos = bucket_position(&self.secret_key, true, bucket, canonical_addr);
 
         if let Some(occupant_id) = self.new_table.slot(bucket, pos) {
-            if existing.is_some_and(|(existing_id, _)| existing_id == occupant_id) {
+            if existing == Some(occupant_id) {
                 return false;
             }
             let Some(occupant) = self.entries.get(&occupant_id) else {
                 return false;
             };
             let occupant_shared =
-                matches!(occupant.entry.table, Table::New { refs } if refs.get() > 1);
+                matches!(occupant.entry().table, Table::New { refs } if refs.get() > 1);
             let can_evict =
-                occupant.entry.is_terrible(now) || (occupant_shared && existing.is_none());
+                occupant.entry().is_terrible(now) || (occupant_shared && existing.is_none());
             if !can_evict {
                 return false;
             }
             self.clear_new(bucket, pos);
         }
 
+        let placement = record::NewPlacement::new(bucket, pos);
         let network = crate::addr_relay::AddrNetwork::from_net_addr(canonical_addr.addr());
-        let id = if let Some((existing_id, refs)) = existing {
-            let refs = refs.saturating_add(1);
-            assert!(usize::from(refs.get()) <= NEW_BUCKETS_PER_ADDRESS);
-            let Some(record) = self.entries.get_mut(&existing_id) else {
-                return false;
-            };
-            record.entry.table = Table::New { refs };
-            record.new_placements.insert(bucket, pos);
-            assert_eq!(record.new_placements.len(), usize::from(refs.get()));
+        let id = if let Some(existing_id) = existing {
+            let record = self
+                .entries
+                .get_mut(&existing_id)
+                .expect("existing id matches entries");
+            record.add_new_placement(placement);
             existing_id
         } else {
             let new_id = AddrId(self.next_id);
@@ -1340,7 +1652,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             };
             self.entries.insert(
                 new_id,
-                EntryRecord::new(entry, NewPlacements::single(bucket, pos)),
+                record::EntryRecord::new(entry, record::NewPlacements::single(placement)),
             );
             self.addr_to_id.insert(canonical_addr, new_id);
             self.new_table.count_entry(network);
@@ -1367,10 +1679,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let Some(record) = self.entries.get_mut(&id) else {
                 return false;
             };
-            record.entry.last_success = Some(now);
-            record.entry.last_try = Some(now);
-            record.entry.attempts = 0;
-            record.entry.table
+            record.record_good(now)
         };
         if table == Table::Tried {
             return false;
@@ -1404,15 +1713,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let Some(record) = self.entries.get_mut(&id) else {
             return;
         };
-        let entry = &mut record.entry;
-        entry.last_try = Some(now);
-        let failure_uncounted = entry.last_count_attempt.is_none_or(|last_count_attempt| {
-            last_good.is_some_and(|last_good| last_count_attempt < last_good)
-        });
-        if count_failure && failure_uncounted {
-            entry.last_count_attempt = Some(now);
-            entry.attempts = entry.attempts.saturating_add(1);
-        }
+        record.record_attempt(count_failure, last_good, now);
         self.mark_dirty();
     }
 
@@ -1424,8 +1725,8 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let Some(record) = self.entries.get_mut(&id) else {
             return;
         };
-        if now.saturating_sub(record.entry.last_seen) > CONNECTED_UPDATE_INTERVAL_SECS {
-            record.entry.last_seen = now;
+        if now.saturating_sub(record.entry().last_seen) > CONNECTED_UPDATE_INTERVAL_SECS {
+            record.set_last_seen(now);
             self.mark_dirty();
         }
     }
@@ -1438,13 +1739,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let Some(&id) = self.addr_to_id.get(&canonical) else {
             return;
         };
-        let entry = &mut self
+        let record = self
             .entries
             .get_mut(&id)
-            .expect("addr_to_id matches entries")
-            .entry;
-        if entry.services != services {
-            entry.services = services;
+            .expect("addr_to_id matches entries");
+        if record.entry().services != services {
+            record.set_services(services);
             self.mark_dirty();
         }
     }
@@ -1562,13 +1862,13 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             self.tried_collisions.remove(&new_id);
             return None;
         };
-        let new_entry = &new_record.entry;
+        let new_entry = new_record.entry();
         let group = self.mapper.group_net(new_entry.addr.addr());
         let bucket = tried_bucket(&self.secret_key, new_entry.addr, group);
         let pos = bucket_position(&self.secret_key, false, bucket, new_entry.addr);
         let old_id = self.tried_table.slot(bucket, pos)?;
         let old_record = self.entries.get(&old_id)?;
-        Some(old_record.entry.addr)
+        Some(old_record.entry().addr)
     }
 
     pub fn resolve_collisions(&mut self, now: u64) {
@@ -1578,7 +1878,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 self.tried_collisions.remove(&new_id);
                 continue;
             };
-            let new_entry = new_record.entry;
+            let new_entry = *new_record.entry();
             if new_entry.table == Table::Tried {
                 self.tried_collisions.remove(&new_id);
                 continue;
@@ -1596,7 +1896,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                         self.tried_collisions.remove(&new_id);
                         continue;
                     };
-                    let old_entry = old_record.entry;
+                    let old_entry = *old_record.entry();
                     if old_entry.last_success.is_some_and(|last_success| {
                         now.saturating_sub(last_success) < REPLACEMENT_SECS
                     }) {
@@ -1631,11 +1931,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let mut eligible: Vec<crate::addr_relay::WireAddr> = self
             .entries
             .values()
-            .filter(|record| !record.entry.is_terrible(now))
+            .filter(|record| !record.entry().is_terrible(now))
             .map(|record| crate::addr_relay::WireAddr {
-                addr: record.entry.addr,
-                services: record.entry.services,
-                time: u32::try_from(record.entry.last_seen).unwrap_or(u32::MAX),
+                addr: record.entry().addr,
+                services: record.entry().services,
+                time: u32::try_from(record.entry().last_seen).unwrap_or(u32::MAX),
             })
             .collect();
         let target = (eligible
@@ -1685,11 +1985,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             let offset = rotated.trailing_zeros() as usize;
             let pos = (start_pos + offset) % BUCKET_SIZE;
             let id = table.slot(bucket, pos).expect("mask bit matches slot");
-            let entry = &self
+            let entry = self
                 .entries
                 .get(&id)
                 .expect("slot id matches entries")
-                .entry;
+                .entry();
             assert!(allowed_networks.allows_net_addr(entry.addr.addr()));
             if allow_socket(entry.addr) {
                 return Some(entry);
@@ -1703,61 +2003,46 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         let Some(old_id) = self.new_table.slot(bucket, pos) else {
             return;
         };
+        let placement = record::NewPlacement::new(bucket, pos);
         let record = self
             .entries
             .get_mut(&old_id)
             .expect("slot id matches entries");
-        let network = crate::addr_relay::AddrNetwork::from_net_addr(record.entry.addr.addr());
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(record.entry().addr.addr());
         self.new_table.clear_slot(bucket, pos, old_id, network);
-        let Table::New { refs } = record.entry.table else {
-            panic!("new slot holds a tried entry");
-        };
-        record.new_placements.remove(bucket, pos);
-        match std::num::NonZeroU8::new(refs.get() - 1) {
-            Some(refs) => {
-                assert_eq!(record.new_placements.len(), usize::from(refs.get()));
-                record.entry.table = Table::New { refs };
-            }
-            None => {
-                assert!(record.new_placements.is_empty());
-                self.delete_entry(old_id);
-            }
+        match record.remove_new_placement(placement) {
+            record::NewRemoval::Remaining => {}
+            record::NewRemoval::Last => self.delete_last_new_entry(old_id, placement),
         }
     }
 
-    fn delete_entry(&mut self, id: AddrId) {
-        let Some(removed) = self.entries.remove(&id) else {
-            return;
-        };
-        let removed_id = self.addr_to_id.remove(&removed.entry.addr);
+    fn delete_last_new_entry(&mut self, id: AddrId, last_placement: record::NewPlacement) {
+        let removed = self.entries.remove(&id).expect("slot id matches entries");
+        let removed_id = self.addr_to_id.remove(&removed.entry().addr);
         assert_eq!(removed_id, Some(id));
         self.tried_collisions.remove(&id);
-        let network = crate::addr_relay::AddrNetwork::from_net_addr(removed.entry.addr.addr());
-        match removed.entry.table {
-            Table::New { .. } => {
-                assert!(removed.new_placements.is_empty());
-                self.new_table.uncount_entry(network);
-            }
-            Table::Tried => self.tried_table.uncount_entry(network),
-        }
+        let record::EntryPlacements::New(placements) = removed.placements() else {
+            panic!("new slot holds a tried entry");
+        };
+        assert_eq!(placements, &[last_placement]);
+        let network = crate::addr_relay::AddrNetwork::from_net_addr(removed.entry().addr.addr());
+        self.new_table.uncount_entry(network);
     }
 
     fn make_tried(&mut self, id: AddrId, target_bucket: usize, target_pos: usize) {
-        let Some(&record) = self.entries.get(&id) else {
-            return;
+        let (network, placements) = {
+            let Some(record) = self.entries.get_mut(&id) else {
+                return;
+            };
+            let network = crate::addr_relay::AddrNetwork::from_net_addr(record.entry().addr.addr());
+            let Some(placements) = record.promote_to_tried() else {
+                return;
+            };
+            (network, placements)
         };
-        let Table::New { refs } = record.entry.table else {
-            return;
-        };
-        assert_eq!(record.new_placements.len(), usize::from(refs.get()));
-        let network = crate::addr_relay::AddrNetwork::from_net_addr(record.entry.addr.addr());
-        for placement in record.new_placements.as_slice() {
-            self.new_table.clear_slot(
-                usize::from(placement.bucket),
-                usize::from(placement.pos),
-                id,
-                network,
-            );
+        for placement in placements.as_slice() {
+            self.new_table
+                .clear_slot(placement.bucket(), placement.pos(), id, network);
         }
         self.new_table.uncount_entry(network);
 
@@ -1767,9 +2052,11 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                     .entries
                     .get(&evicted_id)
                     .expect("slot id matches entries");
-                assert_eq!(evicted.entry.table, Table::Tried);
-                assert!(evicted.new_placements.is_empty());
-                evicted.entry
+                assert!(matches!(
+                    evicted.placements(),
+                    record::EntryPlacements::Tried
+                ));
+                *evicted.entry()
             };
             let evicted_network =
                 crate::addr_relay::AddrNetwork::from_net_addr(evicted_entry.addr.addr());
@@ -1783,6 +2070,7 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
             );
             let demote_pos =
                 bucket_position(&self.secret_key, true, demote_bucket, evicted_entry.addr);
+            let demote_placement = record::NewPlacement::new(demote_bucket, demote_pos);
             self.clear_new(demote_bucket, demote_pos);
             self.new_table
                 .set_slot(demote_bucket, demote_pos, evicted_id, evicted_network);
@@ -1790,19 +2078,12 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
                 .entries
                 .get_mut(&evicted_id)
                 .expect("slot id matches entries");
-            evicted.entry.table = Table::New {
-                refs: std::num::NonZeroU8::MIN,
-            };
-            evicted.new_placements = NewPlacements::single(demote_bucket, demote_pos);
+            evicted.demote_to_new(demote_placement);
             self.new_table.count_entry(evicted_network);
         }
 
         self.tried_table
             .set_slot(target_bucket, target_pos, id, network);
-        if let Some(record) = self.entries.get_mut(&id) {
-            record.entry.table = Table::Tried;
-            record.new_placements = NewPlacements::EMPTY;
-        }
         self.tried_table.count_entry(network);
     }
 }
@@ -2017,14 +2298,13 @@ mod tests {
 
         let mut seen_new_placements: std::collections::BTreeMap<
             super::AddrId,
-            Vec<super::NewPlacement>,
+            Vec<super::record::NewPlacement>,
         > = std::collections::BTreeMap::new();
         for (bucket_idx, bucket) in am.new_table.slots.iter().enumerate() {
             let mut expected_masks = [0_u64; super::NETWORK_COUNT];
-            let bucket_u16 = u16::try_from(bucket_idx).unwrap();
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
-                    let entry = &am.entries.get(id).unwrap().entry;
+                    let entry = am.entries.get(id).unwrap().entry();
                     assert_ne!(entry.table, super::Table::Tried);
                     assert_eq!(
                         super::bucket_position(&am.secret_key, true, bucket_idx, entry.addr),
@@ -2035,10 +2315,7 @@ mod tests {
                     seen_new_placements
                         .entry(*id)
                         .or_default()
-                        .push(super::NewPlacement {
-                            bucket: bucket_u16,
-                            pos: u8::try_from(pos).unwrap(),
-                        });
+                        .push(super::record::NewPlacement::new(bucket_idx, pos));
                 }
             }
             assert_eq!(am.new_table.masks[bucket_idx], expected_masks);
@@ -2049,7 +2326,7 @@ mod tests {
             let mut expected_masks = [0_u64; super::NETWORK_COUNT];
             for (pos, slot) in bucket.iter().enumerate() {
                 if let Some(id) = slot {
-                    let entry = &am.entries.get(id).unwrap().entry;
+                    let entry = am.entries.get(id).unwrap().entry();
                     assert_eq!(entry.table, super::Table::Tried);
                     let group = am.mapper.group_net(entry.addr.addr());
                     assert_eq!(
@@ -2074,23 +2351,25 @@ mod tests {
         let mut counted_new_networks = [0_usize; super::NETWORK_COUNT];
         let mut counted_tried_networks = [0_usize; super::NETWORK_COUNT];
         for (&id, record) in &am.entries {
-            let entry = &record.entry;
+            let entry = record.entry();
             assert_eq!(am.addr_to_id.get(&entry.addr), Some(&id));
             let net_idx = network_index_of(entry.addr);
-            match entry.table {
-                super::Table::Tried => {
+            match record.placements() {
+                super::record::EntryPlacements::Tried => {
+                    assert_eq!(entry.table, super::Table::Tried);
                     counted_tried += 1;
                     counted_tried_networks[net_idx] += 1;
                     assert!(!seen_new_placements.contains_key(&id));
-                    assert!(record.new_placements.is_empty());
                 }
-                super::Table::New { refs } => {
+                super::record::EntryPlacements::New(placements) => {
+                    let super::Table::New { refs } = entry.table else {
+                        panic!("new placements must belong to Table::New");
+                    };
                     counted_new += 1;
                     counted_new_networks[net_idx] += 1;
                     assert!(usize::from(refs.get()) <= super::NEW_BUCKETS_PER_ADDRESS);
-                    assert!(!record.new_placements.is_empty());
-                    let placements = record.new_placements.as_slice();
-                    assert!(placements.is_sorted_by(|a, b| a.bucket < b.bucket));
+                    assert!(!placements.is_empty());
+                    assert!(placements.is_sorted_by(|a, b| a.bucket() < b.bucket()));
                     assert_eq!(placements.len(), usize::from(refs.get()));
                     assert_eq!(
                         seen_new_placements
@@ -3203,14 +3482,7 @@ mod tests {
             .entries
             .get_mut(&base_id)
             .unwrap()
-            .entry
-            .last_success = None;
-        am_zero_guard
-            .entries
-            .get_mut(&base_id)
-            .unwrap()
-            .entry
-            .last_try = None;
+            .clear_try_and_success();
         assert!(am_zero_guard.add(collider, 1, 100, src1, 0, 100, &mut rng0));
         assert!(!am_zero_guard.good(collider, true, 100));
         am_zero_guard.resolve_collisions(100 + super::COLLISION_TRY_GRACE_SECS + 1);
@@ -4304,7 +4576,7 @@ mod tests {
                 let expected = am
                     .entries
                     .values()
-                    .filter(|record| proxy.allows_net_addr(record.entry.addr.addr()))
+                    .filter(|record| proxy.allows_net_addr(record.entry().addr.addr()))
                     .count();
                 assert_eq!(am.reachable_len(proxy), expected);
             }
@@ -4739,10 +5011,12 @@ mod tests {
         ));
         assert!(am.good(tried_peer, false, now - 4_000));
 
-        let mut source_idx = 0_u16;
+        const SOURCE_PROBES_MAX: u16 = 64;
         let mut timestamp = now - 3_000;
-        while am.get(target).map(refs).unwrap_or(0) < super::NEW_BUCKETS_PER_ADDRESS {
-            source_idx += 1;
+        for source_idx in 1_u16..=SOURCE_PROBES_MAX {
+            if am.get(target).map(refs).unwrap_or(0) >= super::NEW_BUCKETS_PER_ADDRESS {
+                break;
+            }
             timestamp += 10;
             let src = v4_ip(
                 80 + u8::try_from(source_idx / 200).unwrap(),
@@ -4757,10 +5031,11 @@ mod tests {
             super::NEW_BUCKETS_PER_ADDRESS
         );
 
-        let mut bystander_src = 0_u16;
         let mut bystander_ts = now - 2_000;
-        while am.get(bystander).map(refs).unwrap_or(0) < 3 {
-            bystander_src += 1;
+        for bystander_src in 1_u16..=SOURCE_PROBES_MAX {
+            if am.get(bystander).map(refs).unwrap_or(0) >= 3 {
+                break;
+            }
             bystander_ts += 10;
             let src = v4_ip(
                 110 + u8::try_from(bystander_src / 200).unwrap(),
@@ -4774,19 +5049,16 @@ mod tests {
         assert_invariants(&am);
 
         let target_id = *am.addr_to_id.get(&target).unwrap();
-        let recorded: Vec<super::NewPlacement> = am
-            .entries
-            .get(&target_id)
-            .unwrap()
-            .new_placements
-            .as_slice()
-            .to_vec();
+        let recorded: Vec<super::record::NewPlacement> =
+            match am.entries.get(&target_id).unwrap().placements() {
+                super::record::EntryPlacements::New(placements) => placements.to_vec(),
+                super::record::EntryPlacements::Tried => panic!("target must be in Table::New"),
+            };
         assert_eq!(recorded.len(), super::NEW_BUCKETS_PER_ADDRESS);
-        assert!(recorded.is_sorted_by(|a, b| a.bucket < b.bucket));
+        assert!(recorded.is_sorted_by(|a, b| a.bucket() < b.bucket()));
         for placement in &recorded {
             assert_eq!(
-                am.new_table
-                    .slot(usize::from(placement.bucket), usize::from(placement.pos)),
+                am.new_table.slot(placement.bucket(), placement.pos()),
                 Some(target_id)
             );
         }
@@ -4801,55 +5073,33 @@ mod tests {
         assert_invariants(&decoded_before);
         assert_eq!(decoded_before.encode(), encoded_before);
 
-        let mut bad_bucket = snap_before.clone();
-        bad_bucket.new_entries[0].buckets[0] = u16::try_from(super::NEW_BUCKET_COUNT).unwrap();
-        assert!(std::panic::catch_unwind(|| bad_bucket.encode()).is_err());
-
-        let mut unsorted_buckets = snap_before;
-        let target_snap = unsorted_buckets
-            .new_entries
-            .iter_mut()
-            .find(|entry| entry.entry.addr == target)
-            .unwrap();
-        target_snap.buckets.swap(0, 1);
-        assert!(std::panic::catch_unwind(|| unsorted_buckets.encode()).is_err());
-
         let bystander_id = *am.addr_to_id.get(&bystander).unwrap();
-        let bystander_placements: Vec<super::NewPlacement> = am
-            .entries
-            .get(&bystander_id)
-            .unwrap()
-            .new_placements
-            .as_slice()
-            .to_vec();
+        let bystander_placements: Vec<super::record::NewPlacement> =
+            match am.entries.get(&bystander_id).unwrap().placements() {
+                super::record::EntryPlacements::New(placements) => placements.to_vec(),
+                super::record::EntryPlacements::Tried => panic!("bystander must be in Table::New"),
+            };
         am.clear_new(
-            usize::from(bystander_placements[1].bucket),
-            usize::from(bystander_placements[1].pos),
+            bystander_placements[1].bucket(),
+            bystander_placements[1].pos(),
         );
         assert_eq!(refs(am.get(bystander).unwrap()), 2);
         assert_invariants(&am);
         am.clear_new(
-            usize::from(bystander_placements[0].bucket),
-            usize::from(bystander_placements[0].pos),
+            bystander_placements[0].bucket(),
+            bystander_placements[0].pos(),
         );
         assert_eq!(refs(am.get(bystander).unwrap()), 1);
         assert_invariants(&am);
 
         assert!(am.good(target, false, now + 10));
         assert_eq!(am.get(target).unwrap().table, super::Table::Tried);
-        assert!(
-            am.entries
-                .get(&target_id)
-                .unwrap()
-                .new_placements
-                .is_empty()
+        assert_eq!(
+            am.entries.get(&target_id).unwrap().placements(),
+            super::record::EntryPlacements::Tried
         );
         for placement in &recorded {
-            assert_eq!(
-                am.new_table
-                    .slot(usize::from(placement.bucket), usize::from(placement.pos)),
-                None
-            );
+            assert_eq!(am.new_table.slot(placement.bucket(), placement.pos()), None);
         }
         assert_invariants(&am);
 
@@ -4866,7 +5116,7 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn bench_make_tried_snapshot_and_encode() {
+    fn benchmark_make_tried_snapshot_and_encode() {
         let now = 50_000_000_u64;
         let mut am = super::AddrMan::new(
             [0x55; 32],
@@ -4929,6 +5179,7 @@ mod tests {
         let encode_elapsed = encode_start.elapsed();
 
         let promo_count = promo_candidates.len();
+        assert!(promo_count > 0);
         let promo_start = std::time::Instant::now();
         for addr in promo_candidates {
             assert!(am.good(addr, false, now + 1));
