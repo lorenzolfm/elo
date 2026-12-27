@@ -52,6 +52,10 @@ built_from() {
   echo "$commit"
 }
 
+fetch_main() {
+  retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+}
+
 is_ancestor() {
   local status=0
   git merge-base --is-ancestor "$1" "$2" || status=$?
@@ -66,7 +70,7 @@ if [[ $built != "$sha" ]]; then
   echo "$BATCH_IMAGE_NAME was built from $built, not from $sha" >&2
   exit 1
 fi
-retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+fetch_main
 if ! is_ancestor "$sha" FETCH_HEAD; then
   echo "$sha is not on main" >&2
   exit 1
@@ -85,9 +89,13 @@ fi
 echo "pushed $repository:sha-$sha@$digest"
 
 published="$(built_from "docker://$repository:main")"
-if is_ancestor "$published" "$sha"; then
+fetch_main
+if git cat-file -e "$published^{commit}" 2>/dev/null && is_ancestor "$published" "$sha"; then
   copy --preserve-digests "docker://$repository@$digest" "docker://$repository:main"
   echo "$repository:main moved from $published to $sha"
-else
+elif git cat-file -e "$published^{commit}" 2>/dev/null && is_ancestor "$sha" "$published" && is_ancestor "$published" FETCH_HEAD; then
   echo "$repository:main keeps $published, which is newer than $sha"
+else
+  echo "$repository:main points to $published, which is not in the history of $sha" >&2
+  exit 1
 fi
