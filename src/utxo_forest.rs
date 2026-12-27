@@ -620,12 +620,25 @@ impl BinaryFuse8 {
         BinaryFuse8::build_with_attempts(keys, FILTER_BUILD_ATTEMPTS_MAX)
     }
 
+    pub(crate) fn build_unique(unique_keys: &[u64]) -> Result<BinaryFuse8, FilterError> {
+        BinaryFuse8::build_unique_with_attempts(unique_keys, FILTER_BUILD_ATTEMPTS_MAX)
+    }
+
     fn build_with_attempts(keys: &[u64], attempts_max: u32) -> Result<BinaryFuse8, FilterError> {
         assert!(keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
         assert!(attempts_max <= FILTER_BUILD_ATTEMPTS_MAX);
         let mut unique_keys = keys.to_vec();
         unique_keys.sort_unstable();
         unique_keys.dedup();
+        BinaryFuse8::build_unique_with_attempts(&unique_keys, attempts_max)
+    }
+
+    fn build_unique_with_attempts(
+        unique_keys: &[u64],
+        attempts_max: u32,
+    ) -> Result<BinaryFuse8, FilterError> {
+        assert!(unique_keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
+        assert!(attempts_max <= FILTER_BUILD_ATTEMPTS_MAX);
         if unique_keys.is_empty() {
             return Ok(BinaryFuse8(BinaryFuse8Inner::Empty));
         }
@@ -649,7 +662,7 @@ impl BinaryFuse8 {
             reverse_order.clear();
             reverse_slot.clear();
 
-            for &key in &unique_keys {
+            for &key in unique_keys {
                 let hash = mix64(key.wrapping_add(seed));
                 let (h0, h1, h2) = hashes_for(hash, segment_length, segment_count_length);
                 for slot in [h0, h1, h2] {
@@ -717,7 +730,7 @@ impl BinaryFuse8 {
                     segment_count_length,
                     fingerprints,
                 });
-                for &key in &unique_keys {
+                for &key in unique_keys {
                     assert!(filter.contains(key));
                 }
                 return Ok(filter);
@@ -8977,6 +8990,58 @@ mod tests {
             let decoded = super::BinaryFuse8::decode(&bytes).unwrap();
             assert_eq!(decoded, filter);
         }
+    }
+
+    #[test]
+    fn binary_fuse_build_unique_matches_build_regardless_of_order_and_rejects_duplicates() {
+        let empty_unique = super::BinaryFuse8::build_unique(&[]).unwrap();
+        let empty_build = super::BinaryFuse8::build(&[]).unwrap();
+        assert_eq!(empty_unique, empty_build);
+        let mut empty_unique_bytes = Vec::new();
+        let mut empty_build_bytes = Vec::new();
+        empty_unique.encode(&mut empty_unique_bytes);
+        empty_build.encode(&mut empty_build_bytes);
+        assert_eq!(empty_unique_bytes, empty_build_bytes);
+
+        let single_unique = super::BinaryFuse8::build_unique(&[42]).unwrap();
+        let single_build = super::BinaryFuse8::build(&[42]).unwrap();
+        assert_eq!(single_unique, single_build);
+        assert!(single_unique.contains(42));
+
+        for size in [2usize, 3, 7, 16, 64, 300] {
+            let ascending: Vec<u64> = (0..size)
+                .map(|index| super::mix64(u64::try_from(index).unwrap() ^ 0x1357_9bdf))
+                .collect();
+            let mut descending = ascending.clone();
+            descending.reverse();
+            let mut rotated = ascending.clone();
+            rotated.rotate_left(size / 2);
+
+            let expected = super::BinaryFuse8::build(&ascending).unwrap();
+            let mut expected_bytes = Vec::new();
+            expected.encode(&mut expected_bytes);
+
+            for permutation in [&ascending, &descending, &rotated] {
+                let unique = super::BinaryFuse8::build_unique(permutation).unwrap();
+                assert_eq!(unique, expected);
+                let mut unique_bytes = Vec::new();
+                unique.encode(&mut unique_bytes);
+                assert_eq!(unique_bytes, expected_bytes);
+            }
+        }
+
+        assert_eq!(
+            super::BinaryFuse8::build_unique(&[42, 42]),
+            Err(super::FilterError::BuildFailed)
+        );
+        assert_eq!(
+            super::BinaryFuse8::build_unique(&[1, 2, 3, 2]),
+            Err(super::FilterError::BuildFailed)
+        );
+        assert_eq!(
+            super::BinaryFuse8::build_unique_with_attempts(&[1, 2, 3], 0),
+            Err(super::FilterError::BuildFailed)
+        );
     }
 
     #[test]
