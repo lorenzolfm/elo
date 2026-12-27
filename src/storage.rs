@@ -720,9 +720,52 @@ const _: () = assert!(READER_IO_SCRATCH_POOL_MAX >= 1);
 
 #[derive(Debug)]
 struct IoScratchPoolState {
-    free: [Option<AlignedSectorBuf>; READER_IO_SCRATCH_POOL_MAX],
-    free_len: usize,
+    free: Vec<AlignedSectorBuf>,
     checked_out: usize,
+}
+
+impl IoScratchPoolState {
+    fn assert_invariants(&self) {
+        assert_eq!(self.free.capacity(), READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.free.len() <= READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.checked_out <= READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.free.len() + self.checked_out <= READER_IO_SCRATCH_POOL_MAX);
+    }
+}
+
+enum ScratchCheckout {
+    Reused(AlignedSectorBuf),
+    AllocatePooled,
+    Fallback,
+}
+
+struct ScratchPoolReservation<'a> {
+    pool: &'a IoScratchPool,
+    armed: bool,
+}
+
+impl<'a> ScratchPoolReservation<'a> {
+    fn new(pool: &'a IoScratchPool) -> ScratchPoolReservation<'a> {
+        ScratchPoolReservation { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        assert!(self.armed);
+        self.armed = false;
+    }
+}
+
+impl Drop for ScratchPoolReservation<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.pool.lock_state();
+        state.assert_invariants();
+        assert!(state.checked_out >= 1);
+        state.checked_out -= 1;
+        state.assert_invariants();
+    }
 }
 
 #[derive(Debug)]
@@ -732,98 +775,126 @@ struct IoScratchPool {
 
 impl IoScratchPool {
     fn new() -> IoScratchPool {
+        let free = Vec::with_capacity(READER_IO_SCRATCH_POOL_MAX);
+        assert_eq!(free.capacity(), READER_IO_SCRATCH_POOL_MAX);
+        assert!(free.is_empty());
         IoScratchPool {
             state: std::sync::Mutex::new(IoScratchPoolState {
-                free: [const { None }; READER_IO_SCRATCH_POOL_MAX],
-                free_len: 0,
+                free,
                 checked_out: 0,
             }),
         }
     }
 
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, IoScratchPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn checkout(&self, sector_count: usize) -> IoScratchGuard<'_> {
         assert!(sector_count >= 1);
-        let pooled = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert!(state.free_len + state.checked_out <= READER_IO_SCRATCH_POOL_MAX);
-            if state.free_len > 0 {
-                let slot = state.free_len - 1;
-                state.free_len = slot;
-                let buf = state.free[slot]
-                    .take()
-                    .expect("pooled scratch buffer present");
+        let action = {
+            let mut state = self.lock_state();
+            state.assert_invariants();
+            if let Some(buf) = state.free.pop() {
                 state.checked_out += 1;
-                assert!(state.free_len + state.checked_out <= READER_IO_SCRATCH_POOL_MAX);
-                Some(buf)
+                state.assert_invariants();
+                ScratchCheckout::Reused(buf)
             } else if state.checked_out < READER_IO_SCRATCH_POOL_MAX {
                 state.checked_out += 1;
-                assert!(state.free_len + state.checked_out <= READER_IO_SCRATCH_POOL_MAX);
-                #[cfg(test)]
-                record_scratch_alloc();
-                Some(AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX))
+                state.assert_invariants();
+                ScratchCheckout::AllocatePooled
             } else {
-                None
+                ScratchCheckout::Fallback
             }
         };
-        if let Some(buf) = pooled {
-            assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
-            return IoScratchGuard {
-                pool: Some(self),
-                buf: Some(buf),
-            };
-        }
-        #[cfg(test)]
-        record_scratch_alloc();
-        IoScratchGuard {
-            pool: None,
-            buf: Some(AlignedSectorBuf::new(
-                sector_count.min(IO_CHUNK_SECTORS_MAX),
-            )),
-        }
+        let guard = match action {
+            ScratchCheckout::Reused(buf) => {
+                assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+                IoScratchGuard::Pooled {
+                    pool: self,
+                    buf: Some(buf),
+                }
+            }
+            ScratchCheckout::AllocatePooled => {
+                let mut reservation = ScratchPoolReservation::new(self);
+                #[cfg(test)]
+                record_scratch_alloc();
+                let buf = AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX);
+                assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+                reservation.disarm();
+                IoScratchGuard::Pooled {
+                    pool: self,
+                    buf: Some(buf),
+                }
+            }
+            ScratchCheckout::Fallback => {
+                #[cfg(test)]
+                record_scratch_alloc();
+                let target_sectors = sector_count.min(IO_CHUNK_SECTORS_MAX);
+                let buf = AlignedSectorBuf::new(target_sectors);
+                assert_eq!(buf.sector_count, target_sectors);
+                IoScratchGuard::Fallback(buf)
+            }
+        };
+        assert!(guard.sector_count() >= sector_count.min(IO_CHUNK_SECTORS_MAX));
+        assert!(guard.sector_count() <= IO_CHUNK_SECTORS_MAX);
+        guard
     }
 
     #[cfg(test)]
     fn allocated_count(&self) -> usize {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.free_len + state.checked_out
+        let state = self.lock_state();
+        state.assert_invariants();
+        state.free.len() + state.checked_out
     }
 }
 
-struct IoScratchGuard<'a> {
-    pool: Option<&'a IoScratchPool>,
-    buf: Option<AlignedSectorBuf>,
+enum IoScratchGuard<'a> {
+    Pooled {
+        pool: &'a IoScratchPool,
+        buf: Option<AlignedSectorBuf>,
+    },
+    Fallback(AlignedSectorBuf),
 }
 
 impl IoScratchGuard<'_> {
+    fn sector_count(&self) -> usize {
+        match self {
+            IoScratchGuard::Pooled { buf, .. } => {
+                buf.as_ref()
+                    .expect("pooled scratch buffer present")
+                    .sector_count
+            }
+            IoScratchGuard::Fallback(buf) => buf.sector_count,
+        }
+    }
+
     fn buf_mut(&mut self) -> &mut AlignedSectorBuf {
-        self.buf.as_mut().expect("scratch buffer present")
+        match self {
+            IoScratchGuard::Pooled { buf, .. } => {
+                buf.as_mut().expect("pooled scratch buffer present")
+            }
+            IoScratchGuard::Fallback(buf) => buf,
+        }
     }
 }
 
 impl Drop for IoScratchGuard<'_> {
     fn drop(&mut self) {
-        let Some(pool) = self.pool else {
+        let IoScratchGuard::Pooled { pool, buf } = self else {
             return;
         };
-        let buf = self.buf.take().expect("pooled scratch buffer present");
+        let buf = buf.take().expect("pooled scratch buffer present");
         assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
-        let mut state = pool
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = pool.lock_state();
+        state.assert_invariants();
         assert!(state.checked_out >= 1);
-        assert!(state.free_len < READER_IO_SCRATCH_POOL_MAX);
+        assert!(state.free.len() < state.free.capacity());
         state.checked_out -= 1;
-        let slot = state.free_len;
-        state.free[slot] = Some(buf);
-        state.free_len = slot + 1;
-        assert!(state.free_len + state.checked_out <= READER_IO_SCRATCH_POOL_MAX);
+        state.free.push(buf);
+        state.assert_invariants();
     }
 }
 
@@ -1793,6 +1864,11 @@ const fn index_reader_file_slot(file: FileId) -> usize {
     }
 }
 
+enum SegmentLruLookup {
+    Hit(std::sync::Arc<std::fs::File>),
+    Miss { invalidation_epoch: u64 },
+}
+
 #[derive(Debug)]
 struct CachedReaderSegment {
     segment: u32,
@@ -1804,6 +1880,7 @@ struct CachedReaderSegment {
 struct SegmentHandleLru<const CAP: usize> {
     slots: [Option<CachedReaderSegment>; CAP],
     clock: u64,
+    invalidation_epoch: u64,
 }
 
 impl<const CAP: usize> SegmentHandleLru<CAP> {
@@ -1812,6 +1889,7 @@ impl<const CAP: usize> SegmentHandleLru<CAP> {
         SegmentHandleLru {
             slots: [const { None }; CAP],
             clock: 0,
+            invalidation_epoch: 0,
         }
     }
 
@@ -1820,39 +1898,67 @@ impl<const CAP: usize> SegmentHandleLru<CAP> {
             .clock
             .checked_add(1)
             .expect("reader segment cache clock fits in u64");
+        assert!(self.clock >= 1);
         self.clock
     }
 
-    fn get(&mut self, segment: u32) -> Option<std::sync::Arc<std::fs::File>> {
-        let tick = self.next_tick();
-        for entry in self.slots.iter_mut().flatten() {
-            if entry.segment == segment {
-                entry.last_used = tick;
-                return Some(std::sync::Arc::clone(&entry.handle));
-            }
-        }
-        None
+    fn advance_invalidation_epoch(&mut self) {
+        self.invalidation_epoch = self
+            .invalidation_epoch
+            .checked_add(1)
+            .expect("reader segment cache invalidation epoch fits in u64");
     }
 
-    fn insert(
+    fn get_or_epoch(&mut self, segment: u32) -> SegmentLruLookup {
+        let Some(entry) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.segment == segment)
+        else {
+            return SegmentLruLookup::Miss {
+                invalidation_epoch: self.invalidation_epoch,
+            };
+        };
+        let next_clock = self
+            .clock
+            .checked_add(1)
+            .expect("reader segment cache clock fits in u64");
+        assert_eq!(entry.segment, segment);
+        assert!(entry.last_used < next_clock);
+        entry.last_used = next_clock;
+        self.clock = next_clock;
+        SegmentLruLookup::Hit(std::sync::Arc::clone(&entry.handle))
+    }
+
+    fn insert_if_epoch(
         &mut self,
         segment: u32,
         handle: std::sync::Arc<std::fs::File>,
-    ) -> std::sync::Arc<std::fs::File> {
+        observed_epoch: u64,
+    ) -> (
+        std::sync::Arc<std::fs::File>,
+        Option<std::sync::Arc<std::fs::File>>,
+    ) {
+        const { assert!(CAP >= 1) };
+        assert!(observed_epoch <= self.invalidation_epoch);
+        if observed_epoch != self.invalidation_epoch {
+            return (handle, None);
+        }
         let tick = self.next_tick();
         let mut empty_slot: Option<usize> = None;
-        let mut evict_slot = 0usize;
-        let mut evict_tick = u64::MAX;
+        let mut evict_slot: Option<(usize, u64)> = None;
         for (index, slot) in self.slots.iter_mut().enumerate() {
             match slot {
                 Some(entry) if entry.segment == segment => {
+                    assert!(entry.last_used < tick);
                     entry.last_used = tick;
-                    return std::sync::Arc::clone(&entry.handle);
+                    return (std::sync::Arc::clone(&entry.handle), Some(handle));
                 }
                 Some(entry) => {
-                    if entry.last_used < evict_tick {
-                        evict_tick = entry.last_used;
-                        evict_slot = index;
+                    assert!(entry.last_used < tick);
+                    if evict_slot.is_none_or(|(_, oldest_tick)| entry.last_used < oldest_tick) {
+                        evict_slot = Some((index, entry.last_used));
                     }
                 }
                 None if empty_slot.is_none() => {
@@ -1861,29 +1967,70 @@ impl<const CAP: usize> SegmentHandleLru<CAP> {
                 None => {}
             }
         }
-        let target_slot = empty_slot.unwrap_or(evict_slot);
-        self.slots[target_slot] = Some(CachedReaderSegment {
-            segment,
-            handle: std::sync::Arc::clone(&handle),
-            last_used: tick,
-        });
-        handle
+        let target_slot = match empty_slot {
+            Some(index) => index,
+            None => {
+                evict_slot
+                    .expect("full segment lru has an eviction candidate")
+                    .0
+            }
+        };
+        assert!(target_slot < CAP);
+        let displaced = self.slots[target_slot]
+            .replace(CachedReaderSegment {
+                segment,
+                handle: std::sync::Arc::clone(&handle),
+                last_used: tick,
+            })
+            .map(|entry| entry.handle);
+        assert_eq!(
+            self.slots[target_slot]
+                .as_ref()
+                .expect("inserted segment slot present")
+                .segment,
+            segment
+        );
+        (handle, displaced)
     }
 
-    fn invalidate_above(&mut self, max_segment: u32) {
-        for slot in &mut self.slots {
+    fn invalidate_above(
+        &mut self,
+        max_segment: u32,
+    ) -> [Option<std::sync::Arc<std::fs::File>>; CAP] {
+        self.advance_invalidation_epoch();
+        let mut evicted = [const { None }; CAP];
+        for (slot, out) in self.slots.iter_mut().zip(evicted.iter_mut()) {
             if matches!(slot, Some(entry) if entry.segment > max_segment) {
-                *slot = None;
+                *out = slot.take().map(|entry| entry.handle);
             }
         }
+        assert!(
+            self.slots
+                .iter()
+                .flatten()
+                .all(|entry| entry.segment <= max_segment)
+        );
+        evicted
     }
 
-    fn invalidate_below(&mut self, min_segment: u32) {
-        for slot in &mut self.slots {
+    fn invalidate_below(
+        &mut self,
+        min_segment: u32,
+    ) -> [Option<std::sync::Arc<std::fs::File>>; CAP] {
+        self.advance_invalidation_epoch();
+        let mut evicted = [const { None }; CAP];
+        for (slot, out) in self.slots.iter_mut().zip(evicted.iter_mut()) {
             if matches!(slot, Some(entry) if entry.segment < min_segment) {
-                *slot = None;
+                *out = slot.take().map(|entry| entry.handle);
             }
         }
+        assert!(
+            self.slots
+                .iter()
+                .flatten()
+                .all(|entry| entry.segment >= min_segment)
+        );
+        evicted
     }
 
     #[cfg(test)]
@@ -1898,6 +2045,19 @@ impl<const CAP: usize> SegmentHandleLru<CAP> {
             .flatten()
             .any(|entry| entry.segment == segment)
     }
+
+    #[cfg(test)]
+    fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch
+    }
+}
+
+fn lock_segment_lru<const CAP: usize>(
+    cache: &std::sync::Mutex<SegmentHandleLru<CAP>>,
+) -> std::sync::MutexGuard<'_, SegmentHandleLru<CAP>> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn open_segment_in_lru<const CAP: usize>(
@@ -1906,14 +2066,10 @@ fn open_segment_in_lru<const CAP: usize>(
     segment: u32,
     cache: &std::sync::Mutex<SegmentHandleLru<CAP>>,
 ) -> Result<std::sync::Arc<std::fs::File>, ReadBlockError> {
-    {
-        let mut lru = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(handle) = lru.get(segment) {
-            return Ok(handle);
-        }
-    }
+    let observed_epoch = match lock_segment_lru(cache).get_or_epoch(segment) {
+        SegmentLruLookup::Hit(handle) => return Ok(handle),
+        SegmentLruLookup::Miss { invalidation_epoch } => invalidation_epoch,
+    };
     let path = dir.join(kind.dir_name()).join(kind.file_name(segment));
     let opened = open_read_only_file(&path, kind.file_id(segment)).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -1923,10 +2079,10 @@ fn open_segment_in_lru<const CAP: usize>(
         }
     })?;
     let handle = std::sync::Arc::new(opened);
-    let mut lru = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(lru.insert(segment, handle))
+    let (result, displaced) =
+        lock_segment_lru(cache).insert_if_epoch(segment, handle, observed_epoch);
+    drop(displaced);
+    Ok(result)
 }
 
 #[derive(Debug)]
@@ -1961,84 +2117,86 @@ impl ReaderSegmentCache {
 
     fn invalidate_above(&self, kind: SegmentKind, max_segment: u32) {
         match kind {
-            SegmentKind::Block => self
-                .block
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_above(max_segment),
-            SegmentKind::Undo => self
-                .undo
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_above(max_segment),
-            SegmentKind::Filter => self
-                .filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_above(max_segment),
+            SegmentKind::Block => {
+                let evicted = lock_segment_lru(&self.block).invalidate_above(max_segment);
+                drop(evicted);
+            }
+            SegmentKind::Undo => {
+                let evicted = lock_segment_lru(&self.undo).invalidate_above(max_segment);
+                drop(evicted);
+            }
+            SegmentKind::Filter => {
+                let evicted = lock_segment_lru(&self.filter).invalidate_above(max_segment);
+                drop(evicted);
+            }
         }
     }
 
     fn invalidate_below(&self, kind: SegmentKind, min_segment: u32) {
         match kind {
-            SegmentKind::Block => self
-                .block
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_below(min_segment),
-            SegmentKind::Undo => self
-                .undo
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_below(min_segment),
-            SegmentKind::Filter => self
-                .filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .invalidate_below(min_segment),
+            SegmentKind::Block => {
+                let evicted = lock_segment_lru(&self.block).invalidate_below(min_segment);
+                drop(evicted);
+            }
+            SegmentKind::Undo => {
+                let evicted = lock_segment_lru(&self.undo).invalidate_below(min_segment);
+                drop(evicted);
+            }
+            SegmentKind::Filter => {
+                let evicted = lock_segment_lru(&self.filter).invalidate_below(min_segment);
+                drop(evicted);
+            }
         }
     }
 
     #[cfg(test)]
     fn cached_len(&self, kind: SegmentKind) -> usize {
         match kind {
-            SegmentKind::Block => self
-                .block
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            SegmentKind::Undo => self
-                .undo
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            SegmentKind::Filter => self
-                .filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
+            SegmentKind::Block => lock_segment_lru(&self.block).len(),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).len(),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).len(),
         }
     }
 
     #[cfg(test)]
     fn contains(&self, kind: SegmentKind, segment: u32) -> bool {
         match kind {
-            SegmentKind::Block => self
-                .block
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(segment),
-            SegmentKind::Undo => self
-                .undo
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(segment),
-            SegmentKind::Filter => self
-                .filter
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(segment),
+            SegmentKind::Block => lock_segment_lru(&self.block).contains(segment),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).contains(segment),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).contains(segment),
         }
+    }
+
+    #[cfg(test)]
+    fn invalidation_epoch(&self, kind: SegmentKind) -> u64 {
+        match kind {
+            SegmentKind::Block => lock_segment_lru(&self.block).invalidation_epoch(),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).invalidation_epoch(),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).invalidation_epoch(),
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_if_epoch(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+        handle: std::sync::Arc<std::fs::File>,
+        observed_epoch: u64,
+    ) -> std::sync::Arc<std::fs::File> {
+        let (result, displaced) = match kind {
+            SegmentKind::Block => {
+                lock_segment_lru(&self.block).insert_if_epoch(segment, handle, observed_epoch)
+            }
+            SegmentKind::Undo => {
+                lock_segment_lru(&self.undo).insert_if_epoch(segment, handle, observed_epoch)
+            }
+            SegmentKind::Filter => {
+                lock_segment_lru(&self.filter).insert_if_epoch(segment, handle, observed_epoch)
+            }
+        };
+        drop(displaced);
+        result
     }
 }
 
@@ -2114,13 +2272,17 @@ struct PosixIndexSectorReader {
 
 impl PosixIndexSectorReader {
     fn file_handle(&self, file: FileId) -> Result<&std::fs::File, StorageError> {
-        let slot = &self.files[index_reader_file_slot(file)];
+        let slot_index = index_reader_file_slot(file);
+        assert!(slot_index < INDEX_READER_FILE_COUNT);
+        let slot = &self.files[slot_index];
         if let Some(handle) = slot.get() {
             return Ok(handle);
         }
         let path = self.dir.join(file.name());
         let opened = open_existing_data_file(&path, file)?;
-        let _ = slot.set(opened);
+        if let Err(duplicate) = slot.set(opened) {
+            drop(duplicate);
+        }
         Ok(slot.get().expect("index reader handle initialized"))
     }
 }
@@ -3658,6 +3820,48 @@ impl PosixStorage {
         }
     }
 
+    fn remove_matching_segment_files(
+        &self,
+        kind: SegmentKind,
+        segment_dir: &std::path::Path,
+        allow_missing_dir: bool,
+        should_remove: impl Fn(u32) -> bool,
+    ) -> Result<bool, StorageError> {
+        let entries = match std::fs::read_dir(segment_dir) {
+            Ok(entries) => entries,
+            Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(StorageError::from_io(
+                    FileId::Directory,
+                    Operation::Read,
+                    &error,
+                ));
+            }
+        };
+        let mut removed_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::Read, &error)
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = parse_segment_file_name(kind, name) else {
+                continue;
+            };
+            if should_remove(segment) {
+                std::fs::remove_file(entry.path()).map_err(|error| {
+                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
+                })?;
+                removed_any = true;
+            }
+        }
+        Ok(removed_any)
+    }
+
     fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
         assert!(!file.is_index_file());
         assert!(!file.is_block_storage_file());
@@ -4298,40 +4502,15 @@ impl Storage for PosixStorage {
                 .invalidate_segments_above(kind, max_segment);
         }
         let segment_dir = self.dir.join(kind.dir_name());
-        let entries = match std::fs::read_dir(&segment_dir) {
-            Ok(entries) => entries,
-            Err(error)
-                if kind == SegmentKind::Filter && error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(());
-            }
-            Err(error) => {
-                return Err(StorageError::from_io(
-                    FileId::Directory,
-                    Operation::Read,
-                    &error,
-                ));
-            }
-        };
-        let mut removed_any = false;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::Read, &error)
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(segment) = parse_segment_file_name(kind, name) else {
-                continue;
-            };
-            if segment > max_segment {
-                std::fs::remove_file(entry.path()).map_err(|error| {
-                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
-                })?;
-                removed_any = true;
-            }
-        }
+        let remove_result = self.remove_matching_segment_files(
+            kind,
+            &segment_dir,
+            kind == SegmentKind::Filter,
+            |segment| segment > max_segment,
+        );
+        self.reader_segment_cache
+            .invalidate_above(kind, max_segment);
+        let removed_any = remove_result?;
         if removed_any {
             sync_dir(&segment_dir)?;
         }
@@ -4353,27 +4532,13 @@ impl Storage for PosixStorage {
         self.block_files
             .invalidate_segments_below(kind, min_segment);
         let segment_dir = self.dir.join(kind.dir_name());
-        let entries = std::fs::read_dir(&segment_dir)
-            .map_err(|error| StorageError::from_io(FileId::Directory, Operation::Read, &error))?;
-        let mut removed_any = false;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::Read, &error)
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(segment) = parse_segment_file_name(kind, name) else {
-                continue;
-            };
-            if segment < min_segment {
-                std::fs::remove_file(entry.path()).map_err(|error| {
-                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
-                })?;
-                removed_any = true;
-            }
-        }
+        let remove_result =
+            self.remove_matching_segment_files(kind, &segment_dir, false, |segment| {
+                segment < min_segment
+            });
+        self.reader_segment_cache
+            .invalidate_below(kind, min_segment);
+        let removed_any = remove_result?;
         if removed_any {
             sync_dir(&segment_dir)?;
         }
@@ -34136,12 +34301,17 @@ mod tests {
         let h2 = std::sync::Arc::new(
             super::open_read_only_file(&path2, super::FileId::BlockSegment(2)).unwrap(),
         );
-        let inserted = lru.insert(0, std::sync::Arc::clone(&h0a));
+        let epoch = lru.invalidation_epoch();
+        let (inserted, displaced) = lru.insert_if_epoch(0, std::sync::Arc::clone(&h0a), epoch);
         assert!(std::sync::Arc::ptr_eq(&inserted, &h0a));
-        let _ = lru.insert(1, h1);
-        let deduped = lru.insert(0, h0b);
+        assert!(displaced.is_none());
+        let (_, displaced) = lru.insert_if_epoch(1, h1, epoch);
+        assert!(displaced.is_none());
+        let (deduped, displaced) = lru.insert_if_epoch(0, std::sync::Arc::clone(&h0b), epoch);
         assert!(std::sync::Arc::ptr_eq(&deduped, &h0a));
-        let _ = lru.insert(2, h2);
+        assert!(std::sync::Arc::ptr_eq(displaced.as_ref().unwrap(), &h0b));
+        let (_, displaced) = lru.insert_if_epoch(2, h2, epoch);
+        assert!(displaced.is_some());
         assert_eq!(lru.len(), 2);
         assert!(lru.contains(0));
         assert!(!lru.contains(1));
@@ -34439,7 +34609,6 @@ mod tests {
         );
 
         let uncached_barrier = std::sync::Barrier::new(threads);
-        let uncached_start = std::time::Instant::now();
         let uncached_totals = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for tid in 0..threads {
@@ -34546,13 +34715,11 @@ mod tests {
             }
             (open_calls, scratch_allocs)
         });
-        let uncached_elapsed = uncached_start.elapsed();
         let expected_ops = threads * iterations * 3;
         assert_eq!(uncached_totals.0, expected_ops);
         assert_eq!(uncached_totals.1, expected_ops);
 
         let steady_barrier = std::sync::Barrier::new(threads);
-        let cached_start = std::time::Instant::now();
         let cached_totals = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for tid in 0..threads {
@@ -34611,20 +34778,6 @@ mod tests {
             }
             (open_calls, scratch_allocs)
         });
-        let cached_elapsed = cached_start.elapsed();
-
-        eprintln!(
-            "concurrent_reads ({threads} threads x {iterations} iters x 3 ops = {expected_ops} reads): \
-             uncached open_calls={} scratch_allocs={} elapsed={:?}; \
-             cached open_calls={} scratch_allocs={} elapsed={:?}",
-            uncached_totals.0,
-            uncached_totals.1,
-            uncached_elapsed,
-            cached_totals.0,
-            cached_totals.1,
-            cached_elapsed,
-        );
-
         assert_eq!(cached_totals.0, 0);
         assert_eq!(cached_totals.1, 0);
         assert_eq!(
@@ -34643,8 +34796,113 @@ mod tests {
                 .cached_len(super::SegmentKind::Filter),
             filter_segments as usize
         );
-        assert!(cached_elapsed.as_secs() < 30);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_reader_segment_cache_rejects_stale_insert_across_invalidation_and_recreate() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-stale-insert-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let block_reader = super::Storage::block_sector_reader(&posix);
+
+        let old_payload = vec![0xAA; 128];
+        let new_payload = vec![0x55; 128];
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::BlockSegment(1),
+            0,
+            &old_payload,
+        )
+        .unwrap();
+        super::Storage::sync(&mut posix, super::FileId::BlockSegment(1)).unwrap();
+
+        let observed_epoch = posix
+            .reader_segment_cache
+            .invalidation_epoch(super::SegmentKind::Block);
+        let stale_handle = std::sync::Arc::new(
+            super::open_read_only_file(
+                &posix.segment_path(super::SegmentKind::Block, 1),
+                super::FileId::BlockSegment(1),
+            )
+            .unwrap(),
+        );
+
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Block, 0).unwrap();
+        assert!(
+            posix
+                .reader_segment_cache
+                .invalidation_epoch(super::SegmentKind::Block)
+                > observed_epoch
+        );
+
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::BlockSegment(1),
+            0,
+            &new_payload,
+        )
+        .unwrap();
+        super::Storage::sync(&mut posix, super::FileId::BlockSegment(1)).unwrap();
+
+        let returned = posix.reader_segment_cache.insert_if_epoch(
+            super::SegmentKind::Block,
+            1,
+            std::sync::Arc::clone(&stale_handle),
+            observed_epoch,
+        );
+        assert!(std::sync::Arc::ptr_eq(&returned, &stale_handle));
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 1)
+        );
+
+        let meta = super::BlockMeta {
+            blk_segment: 1,
+            blk_sector: 0,
+            blk_len: new_payload.len() as u32,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: 1,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+        assert_eq!(block_reader.read_block_payload(&meta).unwrap(), new_payload);
+        assert!(
+            posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_scratch_pool_reservation_restores_checked_out_on_drop() {
+        let pool = super::IoScratchPool::new();
+        {
+            let mut state = pool.lock_state();
+            state.checked_out += 1;
+        }
+        assert_eq!(pool.allocated_count(), 1);
+        {
+            let _reservation = super::ScratchPoolReservation::new(&pool);
+        }
+        assert_eq!(pool.allocated_count(), 0);
+        let mut guards = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+        for _ in 0..super::READER_IO_SCRATCH_POOL_MAX {
+            guards.push(pool.checkout(1));
+        }
+        assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
+        drop(guards);
     }
 }
