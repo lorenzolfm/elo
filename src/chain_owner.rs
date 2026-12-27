@@ -5567,6 +5567,7 @@ mod tests {
                 || 0,
             );
             chain.handle.attach_zmq(sender).await.unwrap();
+            let mut announcements = chain.handle.watch_announcements();
 
             let (parent_raw, parent_hash) = encoded_and_hash(&parent);
             let (child_raw, child_hash) = encoded_and_hash(&child);
@@ -5578,6 +5579,9 @@ mod tests {
                 .unwrap();
             assert_eq!(result.package_msg(), "success");
             assert_eq!(result.accepted_txids(), &[parent.txid(), child.txid()]);
+            assert_eq!(announcements.try_recv().unwrap().txid, parent.txid());
+            assert_eq!(announcements.try_recv().unwrap().txid, child.txid());
+            assert!(announcements.try_recv().is_err());
             assert_eq!(
                 published.take(),
                 Some((crate::zmq::Topic::RawTx, parent_raw, 0))
@@ -5615,6 +5619,7 @@ mod tests {
                 .unwrap();
             assert_eq!(duplicate.package_msg(), "success");
             assert!(duplicate.accepted_txids().is_empty());
+            assert!(announcements.try_recv().is_err());
             assert_eq!(published.take(), None);
 
             let (existing_raw, existing_hash) = encoded_and_hash(&existing_parent);
@@ -5626,6 +5631,11 @@ mod tests {
                     .unwrap(),
                 Ok(())
             );
+            assert_eq!(
+                announcements.try_recv().unwrap().txid,
+                existing_parent.txid()
+            );
+            assert!(announcements.try_recv().is_err());
             assert_eq!(
                 published.take(),
                 Some((crate::zmq::Topic::RawTx, existing_raw, 2))
@@ -5645,6 +5655,8 @@ mod tests {
                 .unwrap();
             assert_eq!(partial.package_msg(), "success");
             assert_eq!(partial.accepted_txids(), &[new_child.txid()]);
+            assert_eq!(announcements.try_recv().unwrap().txid, new_child.txid());
+            assert!(announcements.try_recv().is_err());
             assert_eq!(
                 published.take(),
                 Some((crate::zmq::Topic::RawTx, new_child_raw, 3))
@@ -5664,6 +5676,115 @@ mod tests {
                 .map(|announcement| announcement.txid)
                 .collect();
             assert!(!unbroadcast_after.contains(&new_child.txid()));
+
+            let truc_parent = crate::transaction::Transaction::new(
+                3,
+                vec![crate::transaction::TxIn {
+                    previous_output: coin(2),
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                }],
+                vec![
+                    output(COIN_VALUE / 2 - 1_000),
+                    output(COIN_VALUE / 2 - 1_000),
+                ],
+                0,
+            )
+            .unwrap();
+            let (truc_parent_raw, truc_parent_hash) = encoded_and_hash(&truc_parent);
+            assert_eq!(
+                chain
+                    .handle
+                    .accept_transaction(truc_parent.clone(), 7)
+                    .await
+                    .unwrap(),
+                Ok(())
+            );
+            assert_eq!(announcements.try_recv().unwrap().txid, truc_parent.txid());
+            assert!(announcements.try_recv().is_err());
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, truc_parent_raw, 4))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, truc_parent_hash, 4))
+            );
+            assert_eq!(published.take(), None);
+
+            let evicted_sibling = crate::transaction::Transaction::new(
+                3,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: truc_parent.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                }],
+                vec![output(COIN_VALUE / 2 - 3_000)],
+                0,
+            )
+            .unwrap();
+            let winner_sibling = crate::transaction::Transaction::new(
+                3,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: truc_parent.txid(),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                }],
+                vec![output(COIN_VALUE / 2 - 11_000)],
+                0,
+            )
+            .unwrap();
+            let (winner_raw, winner_hash) = encoded_and_hash(&winner_sibling);
+            let replaced = chain
+                .handle
+                .submit_package(
+                    vec![evicted_sibling.clone(), winner_sibling.clone()],
+                    0,
+                    true,
+                    7,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(replaced.package_msg(), "success");
+            assert_eq!(
+                replaced.accepted_txids(),
+                &[evicted_sibling.txid(), winner_sibling.txid()]
+            );
+            assert_eq!(
+                announcements.try_recv().unwrap().txid,
+                winner_sibling.txid()
+            );
+            assert!(announcements.try_recv().is_err());
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, winner_raw, 5))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, winner_hash, 5))
+            );
+            assert_eq!(published.take(), None);
+
+            let unbroadcast_evicted: Vec<_> = chain
+                .handle
+                .unbroadcast_transactions()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|announcement| announcement.txid)
+                .collect();
+            assert!(!unbroadcast_evicted.contains(&evicted_sibling.txid()));
+            assert!(unbroadcast_evicted.contains(&winner_sibling.txid()));
         });
     }
 
