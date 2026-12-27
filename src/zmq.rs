@@ -12,7 +12,7 @@ const BLOCK_VALID_TRANSACTIONS_MAX: usize = (crate::transaction::BLOCK_BASE_SIZE
     / VALID_TRANSACTION_SIZE_MIN;
 
 const MESSAGE_CHANNEL_CAPACITY: usize =
-    2 * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 2 * BLOCK_VALID_TRANSACTIONS_MAX;
+    3 * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 2 * BLOCK_VALID_TRANSACTIONS_MAX;
 
 pub(crate) const SUBSCRIBERS_MAX: usize = 64;
 
@@ -65,6 +65,10 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
+const SEQUENCE_BLOCK_BODY_LENGTH: usize = 33;
+
+const SEQUENCE_MEMPOOL_BODY_LENGTH: usize = 41;
+
 const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY_U32 > 0);
 const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY == 1_000);
 const _: () = assert!(VALID_TRANSACTION_SIZE_MIN == 60);
@@ -77,7 +81,7 @@ const _: () = assert!(
     (BLOCK_VALID_TRANSACTIONS_MAX + 1) * VALID_TRANSACTION_SIZE_MIN
         > crate::transaction::BLOCK_BASE_SIZE_MAX - crate::block::BLOCK_HEADER_SIZE
 );
-const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 35_378);
+const _: () = assert!(MESSAGE_CHANNEL_CAPACITY == 36_402);
 const _: () = assert!(
     MESSAGE_CHANNEL_CAPACITY >= Topic::ALL.len() * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW
 );
@@ -91,6 +95,8 @@ const _: () = assert!(SUBSCRIPTION_LENGTH_MAX < FRAME_BODY_LENGTH_MAX);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(UNSUBSCRIBED_TIMEOUT.as_millis() > HANDSHAKE_TIMEOUT.as_millis());
 const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
+const _: () = assert!(SEQUENCE_BLOCK_BODY_LENGTH == 32 + 1);
+const _: () = assert!(SEQUENCE_MEMPOOL_BODY_LENGTH == 32 + 1 + std::mem::size_of::<u64>());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -144,14 +150,16 @@ pub enum Topic {
     HashBlock,
     RawTx,
     HashTx,
+    Sequence,
 }
 
 impl Topic {
-    pub(crate) const ALL: [Topic; 4] = [
+    pub(crate) const ALL: [Topic; 5] = [
         Topic::RawBlock,
         Topic::HashBlock,
         Topic::RawTx,
         Topic::HashTx,
+        Topic::Sequence,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -160,6 +168,7 @@ impl Topic {
             Topic::HashBlock => "hashblock",
             Topic::RawTx => "rawtx",
             Topic::HashTx => "hashtx",
+            Topic::Sequence => "sequence",
         }
     }
 
@@ -169,6 +178,7 @@ impl Topic {
             Topic::HashBlock => "pubhashblock",
             Topic::RawTx => "pubrawtx",
             Topic::HashTx => "pubhashtx",
+            Topic::Sequence => "pubsequence",
         }
     }
 
@@ -178,6 +188,7 @@ impl Topic {
             Topic::HashBlock => 1,
             Topic::RawTx => 2,
             Topic::HashTx => 3,
+            Topic::Sequence => 4,
         }
     }
 }
@@ -186,6 +197,47 @@ fn reversed_hash(hash: bitcoin_hashes::sha256d::Hash) -> std::sync::Arc<[u8]> {
     let mut bytes = hash.to_byte_array();
     bytes.reverse();
     std::sync::Arc::from(bytes)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockSequenceEvent {
+    Connected,
+    Disconnected,
+}
+
+impl BlockSequenceEvent {
+    const fn label(self) -> u8 {
+        match self {
+            BlockSequenceEvent::Connected => b'C',
+            BlockSequenceEvent::Disconnected => b'D',
+        }
+    }
+}
+
+fn sequence_block_body(
+    hash: bitcoin_hashes::sha256d::Hash,
+    event: BlockSequenceEvent,
+) -> std::sync::Arc<[u8]> {
+    let mut hash_bytes = hash.to_byte_array();
+    hash_bytes.reverse();
+    let mut body = [0u8; SEQUENCE_BLOCK_BODY_LENGTH];
+    body[..32].copy_from_slice(&hash_bytes);
+    body[32] = event.label();
+    std::sync::Arc::from(body)
+}
+
+fn sequence_mempool_body(event: crate::mempool::SequenceEvent) -> std::sync::Arc<[u8]> {
+    let label = match event.kind {
+        crate::mempool::SequenceEventKind::Added => b'A',
+        crate::mempool::SequenceEventKind::Removed => b'R',
+    };
+    let mut txid_bytes = event.txid.to_byte_array();
+    txid_bytes.reverse();
+    let mut body = [0u8; SEQUENCE_MEMPOOL_BODY_LENGTH];
+    body[..32].copy_from_slice(&txid_bytes);
+    body[32] = label;
+    body[33..SEQUENCE_MEMPOOL_BODY_LENGTH].copy_from_slice(&event.sequence.get().to_le_bytes());
+    std::sync::Arc::from(body)
 }
 
 fn append_block_bodies(
@@ -199,9 +251,11 @@ fn append_block_bodies(
     let wants_hashblock = topics.contains(Topic::HashBlock);
     let wants_rawtx = topics.contains(Topic::RawTx);
     let wants_hashtx = topics.contains(Topic::HashTx);
+    let wants_sequence = topics.contains(Topic::Sequence);
     let additional = usize::from(wants_rawblock)
         + usize::from(wants_hashblock)
-        + tx_count * (usize::from(wants_rawtx) + usize::from(wants_hashtx));
+        + tx_count * (usize::from(wants_rawtx) + usize::from(wants_hashtx))
+        + usize::from(wants_sequence);
     let len_before = bodies.len();
     bodies.reserve(additional);
 
@@ -268,6 +322,12 @@ fn append_block_bodies(
                 body: reversed_hash(transaction.txid()),
             });
         }
+    }
+    if wants_sequence {
+        bodies.push(BlockBody {
+            topic: Topic::Sequence,
+            body: sequence_block_body(block.position().hash(), BlockSequenceEvent::Connected),
+        });
     }
     assert_eq!(bodies.len() - len_before, additional);
 }
@@ -387,6 +447,55 @@ impl MessageSender {
         }
         for BlockBody { topic, body } in batch.bodies {
             self.send(topic, body);
+        }
+    }
+
+    pub(crate) fn wants_sequence_publication(&mut self, is_initial_download: bool) -> bool {
+        if !is_initial_download {
+            self.has_left_initial_download = true;
+        }
+        self.has_left_initial_download && self.topics.contains(Topic::Sequence)
+    }
+
+    pub(crate) fn publish_block_disconnects(
+        &mut self,
+        hashes: &[bitcoin_hashes::sha256d::Hash],
+        is_initial_download: bool,
+    ) {
+        assert!(!hashes.is_empty());
+        if !self.wants_sequence_publication(is_initial_download) {
+            return;
+        }
+        assert!(self.has_left_initial_download);
+        assert!(self.topics.contains(Topic::Sequence));
+        for &hash in hashes {
+            self.send(
+                Topic::Sequence,
+                sequence_block_body(hash, BlockSequenceEvent::Disconnected),
+            );
+        }
+    }
+
+    pub(crate) fn publish_mempool_events(
+        &mut self,
+        events: &[crate::mempool::SequenceEvent],
+        is_initial_download: bool,
+    ) {
+        assert!(!events.is_empty());
+        let mut previous_sequence: Option<std::num::NonZeroU64> = None;
+        for &event in events {
+            if let Some(previous) = previous_sequence {
+                assert!(event.sequence > previous);
+            }
+            previous_sequence = Some(event.sequence);
+        }
+        if !self.wants_sequence_publication(is_initial_download) {
+            return;
+        }
+        assert!(self.has_left_initial_download);
+        assert!(self.topics.contains(Topic::Sequence));
+        for &event in events {
+            self.send(Topic::Sequence, sequence_mempool_body(event));
         }
     }
 
@@ -525,6 +634,7 @@ pub struct Addresses {
     pub hashblock: Option<std::net::SocketAddr>,
     pub rawtx: Option<std::net::SocketAddr>,
     pub hashtx: Option<std::net::SocketAddr>,
+    pub sequence: Option<std::net::SocketAddr>,
 }
 
 fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)> {
@@ -535,6 +645,7 @@ fn plan_endpoints(addresses: Addresses) -> Vec<(std::net::SocketAddr, TopicSet)>
             Topic::HashBlock => addresses.hashblock,
             Topic::RawTx => addresses.rawtx,
             Topic::HashTx => addresses.hashtx,
+            Topic::Sequence => addresses.sequence,
         };
         let Some(address) = address else {
             continue;
@@ -1768,19 +1879,37 @@ mod tests {
         let hash_block = super::TopicSet::only(super::Topic::HashBlock);
         let raw_tx = super::TopicSet::only(super::Topic::RawTx);
         let hash_tx = super::TopicSet::only(super::Topic::HashTx);
+        let sequence = super::TopicSet::only(super::Topic::Sequence);
         let both_blocks = raw_block.with(super::Topic::HashBlock);
-        let all_four = both_blocks
+        let all_five = both_blocks
             .with(super::Topic::RawTx)
-            .with(super::Topic::HashTx);
-        for (rawblock, hashblock, rawtx, hashtx, expected) in [
-            (None, None, None, None, vec![]),
-            (Some(first), None, None, None, vec![(first, raw_block)]),
-            (None, Some(first), None, None, vec![(first, hash_block)]),
-            (None, None, Some(first), None, vec![(first, raw_tx)]),
-            (None, None, None, Some(first), vec![(first, hash_tx)]),
+            .with(super::Topic::HashTx)
+            .with(super::Topic::Sequence);
+        for (rawblock, hashblock, rawtx, hashtx, seq, expected) in [
+            (None, None, None, None, None, vec![]),
+            (
+                Some(first),
+                None,
+                None,
+                None,
+                None,
+                vec![(first, raw_block)],
+            ),
+            (
+                None,
+                Some(first),
+                None,
+                None,
+                None,
+                vec![(first, hash_block)],
+            ),
+            (None, None, Some(first), None, None, vec![(first, raw_tx)]),
+            (None, None, None, Some(first), None, vec![(first, hash_tx)]),
+            (None, None, None, None, Some(first), vec![(first, sequence)]),
             (
                 Some(first),
                 Some(first),
+                None,
                 None,
                 None,
                 vec![(first, both_blocks)],
@@ -1790,19 +1919,27 @@ mod tests {
                 Some(first),
                 Some(first),
                 Some(first),
-                vec![(first, all_four)],
+                Some(first),
+                vec![(first, all_five)],
             ),
             (
                 Some(first),
                 Some(second),
                 Some(first),
                 Some(second),
+                Some(first),
                 vec![
-                    (first, raw_block.with(super::Topic::RawTx)),
+                    (
+                        first,
+                        raw_block
+                            .with(super::Topic::RawTx)
+                            .with(super::Topic::Sequence),
+                    ),
                     (second, hash_block.with(super::Topic::HashTx)),
                 ],
             ),
             (
+                Some(LOCALHOST),
                 Some(LOCALHOST),
                 Some(LOCALHOST),
                 Some(LOCALHOST),
@@ -1812,6 +1949,7 @@ mod tests {
                     (LOCALHOST, hash_block),
                     (LOCALHOST, raw_tx),
                     (LOCALHOST, hash_tx),
+                    (LOCALHOST, sequence),
                 ],
             ),
         ] {
@@ -1821,6 +1959,7 @@ mod tests {
                     hashblock,
                     rawtx,
                     hashtx,
+                    sequence: seq,
                 }),
                 expected
             );
@@ -1830,20 +1969,23 @@ mod tests {
     #[test]
     fn bind_serves_each_topic_with_an_address() {
         run(async {
-            let bind = |rawblock, hashblock, rawtx, hashtx| {
+            let bind = |rawblock, hashblock, rawtx, hashtx, sequence| {
                 super::bind(
                     super::Addresses {
                         rawblock,
                         hashblock,
                         rawtx,
                         hashtx,
+                        sequence,
                     },
                     || 0,
                 )
             };
-            assert!(bind(None, None, None, None).unwrap().is_none());
+            assert!(bind(None, None, None, None, None).unwrap().is_none());
 
-            let (sender, publisher) = bind(None, Some(LOCALHOST), None, None).unwrap().unwrap();
+            let (sender, publisher) = bind(None, Some(LOCALHOST), None, None, None)
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 sender.topics,
                 super::TopicSet::only(super::Topic::HashBlock)
@@ -1853,13 +1995,16 @@ mod tests {
             assert_eq!(addresses[0].0, super::Topic::HashBlock);
             assert_ne!(addresses[0].1.port(), 0);
 
-            let error = bind(Some(addresses[0].1), None, None, None).err().unwrap();
+            let error = bind(Some(addresses[0].1), None, None, None, None)
+                .err()
+                .unwrap();
             assert!(
                 error.to_string().starts_with(&addresses[0].1.to_string()),
                 "{error}"
             );
 
             let (sender, publisher) = bind(
+                Some(LOCALHOST),
                 Some(LOCALHOST),
                 Some(LOCALHOST),
                 Some(LOCALHOST),
@@ -1875,14 +2020,15 @@ mod tests {
             );
             let notifications = publisher.notifications();
             assert!(!notifications.is_empty());
-            assert_eq!(notifications.len(), 4);
+            assert_eq!(notifications.len(), 5);
             let items: Vec<_> = notifications.iter().collect();
-            assert_eq!(items.len(), 4);
+            assert_eq!(items.len(), 5);
             for (item, (topic, expected_type)) in items.iter().zip([
                 (super::Topic::RawBlock, "pubrawblock"),
                 (super::Topic::HashBlock, "pubhashblock"),
                 (super::Topic::RawTx, "pubrawtx"),
                 (super::Topic::HashTx, "pubhashtx"),
+                (super::Topic::Sequence, "pubsequence"),
             ]) {
                 assert_eq!(item.topic(), topic);
                 assert_eq!(item.topic().notification_type(), expected_type);
@@ -1896,6 +2042,7 @@ mod tests {
             assert_eq!(empty.iter().count(), 0);
 
             let ordered = super::Notifications::new()
+                .with(super::Topic::Sequence, items[4].address())
                 .with(super::Topic::HashTx, items[3].address())
                 .with(super::Topic::RawTx, items[2].address())
                 .with(super::Topic::HashBlock, items[1].address())
@@ -1984,6 +2131,7 @@ mod tests {
                     hashblock: Some(LOCALHOST),
                     rawtx: Some(LOCALHOST),
                     hashtx: Some(LOCALHOST),
+                    sequence: Some(LOCALHOST),
                 },
                 || 0,
             )
@@ -2579,5 +2727,88 @@ mod tests {
             ))
         );
         assert_eq!(published.take(), None);
+    }
+
+    #[test]
+    fn sequence_topic_frames_block_and_mempool_events_and_respects_initial_download() {
+        run(with_metrics(async |metrics| {
+            let topics = super::TopicSet::only(super::Topic::HashBlock)
+                .with(super::Topic::HashTx)
+                .with(super::Topic::Sequence);
+            let endpoint = super::Endpoint::bind(LOCALHOST, topics).unwrap();
+            let address = endpoint.address;
+            let (mut sender, receiver) = super::channel(topics, || 0);
+            let publisher = super::Publisher::new(vec![endpoint], receiver);
+            serve_during(publisher, metrics, async {
+                let mut subscriber = subscribe(address, b"sequence").await;
+                assert_eq!(metric(metrics, "subscribers", "sequence"), 1);
+
+                let block_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+                let mut txid_bytes = [0u8; 32];
+                for (index, byte) in txid_bytes.iter_mut().enumerate() {
+                    *byte = u8::try_from(index + 1).unwrap();
+                }
+                let txid = bitcoin_hashes::sha256d::Hash::from_byte_array(txid_bytes);
+                let mut reversed_txid = txid_bytes;
+                reversed_txid.reverse();
+
+                let seq = |value| std::num::NonZeroU64::new(value).unwrap();
+                sender.publish_block_disconnects(&[block_hash], true);
+                sender.publish_mempool_events(
+                    &[crate::mempool::SequenceEvent {
+                        kind: crate::mempool::SequenceEventKind::Added,
+                        txid,
+                        sequence: seq(1),
+                    }],
+                    true,
+                );
+                ping(&mut subscriber).await;
+                assert_eq!(metric(metrics, "messages_sent_total", "sequence"), 0);
+
+                sender.publish_block_disconnects(&[block_hash], false);
+                sender.publish_mempool_events(
+                    &[
+                        crate::mempool::SequenceEvent {
+                            kind: crate::mempool::SequenceEventKind::Added,
+                            txid,
+                            sequence: seq(1),
+                        },
+                        crate::mempool::SequenceEvent {
+                            kind: crate::mempool::SequenceEventKind::Removed,
+                            txid,
+                            sequence: seq(2),
+                        },
+                    ],
+                    true,
+                );
+
+                let mut expected_disconnect = [0x11u8; 33];
+                expected_disconnect[32] = b'D';
+                assert_eq!(
+                    read_message(&mut subscriber).await,
+                    ("sequence".to_owned(), expected_disconnect.to_vec(), 0)
+                );
+
+                let mut expected_add = Vec::with_capacity(41);
+                expected_add.extend_from_slice(&reversed_txid);
+                expected_add.push(b'A');
+                expected_add.extend_from_slice(&1u64.to_le_bytes());
+                assert_eq!(
+                    read_message(&mut subscriber).await,
+                    ("sequence".to_owned(), expected_add, 1)
+                );
+
+                let mut expected_remove = Vec::with_capacity(41);
+                expected_remove.extend_from_slice(&reversed_txid);
+                expected_remove.push(b'R');
+                expected_remove.extend_from_slice(&2u64.to_le_bytes());
+                assert_eq!(
+                    read_message(&mut subscriber).await,
+                    ("sequence".to_owned(), expected_remove, 2)
+                );
+                assert_eq!(metric(metrics, "messages_sent_total", "sequence"), 3);
+            })
+            .await;
+        }));
     }
 }

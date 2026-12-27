@@ -124,6 +124,9 @@ Options:
   --zmqpubhashtx [<ip>:]<port>
       Publish accepted and confirmed transaction hashes over ZMQ (ZMTP 3.1 PUB).
       Port alone binds 127.0.0.1:<port>.
+  --zmqpubsequence [<ip>:]<port>
+      Publish block connect/disconnect and mempool add/remove sequence events
+      over ZMQ (ZMTP 3.1 PUB). Port alone binds 127.0.0.1:<port>.
   --v1
       Force v1 P2P transport. Default: BIP324 v2 with v1 fallback.
       Mutually exclusive with --no-v1.
@@ -194,7 +197,8 @@ Options:
       Print version information and exit.
 
 For --metrics, --rpc, --electrum, --zmqpubrawblock, --zmqpubhashblock,
---zmqpubrawtx, and --zmqpubhashtx, localhost:<port> binds 127.0.0.1:<port>.
+--zmqpubrawtx, --zmqpubhashtx, and --zmqpubsequence, localhost:<port> binds
+127.0.0.1:<port>.
 For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
@@ -205,7 +209,7 @@ Configuration files use TOML with top-level global keys and optional [main],
 flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
 rpc-whitelist, rpc-whitelist-default, rest, electrum, zmqpubrawblock,
-zmqpubhashblock, zmqpubrawtx, zmqpubhashtx, v1,
+zmqpubhashblock, zmqpubrawtx, zmqpubhashtx, zmqpubsequence, v1,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to
 restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Set
@@ -327,6 +331,7 @@ struct Options {
     zmqpubhashblock: Option<std::net::SocketAddr>,
     zmqpubrawtx: Option<std::net::SocketAddr>,
     zmqpubhashtx: Option<std::net::SocketAddr>,
+    zmqpubsequence: Option<std::net::SocketAddr>,
     script_threads: elo::script_pool::ScriptThreads,
     asmap: AsmapOption,
     proxy: elo::net::ProxyConfig,
@@ -707,6 +712,7 @@ async fn run_opened(
         hashblock: options.zmqpubhashblock,
         rawtx: options.zmqpubrawtx,
         hashtx: options.zmqpubhashtx,
+        sequence: options.zmqpubsequence,
     };
     let zmq_publisher = match elo::zmq::bind(zmq_addresses, clock)
         .map_err(|error| RunFailure::Fatal(format!("zmq: {error}")))?
@@ -1895,6 +1901,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut zmqpubhashblock = None;
     let mut zmqpubrawtx = None;
     let mut zmqpubhashtx = None;
+    let mut zmqpubsequence = None;
     let mut force_v1 = None;
     let mut script_threads = None;
     let mut asmap = None;
@@ -2223,6 +2230,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--zmqpubhashtx", inline, args, &mut index)?;
                         zmqpubhashtx = Some(parse_bind_address("--zmqpubhashtx", value)?);
+                    }
+                    b"--zmqpubsequence" => {
+                        if zmqpubsequence.is_some() {
+                            return Err(ParseError::DuplicateFlag("--zmqpubsequence"));
+                        }
+                        let value = take_value("--zmqpubsequence", inline, args, &mut index)?;
+                        zmqpubsequence = Some(parse_bind_address("--zmqpubsequence", value)?);
                     }
                     b"--v1" | b"--no-v1" => {
                         force_v1 = Some(parse_switch(name, inline, force_v1, ["--v1", "--no-v1"])?);
@@ -2588,6 +2602,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
             zmqpubhashblock.or_else(|| section.zmqpubhashblock.map(|entry| entry.value));
         zmqpubrawtx = zmqpubrawtx.or_else(|| section.zmqpubrawtx.map(|entry| entry.value));
         zmqpubhashtx = zmqpubhashtx.or_else(|| section.zmqpubhashtx.map(|entry| entry.value));
+        zmqpubsequence = zmqpubsequence.or_else(|| section.zmqpubsequence.map(|entry| entry.value));
         force_v1 = force_v1.or_else(|| section.v1.map(|entry| entry.value));
         script_threads = script_threads.or_else(|| section.script_threads.map(|entry| entry.value));
         asmap = asmap.or_else(|| {
@@ -2909,6 +2924,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         zmqpubhashblock,
         zmqpubrawtx,
         zmqpubhashtx,
+        zmqpubsequence,
         script_threads: script_threads
             .unwrap_or_else(elo::script_pool::ScriptThreads::default_count),
         asmap,
@@ -6834,6 +6850,7 @@ peer = [
             "--zmqpubrawtx",
             "28334",
             "--zmqpubhashtx=localhost:28335",
+            "--zmqpubsequence=localhost:28336",
             "mainnet",
         ])
         .unwrap();
@@ -6850,12 +6867,17 @@ peer = [
             parsed.zmqpubhashtx,
             Some("127.0.0.1:28335".parse().unwrap())
         );
+        assert_eq!(
+            parsed.zmqpubsequence,
+            Some("127.0.0.1:28336".parse().unwrap())
+        );
 
         for flag in [
             "--zmqpubrawblock",
             "--zmqpubhashblock",
             "--zmqpubrawtx",
             "--zmqpubhashtx",
+            "--zmqpubsequence",
         ] {
             assert_eq!(
                 parse_result(&[flag, "28332", flag, "28334", "mainnet"]),
@@ -6867,7 +6889,7 @@ peer = [
         let path = dir.join("elo.toml");
         std::fs::write(
             &path,
-            "zmqpubrawblock = 28332\nzmqpubhashblock = '127.0.0.1:28333'\nzmqpubrawtx = 28334\nzmqpubhashtx = '127.0.0.1:28335'\n",
+            "zmqpubrawblock = 28332\nzmqpubhashblock = '127.0.0.1:28333'\nzmqpubrawtx = 28334\nzmqpubhashtx = '127.0.0.1:28335'\nzmqpubsequence = 28336\n",
         )
         .unwrap();
         let conf = path.to_str().unwrap();
@@ -6888,6 +6910,10 @@ peer = [
             from_config.zmqpubhashtx,
             Some("127.0.0.1:28335".parse().unwrap())
         );
+        assert_eq!(
+            from_config.zmqpubsequence,
+            Some("127.0.0.1:28336".parse().unwrap())
+        );
 
         let overridden = parse_options(&[
             "--conf",
@@ -6896,6 +6922,8 @@ peer = [
             "[::1]:29332",
             "--zmqpubrawtx",
             "[::1]:29334",
+            "--zmqpubsequence",
+            "[::1]:29336",
             "mainnet",
         ])
         .unwrap();
@@ -6911,6 +6939,10 @@ peer = [
         assert_eq!(
             overridden.zmqpubhashtx,
             Some("127.0.0.1:28335".parse().unwrap())
+        );
+        assert_eq!(
+            overridden.zmqpubsequence,
+            Some("[::1]:29336".parse().unwrap())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

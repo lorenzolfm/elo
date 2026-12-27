@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--zmqpubsequence [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -147,7 +147,7 @@ refuses a datadir of a newer format, so make a copy first if you may have to go
 back.
 
 For `--metrics`, `--rpc`, `--electrum`, `--zmqpubrawblock`, `--zmqpubhashblock`, `--zmqpubrawtx`,
-and `--zmqpubhashtx`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
+`--zmqpubhashtx`, and `--zmqpubsequence`, a port alone or `localhost:<port>` binds `127.0.0.1:<port>` without a DNS lookup.
 With `--rpc [<ip>:]<port>`, elo serves JSON-RPC and requires `--datadir`,
 `--rpc-cookie <path>` or `--rpc-auth`.
 `--rpc-cookie` requires `--rpc` and defaults to `<datadir>/.cookie` on `mainnet`
@@ -178,10 +178,14 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--electrum [<ip>:]<port>` serves the Electrum 1.4 JSON-RPC protocol over plain TCP and requires
 `--electrumindex`. Terminate TLS in front of it with a reverse proxy when remote access is needed.
 `--zmqpubrawblock [<ip>:]<port>`, `--zmqpubhashblock [<ip>:]<port>`,
-`--zmqpubrawtx [<ip>:]<port>`, and `--zmqpubhashtx [<ip>:]<port>` publish connected
-blocks and accepted or confirmed transactions over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
+`--zmqpubrawtx [<ip>:]<port>`, `--zmqpubhashtx [<ip>:]<port>`, and
+`--zmqpubsequence [<ip>:]<port>` publish connected blocks, block disconnects, and mempool
+additions, confirmations, or removals over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
 messages (`topic`, `body`, and 4-byte little-endian sequence per topic), sharing one listener when
-multiple topics bind the same non-zero address.
+multiple topics bind the same non-zero address. For `sequence`, block connects and disconnects carry
+a 33-byte body (reversed 32-byte block hash plus `C` or `D`), and mempool additions and non-block
+removals carry a 41-byte body (reversed 32-byte txid, `A` or `R`, and an 8-byte little-endian
+monotonic mempool sequence number starting at 1).
 As in Bitcoin Core, elo publishes nothing during the initial block download: it starts when the
 tip has the minimum work and is at most 24 h old. elo serves up to 64 subscribers at a time and
 keeps up to 1,000 messages for each one. It drops the newest messages above that, so a gap in the
@@ -315,11 +319,11 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 34 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 35 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`,
-`zmqpubrawtx`, `zmqpubhashtx`, `v1`,
+`zmqpubrawtx`, `zmqpubhashtx`, `zmqpubsequence`, `v1`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -332,7 +336,7 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
-for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, and `zmqpubhashtx`. Set `no-asmap = false`
+for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`. Set `no-asmap = false`
 in a section to restore the embedded ASMap (the TOML equivalent of `--embedded-asmap`)
 when a global setting specifies `asmap` or `no-asmap = true`.
 
@@ -463,7 +467,7 @@ level=info event=stop signal=SIGTERM
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address and `--rpc-allowip` permits non-loopback clients with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `rpc_denied` | `warn` | `reason` `peer` `user` `method` `suppressed`: an RPC or REST request was denied by access control (`reason` is `allowip`, `allowip_dropped`, `whitelist` or `whitelist_default`; `peer` is emitted for IP rejections, `user` and `method` for whitelist rejections, and `suppressed` when lines were coalesced under the rate limit of at most 8 lines each 5 s) |
-| `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) there |
+| `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) there |
 | `zmq_exposed` | `warn` | `address` `reason`: ZMQ is bound to a non-loopback address with unauthenticated cleartext ZMTP |
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
@@ -547,9 +551,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
 | `elo_rpc_denials_total` | counter | The RPC and REST requests denied by access control. The `reason` label is `allowip` for a client IP rejected with `403`, `allowip_dropped` for a disallowed client IP dropped when all 8 refusal slots are busy, `whitelist` for a method rejected by `--rpc-whitelist`, or `whitelist_default` for a user rejected by `--no-rpc-whitelist-default` |
 | `elo_zmq_connections` | gauge | The open ZMQ peer connections, including handshaking and unsubscribed peers |
-| `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
-| `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
-| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
+| `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
+| `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
+| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 

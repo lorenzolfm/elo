@@ -1507,7 +1507,10 @@ impl crate::mempool::Mempool {
                 continue;
             }
             let txid = saved.transaction.txid();
-            match self.check_and_add(chain, saved.transaction, saved.time, now, Origin::Single) {
+            let added =
+                self.check_and_add(chain, saved.transaction, saved.time, now, Origin::Single);
+            self.reset_sequence();
+            match added {
                 Ok(()) => {
                     if saved.unbroadcast {
                         self.mark_unbroadcast(txid);
@@ -1520,6 +1523,8 @@ impl crate::mempool::Mempool {
                 }
             }
         }
+        self.reset_sequence();
+        assert!(!self.has_pending_sequence_events());
         Ok(())
     }
 
@@ -4525,6 +4530,16 @@ mod tests {
             .position(|entry| entry.transaction.txid() == child_txid)
             .unwrap();
         assert!(parent_pos < child_pos);
+        assert!(!pool.has_pending_sequence_events());
+        pool.evict_unspendable(&[valid_after_txid]).unwrap();
+        assert_eq!(
+            pool.take_sequence_events(),
+            vec![crate::mempool::SequenceEvent {
+                kind: crate::mempool::SequenceEventKind::Removed,
+                txid: valid_after_txid,
+                sequence: std::num::NonZeroU64::MIN,
+            }]
+        );
     }
 
     #[test]
