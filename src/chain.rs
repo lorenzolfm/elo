@@ -677,9 +677,6 @@ impl ChainSnapshot {
         self.background_validation
     }
 
-    pub(crate) fn connected_tx_total(self) -> u64 {
-        self.connected_tx_total
-    }
     pub(crate) fn chain_id(self) -> ChainId {
         self.chain_id
     }
@@ -20137,9 +20134,7 @@ mod tests {
                 let mined = crate::pow::mined_for_regtest(crate::block::BlockHeader {
                     version: 0x2000_0000,
                     prev: next_header.hash(),
-                    merkle_root: bitcoin_hashes::sha256d::Hash::from_byte_array(
-                        [0x40 + offset; 32],
-                    ),
+                    merkle_root: [0x40 + offset; 32],
                     time: next_header.time + 1,
                     bits: next_header.bits,
                     nonce: 0,
@@ -20156,9 +20151,7 @@ mod tests {
                 let mined = crate::pow::mined_for_regtest(crate::block::BlockHeader {
                     version: 0x2000_0000,
                     prev: next_header.hash(),
-                    merkle_root: bitcoin_hashes::sha256d::Hash::from_byte_array(
-                        [0x50 + offset; 32],
-                    ),
+                    merkle_root: [0x50 + offset; 32],
                     time: next_header.time + 2,
                     bits: next_header.bits,
                     nonce: 0,
@@ -20173,24 +20166,29 @@ mod tests {
             .extend(crate::fixtures::headers_batch(&alt_branch_11), reorg_clock)
             .unwrap();
         let reorged = target
-            .extend(
+            .extend_on_locator(
                 crate::fixtures::headers_batch(&alt_branch_11_longer),
                 reorg_clock,
+                crate::pow::Work::ZERO,
             )
             .unwrap();
         assert!(matches!(
             reorged,
-            super::Extended::Reorged {
+            Some(super::Extended::Reorged {
                 fork_height: 10,
                 ..
-            }
+            })
         ));
 
         let deep_fork = coinbase_branch(network, 15, 9_000);
         let deep_headers: Vec<_> = deep_fork.iter().map(|block| block.header).collect();
         let deep_clock = u64::from(deep_headers.last().unwrap().time) + 1_000;
         assert!(matches!(
-            target.extend(crate::fixtures::headers_batch(&deep_headers), deep_clock),
+            target.extend_on_locator(
+                crate::fixtures::headers_batch(&deep_headers),
+                deep_clock,
+                crate::pow::Work::ZERO,
+            ),
             Err(super::ExtendError::Storage(_))
         ));
 

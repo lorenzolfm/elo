@@ -3121,7 +3121,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                                     )),
                                                 ))
                                             } else {
-                                                Err(crate::net::RunError::Peer(
+                                                Err(crate::net::RunError::from(
                                                     crate::net_processing::PeerError::Block(
                                                         crate::serialize::Error::UnexpectedEnd,
                                                     ),
@@ -3391,7 +3391,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 return Err(RunStop::Storage(format!("storage: {error}")));
                             }
                             Ok(Err(crate::chain::ConnectBlocksError::Block { error, .. })) => {
-                                let end = PeerEnd::Run(crate::net::RunError::Peer(
+                                let end = PeerEnd::Run(crate::net::RunError::from(
                                     crate::net_processing::PeerError::BlockConnect(error),
                                 ));
                                 self.drop_connected_peer(peer_id, &end, on_log)?;
