@@ -1,4 +1,5 @@
 pub(crate) type Hash = bitcoin_hashes::sha256d::Hash;
+pub(crate) type ScriptHash = bitcoin_hashes::sha256::Hash;
 type TxId = crate::txgraph::TxId;
 
 pub(crate) const DEFAULT_MEMPOOL_BYTES: std::num::NonZeroUsize =
@@ -35,6 +36,14 @@ const ENTRY_BYTES: usize = allocation_bytes(size_of::<Entry>())
             + size_of::<(u64, TxId)>());
 
 const SPEND_BYTES: usize = TREE_SPREAD * size_of::<(crate::transaction::OutPoint, TxId)>();
+
+const SCRIPT_HASH_ENTRY_BYTES: usize = TREE_SPREAD * size_of::<(ScriptHash, TxId)>();
+
+const INPUT_COIN_BYTES: usize = size_of::<(ScriptHash, crate::transaction::Amount)>();
+
+const MEMPOOL_DELTAS_MAX: usize = 4_096;
+
+const _: () = assert!(MEMPOOL_DELTAS_MAX >= 1);
 
 const CHECKED_ARC_BYTES: usize = allocation_bytes(
     crate::transaction::ARC_HEADER_BYTES
@@ -202,6 +211,66 @@ pub(crate) struct LockPoints {
     pub(crate) highest_input: Option<InputBlock>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptDelta {
+    Affected(std::sync::Arc<[ScriptHash]>),
+    Reset,
+}
+
+#[derive(Debug, Default)]
+enum PendingScriptDeltas {
+    #[default]
+    Empty,
+    Affected(std::collections::BTreeSet<ScriptHash>),
+    Reset,
+}
+
+impl PendingScriptDeltas {
+    fn record(&mut self, hashes: impl IntoIterator<Item = ScriptHash>) {
+        match self {
+            PendingScriptDeltas::Reset => {}
+            PendingScriptDeltas::Affected(set) => set.extend(hashes),
+            PendingScriptDeltas::Empty => {
+                let set: std::collections::BTreeSet<ScriptHash> = hashes.into_iter().collect();
+                if !set.is_empty() {
+                    *self = PendingScriptDeltas::Affected(set);
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = PendingScriptDeltas::Reset;
+    }
+
+    fn take(&mut self) -> Option<ScriptDelta> {
+        match std::mem::take(self) {
+            PendingScriptDeltas::Empty => None,
+            PendingScriptDeltas::Reset => Some(ScriptDelta::Reset),
+            PendingScriptDeltas::Affected(set) => {
+                assert!(!set.is_empty());
+                Some(ScriptDelta::Affected(set.into_iter().collect()))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptHashOutput {
+    pub(crate) vout: u32,
+    pub(crate) value_sats: u64,
+    pub(crate) is_spent_in_mempool: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptHashTx {
+    pub(crate) txid: Hash,
+    pub(crate) fee_sats: u64,
+    pub(crate) has_unconfirmed_parent: bool,
+    pub(crate) outputs: Vec<ScriptHashOutput>,
+    pub(crate) spent_inputs: Vec<(crate::transaction::OutPoint, u64)>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) transaction: UnconfirmedTransaction,
@@ -211,6 +280,7 @@ pub(crate) struct Entry {
     pub(crate) height: usize,
     pub(crate) spends_coinbase: bool,
     pub(crate) lock_points: LockPoints,
+    pub(crate) input_coins: Box<[(ScriptHash, crate::transaction::Amount)]>,
 }
 
 impl Entry {
@@ -238,6 +308,25 @@ impl Entry {
     }
 }
 
+fn input_coins_bytes(entry: &Entry) -> usize {
+    if entry.input_coins.is_empty() {
+        0
+    } else {
+        allocation_bytes(entry.input_coins.len() * INPUT_COIN_BYTES)
+    }
+}
+
+fn entry_script_hashes(entry: &Entry) -> std::collections::BTreeSet<ScriptHash> {
+    let mut hashes = std::collections::BTreeSet::new();
+    for output in entry.transaction.checked().outputs().iter() {
+        hashes.insert(crate::txindex::script_hash(output.script_pubkey()));
+    }
+    for &(script_hash, _) in &entry.input_coins {
+        hashes.insert(script_hash);
+    }
+    hashes
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Entries {
     by_id: std::collections::BTreeMap<TxId, Box<Entry>>,
@@ -245,6 +334,8 @@ struct Entries {
     wtxids: std::collections::BTreeMap<Hash, TxId>,
     times: std::collections::BTreeSet<(u64, TxId)>,
     spends: std::collections::BTreeMap<crate::transaction::OutPoint, TxId>,
+    script_hashes: std::collections::BTreeMap<ScriptHash, std::collections::BTreeSet<TxId>>,
+    script_hash_entries: usize,
     heap_bytes: usize,
     total: Total,
 }
@@ -276,10 +367,23 @@ impl Entries {
         assert_eq!(self.txids.insert(transaction.txid(), id), None);
         assert_eq!(self.wtxids.insert(transaction.wtxid(), id), None);
         assert!(self.times.insert((entry.time, id)));
+        assert!(
+            entry.input_coins.is_empty()
+                || entry.input_coins.len() == transaction.checked().inputs_count().get()
+        );
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.insert(outpoint, id), None);
         }
-        self.heap_bytes += transaction.heap_bytes();
+        for script_hash in entry_script_hashes(&entry) {
+            assert!(
+                self.script_hashes
+                    .entry(script_hash)
+                    .or_default()
+                    .insert(id)
+            );
+            self.script_hash_entries += 1;
+        }
+        self.heap_bytes += transaction.heap_bytes() + input_coins_bytes(&entry);
         self.total.add(&entry);
         assert!(self.by_id.insert(id, entry).is_none());
     }
@@ -292,10 +396,25 @@ impl Entries {
         assert_eq!(self.txids.remove(&transaction.txid()), Some(id));
         assert_eq!(self.wtxids.remove(&transaction.wtxid()), Some(id));
         assert!(self.times.remove(&(entry.time, id)));
+        assert!(
+            entry.input_coins.is_empty()
+                || entry.input_coins.len() == transaction.checked().inputs_count().get()
+        );
         for outpoint in transaction.inputs() {
             assert_eq!(self.spends.remove(&outpoint), Some(id));
         }
-        self.heap_bytes -= transaction.heap_bytes();
+        for script_hash in entry_script_hashes(&entry) {
+            let set = self
+                .script_hashes
+                .get_mut(&script_hash)
+                .expect("removed entry script hash must be indexed");
+            assert!(set.remove(&id));
+            if set.is_empty() {
+                self.script_hashes.remove(&script_hash);
+            }
+            self.script_hash_entries -= 1;
+        }
+        self.heap_bytes -= transaction.heap_bytes() + input_coins_bytes(&entry);
         self.total.remove(&entry);
         entry
     }
@@ -322,7 +441,10 @@ impl Entries {
     }
 
     fn bytes(&self) -> usize {
-        self.by_id.len() * ENTRY_BYTES + self.spends.len() * SPEND_BYTES + self.heap_bytes
+        self.by_id.len() * ENTRY_BYTES
+            + self.spends.len() * SPEND_BYTES
+            + self.script_hash_entries * SCRIPT_HASH_ENTRY_BYTES
+            + self.heap_bytes
     }
 }
 
@@ -526,6 +648,8 @@ pub(crate) struct Mempool {
     rejects: crate::mempool_accept::Rejects,
     errors: Errors,
     stats: tokio::sync::watch::Sender<Stats>,
+    deltas: tokio::sync::broadcast::Sender<ScriptDelta>,
+    pending_deltas: PendingScriptDeltas,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
 }
@@ -673,6 +797,8 @@ impl Mempool {
             rejects: crate::mempool_accept::Rejects::NONE,
             errors: Errors::default(),
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
+            deltas: tokio::sync::broadcast::Sender::new(MEMPOOL_DELTAS_MAX),
+            pending_deltas: PendingScriptDeltas::Empty,
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
         }
@@ -680,6 +806,67 @@ impl Mempool {
 
     pub(crate) fn watch_stats(&self) -> tokio::sync::watch::Receiver<Stats> {
         self.stats.subscribe()
+    }
+
+    pub(crate) fn deltas_sender(&self) -> tokio::sync::broadcast::Sender<ScriptDelta> {
+        self.deltas.clone()
+    }
+
+    pub(crate) fn script_hash_txs(&self, script_hash: ScriptHash) -> Vec<ScriptHashTx> {
+        let Some(ids) = self.entries.script_hashes.get(&script_hash) else {
+            return Vec::new();
+        };
+        let mut results = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let entry = self.entry(id).expect("indexed tx id must exist in mempool");
+            let txid = entry.transaction.txid();
+            let has_unconfirmed_parent = entry
+                .transaction
+                .inputs()
+                .any(|outpoint| self.entries.id(outpoint.txid).is_some());
+            let mut outputs = Vec::new();
+            for (index, output) in entry.transaction.checked().outputs().iter().enumerate() {
+                if crate::txindex::script_hash(output.script_pubkey()) == script_hash {
+                    let vout = u32::try_from(index).expect("output index fits in u32");
+                    let outpoint = crate::transaction::OutPoint { txid, vout };
+                    let value_sats =
+                        u64::try_from(output.value().satoshis()).expect("output value is >= 0");
+                    outputs.push(ScriptHashOutput {
+                        vout,
+                        value_sats,
+                        is_spent_in_mempool: self.entries.spends.contains_key(&outpoint),
+                    });
+                }
+            }
+            let mut spent_inputs = Vec::new();
+            for (outpoint, &(input_script_hash, amount)) in
+                entry.transaction.inputs().zip(entry.input_coins.iter())
+            {
+                if input_script_hash == script_hash {
+                    let value_sats =
+                        u64::try_from(amount.satoshis()).expect("input coin value is >= 0");
+                    spent_inputs.push((outpoint, value_sats));
+                }
+            }
+            let fee_sats = u64::try_from(entry.fee.satoshis()).expect("mempool fee is >= 0");
+            results.push(ScriptHashTx {
+                txid,
+                fee_sats,
+                has_unconfirmed_parent,
+                outputs,
+                spent_inputs,
+            });
+        }
+        results
+    }
+
+    pub(crate) fn fee_histogram_entries(&self) -> Vec<(u64, usize)> {
+        self.entries()
+            .map(|entry| {
+                let fee_sats = u64::try_from(entry.fee.satoshis()).expect("mempool fee is >= 0");
+                (fee_sats, entry.virtual_size())
+            })
+            .collect()
     }
 
     pub(crate) fn get(&self, txid: Hash) -> Option<&Entry> {
@@ -835,6 +1022,7 @@ impl Mempool {
         let ids: Vec<TxId> = self.entries.by_id.keys().copied().collect();
         let evicted = self.evict(ids);
         self.evictions.fault = self.evictions.fault.saturating_add(evicted);
+        self.pending_deltas.reset();
         self.publish();
         evicted
     }
@@ -1133,7 +1321,9 @@ impl Mempool {
     }
 
     fn forget(&mut self, id: TxId) {
-        let txid = self.entries.remove(id).transaction.txid();
+        let entry = self.entries.remove(id);
+        self.pending_deltas.record(entry_script_hashes(&entry));
+        let txid = entry.transaction.txid();
         self.estimator.remove(txid);
         self.unbroadcast.remove(&txid);
     }
@@ -1169,6 +1359,9 @@ impl Mempool {
             errors: self.errors,
         };
         self.stats.send_replace(stats);
+        if let Some(delta) = self.pending_deltas.take() {
+            let _ = self.deltas.send(delta);
+        }
     }
 
     pub(crate) fn count_accept(&mut self) {
@@ -1388,6 +1581,7 @@ impl ChangeSet<'_> {
             replaced += 1;
         }
         for (id, entry) in std::mem::take(&mut self.added.by_id) {
+            self.pool.pending_deltas.record(entry_script_hashes(&entry));
             self.pool.entries.insert(id, entry);
         }
         let evictions = &mut self.pool.evictions;
@@ -1457,8 +1651,21 @@ pub(crate) mod support {
             let inputs: usize = by_id()
                 .map(|(_, entry)| entry.transaction.checked().inputs_count().get())
                 .sum();
+            let mut script_hashes: std::collections::BTreeMap<
+                super::ScriptHash,
+                std::collections::BTreeSet<TxId>,
+            > = std::collections::BTreeMap::new();
+            for (id, entry) in by_id() {
+                for hash in super::entry_script_hashes(entry) {
+                    script_hashes.entry(hash).or_default().insert(id);
+                }
+            }
+            let script_hash_entries: usize = script_hashes
+                .values()
+                .map(std::collections::BTreeSet::len)
+                .sum();
             let heap_bytes: usize = by_id()
-                .map(|(_, entry)| entry.transaction.heap_bytes())
+                .map(|(_, entry)| entry.transaction.heap_bytes() + super::input_coins_bytes(entry))
                 .sum();
             let count = entries.by_id.len();
             assert_eq!(txids.len(), count);
@@ -1468,6 +1675,8 @@ pub(crate) mod support {
             assert_eq!(entries.wtxids, wtxids);
             assert_eq!(entries.times, times);
             assert_eq!(entries.spends, spends);
+            assert_eq!(entries.script_hashes, script_hashes);
+            assert_eq!(entries.script_hash_entries, script_hash_entries);
             assert_eq!(entries.heap_bytes, heap_bytes);
             let mut total = super::Total::default();
             for (_, entry) in by_id() {
@@ -1500,6 +1709,7 @@ pub(crate) mod support {
 
             let bytes = count * super::ENTRY_BYTES
                 + inputs * super::SPEND_BYTES
+                + script_hash_entries * super::SCRIPT_HASH_ENTRY_BYTES
                 + heap_bytes
                 + self.graph.main_memory_bytes();
             assert!(bytes <= self.bytes_max, "{bytes}");
@@ -1581,6 +1791,7 @@ pub(crate) mod support {
                 median_time_past_min: 0,
                 highest_input: None,
             },
+            input_coins: Box::new([]),
         }
     }
 
@@ -2492,6 +2703,7 @@ mod tests {
             pool.bytes(),
             super::ENTRY_BYTES
                 + 3 * super::SPEND_BYTES
+                + 3 * super::SCRIPT_HASH_ENTRY_BYTES
                 + super::CHECKED_ARC_BYTES
                 + heap
                 + graph.main_memory_bytes()

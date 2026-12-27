@@ -100,6 +100,9 @@ Options:
   --no-rest
       Disable the REST interface (overrides config).
       Mutually exclusive with --rest.
+  --electrum [<ip>:]<port>
+      Serve the Electrum 1.4 JSON-RPC protocol over plain TCP. Port alone binds
+      127.0.0.1:<port>. Requires --electrumindex.
   --zmqpubrawblock [<ip>:]<port>
       Publish connected raw blocks over ZMQ (ZMTP 3.1 PUB). Port alone binds
       127.0.0.1:<port>.
@@ -181,8 +184,8 @@ Options:
   -V, --version
       Print version information and exit.
 
-For --metrics, --rpc, --zmqpubrawblock, --zmqpubhashblock, --zmqpubrawtx, and
---zmqpubhashtx, localhost:<port> binds 127.0.0.1:<port>.
+For --metrics, --rpc, --electrum, --zmqpubrawblock, --zmqpubhashblock,
+--zmqpubrawtx, and --zmqpubhashtx, localhost:<port> binds 127.0.0.1:<port>.
 For --proxy and --onion, localhost:<port> resolves to 127.0.0.1:<port> without DNS.
 Value options accept both --flag value and --flag=value. Use --flag=value
 for paths that look like options, such as --datadir=-data.
@@ -192,8 +195,8 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
-rpc-whitelist, rpc-whitelist-default, rest, zmqpubrawblock, zmqpubhashblock,
-zmqpubrawtx, zmqpubhashtx, v1,
+rpc-whitelist, rpc-whitelist-default, rest, electrum, zmqpubrawblock,
+zmqpubhashblock, zmqpubrawtx, zmqpubhashtx, v1,
 script-threads, asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet,
 peer, connect, signetchallenge, signetseednode). Set no-asmap = false to
 restore the embedded ASMap (the TOML equivalent of --embedded-asmap). Set
@@ -310,6 +313,7 @@ struct Options {
     config: Option<ConfigFile>,
     metrics: Option<std::net::SocketAddr>,
     rpc: Option<RpcOptions>,
+    electrum: Option<std::net::SocketAddr>,
     zmqpubrawblock: Option<std::net::SocketAddr>,
     zmqpubhashblock: Option<std::net::SocketAddr>,
     zmqpubrawtx: Option<std::net::SocketAddr>,
@@ -676,6 +680,13 @@ async fn run_opened(
                 .map_err(|error| RunFailure::Fatal(format!("metrics: {address}: {error}")))
         })
         .transpose()?;
+    let electrum_listener = options
+        .electrum
+        .map(|address| {
+            elo::electrum::listen(address)
+                .map_err(|error| RunFailure::Fatal(format!("electrum: {address}: {error}")))
+        })
+        .transpose()?;
     let zmq_addresses = elo::zmq::Addresses {
         rawblock: options.zmqpubrawblock,
         hashblock: options.zmqpubhashblock,
@@ -782,6 +793,15 @@ async fn run_opened(
             log(&elo::logging::Event::Zmq { topic, address }).map_err(RunFailure::Stdout)?;
         }
     }
+    let (electrum_shutdown_tx, electrum_shutdown_rx) = tokio::sync::watch::channel(false);
+    let electrum_task = match electrum_listener {
+        None => None,
+        Some((listener, address)) => {
+            log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::Stdout)?;
+            let server = elo::electrum::Server::new(chain.clone(), clock);
+            Some(tokio::spawn(server.serve(listener, electrum_shutdown_rx)))
+        }
+    };
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
     let serve = async {
         match listener {
@@ -882,6 +902,7 @@ async fn run_opened(
             ),
         )
         .await;
+        let _ = electrum_shutdown_tx.send(true);
         if let Either::Second(Either::Second(Err(signal))) = &done {
             stopping.begin(Stopped::Signal(*signal), first_phase);
             if let Some(server) = &rpc_server {
@@ -889,6 +910,9 @@ async fn run_opened(
                 let finish = tokio::time::timeout(RPC_WAITS_FINISH_TIMEOUT, finish);
                 let _ = signals.during(stopping, finish).await;
             }
+        }
+        if let Some(task) = electrum_task {
+            let _ = signals.during(stopping, task).await;
         }
         done
     };
@@ -1210,6 +1234,7 @@ enum ParseError {
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
     IncompatibleWithPrune(&'static str),
+    RequiresElectrumindex(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
     SignetOnly(&'static str),
     InvalidSignetChallenge(elo::chainparams::SignetChallengeError),
@@ -1354,6 +1379,9 @@ impl std::fmt::Display for ParseError {
             ParseError::RequiresTxindex(flag) => write!(f, "'{flag}' requires '--txindex'"),
             ParseError::IncompatibleWithPrune(flag) => {
                 write!(f, "'{flag}' cannot be used with '--prune'")
+            }
+            ParseError::RequiresElectrumindex(flag) => {
+                write!(f, "'{flag}' requires '--electrumindex'")
             }
             ParseError::CookieOverwritesConfig(path) => {
                 write!(
@@ -1800,6 +1828,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_whitelist: Option<Vec<elo::rpc::RpcWhitelistEntry>> = None;
     let mut rpc_whitelist_default = None;
     let mut rest = None;
+    let mut electrum = None;
     let mut zmqpubrawblock = None;
     let mut zmqpubhashblock = None;
     let mut zmqpubrawtx = None;
@@ -2044,6 +2073,13 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         let value = take_value("--zmqpubrawblock", inline, args, &mut index)?;
                         zmqpubrawblock = Some(parse_bind_address("--zmqpubrawblock", value)?);
+                    }
+                    b"--electrum" => {
+                        if electrum.is_some() {
+                            return Err(ParseError::DuplicateFlag("--electrum"));
+                        }
+                        let value = take_value("--electrum", inline, args, &mut index)?;
+                        electrum = Some(parse_bind_address("--electrum", value)?);
                     }
                     b"--zmqpubhashblock" => {
                         if zmqpubhashblock.is_some() {
@@ -2338,6 +2374,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_whitelist = rpc_whitelist.map(|entries| (entries, OptionSource::Cli));
     let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
     let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
+    let mut electrum = electrum.map(|address| (address, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
     let mut signet_seed_nodes = signet_seed_nodes.map(|seeds| (seeds, OptionSource::Cli));
@@ -2419,6 +2456,11 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 .map(|entry| (entry.value, source(entry.line)))
         });
         rest = rest.or_else(|| section.rest.map(|entry| (entry.value, source(entry.line))));
+        electrum = electrum.or_else(|| {
+            section
+                .electrum
+                .map(|entry| (entry.value, source(entry.line)))
+        });
         zmqpubrawblock = zmqpubrawblock.or_else(|| section.zmqpubrawblock.map(|entry| entry.value));
         zmqpubhashblock =
             zmqpubhashblock.or_else(|| section.zmqpubhashblock.map(|entry| entry.value));
@@ -2640,6 +2682,18 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         }
     };
     let storage = storage.map(|(storage, _)| storage);
+    let electrum = match electrum {
+        Some((address, source)) => {
+            if !storage.as_ref().is_some_and(|s| s.electrumindex) {
+                return Err(source.error(
+                    ParseError::RequiresElectrumindex("--electrum"),
+                    ConfigErrorKind::RequiresElectrumindex("electrum"),
+                ));
+            }
+            Some(address)
+        }
+        None => None,
+    };
     let (peers, peers_source) = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
             let manual_peers = parse_peer_targets("--peer", &raw, network)?;
@@ -2722,6 +2776,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         config,
         metrics,
         rpc,
+        electrum,
         zmqpubrawblock,
         zmqpubhashblock,
         zmqpubrawtx,
@@ -6531,6 +6586,65 @@ peer = [
                 "--electrumindex",
             ]),
             Err(super::ParseError::RequiresTxindex("--electrumindex"))
+        );
+
+        let with_server = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-electrum-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum",
+            "50001",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_server.electrum,
+            Some("127.0.0.1:50001".parse().unwrap())
+        );
+
+        let with_localhost = parse_options(&[
+            "mainnet",
+            "--datadir",
+            "/tmp/elo-electrum-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum=localhost:50002",
+        ])
+        .unwrap();
+        assert_eq!(
+            with_localhost.electrum,
+            Some("127.0.0.1:50002".parse().unwrap())
+        );
+
+        assert_eq!(
+            parse_result(&["mainnet", "--electrum", "50001"]),
+            Err(super::ParseError::RequiresElectrumindex("--electrum"))
+        );
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-electrum-test",
+                "--txindex",
+                "--electrum",
+                "50001",
+            ]),
+            Err(super::ParseError::RequiresElectrumindex("--electrum"))
+        );
+        assert_eq!(
+            parse_result(&[
+                "mainnet",
+                "--datadir",
+                "/tmp/elo-electrum-test",
+                "--txindex",
+                "--electrumindex",
+                "--electrum",
+                "50001",
+                "--electrum",
+                "50002",
+            ]),
+            Err(super::ParseError::DuplicateFlag("--electrum"))
         );
     }
 

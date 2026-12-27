@@ -132,6 +132,13 @@ pub(crate) enum MempoolCommand {
     Snapshot {
         reply: Reply<Result<Vec<crate::mempool_persist::SavedEntry>, crate::mempool::Error>>,
     },
+    ScriptHash {
+        script_hash: crate::mempool::ScriptHash,
+        reply: Reply<Vec<crate::mempool::ScriptHashTx>>,
+    },
+    FeeHistogram {
+        reply: Reply<Vec<(u64, usize)>>,
+    },
 }
 
 pub(crate) fn announcements() -> tokio::sync::broadcast::Sender<crate::tx_relay::Announcement> {
@@ -372,6 +379,12 @@ impl MempoolDesk {
             }
             MempoolCommand::Snapshot { reply } => {
                 let _ = reply.send(self.mempool.snapshot_for_persist());
+            }
+            MempoolCommand::ScriptHash { script_hash, reply } => {
+                let _ = reply.send(self.mempool.script_hash_txs(script_hash));
+            }
+            MempoolCommand::FeeHistogram { reply } => {
+                let _ = reply.send(self.mempool.fee_histogram_entries());
             }
         }
     }

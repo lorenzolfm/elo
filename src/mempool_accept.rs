@@ -1016,6 +1016,20 @@ fn prepare_entry(
     let sigops_cost = crate::policy::sigops_cost(&resolved, |coin| coin.output());
     crate::policy::check_sigops_cost(sigops_cost).map_err(Rule::from)?;
 
+    let input_coins: Box<[(crate::mempool::ScriptHash, crate::transaction::Amount)]> = coins
+        .iter()
+        .map(|coin| {
+            let output = coin.output();
+            (
+                crate::txindex::script_hash(output.script_pubkey().as_slice()),
+                output.value(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        input_coins.len(),
+        transaction.checked().inputs_count().get()
+    );
     let entry = crate::mempool::Entry {
         transaction,
         fee,
@@ -1024,6 +1038,7 @@ fn prepare_entry(
         height: next.height.get() - 1,
         spends_coinbase: coins.iter().any(is_coinbase),
         lock_points,
+        input_coins,
     };
     let tested = Tested {
         fee,

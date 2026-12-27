@@ -221,4 +221,11 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "electrum"
+path = "fuzz_targets/electrum.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
