@@ -1514,7 +1514,6 @@ impl<G: crate::netgroup::GroupMapper> AddrMan<G> {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn get_addr(
         &self,
         max_addresses: usize,

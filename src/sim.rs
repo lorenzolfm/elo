@@ -1844,7 +1844,7 @@ impl<M: PeerManager> Simulation<M> {
                 PeerRole::OutboundFull => full_count = full_count.saturating_add(1),
                 PeerRole::BlockRelayOnly => block_relay_count = block_relay_count.saturating_add(1),
                 PeerRole::Manual => manual_count = manual_count.saturating_add(1),
-                PeerRole::Feeler => {}
+                PeerRole::Feeler | PeerRole::Inbound => {}
             }
             if peer.role.is_automatic_outbound() {
                 automatic_count = automatic_count.saturating_add(1);
@@ -3546,7 +3546,7 @@ impl ActivePeerRole {
             PeerRole::OutboundFull => Some(Self::OutboundFull),
             PeerRole::BlockRelayOnly => Some(Self::BlockRelayOnly),
             PeerRole::Manual => Some(Self::Manual),
-            PeerRole::Feeler => None,
+            PeerRole::Feeler | PeerRole::Inbound => None,
         }
     }
 
@@ -7239,6 +7239,7 @@ mod tests {
                 full_outbound: super::OUTBOUND_FULL_MAX,
                 block_relay_only: super::BLOCK_RELAY_ONLY_MAX,
                 manual: super::MANUAL_PEERS_MAX,
+                inbound: 0,
             }
         );
         assert_eq!(counts.total(), super::TOTAL_PEERS_MAX);
@@ -7304,6 +7305,7 @@ mod tests {
                 full_outbound: 0,
                 block_relay_only: 0,
                 manual: connect_peers.len(),
+                inbound: 0,
             }
         );
         assert_eq!(sim.manager().inner().distinct_automatic_groups(), 0);
@@ -8474,7 +8476,7 @@ mod tests {
                         share.recovered_anchors += 1;
                     }
                 }
-                super::PeerRole::Manual | super::PeerRole::Feeler => {}
+                super::PeerRole::Manual | super::PeerRole::Feeler | super::PeerRole::Inbound => {}
             }
         }
         assert!(share.recovered_anchors <= share.total_block_relay());

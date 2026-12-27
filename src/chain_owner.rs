@@ -238,6 +238,12 @@ enum ChainCommand {
         count_max: usize,
         reply: tokio::sync::oneshot::Sender<Vec<crate::chain::HeaderInfo>>,
     },
+    HeadersForLocator {
+        locator: Vec<bitcoin_hashes::sha256d::Hash>,
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+        reply: tokio::sync::oneshot::Sender<Vec<crate::block::BlockHeader>>,
+    },
     ConnectedTipHeader {
         reply: tokio::sync::oneshot::Sender<(usize, crate::block::BlockHeader)>,
     },
@@ -540,6 +546,7 @@ impl ChainCommand {
             | ChainCommand::Header { .. }
             | ChainCommand::HeaderInfo { .. }
             | ChainCommand::ConnectedHeaders { .. }
+            | ChainCommand::HeadersForLocator { .. }
             | ChainCommand::ConnectedTipHeader { .. }
             | ChainCommand::HeadersWithCheckpoint { .. }
             | ChainCommand::BlockReadPlan { .. }
@@ -1103,6 +1110,21 @@ impl ChainHandle {
     ) -> Result<Vec<crate::chain::HeaderInfo>, ChainCallError> {
         self.call(|reply| ChainCommand::ConnectedHeaders {
             first,
+            count_max,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn headers_for_locator(
+        &self,
+        locator: Vec<bitcoin_hashes::sha256d::Hash>,
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Result<Vec<crate::block::BlockHeader>, ChainCallError> {
+        self.call(|reply| ChainCommand::HeadersForLocator {
+            locator,
+            hash_stop,
             count_max,
             reply,
         })
@@ -2783,6 +2805,14 @@ impl Owner {
                 reply,
             } => {
                 let _ = reply.send(inner.connected_headers(first, count_max));
+            }
+            ChainCommand::HeadersForLocator {
+                locator,
+                hash_stop,
+                count_max,
+                reply,
+            } => {
+                let _ = reply.send(inner.headers_for_locator(&locator, hash_stop, count_max));
             }
             ChainCommand::ConnectedTipHeader { reply } => {
                 let _ = reply.send(inner.connected_tip_header());

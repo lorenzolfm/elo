@@ -322,31 +322,40 @@ impl std::fmt::Display for PeerError {
 
 impl std::error::Error for PeerError {}
 
-fn our_version(
+pub(crate) fn our_version(
     peer: impl Into<crate::net::RemoteAddr>,
     timestamp: i64,
     nonce: u64,
     relay: crate::tx_relay::Relay,
+    services: crate::protocol::ServiceFlags,
+    start_height: i32,
 ) -> crate::protocol::Version {
     let unspecified = std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0));
     let addr_recv = peer.into().socket_addr().unwrap_or(unspecified);
     crate::protocol::Version {
         version: crate::protocol::PROTOCOL_VERSION,
-        services: crate::protocol::ServiceFlags::NONE,
+        services,
         timestamp,
         addr_recv: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, addr_recv),
-        addr_from: crate::protocol::Address::new(crate::protocol::ServiceFlags::NONE, unspecified),
+        addr_from: crate::protocol::Address::new(services, unspecified),
         nonce,
         user_agent: crate::protocol::UserAgent::elo(),
-        start_height: 0,
+        start_height,
         relay: relay == crate::tx_relay::Relay::Transactions,
     }
+}
+
+#[derive(Debug)]
+enum HandshakeRole {
+    Outbound,
+    Inbound(Vec<u8>),
 }
 
 #[derive(Debug)]
 enum State {
     AwaitingVersion {
         nonce: u64,
+        role: HandshakeRole,
     },
     AwaitingVerack {
         theirs: crate::protocol::Version,
@@ -373,22 +382,65 @@ pub(crate) enum HandshakeMachineStep {
 impl HandshakeMachine {
     pub(crate) const MESSAGE_COUNT_MAX: u32 = MESSAGE_COUNT_MAX;
 
+    #[cfg(any(test, fuzzing))]
     pub(crate) fn begin(
         peer: impl Into<crate::net::RemoteAddr>,
         timestamp: i64,
         nonce: u64,
         relay: crate::tx_relay::Relay,
     ) -> (HandshakeMachine, HandshakeOutbound) {
-        let ours = our_version(peer, timestamp, nonce, relay);
+        Self::begin_with_local(
+            peer,
+            timestamp,
+            nonce,
+            relay,
+            crate::protocol::ServiceFlags::NONE,
+            0,
+        )
+    }
+
+    pub(crate) fn begin_with_local(
+        peer: impl Into<crate::net::RemoteAddr>,
+        timestamp: i64,
+        nonce: u64,
+        relay: crate::tx_relay::Relay,
+        services: crate::protocol::ServiceFlags,
+        start_height: i32,
+    ) -> (HandshakeMachine, HandshakeOutbound) {
+        let ours = our_version(peer, timestamp, nonce, relay, services, start_height);
         let mut payload = Vec::new();
         ours.encode(&mut payload);
         let mut input = payload.as_slice();
         assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
         assert!(input.is_empty());
         (
-            HandshakeMachine(State::AwaitingVersion { nonce }),
+            HandshakeMachine(State::AwaitingVersion {
+                nonce,
+                role: HandshakeRole::Outbound,
+            }),
             HandshakeOutbound::Version(payload),
         )
+    }
+
+    pub(crate) fn begin_inbound(
+        peer: impl Into<crate::net::RemoteAddr>,
+        timestamp: i64,
+        nonce: u64,
+        relay: crate::tx_relay::Relay,
+        services: crate::protocol::ServiceFlags,
+        start_height: i32,
+    ) -> HandshakeMachine {
+        let ours = our_version(peer, timestamp, nonce, relay, services, start_height);
+        let mut payload = Vec::new();
+        ours.encode(&mut payload);
+        assert!(!payload.is_empty());
+        let mut input = payload.as_slice();
+        assert_eq!(crate::protocol::Version::decode(&mut input), Ok(ours));
+        assert!(input.is_empty());
+        HandshakeMachine(State::AwaitingVersion {
+            nonce,
+            role: HandshakeRole::Inbound(payload),
+        })
     }
 
     pub(crate) fn receive(
@@ -396,21 +448,26 @@ impl HandshakeMachine {
         message: &crate::transport::Message,
     ) -> Result<HandshakeMachineStep, HandshakeError> {
         match self.0 {
-            State::AwaitingVersion { nonce } => {
+            State::AwaitingVersion { nonce, role } => {
                 if message.msg_type() != crate::protocol::VERSION {
                     return Err(HandshakeError::PreHandshakeMessage);
                 }
-                let theirs = receive_version(message, nonce)?;
+                let require_services = matches!(role, HandshakeRole::Outbound);
+                let theirs = receive_version(message, nonce, require_services)?;
                 let machine = HandshakeMachine(State::AwaitingVerack {
                     theirs,
                     addr_format: crate::addr_relay::AddrFormat::V1,
                     tx_id_kind: crate::tx_relay::IdKind::Txid,
                     messages_left: const { std::num::NonZeroU32::new(MESSAGE_COUNT_MAX - 1).unwrap() },
                 });
-                Ok(HandshakeMachineStep::Reply(
-                    machine,
-                    HandshakeOutbound::FeaturesAndVerack,
-                ))
+                let outbound = match role {
+                    HandshakeRole::Inbound(payload) => {
+                        assert!(!payload.is_empty());
+                        HandshakeOutbound::VersionAndFeaturesAndVerack(payload)
+                    }
+                    HandshakeRole::Outbound => HandshakeOutbound::FeaturesAndVerack,
+                };
+                Ok(HandshakeMachineStep::Reply(machine, outbound))
             }
             State::AwaitingVerack {
                 theirs,
@@ -452,6 +509,7 @@ impl HandshakeMachine {
 pub(crate) enum HandshakeOutbound {
     Version(Vec<u8>),
     FeaturesAndVerack,
+    VersionAndFeaturesAndVerack(Vec<u8>),
 }
 
 #[derive(Debug)]
@@ -460,8 +518,12 @@ pub(crate) enum PeerOutbound {
     Pong(u64),
     SendHeaders,
     GetAddr,
+    Addr(crate::addr_relay::AddrReply),
     GetHeaders(crate::protocol::GetHeaders),
+    Headers(crate::protocol::Headers),
     GetData(crate::protocol::GetData),
+    Block(Vec<u8>),
+    NotFound(crate::protocol::NotFound),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     Relay(crate::tx_relay::Outbound),
 }
@@ -685,6 +747,18 @@ impl WaitingState {
         work_min: crate::pow::Work,
     ) -> SyncingState {
         SyncingState::with_activity(self.activity, chain, work_min, self.salt, self.timestamp)
+    }
+
+    pub(crate) fn into_inbound_synced(self, work_min: crate::pow::Work) -> SyncedState {
+        SyncedState {
+            activity: self.activity,
+            sync: PostSyncState::Synced,
+            send_headers: SendHeadersState::Unsent,
+            work_min,
+            salt: Some(self.salt),
+            branch_tip: None,
+            chain_sync: ChainSync::passive(),
+        }
     }
 
     pub(crate) fn receive_local(
@@ -953,6 +1027,7 @@ impl PendingSyncedStateCommit {
 fn receive_version(
     message: &crate::transport::Message,
     nonce: u64,
+    require_services: bool,
 ) -> Result<crate::protocol::Version, HandshakeError> {
     assert_eq!(message.msg_type(), crate::protocol::VERSION);
 
@@ -962,9 +1037,10 @@ fn receive_version(
         Err(HandshakeError::Obsolete(theirs.version))
     } else if theirs.nonce == nonce {
         Err(HandshakeError::SelfConnection)
-    } else if !theirs
-        .services
-        .has(crate::protocol::ServiceFlags::NETWORK_WITNESS)
+    } else if require_services
+        && !theirs
+            .services
+            .has(crate::protocol::ServiceFlags::NETWORK_WITNESS)
     {
         Err(HandshakeError::MissingServices(theirs.services))
     } else {
@@ -1077,10 +1153,17 @@ impl PeerBest {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainSyncMode {
+    Enforce,
+    Passive,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ChainSync {
     best: Option<PeerBest>,
     timer: ChainSyncTimer,
+    mode: ChainSyncMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2083,6 +2166,21 @@ impl SyncingState {
 }
 
 impl SyncedState {
+    pub(crate) fn new_inbound(
+        work_min: crate::pow::Work,
+        salt: crate::headerssync::Salt,
+    ) -> SyncedState {
+        SyncedState {
+            activity: PeerActivity::default(),
+            sync: PostSyncState::Synced,
+            send_headers: SendHeadersState::Unsent,
+            work_min,
+            salt: Some(salt),
+            branch_tip: None,
+            chain_sync: ChainSync::passive(),
+        }
+    }
+
     #[cfg(any(test, fuzzing))]
     pub(crate) fn low_work_download(
         &self,
@@ -3215,9 +3313,26 @@ impl HeadersSyncTimer {
 }
 
 impl ChainSync {
+    const fn enforced(best: Option<PeerBest>) -> Self {
+        Self {
+            best,
+            timer: ChainSyncTimer::Off,
+            mode: ChainSyncMode::Enforce,
+        }
+    }
+
+    const fn passive() -> Self {
+        Self {
+            best: None,
+            timer: ChainSyncTimer::Off,
+            mode: ChainSyncMode::Passive,
+        }
+    }
+
     fn stall_elapsed(&self, now: std::time::Instant) -> Option<std::time::Duration> {
         match self.timer {
             ChainSyncTimer::BehindWarned(since) | ChainSyncTimer::Asked { since, .. } => {
+                assert_eq!(self.mode, ChainSyncMode::Enforce);
                 assert!(since <= now);
                 Some(now.duration_since(since))
             }
@@ -3231,6 +3346,10 @@ impl ChainSync {
         tip: crate::chain::Tip,
         synced: bool,
     ) -> Result<(ChainSync, bool, Option<StallWarning>), PeerError> {
+        if self.mode == ChainSyncMode::Passive {
+            assert!(matches!(self.timer, ChainSyncTimer::Off));
+            return Ok((self, false, None));
+        }
         let behind = is_behind(self.best, tip);
         let (timer, ask, stall) = match self.timer {
             _ if !behind => (ChainSyncTimer::Off, false, None),
@@ -3378,10 +3497,7 @@ fn finish_syncing_state_headers(
             work_min,
             salt,
             branch_tip,
-            chain_sync: ChainSync {
-                best,
-                timer: ChainSyncTimer::Off,
-            },
+            chain_sync: ChainSync::enforced(best),
         };
         SyncingStateReceived::Synced(Box::new(state), tip)
     }
@@ -4686,6 +4802,8 @@ pub(crate) mod fuzz {
                 0,
                 their_nonce,
                 crate::tx_relay::Relay::Transactions,
+                crate::protocol::ServiceFlags::NONE,
+                0,
             );
             theirs.version = super::PROTOCOL_VERSION_MIN + i32::from(self.signed_byte());
             theirs.services = match services_selector.checked_sub(1) {
@@ -9718,10 +9836,7 @@ mod tests {
             ),
             (None, genesis, false),
         ] {
-            let chain_sync = super::ChainSync {
-                best,
-                timer: super::ChainSyncTimer::Off,
-            };
+            let chain_sync = super::ChainSync::enforced(best);
             let (chain_sync, ask, stall) = chain_sync.tick(now, tip, true).unwrap();
             assert!(!ask);
             assert!(stall.is_none());
@@ -9932,10 +10047,7 @@ mod tests {
             )
             .unwrap();
         let tip = sync_chain.tip();
-        let chain_sync = super::ChainSync {
-            best: None,
-            timer: super::ChainSyncTimer::Off,
-        };
+        let chain_sync = super::ChainSync::enforced(None);
         assert_eq!(chain_sync.stall_elapsed(start), None);
         let (chain_sync, ask, stall) = chain_sync.tick(start, tip, true).unwrap();
         assert!(!ask);
@@ -11111,5 +11223,82 @@ mod tests {
             waiting.receive_local(&cmpct, start).unwrap_err(),
             super::PeerError::UnsolicitedBlockFlood
         );
+    }
+
+    #[test]
+    fn inbound_handshake_accepts_zero_services_and_passive_sync_does_not_timeout() {
+        use crate::serialize::Encode;
+        let peer_addr = crate::net::RemoteAddr::Socket("127.0.0.1:41000".parse().unwrap());
+        let machine = super::HandshakeMachine::begin_inbound(
+            peer_addr.clone(),
+            1_700_000_000,
+            0xaaaa,
+            crate::tx_relay::Relay::BlocksOnly,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            5,
+        );
+        let client_ver = super::our_version(
+            peer_addr,
+            1_700_000_000,
+            0xbbbb,
+            crate::tx_relay::Relay::Transactions,
+            crate::protocol::ServiceFlags::NONE,
+            0,
+        );
+        let mut ver_payload = Vec::new();
+        client_ver.encode(&mut ver_payload);
+        let ver_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::VERSION,
+            &ver_payload,
+        ));
+        let super::HandshakeMachineStep::Reply(machine, outbound) =
+            machine.receive(&ver_msg).unwrap()
+        else {
+            panic!("expected reply");
+        };
+        assert!(matches!(
+            outbound,
+            super::HandshakeOutbound::VersionAndFeaturesAndVerack(_)
+        ));
+        let verack_msg = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::VERACK,
+            &[],
+        ));
+        let super::HandshakeMachineStep::Done { version, .. } =
+            machine.receive(&verack_msg).unwrap()
+        else {
+            panic!("expected done");
+        };
+        assert_eq!(version.services(), crate::protocol::ServiceFlags::NONE);
+
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let headers = crate::fixtures::headers_on_genesis(2);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let tip = chain.tip();
+        let start = std::time::Instant::now();
+        let state = super::SyncedState::new_inbound(
+            crate::pow::Work::ZERO,
+            crate::headerssync::Salt::new([1, 2], 0),
+        );
+        let later = start + super::CHAIN_SYNC_TIMEOUT * 2 + super::HEADERS_TIMEOUT * 2;
+        let super::SyncedLocalTick::Done(state, outbound, _) =
+            state.tick_local(tip, later, 1).unwrap()
+        else {
+            panic!("passive inbound state must not request chain headers");
+        };
+        let (_, stalls) = outbound.into_parts();
+        assert!(
+            stalls
+                .iter()
+                .all(|stall| stall.kind() != super::StallKind::ChainSync)
+        );
+        assert!(state.is_synced());
     }
 }

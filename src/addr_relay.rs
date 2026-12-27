@@ -1,6 +1,4 @@
-use crate::serialize::Decode;
-#[cfg(any(test, fuzzing))]
-use crate::serialize::Encode;
+use crate::serialize::{Decode, Encode};
 
 const BIP155_ADDRESS_LENGTH_MAX: usize = 512;
 
@@ -18,10 +16,8 @@ const CJDNS_LENGTH: usize = 16;
 
 const IPV4_IN_IPV6_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 
-#[cfg(any(test, fuzzing))]
 const ADDR_V1_ENTRY_BYTES: usize = size_of::<u32>() + size_of::<u64>() + 16 + size_of::<u16>();
 
-#[cfg(any(test, fuzzing))]
 const ADDR_V2_ENTRY_FIXED_BYTES: usize =
     size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u16>();
 
@@ -31,6 +27,11 @@ const REFILL_TENTHS_PER_SECOND: u64 = 1;
 
 const TOKENS_TENTHS_MAX: u64 = 10_000;
 
+pub(crate) const GETADDR_CACHE_TTL_MIN_SECS: u64 = 21 * 3_600;
+pub(crate) const GETADDR_CACHE_TTL_JITTER_SECS: u64 = 6 * 3_600;
+pub(crate) const GETADDR_MAX_ADDRESSES: usize = crate::p2p_bounds::ADDR_COUNT_MAX;
+pub(crate) const GETADDR_MAX_PCT: u8 = 23;
+
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(IPV4_LENGTH == 4);
 const _: () = assert!(IPV6_LENGTH == 16);
@@ -38,11 +39,8 @@ const _: () = assert!(TORV3_LENGTH == 32);
 const _: () = assert!(IPV4_LENGTH < 0xfd);
 const _: () = assert!(IPV6_LENGTH < 0xfd);
 const _: () = assert!(TORV3_LENGTH < 0xfd);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(ADDR_V1_ENTRY_BYTES == 30);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(ADDR_V2_ENTRY_FIXED_BYTES == 8);
-#[cfg(any(test, fuzzing))]
 const _: () = assert!(
     3 + crate::p2p_bounds::ADDR_COUNT_MAX * (ADDR_V2_ENTRY_FIXED_BYTES + 9 + TORV3_LENGTH)
         <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize
@@ -50,6 +48,11 @@ const _: () = assert!(
 const _: () =
     assert!(TOKENS_TENTHS_MAX == crate::p2p_bounds::ADDR_COUNT_MAX as u64 * ADDRESS_COST_TENTHS);
 const _: () = assert!(REFILL_TENTHS_PER_SECOND * 10 == ADDRESS_COST_TENTHS);
+const _: () = assert!(GETADDR_CACHE_TTL_MIN_SECS == 75_600);
+const _: () = assert!(GETADDR_CACHE_TTL_JITTER_SECS == 21_600);
+const _: () = assert!(GETADDR_CACHE_TTL_MIN_SECS + GETADDR_CACHE_TTL_JITTER_SECS == 27 * 3_600);
+const _: () = assert!(GETADDR_MAX_ADDRESSES == crate::p2p_bounds::ADDR_COUNT_MAX);
+const _: () = assert!(GETADDR_MAX_PCT == 23);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddrError {
@@ -148,6 +151,13 @@ pub(crate) struct AddrBucket {
 }
 
 impl AddrBucket {
+    pub(crate) fn new(now: u64) -> AddrBucket {
+        AddrBucket {
+            tokens_tenths: ADDRESS_COST_TENTHS,
+            updated: now,
+        }
+    }
+
     pub(crate) fn getaddr_sent(now: u64) -> AddrBucket {
         AddrBucket {
             tokens_tenths: ADDRESS_COST_TENTHS + TOKENS_TENTHS_MAX,
@@ -202,7 +212,195 @@ impl AddrBucket {
     }
 }
 
-#[cfg(any(test, fuzzing))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedReply {
+    addresses: Vec<WireAddr>,
+    expires_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GetAddrCache {
+    ipv4: Option<CachedReply>,
+    ipv6: Option<CachedReply>,
+    onion: Option<CachedReply>,
+}
+
+impl GetAddrCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot_mut(&mut self, network: AddrNetwork) -> &mut Option<CachedReply> {
+        match network {
+            AddrNetwork::Ipv4 => &mut self.ipv4,
+            AddrNetwork::Ipv6 => &mut self.ipv6,
+            AddrNetwork::Onion => &mut self.onion,
+        }
+    }
+
+    pub(crate) fn reply<G: crate::netgroup::GroupMapper>(
+        &mut self,
+        network: AddrNetwork,
+        addrman: &crate::addrman::AddrMan<G>,
+        now: u64,
+        rng: &mut impl crate::addrman::AddrRng,
+    ) -> Vec<WireAddr> {
+        let cached = match self.slot_mut(network) {
+            Some(entry) if now < entry.expires_at => entry,
+            slot => {
+                let addresses = addrman.get_addr(GETADDR_MAX_ADDRESSES, GETADDR_MAX_PCT, now, rng);
+                assert!(addresses.len() <= GETADDR_MAX_ADDRESSES);
+                if addresses.is_empty() {
+                    return Vec::new();
+                }
+                let jitter = rng.next_u64() % GETADDR_CACHE_TTL_JITTER_SECS;
+                let ttl = GETADDR_CACHE_TTL_MIN_SECS + jitter;
+                assert!(ttl >= GETADDR_CACHE_TTL_MIN_SECS);
+                assert!(ttl < GETADDR_CACHE_TTL_MIN_SECS + GETADDR_CACHE_TTL_JITTER_SECS);
+                slot.insert(CachedReply {
+                    addresses,
+                    expires_at: now.saturating_add(ttl),
+                })
+            }
+        };
+        assert!(!cached.addresses.is_empty());
+        assert!(cached.addresses.len() <= GETADDR_MAX_ADDRESSES);
+        let mut reply = cached.addresses.clone();
+        shuffle(&mut reply, rng);
+        assert_eq!(reply.len(), cached.addresses.len());
+        reply
+    }
+}
+
+fn shuffle<T>(items: &mut [T], rng: &mut impl crate::addrman::AddrRng) {
+    assert!(items.len() <= GETADDR_MAX_ADDRESSES);
+    for index in (1..items.len()).rev() {
+        let bound = u64::try_from(index + 1).expect("slice length fits in u64");
+        let pick = usize::try_from(rng.next_u64() % bound).expect("pick fits in usize");
+        assert!(pick <= index);
+        items.swap(index, pick);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AddrReply {
+    format: AddrFormat,
+    addresses: Vec<WireAddr>,
+}
+
+impl AddrReply {
+    #[cfg(test)]
+    pub(crate) const fn format(&self) -> AddrFormat {
+        self.format
+    }
+
+    pub(crate) fn msg_type(&self) -> crate::protocol::MessageType {
+        match self.format {
+            AddrFormat::V1 => crate::protocol::ADDR,
+            AddrFormat::V2 => crate::protocol::ADDRV2,
+        }
+    }
+
+    pub(crate) fn encode_payload(&self) -> Vec<u8> {
+        assert!(!self.addresses.is_empty());
+        assert!(self.addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
+        let payload = encode(self.format, &self.addresses)
+            .expect("AddrReply holds at most ADDR_COUNT_MAX addresses");
+        assert!(!payload.is_empty());
+        assert!(payload.len() <= crate::p2p_bounds::PAYLOAD_LENGTH_MAX as usize);
+        payload
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InboundGetAddr {
+    Ready {
+        peer_network: AddrNetwork,
+        format: AddrFormat,
+    },
+    Replied,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerAddrKind {
+    Outbound {
+        bucket: AddrBucket,
+    },
+    Inbound {
+        bucket: AddrBucket,
+        getaddr: InboundGetAddr,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PeerAddrRelay {
+    kind: PeerAddrKind,
+}
+
+impl PeerAddrRelay {
+    pub(crate) fn outbound_full(now: u64) -> Self {
+        Self {
+            kind: PeerAddrKind::Outbound {
+                bucket: AddrBucket::getaddr_sent(now),
+            },
+        }
+    }
+
+    pub(crate) fn inbound(peer_addr: crate::net::NetAddr, format: AddrFormat, now: u64) -> Self {
+        Self {
+            kind: PeerAddrKind::Inbound {
+                bucket: AddrBucket::new(now),
+                getaddr: InboundGetAddr::Ready {
+                    peer_network: AddrNetwork::from_net_addr(peer_addr),
+                    format,
+                },
+            },
+        }
+    }
+
+    pub(crate) fn on_addr_payload(
+        &mut self,
+        format: AddrFormat,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<Received, AddrError> {
+        match &mut self.kind {
+            PeerAddrKind::Outbound { bucket } | PeerAddrKind::Inbound { bucket, .. } => {
+                bucket.receive_payload(format, payload, now)
+            }
+        }
+    }
+
+    pub(crate) fn on_getaddr<G: crate::netgroup::GroupMapper>(
+        &mut self,
+        cache: &mut GetAddrCache,
+        addrman: &crate::addrman::AddrMan<G>,
+        now: u64,
+        rng: &mut impl crate::addrman::AddrRng,
+    ) -> Option<AddrReply> {
+        let PeerAddrKind::Inbound { getaddr, .. } = &mut self.kind else {
+            return None;
+        };
+        let InboundGetAddr::Ready {
+            peer_network,
+            format,
+        } = std::mem::replace(getaddr, InboundGetAddr::Replied)
+        else {
+            return None;
+        };
+        let mut addresses = cache.reply(peer_network, addrman, now, rng);
+        if format == AddrFormat::V1 {
+            addresses.retain(|entry| entry.addr.ip().is_some());
+        }
+        if addresses.is_empty() {
+            return None;
+        }
+        assert!(!addresses.is_empty());
+        assert!(addresses.len() <= crate::p2p_bounds::ADDR_COUNT_MAX);
+        Some(AddrReply { format, addresses })
+    }
+}
+
 pub(crate) fn encode(format: AddrFormat, addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     match format {
         AddrFormat::V1 => encode_v1(addrs),
@@ -217,7 +415,6 @@ pub(crate) fn decode(format: AddrFormat, input: &mut &[u8]) -> Result<Vec<WireAd
     }
 }
 
-#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_v1(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     if crate::p2p_bounds::check_addr_count(addrs.len()).is_err() {
         return Err(AddrError::TooMany(addrs.len()));
@@ -249,7 +446,6 @@ pub(crate) fn encode_v1(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     Ok(out)
 }
 
-#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_v2(addrs: &[WireAddr]) -> Result<Vec<u8>, AddrError> {
     if crate::p2p_bounds::check_addr_count(addrs.len()).is_err() {
         return Err(AddrError::TooMany(addrs.len()));
@@ -1373,5 +1569,102 @@ mod tests {
         let mut cursor_v1 = encoded_v1.as_slice();
         assert_eq!(super::decode_v1(&mut cursor_v1).unwrap(), vec![entries[0]]);
         assert!(cursor_v1.is_empty());
+    }
+
+    #[test]
+    fn getaddr_cache_and_inbound_relay_reply_once_per_connection_in_v1_and_v2() {
+        struct LocalRng(u64);
+        impl crate::addrman::AddrRng for LocalRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                self.0
+            }
+        }
+        let mut rng = LocalRng(0x5eed);
+        let mut addrman = crate::addrman::AddrMan::new(
+            [7_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let now = 1_700_000_000;
+        let source = crate::net::NetAddr::from(std::net::Ipv4Addr::new(9, 9, 9, 9));
+        for octet in 1_u8..=12 {
+            let addr = crate::net::NetSocketAddr::from(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(23, octet, 0, 1),
+                8333,
+            )));
+            addrman.add(addr, 1, now, source, 0, now, &mut rng);
+        }
+        let mut cache = super::GetAddrCache::new();
+        let peer_ip = crate::net::NetAddr::from(std::net::Ipv4Addr::new(198, 51, 100, 1));
+        let mut peer_v1 = super::PeerAddrRelay::inbound(peer_ip, super::AddrFormat::V1, now);
+        let mut peer_v2 = super::PeerAddrRelay::inbound(peer_ip, super::AddrFormat::V2, now);
+        let mut outbound = super::PeerAddrRelay::outbound_full(now);
+
+        let reply_v1 = peer_v1
+            .on_getaddr(&mut cache, &addrman, now, &mut rng)
+            .expect("first v1 getaddr replies");
+        assert_eq!(reply_v1.format(), super::AddrFormat::V1);
+        assert_eq!(reply_v1.msg_type(), crate::protocol::ADDR);
+        let payload_v1 = reply_v1.encode_payload();
+        let mut cursor_v1 = payload_v1.as_slice();
+        assert!(!super::decode_v1(&mut cursor_v1).unwrap().is_empty());
+        assert!(
+            peer_v1
+                .on_getaddr(&mut cache, &addrman, now + 1, &mut rng)
+                .is_none()
+        );
+
+        let reply_v2 = peer_v2
+            .on_getaddr(&mut cache, &addrman, now + 1, &mut rng)
+            .expect("first v2 getaddr replies");
+        assert_eq!(reply_v2.format(), super::AddrFormat::V2);
+        assert_eq!(reply_v2.msg_type(), crate::protocol::ADDRV2);
+        let payload_v2 = reply_v2.encode_payload();
+        let mut cursor_v2 = payload_v2.as_slice();
+        assert!(!super::decode_v2(&mut cursor_v2).unwrap().is_empty());
+        assert!(
+            peer_v2
+                .on_getaddr(&mut cache, &addrman, now + 2, &mut rng)
+                .is_none()
+        );
+
+        assert!(
+            outbound
+                .on_getaddr(&mut cache, &addrman, now, &mut rng)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn getaddr_cache_does_not_cache_empty_addrman_reply() {
+        struct LocalRng(u64);
+        impl crate::addrman::AddrRng for LocalRng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+                self.0
+            }
+        }
+        let mut rng = LocalRng(0xbeef);
+        let mut addrman = crate::addrman::AddrMan::new(
+            [9_u8; 32],
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let now = 1_700_000_000;
+        let mut cache = super::GetAddrCache::new();
+        let empty = cache.reply(super::AddrNetwork::Ipv4, &addrman, now, &mut rng);
+        assert!(empty.is_empty());
+
+        let source = crate::net::NetAddr::from(std::net::Ipv4Addr::new(9, 9, 9, 9));
+        for octet in 1_u8..=8 {
+            let addr = crate::net::NetSocketAddr::from(std::net::SocketAddr::from((
+                std::net::Ipv4Addr::new(23, octet, 0, 1),
+                8333,
+            )));
+            addrman.add(addr, 1, now + 1, source, 0, now + 1, &mut rng);
+        }
+        let populated = cache.reply(super::AddrNetwork::Ipv4, &addrman, now + 1, &mut rng);
+        assert!(!populated.is_empty());
     }
 }

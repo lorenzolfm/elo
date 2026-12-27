@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--zmqpubsequence [<ip>:]<port>] [--v1 | --no-v1] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--zmqpubsequence [<ip>:]<port>] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -319,11 +319,12 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 35 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 39 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
 `rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`,
-`zmqpubrawtx`, `zmqpubhashtx`, `zmqpubsequence`, `v1`,
+`zmqpubrawtx`, `zmqpubhashtx`, `zmqpubsequence`, `v1`, `listen`, `bind`, `port`,
+`maxconnections`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and

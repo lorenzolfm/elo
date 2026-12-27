@@ -7478,6 +7478,57 @@ impl ChainInner {
         Some(self.header_info_at(self.header_height(hash)?))
     }
 
+    pub(crate) fn headers_for_locator(
+        &self,
+        locator: &[bitcoin_hashes::sha256d::Hash],
+        hash_stop: bitcoin_hashes::sha256d::Hash,
+        count_max: usize,
+    ) -> Vec<crate::block::BlockHeader> {
+        let limit = count_max.min(crate::p2p_bounds::HEADERS_COUNT_MAX);
+        if limit == 0 {
+            return Vec::new();
+        }
+        let stop_enabled = hash_stop != bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        let tip_height = self.tip().height();
+        if locator.is_empty() {
+            if !stop_enabled {
+                return Vec::new();
+            }
+            return self
+                .header_height(hash_stop)
+                .filter(|&height| height <= tip_height)
+                .map(|height| vec![*self.header_at(height)])
+                .unwrap_or_default();
+        }
+        let start = locator
+            .iter()
+            .find_map(|hash| {
+                self.header_height(*hash)
+                    .filter(|&height| height <= tip_height)
+            })
+            .unwrap_or(0);
+        assert!(start <= tip_height);
+        let first = start.saturating_add(1);
+        if first > tip_height {
+            return Vec::new();
+        }
+        let end = tip_height
+            .saturating_add(1)
+            .min(first.saturating_add(limit));
+        assert!(first < end);
+        let mut headers = Vec::with_capacity(end - first);
+        for height in first..end {
+            let header = *self.header_at(height);
+            headers.push(header);
+            if stop_enabled && header.hash() == hash_stop {
+                break;
+            }
+        }
+        assert!(headers.len() <= limit);
+        assert!(headers.len() <= crate::p2p_bounds::HEADERS_COUNT_MAX);
+        headers
+    }
+
     pub(crate) fn connected_headers(
         &self,
         first: bitcoin_hashes::sha256d::Hash,
@@ -20677,5 +20728,32 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn headers_for_locator_handles_empty_locator_with_and_without_hash_stop() {
+        let network = crate::chainparams::Network::Regtest;
+        let mut chain = super::Chain::new(network);
+        let headers = crate::fixtures::headers_on_genesis(3);
+        chain
+            .extend(
+                crate::fixtures::headers_batch(&headers),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+        let inner = chain.inner.borrow();
+        let zero = bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]);
+        let unknown = bitcoin_hashes::sha256d::Hash::from_byte_array([0xab; 32]);
+
+        assert!(inner.headers_for_locator(&[], zero, 2000).is_empty());
+        assert!(inner.headers_for_locator(&[], unknown, 2000).is_empty());
+        assert_eq!(
+            inner.headers_for_locator(&[], headers[1].hash(), 2000),
+            vec![headers[1]]
+        );
+        assert_eq!(
+            inner.headers_for_locator(&[headers[0].hash()], headers[1].hash(), 2000),
+            vec![headers[1]]
+        );
     }
 }

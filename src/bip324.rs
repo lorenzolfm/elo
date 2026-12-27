@@ -871,10 +871,6 @@ impl HkdfSha256 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     Initiator,
-    #[cfg_attr(
-        not(any(test, fuzzing)),
-        expect(dead_code, reason = "inbound v2 in #68")
-    )]
     Responder,
 }
 

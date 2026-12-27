@@ -1,3 +1,4 @@
+pub use crate::protocol::ServiceFlags;
 use crate::serialize::Encode;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
@@ -2172,6 +2173,107 @@ async fn v2_handshake_stream(
     }
 }
 
+async fn v2_responder_handshake_stream(
+    mut stream: tokio::net::TcpStream,
+    network: crate::chainparams::Network,
+    initial_received: &[u8],
+) -> Result<(tokio::net::TcpStream, Box<crate::transport::V2Transport>), HandshakeError> {
+    assert!(!initial_received.is_empty());
+    assert!(
+        initial_received.len()
+            <= crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE
+    );
+    let (key_pair, garbage) = match tokio::task::spawn_blocking(v2_entropy).await {
+        Ok(result) => result.map_err(HandshakeError::Entropy)?,
+        Err(error) => panic!("v2 entropy task failed: {error}"),
+    };
+    let (mut handshake, initial) =
+        crate::transport::V2Handshake::start_responder(network, key_pair, garbage);
+    stream
+        .write_all(&initial)
+        .await
+        .map_err(HandshakeError::Io)?;
+
+    let mut slice = initial_received;
+    let mut buf = [0u8; crate::transport::V2_READ_BUF_LEN];
+    loop {
+        while !slice.is_empty() {
+            match handshake
+                .feed(&mut slice)
+                .map_err(HandshakeError::Transport)?
+            {
+                crate::transport::V2HandshakeStep::NeedMore(next) => {
+                    assert!(slice.is_empty());
+                    handshake = next;
+                }
+                crate::transport::V2HandshakeStep::KeyReceived(key) => {
+                    let (reply, next) =
+                        match tokio::task::spawn_blocking(move || key.derive_reply()).await {
+                            Ok(derived) => derived,
+                            Err(error) => panic!("v2 key exchange task failed: {error}"),
+                        };
+                    stream.write_all(&reply).await.map_err(HandshakeError::Io)?;
+                    handshake = next;
+                }
+                crate::transport::V2HandshakeStep::Ready(mut transport) => {
+                    transport.push_unread(slice);
+                    return Ok((stream, transport));
+                }
+            }
+        }
+        let count = stream.read(&mut buf).await.map_err(HandshakeError::Io)?;
+        if count == 0 {
+            return Err(HandshakeError::Closed);
+        }
+        slice = &buf[..count];
+    }
+}
+
+async fn accept_transport(
+    mut stream: tokio::net::TcpStream,
+    network: crate::chainparams::Network,
+    transport: Transport,
+) -> Result<PeerSocket, HandshakeError> {
+    const V1_PREFIX_LEN: usize =
+        crate::chainparams::MAGIC_SIZE + crate::protocol::MESSAGE_TYPE_SIZE;
+    const { assert!(V1_PREFIX_LEN < crate::transport::MESSAGE_HEADER_SIZE) };
+    if transport == Transport::V1Only {
+        return Ok(PeerSocket::v1(stream, network));
+    }
+    let mut v1_prefix = [0u8; V1_PREFIX_LEN];
+    v1_prefix[..crate::chainparams::MAGIC_SIZE].copy_from_slice(&network.magic());
+    v1_prefix[crate::chainparams::MAGIC_SIZE..]
+        .copy_from_slice(crate::protocol::VERSION.as_bytes());
+    let mut received = [0u8; V1_PREFIX_LEN];
+    let mut filled = 0;
+    while filled < v1_prefix.len() {
+        let count = stream
+            .read(&mut received[filled..])
+            .await
+            .map_err(HandshakeError::Io)?;
+        if count == 0 {
+            return Err(HandshakeError::Closed);
+        }
+        filled += count;
+        assert!(filled <= v1_prefix.len());
+        if received[..filled] != v1_prefix[..filled] {
+            let (stream, v2) =
+                v2_responder_handshake_stream(stream, network, &received[..filled]).await?;
+            return Ok(PeerSocket::v2(stream, v2));
+        }
+    }
+    assert_eq!(filled, V1_PREFIX_LEN);
+    Ok(PeerSocket::v1_with_prefix(stream, network, &received))
+}
+
+pub fn listen_p2p(
+    address: std::net::SocketAddr,
+) -> Result<tokio::net::TcpListener, std::io::Error> {
+    let listener = std::net::TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    tokio::net::TcpListener::from_std(listener)
+}
+
 fn map_read_error(error: crate::transport::ReadError) -> ReceiveError {
     match error {
         crate::transport::ReadError::Io(error) => ReceiveError::Io(error),
@@ -2253,18 +2355,16 @@ fn salt_words() -> std::io::Result<([u64; 2], usize)> {
     ))
 }
 
-pub(crate) const OWNER_INBOX_CAPACITY: usize = 256;
+pub(crate) const OWNER_INBOX_CAPACITY: usize = 1024;
 
 pub(crate) const PEER_INBOX_MESSAGES_MAX: usize = 2;
 
 pub(crate) const PEER_OUTBOX_CAPACITY: usize = 64;
 
-const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * 4);
+const _: () = assert!(OWNER_INBOX_CAPACITY >= crate::peer_manager::PEERS_COUNT_MAX * 4);
 const _: () = assert!(PEER_INBOX_MESSAGES_MAX >= 1);
-const _: () = assert!(
-    crate::peer_manager::TOTAL_PEERS_WITH_EXTRA_MAX * PEER_INBOX_MESSAGES_MAX
-        < OWNER_INBOX_CAPACITY
-);
+const _: () =
+    assert!(crate::peer_manager::PEERS_COUNT_MAX * PEER_INBOX_MESSAGES_MAX < OWNER_INBOX_CAPACITY);
 const _: () = assert!(PEER_OUTBOX_CAPACITY >= 16);
 
 struct PeerReceiveSlot {
@@ -2518,11 +2618,18 @@ pub(crate) enum ConnToOwner {
         address: RemoteAddr,
         role: crate::peer_manager::PeerRole,
         version: crate::protocol::Version,
+        addr_format: crate::addr_relay::AddrFormat,
         tx_id_kind: crate::tx_relay::IdKind,
         session_id: Option<[u8; crate::bip324::SESSION_ID_LEN]>,
         handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
         handshake_received: Vec<(crate::protocol::MessageType, usize)>,
         traffic: ConnTraffic,
+    },
+    InboundFailed {
+        peer_id: crate::peer_manager::PeerId,
+        handshake_sent: Vec<(crate::protocol::MessageType, usize)>,
+        handshake_received: Vec<(crate::protocol::MessageType, usize)>,
+        error: HandshakeError,
     },
     DialFailed {
         peer_id: crate::peer_manager::PeerId,
@@ -2562,7 +2669,7 @@ pub(crate) enum ConnToOwner {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "connection task needs peer metadata, network, transport, proxy config, bans, owner channels, and receive byte budget"
+    reason = "connection task needs peer metadata, network, transport, proxy config, local version fields, bans, owner channels, and receive byte budget"
 )]
 pub(crate) fn spawn_connection(
     peer_id: crate::peer_manager::PeerId,
@@ -2571,6 +2678,8 @@ pub(crate) fn spawn_connection(
     network: crate::chainparams::Network,
     transport: Transport,
     proxy: ProxyConfig,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
     banned: Vec<crate::ban::Subnet>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
     receive_budget: ReceiveBudget,
@@ -2586,7 +2695,43 @@ pub(crate) fn spawn_connection(
         network,
         transport,
         proxy,
+        local_services,
+        start_height,
         banned,
+        to_owner,
+        from_owner_rx,
+        receive_budget,
+    ));
+    (from_owner_tx, handle)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inbound connection task needs peer id, socket, address, network, transport, local version fields, owner channels, and receive byte budget"
+)]
+pub(crate) fn spawn_inbound_connection(
+    peer_id: crate::peer_manager::PeerId,
+    stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    network: crate::chainparams::Network,
+    transport: Transport,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
+    to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
+    receive_budget: ReceiveBudget,
+) -> (
+    tokio::sync::mpsc::Sender<OwnerToConn>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (from_owner_tx, from_owner_rx) = tokio::sync::mpsc::channel(PEER_OUTBOX_CAPACITY);
+    let handle = tokio::spawn(run_inbound_connection(
+        peer_id,
+        stream,
+        peer_addr,
+        network,
+        transport,
+        local_services,
+        start_height,
         to_owner,
         from_owner_rx,
         receive_budget,
@@ -2680,6 +2825,19 @@ impl PeerSocket {
         }
     }
 
+    fn v1_with_prefix(
+        stream: tokio::net::TcpStream,
+        network: crate::chainparams::Network,
+        prefix: &[u8],
+    ) -> PeerSocket {
+        PeerSocket {
+            stream: tokio::io::BufReader::with_capacity(PEER_READ_BUF_CAPACITY, stream),
+            framing: crate::transport::PeerFraming::v1_with_prefix(network, prefix),
+            traffic: PeerTraffic::default(),
+            receive_progress: ReceiveProgress::Boundary,
+        }
+    }
+
     fn v2(
         stream: tokio::net::TcpStream,
         transport: Box<crate::transport::V2Transport>,
@@ -2730,6 +2888,19 @@ impl PeerSocket {
                 }
                 Ok(())
             }
+            crate::net_processing::HandshakeOutbound::VersionAndFeaturesAndVerack(payload) => {
+                let len = self.send(crate::protocol::VERSION, payload).await?;
+                sent.push((crate::protocol::VERSION, len));
+                for msg_type in [
+                    crate::protocol::WTXIDRELAY,
+                    crate::protocol::SENDADDRV2,
+                    crate::protocol::VERACK,
+                ] {
+                    let len = self.send(msg_type, &[]).await?;
+                    sent.push((msg_type, len));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -2737,34 +2908,67 @@ impl PeerSocket {
         &mut self,
         outbound: &crate::net_processing::PeerOutbound,
     ) -> Result<(crate::protocol::MessageType, usize), RunError> {
-        let (msg_type, payload) = match outbound {
-            crate::net_processing::PeerOutbound::Ping(nonce) => {
-                (crate::protocol::PING, nonce_payload(*nonce))
-            }
-            crate::net_processing::PeerOutbound::Pong(nonce) => {
-                (crate::protocol::PONG, nonce_payload(*nonce))
-            }
-            crate::net_processing::PeerOutbound::SendHeaders => {
-                (crate::protocol::SENDHEADERS, Vec::new())
-            }
-            crate::net_processing::PeerOutbound::GetAddr => (crate::protocol::GETADDR, Vec::new()),
-            crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
-                let mut payload = Vec::new();
-                get_headers.encode(&mut payload);
-                (crate::protocol::GETHEADERS, payload)
-            }
-            crate::net_processing::PeerOutbound::GetData(get_data) => {
-                let mut payload = Vec::new();
-                get_data.encode(&mut payload);
-                (crate::protocol::GETDATA, payload)
-            }
-            crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
-                let mut payload = Vec::new();
-                get_block_txn.encode(&mut payload);
-                (crate::protocol::GETBLOCKTXN, payload)
-            }
-            crate::net_processing::PeerOutbound::Relay(outbound) => outbound.payload(),
-        };
+        let (msg_type, payload): (crate::protocol::MessageType, std::borrow::Cow<'_, [u8]>) =
+            match outbound {
+                crate::net_processing::PeerOutbound::Ping(nonce) => (
+                    crate::protocol::PING,
+                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
+                ),
+                crate::net_processing::PeerOutbound::Pong(nonce) => (
+                    crate::protocol::PONG,
+                    std::borrow::Cow::Owned(nonce_payload(*nonce)),
+                ),
+                crate::net_processing::PeerOutbound::SendHeaders => (
+                    crate::protocol::SENDHEADERS,
+                    std::borrow::Cow::Borrowed(&[]),
+                ),
+                crate::net_processing::PeerOutbound::GetAddr => {
+                    (crate::protocol::GETADDR, std::borrow::Cow::Borrowed(&[]))
+                }
+                crate::net_processing::PeerOutbound::Addr(reply) => (
+                    reply.msg_type(),
+                    std::borrow::Cow::Owned(reply.encode_payload()),
+                ),
+                crate::net_processing::PeerOutbound::GetHeaders(get_headers) => {
+                    let mut payload = Vec::new();
+                    get_headers.encode(&mut payload);
+                    (
+                        crate::protocol::GETHEADERS,
+                        std::borrow::Cow::Owned(payload),
+                    )
+                }
+                crate::net_processing::PeerOutbound::Headers(headers) => {
+                    let mut payload = Vec::new();
+                    headers.encode(&mut payload);
+                    (crate::protocol::HEADERS, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::GetData(get_data) => {
+                    let mut payload = Vec::new();
+                    get_data.encode(&mut payload);
+                    (crate::protocol::GETDATA, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::Block(raw_block) => (
+                    crate::protocol::BLOCK,
+                    std::borrow::Cow::Borrowed(raw_block.as_slice()),
+                ),
+                crate::net_processing::PeerOutbound::NotFound(not_found) => {
+                    let mut payload = Vec::new();
+                    not_found.encode(&mut payload);
+                    (crate::protocol::NOTFOUND, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
+                    let mut payload = Vec::new();
+                    get_block_txn.encode(&mut payload);
+                    (
+                        crate::protocol::GETBLOCKTXN,
+                        std::borrow::Cow::Owned(payload),
+                    )
+                }
+                crate::net_processing::PeerOutbound::Relay(outbound) => {
+                    let (msg_type, payload) = outbound.payload();
+                    (msg_type, std::borrow::Cow::Owned(payload))
+                }
+            };
         let send = self.send(msg_type, &payload);
         match tokio::time::timeout(SEND_TIMEOUT, send).await {
             Ok(Ok(wire_length)) => Ok((msg_type, wire_length)),
@@ -2972,18 +3176,25 @@ struct HandshakeOutcome {
         (
             PeerSocket,
             crate::protocol::Version,
+            crate::addr_relay::AddrFormat,
             crate::tx_relay::IdKind,
         ),
         HandshakeError,
     >,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "connection handshake needs dial target, stream, relay mode, transport choice, proxy config, local version fields, and network"
+)]
 async fn run_connection_handshake(
     target: &DialTarget,
     stream: tokio::net::TcpStream,
     relay: crate::tx_relay::Relay,
     try_v2: bool,
     proxy: ProxyConfig,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
     network: crate::chainparams::Network,
 ) -> HandshakeOutcome {
     let mut v2_fallback = false;
@@ -3009,8 +3220,14 @@ async fn run_connection_handshake(
         } else {
             PeerSocket::v1(stream, network)
         };
-        let (mut machine, outbound) =
-            crate::net_processing::HandshakeMachine::begin(address, timestamp(), nonce(), relay);
+        let (mut machine, outbound) = crate::net_processing::HandshakeMachine::begin_with_local(
+            address,
+            timestamp(),
+            nonce(),
+            relay,
+            local_services,
+            start_height,
+        );
         socket
             .send_handshake_outbound(&outbound, &mut sent)
             .await
@@ -3032,7 +3249,7 @@ async fn run_connection_handshake(
                 }
                 crate::net_processing::HandshakeMachineStep::Done {
                     version,
-                    addr_format: _addr_format,
+                    addr_format,
                     tx_id_kind,
                 } => {
                     let mut payload = Vec::new();
@@ -3042,7 +3259,7 @@ async fn run_connection_handshake(
                         .await
                         .map_err(HandshakeError::Io)?;
                     sent.push((crate::protocol::SENDCMPCT, len));
-                    return Ok((socket, version, tx_id_kind));
+                    return Ok((socket, version, addr_format, tx_id_kind));
                 }
             }
         }
@@ -3058,7 +3275,7 @@ async fn run_connection_handshake(
         received.len()
             <= usize::try_from(crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX).unwrap()
     );
-    if let Ok((ref socket, _, _)) = result {
+    if let Ok((ref socket, _, _, _)) = result {
         assert_eq!(socket.session_id().is_some(), try_v2 && !v2_fallback);
         assert!(sent.len() >= 2);
         assert!(received.len() >= 2);
@@ -3069,6 +3286,65 @@ async fn run_connection_handshake(
         received,
         result,
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inbound handshake needs socket, address, relay mode, transport, local version fields, network, and traffic logs"
+)]
+async fn exchange_inbound_handshake(
+    stream: tokio::net::TcpStream,
+    address: RemoteAddr,
+    relay: crate::tx_relay::Relay,
+    transport: Transport,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
+    network: crate::chainparams::Network,
+    sent: &mut Vec<(crate::protocol::MessageType, usize)>,
+    received: &mut Vec<(crate::protocol::MessageType, usize)>,
+) -> Result<
+    (
+        PeerSocket,
+        crate::protocol::Version,
+        crate::addr_relay::AddrFormat,
+        crate::tx_relay::IdKind,
+    ),
+    HandshakeError,
+> {
+    let mut socket = accept_transport(stream, network, transport).await?;
+    let mut machine = crate::net_processing::HandshakeMachine::begin_inbound(
+        address,
+        timestamp(),
+        nonce(),
+        relay,
+        local_services,
+        start_height,
+    );
+    for _ in 0..crate::net_processing::HandshakeMachine::MESSAGE_COUNT_MAX {
+        let message = socket.receive().await?;
+        received.push((message.msg_type(), message.wire_length()));
+        match machine
+            .receive(&message)
+            .map_err(HandshakeError::NetProcessing)?
+        {
+            crate::net_processing::HandshakeMachineStep::Wait(next) => machine = next,
+            crate::net_processing::HandshakeMachineStep::Reply(next, outbound) => {
+                socket
+                    .send_handshake_outbound(&outbound, sent)
+                    .await
+                    .map_err(HandshakeError::Io)?;
+                machine = next;
+            }
+            crate::net_processing::HandshakeMachineStep::Done {
+                version,
+                addr_format,
+                tx_id_kind,
+            } => {
+                return Ok((socket, version, addr_format, tx_id_kind));
+            }
+        }
+    }
+    unreachable!("handshake machine bounds received messages to MESSAGE_COUNT_MAX");
 }
 
 enum ConnLoopEvent {
@@ -3100,7 +3376,7 @@ async fn next_conn_event(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "connection task owns peer metadata, transport and proxy config, bans, owner channels, and receive byte budget"
+    reason = "connection task owns peer metadata, transport and proxy config, local version fields, bans, owner channels, and receive byte budget"
 )]
 async fn run_connection(
     peer_id: crate::peer_manager::PeerId,
@@ -3109,9 +3385,11 @@ async fn run_connection(
     network: crate::chainparams::Network,
     transport: Transport,
     proxy: ProxyConfig,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
     banned: Vec<crate::ban::Subnet>,
     to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
-    mut from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
+    from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
     receive_budget: ReceiveBudget,
 ) {
     let plan = match resolve_dial_plan(&destination, proxy, None)
@@ -3152,8 +3430,17 @@ async fn run_connection(
         };
     let address = target.remote_addr();
     let try_v2 = crate::transport::should_try_v2(transport, None);
-    let handshake =
-        run_connection_handshake(&target, stream, role.relay(), try_v2, proxy, network).await;
+    let handshake = run_connection_handshake(
+        &target,
+        stream,
+        role.relay(),
+        try_v2,
+        proxy,
+        local_services,
+        start_height,
+        network,
+    )
+    .await;
     if handshake.v2_fallback {
         assert!(try_v2);
         if to_owner
@@ -3166,7 +3453,7 @@ async fn run_connection(
             return;
         }
     }
-    let (mut socket, version, tx_id_kind) = match handshake.result {
+    let (socket, version, addr_format, tx_id_kind) = match handshake.result {
         Ok(ready) => ready,
         Err(error) => {
             let _ = to_owner
@@ -3191,6 +3478,7 @@ async fn run_connection(
             address,
             role,
             version,
+            addr_format,
             tx_id_kind,
             session_id,
             handshake_sent: handshake.sent,
@@ -3203,6 +3491,104 @@ async fn run_connection(
         return;
     }
 
+    run_connected_loop(peer_id, socket, from_owner, to_owner, receive_budget).await;
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "inbound connection task owns peer id, socket, address, network, transport, local version fields, owner channels, and receive byte budget"
+)]
+async fn run_inbound_connection(
+    peer_id: crate::peer_manager::PeerId,
+    stream: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
+    network: crate::chainparams::Network,
+    transport: Transport,
+    local_services: crate::protocol::ServiceFlags,
+    start_height: i32,
+    to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
+    from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
+    receive_budget: ReceiveBudget,
+) {
+    let net_socket = NetSocketAddr::from_socket_addr(peer_addr);
+    let address = RemoteAddr::Socket(net_socket);
+    let role = crate::peer_manager::PeerRole::Inbound;
+    let mut handshake_sent = Vec::new();
+    let mut handshake_received = Vec::new();
+    let exchanged = tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        exchange_inbound_handshake(
+            stream,
+            address.clone(),
+            role.relay(),
+            transport,
+            local_services,
+            start_height,
+            network,
+            &mut handshake_sent,
+            &mut handshake_received,
+        ),
+    )
+    .await
+    .map_err(|_| HandshakeError::HandshakeTimeout)
+    .and_then(|result| result);
+    let (socket, version, addr_format, tx_id_kind) = match exchanged {
+        Ok(ready) => ready,
+        Err(error) => {
+            let _ = to_owner
+                .send(ConnToOwner::InboundFailed {
+                    peer_id,
+                    handshake_sent,
+                    handshake_received,
+                    error,
+                })
+                .await;
+            return;
+        }
+    };
+    let Some(peer_address) = PeerAddress::from_net_socket(net_socket) else {
+        let _ = to_owner
+            .send(ConnToOwner::InboundFailed {
+                peer_id,
+                handshake_sent,
+                handshake_received,
+                error: HandshakeError::Closed,
+            })
+            .await;
+        return;
+    };
+    let session_id = socket.session_id();
+    let traffic = ConnTraffic::from(socket.traffic);
+    if to_owner
+        .send(ConnToOwner::Connected {
+            peer_id,
+            destination: Destination::Address(peer_address),
+            address,
+            role,
+            version,
+            addr_format,
+            tx_id_kind,
+            session_id,
+            handshake_sent,
+            handshake_received,
+            traffic,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    run_connected_loop(peer_id, socket, from_owner, to_owner, receive_budget).await;
+}
+
+async fn run_connected_loop(
+    peer_id: crate::peer_manager::PeerId,
+    mut socket: PeerSocket,
+    mut from_owner: tokio::sync::mpsc::Receiver<OwnerToConn>,
+    to_owner: tokio::sync::mpsc::Sender<ConnToOwner>,
+    receive_budget: ReceiveBudget,
+) {
     let peer_budget = receive_budget.register_peer(peer_id).await;
 
     loop {
@@ -3698,6 +4084,8 @@ mod tests {
             crate::chainparams::Network::Regtest,
             transport,
             super::ProxyConfig::default(),
+            crate::protocol::ServiceFlags::NONE,
+            0,
             Vec::new(),
             to_owner,
             super::ReceiveBudget::new(),
@@ -3791,6 +4179,8 @@ mod tests {
                 crate::tx_relay::Relay::Transactions,
                 try_v2,
                 super::ProxyConfig::default(),
+                crate::protocol::ServiceFlags::NONE,
+                0,
                 crate::chainparams::Network::Regtest,
             );
             let outcome = tokio::time::timeout(super::HANDSHAKE_TIMEOUT * 2, handshake)
@@ -5537,6 +5927,8 @@ mod tests {
                 crate::chainparams::Network::Regtest,
                 super::Transport::V1Only,
                 super::ProxyConfig::default(),
+                crate::protocol::ServiceFlags::NONE,
+                0,
                 Vec::new(),
                 to_owner_tx,
                 budget.clone(),

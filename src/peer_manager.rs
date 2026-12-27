@@ -1,6 +1,8 @@
 pub use crate::addr_relay::AddrFormat;
 pub use crate::p2p_bounds::PeerId;
 
+pub const PEERS_COUNT_MAX: usize = crate::p2p_bounds::PEERS_COUNT_MAX;
+
 pub const OUTBOUND_FULL_MAX: usize = 8;
 
 pub const BLOCK_RELAY_ONLY_MAX: usize = 2;
@@ -19,6 +21,9 @@ pub const OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX: usize =
     OUTBOUND_AUTOMATIC_MAX + EXTRA_OUTBOUND_FULL_MAX;
 
 pub const TOTAL_PEERS_WITH_EXTRA_MAX: usize = TOTAL_PEERS_MAX + EXTRA_OUTBOUND_FULL_MAX;
+
+pub const INBOUND_PEERS_MAX: usize =
+    crate::p2p_bounds::PEERS_COUNT_MAX - TOTAL_PEERS_WITH_EXTRA_MAX;
 
 pub const DIAL_TIMEOUT_SECS_DEFAULT: u64 = 65;
 
@@ -51,14 +56,16 @@ pub enum PeerRole {
     BlockRelayOnly,
     Feeler,
     Manual,
+    Inbound,
 }
 
 impl PeerRole {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::OutboundFull,
         Self::BlockRelayOnly,
         Self::Feeler,
         Self::Manual,
+        Self::Inbound,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -67,6 +74,7 @@ impl PeerRole {
             Self::BlockRelayOnly => "block_relay_only",
             Self::Feeler => "feeler",
             Self::Manual => "manual",
+            Self::Inbound => "inbound",
         }
     }
 
@@ -77,7 +85,9 @@ impl PeerRole {
     pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
         match self {
             Self::OutboundFull | Self::Manual => crate::tx_relay::Relay::Transactions,
-            Self::BlockRelayOnly | Self::Feeler => crate::tx_relay::Relay::BlocksOnly,
+            Self::BlockRelayOnly | Self::Feeler | Self::Inbound => {
+                crate::tx_relay::Relay::BlocksOnly
+            }
         }
     }
 }
@@ -102,6 +112,7 @@ pub(crate) enum ActiveRole {
     Automatic(AutomaticRole),
     Manual,
     NamedManual,
+    Inbound,
 }
 
 impl ActiveRole {
@@ -109,6 +120,7 @@ impl ActiveRole {
         match self {
             Self::Automatic(role) => role.to_peer_role(),
             Self::Manual | Self::NamedManual => PeerRole::Manual,
+            Self::Inbound => PeerRole::Inbound,
         }
     }
 
@@ -169,6 +181,7 @@ pub enum ConfigError {
     TooManyBlockRelaySlots { count: usize, limit: usize },
     TooManyManualPeers { count: usize, limit: usize },
     TooManyAnchors { count: usize, limit: usize },
+    TooManyInboundSlots { count: usize, limit: usize },
     EmptyConnectPeers,
     InvalidAddress(crate::net::NetSocketAddr),
     DuplicateManualPeer(crate::net::NetSocketAddr),
@@ -190,6 +203,9 @@ impl std::fmt::Display for ConfigError {
             }
             Self::TooManyAnchors { count, limit } => {
                 write!(f, "{count} anchors exceeds {limit}")
+            }
+            Self::TooManyInboundSlots { count, limit } => {
+                write!(f, "{count} inbound slots exceeds {limit}")
             }
             Self::EmptyConnectPeers => {
                 write!(f, "connect-only mode requires at least one peer")
@@ -222,11 +238,56 @@ enum ValidatedPolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerManagerConfig {
     policy: ValidatedPolicy,
+    inbound_slots: usize,
     dial_timeout_secs: std::num::NonZeroU64,
     proxy: crate::net::ProxyConfig,
 }
 
 impl PeerManagerConfig {
+    fn max_outbound_with_extra(&self) -> usize {
+        let count = match &self.policy {
+            ValidatedPolicy::Automatic {
+                full_slots,
+                block_relay_slots,
+                ..
+            } => {
+                let extra = if *full_slots > 0 {
+                    EXTRA_OUTBOUND_FULL_MAX
+                } else {
+                    0
+                };
+                full_slots + extra + block_relay_slots + MANUAL_PEERS_MAX
+            }
+            ValidatedPolicy::ConnectOnly { .. } => MANUAL_PEERS_MAX,
+        };
+        assert!(count <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        count
+    }
+
+    pub fn with_inbound_slots(mut self, inbound_slots: usize) -> Result<Self, ConfigError> {
+        let reserved = self.max_outbound_with_extra();
+        let limit = crate::p2p_bounds::PEERS_COUNT_MAX - reserved;
+        if inbound_slots > limit {
+            return Err(ConfigError::TooManyInboundSlots {
+                count: inbound_slots,
+                limit,
+            });
+        }
+        self.inbound_slots = inbound_slots;
+        assert!(reserved + self.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        Ok(self)
+    }
+
+    pub fn with_max_connections(self, max_connections: usize) -> Self {
+        let reserved = self.max_outbound_with_extra();
+        let limit = crate::p2p_bounds::PEERS_COUNT_MAX - reserved;
+        let inbound_slots = max_connections.saturating_sub(reserved).min(limit);
+        let configured = self
+            .with_inbound_slots(inbound_slots)
+            .expect("clamped inbound slots fit within PEERS_COUNT_MAX");
+        assert!(reserved + configured.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
+        configured
+    }
     #[cfg(any(test, fuzzing))]
     pub(crate) fn with_recovered_anchors(
         mut self,
@@ -251,6 +312,7 @@ impl PeerManagerConfig {
                 named_manual_slots: 0,
                 anchors: Vec::new(),
             },
+            inbound_slots: 0,
             dial_timeout_secs: std::num::NonZeroU64::new(DIAL_TIMEOUT_SECS_DEFAULT)
                 .expect("default dial timeout is positive"),
             proxy: crate::net::ProxyConfig::default(),
@@ -353,6 +415,7 @@ impl PeerManagerConfig {
         };
         Ok(Self {
             policy: validated,
+            inbound_slots: 0,
             dial_timeout_secs,
             proxy: crate::net::ProxyConfig::default(),
         })
@@ -371,6 +434,8 @@ pub enum DisconnectReason {
     ConnectOnlyMode,
     FeelerComplete,
     ExtraOutboundEvicted,
+    InboundEvicted,
+    InboundDisabled,
     Requested,
     Banned,
     InvalidAddr(crate::addr_relay::AddrError),
@@ -390,6 +455,8 @@ impl std::fmt::Display for DisconnectReason {
             Self::ConnectOnlyMode => f.write_str("connect-only mode rejects automatic peer"),
             Self::FeelerComplete => f.write_str("feeler connection complete"),
             Self::ExtraOutboundEvicted => f.write_str("evicted extra outbound peer"),
+            Self::InboundEvicted => f.write_str("evicted inbound peer"),
+            Self::InboundDisabled => f.write_str("inbound connections are disabled"),
             Self::Requested => f.write_str("disconnect requested over RPC"),
             Self::Banned => f.write_str("peer address is banned"),
             Self::InvalidAddr(error) => write!(f, "peer: {error}"),
@@ -409,6 +476,12 @@ pub enum PeerEvent<'a> {
     ConnectedNamedManual {
         peer: PeerId,
         addr: crate::net::RemoteAddr,
+        now_secs: u64,
+    },
+    InboundConnected {
+        peer: PeerId,
+        addr: crate::net::NetSocketAddr,
+        addr_format: AddrFormat,
         now_secs: u64,
     },
     DialFailed {
@@ -464,6 +537,7 @@ pub struct SlotCounts {
     pub full_outbound: usize,
     pub block_relay_only: usize,
     pub manual: usize,
+    pub inbound: usize,
 }
 
 impl SlotCounts {
@@ -471,8 +545,12 @@ impl SlotCounts {
         self.full_outbound + self.block_relay_only
     }
 
-    pub const fn total(self) -> usize {
+    pub const fn outbound(self) -> usize {
         self.full_outbound + self.block_relay_only + self.manual
+    }
+
+    pub const fn total(self) -> usize {
+        self.full_outbound + self.block_relay_only + self.manual + self.inbound
     }
 }
 
@@ -541,7 +619,7 @@ impl ConnectedPeer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AddrRelay {
-    bucket: crate::addr_relay::AddrBucket,
+    relay: crate::addr_relay::PeerAddrRelay,
     accepted: u64,
     rate_limited: u64,
 }
@@ -549,7 +627,15 @@ struct AddrRelay {
 impl AddrRelay {
     fn new(now_secs: u64) -> Self {
         Self {
-            bucket: crate::addr_relay::AddrBucket::getaddr_sent(now_secs),
+            relay: crate::addr_relay::PeerAddrRelay::outbound_full(now_secs),
+            accepted: 0,
+            rate_limited: 0,
+        }
+    }
+
+    fn inbound(peer_addr: crate::net::NetAddr, format: AddrFormat, now_secs: u64) -> Self {
+        Self {
+            relay: crate::addr_relay::PeerAddrRelay::inbound(peer_addr, format, now_secs),
             accepted: 0,
             rate_limited: 0,
         }
@@ -641,6 +727,7 @@ enum RuntimePolicy {
 
 pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     policy: RuntimePolicy,
+    inbound_slots: usize,
     dial_timeout_secs: std::num::NonZeroU64,
     proxy: crate::net::ProxyConfig,
     peers: std::collections::BTreeMap<PeerId, ActivePeer>,
@@ -648,12 +735,15 @@ pub struct PeerManager<G: crate::netgroup::GroupMapper> {
     paused_manual_dials: std::collections::BTreeSet<crate::net::NetSocketAddr>,
     stale_tip: StaleTipState,
     addrman: crate::addrman::AddrMan<G>,
+    getaddr_cache: crate::addr_relay::GetAddrCache,
     discouraged: crate::misbehavior::Discouraged,
     bans: crate::ban::BanList,
 }
 
 impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
     pub fn new(config: PeerManagerConfig, addrman: crate::addrman::AddrMan<G>) -> Self {
+        let max_outbound = config.max_outbound_with_extra();
+        assert!(max_outbound + config.inbound_slots <= crate::p2p_bounds::PEERS_COUNT_MAX);
         let policy = match config.policy {
             ValidatedPolicy::Automatic {
                 full_slots,
@@ -688,6 +778,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         };
         let manager = Self {
             policy,
+            inbound_slots: config.inbound_slots,
             dial_timeout_secs: config.dial_timeout_secs,
             proxy: config.proxy,
             peers: std::collections::BTreeMap::new(),
@@ -695,6 +786,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             paused_manual_dials: std::collections::BTreeSet::new(),
             stale_tip: StaleTipState::default(),
             addrman,
+            getaddr_cache: crate::addr_relay::GetAddrCache::new(),
             discouraged: crate::misbehavior::Discouraged::new(),
             bans: crate::ban::BanList::default(),
         };
@@ -725,6 +817,12 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             } => self.admit_connection(peer, now_secs, actions, |manager| {
                 manager.validate_named_manual_connection(addr)
             }),
+            PeerEvent::InboundConnected {
+                peer,
+                addr,
+                addr_format,
+                now_secs,
+            } => self.on_inbound_connected(peer, addr, addr_format, now_secs, actions),
             PeerEvent::DialFailed {
                 addr,
                 role,
@@ -786,6 +884,32 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             .map(|(&peer, active)| Self::to_connected_peer(peer, active))
     }
 
+    pub fn inbound_slots_limit(&self) -> usize {
+        self.inbound_slots
+    }
+
+    pub fn is_banned_or_discouraged(&mut self, addr: crate::net::NetAddr, now_secs: u64) -> bool {
+        self.bans.drop_expired(now_secs);
+        let canonical = addr.to_canonical();
+        self.bans.contains(canonical) || self.discouraged.contains(canonical)
+    }
+
+    pub(crate) fn on_getaddr(
+        &mut self,
+        peer: PeerId,
+        now_secs: u64,
+        rng: &mut impl crate::addrman::AddrRng,
+    ) -> Option<crate::addr_relay::AddrReply> {
+        self.assert_invariants();
+        let active = self.peers.get_mut(&peer)?;
+        let relay = active.addr_relay.as_mut()?;
+        let reply = relay
+            .relay
+            .on_getaddr(&mut self.getaddr_cache, &self.addrman, now_secs, rng);
+        self.assert_invariants();
+        reply
+    }
+
     pub fn slot_counts(&self) -> SlotCounts {
         let mut counts = SlotCounts::default();
         for active in self.peers.values() {
@@ -795,6 +919,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                     counts.block_relay_only += 1
                 }
                 ActiveRole::Manual | ActiveRole::NamedManual => counts.manual += 1,
+                ActiveRole::Inbound => counts.inbound += 1,
             }
         }
         assert_eq!(counts.total(), self.peers.len());
@@ -1114,7 +1239,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     fn peer_relays_addresses(&self, role: ActiveRole) -> bool {
         match role {
-            ActiveRole::Automatic(AutomaticRole::OutboundFull) => true,
+            ActiveRole::Automatic(AutomaticRole::OutboundFull) | ActiveRole::Inbound => true,
             ActiveRole::Automatic(AutomaticRole::BlockRelayOnly) => false,
             ActiveRole::Manual | ActiveRole::NamedManual => !self.is_connect_only(),
         }
@@ -1213,6 +1338,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                     counts.block_relay_only += 1
                 }
                 ActiveRole::Manual | ActiveRole::NamedManual => counts.manual += 1,
+                ActiveRole::Inbound => counts.inbound += 1,
             }
         }
         assert_eq!(counts.total(), self.pending_dials.len());
@@ -1348,6 +1474,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
             PeerRole::OutboundFull => DirectRole::Automatic(AutomaticRole::OutboundFull),
             PeerRole::BlockRelayOnly => DirectRole::Automatic(AutomaticRole::BlockRelayOnly),
             PeerRole::Manual => DirectRole::Manual,
+            PeerRole::Inbound => {
+                unreachable!("inbound peers use PeerEvent::InboundConnected")
+            }
         };
 
         {
@@ -1555,6 +1684,117 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         assert!(self.slot_counts().automatic() <= OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX);
     }
 
+    fn select_inbound_eviction_candidate(&self) -> Option<PeerId> {
+        let mut group_counts: std::collections::BTreeMap<crate::netgroup::NetGroup, usize> =
+            std::collections::BTreeMap::new();
+        for active in self.peers.values() {
+            if active.role == ActiveRole::Inbound {
+                *group_counts.entry(active.group).or_insert(0) += 1;
+            }
+        }
+        let max_count = group_counts.values().copied().max()?;
+        assert!(max_count >= 1);
+        let mut best: Option<(u64, PeerId)> = None;
+        for (&peer_id, active) in &self.peers {
+            if active.role != ActiveRole::Inbound {
+                continue;
+            }
+            if group_counts.get(&active.group).copied() != Some(max_count) {
+                continue;
+            }
+            let key = (active.connected_at_secs, peer_id);
+            if best.is_none_or(|current| key > current) {
+                best = Some(key);
+            }
+        }
+        let victim = best.map(|(_, peer_id)| peer_id);
+        if let Some(peer_id) = victim {
+            assert_eq!(self.peers[&peer_id].role, ActiveRole::Inbound);
+        }
+        victim
+    }
+
+    fn on_inbound_connected(
+        &mut self,
+        peer: PeerId,
+        addr: crate::net::NetSocketAddr,
+        addr_format: AddrFormat,
+        now_secs: u64,
+        actions: &mut Vec<PeerAction>,
+    ) {
+        assert!(!self.peers.contains_key(&peer));
+        self.bans.drop_expired(now_secs);
+        if self.inbound_slots == 0 {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::InboundDisabled,
+            });
+            return;
+        }
+        let canonical = canonical_socket(addr);
+        let Some(_) = crate::net::PeerAddress::from_net_socket(canonical) else {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::InvalidAddress,
+            });
+            return;
+        };
+        if self.bans.contains(canonical.addr()) {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::Banned,
+            });
+            return;
+        }
+        if self.discouraged.contains(canonical.addr()) {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::Discouraged,
+            });
+            return;
+        }
+        let remote = crate::net::RemoteAddr::Socket(canonical);
+        if self.is_addr_connected(canonical) || self.pending_dials.contains_key(&canonical) {
+            actions.push(PeerAction::Disconnect {
+                peer,
+                reason: DisconnectReason::DuplicateAddress,
+            });
+            return;
+        }
+        let counts = self.slot_counts();
+        assert!(counts.inbound <= self.inbound_slots);
+        if counts.inbound == self.inbound_slots {
+            let Some(victim) = self.select_inbound_eviction_candidate() else {
+                actions.push(PeerAction::Disconnect {
+                    peer,
+                    reason: DisconnectReason::SlotsFull,
+                });
+                return;
+            };
+            let removed = self.remove_peer(victim);
+            assert!(removed.is_some());
+            actions.push(PeerAction::Disconnect {
+                peer: victim,
+                reason: DisconnectReason::InboundEvicted,
+            });
+        }
+        let group = self.addrman.group_net(canonical.addr());
+        let inserted = self.peers.insert(
+            peer,
+            ActivePeer {
+                addr: remote,
+                group,
+                role: ActiveRole::Inbound,
+                connected_at_secs: now_secs,
+                last_block_at_secs: None,
+                addr_relay: Some(AddrRelay::inbound(canonical.addr(), addr_format, now_secs)),
+            },
+        );
+        assert!(inserted.is_none());
+        assert!(self.slot_counts().inbound <= self.inbound_slots);
+        assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
+    }
+
     fn on_dial_failed(&mut self, addr: crate::net::NetSocketAddr, role: PeerRole, now_secs: u64) {
         let canonical = canonical_socket(addr);
         if let Some(pending) = self.pending_dials.get(&canonical)
@@ -1584,8 +1824,8 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         };
         let received = match active.addr_relay.as_mut() {
             Some(relay) => relay
-                .bucket
-                .receive_payload(format, payload, now_secs)
+                .relay
+                .on_addr_payload(format, payload, now_secs)
                 .map(|received| (relay, received)),
             None => match crate::addr_relay::check_ignored_addr_count(payload) {
                 Ok(()) => return,
@@ -1956,7 +2196,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
 
     #[cfg_attr(false, mutants::skip)]
     fn assert_invariants(&self) {
-        assert!(self.peers.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(self.peers.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
         assert!(self.pending_dials.len() <= TOTAL_PEERS_WITH_EXTRA_MAX);
         if let RuntimePolicy::Automatic {
             pending_anchors, ..
@@ -1987,7 +2227,9 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
         assert!(named_manual_connected <= self.named_manual_slots());
         assert!(connected.manual <= self.manual_peers().len() + self.named_manual_slots());
         assert!(connected.automatic() <= OUTBOUND_AUTOMATIC_WITH_EXTRA_MAX);
-        assert!(connected.total() <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(connected.outbound() <= TOTAL_PEERS_WITH_EXTRA_MAX);
+        assert!(connected.inbound <= self.inbound_slots);
+        assert!(connected.total() <= crate::p2p_bounds::PEERS_COUNT_MAX);
 
         if let Some(staleness) = self.stale_tip.staleness {
             assert!(staleness.next_check_secs >= staleness.last_tip_update_secs);
@@ -2049,7 +2291,7 @@ impl<G: crate::netgroup::GroupMapper> PeerManager<G> {
                         .expect("static manual peer has concrete socket address");
                     assert!(self.is_manual_addr(sock));
                 }
-                ActiveRole::NamedManual => {}
+                ActiveRole::NamedManual | ActiveRole::Inbound => {}
                 ActiveRole::Automatic(_) => {
                     assert!(active.addr.net_socket_addr().is_some());
                     assert!(seen_auto_groups.insert(active.group));
@@ -2496,6 +2738,7 @@ mod tests {
                 full_outbound: super::OUTBOUND_FULL_MAX,
                 block_relay_only: super::BLOCK_RELAY_ONLY_MAX,
                 manual: 0,
+                inbound: 0,
             }
         );
         assert_eq!(mgr.slot_counts().automatic(), super::OUTBOUND_AUTOMATIC_MAX);
@@ -5721,6 +5964,181 @@ mod tests {
         assert_eq!(mgr.named_manual_slots(), 1);
         mgr.remove_manual_peer(None);
         assert_eq!(mgr.named_manual_slots(), 0);
+    }
+
+    #[test]
+    fn inbound_netgroup_eviction_targets_largest_subnet_and_preserves_outbound() {
+        let mut rng = TestRng::new(91);
+        let mut addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let outbound_addr = v4(44, 1, 0, 1, 8333);
+        seed_addrs(&mut addrman, &[outbound_addr], 1_000, &mut rng);
+        let config = super::PeerManagerConfig::default_automatic()
+            .with_inbound_slots(4)
+            .unwrap();
+        let mut mgr = super::PeerManager::new(config, addrman);
+
+        let outbound_peer = super::PeerId::new(1);
+        let mut actions = Vec::new();
+        assert_eq!(
+            ticked(&mut mgr, &mut rng, 1_000),
+            [super::PeerAction::Dial {
+                addr: outbound_addr,
+                role: super::PeerRole::OutboundFull,
+            }]
+        );
+        mgr.handle(
+            super::PeerEvent::Connected {
+                peer: outbound_peer,
+                addr: outbound_addr,
+                role: super::PeerRole::OutboundFull,
+                now_secs: 1_001,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::SendGetAddr {
+                peer: outbound_peer
+            }]
+        );
+
+        let solo_inbound = super::PeerId::new(2);
+        let flood_peers = [
+            (super::PeerId::new(3), v4(77, 10, 0, 1, 40001)),
+            (super::PeerId::new(4), v4(77, 10, 0, 2, 40002)),
+            (super::PeerId::new(5), v4(77, 10, 0, 3, 40003)),
+        ];
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: solo_inbound,
+                addr: v4(88, 20, 0, 1, 40000),
+                addr_format: super::AddrFormat::V2,
+                now_secs: 1_002,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+
+        for (index, (peer, addr)) in flood_peers.into_iter().enumerate() {
+            actions.clear();
+            mgr.handle(
+                super::PeerEvent::InboundConnected {
+                    peer,
+                    addr,
+                    addr_format: super::AddrFormat::V1,
+                    now_secs: 1_003 + index as u64,
+                },
+                &mut rng,
+                &mut actions,
+            );
+            assert!(actions.is_empty());
+        }
+        assert_eq!(mgr.slot_counts().inbound, 4);
+        assert_eq!(mgr.slot_counts().full_outbound, 1);
+
+        let newcomer = super::PeerId::new(6);
+        actions.clear();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: newcomer,
+                addr: v4(99, 30, 0, 1, 40004),
+                addr_format: super::AddrFormat::V2,
+                now_secs: 1_010,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: super::PeerId::new(5),
+                reason: super::DisconnectReason::InboundEvicted,
+            }]
+        );
+        assert!(mgr.peer(outbound_peer).is_some());
+        assert!(mgr.peer(solo_inbound).is_some());
+        assert!(mgr.peer(newcomer).is_some());
+        assert!(mgr.peer(super::PeerId::new(5)).is_none());
+        assert_eq!(mgr.slot_counts().inbound, 4);
+        assert_eq!(mgr.slot_counts().outbound(), 1);
+    }
+
+    #[test]
+    fn inbound_rejects_discouraged_and_reserves_manual_slots_under_max_connections() {
+        let mut rng = TestRng::new(92);
+        let addrman = make_addrman(
+            crate::chainparams::Network::Mainnet,
+            crate::netgroup::NetGroupManager::new(None),
+        );
+        let config = super::PeerManagerConfig::default_automatic()
+            .with_max_connections(super::PEERS_COUNT_MAX);
+        let mut mgr = super::PeerManager::new(config, addrman);
+        assert_eq!(mgr.inbound_slots_limit(), super::INBOUND_PEERS_MAX);
+
+        let bad_addr = v4(77, 10, 0, 9, 41000);
+        mgr.discouraged.discourage(bad_addr.addr());
+        assert!(mgr.is_banned_or_discouraged(bad_addr.addr(), 1_000));
+        let mut actions = Vec::new();
+        mgr.handle(
+            super::PeerEvent::InboundConnected {
+                peer: super::PeerId::new(1),
+                addr: bad_addr,
+                addr_format: super::AddrFormat::V2,
+                now_secs: 1_000,
+            },
+            &mut rng,
+            &mut actions,
+        );
+        assert_eq!(
+            actions,
+            [super::PeerAction::Disconnect {
+                peer: super::PeerId::new(1),
+                reason: super::DisconnectReason::Discouraged,
+            }]
+        );
+
+        for index in 0..super::INBOUND_PEERS_MAX {
+            actions.clear();
+            let peer = super::PeerId::new(u64::try_from(index + 10).unwrap());
+            let octet_b = u8::try_from(index + 1).unwrap();
+            mgr.handle(
+                super::PeerEvent::InboundConnected {
+                    peer,
+                    addr: v4(80, octet_b, 0, 1, 40000),
+                    addr_format: super::AddrFormat::V2,
+                    now_secs: 1_001 + u64::try_from(index).unwrap(),
+                },
+                &mut rng,
+                &mut actions,
+            );
+            assert!(actions.is_empty());
+        }
+        for index in 0..super::MANUAL_PEERS_MAX {
+            let addr = v4(90, u8::try_from(index + 1).unwrap(), 0, 1, 8333);
+            mgr.add_manual_peer(Some(addr));
+            actions.clear();
+            let peer = super::PeerId::new(u64::try_from(index + 500).unwrap());
+            mgr.handle(
+                super::PeerEvent::Connected {
+                    peer,
+                    addr,
+                    role: super::PeerRole::Manual,
+                    now_secs: 2_000 + u64::try_from(index).unwrap(),
+                },
+                &mut rng,
+                &mut actions,
+            );
+            assert_eq!(actions, [super::PeerAction::SendGetAddr { peer }]);
+        }
+        assert_eq!(mgr.slot_counts().inbound, super::INBOUND_PEERS_MAX);
+        assert_eq!(mgr.slot_counts().manual, super::MANUAL_PEERS_MAX);
+        assert!(mgr.slot_counts().total() <= super::PEERS_COUNT_MAX);
     }
 
     #[test]
