@@ -55,12 +55,16 @@ const LISTEN_BACKLOG: u32 = 32;
 
 const _: () = assert!(LISTEN_BACKLOG as usize == EXCHANGES_MAX);
 
-const BATCH_REQUESTS_MAX: usize = 64;
+const BATCH_REQUESTS_MAX: usize = 4_096;
 
 const BLOCK_READ_CONCURRENCY_MAX: usize = 4;
 
+const BATCH_POLL_ITEMS_MAX: usize = 32;
+
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX > 0);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX < EXCHANGES_MAX);
+const _: () = assert!(BATCH_POLL_ITEMS_MAX >= BLOCK_READ_CONCURRENCY_MAX);
+const _: () = assert!(BATCH_POLL_ITEMS_MAX <= BATCH_REQUESTS_MAX);
 
 const BATCH_RESPONSE_BYTES_MAX: usize = 16 * 1024 * 1024;
 
@@ -2435,6 +2439,13 @@ impl Server {
         std::future::poll_fn(|context| {
             let poll_start = next_write;
             for index in poll_start..items_count {
+                if next_write - poll_start == BATCH_POLL_ITEMS_MAX {
+                    assert!(next_write < items_count);
+                    assert_eq!(next_write, items_count - pending.len());
+                    assert!(slots.iter().all(|slot| matches!(slot, BatchSlot::Vacant)));
+                    context.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
                 if index - next_write == BLOCK_READ_CONCURRENCY_MAX {
                     break;
                 }
@@ -7453,6 +7464,21 @@ mod tests {
         );
         assert!(field(&items[1], "id").is_null());
 
+        let electrs_batch = format!(
+            "[{}]",
+            vec![r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount"}"#; 1_000].join(",")
+        );
+        let electrs_reply = call(&electrs_batch);
+        let crate::json::Value::Array(ref electrs_items) = electrs_reply else {
+            panic!("expected array");
+        };
+        assert_eq!(electrs_items.len(), 1_000);
+        assert!(
+            electrs_items
+                .iter()
+                .all(|item| field(item, "result").as_i64() == Some(1))
+        );
+
         let at_limit = format!(
             "[{}]",
             vec![r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount"}"#; super::BATCH_REQUESTS_MAX]
@@ -7463,6 +7489,11 @@ mod tests {
             panic!("expected array");
         };
         assert_eq!(ok_items.len(), super::BATCH_REQUESTS_MAX);
+        assert!(
+            ok_items
+                .iter()
+                .all(|item| field(item, "result").as_i64() == Some(1))
+        );
 
         let over_limit = format!(
             "[{}]",
@@ -7472,13 +7503,23 @@ mod tests {
             ]
             .join(",")
         );
-        assert!(matches!(
-            post(&server, Some(&auth), &over_limit),
+        match post(&server, Some(&auth), &over_limit) {
             crate::http::Response::JsonError {
                 status: crate::http::ErrorStatus::BadRequest,
-                ..
+                body,
+            } => {
+                let val = crate::json::parse(body.as_bytes()).unwrap();
+                assert_eq!(
+                    field(field(&val, "error"), "code").as_i64(),
+                    Some(super::RPC_INVALID_REQUEST)
+                );
+                assert_eq!(
+                    field(field(&val, "error"), "message").as_str(),
+                    Some("Too many requests in batch")
+                );
             }
-        ));
+            other => panic!("unexpected: {other:?}"),
+        }
 
         assert!(super::constant_time_eq(b"abc", b"abc"));
         assert!(!super::constant_time_eq(b"abc", b"abd"));
@@ -9859,8 +9900,11 @@ mod tests {
             "Basic {}",
             encode_base64(cookie_credentials(&server).as_bytes())
         );
+        const CONCURRENT_BATCH_ITEMS: usize = 64;
+        const _: () = assert!(CONCURRENT_BATCH_ITEMS <= super::BATCH_REQUESTS_MAX);
+
         let hash_1 = crate::chain::hash_display(block_1.header.hash()).to_string();
-        let batch_items: Vec<String> = (0..super::BATCH_REQUESTS_MAX)
+        let batch_items: Vec<String> = (0..CONCURRENT_BATCH_ITEMS)
             .map(|id| {
                 format!(
                     r#"{{"jsonrpc":"2.0","id":{id},"method":"getblock","params":["{hash_1}",1]}}"#
@@ -9925,7 +9969,7 @@ mod tests {
             let crate::json::Value::Array(ref items) = parsed else {
                 panic!("expected batch array");
             };
-            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            assert_eq!(items.len(), CONCURRENT_BATCH_ITEMS);
             for item in items {
                 assert_eq!(
                     field(field(item, "result"), "size").as_i64(),
@@ -9999,7 +10043,7 @@ mod tests {
             let crate::json::Value::Array(ref items) = parsed else {
                 panic!("expected batch array");
             };
-            assert_eq!(items.len(), super::BATCH_REQUESTS_MAX);
+            assert_eq!(items.len(), CONCURRENT_BATCH_ITEMS);
             for item in items {
                 assert_eq!(field(field(item, "result"), "hash").as_str(), Some(hash_1.as_str()));
             }
@@ -13372,6 +13416,90 @@ mod tests {
             owner.shutdown().await.unwrap();
         });
     }
+
+    #[test]
+    fn synchronous_batch_yields_cooperatively_every_poll_budget() {
+        struct CountingWake(std::sync::atomic::AtomicUsize);
+
+        impl std::task::Wake for CountingWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let server = start_server(&chain, temp_cookie("batch-yield")).unwrap();
+
+        let drive = |json: &str| -> (usize, usize, super::BatchOutput) {
+            let mut value = crate::json::parse(json.as_bytes()).unwrap();
+            let crate::json::Value::Array(ref mut items) = value else {
+                panic!("expected array");
+            };
+            let parsed: Vec<_> = std::mem::take(items)
+                .into_iter()
+                .map(super::parse_batch_item)
+                .collect();
+            let stop = std::cell::Cell::new(false);
+            let mut future = std::pin::pin!(server.collect_batch(
+                parsed,
+                super::BATCH_RESPONSE_BYTES_MAX,
+                &stop,
+            ));
+            let wake_counter =
+                std::sync::Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(std::sync::Arc::clone(&wake_counter));
+            let mut context = std::task::Context::from_waker(&waker);
+            let mut polls = 0;
+            loop {
+                polls += 1;
+                assert!(polls <= super::BATCH_REQUESTS_MAX + 1);
+                match future.as_mut().poll(&mut context) {
+                    std::task::Poll::Pending => {
+                        assert_eq!(
+                            wake_counter.0.load(std::sync::atomic::Ordering::SeqCst),
+                            polls
+                        );
+                    }
+                    std::task::Poll::Ready(result) => {
+                        let wakes = wake_counter.0.load(std::sync::atomic::Ordering::SeqCst);
+                        return (polls, wakes, result.unwrap());
+                    }
+                }
+            }
+        };
+
+        let make_batch = |entry: &str, count: usize| format!("[{}]", vec![entry; count].join(","));
+
+        let request = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount"}"#;
+        let (polls, wakes, output) = drive(&make_batch(request, super::BATCH_POLL_ITEMS_MAX));
+        assert_eq!(polls, 1);
+        assert_eq!(wakes, 0);
+        let super::BatchOutput::Parts { parts, .. } = output else {
+            panic!("expected batch parts");
+        };
+        assert_eq!(parts.len(), super::BATCH_POLL_ITEMS_MAX);
+
+        let (polls, wakes, output) = drive(&make_batch(request, super::BATCH_POLL_ITEMS_MAX + 1));
+        assert_eq!(polls, 2);
+        assert_eq!(wakes, 1);
+        let super::BatchOutput::Parts { parts, .. } = output else {
+            panic!("expected batch parts");
+        };
+        assert_eq!(parts.len(), super::BATCH_POLL_ITEMS_MAX + 1);
+
+        let notification = r#"{"jsonrpc":"2.0","method":"getblockcount"}"#;
+        let (polls, wakes, output) = drive(&make_batch(notification, super::BATCH_REQUESTS_MAX));
+        let expected_polls = super::BATCH_REQUESTS_MAX.div_ceil(super::BATCH_POLL_ITEMS_MAX);
+        assert_eq!(polls, expected_polls);
+        assert_eq!(wakes, expected_polls - 1);
+        assert!(matches!(output, super::BatchOutput::NoContent));
+    }
+
     fn call_error(server: &super::Server, auth: &str, method: &str, params: &str) -> (i64, String) {
         let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
         let reply = ok_json(post(server, Some(auth), &body));
