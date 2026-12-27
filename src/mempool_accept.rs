@@ -86,16 +86,10 @@ pub(crate) fn check_package(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackageTxReject {
     Policy(Reject),
-    FeeTooHigh,
-}
-
-impl std::fmt::Display for PackageTxReject {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PackageTxReject::Policy(reject) => write!(f, "{reject}"),
-            PackageTxReject::FeeTooHigh => f.write_str("max-fee-exceeded"),
-        }
-    }
+    FeeTooHigh {
+        tested: Tested,
+        sat_per_kvb_max: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1367,7 +1361,10 @@ fn stage_subpackage_tx(
 
 enum SingleAttemptError {
     Reject(Reject),
-    FeeTooHigh,
+    FeeTooHigh {
+        tested: Tested,
+        sat_per_kvb_max: u64,
+    },
     Fault(Fault),
 }
 
@@ -1389,7 +1386,10 @@ enum SubPackageFailure {
     Parent(Reject),
     Child(Reject),
     Package(Reject),
-    FeeTooHigh,
+    FeeTooHigh {
+        tested: Tested,
+        sat_per_kvb_max: u64,
+    },
     Fault(Fault),
 }
 
@@ -1617,7 +1617,10 @@ impl crate::mempool::Mempool {
                 sat_per_kvb_max,
             )
         {
-            return Err(SingleAttemptError::FeeTooHigh);
+            return Err(SingleAttemptError::FeeTooHigh {
+                tested: staged.tested,
+                sat_per_kvb_max,
+            });
         }
         let replaced = changes.removed_txids();
         changes
@@ -1689,7 +1692,13 @@ impl crate::mempool::Mempool {
             return Err(SubPackageFailure::Child(Reject::Detailed(detail)));
         }
         if sat_per_kvb_max > 0 && exceeds_fee_rate(package_fee, package_vsize, sat_per_kvb_max) {
-            return Err(SubPackageFailure::FeeTooHigh);
+            return Err(SubPackageFailure::FeeTooHigh {
+                tested: Tested {
+                    fee: package_fee,
+                    virtual_size: package_vsize,
+                },
+                sat_per_kvb_max,
+            });
         }
         let mut all_conflicts =
             Vec::with_capacity(parent_staged.conflicts.len() + child_staged.conflicts.len());
@@ -1841,11 +1850,17 @@ impl crate::mempool::Mempool {
                     self.count_accept_error();
                     return Err(fault);
                 }
-                Err(SingleAttemptError::FeeTooHigh) => {
+                Err(SingleAttemptError::FeeTooHigh {
+                    tested,
+                    sat_per_kvb_max,
+                }) => {
                     tx_results[index] = Some(PackageTxResult {
                         txid,
                         wtxid,
-                        outcome: PackageTxOutcome::Rejected(PackageTxReject::FeeTooHigh),
+                        outcome: PackageTxOutcome::Rejected(PackageTxReject::FeeTooHigh {
+                            tested,
+                            sat_per_kvb_max,
+                        }),
                     });
                 }
                 Err(SingleAttemptError::Reject(reject)) => {
@@ -1930,19 +1945,28 @@ impl crate::mempool::Mempool {
                                 self.count_accept_error();
                                 return Err(fault);
                             }
-                            Err(SubPackageFailure::FeeTooHigh) => {
+                            Err(SubPackageFailure::FeeTooHigh {
+                                tested,
+                                sat_per_kvb_max,
+                            }) => {
                                 tx_results[parent.index] = Some(PackageTxResult {
                                     txid: parent.txid,
                                     wtxid: parent.wtxid,
                                     outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh,
+                                        PackageTxReject::FeeTooHigh {
+                                            tested,
+                                            sat_per_kvb_max,
+                                        },
                                     ),
                                 });
                                 tx_results[index] = Some(PackageTxResult {
                                     txid,
                                     wtxid,
                                     outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh,
+                                        PackageTxReject::FeeTooHigh {
+                                            tested,
+                                            sat_per_kvb_max,
+                                        },
                                     ),
                                 });
                             }

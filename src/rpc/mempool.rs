@@ -675,10 +675,14 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
             entries.push((String::from("other-wtxid"), hash_value(*other_wtxid)));
         }
         PackageTxOutcome::Rejected(reject) => {
-            entries.push((
-                String::from("error"),
-                crate::json::Value::String(reject.to_string()),
-            ));
+            let message = match reject {
+                crate::mempool_accept::PackageTxReject::Policy(reject) => reject.to_string(),
+                crate::mempool_accept::PackageTxReject::FeeTooHigh {
+                    tested,
+                    sat_per_kvb_max,
+                } => fee_too_high_details(*tested, *sat_per_kvb_max),
+            };
+            entries.push((String::from("error"), crate::json::Value::String(message)));
         }
     }
     crate::json::Value::Object(entries)
@@ -1377,13 +1381,17 @@ impl super::Server {
             super::run_blocking(move || package_param(package_value.as_ref(), "package")).await??;
         assert!(!transactions.is_empty());
         assert!(transactions.len() <= PACKAGE_COUNT_MAX);
-        if transactions
+        if let Some((index, transaction)) = transactions
             .iter()
-            .any(|transaction| burns_more_than(transaction, burn_max))
+            .enumerate()
+            .find(|(_, transaction)| burns_more_than(transaction, burn_max))
         {
+            let txid = crate::chain::hash_display(transaction.txid());
             return Err(super::RpcError::new(
                 super::RPC_VERIFY_ERROR,
-                "Unspendable output exceeds maximum configured by user (maxburnamount)",
+                format!(
+                    "Unspendable output exceeds maximum configured by user (maxburnamount) at index {index} ({txid})"
+                ),
             ));
         }
         let result = self
@@ -2685,6 +2693,15 @@ pub(super) mod tests {
         assert!(replaced.contains(&crate::chain::hash_display(parent.txid()).to_string()));
 
         let too_high_fee = spend(&[coin(1)], vec![output(COIN_VALUE - 500_000)]);
+        let high_fee_vsize = too_high_fee.weight().div_ceil(4);
+        let high_fee_rate = super::rate_value(crate::mempool::sat_per_kvb(
+            crate::transaction::Amount::from_satoshis(500_000).unwrap(),
+            high_fee_vsize,
+        ))
+        .to_json();
+        let high_fee_message = format!(
+            "Fee rate {high_fee_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
+        );
         let high_fee_reply = rpc.reply(
             "submitpackage",
             &format!(r#"[["{}"], 0.0001]"#, hex(&too_high_fee)),
@@ -2701,7 +2718,7 @@ pub(super) mod tests {
                 "error"
             )
             .as_str(),
-            Some("max-fee-exceeded")
+            Some(high_fee_message.as_str())
         );
 
         let burn_tx = spend(
@@ -2714,12 +2731,13 @@ pub(super) mod tests {
                 },
             ],
         );
+        let burn_txid = crate::chain::hash_display(burn_tx.txid()).to_string();
+        let burn_message = format!(
+            "Unspendable output exceeds maximum configured by user (maxburnamount) at index 0 ({burn_txid})"
+        );
         assert_eq!(
             rpc.error("submitpackage", &format!(r#"[["{}"]]"#, hex(&burn_tx))),
-            error(
-                -25,
-                "Unspendable output exceeds maximum configured by user (maxburnamount)"
-            )
+            error(-25, &burn_message)
         );
 
         let unsorted = rpc.reply(
@@ -2741,6 +2759,124 @@ pub(super) mod tests {
             field(field(&conflict_reply, "result"), "package_msg").as_str(),
             Some("conflict-in-package")
         );
+    }
+
+    #[test]
+    fn submitpackage_reports_1p1c_fee_rates_and_nonzero_burn_index() {
+        let rpc = Rpc::new();
+        let parent = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(0),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![
+                output(COIN_VALUE),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let child = super::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent.txid(),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[]),
+                },
+            ],
+            vec![output(COIN_VALUE - 500_000)],
+            0,
+        )
+        .unwrap();
+        let package_vsize = parent.weight().div_ceil(4) + child.weight().div_ceil(4);
+        let package_rate = super::rate_value(crate::mempool::sat_per_kvb(
+            crate::transaction::Amount::from_satoshis(500_000).unwrap(),
+            package_vsize,
+        ))
+        .to_json();
+        let expected_fee_error = format!(
+            "Fee rate {package_rate} BTC/kvB exceeds maximum configured by user (maxfeerate: 0.00010000 BTC/kvB)"
+        );
+        let fee_reply = rpc.reply(
+            "submitpackage",
+            &format!(r#"[["{}","{}"], 0.0001]"#, hex(&parent), hex(&child)),
+        );
+        let fee_result = field(&fee_reply, "result");
+        assert_eq!(
+            field(fee_result, "package_msg").as_str(),
+            Some("transaction failed")
+        );
+        let tx_results = field(fee_result, "tx-results");
+        let parent_wtxid = crate::chain::hash_display(parent.wtxid()).to_string();
+        let child_wtxid = crate::chain::hash_display(child.wtxid()).to_string();
+        assert_eq!(
+            field(field(tx_results, &parent_wtxid), "error").as_str(),
+            Some(expected_fee_error.as_str())
+        );
+        assert_eq!(
+            field(field(tx_results, &child_wtxid), "error").as_str(),
+            Some(expected_fee_error.as_str())
+        );
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
+
+        let clean_tx = spend(&[coin(0)], vec![output(COIN_VALUE - 1_000)]);
+        let burn_first = spend(
+            &[coin(1)],
+            vec![
+                output(COIN_VALUE - 2_000),
+                crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x6a, 0x01, 0x01],
+                },
+            ],
+        );
+        let burn_second = spend(
+            &[coin(2)],
+            vec![
+                output(COIN_VALUE - 3_000),
+                crate::transaction::TxOut {
+                    value: 2_000,
+                    script_pubkey: vec![0x6a, 0x01, 0x02],
+                },
+            ],
+        );
+        let first_burn_txid = crate::chain::hash_display(burn_first.txid()).to_string();
+        let expected_burn_error = format!(
+            "Unspendable output exceeds maximum configured by user (maxburnamount) at index 1 ({first_burn_txid})"
+        );
+        assert_eq!(
+            rpc.error(
+                "submitpackage",
+                &format!(
+                    r#"[["{}","{}","{}"]]"#,
+                    hex(&clean_tx),
+                    hex(&burn_first),
+                    hex(&burn_second)
+                )
+            ),
+            error(-25, &expected_burn_error)
+        );
+        assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
     }
 
     #[test]
