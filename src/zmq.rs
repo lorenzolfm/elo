@@ -1,4 +1,6 @@
-const SUBSCRIBER_QUEUE_CAPACITY: usize = 1_000;
+const SUBSCRIBER_QUEUE_CAPACITY_U32: u32 = 1_000;
+
+const SUBSCRIBER_QUEUE_CAPACITY: usize = SUBSCRIBER_QUEUE_CAPACITY_U32 as usize;
 
 const VALID_TRANSACTION_SIZE_MIN: usize =
     <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN
@@ -56,6 +58,8 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
+const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY_U32 > 0);
+const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY == 1_000);
 const _: () = assert!(VALID_TRANSACTION_SIZE_MIN == 60);
 const _: () = assert!(BLOCK_VALID_TRANSACTIONS_MAX == 16_665);
 const _: () = assert!(
@@ -101,6 +105,15 @@ impl Topic {
             Topic::HashBlock => "hashblock",
             Topic::RawTx => "rawtx",
             Topic::HashTx => "hashtx",
+        }
+    }
+
+    pub const fn notification_type(self) -> &'static str {
+        match self {
+            Topic::RawBlock => "pubrawblock",
+            Topic::HashBlock => "pubhashblock",
+            Topic::RawTx => "pubrawtx",
+            Topic::HashTx => "pubhashtx",
         }
     }
 
@@ -384,6 +397,74 @@ impl MessageReceiver {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Notification {
+    topic: Topic,
+    address: std::net::SocketAddr,
+    hwm: u32,
+}
+
+impl Notification {
+    pub const fn topic(self) -> Topic {
+        self.topic
+    }
+
+    pub const fn address(self) -> std::net::SocketAddr {
+        self.address
+    }
+
+    pub const fn hwm(self) -> u32 {
+        self.hwm
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notifications {
+    addresses: [Option<std::net::SocketAddr>; Topic::ALL.len()],
+}
+
+impl Notifications {
+    pub const fn new() -> Self {
+        Self {
+            addresses: [None; Topic::ALL.len()],
+        }
+    }
+
+    #[must_use]
+    pub fn with(mut self, topic: Topic, address: std::net::SocketAddr) -> Self {
+        assert_ne!(address.port(), 0);
+        assert!(self.addresses[topic.index()].is_none());
+        self.addresses[topic.index()] = Some(address);
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        let count = self
+            .addresses
+            .iter()
+            .filter(|address| address.is_some())
+            .count();
+        assert!(count <= Topic::ALL.len());
+        count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Notification> + '_ {
+        Topic::ALL.into_iter().filter_map(|topic| {
+            let address = self.addresses[topic.index()]?;
+            assert_ne!(address.port(), 0);
+            Some(Notification {
+                topic,
+                address,
+                hwm: SUBSCRIBER_QUEUE_CAPACITY_U32,
+            })
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Addresses {
     pub rawblock: Option<std::net::SocketAddr>,
     pub hashblock: Option<std::net::SocketAddr>,
@@ -439,6 +520,7 @@ impl Endpoint {
         socket.set_keepalive(true)?;
         let listener = socket.listen(LISTEN_BACKLOG)?;
         let address = listener.local_addr()?;
+        assert_ne!(address.port(), 0);
         Ok(Self {
             listener,
             address,
@@ -492,6 +574,15 @@ impl Publisher {
                 .iter()
                 .map(|topic| (topic, endpoint.address))
         })
+    }
+
+    pub fn notifications(&self) -> Notifications {
+        let mut notifications = Notifications::new();
+        for (topic, address) in self.addresses() {
+            notifications = notifications.with(topic, address);
+        }
+        assert!(notifications.len() <= Topic::ALL.len());
+        notifications
     }
 
     pub async fn serve(mut self, metrics: &crate::metrics::Metrics) -> std::convert::Infallible {
@@ -1565,6 +1656,46 @@ mod tests {
                     .into_iter()
                     .eq(publisher.addresses().map(|(topic, _)| topic))
             );
+            let notifications = publisher.notifications();
+            assert!(!notifications.is_empty());
+            assert_eq!(notifications.len(), 4);
+            let items: Vec<_> = notifications.iter().collect();
+            assert_eq!(items.len(), 4);
+            for (item, (topic, expected_type)) in items.iter().zip([
+                (super::Topic::RawBlock, "pubrawblock"),
+                (super::Topic::HashBlock, "pubhashblock"),
+                (super::Topic::RawTx, "pubrawtx"),
+                (super::Topic::HashTx, "pubhashtx"),
+            ]) {
+                assert_eq!(item.topic(), topic);
+                assert_eq!(item.topic().notification_type(), expected_type);
+                assert_eq!(item.hwm(), super::SUBSCRIBER_QUEUE_CAPACITY_U32);
+                assert_ne!(item.address().port(), 0);
+            }
+
+            let empty = super::Notifications::new();
+            assert!(empty.is_empty());
+            assert_eq!(empty.len(), 0);
+            assert_eq!(empty.iter().count(), 0);
+
+            let ordered = super::Notifications::new()
+                .with(super::Topic::HashTx, items[3].address())
+                .with(super::Topic::RawTx, items[2].address())
+                .with(super::Topic::HashBlock, items[1].address())
+                .with(super::Topic::RawBlock, items[0].address());
+            assert_eq!(ordered, notifications);
+
+            let zero_port = std::panic::catch_unwind(|| {
+                let _ = super::Notifications::new().with(super::Topic::RawBlock, LOCALHOST);
+            });
+            assert!(zero_port.is_err());
+
+            let duplicate_topic = std::panic::catch_unwind(|| {
+                let _ = super::Notifications::new()
+                    .with(super::Topic::RawBlock, items[0].address())
+                    .with(super::Topic::RawBlock, items[1].address());
+            });
+            assert!(duplicate_topic.is_err());
         });
     }
 

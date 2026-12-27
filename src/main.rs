@@ -729,9 +729,14 @@ async fn run_opened(
                     None => format!("rpc: {error}"),
                 })
             })?;
+            let zmq_notifications = zmq_publisher
+                .as_ref()
+                .map(elo::zmq::Publisher::notifications)
+                .unwrap_or_default();
             Some((
                 server
                     .with_indexes(index_config)
+                    .with_zmq_notifications(zmq_notifications)
                     .with_submitter(submitter)
                     .with_peer_controller(peer_controller)
                     .with_allow_list(rpc_options.allow_list.clone())

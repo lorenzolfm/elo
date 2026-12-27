@@ -7572,10 +7572,25 @@ fn zmq_publishes_each_block_that_bitcoind_mines_after_the_initial_download() {
     bitcoind.cli(&["setmocktime", &two_days_ago.to_string()]);
     bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
     bitcoind.cli(&["setmocktime", "0"]);
+    let cookie_dir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-zmq-rpc-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    std::fs::create_dir(&cookie_dir.0).unwrap();
+    let cookie_path = cookie_dir.0.join("elo.cookie");
+    let cookie_arg = cookie_path.to_str().unwrap();
+
     let mut elo = Process(
         std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
             .arg("--peer")
             .arg(bitcoind.peer.to_string())
+            .arg("--rpc")
+            .arg("127.0.0.1:0")
+            .arg("--rpc-cookie")
+            .arg(cookie_arg)
             .arg("--zmqpubrawblock")
             .arg("127.0.0.1:0")
             .arg("--zmqpubhashblock")
@@ -7588,17 +7603,21 @@ fn zmq_publishes_each_block_that_bitcoind_mines_after_the_initial_download() {
     );
     let stdout = lines(elo.0.stdout.take().unwrap());
 
+    let mut rpc_addr: Option<std::net::SocketAddr> = None;
     let mut raw_addr = None;
     let mut hash_addr = None;
     let mut synced = false;
     let deadline = std::time::Instant::now() + READY_TIMEOUT;
-    while raw_addr.is_none() || hash_addr.is_none() || !synced {
+    while rpc_addr.is_none() || raw_addr.is_none() || hash_addr.is_none() || !synced {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         assert!(
             !remaining.is_zero(),
             "timed out waiting for elo zmq and tip"
         );
         let line = stdout.recv_timeout(remaining).unwrap();
+        if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+            rpc_addr = Some(rest.split_whitespace().next().unwrap().parse().unwrap());
+        }
         if line.contains("event=zmq ") {
             let mut topic = None;
             let mut address = None;
@@ -7619,6 +7638,28 @@ fn zmq_publishes_each_block_that_bitcoind_mines_after_the_initial_download() {
             synced = true;
         }
     }
+
+    let rpc_address = rpc_addr.unwrap();
+    let notifications_output = cli_command(
+        &[
+            "-regtest",
+            &format!("-rpccookiefile={cookie_arg}"),
+            &format!("-rpcport={}", rpc_address.port()),
+        ],
+        &["getzmqnotifications"],
+    );
+    let notifications_stderr = String::from_utf8_lossy(&notifications_output.stderr);
+    assert!(
+        notifications_output.status.success(),
+        "bitcoin-cli getzmqnotifications: {notifications_stderr}"
+    );
+    let notifications_json = String::from_utf8(notifications_output.stdout).unwrap();
+    let expected_notifications = format!(
+        "[\n  {{\n    \"type\": \"pubrawblock\",\n    \"address\": \"tcp://{}\",\n    \"hwm\": 1000\n  }},\n  {{\n    \"type\": \"pubhashblock\",\n    \"address\": \"tcp://{}\",\n    \"hwm\": 1000\n  }}\n]\n",
+        raw_addr.as_deref().unwrap(),
+        hash_addr.as_deref().unwrap(),
+    );
+    assert_eq!(notifications_json, expected_notifications);
 
     let mut raw_client = zmtp_connect(raw_addr.as_deref().unwrap(), b"rawblock");
     let mut hash_client = zmtp_connect(hash_addr.as_deref().unwrap(), b"hashblock");
