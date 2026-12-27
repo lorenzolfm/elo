@@ -1,4 +1,4 @@
-const PERIOD_HEADERS_COUNT: usize = 2016;
+pub(crate) const PERIOD_HEADERS_COUNT: usize = 2016;
 
 const PERIOD_TIMESPAN_SECONDS: u32 = 14 * 24 * 60 * 60;
 
@@ -197,7 +197,10 @@ impl Work {
 
     pub(crate) fn to_f64(self) -> f64 {
         const TWO_POW_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
-        (self.high as f64) * TWO_POW_128 + (self.low as f64)
+        let value = (self.high as f64) * TWO_POW_128 + (self.low as f64);
+        assert!(value.is_finite());
+        assert!(value >= 0.0);
+        value
     }
 }
 

@@ -535,6 +535,7 @@ pub(crate) fn check_proposal_on_tip(
     raw: &[u8],
     clock: u64,
 ) -> Result<(), SubmitError> {
+    assert!(raw.len() >= crate::block::BLOCK_HEADER_SIZE);
     let header = decode_header(raw);
     let connected_height = chain.connected_height();
     if header.prev != chain.header_hash_at(connected_height) {
@@ -544,6 +545,7 @@ pub(crate) fn check_proposal_on_tip(
         .check_proposal_header(header, clock)
         .map_err(|error| Reject::Header(error, header.version))?;
     let block = check_body(position, header, raw)?;
+    assert_eq!(block.position().hash(), header.hash());
     match chain.trial_connect_proposal(header, &block) {
         Ok(_) => Ok(()),
         Err(crate::chain::ConnectBlocksError::Block { index, error }) => {

@@ -978,6 +978,28 @@ impl RecentTimes {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HashRateWindow {
+    SinceRetarget,
+    Blocks(std::num::NonZeroUsize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HashRateHeight {
+    Tip,
+    At(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MiningInfo {
+    pub(crate) network: crate::chainparams::Network,
+    pub(crate) blocks: usize,
+    pub(crate) bits: u32,
+    pub(crate) target: [u8; 32],
+    pub(crate) network_hash_ps: f64,
+    pub(crate) next: MiningBase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MiningBase {
     pub(crate) network: crate::chainparams::Network,
     pub(crate) height: std::num::NonZeroUsize,
@@ -6663,28 +6685,49 @@ impl ChainInner {
         if header.version < network.version_min(ancestors.height_above()) {
             return Err(ExtendError::VersionTooLow);
         }
-        Ok(BlockPosition {
+        let position = BlockPosition {
             network,
             height: std::num::NonZeroUsize::MIN.saturating_add(connected_height),
             hash: header.hash(),
             prev_median_time_past: ancestors.median_time_past(),
-        })
+        };
+        assert_eq!(position.height().get(), connected_height + 1);
+        assert_eq!(position.hash(), header.hash());
+        Ok(position)
     }
 
-    pub(crate) fn network_hash_ps(&self, nblocks: i64, height: i64) -> f64 {
-        const DIFFICULTY_ADJUSTMENT_INTERVAL: usize = 2016;
+    pub(crate) fn mining_info(&self, clock: u64, window: HashRateWindow) -> MiningInfo {
+        let network = self.network();
+        let blocks = self.connected_height();
+        let tip = self.header_at(blocks);
+        let target =
+            crate::pow::target_bytes(tip.bits, network).expect("connected tip has a valid target");
+        let next = self.mining_base(clock);
+        assert_eq!(next.height.get(), blocks + 1);
+        assert_eq!(next.prev_hash, tip.hash());
+        let network_hash_ps = self.network_hash_ps(window, HashRateHeight::Tip);
+        MiningInfo {
+            network,
+            blocks,
+            bits: tip.bits,
+            target,
+            network_hash_ps,
+            next,
+        }
+    }
+
+    pub(crate) fn network_hash_ps(&self, window: HashRateWindow, height: HashRateHeight) -> f64 {
         let tip_height = self.connected_height();
-        let pb_height = match usize::try_from(height) {
-            Ok(h) if h < tip_height => h,
-            _ => tip_height,
+        let pb_height = match height {
+            HashRateHeight::Tip => tip_height,
+            HashRateHeight::At(target) => target.min(tip_height),
         };
         if pb_height == 0 {
             return 0.0;
         }
-        let lookup = if nblocks <= 0 {
-            (pb_height % DIFFICULTY_ADJUSTMENT_INTERVAL) + 1
-        } else {
-            usize::try_from(nblocks).unwrap_or(pb_height)
+        let lookup = match window {
+            HashRateWindow::SinceRetarget => (pb_height % crate::pow::PERIOD_HEADERS_COUNT) + 1,
+            HashRateWindow::Blocks(blocks) => blocks.get(),
         }
         .min(pb_height);
         assert!(lookup >= 1);
@@ -6705,7 +6748,10 @@ impl ChainInner {
             .minus(self.work_at(pb_height - lookup));
         let time_diff = (max_time - min_time) as f64;
         assert!(time_diff > 0.0);
-        work_diff.to_f64() / time_diff
+        let hash_ps = work_diff.to_f64() / time_diff;
+        assert!(hash_ps.is_finite());
+        assert!(hash_ps >= 0.0);
+        hash_ps
     }
 
     pub(crate) fn trial_connect(

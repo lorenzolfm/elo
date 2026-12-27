@@ -3,8 +3,8 @@ use crate::json::hex_lower;
 const RPC_CLIENT_NOT_CONNECTED: i64 = -9;
 const RPC_CLIENT_IN_INITIAL_DOWNLOAD: i64 = -10;
 
-const NETWORK_HASH_PS_NBLOCKS_DEFAULT: i64 = 120;
-const NETWORK_HASH_PS_HEIGHT_DEFAULT: i64 = -1;
+const NETWORK_HASH_PS_NBLOCKS_DEFAULT: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(120).unwrap();
 
 const TEMPLATE_RULES_MAX: usize = 64;
 const TEMPLATE_CAPABILITIES_MAX: usize = 64;
@@ -181,6 +181,12 @@ pub(super) struct LastTemplateStats {
     pub(super) weight: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateMode {
+    Template,
+    Proposal,
+}
+
 enum TemplateRequest {
     Template {
         has_segwit_rule: bool,
@@ -353,25 +359,22 @@ impl super::Server {
     }
 
     async fn check_proposal(&self, data: String) -> Result<crate::json::Value, super::RpcError> {
-        let block = super::run_blocking(move || {
-            super::hex_bytes(&data)
-                .and_then(|raw| crate::block::Block::decode_exact(&raw))
-                .ok_or_else(|| {
-                    super::RpcError::new(super::RPC_DESERIALIZATION_ERROR, "Block decode failed")
-                })
-        })
-        .await??;
         let segwit_height = self.chain.network().segwit_height();
         let next_height = self.chain.snapshot().block_count().saturating_add(1);
         let has_segwit = next_height >= segwit_height;
         let raw = super::run_blocking(move || {
-            let mut block = block;
+            let mut block = super::hex_bytes(&data)
+                .and_then(|raw| crate::block::Block::decode_exact(&raw))
+                .ok_or_else(|| {
+                    super::RpcError::new(super::RPC_DESERIALIZATION_ERROR, "Block decode failed")
+                })?;
             if has_segwit {
                 crate::mining::fill_witness_reserved_value(&mut block);
             }
-            crate::mining::encode_block(&block)
+            Ok::<Vec<u8>, super::RpcError>(crate::mining::encode_block(&block))
         })
-        .await?;
+        .await??;
+        assert!(raw.len() >= crate::block::BLOCK_HEADER_SIZE);
         let clock = crate::net::clock();
         match self
             .chain
@@ -405,13 +408,17 @@ impl super::Server {
             })?;
 
         let tx_count = selection.transactions.len();
-        let assembled_weight = selection.total_weight.saturating_add(4_000);
-        if let Ok(mut guard) = self.last_template.lock() {
-            *guard = Some(LastTemplateStats {
-                tx_count,
-                weight: assembled_weight,
-            });
-        }
+        let assembled_weight = selection
+            .total_weight
+            .saturating_add(crate::mempool::BLOCK_RESERVED_WEIGHT);
+        assert!(assembled_weight <= crate::transaction::BLOCK_WEIGHT_MAX);
+        *self
+            .last_template
+            .lock()
+            .expect("last_template lock is not poisoned") = Some(LastTemplateStats {
+            tx_count,
+            weight: assembled_weight,
+        });
 
         let network = base.network;
         let height = base.height.get();
@@ -577,28 +584,29 @@ impl super::Server {
 
     pub(super) async fn get_mining_info(&self) -> Result<crate::json::Value, super::RpcError> {
         let clock = crate::net::clock();
-        let info = self.chain.snapshot().blockchain_info(clock);
-        let next = self.mining_base_at(clock).await?;
-        let networkhashps = self
+        let info = self
             .chain
-            .network_hash_ps(
-                NETWORK_HASH_PS_NBLOCKS_DEFAULT,
-                NETWORK_HASH_PS_HEIGHT_DEFAULT,
+            .mining_info(
+                clock,
+                crate::chain::HashRateWindow::Blocks(NETWORK_HASH_PS_NBLOCKS_DEFAULT),
             )
             .await
             .map_err(super::chain_unavailable)?;
+        assert_eq!(info.next.height.get(), info.blocks + 1);
         let pooledtx = self.chain.watch_mempool().borrow().transactions;
         let peers = (self.peers)();
         let warnings = self.warnings(&peers);
-        let next_target = crate::pow::target_bytes(next.bits, next.network)
+        let next_target = crate::pow::target_bytes(info.next.bits, info.next.network)
             .expect("mining base bits produce a valid target");
 
         let mut fields = vec![(
             String::from("blocks"),
             crate::json::Value::unsigned(super::usize_to_u64(info.blocks)),
         )];
-        if let Ok(guard) = self.last_template.lock()
-            && let Some(stats) = *guard
+        if let Some(stats) = *self
+            .last_template
+            .lock()
+            .expect("last_template lock is not poisoned")
         {
             fields.push((
                 String::from("currentblockweight"),
@@ -624,7 +632,7 @@ impl super::Server {
             ),
             (
                 String::from("networkhashps"),
-                crate::json::Value::float(networkhashps),
+                crate::json::Value::float(info.network_hash_ps),
             ),
             (
                 String::from("pooledtx"),
@@ -646,15 +654,15 @@ impl super::Server {
             super::object([
                 (
                     "height",
-                    crate::json::Value::unsigned(super::usize_to_u64(next.height.get())),
+                    crate::json::Value::unsigned(super::usize_to_u64(info.next.height.get())),
                 ),
                 (
                     "bits",
-                    crate::json::Value::String(format!("{:08x}", next.bits)),
+                    crate::json::Value::String(format!("{:08x}", info.next.bits)),
                 ),
                 (
                     "difficulty",
-                    crate::json::Value::float(crate::pow::difficulty(next.bits)),
+                    crate::json::Value::float(crate::pow::difficulty(info.next.bits)),
                 ),
                 (
                     "target",
@@ -674,17 +682,17 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [nblocks_value, height_value] = super::take_params(params, &GET_NETWORK_HASH_PS_ARGS)?;
-        let nblocks = match nblocks_value.filter(|value| !value.is_null()) {
-            None => NETWORK_HASH_PS_NBLOCKS_DEFAULT,
-            Some(value) => i64::from(super::int_param(&value)?),
+        let window = match nblocks_value.filter(|value| !value.is_null()) {
+            None => crate::chain::HashRateWindow::Blocks(NETWORK_HASH_PS_NBLOCKS_DEFAULT),
+            Some(value) => parse_hash_rate_window(super::int_param(&value)?),
         };
         let height = match height_value.filter(|value| !value.is_null()) {
-            None => NETWORK_HASH_PS_HEIGHT_DEFAULT,
-            Some(value) => i64::from(super::int_param(&value)?),
+            None => crate::chain::HashRateHeight::Tip,
+            Some(value) => parse_hash_rate_height(super::int_param(&value)?),
         };
         let hashps = self
             .chain
-            .network_hash_ps(nblocks, height)
+            .network_hash_ps(window, height)
             .await
             .map_err(super::chain_unavailable)?;
         Ok(crate::json::Value::float(hashps))
@@ -804,7 +812,7 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
             }
         };
 
-    let mut mode = String::from("template");
+    let mut mode = TemplateMode::Template;
     let mut has_segwit_rule = false;
     let mut longpoll = None;
     let mut data = None;
@@ -813,7 +821,16 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
         match key.as_str() {
             "mode" => {
                 if !value.is_null() {
-                    mode = super::parse_str_param(value)?.to_owned();
+                    mode = match super::parse_str_param(value)? {
+                        "template" => TemplateMode::Template,
+                        "proposal" => TemplateMode::Proposal,
+                        _ => {
+                            return Err(super::RpcError::new(
+                                super::RPC_INVALID_PARAMETER,
+                                "Invalid mode",
+                            ));
+                        }
+                    };
                 }
             }
             "capabilities" => {
@@ -870,32 +887,53 @@ fn parse_template_request(params: super::Params) -> Result<TemplateRequest, supe
         }
     }
 
-    match mode.as_str() {
-        "template" => Ok(TemplateRequest::Template {
+    match mode {
+        TemplateMode::Template => Ok(TemplateRequest::Template {
             has_segwit_rule,
             longpoll,
         }),
-        "proposal" => {
+        TemplateMode::Proposal => {
             let data = data.ok_or_else(|| {
                 super::RpcError::new(super::RPC_INVALID_PARAMETER, "Missing data")
             })?;
             Ok(TemplateRequest::Proposal { data })
         }
-        _ => Err(super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            "Invalid mode",
-        )),
+    }
+}
+
+fn parse_hash_rate_window(nblocks: i32) -> crate::chain::HashRateWindow {
+    match usize::try_from(nblocks)
+        .ok()
+        .and_then(std::num::NonZeroUsize::new)
+    {
+        Some(blocks) => crate::chain::HashRateWindow::Blocks(blocks),
+        None => crate::chain::HashRateWindow::SinceRetarget,
+    }
+}
+
+fn parse_hash_rate_height(height: i32) -> crate::chain::HashRateHeight {
+    match usize::try_from(height) {
+        Ok(height) => crate::chain::HashRateHeight::At(height),
+        Err(_) => crate::chain::HashRateHeight::Tip,
     }
 }
 
 fn parse_longpollid(text: &str) -> Result<LongPollTarget, super::RpcError> {
-    if text.len() < 65 || text.len() > LONGPOLLID_LENGTH_MAX {
+    if !text.is_ascii() || !(65..=LONGPOLLID_LENGTH_MAX).contains(&text.len()) {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
             "Invalid longpollid",
         ));
     }
     let (hash_hex, seq_str) = text.split_at(64);
+    assert_eq!(hash_hex.len(), 64);
+    assert!(!seq_str.is_empty());
+    if !seq_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Invalid longpollid",
+        ));
+    }
     let prev_hash = super::parse_hash_argument("longpollid", hash_hex)?;
     let mempool_updates = seq_str
         .parse::<u64>()
@@ -1423,5 +1461,33 @@ mod tests {
         assert_eq!(field(entry, "fee_delta").as_i64(), Some(1234));
         assert_eq!(field(entry, "in_mempool").as_bool(), Some(false));
         assert!(!has_field(entry, "modified_fee"));
+
+        let utf8_boundary = format!("{}é", "0".repeat(63));
+        assert_eq!(utf8_boundary.len(), 65);
+        let (code, _) = rpc_error(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"rules":["segwit"],"longpollid":"{utf8_boundary}"}}]"#),
+        );
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+
+        let plus_seq = format!("{}+0", "0".repeat(64));
+        let (code, _) = rpc_error(
+            &server,
+            "getblocktemplate",
+            &format!(r#"[{{"rules":["segwit"],"longpollid":"{plus_seq}"}}]"#),
+        );
+        assert_eq!(code, super::super::RPC_INVALID_PARAMETER);
+
+        let hashps_since_retarget = rpc_result(&server, "getnetworkhashps", "[-1, -1]");
+        assert!(hashps_since_retarget.to_json().parse::<f64>().unwrap() >= 0.0);
+        let hashps_zero = rpc_result(&server, "getnetworkhashps", "[0, 999999]");
+        assert!(hashps_zero.to_json().parse::<f64>().unwrap() >= 0.0);
+
+        let blocks = field(&mining_after, "blocks").as_i64().unwrap();
+        let next_height = field(field(&mining_after, "next"), "height")
+            .as_i64()
+            .unwrap();
+        assert_eq!(next_height, blocks + 1);
     }
 }

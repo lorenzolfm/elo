@@ -383,9 +383,14 @@ enum ChainCommand {
         clock: u64,
         reply: tokio::sync::oneshot::Sender<crate::chain::MiningBase>,
     },
+    MiningInfo {
+        clock: u64,
+        window: crate::chain::HashRateWindow,
+        reply: tokio::sync::oneshot::Sender<crate::chain::MiningInfo>,
+    },
     NetworkHashPs {
-        nblocks: i64,
-        height: i64,
+        window: crate::chain::HashRateWindow,
+        height: crate::chain::HashRateHeight,
         reply: tokio::sync::oneshot::Sender<f64>,
     },
     BlockTemplate {
@@ -566,6 +571,7 @@ impl ChainCommand {
             ChainCommand::UtxoScan { .. }
             | ChainCommand::DumpUtxoScan { .. }
             | ChainCommand::MiningBase { .. }
+            | ChainCommand::MiningInfo { .. }
             | ChainCommand::NetworkHashPs { .. }
             | ChainCommand::BlockTemplate { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
@@ -1779,13 +1785,26 @@ impl ChainHandle {
             .await
     }
 
+    pub(crate) async fn mining_info(
+        &self,
+        clock: u64,
+        window: crate::chain::HashRateWindow,
+    ) -> Result<crate::chain::MiningInfo, ChainCallError> {
+        self.call(|reply| ChainCommand::MiningInfo {
+            clock,
+            window,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn network_hash_ps(
         &self,
-        nblocks: i64,
-        height: i64,
+        window: crate::chain::HashRateWindow,
+        height: crate::chain::HashRateHeight,
     ) -> Result<f64, ChainCallError> {
         self.call(|reply| ChainCommand::NetworkHashPs {
-            nblocks,
+            window,
             height,
             reply,
         })
@@ -2941,12 +2960,19 @@ impl Owner {
             ChainCommand::MiningBase { clock, reply } => {
                 let _ = reply.send(inner.mining_base(clock));
             }
+            ChainCommand::MiningInfo {
+                clock,
+                window,
+                reply,
+            } => {
+                let _ = reply.send(inner.mining_info(clock, window));
+            }
             ChainCommand::NetworkHashPs {
-                nblocks,
+                window,
                 height,
                 reply,
             } => {
-                let _ = reply.send(inner.network_hash_ps(nblocks, height));
+                let _ = reply.send(inner.network_hash_ps(window, height));
             }
             ChainCommand::BlockTemplate { clock, reply } => {
                 let base = inner.mining_base(clock);
