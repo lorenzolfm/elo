@@ -17,7 +17,7 @@ pub use auth::{
     RpcWhitelist, RpcWhitelistEntry, RpcWhitelistParseError,
 };
 
-const COOKIE_USER: &str = "__cookie__";
+pub(crate) const COOKIE_USER: &str = "__cookie__";
 
 const COOKIE_SECRET_BYTES: usize = 32;
 
