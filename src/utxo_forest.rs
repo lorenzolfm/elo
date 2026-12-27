@@ -6371,15 +6371,22 @@ struct PreparedInputTable {
 fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestError> {
     match &meta.storage {
         TableMetaStorage::SingleBlock { root } => {
-            assert!(u32_to_usize(meta.entry_count.get()) <= TABLE_DATA_ENTRIES_MAX);
+            let entry_count = u32_to_usize(meta.entry_count.get());
+            assert!(entry_count <= TABLE_DATA_ENTRIES_MAX);
+            if entry_count == 1 {
+                assert_eq!(meta.min_key, meta.max_key);
+            } else {
+                assert!(meta.min_key < meta.max_key);
+            }
             let mut release_blocks = Vec::with_capacity(1 + meta.filter_blocks.len());
             release_blocks.push(root.address);
             for pointer in &meta.filter_blocks {
                 release_blocks.push(pointer.address);
             }
+            assert_eq!(release_blocks.len(), 1 + meta.filter_blocks.len());
             Ok(PreparedInputTable {
                 storage: PreparedInputStorage::SingleBlock { root: *root },
-                entry_count: u32_to_usize(meta.entry_count.get()),
+                entry_count,
                 byte_size: meta.byte_size,
                 min_key: meta.min_key,
                 max_key: meta.max_key,
@@ -6387,21 +6394,17 @@ fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestErr
             })
         }
         TableMetaStorage::Indexed { index_root, index } => {
-            if !(2..=TABLE_INDEX_CHUNKS_MAX).contains(&index.chunks.len()) {
+            let chunk_count = index.chunks.len();
+            if !(2..=TABLE_INDEX_CHUNKS_MAX).contains(&chunk_count) {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataCountMismatch,
                 ));
             }
-            if index
-                .chunks
-                .iter()
-                .any(|chunk| chunk.pointer.address == index_root.address)
+            let entry_count = u32_to_usize(meta.entry_count.get());
+            if index.total_entries != meta.entry_count.get()
+                || entry_count < chunk_count
+                || entry_count > chunk_count * TABLE_DATA_ENTRIES_MAX
             {
-                return Err(ForestError::Corrupt(
-                    ForestCorruptReason::TableIndexDuplicateAddress,
-                ));
-            }
-            if index.total_entries != meta.entry_count.get() {
                 return Err(ForestError::Corrupt(
                     ForestCorruptReason::TableDataCountMismatch,
                 ));
@@ -6411,20 +6414,46 @@ fn prepare_input_table(meta: &TableMeta) -> Result<PreparedInputTable, ForestErr
                     ForestCorruptReason::TableDataBoundsMismatch,
                 ));
             }
-            let mut release_blocks =
-                Vec::with_capacity(1 + index.chunks.len() + meta.filter_blocks.len());
+            let mut seen_addresses = std::collections::BTreeSet::new();
+            let root_inserted = seen_addresses.insert(index_root.address);
+            assert!(root_inserted);
+            let mut previous_last: Option<crate::transaction::NonNullOutPoint> = None;
+            let mut release_blocks = Vec::with_capacity(1 + chunk_count + meta.filter_blocks.len());
             release_blocks.push(index_root.address);
-            for chunk in &index.chunks {
+            for (chunk_idx, chunk) in index.chunks.iter().enumerate() {
+                if chunk_idx == 0 {
+                    if chunk.last_key < index.min_key {
+                        return Err(ForestError::Corrupt(
+                            ForestCorruptReason::TableIndexUnsorted,
+                        ));
+                    }
+                } else if let Some(prev) = previous_last
+                    && chunk.last_key <= prev
+                {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableIndexUnsorted,
+                    ));
+                }
+                previous_last = Some(chunk.last_key);
+                if !seen_addresses.insert(chunk.pointer.address) {
+                    return Err(ForestError::Corrupt(
+                        ForestCorruptReason::TableIndexDuplicateAddress,
+                    ));
+                }
                 release_blocks.push(chunk.pointer.address);
             }
             for pointer in &meta.filter_blocks {
                 release_blocks.push(pointer.address);
             }
+            assert_eq!(
+                release_blocks.len(),
+                1 + chunk_count + meta.filter_blocks.len()
+            );
             Ok(PreparedInputTable {
                 storage: PreparedInputStorage::Indexed {
                     index: std::sync::Arc::clone(index),
                 },
-                entry_count: u32_to_usize(meta.entry_count.get()),
+                entry_count,
                 byte_size: meta.byte_size,
                 min_key: meta.min_key,
                 max_key: meta.max_key,
@@ -6453,6 +6482,8 @@ impl<'a> StreamingTableReader<'a> {
         table: &'a PreparedInputTable,
         max_key_limit: Option<crate::transaction::NonNullOutPoint>,
     ) -> StreamingTableReader<'a> {
+        assert!(table.entry_count >= 1);
+        assert!(table.min_key <= table.max_key);
         StreamingTableReader {
             table,
             single_loaded: false,
@@ -6470,8 +6501,8 @@ impl<'a> StreamingTableReader<'a> {
         }
     }
 
-    fn set_max_key_limit(&mut self, max_key_limit: Option<crate::transaction::NonNullOutPoint>) {
-        self.max_key_limit = max_key_limit;
+    fn clear_max_key_limit(&mut self) {
+        self.max_key_limit = None;
     }
 
     fn yielded_entries(&self) -> usize {
@@ -6576,6 +6607,8 @@ impl<'a> StreamingTableReader<'a> {
         let Some(outpoint) = self.peeked.as_ref().map(TableEntry::outpoint) else {
             return Ok(None);
         };
+        assert!(outpoint >= self.table.min_key);
+        assert!(outpoint <= self.table.max_key);
         if let Some(limit) = self.max_key_limit
             && outpoint > limit
         {
@@ -6593,10 +6626,14 @@ impl<'a> StreamingTableReader<'a> {
             return Ok(None);
         }
         if let Some(entry) = self.peeked.take() {
+            if let Some(limit) = self.max_key_limit {
+                assert!(entry.outpoint() <= limit);
+            }
+            assert!(self.yielded_entries < self.table.entry_count);
+            let entry_bytes = encoded_table_entry_size(&entry);
+            assert!(entry_bytes >= TABLE_ENTRY_ENCODED_SIZE_MIN);
             self.yielded_entries += 1;
-            self.yielded_bytes = self
-                .yielded_bytes
-                .saturating_add(usize_to_u64(encoded_table_entry_size(&entry)));
+            self.yielded_bytes = self.yielded_bytes.saturating_add(usize_to_u64(entry_bytes));
             Ok(Some(entry))
         } else {
             Ok(None)
@@ -6604,7 +6641,7 @@ impl<'a> StreamingTableReader<'a> {
     }
 
     fn verify_exhausted<G: GridReader>(&mut self, grid: &G) -> Result<(), ForestError> {
-        self.set_max_key_limit(None);
+        self.clear_max_key_limit();
         self.fill_next_entry(grid)?;
         assert!(self.peeked.is_none());
         assert_eq!(self.yielded_entries, self.table.entry_count);
@@ -6859,34 +6896,50 @@ impl StreamingTableWriter {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexedChunkCoverage {
+    full_chunks: usize,
+    covered_chunks: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceRemainderUpperBound {
+    bytes_upper: u64,
+    entries_upper: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SourceSplitPlan {
     dest_count: usize,
     max_key_limit: crate::transaction::NonNullOutPoint,
     merge_source_bytes_upper: u64,
     merge_source_entries_upper: usize,
-    remaining_source_bytes_upper: u64,
-    remaining_source_entries_upper: usize,
+    remainder: Option<SourceRemainderUpperBound>,
 }
 
 fn estimate_indexed_covered_chunks(
     index: &TableIndex,
     dest_max_key: crate::transaction::NonNullOutPoint,
-) -> (usize, usize) {
+) -> IndexedChunkCoverage {
     assert!(index.chunks.len() >= 2);
     assert!(index.chunks.len() <= TABLE_INDEX_CHUNKS_MAX);
+    assert!(dest_max_key >= index.min_key);
     let full_chunks = index
         .chunks
         .partition_point(|chunk| chunk.last_key <= dest_max_key);
-    let covered_chunks = if full_chunks == index.chunks.len()
-        || (full_chunks > 0 && index.chunks[full_chunks - 1].last_key == dest_max_key)
-    {
+    let exact_chunk_boundary =
+        full_chunks > 0 && index.chunks[full_chunks - 1].last_key == dest_max_key;
+    let covered_chunks = if full_chunks == index.chunks.len() || exact_chunk_boundary {
         full_chunks
     } else {
         full_chunks + 1
     };
     assert!(covered_chunks >= 1);
     assert!(covered_chunks <= index.chunks.len());
-    (full_chunks, covered_chunks)
+    assert!(full_chunks <= covered_chunks);
+    IndexedChunkCoverage {
+        full_chunks,
+        covered_chunks,
+    }
 }
 
 fn estimate_indexed_source_bytes(
@@ -6895,11 +6948,14 @@ fn estimate_indexed_source_bytes(
     total_chunks: usize,
 ) -> u64 {
     assert!(total_chunks >= 2);
+    assert!(total_chunks <= TABLE_INDEX_CHUNKS_MAX);
     assert!(covered_chunks >= 1);
     assert!(covered_chunks <= total_chunks);
-    let scaled = u128::from(byte_size) * (covered_chunks as u128);
-    let estimated = scaled.div_ceil(total_chunks as u128);
-    u64::try_from(estimated).unwrap_or(byte_size)
+    let scaled = u128::from(byte_size) * u128::from(usize_to_u64(covered_chunks));
+    let estimated = scaled.div_ceil(u128::from(usize_to_u64(total_chunks)));
+    let estimated_u64 = u64::try_from(estimated).expect("indexed source byte estimate fits in u64");
+    assert!(estimated_u64 <= byte_size);
+    estimated_u64
 }
 
 fn plan_source_split_from_prepared(
@@ -6909,10 +6965,13 @@ fn plan_source_split_from_prepared(
     dest_tables_max: usize,
 ) -> SourceSplitPlan {
     assert!(source_table.entry_count >= 1);
+    assert!(source_table.min_key <= source_table.max_key);
     assert!(!dest_slice.is_empty());
+    assert!(compaction_bytes_max >= 1);
     assert!(dest_tables_max >= 1);
     assert!(dest_slice[0].max_key >= source_table.min_key);
     let max_dest_tables = dest_slice.len().min(dest_tables_max);
+    assert!(dest_slice[..max_dest_tables].is_sorted_by(|a, b| a.max_key < b.min_key));
     let mut chosen_dest_count = 0usize;
     let mut chosen_dest_bytes = 0u64;
 
@@ -6921,11 +6980,10 @@ fn plan_source_split_from_prepared(
         let estimated_source_bytes = match &source_table.storage {
             PreparedInputStorage::SingleBlock { .. } => source_table.byte_size,
             PreparedInputStorage::Indexed { index: table_index } => {
-                let (_, covered_chunks) =
-                    estimate_indexed_covered_chunks(table_index, dest.max_key);
+                let coverage = estimate_indexed_covered_chunks(table_index, dest.max_key);
                 estimate_indexed_source_bytes(
                     source_table.byte_size,
-                    covered_chunks,
+                    coverage.covered_chunks,
                     table_index.chunks.len(),
                 )
             }
@@ -6942,66 +7000,69 @@ fn plan_source_split_from_prepared(
     assert!(chosen_dest_count >= 1);
     assert!(chosen_dest_count <= max_dest_tables);
     let max_key_limit = dest_slice[chosen_dest_count - 1].max_key;
+    assert!(max_key_limit >= source_table.min_key);
     let has_remaining = max_key_limit < source_table.max_key;
     let payload_max = usize_to_u64(TABLE_DATA_PAYLOAD_MAX);
-    let (
-        merge_source_bytes_upper,
-        merge_source_entries_upper,
-        remaining_source_bytes_upper,
-        remaining_source_entries_upper,
-    ) = match &source_table.storage {
-        PreparedInputStorage::SingleBlock { .. } => {
-            let rem_entries = if has_remaining {
-                source_table.entry_count.saturating_sub(1)
-            } else {
-                0
-            };
-            let rem_bytes = if has_remaining {
-                source_table.byte_size
-            } else {
-                0
-            };
-            (
-                source_table.byte_size,
-                source_table.entry_count,
-                rem_bytes,
-                rem_entries,
-            )
-        }
-        PreparedInputStorage::Indexed { index: table_index } => {
-            let (full_chunks, covered_chunks) =
-                estimate_indexed_covered_chunks(table_index, max_key_limit);
-            let merge_bytes = usize_to_u64(covered_chunks)
-                .saturating_mul(payload_max)
-                .min(source_table.byte_size);
-            let merge_entries = covered_chunks
-                .saturating_mul(TABLE_DATA_ENTRIES_MAX)
-                .min(source_table.entry_count);
-            let (rem_bytes, rem_entries) = if has_remaining {
-                let remaining_chunks = table_index.chunks.len() - full_chunks;
-                assert!(remaining_chunks >= 1);
-                let min_consumed = full_chunks.max(1);
-                let rem_entries = remaining_chunks
-                    .saturating_mul(TABLE_DATA_ENTRIES_MAX)
-                    .min(source_table.entry_count.saturating_sub(min_consumed));
-                let rem_bytes = usize_to_u64(remaining_chunks)
+    let (merge_source_bytes_upper, merge_source_entries_upper, remainder) =
+        match &source_table.storage {
+            PreparedInputStorage::SingleBlock { .. } => {
+                let remainder = if has_remaining {
+                    assert!(source_table.entry_count >= 2);
+                    Some(SourceRemainderUpperBound {
+                        bytes_upper: source_table.byte_size,
+                        entries_upper: source_table.entry_count - 1,
+                    })
+                } else {
+                    None
+                };
+                (source_table.byte_size, source_table.entry_count, remainder)
+            }
+            PreparedInputStorage::Indexed { index: table_index } => {
+                let coverage = estimate_indexed_covered_chunks(table_index, max_key_limit);
+                let merge_bytes = usize_to_u64(coverage.covered_chunks)
                     .saturating_mul(payload_max)
                     .min(source_table.byte_size);
-                (rem_bytes, rem_entries)
-            } else {
-                (0, 0)
-            };
-            (merge_bytes, merge_entries, rem_bytes, rem_entries)
-        }
-    };
+                let merge_entries = coverage
+                    .covered_chunks
+                    .saturating_mul(TABLE_DATA_ENTRIES_MAX)
+                    .min(source_table.entry_count);
+                let remainder = if has_remaining {
+                    let remaining_chunks = table_index.chunks.len() - coverage.full_chunks;
+                    assert!(remaining_chunks >= 1);
+                    let min_consumed = coverage.full_chunks.max(1);
+                    assert!(source_table.entry_count > min_consumed);
+                    let entries_upper = remaining_chunks
+                        .saturating_mul(TABLE_DATA_ENTRIES_MAX)
+                        .min(source_table.entry_count - min_consumed);
+                    let bytes_upper = usize_to_u64(remaining_chunks)
+                        .saturating_mul(payload_max)
+                        .min(source_table.byte_size);
+                    Some(SourceRemainderUpperBound {
+                        bytes_upper,
+                        entries_upper,
+                    })
+                } else {
+                    None
+                };
+                (merge_bytes, merge_entries, remainder)
+            }
+        };
+
+    assert!(merge_source_entries_upper >= 1);
+    assert!(merge_source_entries_upper <= source_table.entry_count);
+    assert!(merge_source_bytes_upper <= source_table.byte_size);
+    if let Some(rem) = remainder {
+        assert!(rem.entries_upper >= 1);
+        assert!(rem.entries_upper < source_table.entry_count);
+        assert!(rem.bytes_upper <= source_table.byte_size);
+    }
 
     SourceSplitPlan {
         dest_count: chosen_dest_count,
         max_key_limit,
         merge_source_bytes_upper,
         merge_source_entries_upper,
-        remaining_source_bytes_upper,
-        remaining_source_entries_upper,
+        remainder,
     }
 }
 
@@ -7013,6 +7074,9 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     writer: &mut StreamingTableWriter,
 ) -> Result<usize, ForestError> {
     assert!(readers.len() <= COMPACTION_TABLES_MAX);
+    for reader in readers.iter() {
+        assert_eq!(reader.yielded_entries(), 0);
+    }
     let entries_max_usize = u32_to_usize(TABLE_ENTRIES_MAX);
     let mut heap: std::collections::BinaryHeap<
         std::cmp::Reverse<(crate::transaction::NonNullOutPoint, usize)>,
@@ -7800,7 +7864,7 @@ impl ForestWriter {
                     prepared_sources.push(prepare_input_table(meta)?);
                 }
 
-                let (effective_dest_range, source_max_key_limit, split_plan) = if needs_split {
+                let (effective_dest_range, split_plan) = if needs_split {
                     assert_eq!(prepared_sources.len(), 1);
                     let plan = plan_source_split_from_prepared(
                         &prepared_sources[0],
@@ -7810,11 +7874,10 @@ impl ForestWriter {
                     );
                     (
                         dest_range.start..(dest_range.start + plan.dest_count),
-                        Some(plan.max_key_limit),
                         Some(plan),
                     )
                 } else {
-                    (dest_range.clone(), None, None)
+                    (dest_range.clone(), None)
                 };
 
                 let consumed_dest_slice =
@@ -7839,12 +7902,12 @@ impl ForestWriter {
                     };
                     max_merge_entries = max_merge_entries
                         .checked_add(count)
-                        .unwrap_or_else(|| unreachable!("compaction total entries overflow"));
+                        .expect("compaction total entries overflow");
                 }
                 for prepared in &prepared_dests {
                     max_merge_entries = max_merge_entries
                         .checked_add(prepared.entry_count)
-                        .unwrap_or_else(|| unreachable!("compaction total entries overflow"));
+                        .expect("compaction total entries overflow");
                 }
 
                 let (
@@ -7855,8 +7918,8 @@ impl ForestWriter {
                     Some(plan) => (
                         plan.merge_source_bytes_upper
                             .saturating_add(sum_table_bytes(consumed_dest_slice)),
-                        plan.remaining_source_bytes_upper,
-                        plan.remaining_source_entries_upper,
+                        plan.remainder.map_or(0, |rem| rem.bytes_upper),
+                        plan.remainder.map_or(0, |rem| rem.entries_upper),
                     ),
                     None => (total_unsplit_bytes, 0, 0),
                 };
@@ -7888,7 +7951,7 @@ impl ForestWriter {
                     }
                 }
 
-                let (merge_min, merge_max) = if needs_split {
+                let (merge_min, merge_max) = if split_plan.is_some() {
                     let first_dest = consumed_dest_slice
                         .first()
                         .expect("split compaction consumes at least one destination table");
@@ -7930,7 +7993,7 @@ impl ForestWriter {
                     Vec::with_capacity(input_tables_count);
                 for (index, prepared) in prepared_sources.iter().enumerate() {
                     let limit = if index == 0 {
-                        source_max_key_limit
+                        split_plan.map(|plan| plan.max_key_limit)
                     } else {
                         None
                     };
@@ -7955,7 +8018,7 @@ impl ForestWriter {
                     expected_popped = expected_popped.saturating_add(reader.yielded_entries());
                 }
                 assert_eq!(popped_entries, expected_popped);
-                let step_input_bytes = if source_max_key_limit.is_some() {
+                let step_input_bytes = if split_plan.is_some() {
                     readers[0]
                         .yielded_bytes()
                         .saturating_add(sum_table_bytes(consumed_dest_slice))
@@ -7970,14 +8033,19 @@ impl ForestWriter {
                     reader.verify_exhausted(&grid_io)?;
                 }
 
-                let remaining_meta = if source_max_key_limit.is_some() {
+                let remaining_meta = if let Some(plan) = split_plan {
                     let source_reader = &mut readers[0];
                     let source_consumed_entries = source_reader.yielded_entries();
                     assert!(source_consumed_entries >= 1);
+                    assert!(source_consumed_entries <= plan.merge_source_entries_upper);
                     assert!(source_consumed_entries <= prepared_sources[0].entry_count);
                     let remaining_source_entries =
                         prepared_sources[0].entry_count - source_consumed_entries;
-                    source_reader.set_max_key_limit(None);
+                    assert_eq!(remaining_source_entries > 0, plan.remainder.is_some());
+                    if let Some(rem) = plan.remainder {
+                        assert!(remaining_source_entries <= rem.entries_upper);
+                    }
+                    source_reader.clear_max_key_limit();
                     if remaining_source_entries > 0 {
                         let mut rem_writer = StreamingTableWriter::new(usize::MAX, next_id);
                         for _ in 0..remaining_source_entries {
@@ -13244,14 +13312,15 @@ mod tests {
                     assert_eq!(plan.merge_source_bytes_upper, source_meta.byte_size);
                     assert_eq!(plan.merge_source_entries_upper, source_entries.len());
                     if plan.max_key_limit < source_meta.max_key {
-                        assert_eq!(plan.remaining_source_bytes_upper, source_meta.byte_size);
                         assert_eq!(
-                            plan.remaining_source_entries_upper,
-                            source_entries.len() - 1
+                            plan.remainder,
+                            Some(super::SourceRemainderUpperBound {
+                                bytes_upper: source_meta.byte_size,
+                                entries_upper: source_entries.len() - 1,
+                            })
                         );
                     } else {
-                        assert_eq!(plan.remaining_source_bytes_upper, 0);
-                        assert_eq!(plan.remaining_source_entries_upper, 0);
+                        assert_eq!(plan.remainder, None);
                     }
                 }
             }
@@ -18915,8 +18984,9 @@ mod tests {
         let plan_min_budget = super::plan_source_split_from_prepared(&prepared, &dests, 1, 4);
         assert_eq!(plan_min_budget.dest_count, 1);
         assert_eq!(plan_min_budget.max_key_limit, mid_chunk_0);
-        assert!(plan_min_budget.remaining_source_entries_upper > 0);
-        assert!(plan_min_budget.remaining_source_bytes_upper > 0);
+        let min_rem = plan_min_budget.remainder.unwrap();
+        assert!(min_rem.entries_upper > 0);
+        assert!(min_rem.bytes_upper > 0);
 
         let exact_two_budget = est_1 + 200_000;
         let plan_exact_two =
@@ -18929,7 +18999,7 @@ mod tests {
                 .unwrap()
                 .min(meta.byte_size)
         );
-        assert_eq!(plan_exact_two.remaining_source_entries_upper, 31);
+        assert_eq!(plan_exact_two.remainder.unwrap().entries_upper, 31);
 
         let plan_under_two =
             super::plan_source_split_from_prepared(&prepared, &dests, exact_two_budget - 1, 4);
@@ -18952,8 +19022,7 @@ mod tests {
         assert_eq!(plan_all.max_key_limit, past_max);
         assert_eq!(plan_all.merge_source_bytes_upper, meta.byte_size);
         assert_eq!(plan_all.merge_source_entries_upper, 32);
-        assert_eq!(plan_all.remaining_source_bytes_upper, 0);
-        assert_eq!(plan_all.remaining_source_entries_upper, 0);
+        assert_eq!(plan_all.remainder, None);
 
         let plan_capped = super::plan_source_split_from_prepared(&prepared, &dests, u64::MAX, 2);
         assert_eq!(plan_capped.dest_count, 2);
@@ -19017,7 +19086,7 @@ mod tests {
                 .sum();
             assert_eq!(reader.yielded_bytes(), expected_prefix_bytes);
 
-            reader.set_max_key_limit(None);
+            reader.clear_max_key_limit();
             while let Some(entry) = reader.take_entry(&grid).unwrap() {
                 collected.push(entry);
             }
@@ -19133,12 +19202,66 @@ mod tests {
             ))
         ));
 
-        let mut bad_max = base_index;
+        let mut bad_max = base_index.clone();
         bad_max.chunks.last_mut().unwrap().last_key = make_outpoint(0, 99_999);
         assert!(matches!(
             super::prepare_input_table(&make_corrupt_meta(bad_max)),
             Err(super::ForestError::Corrupt(
                 super::ForestCorruptReason::TableDataBoundsMismatch
+            ))
+        ));
+
+        let mut too_few_entries_index = base_index.clone();
+        too_few_entries_index.total_entries =
+            u32::try_from(too_few_entries_index.chunks.len() - 1).unwrap();
+        let mut too_few_entries_meta = make_corrupt_meta(too_few_entries_index);
+        too_few_entries_meta.entry_count =
+            std::num::NonZeroU32::new(u32::try_from(base_index.chunks.len() - 1).unwrap()).unwrap();
+        assert!(matches!(
+            super::prepare_input_table(&too_few_entries_meta),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        ));
+
+        let over_capacity_entries =
+            u32::try_from(base_index.chunks.len() * super::TABLE_DATA_ENTRIES_MAX + 1).unwrap();
+        let mut too_many_entries_index = base_index.clone();
+        too_many_entries_index.total_entries = over_capacity_entries;
+        let mut too_many_entries_meta = make_corrupt_meta(too_many_entries_index);
+        too_many_entries_meta.entry_count =
+            std::num::NonZeroU32::new(over_capacity_entries).unwrap();
+        assert!(matches!(
+            super::prepare_input_table(&too_many_entries_meta),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableDataCountMismatch
+            ))
+        ));
+
+        let mut first_before_min = base_index.clone();
+        first_before_min.chunks[0].last_key = make_outpoint(0, 5);
+        assert!(matches!(
+            super::prepare_input_table(&make_corrupt_meta(first_before_min)),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexUnsorted
+            ))
+        ));
+
+        let mut unsorted_chunks = base_index.clone();
+        unsorted_chunks.chunks[0].last_key = unsorted_chunks.chunks[1].last_key;
+        assert!(matches!(
+            super::prepare_input_table(&make_corrupt_meta(unsorted_chunks)),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexUnsorted
+            ))
+        ));
+
+        let mut dup_chunk_addr = base_index;
+        dup_chunk_addr.chunks[1].pointer.address = dup_chunk_addr.chunks[0].pointer.address;
+        assert!(matches!(
+            super::prepare_input_table(&make_corrupt_meta(dup_chunk_addr)),
+            Err(super::ForestError::Corrupt(
+                super::ForestCorruptReason::TableIndexDuplicateAddress
             ))
         ));
 
