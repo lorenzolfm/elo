@@ -11,6 +11,8 @@ const RPC_EXPOSED_REASON: &str = "cleartext HTTP Basic auth on non-loopback addr
 const RPC_REST_EXPOSED_REASON: &str =
     "cleartext HTTP Basic auth and unauthenticated GET /rest/ on non-loopback address";
 
+const ZMQ_EXPOSED_REASON: &str = "unauthenticated cleartext ZMTP on non-loopback address";
+
 const ONION_BOOTSTRAP_REASON: &str = "DNS and clearnet fixed seeds are unavailable under --onlynet onion; pass --peer, --connect, or a populated addrman.dat";
 
 const CUSTOM_SIGNET_BOOTSTRAP_REASON: &str =
@@ -189,6 +191,15 @@ pub enum Event<'a> {
         topic: crate::zmq::Topic,
         address: std::net::SocketAddr,
     },
+    ZmqExposed {
+        address: std::net::SocketAddr,
+    },
+    ZmqFailure {
+        kind: crate::zmq::Failure,
+    },
+    ZmqSaturated {
+        limit: std::num::NonZeroUsize,
+    },
     Electrum {
         address: std::net::SocketAddr,
     },
@@ -286,6 +297,9 @@ impl Event<'_> {
             Event::RpcFailure { .. } => "rpc_failure",
             Event::RpcDenied { .. } => "rpc_denied",
             Event::Zmq { .. } => "zmq",
+            Event::ZmqExposed { .. } => "zmq_exposed",
+            Event::ZmqFailure { .. } => "zmq_failure",
+            Event::ZmqSaturated { .. } => "zmq_saturated",
             Event::Electrum { .. } => "electrum",
             Event::Index { .. } => "index",
             Event::MempoolWipe { .. } => "mempool_wipe",
@@ -326,6 +340,9 @@ impl Event<'_> {
             | Event::RpcExposed { .. }
             | Event::RpcFailure { .. }
             | Event::RpcDenied { .. }
+            | Event::ZmqExposed { .. }
+            | Event::ZmqFailure { .. }
+            | Event::ZmqSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
             | Event::RelayLag { .. }
@@ -541,6 +558,16 @@ impl Event<'_> {
             Event::Zmq { topic, address } => {
                 line.field("topic", topic.name());
                 line.field("address", address);
+            }
+            Event::ZmqExposed { address } => {
+                assert!(!address.ip().to_canonical().is_loopback());
+                line.field("address", address);
+                line.field("reason", ZMQ_EXPOSED_REASON);
+            }
+            Event::ZmqFailure { kind } => line.field("kind", kind.name()),
+            Event::ZmqSaturated { limit } => {
+                line.field("connections", limit);
+                line.field("limit", limit);
             }
             Event::Electrum { address } => line.field("address", address),
             Event::Index { name, height } => {
@@ -1197,6 +1224,42 @@ mod tests {
                     kind: crate::rpc::Failure::Busy,
                 },
                 "level=warn event=rpc_failure kind=busy",
+            ),
+            (
+                super::Event::ZmqExposed {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 28332)),
+                },
+                "level=warn event=zmq_exposed address=0.0.0.0:28332 reason=\"unauthenticated cleartext ZMTP on non-loopback address\"",
+            ),
+            (
+                super::Event::ZmqExposed {
+                    address: std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 28333)),
+                },
+                "level=warn event=zmq_exposed address=[::]:28333 reason=\"unauthenticated cleartext ZMTP on non-loopback address\"",
+            ),
+            (
+                super::Event::ZmqFailure {
+                    kind: crate::zmq::Failure::Accept,
+                },
+                "level=warn event=zmq_failure kind=accept",
+            ),
+            (
+                super::Event::ZmqFailure {
+                    kind: crate::zmq::Failure::Io,
+                },
+                "level=warn event=zmq_failure kind=io",
+            ),
+            (
+                super::Event::ZmqFailure {
+                    kind: crate::zmq::Failure::Timeout,
+                },
+                "level=warn event=zmq_failure kind=timeout",
+            ),
+            (
+                super::Event::ZmqSaturated {
+                    limit: std::num::NonZeroUsize::new(64).unwrap(),
+                },
+                "level=warn event=zmq_saturated connections=64 limit=64",
             ),
             (
                 super::Event::Index {

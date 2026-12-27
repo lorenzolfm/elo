@@ -14,11 +14,18 @@ const BLOCK_VALID_TRANSACTIONS_MAX: usize = (crate::transaction::BLOCK_BASE_SIZE
 const MESSAGE_CHANNEL_CAPACITY: usize =
     2 * crate::p2p_bounds::BLOCK_DOWNLOAD_WINDOW + 2 * BLOCK_VALID_TRANSACTIONS_MAX;
 
-const SUBSCRIBERS_MAX: usize = 64;
+pub(crate) const SUBSCRIBERS_MAX: usize = 64;
+
+const SUBSCRIBERS_MAX_NON_ZERO: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(SUBSCRIBERS_MAX).unwrap();
 
 const LISTEN_BACKLOG: u32 = 64;
 
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+const UNSUBSCRIBED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+const FAILURE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const MESSAGES_PER_POLL_MAX: usize = 32;
 
@@ -82,6 +89,54 @@ const _: () = assert!(MECHANISM_OFFSET + MECHANISM_LENGTH == AS_SERVER_OFFSET);
 const _: () = assert!(AS_SERVER_OFFSET < GREETING_LENGTH);
 const _: () = assert!(SUBSCRIPTION_LENGTH_MAX < FRAME_BODY_LENGTH_MAX);
 const _: () = assert!(usize::BITS <= u64::BITS);
+const _: () = assert!(UNSUBSCRIBED_TIMEOUT.as_millis() > HANDSHAKE_TIMEOUT.as_millis());
+const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Accept,
+    Io,
+    Timeout,
+}
+
+impl Failure {
+    pub(crate) const ALL: [Failure; 3] = [Failure::Accept, Failure::Io, Failure::Timeout];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Failure::Accept => "accept",
+            Failure::Io => "io",
+            Failure::Timeout => "timeout",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Failure::Accept => 0,
+            Failure::Io => 1,
+            Failure::Timeout => 2,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FailureLogThrottle {
+    last: Option<tokio::time::Instant>,
+}
+
+impl FailureLogThrottle {
+    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
+        assert!(!FAILURE_LOG_INTERVAL.is_zero());
+        let emit = self.last.is_none_or(|last_time| {
+            now.saturating_duration_since(last_time) >= FAILURE_LOG_INTERVAL
+        });
+        if emit {
+            self.last = Some(now);
+        }
+        assert!(self.last.is_some());
+        emit
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topic {
@@ -555,6 +610,8 @@ pub struct Publisher {
     messages: MessageReceiver,
     subscribers: Vec<Subscriber>,
     accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    accept_failure_throttle: FailureLogThrottle,
+    is_saturated: bool,
 }
 
 impl Publisher {
@@ -564,6 +621,8 @@ impl Publisher {
             messages,
             subscribers: Vec::new(),
             accept_wait: None,
+            accept_failure_throttle: FailureLogThrottle::default(),
+            is_saturated: false,
         }
     }
 
@@ -585,29 +644,44 @@ impl Publisher {
         notifications
     }
 
-    pub async fn serve(mut self, metrics: &crate::metrics::Metrics) -> std::convert::Infallible {
-        std::future::poll_fn(|context| {
-            self.poll(context, metrics);
-            std::task::Poll::Pending
+    pub async fn serve<E>(
+        mut self,
+        metrics: &crate::metrics::Metrics,
+        mut on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<std::convert::Infallible, E> {
+        std::future::poll_fn(|context| match self.poll(context, metrics, &mut on_log) {
+            Ok(()) => std::task::Poll::Pending,
+            Err(error) => std::task::Poll::Ready(Err(error)),
         })
         .await
     }
 
-    fn poll(&mut self, context: &mut std::task::Context<'_>, metrics: &crate::metrics::Metrics) {
-        self.poll_accept(context);
+    fn poll<E>(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.poll_accept(context, metrics, on_log)?;
         for _ in 0..MESSAGES_PER_POLL_MAX {
-            self.poll_subscribers(context, metrics);
+            self.poll_subscribers(context, metrics, on_log)?;
             match self.messages.poll_recv(context) {
                 std::task::Poll::Ready(Some(received)) => self.publish(&received, metrics),
-                std::task::Poll::Ready(None) | std::task::Poll::Pending => return,
+                std::task::Poll::Ready(None) | std::task::Poll::Pending => return Ok(()),
             }
         }
         context.waker().wake_by_ref();
+        Ok(())
     }
 
-    fn poll_accept(&mut self, context: &mut std::task::Context<'_>) {
-        if self.accept_wait.is_none() && self.accept_ready(context).is_err() {
-            self.accept_wait = Some(Box::pin(tokio::time::sleep(crate::http::ACCEPT_ERROR_WAIT)));
+    fn poll_accept<E>(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.accept_wait.is_none() && self.accept_ready(context, metrics).is_err() {
+            self.record_accept_error(metrics, on_log)?;
         }
         if let Some(wait) = &mut self.accept_wait
             && wait.as_mut().poll(context).is_ready()
@@ -615,37 +689,90 @@ impl Publisher {
             self.accept_wait = None;
             context.waker().wake_by_ref();
         }
+        Ok(())
     }
 
-    fn accept_ready(&mut self, context: &mut std::task::Context<'_>) -> Result<(), std::io::Error> {
+    fn record_accept_error<E>(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        metrics.zmq_failed(Failure::Accept);
+        self.accept_wait = Some(Box::pin(tokio::time::sleep(crate::http::ACCEPT_ERROR_WAIT)));
+        if self
+            .accept_failure_throttle
+            .should_emit(tokio::time::Instant::now())
+        {
+            on_log(&crate::logging::Event::ZmqFailure {
+                kind: Failure::Accept,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn accept_ready(
+        &mut self,
+        context: &mut std::task::Context<'_>,
+        metrics: &crate::metrics::Metrics,
+    ) -> Result<(), std::io::Error> {
+        assert!(self.endpoints.len() <= Topic::ALL.len());
+        assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
+        let mut attempts = 0;
         for endpoint in &self.endpoints {
-            while self.subscribers.len() < SUBSCRIBERS_MAX {
+            while self.subscribers.len() < SUBSCRIBERS_MAX && attempts < SUBSCRIBERS_MAX {
                 match endpoint.listener.poll_accept(context) {
                     std::task::Poll::Ready(accepted) => {
+                        attempts += 1;
                         let (stream, _) = accepted?;
                         if stream.set_nodelay(true).is_ok() {
                             self.subscribers
                                 .push(Subscriber::new(stream, endpoint.topics));
+                        } else {
+                            metrics.zmq_failed(Failure::Io);
                         }
                     }
                     std::task::Poll::Pending => break,
                 }
             }
         }
+        if attempts == SUBSCRIBERS_MAX && self.subscribers.len() < SUBSCRIBERS_MAX {
+            context.waker().wake_by_ref();
+        }
         assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
         Ok(())
     }
 
-    fn poll_subscribers(
+    fn poll_subscribers<E>(
         &mut self,
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
-    ) {
+        on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         let count_before = self.subscribers.len();
         self.subscribers
-            .retain_mut(|subscriber| subscriber.poll(context, metrics).is_ok());
+            .retain_mut(|subscriber| match subscriber.poll(context, metrics) {
+                Ok(()) => true,
+                Err(CloseReason::Clean | CloseReason::Protocol) => false,
+                Err(CloseReason::Failure(failure)) => {
+                    metrics.zmq_failed(failure);
+                    false
+                }
+            });
+        assert!(self.subscribers.len() <= SUBSCRIBERS_MAX);
         if count_before == SUBSCRIBERS_MAX && self.subscribers.len() != count_before {
             context.waker().wake_by_ref();
+        }
+        metrics.set_zmq_connections(self.subscribers.len());
+        if self.subscribers.len() == SUBSCRIBERS_MAX {
+            if !self.is_saturated {
+                self.is_saturated = true;
+                assert_eq!(self.subscribers.len(), SUBSCRIBERS_MAX_NON_ZERO.get());
+                on_log(&crate::logging::Event::ZmqSaturated {
+                    limit: SUBSCRIBERS_MAX_NON_ZERO,
+                })?;
+            }
+        } else {
+            self.is_saturated = false;
         }
         for topic in Topic::ALL {
             let count = self
@@ -655,6 +782,7 @@ impl Publisher {
                 .count();
             metrics.set_zmq_subscribers(topic, count);
         }
+        Ok(())
     }
 
     fn publish(&mut self, received: &Received, metrics: &crate::metrics::Metrics) {
@@ -672,7 +800,17 @@ impl Publisher {
     }
 }
 
-struct Closed;
+enum CloseReason {
+    Clean,
+    Protocol,
+    Failure(Failure),
+}
+
+enum SubscriberTimeout {
+    Handshake(std::pin::Pin<Box<tokio::time::Sleep>>),
+    Unsubscribed(std::pin::Pin<Box<tokio::time::Sleep>>),
+    Subscribed,
+}
 
 struct Write {
     bytes: Vec<u8>,
@@ -684,18 +822,19 @@ struct Subscriber {
     stream: tokio::net::TcpStream,
     topics: TopicSet,
     session: Session,
-    handshake_deadline: std::pin::Pin<Box<tokio::time::Sleep>>,
+    timeout: SubscriberTimeout,
     write: Option<Write>,
     queue: std::collections::VecDeque<Message>,
 }
 
 impl Subscriber {
     fn new(stream: tokio::net::TcpStream, topics: TopicSet) -> Self {
+        assert!(topics.iter().next().is_some());
         Self {
             stream,
             topics,
             session: Session::new(),
-            handshake_deadline: Box::pin(tokio::time::sleep(HANDSHAKE_TIMEOUT)),
+            timeout: SubscriberTimeout::Handshake(Box::pin(tokio::time::sleep(HANDSHAKE_TIMEOUT))),
             write: None,
             queue: std::collections::VecDeque::new(),
         }
@@ -705,19 +844,51 @@ impl Subscriber {
         self.topics.contains(topic) && self.session.is_subscribed(topic)
     }
 
+    fn has_subscription(&self) -> bool {
+        self.topics
+            .iter()
+            .any(|topic| self.session.is_subscribed(topic))
+    }
+
     fn poll(
         &mut self,
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
-    ) -> Result<(), Closed> {
-        if !self.session.is_active() && self.handshake_deadline.as_mut().poll(context).is_ready() {
-            return Err(Closed);
+    ) -> Result<(), CloseReason> {
+        if !self.session.is_active() {
+            let SubscriberTimeout::Handshake(deadline) = &mut self.timeout else {
+                unreachable!("inactive session must hold a handshake timeout");
+            };
+            if deadline.as_mut().poll(context).is_ready() {
+                return Err(CloseReason::Failure(Failure::Timeout));
+            }
         }
         self.poll_read(context)?;
+        if self.session.is_active() {
+            if self.has_subscription() {
+                self.timeout = SubscriberTimeout::Subscribed;
+            } else {
+                let deadline = match &mut self.timeout {
+                    SubscriberTimeout::Unsubscribed(deadline) => deadline,
+                    timeout @ (SubscriberTimeout::Handshake(_) | SubscriberTimeout::Subscribed) => {
+                        *timeout = SubscriberTimeout::Unsubscribed(Box::pin(tokio::time::sleep(
+                            UNSUBSCRIBED_TIMEOUT,
+                        )));
+                        let SubscriberTimeout::Unsubscribed(deadline) = timeout else {
+                            unreachable!();
+                        };
+                        deadline
+                    }
+                };
+                if deadline.as_mut().poll(context).is_ready() {
+                    return Err(CloseReason::Failure(Failure::Timeout));
+                }
+            }
+        }
         self.poll_write(context, metrics)
     }
 
-    fn poll_read(&mut self, context: &mut std::task::Context<'_>) -> Result<(), Closed> {
+    fn poll_read(&mut self, context: &mut std::task::Context<'_>) -> Result<(), CloseReason> {
         use tokio::io::AsyncRead;
 
         for _ in 0..READS_PER_POLL_MAX {
@@ -725,9 +896,12 @@ impl Subscriber {
             let mut buffer = tokio::io::ReadBuf::new(&mut bytes);
             match std::pin::Pin::new(&mut self.stream).poll_read(context, &mut buffer) {
                 std::task::Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {
-                    self.session.receive(buffer.filled()).map_err(|_| Closed)?;
+                    self.session
+                        .receive(buffer.filled())
+                        .map_err(|_| CloseReason::Protocol)?;
                 }
-                std::task::Poll::Ready(Ok(()) | Err(_)) => return Err(Closed),
+                std::task::Poll::Ready(Ok(())) => return Err(CloseReason::Clean),
+                std::task::Poll::Ready(Err(_)) => return Err(CloseReason::Failure(Failure::Io)),
                 std::task::Poll::Pending => return Ok(()),
             }
         }
@@ -739,7 +913,7 @@ impl Subscriber {
         &mut self,
         context: &mut std::task::Context<'_>,
         metrics: &crate::metrics::Metrics,
-    ) -> Result<(), Closed> {
+    ) -> Result<(), CloseReason> {
         use tokio::io::AsyncWrite;
 
         for _ in 0..WRITES_PER_POLL_MAX {
@@ -753,7 +927,9 @@ impl Subscriber {
             match std::pin::Pin::new(&mut self.stream)
                 .poll_write(context, &write.bytes[write.written..])
             {
-                std::task::Poll::Ready(Ok(0) | Err(_)) => return Err(Closed),
+                std::task::Poll::Ready(Ok(0) | Err(_)) => {
+                    return Err(CloseReason::Failure(Failure::Io));
+                }
                 std::task::Poll::Ready(Ok(count)) => {
                     write.written += count;
                     if write.written == write.bytes.len() {
@@ -1249,14 +1425,24 @@ mod tests {
         metrics: &crate::metrics::Metrics,
         client: impl Future<Output = T>,
     ) -> T {
-        let mut serve = std::pin::pin!(publisher.serve(metrics));
+        serve_during_with_log(publisher, metrics, |_| Ok::<(), std::io::Error>(()), client).await
+    }
+
+    async fn serve_during_with_log<T>(
+        publisher: super::Publisher,
+        metrics: &crate::metrics::Metrics,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
+        client: impl Future<Output = T>,
+    ) -> T {
+        let mut serve = std::pin::pin!(publisher.serve(metrics, on_log));
         let mut client = std::pin::pin!(client);
         std::future::poll_fn(|context| {
             if let std::task::Poll::Ready(output) = client.as_mut().poll(context) {
                 return std::task::Poll::Ready(output);
             }
             match serve.as_mut().poll(context) {
-                std::task::Poll::Ready(never) => match never {},
+                std::task::Poll::Ready(Ok(never)) => match never {},
+                std::task::Poll::Ready(Err(error)) => panic!("unexpected zmq log error: {error}"),
                 std::task::Poll::Pending => std::task::Poll::Pending,
             }
         })
@@ -1277,6 +1463,37 @@ mod tests {
         let text = metrics.text();
         let value = text.lines().find_map(|line| line.strip_prefix(&prefix));
         value.unwrap().parse().unwrap()
+    }
+
+    fn connections_metric(metrics: &crate::metrics::Metrics) -> u64 {
+        let text = metrics.text();
+        let value = text
+            .lines()
+            .find_map(|line| line.strip_prefix("elo_zmq_connections "));
+        value.unwrap().parse().unwrap()
+    }
+
+    fn failure_metric(metrics: &crate::metrics::Metrics, kind: &str) -> u64 {
+        let prefix = format!("elo_zmq_failures_total{{kind=\"{kind}\"}} ");
+        let text = metrics.text();
+        let value = text.lines().find_map(|line| line.strip_prefix(&prefix));
+        value.unwrap().parse().unwrap()
+    }
+
+    async fn connect_ready(address: std::net::SocketAddr) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut greeting = [0; super::GREETING_LENGTH];
+        stream.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(super::parse_greeting(&greeting), Ok(()));
+        stream.write_all(&super::encode_greeting()).await.unwrap();
+        stream.write_all(READY_SUB).await.unwrap();
+        assert_eq!(
+            read_frame(&mut stream).await,
+            ready_with(b"\x0bSocket-Type\0\0\0\x03PUB")
+        );
+        ping(&mut stream).await;
+        stream
     }
 
     async fn read_frame(stream: &mut tokio::net::TcpStream) -> super::Frame {
@@ -1878,10 +2095,13 @@ mod tests {
                 let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
                 let mut greeting = [0; super::GREETING_LENGTH];
                 client.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(connections_metric(metrics), 1);
                 tokio::time::pause();
                 assert_eq!(client.read(&mut greeting).await.unwrap(), 0);
                 assert!(start.elapsed() >= super::HANDSHAKE_TIMEOUT);
                 assert!(start.elapsed() < super::HANDSHAKE_TIMEOUT * 2);
+                assert_eq!(connections_metric(metrics), 0);
+                assert_eq!(failure_metric(metrics, "timeout"), 1);
             })
             .await;
         }));
@@ -1895,7 +2115,10 @@ mod tests {
                 let mut client = subscribe(address, b"").await;
                 client.write_all(&[0x80]).await.unwrap();
                 assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+                assert_eq!(connections_metric(metrics), 0);
                 assert_eq!(metric(metrics, "subscribers", "rawblock"), 0);
+                assert_eq!(failure_metric(metrics, "io"), 0);
+                assert_eq!(failure_metric(metrics, "timeout"), 0);
             })
             .await;
         }));
@@ -1941,7 +2164,13 @@ mod tests {
             let mut poll_wakes = || {
                 let wakes = std::sync::Arc::new(Wakes::default());
                 let waker = std::task::Waker::from(std::sync::Arc::clone(&wakes));
-                publisher.poll(&mut std::task::Context::from_waker(&waker), metrics);
+                publisher
+                    .poll(
+                        &mut std::task::Context::from_waker(&waker),
+                        metrics,
+                        &mut |_| Ok::<(), std::io::Error>(()),
+                    )
+                    .unwrap();
                 let wakes = wakes.0.load(std::sync::atomic::Ordering::Relaxed);
                 (publisher.subscribers.len(), wakes)
             };
@@ -1989,6 +2218,235 @@ mod tests {
                 assert!(start.elapsed() >= wait - std::time::Duration::from_millis(5));
             })
             .await;
+        }));
+    }
+
+    #[test]
+    fn accept_error_increments_metric_logs_rate_limited_and_backs_off() {
+        run(with_metrics(async |metrics| {
+            tokio::time::pause();
+            let (_sender, mut publisher, _address) = bind_both();
+            let logs = std::cell::RefCell::new(Vec::new());
+            let mut capture = |event: &crate::logging::Event<'_>| {
+                let mut bytes = Vec::new();
+                event.write(&mut bytes)?;
+                logs.borrow_mut().push(String::from_utf8(bytes).unwrap());
+                Ok::<(), std::io::Error>(())
+            };
+
+            publisher
+                .record_accept_error(metrics, &mut capture)
+                .unwrap();
+            assert_eq!(failure_metric(metrics, "accept"), 1);
+            assert!(publisher.accept_wait.is_some());
+            assert_eq!(
+                *logs.borrow(),
+                ["level=warn event=zmq_failure kind=accept\n"]
+            );
+
+            tokio::time::advance(crate::http::ACCEPT_ERROR_WAIT).await;
+            publisher
+                .record_accept_error(metrics, &mut capture)
+                .unwrap();
+            assert_eq!(failure_metric(metrics, "accept"), 2);
+            assert_eq!(logs.borrow().len(), 1);
+
+            let before_interval = super::FAILURE_LOG_INTERVAL
+                - crate::http::ACCEPT_ERROR_WAIT
+                - std::time::Duration::from_millis(1);
+            tokio::time::advance(before_interval).await;
+            publisher
+                .record_accept_error(metrics, &mut capture)
+                .unwrap();
+            assert_eq!(failure_metric(metrics, "accept"), 3);
+            assert_eq!(logs.borrow().len(), 1);
+
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            publisher
+                .record_accept_error(metrics, &mut capture)
+                .unwrap();
+            assert_eq!(failure_metric(metrics, "accept"), 4);
+            assert_eq!(logs.borrow().len(), 2);
+        }));
+    }
+
+    #[test]
+    fn unsubscribed_peers_saturate_connections_log_once_per_episode_and_time_out() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let logs_writer = std::rc::Rc::clone(&logs);
+            serve_during_with_log(
+                publisher,
+                metrics,
+                move |event| {
+                    let mut bytes = Vec::new();
+                    event.write(&mut bytes)?;
+                    logs_writer
+                        .borrow_mut()
+                        .push(String::from_utf8(bytes).unwrap());
+                    Ok(())
+                },
+                async {
+                    let mut peers = Vec::new();
+                    for _ in 0..super::SUBSCRIBERS_MAX {
+                        peers.push(connect_ready(address).await);
+                    }
+                    assert_eq!(connections_metric(metrics), 64);
+                    assert_eq!(metric(metrics, "subscribers", "rawblock"), 0);
+                    assert_eq!(metric(metrics, "subscribers", "hashblock"), 0);
+                    assert_eq!(
+                        *logs.borrow(),
+                        ["level=warn event=zmq_saturated connections=64 limit=64\n"]
+                    );
+
+                    ping(&mut peers[0]).await;
+                    assert_eq!(logs.borrow().len(), 1);
+
+                    drop(peers.pop());
+                    while connections_metric(metrics) == 64 {
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(connections_metric(metrics), 63);
+
+                    peers.push(connect_ready(address).await);
+                    assert_eq!(connections_metric(metrics), 64);
+                    assert_eq!(logs.borrow().len(), 2);
+
+                    tokio::time::pause();
+                    for peer in &mut peers {
+                        assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+                    }
+                    assert_eq!(connections_metric(metrics), 0);
+                    assert_eq!(failure_metric(metrics, "timeout"), 64);
+                },
+            )
+            .await;
+        }));
+    }
+
+    #[test]
+    fn subscribing_clears_unsubscribed_timeout_and_canceling_restarts_it() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let mut client = connect_ready(address).await;
+                assert_eq!(connections_metric(metrics), 1);
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 0);
+
+                tokio::time::pause();
+                tokio::time::advance(super::UNSUBSCRIBED_TIMEOUT / 2).await;
+                client
+                    .write_all(&command(b"\x09SUBSCRIBE", b"hashblock"))
+                    .await
+                    .unwrap();
+                ping(&mut client).await;
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 1);
+
+                tokio::time::advance(std::time::Duration::from_secs(3_600)).await;
+                ping(&mut client).await;
+                assert_eq!(connections_metric(metrics), 1);
+                assert_eq!(failure_metric(metrics, "timeout"), 0);
+
+                client
+                    .write_all(&command(b"\x06CANCEL", b"hashblock"))
+                    .await
+                    .unwrap();
+                ping(&mut client).await;
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 0);
+                assert_eq!(connections_metric(metrics), 1);
+
+                let start = tokio::time::Instant::now();
+                assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+                assert!(start.elapsed() >= super::UNSUBSCRIBED_TIMEOUT);
+                assert!(start.elapsed() < super::UNSUBSCRIBED_TIMEOUT * 2);
+                assert_eq!(connections_metric(metrics), 0);
+                assert_eq!(failure_metric(metrics, "timeout"), 1);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn subscribing_to_unrelated_topic_does_not_clear_unsubscribed_timeout() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let start = tokio::time::Instant::now();
+                let mut client = connect_ready(address).await;
+                client
+                    .write_all(&command(b"\x09SUBSCRIBE", b"rawtx"))
+                    .await
+                    .unwrap();
+                client
+                    .write_all(&command(b"\x09SUBSCRIBE", b"bogus"))
+                    .await
+                    .unwrap();
+                ping(&mut client).await;
+                assert_eq!(connections_metric(metrics), 1);
+                assert_eq!(metric(metrics, "subscribers", "rawblock"), 0);
+                assert_eq!(metric(metrics, "subscribers", "hashblock"), 0);
+
+                tokio::time::pause();
+                assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+                assert!(start.elapsed() >= super::UNSUBSCRIBED_TIMEOUT);
+                assert!(start.elapsed() < super::UNSUBSCRIBED_TIMEOUT * 2);
+                assert_eq!(connections_metric(metrics), 0);
+                assert_eq!(failure_metric(metrics, "timeout"), 1);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn peer_reset_increments_io_failure_metric() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            serve_during(publisher, metrics, async {
+                let client = subscribe(address, b"hashblock").await;
+                assert_eq!(connections_metric(metrics), 1);
+                client
+                    .set_zero_linger()
+                    .expect("set zero linger on test client");
+                drop(client);
+                while connections_metric(metrics) > 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(failure_metric(metrics, "io"), 1);
+                assert_eq!(failure_metric(metrics, "timeout"), 0);
+            })
+            .await;
+        }));
+    }
+
+    #[test]
+    fn serve_propagates_log_callback_error() {
+        run(with_metrics(async |metrics| {
+            let (_sender, publisher, address) = bind_both();
+            let mut serve = std::pin::pin!(publisher.serve(metrics, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "stdout closed",
+                ))
+            }));
+            let client = async {
+                let mut peers = Vec::new();
+                for _ in 0..super::SUBSCRIBERS_MAX {
+                    peers.push(tokio::net::TcpStream::connect(address).await.unwrap());
+                }
+                std::future::pending::<()>().await;
+            };
+            let mut client = std::pin::pin!(client);
+            let error = std::future::poll_fn(|context| {
+                let _ = client.as_mut().poll(context);
+                match serve.as_mut().poll(context) {
+                    std::task::Poll::Ready(Ok(never)) => match never {},
+                    std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(error),
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                }
+            })
+            .await;
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
         }));
     }
 
