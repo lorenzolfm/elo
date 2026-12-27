@@ -9,20 +9,57 @@ manifests=(apps/elo/signet.yaml apps/elo/testnet4.yaml)
 sha="$(git rev-parse HEAD)"
 work="$(mktemp --directory)"
 trap 'rm --recursive --force -- "$work"' EXIT
-export REGISTRY_AUTH_FILE="$work/auth.json"
+export REGISTRY_AUTH_FILE="$work/auth.json" GIT_TERMINAL_PROMPT=0
 
 retry() {
-  local delay status
-  for delay in 5 10 20; do
+  if (( $# == 0 )); then
+    echo "retry requires an action" >&2
+    exit 1
+  fi
+  local action="$1"
+  shift
+  local retry_delays_seconds=(5 10 20)
+  local attempt_index delay_seconds status
+  for (( attempt_index = 0; attempt_index <= ${#retry_delays_seconds[@]}; attempt_index++ )); do
     status=0
-    "$@" || status=$?
+    case "$action" in
+      login)
+        if (( $# != 0 )); then
+          echo "login takes no arguments" >&2
+          exit 1
+        fi
+        login || status=$?
+        ;;
+      fetch_main)
+        if (( $# != 0 )); then
+          echo "fetch_main takes no arguments" >&2
+          exit 1
+        fi
+        fetch_main || status=$?
+        ;;
+      clone_homelab)
+        if (( $# != 1 )); then
+          echo "clone_homelab requires one target path" >&2
+          exit 1
+        fi
+        clone_homelab "$1" || status=$?
+        ;;
+      *)
+        echo "unknown retry action: $action" >&2
+        exit 1
+        ;;
+    esac
     if (( status == 0 )); then
       return 0
     fi
-    echo "exit code $status, next try in ${delay}s: $*" >&2
-    sleep "$delay"
+    if (( attempt_index < ${#retry_delays_seconds[@]} )); then
+      delay_seconds="${retry_delays_seconds[attempt_index]}"
+      echo "exit code $status, next try in ${delay_seconds}s: $action${*:+ $*}" >&2
+      sleep "$delay_seconds" || return $?
+    else
+      return "$status"
+    fi
   done
-  "$@"
 }
 
 keep_build() {
@@ -37,6 +74,14 @@ registry() {
 }
 
 login() {
+  if [[ -z ${GHCR_USERNAME:-} ]]; then
+    echo "login requires GHCR_USERNAME" >&2
+    exit 1
+  fi
+  if [[ -z ${GHCR_TOKEN:-} ]]; then
+    echo "login requires GHCR_TOKEN" >&2
+    exit 1
+  fi
   registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
 }
 
@@ -55,14 +100,47 @@ built_from() {
   echo "$commit"
 }
 
+fetch_main() {
+  timeout --kill-after=30s 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+}
+
 main_tip() {
-  retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
-  git rev-parse FETCH_HEAD
+  local commit
+  retry fetch_main || return $?
+  commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return $?
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "main_tip resolved to invalid commit: $commit" >&2
+    exit 1
+  fi
+  echo "$commit"
 }
 
 clone_homelab() {
-  rm --recursive --force -- "$1" \
-    && timeout 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$1"
+  if (( $# != 1 )); then
+    echo "clone_homelab requires one target path" >&2
+    exit 1
+  fi
+  if [[ -z ${work:-} ]]; then
+    echo "clone_homelab requires work directory" >&2
+    exit 1
+  fi
+  if [[ ! -d $work ]]; then
+    echo "clone_homelab work directory does not exist: $work" >&2
+    exit 1
+  fi
+  local target="$1"
+  if [[ $target != "$work/"* ]]; then
+    echo "clone_homelab target must be inside work directory: $target" >&2
+    exit 1
+  fi
+  local name="${target#"$work/"}"
+  if [[ ! $name =~ ^homelab-[1-9][0-9]*$ ]]; then
+    echo "clone_homelab target must match $work/homelab-<n>: $target" >&2
+    exit 1
+  fi
+  rm --recursive --force -- "$target" \
+    && timeout --kill-after=30s 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$target" \
+    && test -d "$target/.git"
 }
 
 is_ancestor() {
@@ -117,7 +195,7 @@ if [[ $tip == "$sha" ]]; then
   copy --preserve-digests "docker://$repository@$digest" "docker://$repository:main"
 fi
 
-export GH_TOKEN="$HOMELAB_REPO_TOKEN" GIT_TERMINAL_PROMPT=0
+export GH_TOKEN="$HOMELAB_REPO_TOKEN"
 unset HOMELAB_REPO_TOKEN
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper
 export GIT_CONFIG_VALUE_0='!gh auth git-credential'
