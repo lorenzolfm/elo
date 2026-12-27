@@ -109,8 +109,15 @@ pub(crate) type UndoCoins = Vec<UndoCoin>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DecodedUndo {
+    block_hash: bitcoin_hashes::sha256d::Hash,
     pub(crate) spent: UndoCoins,
     pub(crate) overwritten: UndoCoins,
+}
+
+impl DecodedUndo {
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,11 +197,6 @@ impl UncheckedSpendScan {
 }
 
 impl BlockSpends {
-    #[cfg(any(test, fuzzing))]
-    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
-        self.block_hash
-    }
-
     pub(crate) fn from_checked(block: &crate::block::CheckedBlock) -> Option<BlockSpends> {
         let position = block.position();
         let mut scan = SpendScan::default();
@@ -420,7 +422,8 @@ pub(crate) fn decode_undo(spends: &BlockSpends, raw_undo: &[u8]) -> Result<Decod
         UNDO_FORMAT_VERSION => CoinFormat::V3,
         version => return Err(UndoError::UnknownVersion(version)),
     };
-    if bitcoin_hashes::sha256d::Hash::decode(&mut input)? != spends.block_hash {
+    let block_hash = bitcoin_hashes::sha256d::Hash::decode(&mut input)?;
+    if block_hash != spends.block_hash {
         return Err(UndoError::BlockHashMismatch);
     }
     let spent_count = crate::serialize::read_compact_size(&mut input)?;
@@ -438,8 +441,13 @@ pub(crate) fn decode_undo(spends: &BlockSpends, raw_undo: &[u8]) -> Result<Decod
     if !input.is_empty() {
         return Err(UndoError::TrailingData);
     }
+    assert_eq!(block_hash, spends.block_hash);
     assert_eq!(spent.len(), spent_count);
-    Ok(DecodedUndo { spent, overwritten })
+    Ok(DecodedUndo {
+        block_hash,
+        spent,
+        overwritten,
+    })
 }
 
 #[cfg(any(test, fuzzing))]
@@ -832,6 +840,7 @@ mod tests {
         assert_eq!(
             super::decode_undo(&spends, &raw_undo),
             Ok(super::DecodedUndo {
+                block_hash: block.header.hash(),
                 spent,
                 overwritten: Vec::new(),
             })
