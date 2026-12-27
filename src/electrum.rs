@@ -653,6 +653,10 @@ enum Request {
         merkle: bool,
     },
     TransactionBroadcast(Box<crate::transaction::Transaction>),
+    TransactionBroadcastPackage {
+        transactions: Vec<crate::transaction::Transaction>,
+        verbose: bool,
+    },
     EstimateFee {
         target: usize,
     },
@@ -860,25 +864,38 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
         }
         "blockchain.transaction.broadcast" => {
             check_params_range(params, 1, 1)?;
-            let Some(raw_hex) = params[0].as_str() else {
+            let transaction = parse_raw_transaction(&params[0])?;
+            Ok(Request::TransactionBroadcast(Box::new(transaction)))
+        }
+        "blockchain.transaction.broadcast_package" => {
+            check_params_range(params, 1, 2)?;
+            let Value::Array(items) = &params[0] else {
                 return Err(RpcError::new(
                     ERR_INVALID_PARAMS,
-                    "raw_tx must be a hex string",
+                    "raw_txs must be an array",
                 ));
             };
-            let Some(raw) = decode_hex_bytes(raw_hex, crate::transaction::BLOCK_WEIGHT_MAX) else {
-                return Err(RpcError::new(ERR_INVALID_PARAMS, "raw_tx is not valid hex"));
-            };
-            let mut slice = raw.as_slice();
-            let transaction = crate::transaction::Transaction::decode(&mut slice)
-                .map_err(|_| RpcError::new(ERR_ELECTRUM, "transaction decode failed"))?;
-            if !slice.is_empty() {
+            if items.is_empty() || items.len() > crate::mempool_accept::PACKAGE_COUNT_MAX {
                 return Err(RpcError::new(
-                    ERR_ELECTRUM,
-                    "trailing bytes after transaction",
+                    ERR_INVALID_PARAMS,
+                    format!(
+                        "raw_txs must contain between 1 and {} transactions",
+                        crate::mempool_accept::PACKAGE_COUNT_MAX
+                    ),
                 ));
             }
-            Ok(Request::TransactionBroadcast(Box::new(transaction)))
+            let verbose = match params.get(1) {
+                Some(value) => parse_bool_param(value, "verbose")?,
+                None => false,
+            };
+            let mut transactions = Vec::with_capacity(items.len());
+            for item in items {
+                transactions.push(parse_raw_transaction(item)?);
+            }
+            Ok(Request::TransactionBroadcastPackage {
+                transactions,
+                verbose,
+            })
         }
         "blockchain.estimatefee" => {
             check_params_range(params, 1, 1)?;
@@ -1105,6 +1122,10 @@ async fn execute_request(
         Request::TransactionBroadcast(transaction) => {
             handle_transaction_broadcast(server, transaction).await
         }
+        Request::TransactionBroadcastPackage {
+            transactions,
+            verbose,
+        } => handle_transaction_broadcast_package(server, transactions, verbose).await,
         Request::EstimateFee { target } => handle_estimatefee(server, target).await,
         Request::RelayFee => Ok(Value::btc_amount(
             i64::try_from(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB)
@@ -1276,6 +1297,28 @@ fn parse_bool_param(value: &Value, name: &str) -> Result<bool, RpcError> {
     value
         .as_bool()
         .ok_or_else(|| RpcError::new(ERR_INVALID_PARAMS, format!("{name} must be a boolean")))
+}
+
+fn parse_raw_transaction(value: &Value) -> Result<crate::transaction::Transaction, RpcError> {
+    let Some(raw_hex) = value.as_str() else {
+        return Err(RpcError::new(
+            ERR_INVALID_PARAMS,
+            "raw_tx must be a hex string",
+        ));
+    };
+    let Some(raw) = decode_hex_bytes(raw_hex, crate::transaction::BLOCK_WEIGHT_MAX) else {
+        return Err(RpcError::new(ERR_INVALID_PARAMS, "raw_tx is not valid hex"));
+    };
+    let mut slice = raw.as_slice();
+    let transaction = crate::transaction::Transaction::decode(&mut slice)
+        .map_err(|_| RpcError::new(ERR_ELECTRUM, "transaction decode failed"))?;
+    if !slice.is_empty() {
+        return Err(RpcError::new(
+            ERR_ELECTRUM,
+            "trailing bytes after transaction",
+        ));
+    }
+    Ok(transaction)
 }
 
 fn format_reversed_hash(bytes: [u8; 32]) -> String {
@@ -1918,6 +1961,47 @@ async fn handle_transaction_broadcast(
     Ok(Value::String(crate::chain::hash_display(txid).to_string()))
 }
 
+async fn handle_transaction_broadcast_package(
+    server: &Server,
+    transactions: Vec<crate::transaction::Transaction>,
+    verbose: bool,
+) -> Result<Value, RpcError> {
+    assert!(!transactions.is_empty());
+    assert!(transactions.len() <= crate::mempool_accept::PACKAGE_COUNT_MAX);
+    let now = (server.clock)();
+    let result = server
+        .chain
+        .submit_package(transactions, FEE_RATE_SAT_PER_KVB_MAX_DEFAULT, true, now)
+        .await
+        .map_err(|_| RpcError::new(ERR_INTERNAL, "chain unavailable"))?
+        .map_err(|fault| RpcError::new(ERR_INTERNAL, format!("mempool fault: {}", fault.kind())))?;
+    if verbose {
+        Ok(crate::rpc::package_result_json(&result))
+    } else {
+        Ok(package_compact_json(&result))
+    }
+}
+
+fn package_compact_json(result: &crate::mempool_accept::PackageResult) -> Value {
+    let mut errors = Vec::new();
+    for entry in result.tx_results() {
+        if let crate::mempool_accept::PackageTxOutcome::Rejected(reject) = &entry.outcome {
+            errors.push(Value::Object(vec![
+                (String::from("error"), Value::String(reject.to_string())),
+                (
+                    String::from("txid"),
+                    Value::String(crate::chain::hash_display(entry.txid).to_string()),
+                ),
+            ]));
+        }
+    }
+    let mut fields = vec![(String::from("success"), Value::Bool(result.is_success()))];
+    if !errors.is_empty() {
+        fields.push((String::from("errors"), Value::Array(errors)));
+    }
+    Value::Object(fields)
+}
+
 fn map_send_error(error: crate::mempool_accept::SendError) -> RpcError {
     match error {
         crate::mempool_accept::SendError::Confirmed => {
@@ -2078,6 +2162,16 @@ pub mod fuzz {
                     Request::TransactionBroadcast(tx) => {
                         Value::String(crate::chain::hash_display(tx.txid()).to_string())
                     }
+                    Request::TransactionBroadcastPackage {
+                        transactions,
+                        verbose,
+                    } => Value::Object(vec![
+                        (
+                            String::from("count"),
+                            Value::unsigned(usize_to_u64(transactions.len())),
+                        ),
+                        (String::from("verbose"), Value::Bool(verbose)),
+                    ]),
                     _ => Value::Null,
                 };
                 let encoded = encode_result_response(id, &preview, RESPONSE_BYTES_MAX);
@@ -2393,6 +2487,325 @@ mod tests {
         });
     }
 
+    fn test_transaction(seed: u8) -> crate::transaction::Transaction {
+        crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([seed; 32]),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: 0xffff_fffe,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 1000,
+                script_pubkey: vec![
+                    0x00, 0x14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            }],
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn broadcast_package_parser_validates_params_and_transactions() {
+        let mut raw = Vec::new();
+        let tx = test_transaction(1);
+        tx.encode(&mut raw);
+        let valid_hex = hex_lower(&raw);
+
+        let parsed = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![Value::String(valid_hex.clone())])],
+        )
+        .unwrap();
+        let Request::TransactionBroadcastPackage {
+            transactions,
+            verbose,
+        } = parsed
+        else {
+            panic!("expected TransactionBroadcastPackage");
+        };
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].txid(), tx.txid());
+        assert!(!verbose);
+
+        let parsed_verbose = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[
+                Value::Array(vec![
+                    Value::String(valid_hex.clone());
+                    crate::mempool_accept::PACKAGE_COUNT_MAX
+                ]),
+                Value::Bool(true),
+            ],
+        )
+        .unwrap();
+        let Request::TransactionBroadcastPackage {
+            transactions,
+            verbose,
+        } = parsed_verbose
+        else {
+            panic!("expected TransactionBroadcastPackage");
+        };
+        assert_eq!(transactions.len(), crate::mempool_accept::PACKAGE_COUNT_MAX);
+        assert!(verbose);
+
+        let missing =
+            parse_method_request("blockchain.transaction.broadcast_package", &[]).unwrap_err();
+        assert_eq!(missing.code, ERR_INVALID_PARAMS);
+
+        let too_many_params = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[
+                Value::Array(vec![Value::String(valid_hex.clone())]),
+                Value::Bool(false),
+                Value::Null,
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(too_many_params.code, ERR_INVALID_PARAMS);
+
+        let not_array = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::String(valid_hex.clone())],
+        )
+        .unwrap_err();
+        assert_eq!(not_array.code, ERR_INVALID_PARAMS);
+
+        let empty = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(Vec::new())],
+        )
+        .unwrap_err();
+        assert_eq!(empty.code, ERR_INVALID_PARAMS);
+
+        let oversized = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![
+                Value::String(valid_hex.clone());
+                crate::mempool_accept::PACKAGE_COUNT_MAX
+                    + 1
+            ])],
+        )
+        .unwrap_err();
+        assert_eq!(oversized.code, ERR_INVALID_PARAMS);
+
+        let bad_verbose = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[
+                Value::Array(vec![Value::String(valid_hex.clone())]),
+                Value::String(String::from("true")),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(bad_verbose.code, ERR_INVALID_PARAMS);
+
+        let non_string_item = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![Value::unsigned(1)])],
+        )
+        .unwrap_err();
+        assert_eq!(non_string_item.code, ERR_INVALID_PARAMS);
+
+        let bad_hex = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![Value::String(String::from("zz"))])],
+        )
+        .unwrap_err();
+        assert_eq!(bad_hex.code, ERR_INVALID_PARAMS);
+
+        let bad_tx = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![Value::String(String::from("00"))])],
+        )
+        .unwrap_err();
+        assert_eq!(bad_tx.code, ERR_ELECTRUM);
+
+        let trailing = parse_method_request(
+            "blockchain.transaction.broadcast_package",
+            &[Value::Array(vec![Value::String(format!("{valid_hex}00"))])],
+        )
+        .unwrap_err();
+        assert_eq!(trailing.code, ERR_ELECTRUM);
+    }
+
+    #[test]
+    fn package_compact_json_formats_success_rejections_and_invalid() {
+        let txid1 = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11u8; 32]);
+        let wtxid1 = bitcoin_hashes::sha256d::Hash::from_byte_array([0x12u8; 32]);
+        let txid2 = bitcoin_hashes::sha256d::Hash::from_byte_array([0x21u8; 32]);
+        let wtxid2 = bitcoin_hashes::sha256d::Hash::from_byte_array([0x22u8; 32]);
+
+        let success = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: vec![crate::mempool_accept::PackageTxResult {
+                txid: txid1,
+                wtxid: wtxid1,
+                outcome: crate::mempool_accept::PackageTxOutcome::AlreadyInMempoolOtherWitness {
+                    other_wtxid: wtxid2,
+                },
+            }],
+            replaced_transactions: Vec::new(),
+            accepted_txids: Vec::new(),
+        };
+        let compact_ok = package_compact_json(&success);
+        assert_eq!(
+            compact_ok,
+            Value::Object(vec![(String::from("success"), Value::Bool(true))])
+        );
+
+        let rejected = crate::mempool_accept::PackageResult::Evaluated {
+            tx_results: vec![
+                crate::mempool_accept::PackageTxResult {
+                    txid: txid1,
+                    wtxid: wtxid1,
+                    outcome:
+                        crate::mempool_accept::PackageTxOutcome::AlreadyInMempoolOtherWitness {
+                            other_wtxid: wtxid2,
+                        },
+                },
+                crate::mempool_accept::PackageTxResult {
+                    txid: txid2,
+                    wtxid: wtxid2,
+                    outcome: crate::mempool_accept::PackageTxOutcome::Rejected(
+                        crate::mempool_accept::PackageTxReject::FeeTooHigh,
+                    ),
+                },
+            ],
+            replaced_transactions: Vec::new(),
+            accepted_txids: Vec::new(),
+        };
+        let compact_rejected = package_compact_json(&rejected);
+        assert_eq!(field(&compact_rejected, "success"), &Value::Bool(false));
+        let Value::Array(errors) = field(&compact_rejected, "errors") else {
+            panic!("expected errors array");
+        };
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            field(&errors[0], "error"),
+            &Value::String(String::from("max-fee-exceeded"))
+        );
+        assert_eq!(
+            field(&errors[0], "txid"),
+            &Value::String(crate::chain::hash_display(txid2).to_string())
+        );
+
+        let invalid = crate::mempool_accept::PackageResult::Invalid(
+            crate::mempool_accept::PackageError::NotSorted,
+        );
+        let compact_invalid = package_compact_json(&invalid);
+        assert_eq!(
+            compact_invalid,
+            Value::Object(vec![(String::from("success"), Value::Bool(false))])
+        );
+    }
+
+    #[test]
+    fn electrum_server_serves_broadcast_package_compact_verbose_and_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            let tx = test_transaction(0x33);
+            let txid_str = crate::chain::hash_display(tx.txid()).to_string();
+            let wtxid_str = crate::chain::hash_display(tx.wtxid()).to_string();
+            let mut raw = Vec::new();
+            tx.encode(&mut raw);
+            let raw_hex = hex_lower(&raw);
+
+            let compact = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.transaction.broadcast_package","params":[["{raw_hex}"]]}}"#
+                ),
+            )
+            .await;
+            let compact_res = field(&compact, "result");
+            assert_eq!(field(compact_res, "success"), &Value::Bool(false));
+            let Value::Array(errors) = field(compact_res, "errors") else {
+                panic!("expected errors array");
+            };
+            assert_eq!(errors.len(), 1);
+            assert_eq!(field(&errors[0], "txid").as_str(), Some(txid_str.as_str()));
+            assert!(!field(&errors[0], "error").as_str().unwrap().is_empty());
+
+            let verbose = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.transaction.broadcast_package","params":[["{raw_hex}"],true]}}"#
+                ),
+            )
+            .await;
+            let verbose_res = field(&verbose, "result");
+            assert_eq!(
+                field(verbose_res, "package_msg").as_str(),
+                Some("transaction failed")
+            );
+            let tx_results = field(verbose_res, "tx-results");
+            let entry = field(tx_results, &wtxid_str);
+            assert_eq!(field(entry, "txid").as_str(), Some(txid_str.as_str()));
+            assert!(!field(entry, "error").as_str().unwrap().is_empty());
+
+            let empty = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":3,"method":"blockchain.transaction.broadcast_package","params":[[]]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&empty, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+
+            let bad_hex = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":4,"method":"blockchain.transaction.broadcast_package","params":[["zz"]]}"#,
+            )
+            .await;
+            assert_eq!(
+                field(field(&bad_hex, "error"), "code").as_i64(),
+                Some(ERR_INVALID_PARAMS)
+            );
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out with active client")
+                .unwrap();
+            drop(reader);
+            drop(writer);
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
     #[test]
     fn electrum_server_enforces_batch_request_limits_and_response_size_cap() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2524,6 +2937,9 @@ mod tests {
         );
         fuzz::electrum(
             b"[{\"id\":1,\"method\":\"blockchain.scripthash.get_history\",\"params\":[\"abcd\"]}]\n",
+        );
+        fuzz::electrum(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"blockchain.transaction.broadcast_package\",\"params\":[[\"00\"],true]}\n",
         );
     }
 }

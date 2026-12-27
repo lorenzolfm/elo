@@ -1492,3 +1492,125 @@ fn assumeutxo_dumptxoutset_loadtxoutset_and_getchainstates_standalone() {
     );
     node_a_restarted.stop();
 }
+
+#[test]
+fn electrum_broadcast_package_accepts_1p1c_cpfp() {
+    let datadir = TempDir::new("electrum-package");
+    let mut process = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .arg("--datadir")
+        .arg(&datadir.0)
+        .args([
+            "--txindex",
+            "--electrumindex",
+            "--rpc",
+            "127.0.0.1:0",
+            "--electrum",
+            "127.0.0.1:0",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = std::io::BufReader::new(process.stdout.take().unwrap());
+    let (rpc_tx, rpc_rx) = std::sync::mpsc::channel();
+    let (electrum_tx, electrum_rx) = std::sync::mpsc::channel();
+    let (log_tx, log) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in stdout.lines().map_while(Result::ok) {
+            if let Some(rest) = line.strip_prefix("level=info event=rpc address=") {
+                let _ = rpc_tx.send(String::from(rest.split(' ').next().unwrap()));
+            }
+            if let Some(rest) = line.strip_prefix("level=info event=electrum address=") {
+                let _ = electrum_tx.send(String::from(rest.split(' ').next().unwrap()));
+            }
+            lines.push(line);
+        }
+        let _ = log_tx.send(lines);
+    });
+    let elo = Elo {
+        process,
+        address: rpc_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap(),
+        cookie: datadir.0.join("regtest").join(".cookie"),
+        log,
+    };
+    let electrum_addr: std::net::SocketAddr =
+        electrum_rx.recv_timeout(TIMEOUT).unwrap().parse().unwrap();
+
+    let first_block = elo.generate(1, WITNESS_TRUE).remove(0);
+    elo.generate(100, ADDRESSES[0].0);
+    let coinbase_txid = elo.transaction_id(&first_block, 0);
+
+    let witness_true_script =
+        "00204ae81572f06e1b88fd5ced7a1a000945432e83e1551e6f721ee9c00b8cc33260";
+    let parent_hex =
+        spend_witness_true_to_script(&coinbase_txid, 5_000_000_000, witness_true_script);
+    let decoded_parent = elo.result("decoderawtransaction", &format!(r#"["{parent_hex}"]"#));
+    let parent_txid = text(&decoded_parent, "txid").to_owned();
+    let child_hex = spend_witness_true_to_script(&parent_txid, 4_999_980_000, ADDRESSES[1].1);
+    let decoded_child = elo.result("decoderawtransaction", &format!(r#"["{child_hex}"]"#));
+    let child_txid = text(&decoded_child, "txid").to_owned();
+
+    let stream = std::net::TcpStream::connect(electrum_addr).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+
+    let solo_parent = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"blockchain.transaction.broadcast","params":["{parent_hex}"]}}"#
+        ),
+    );
+    assert!(solo_parent.contains("\"error\":"), "{solo_parent}");
+
+    let compact = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":2,"method":"blockchain.transaction.broadcast_package","params":[["{parent_hex}","{child_hex}"]]}}"#
+        ),
+    );
+    assert!(
+        compact.contains(r#""result":{"success":true}"#) && !compact.contains("\"errors\""),
+        "{compact}"
+    );
+
+    let parent_raw = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":3,"method":"blockchain.transaction.get","params":["{parent_txid}",false]}}"#
+        ),
+    );
+    assert_eq!(text(&parent_raw, "result"), parent_hex);
+
+    let child_raw = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":4,"method":"blockchain.transaction.get","params":["{child_txid}",false]}}"#
+        ),
+    );
+    assert_eq!(text(&child_raw, "result"), child_hex);
+
+    let verbose = electrum_call(
+        &mut reader,
+        &mut writer,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"blockchain.transaction.broadcast_package","params":[["{parent_hex}","{child_hex}"],true]}}"#
+        ),
+    );
+    assert!(
+        verbose.contains(r#""package_msg":"success""#)
+            && verbose.contains(r#""tx-results":"#)
+            && verbose.contains(&parent_txid)
+            && verbose.contains(&child_txid),
+        "{verbose}"
+    );
+
+    drop(reader);
+    drop(writer);
+    elo.stop();
+}

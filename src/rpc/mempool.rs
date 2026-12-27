@@ -687,7 +687,9 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
     crate::json::Value::Object(entries)
 }
 
-fn package_result_json(result: &crate::mempool_accept::PackageResult) -> crate::json::Value {
+pub(crate) fn package_result_json(
+    result: &crate::mempool_accept::PackageResult,
+) -> crate::json::Value {
     let tx_results = result
         .tx_results()
         .iter()
