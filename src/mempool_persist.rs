@@ -22,12 +22,35 @@ const _: () = assert!(FILE_BYTES_MIN + ENTRY_HEADER_BYTES + TX_BYTES_MAX <= FILE
 const _: () = assert!(FILE_BYTES_MAX <= u32::MAX as usize);
 const _: () = assert!(READ_BYTES_MAX > FILE_BYTES_MAX as u64);
 const _: () = assert!(usize::BITS >= u32::BITS);
+const _: () = assert!(usize::BITS <= u64::BITS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
-    Loaded,
+    Loaded(ReloadReport),
     Missing,
-    Corrupt,
+    Corrupt(DecodeError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LoadResult {
+    Loaded(Vec<SavedEntry>),
+    Missing,
+    Corrupt(DecodeError),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub loaded: u64,
+    pub expired: u64,
+    pub rejected: u64,
+    pub errors: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveReport {
+    pub saved: u64,
+    pub omitted: u64,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +61,7 @@ pub(crate) struct SavedEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecodeError {
+pub enum DecodeError {
     TooShort,
     TooLarge,
     BadMagic,
@@ -51,30 +74,67 @@ enum DecodeError {
     TrailingBytes,
 }
 
+impl DecodeError {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            DecodeError::TooShort => "too_short",
+            DecodeError::TooLarge => "too_large",
+            DecodeError::BadMagic => "bad_magic",
+            DecodeError::WrongNetwork => "wrong_network",
+            DecodeError::ChecksumMismatch => "checksum_mismatch",
+            DecodeError::InvalidFlags(_) => "invalid_flags",
+            DecodeError::TransactionTooLarge(_) => "transaction_too_large",
+            DecodeError::InvalidTransaction => "invalid_transaction",
+            DecodeError::TrailingTransactionBytes => "trailing_transaction_bytes",
+            DecodeError::TrailingBytes => "trailing_bytes",
+        }
+    }
+}
+
 pub(crate) fn save(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
     entries: &[SavedEntry],
-) -> std::io::Result<()> {
-    let encoded = encode(network, entries);
-    crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, &encoded)
+) -> std::io::Result<SaveReport> {
+    save_with_limit(dir, network, entries, FILE_BYTES_MAX)
+}
+
+#[cfg(test)]
+pub(crate) fn save_within(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+    entries: &[SavedEntry],
+    len_max: usize,
+) -> std::io::Result<SaveReport> {
+    save_with_limit(dir, network, entries, len_max)
+}
+
+fn save_with_limit(
+    dir: &std::path::Path,
+    network: crate::chainparams::Network,
+    entries: &[SavedEntry],
+    len_max: usize,
+) -> std::io::Result<SaveReport> {
+    let (encoded, report) = encode_within(network, entries, len_max);
+    crate::peer_file::write_private(dir, FILENAME, FILENAME_TMP, &encoded)?;
+    Ok(report)
 }
 
 pub(crate) fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
-) -> std::io::Result<(Vec<SavedEntry>, LoadOutcome)> {
+) -> std::io::Result<LoadResult> {
     let path = dir.join(FILENAME);
     let bytes = match read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Vec::new(), LoadOutcome::Missing));
+            return Ok(LoadResult::Missing);
         }
         Err(error) => return Err(error),
     };
     Ok(match decode(network, &bytes) {
-        Ok(entries) => (entries, LoadOutcome::Loaded),
-        Err(_) => (Vec::new(), LoadOutcome::Corrupt),
+        Ok(entries) => LoadResult::Loaded(entries),
+        Err(error) => LoadResult::Corrupt(error),
     })
 }
 
@@ -86,7 +146,8 @@ fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn encode(network: crate::chainparams::Network, entries: &[SavedEntry]) -> Vec<u8> {
+#[cfg(any(test, fuzzing))]
+fn encode(network: crate::chainparams::Network, entries: &[SavedEntry]) -> (Vec<u8>, SaveReport) {
     encode_within(network, entries, FILE_BYTES_MAX)
 }
 
@@ -94,7 +155,7 @@ fn encode_within(
     network: crate::chainparams::Network,
     entries: &[SavedEntry],
     len_max: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, SaveReport) {
     assert!(len_max >= FILE_BYTES_MIN, "{len_max}");
     assert!(len_max <= FILE_BYTES_MAX, "{len_max}");
     let mut exact_len = FILE_BYTES_MIN;
@@ -126,7 +187,33 @@ fn encode_within(
         }
     });
     assert_eq!(out.len(), exact_len);
-    out
+    let total = u64::try_from(entries.len()).expect("entry count fits in u64");
+    let saved = u64::try_from(count).expect("saved count fits in u64");
+    let omitted = total
+        .checked_sub(saved)
+        .expect("saved count does not exceed total entries");
+    let bytes = u64::try_from(out.len()).expect("encoded length fits in u64");
+    let min_bytes = u64::try_from(FILE_BYTES_MIN).expect("minimum length fits in u64");
+    let max_bytes = u64::try_from(len_max).expect("maximum length fits in u64");
+    assert_eq!(saved + omitted, total);
+    assert!(bytes >= min_bytes, "{bytes}");
+    assert!(bytes <= max_bytes, "{bytes}");
+    if let Some(first_omitted) = entries.get(count) {
+        assert!(
+            exact_len + ENTRY_HEADER_BYTES + first_omitted.transaction.size_with_witness()
+                > len_max
+        );
+    } else {
+        assert_eq!(omitted, 0);
+    }
+    (
+        out,
+        SaveReport {
+            saved,
+            omitted,
+            bytes,
+        },
+    )
 }
 
 fn encode_len(len: usize, out: &mut Vec<u8>) {
@@ -213,7 +300,17 @@ pub(crate) mod fuzz {
 
     fn check(file: &[u8]) -> Option<usize> {
         let entries = super::decode(NETWORK, file).ok()?;
-        assert_eq!(super::encode(NETWORK, &entries), file);
+        let (encoded, report) = super::encode(NETWORK, &entries);
+        assert_eq!(encoded, file);
+        assert_eq!(
+            report.saved,
+            u64::try_from(entries.len()).expect("entry count fits in u64")
+        );
+        assert_eq!(report.omitted, 0);
+        assert_eq!(
+            report.bytes,
+            u64::try_from(file.len()).expect("file length fits in u64")
+        );
         Some(entries.len())
     }
 }
@@ -283,8 +380,16 @@ mod tests {
     #[test]
     fn encode_and_decode_round_trip_preserves_order_timestamps_and_unbroadcast() {
         let net = crate::chainparams::Network::Regtest;
-        let empty = super::encode(net, &[]);
+        let (empty, empty_report) = super::encode(net, &[]);
         assert_eq!(empty.len(), super::FILE_BYTES_MIN);
+        assert_eq!(
+            empty_report,
+            super::SaveReport {
+                saved: 0,
+                omitted: 0,
+                bytes: super::FILE_BYTES_MIN as u64,
+            }
+        );
         assert_eq!(super::decode(net, &empty), Ok(Vec::new()));
 
         let parent = legacy_tx(1, 50_000);
@@ -302,7 +407,15 @@ mod tests {
             },
         ];
 
-        let encoded = super::encode(net, &entries);
+        let (encoded, report) = super::encode(net, &entries);
+        assert_eq!(
+            report,
+            super::SaveReport {
+                saved: 2,
+                omitted: 0,
+                bytes: encoded.len() as u64,
+            }
+        );
         let decoded = super::decode(net, &encoded).unwrap();
         assert_eq!(decoded, entries);
         assert_eq!(decoded[0].time, 1_700_000_123);
@@ -315,9 +428,27 @@ mod tests {
         );
 
         let len = encoded.len();
-        assert_eq!(super::encode_within(net, &entries, len), encoded);
-        let first_only = super::encode_within(net, &entries, len - 1);
+        assert_eq!(super::encode_within(net, &entries, len), (encoded, report));
+        let (first_only, truncated_report) = super::encode_within(net, &entries, len - 1);
         assert_eq!(super::decode(net, &first_only).unwrap(), entries[..1]);
+        assert_eq!(
+            truncated_report,
+            super::SaveReport {
+                saved: 1,
+                omitted: 1,
+                bytes: first_only.len() as u64,
+            }
+        );
+        let (none, none_report) = super::encode_within(net, &entries, super::FILE_BYTES_MIN);
+        assert_eq!(super::decode(net, &none).unwrap(), Vec::new());
+        assert_eq!(
+            none_report,
+            super::SaveReport {
+                saved: 0,
+                omitted: 2,
+                bytes: super::FILE_BYTES_MIN as u64,
+            }
+        );
     }
 
     #[test]
@@ -331,7 +462,7 @@ mod tests {
         let tx = legacy_tx(7, 10_000);
         let mut raw_tx = Vec::new();
         crate::serialize::Encode::encode(&tx, &mut raw_tx);
-        let valid = super::encode(
+        let (valid, _) = super::encode(
             net,
             &[super::SavedEntry {
                 transaction: tx,
@@ -362,7 +493,7 @@ mod tests {
 
         let custom = crate::fixtures::mutinynet();
         let signet = crate::chainparams::Network::Signet;
-        let signet_bytes = super::encode(signet, &[]);
+        let (signet_bytes, _) = super::encode(signet, &[]);
         assert_eq!(
             super::decode(custom, &signet_bytes),
             Err(super::DecodeError::WrongNetwork)
@@ -455,36 +586,142 @@ mod tests {
         let net = crate::chainparams::Network::Regtest;
         let path = dir.join(super::FILENAME);
 
-        assert_eq!(
-            super::load(&dir, net).unwrap(),
-            (Vec::new(), super::LoadOutcome::Missing)
-        );
+        assert_eq!(super::load(&dir, net).unwrap(), super::LoadResult::Missing);
 
-        let entries = vec![super::SavedEntry {
-            transaction: legacy_tx(3, 25_000),
-            time: 1_700_000_000,
-            unbroadcast: true,
-        }];
-        super::save(&dir, net, &entries).unwrap();
+        let entries = vec![
+            super::SavedEntry {
+                transaction: legacy_tx(3, 25_000),
+                time: 1_700_000_000,
+                unbroadcast: true,
+            },
+            super::SavedEntry {
+                transaction: legacy_tx(4, 24_000),
+                time: 1_700_000_010,
+                unbroadcast: false,
+            },
+        ];
+        let full_report = super::save(&dir, net, &entries).unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
         let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
         assert_eq!(mode & 0o777, 0o600);
         assert!(!dir.join(super::FILENAME_TMP).exists());
         assert_eq!(
+            full_report,
+            super::SaveReport {
+                saved: 2,
+                omitted: 0,
+                bytes: metadata.len(),
+            }
+        );
+        assert_eq!(
             super::load(&dir, net).unwrap(),
-            (entries.clone(), super::LoadOutcome::Loaded)
+            super::LoadResult::Loaded(entries.clone())
         );
         assert!(path.exists());
 
+        let truncated_report =
+            super::save_within(&dir, net, &entries, metadata.len() as usize - 1).unwrap();
+        assert_eq!(truncated_report.saved, 1);
+        assert_eq!(truncated_report.omitted, 1);
+        assert_eq!(
+            truncated_report.bytes,
+            std::fs::metadata(&path).unwrap().len()
+        );
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Loaded(entries[..1].to_vec())
+        );
+
         assert_eq!(
             super::load(&dir, crate::chainparams::Network::Mainnet).unwrap(),
-            (Vec::new(), super::LoadOutcome::Corrupt)
+            super::LoadResult::Corrupt(super::DecodeError::WrongNetwork)
         );
 
         std::fs::write(&path, b"truncated").unwrap();
         assert_eq!(
             super::load(&dir, net).unwrap(),
-            (Vec::new(), super::LoadOutcome::Corrupt)
+            super::LoadResult::Corrupt(super::DecodeError::TooShort)
+        );
+
+        let mut raw_tx = Vec::new();
+        crate::serialize::Encode::encode(&entries[0].transaction, &mut raw_tx);
+
+        let mut bad_magic = header(net, 0);
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&path, sign(bad_magic)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::BadMagic)
+        );
+
+        let mut bad_checksum = super::encode(net, &entries[..1]).0;
+        let last = bad_checksum.len() - 1;
+        bad_checksum[last] ^= 0xff;
+        std::fs::write(&path, bad_checksum).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::ChecksumMismatch)
+        );
+
+        let mut bad_flags = header(net, 1);
+        bad_flags.extend_from_slice(&100_u64.to_le_bytes());
+        bad_flags.push(0x02);
+        bad_flags.extend_from_slice(&(raw_tx.len() as u32).to_le_bytes());
+        bad_flags.extend_from_slice(&raw_tx);
+        std::fs::write(&path, sign(bad_flags)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::InvalidFlags(0x02))
+        );
+
+        let mut tx_too_large = header(net, 1);
+        tx_too_large.extend_from_slice(&100_u64.to_le_bytes());
+        tx_too_large.push(0);
+        let over = (super::TX_BYTES_MAX + 1) as u32;
+        tx_too_large.extend_from_slice(&over.to_le_bytes());
+        std::fs::write(&path, sign(tx_too_large)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TransactionTooLarge(over))
+        );
+
+        let mut invalid_tx = header(net, 1);
+        invalid_tx.extend_from_slice(&100_u64.to_le_bytes());
+        invalid_tx.push(0);
+        invalid_tx.extend_from_slice(&3_u32.to_le_bytes());
+        invalid_tx.extend_from_slice(&[0xff, 0xff, 0xff]);
+        std::fs::write(&path, sign(invalid_tx)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::InvalidTransaction)
+        );
+
+        let mut trailing_tx = header(net, 1);
+        trailing_tx.extend_from_slice(&100_u64.to_le_bytes());
+        trailing_tx.push(0);
+        trailing_tx.extend_from_slice(&((raw_tx.len() + 1) as u32).to_le_bytes());
+        trailing_tx.extend_from_slice(&raw_tx);
+        trailing_tx.push(0xaa);
+        std::fs::write(&path, sign(trailing_tx)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TrailingTransactionBytes)
+        );
+
+        let mut trailing = header(net, 0);
+        trailing.push(0xaa);
+        std::fs::write(&path, sign(trailing)).unwrap();
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TrailingBytes)
+        );
+
+        let oversized = std::fs::File::create(&path).unwrap();
+        oversized.set_len(super::READ_BYTES_MAX).unwrap();
+        drop(oversized);
+        assert_eq!(
+            super::load(&dir, net).unwrap(),
+            super::LoadResult::Corrupt(super::DecodeError::TooLarge)
         );
 
         std::fs::remove_file(&path).unwrap();
@@ -494,5 +731,37 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(super::save(&dir, net, &entries).is_err());
+    }
+
+    #[test]
+    fn decode_error_reasons_are_stable_and_distinct() {
+        let cases = [
+            (super::DecodeError::TooShort, "too_short"),
+            (super::DecodeError::TooLarge, "too_large"),
+            (super::DecodeError::BadMagic, "bad_magic"),
+            (super::DecodeError::WrongNetwork, "wrong_network"),
+            (super::DecodeError::ChecksumMismatch, "checksum_mismatch"),
+            (super::DecodeError::InvalidFlags(0x02), "invalid_flags"),
+            (
+                super::DecodeError::TransactionTooLarge(1),
+                "transaction_too_large",
+            ),
+            (
+                super::DecodeError::InvalidTransaction,
+                "invalid_transaction",
+            ),
+            (
+                super::DecodeError::TrailingTransactionBytes,
+                "trailing_transaction_bytes",
+            ),
+            (super::DecodeError::TrailingBytes, "trailing_bytes"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (error, expected) in cases {
+            let reason = error.reason();
+            assert_eq!(reason, expected);
+            assert!(seen.insert(reason), "duplicate reason: {reason}");
+        }
+        assert_eq!(seen.len(), 10);
     }
 }

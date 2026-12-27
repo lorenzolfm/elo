@@ -657,11 +657,17 @@ async fn run_opened(
         })
         .map_err(RunFailure::Stdout)?;
     }
-    if chain.mempool_load_outcome() == elo::mempool_persist::LoadOutcome::Corrupt {
-        log(&elo::logging::Event::PeerCache(
-            elo::logging::PeerCacheWarning::MempoolReset,
-        ))
-        .map_err(RunFailure::Stdout)?;
+    match chain.mempool_load_outcome() {
+        elo::mempool_persist::LoadOutcome::Loaded(report) => {
+            log(&elo::logging::Event::MempoolReload(report)).map_err(RunFailure::Stdout)?;
+        }
+        elo::mempool_persist::LoadOutcome::Missing => {}
+        elo::mempool_persist::LoadOutcome::Corrupt(error) => {
+            log(&elo::logging::Event::PeerCache(
+                elo::logging::PeerCacheWarning::MempoolReset(error),
+            ))
+            .map_err(RunFailure::Stdout)?;
+        }
     }
     if chain.fee_estimates_load_outcome() == elo::fee_persist::LoadOutcome::Corrupt {
         log(&elo::logging::Event::PeerCache(

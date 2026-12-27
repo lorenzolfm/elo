@@ -74,7 +74,7 @@ pub enum PeerCacheWarning<'a> {
     AddrManSave(&'a std::io::Error),
     AddrManReset,
     AnchorsReset,
-    MempoolReset,
+    MempoolReset(crate::mempool_persist::DecodeError),
     FeeEstimatesReset,
 }
 
@@ -219,6 +219,12 @@ pub enum Event<'a> {
         kind: &'static str,
         reason: &'a dyn std::fmt::Display,
     },
+    MempoolReload(crate::mempool_persist::ReloadReport),
+    MempoolSave {
+        saved: u64,
+        omitted: std::num::NonZeroU64,
+        bytes: u64,
+    },
     RelayLag {
         skipped: u64,
     },
@@ -307,6 +313,8 @@ impl Event<'_> {
             Event::Index { .. } => "index",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
+            Event::MempoolReload(_) => "mempool_reload",
+            Event::MempoolSave { .. } => "mempool_save",
             Event::RelayLag { .. } => "relay_lag",
             Event::Migrate(_) => "migrate",
             #[cfg(test)]
@@ -333,6 +341,7 @@ impl Event<'_> {
             | Event::Zmq { .. }
             | Event::Electrum { .. }
             | Event::Index { .. }
+            | Event::MempoolReload(_)
             | Event::Migrate(_)
             | Event::Stopping { .. } => Level::Info,
             Event::Bootstrap(_)
@@ -348,6 +357,7 @@ impl Event<'_> {
             | Event::ZmqSaturated { .. }
             | Event::MempoolWipe { .. }
             | Event::MempoolError { .. }
+            | Event::MempoolSave { .. }
             | Event::RelayLag { .. }
             | Event::PeerCache(_)
             | Event::End { .. } => Level::Warn,
@@ -596,6 +606,21 @@ impl Event<'_> {
                 line.field("kind", kind);
                 line.field("reason", reason);
             }
+            Event::MempoolReload(report) => {
+                line.field("loaded", report.loaded);
+                line.field("expired", report.expired);
+                line.field("rejected", report.rejected);
+                line.field("errors", report.errors);
+            }
+            Event::MempoolSave {
+                saved,
+                omitted,
+                bytes,
+            } => {
+                line.field("saved", saved);
+                line.field("omitted", omitted);
+                line.field("bytes", bytes);
+            }
             Event::RelayLag { skipped } => line.field("skipped", skipped),
             Event::Migrate(event) => match event {
                 crate::storage::MigrationEvent::Start {
@@ -660,18 +685,22 @@ impl Event<'_> {
                 line.field("reason", reason);
             }
             Event::PeerCache(warning) => {
-                let (file, action, reason): (_, _, &dyn std::fmt::Display) = match warning {
-                    PeerCacheWarning::AddrManSave(error) => ("addrman.dat", "save", error),
-                    PeerCacheWarning::AddrManReset => ("addrman.dat", "reset", &"corrupt"),
-                    PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset", &"corrupt"),
-                    PeerCacheWarning::MempoolReset => ("mempool.dat", "reset", &"corrupt"),
-                    PeerCacheWarning::FeeEstimatesReset => {
-                        ("fee_estimates.dat", "reset", &"corrupt")
-                    }
+                let (file, action) = match warning {
+                    PeerCacheWarning::AddrManSave(_) => ("addrman.dat", "save"),
+                    PeerCacheWarning::AddrManReset => ("addrman.dat", "reset"),
+                    PeerCacheWarning::AnchorsReset => ("anchors.dat", "reset"),
+                    PeerCacheWarning::MempoolReset(_) => ("mempool.dat", "reset"),
+                    PeerCacheWarning::FeeEstimatesReset => ("fee_estimates.dat", "reset"),
                 };
                 line.field("file", file);
                 line.field("action", action);
-                line.field("reason", reason);
+                match warning {
+                    PeerCacheWarning::AddrManSave(error) => line.field("reason", error),
+                    PeerCacheWarning::AddrManReset
+                    | PeerCacheWarning::AnchorsReset
+                    | PeerCacheWarning::FeeEstimatesReset => line.field("reason", "corrupt"),
+                    PeerCacheWarning::MempoolReset(error) => line.field("reason", error.reason()),
+                }
             }
             Event::End {
                 destination,
@@ -1323,8 +1352,27 @@ mod tests {
                 "level=warn event=peer_cache file=anchors.dat action=reset reason=corrupt",
             ),
             (
-                super::Event::PeerCache(super::PeerCacheWarning::MempoolReset),
-                "level=warn event=peer_cache file=mempool.dat action=reset reason=corrupt",
+                super::Event::MempoolReload(crate::mempool_persist::ReloadReport {
+                    loaded: 12,
+                    expired: 3,
+                    rejected: 2,
+                    errors: 1,
+                }),
+                "level=info event=mempool_reload loaded=12 expired=3 rejected=2 errors=1",
+            ),
+            (
+                super::Event::MempoolSave {
+                    saved: 100,
+                    omitted: std::num::NonZeroU64::new(5).unwrap(),
+                    bytes: 299_999_000,
+                },
+                "level=warn event=mempool_save saved=100 omitted=5 bytes=299999000",
+            ),
+            (
+                super::Event::PeerCache(super::PeerCacheWarning::MempoolReset(
+                    crate::mempool_persist::DecodeError::WrongNetwork,
+                )),
+                "level=warn event=peer_cache file=mempool.dat action=reset reason=wrong_network",
             ),
             (
                 super::Event::PeerCache(super::PeerCacheWarning::FeeEstimatesReset),

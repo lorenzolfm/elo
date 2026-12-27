@@ -1523,11 +1523,14 @@ impl crate::mempool::Mempool {
         entries: Vec<crate::mempool_persist::SavedEntry>,
         now: u64,
         mut on_entry: impl FnMut() -> Result<(), E>,
-    ) -> Result<(), crate::chain::OpenProgressError<E>> {
+    ) -> Result<crate::mempool_persist::ReloadReport, crate::chain::OpenProgressError<E>> {
+        let total = u64::try_from(entries.len()).expect("entry count fits in u64");
         let cutoff = now.saturating_sub(crate::mempool::EXPIRY_SECS);
+        let mut report = crate::mempool_persist::ReloadReport::default();
         for saved in entries {
             on_entry().map_err(crate::chain::OpenProgressError::Progress)?;
             if saved.time < cutoff {
+                report.expired += 1;
                 continue;
             }
             let txid = saved.transaction.txid();
@@ -1539,9 +1542,15 @@ impl crate::mempool::Mempool {
                     if saved.unbroadcast {
                         self.mark_unbroadcast(txid);
                     }
+                    report.loaded += 1;
                 }
-                Err(Error::Reject(_)) => {}
-                Err(Error::Fault(Fault::Mempool(_))) => self.count_accept_error(),
+                Err(Error::Reject(_)) => {
+                    report.rejected += 1;
+                }
+                Err(Error::Fault(Fault::Mempool(_))) => {
+                    self.count_accept_error();
+                    report.errors += 1;
+                }
                 Err(Error::Fault(Fault::Storage(error))) => {
                     return Err(crate::storage::OpenError::Io(error).into());
                 }
@@ -1549,7 +1558,11 @@ impl crate::mempool::Mempool {
         }
         self.reset_sequence();
         assert!(!self.has_pending_sequence_events());
-        Ok(())
+        assert_eq!(
+            report.loaded + report.expired + report.rejected + report.errors,
+            total
+        );
+        Ok(report)
     }
 
     pub(crate) fn test_accept(
@@ -4508,6 +4521,12 @@ mod tests {
         ];
 
         let mut pool = crate::mempool::Mempool::new(crate::mempool::DEFAULT_MEMPOOL_BYTES, 1);
+        let empty = pool
+            .reload(&mut chain, Vec::new(), now, || {
+                Ok::<(), std::convert::Infallible>(())
+            })
+            .unwrap();
+        assert_eq!(empty, crate::mempool_persist::ReloadReport::default());
         let stopped = pool.reload(&mut chain, entries.clone(), now, || Err("stopped"));
         assert!(matches!(
             stopped,
@@ -4520,9 +4539,19 @@ mod tests {
             visited += 1;
             Ok::<(), std::convert::Infallible>(())
         };
-        pool.reload(&mut chain, entries.clone(), now, count_entry)
+        let report = pool
+            .reload(&mut chain, entries.clone(), now, count_entry)
             .unwrap();
         assert_eq!(visited, entries.len());
+        assert_eq!(
+            report,
+            crate::mempool_persist::ReloadReport {
+                loaded: 3,
+                expired: 1,
+                rejected: 1,
+                errors: 0,
+            }
+        );
         assert_eq!(pool.info(now).total.count, 3);
 
         assert_eq!(pool.get(parent_txid).unwrap().time, parent_time);

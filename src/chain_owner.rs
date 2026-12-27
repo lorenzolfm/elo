@@ -2513,11 +2513,20 @@ fn open_chain_and_mempool<E>(
     if let crate::fee_persist::LoadResult::Loaded(saved) = loaded_fees {
         mempool.restore_fee_estimator(saved, inner.connected_height());
     }
-    let (entries, mempool_outcome) = crate::mempool_persist::load(dir, network)
-        .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?;
-    mempool.reload(&mut inner, entries, clock, || {
-        on_event(OpenEvent::MempoolEntry)
-    })?;
+    let mempool_outcome = match crate::mempool_persist::load(dir, network)
+        .map_err(|error| OpenChainProgressError::Open(OpenChainError::Mempool(error)))?
+    {
+        crate::mempool_persist::LoadResult::Loaded(entries) => {
+            let report = mempool.reload(&mut inner, entries, clock, || {
+                on_event(OpenEvent::MempoolEntry)
+            })?;
+            crate::mempool_persist::LoadOutcome::Loaded(report)
+        }
+        crate::mempool_persist::LoadResult::Missing => crate::mempool_persist::LoadOutcome::Missing,
+        crate::mempool_persist::LoadResult::Corrupt(error) => {
+            crate::mempool_persist::LoadOutcome::Corrupt(error)
+        }
+    };
     Ok((inner, mempool_outcome, fee_outcome))
 }
 
@@ -3885,7 +3894,12 @@ mod tests {
             let (owner, handle) = open(false).await.unwrap();
             assert_eq!(
                 handle.mempool_load_outcome(),
-                crate::mempool_persist::LoadOutcome::Loaded
+                crate::mempool_persist::LoadOutcome::Loaded(crate::mempool_persist::ReloadReport {
+                    loaded: 0,
+                    expired: 0,
+                    rejected: 1,
+                    errors: 0,
+                })
             );
             owner.shutdown().await.unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), file);
