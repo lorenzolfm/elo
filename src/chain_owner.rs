@@ -2716,14 +2716,20 @@ impl Owner {
                 let _ = reply.send(inner.utxo_scan(&stop));
             }
             ChainCommand::DumpUtxoScan { stop, reply } => {
-                let nchaintx = inner.snapshot().connected_tx_total();
+                let nchaintx = inner.connected_tx_total();
                 let _ = reply.send(inner.utxo_scan(&stop).map(|scan| (scan, nchaintx)));
             }
             ChainCommand::ChainStates { clock, reply } => {
                 let _ = reply.send(inner.chain_states(clock));
             }
             ChainCommand::LoadTxOutSet { path, reply } => {
-                let _ = reply.send(inner.load_utxo_snapshot(&path));
+                let result = inner.load_utxo_snapshot(&path);
+                if result.is_ok()
+                    && let Some(wipe) = self.desk.on_snapshot_loaded(inner, crate::net::clock())
+                {
+                    let _ = self.mempool_wipes.send(wipe);
+                }
+                let _ = reply.send(result);
             }
             ChainCommand::ConnectBackgroundBlock { block, reply } => {
                 let _ = reply.send(inner.connect_background_block(&block));
@@ -2843,20 +2849,21 @@ impl Owner {
                 let _ = reply.send(crate::submission::check_on_tip(inner, &raw, clock));
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
-                let result = crate::submission::submit(inner, &mut self.block_pool, &raw, clock);
+                let mut result =
+                    crate::submission::submit(inner, &mut self.block_pool, &raw, clock);
                 if matches!(
                     result,
                     Err(crate::submission::SubmitError::Reject(
                         crate::submission::Reject::Duplicate
                     ))
-                ) && let Some((bg_height, snapshot_height)) =
-                    inner.snapshot().background_validation()
-                    && bg_height < snapshot_height
-                    && let Some(next_height) = std::num::NonZeroUsize::new(bg_height + 1)
+                ) && let Some(progress) = inner.snapshot().background_validation()
+                    && let Some(next_height) = std::num::NonZeroUsize::new(progress.height + 1)
                     && let Some(position) = inner.block_position(next_height)
                     && let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw)
+                    && let Err(crate::chain::ConnectBlocksError::Storage(error)) =
+                        inner.connect_background_block(&checked)
                 {
-                    let _ = inner.connect_background_block(&checked);
+                    result = Err(crate::submission::SubmitError::Storage(error));
                 }
                 inner.publish_snapshot();
                 self.reply_submitted(result, reply);
@@ -3078,9 +3085,15 @@ impl Owner {
             }
             ChainCommand::Shutdown { flush, reply } => {
                 if flush {
-                    let _ = inner.flush_background();
-                    inner.request_checkpoint();
-                    self.park(ParkedReply::Shutdown(reply));
+                    if let Err(error) = inner.flush_background() {
+                        self.stopped = Some(StoppedOwner {
+                            reply,
+                            result: Err(error),
+                        });
+                    } else {
+                        inner.request_checkpoint();
+                        self.park(ParkedReply::Shutdown(reply));
+                    }
                 } else {
                     self.stopped = Some(StoppedOwner {
                         reply,

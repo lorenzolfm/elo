@@ -381,42 +381,35 @@ impl UtxoScan {
         let mut writer = crate::swiftsync::SnapshotFileWriter::new(buffered, header)
             .map_err(DumpSnapshotError::Snapshot)?;
         let mut tally = UtxoSetTally::new(UtxoSetHash::Serialized3);
-        let mut write_error: Option<DumpSnapshotError> = None;
-        let scan_result = self.coins.for_each_coin(|outpoint, coin| {
-            if write_error.is_some() {
-                return;
-            }
+        let scan_result = self.coins.try_for_each_coin(|outpoint, coin| {
             if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                write_error = Some(DumpSnapshotError::Interrupted);
-                return;
+                return Err(DumpSnapshotError::Interrupted);
             }
             tally.visit(outpoint, coin);
             let raw = outpoint.outpoint();
-            let amount = u64::try_from(coin.value().satoshis()).unwrap_or(u64::MAX);
-            match crate::swiftsync::SnapshotCoin::from_parts(
+            let amount = u64::try_from(coin.value().satoshis()).expect("Amount is non-negative");
+            let snapshot_coin = crate::swiftsync::SnapshotCoin::from_parts(
                 raw.txid,
                 raw.vout,
                 coin.height(),
                 coin.is_coinbase(),
                 amount,
                 coin.script_pubkey().clone(),
-            ) {
-                Ok(snapshot_coin) => {
-                    if let Err(error) = writer.push_coin(snapshot_coin) {
-                        write_error = Some(DumpSnapshotError::Snapshot(error));
-                    }
-                }
-                Err(error) => {
-                    write_error = Some(DumpSnapshotError::Snapshot(error.into()));
-                }
-            }
+            )
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
+            writer
+                .push_coin(snapshot_coin)
+                .map_err(DumpSnapshotError::Snapshot)
         });
-        if let Some(error) = write_error {
-            return Err(error);
+        if let Err(error) = scan_result {
+            return Err(match error {
+                crate::utxo_forest::CoinVisitError::Visit(error) => error,
+                crate::utxo_forest::CoinVisitError::Forest(error) => {
+                    DumpSnapshotError::Storage(error.to_storage_error())
+                }
+            });
         }
-        scan_result
-            .map_err(crate::utxo_forest::ForestError::to_storage_error)
-            .map_err(DumpSnapshotError::Storage)?;
+        assert_eq!(tally.txouts, self.coins_count);
         let buffered = writer.finish().map_err(DumpSnapshotError::Snapshot)?;
         let file = buffered
             .into_inner()
@@ -444,7 +437,7 @@ impl UtxoScan {
         }
         let txoutset_hash = tally
             .finish_hash()
-            .unwrap_or_else(|| bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]));
+            .expect("Serialized3 tally produces a hash");
         Ok(DumpTxOutSetInfo {
             coins_written: self.coins_count,
             base_hash: self.best_block,
@@ -1393,7 +1386,7 @@ impl UtxoSet {
 
     pub(crate) fn coins_db_cache_bytes(&self) -> u64 {
         const { assert!(usize::BITS <= u64::BITS) };
-        self.nursery().bytes_used() as u64
+        u64::try_from(self.nursery().bytes_used()).expect("usize fits in u64")
     }
 
     pub(crate) fn from_snapshot_nursery(
@@ -1450,7 +1443,7 @@ impl UtxoSet {
         let stats = scan.run(UtxoSetHash::Serialized3)?;
         Ok(stats
             .hash_serialized_3
-            .unwrap_or_else(|| bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32])))
+            .expect("Serialized3 scan produces a hash"))
     }
 
     pub(crate) fn scan(

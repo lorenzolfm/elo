@@ -94,6 +94,35 @@ impl MempoolFollower {
         self.confirmed.contains(hash)
     }
 
+    pub(crate) fn reset_to_chain(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        mempool: &mut crate::mempool::Mempool,
+        now: u64,
+    ) -> Option<Wipe> {
+        let _ = chain.take_connected();
+        self.history.clear();
+        self.history_bytes = 0;
+        self.reorg = None;
+        self.confirmed.clear();
+        let height = chain.connected_height();
+        self.height = height;
+        self.hash = chain.header_hash_at(height);
+        match mempool.drop_invalid_in_next_block(chain, crate::mempool_accept::CoinsCheck::All, now)
+        {
+            Ok(()) => None,
+            Err(fault) => {
+                mempool.count_sync_error();
+                let evicted = mempool.clear_on_fault();
+                Some(Wipe {
+                    evicted,
+                    height: self.height,
+                    fault,
+                })
+            }
+        }
+    }
+
     pub(crate) fn follow(
         &mut self,
         chain: &mut crate::chain::ChainInner,

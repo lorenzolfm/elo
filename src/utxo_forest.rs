@@ -5975,12 +5975,39 @@ impl<'a> LevelCursor<'a> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum CoinVisitError<E> {
+    Forest(ForestError),
+    Visit(E),
+}
+
 fn for_each_coin_from_reader<G: GridBlockReader>(
     grid: &G,
     nursery_entries: Vec<TableEntry>,
     manifest: &LevelManifest,
     mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin),
 ) -> Result<(), ForestError> {
+    match try_for_each_coin_from_reader(
+        grid,
+        nursery_entries,
+        manifest,
+        |outpoint, coin| -> Result<(), std::convert::Infallible> {
+            visit(outpoint, coin);
+            Ok(())
+        },
+    ) {
+        Ok(()) => Ok(()),
+        Err(CoinVisitError::Forest(error)) => Err(error),
+        Err(CoinVisitError::Visit(never)) => match never {},
+    }
+}
+
+fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
+    grid: &G,
+    nursery_entries: Vec<TableEntry>,
+    manifest: &LevelManifest,
+    mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin) -> Result<(), E>,
+) -> Result<(), CoinVisitError<E>> {
     let mut cursors: Vec<LevelCursor<'_>> =
         Vec::with_capacity(1 + manifest.levels[0].len() + (FOREST_LEVELS_COUNT - 1));
     let mut total_entries: usize = nursery_entries.len();
@@ -5995,14 +6022,15 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
         cursors.push(LevelCursor::from_entries(nursery_entries));
     }
     for table in manifest.levels[0].iter() {
-        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))?;
+        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))
+            .map_err(CoinVisitError::Forest)?;
         if cursor.current().is_some() {
             cursors.push(cursor);
         }
     }
     for level in &manifest.levels[1..] {
         if !level.is_empty() {
-            let cursor = LevelCursor::from_tables(grid, level)?;
+            let cursor = LevelCursor::from_tables(grid, level).map_err(CoinVisitError::Forest)?;
             if cursor.current().is_some() {
                 cursors.push(cursor);
             }
@@ -6030,10 +6058,12 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
                 .expect("heap cursor has current entry");
             assert_eq!(entry.outpoint(), outpoint);
             if let TableValue::Coin(coin) = &entry.value {
-                visit(outpoint, coin);
+                visit(outpoint, coin).map_err(CoinVisitError::Visit)?;
             }
         }
-        cursors[winner_index].advance(grid)?;
+        cursors[winner_index]
+            .advance(grid)
+            .map_err(CoinVisitError::Forest)?;
         if let Some(next) = cursors[winner_index].current() {
             assert!(next.outpoint() > outpoint);
             heap.push(std::cmp::Reverse((next.outpoint(), winner_index)));
@@ -6049,7 +6079,9 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
             assert!(dup_index > winner_index);
             assert_eq!(heap.pop(), Some(std::cmp::Reverse((outpoint, dup_index))));
             popped += 1;
-            cursors[dup_index].advance(grid)?;
+            cursors[dup_index]
+                .advance(grid)
+                .map_err(CoinVisitError::Forest)?;
             if let Some(next) = cursors[dup_index].current() {
                 assert!(next.outpoint() > outpoint);
                 heap.push(std::cmp::Reverse((next.outpoint(), dup_index)));
@@ -6198,6 +6230,21 @@ impl CoinScan {
             return Ok(());
         };
         for_each_coin_from_reader(&reader, self.nursery_entries, &version.0, visit)
+    }
+
+    pub(crate) fn try_for_each_coin<E>(
+        self,
+        mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin) -> Result<(), E>,
+    ) -> Result<(), CoinVisitError<E>> {
+        let Some(ScannedTables { version, reader }) = self.tables else {
+            for entry in &self.nursery_entries {
+                if let TableValue::Coin(coin) = &entry.value {
+                    visit(entry.outpoint(), coin).map_err(CoinVisitError::Visit)?;
+                }
+            }
+            return Ok(());
+        };
+        try_for_each_coin_from_reader(&reader, self.nursery_entries, &version.0, visit)
     }
 }
 
@@ -7072,6 +7119,9 @@ impl ExternalCoinForest {
                 (None, Vec::new())
             } else {
                 manifest.levels[FOREST_LEVELS_COUNT - 1] = std::sync::Arc::new(emitted_metas);
+                for level in 0..(FOREST_LEVELS_COUNT - 1) {
+                    assert!(manifest.levels[level].is_empty());
+                }
                 let payload = manifest
                     .encode_payload()
                     .map_err(SnapshotIngestError::Forest)?;

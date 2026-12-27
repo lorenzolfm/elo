@@ -4779,7 +4779,10 @@ pub(crate) fn block_fields(
         .first
         .coinbase_input()
         .ok_or("Block data has no coinbase input")?;
-    if let crate::chain::HeaderStatus::Connected { tx_count, .. } = info.status
+    if let crate::chain::HeaderStatus::Connected {
+        tx_count: Some(tx_count),
+        ..
+    } = info.status
         && usize_to_u64(transactions.txids.len()) != u64::from(tx_count.get())
     {
         return Err("Block data transaction count mismatch");
@@ -4880,7 +4883,7 @@ pub(crate) fn header_fields(info: crate::chain::HeaderInfo) -> Vec<(String, crat
             next_hash,
         } => (
             crate::json::Value::unsigned(confirmations.get()),
-            tx_count.get(),
+            tx_count.map_or(0, std::num::NonZeroU32::get),
             next_hash,
         ),
         crate::chain::HeaderStatus::Unconnected => (crate::json::Value::integer(-1), 0, None),
@@ -12306,7 +12309,7 @@ mod tests {
             hash: header.hash(),
             status: crate::chain::HeaderStatus::Connected {
                 confirmations,
-                tx_count: std::num::NonZeroU32::new(3).unwrap(),
+                tx_count: Some(std::num::NonZeroU32::new(3).unwrap()),
                 next_hash: None,
             },
             height: 1,
@@ -12514,7 +12517,7 @@ mod tests {
                 hash: header.hash(),
                 status: crate::chain::HeaderStatus::Connected {
                     confirmations: std::num::NonZeroU64::new(5).unwrap(),
-                    tx_count: std::num::NonZeroU32::new(tx_count).unwrap(),
+                    tx_count: Some(std::num::NonZeroU32::new(tx_count).unwrap()),
                     next_hash: None,
                 },
                 height: 103,

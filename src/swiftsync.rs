@@ -1444,7 +1444,9 @@ impl SnapshotCoin {
             return Err(SnapshotError::AmountOutOfRange(amount));
         }
         if script_pubkey.len() > crate::script::SCRIPT_SIZE_MAX {
-            return Err(SnapshotError::ScriptTooLarge(script_pubkey.len() as u64));
+            return Err(SnapshotError::ScriptTooLarge(
+                u64::try_from(script_pubkey.len()).expect("usize fits in u64"),
+            ));
         }
         let spendable_script = crate::transaction::SpendableScript::new(script_pubkey)
             .map_err(|_| SnapshotError::UnspendableScript)?;
@@ -1523,7 +1525,7 @@ fn encode_snapshot_group(
 ) -> Result<(), SnapshotError> {
     assert!(!group.is_empty());
     txid.encode(out);
-    write_compact_u64(out, group.len() as u64);
+    write_compact_u64(out, u64::try_from(group.len()).expect("usize fits in u64"));
     for coin in group {
         assert_eq!(coin.txid, txid);
         assert!(coin.height.get() <= COIN_HEIGHT_MAX);
@@ -1537,14 +1539,14 @@ fn encode_snapshot_group(
     Ok(())
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, fuzzing))]
 pub(crate) fn encode_snapshot(
     header: SnapshotHeader,
     coins: &[SnapshotCoin],
     out: &mut Vec<u8>,
 ) -> Result<(), SnapshotError> {
     assert!(header.coins_count() <= SNAPSHOT_COINS_COUNT_MAX);
-    let coins_len_u64 = coins.len() as u64;
+    let coins_len_u64 = u64::try_from(coins.len()).expect("usize fits in u64");
     if header.coins_count() != coins_len_u64 {
         return Err(SnapshotError::CoinCountMismatch);
     }
@@ -1570,6 +1572,7 @@ pub(crate) fn encode_snapshot(
     Ok(())
 }
 
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 enum SnapshotReaderState {
     BetweenGroups {
@@ -1589,7 +1592,7 @@ enum SnapshotReaderState {
     },
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug)]
 pub(crate) struct SnapshotReader<'a> {
     header: SnapshotHeader,
@@ -1597,7 +1600,7 @@ pub(crate) struct SnapshotReader<'a> {
     state: SnapshotReaderState,
 }
 
-#[allow(dead_code)]
+#[cfg(any(test, fuzzing))]
 impl<'a> SnapshotReader<'a> {
     pub(crate) fn open(mut bytes: &'a [u8]) -> Result<SnapshotReader<'a>, SnapshotError> {
         let header = SnapshotHeader::decode(&mut bytes)?;
@@ -1758,6 +1761,7 @@ impl<'a> SnapshotReader<'a> {
     }
 }
 
+#[cfg(any(test, fuzzing))]
 impl Iterator for SnapshotReader<'_> {
     type Item = Result<SnapshotCoin, SnapshotError>;
 
@@ -1857,9 +1861,11 @@ impl<W: std::io::Write> SnapshotFileWriter<W> {
                 }
             }
         }
+        let group_len = u64::try_from(self.group.len()).expect("usize fits in u64");
+        assert!(group_len >= 1);
         let next_written = self
             .written_coins
-            .checked_add(self.group.len() as u64)
+            .checked_add(group_len)
             .ok_or(SnapshotError::CoinCountMismatch)?;
         if next_written > self.expected_coins {
             return Err(SnapshotError::CoinCountMismatch.into());
@@ -1878,6 +1884,8 @@ impl<W: std::io::Write> SnapshotFileWriter<W> {
         if self.written_coins != self.expected_coins {
             return Err(SnapshotError::CoinCountMismatch.into());
         }
+        assert!(self.group.is_empty());
+        assert!(self.current_txid.is_none());
         self.writer.flush()?;
         Ok(self.writer)
     }
@@ -1969,6 +1977,7 @@ pub(crate) struct SnapshotFileReader<R: std::io::BufRead> {
     reader: R,
     prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
     coins_remaining: u64,
+    failed: bool,
     scratch: Vec<u8>,
 }
 
@@ -1987,6 +1996,7 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
             reader,
             prev_txid: None,
             coins_remaining: header.coins_count,
+            failed: false,
             scratch: Vec::with_capacity(64),
         })
     }
@@ -1996,6 +2006,19 @@ impl<R: std::io::BufRead> SnapshotFileReader<R> {
     }
 
     pub(crate) fn next_txid_group(&mut self) -> Result<Option<Vec<SnapshotCoin>>, SnapshotIoError> {
+        if self.failed {
+            return Err(SnapshotError::UnexpectedEnd.into());
+        }
+        match self.read_next_txid_group() {
+            Ok(group) => Ok(group),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn read_next_txid_group(&mut self) -> Result<Option<Vec<SnapshotCoin>>, SnapshotIoError> {
         if self.coins_remaining == 0 {
             return Ok(None);
         }

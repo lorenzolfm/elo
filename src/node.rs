@@ -691,11 +691,7 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     rng: R,
     downloader: crate::block_download::BlockDownloader,
     window_positions: std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
-    bg_in_flight: Option<(
-        crate::p2p_bounds::PeerId,
-        crate::chain::BlockPosition,
-        std::time::Instant,
-    )>,
+    bg_in_flight: Option<BackgroundInFlight>,
     decode_pool: Option<crate::block_decode_pool::BlockDecodePool>,
     in_flight_connect:
         Option<tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>>,
@@ -3105,10 +3101,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                     None => {
                                         let bg_match = self
                                             .bg_in_flight
-                                            .filter(|(bg_peer, pos, _)| {
-                                                *bg_peer == peer_id && pos.hash() == header.hash()
+                                            .filter(|in_flight| {
+                                                in_flight.peer == peer_id
+                                                    && in_flight.position.hash() == header.hash()
                                             })
-                                            .map(|(_, pos, _)| pos);
+                                            .map(|in_flight| in_flight.position);
                                         if let Some(pos) = bg_match {
                                             self.bg_in_flight = None;
                                             if let Some(checked) =
@@ -3124,9 +3121,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                                     )),
                                                 ))
                                             } else {
-                                                Ok((
-                                                    PeerSync::Synced(state),
-                                                    PeerMessageOutcome::None,
+                                                Err(crate::net::RunError::Peer(
+                                                    crate::net_processing::PeerError::Block(
+                                                        crate::serialize::Error::UnexpectedEnd,
+                                                    ),
                                                 ))
                                             }
                                         } else {
@@ -3371,8 +3369,41 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                         should_schedule = true;
                     }
                     PeerMessageOutcome::BackgroundBlock(checked) => {
-                        let _ = self.chain.connect_background_block(*checked).await;
-                        should_schedule = true;
+                        match self.chain.connect_background_block(*checked).await {
+                            Ok(Ok(
+                                crate::chain::BackgroundValidationStep::Progress { .. }
+                                | crate::chain::BackgroundValidationStep::Completed { .. }
+                                | crate::chain::BackgroundValidationStep::NoBackground,
+                            )) => {
+                                should_schedule = true;
+                            }
+                            Ok(Ok(crate::chain::BackgroundValidationStep::HashMismatch {
+                                expected,
+                                actual,
+                            })) => {
+                                return Err(RunStop::Fatal(format!(
+                                    "assumeutxo background validation hash mismatch: expected {}, got {}",
+                                    crate::chain::hash_display(expected),
+                                    crate::chain::hash_display(actual),
+                                )));
+                            }
+                            Ok(Err(crate::chain::ConnectBlocksError::Storage(error))) => {
+                                return Err(RunStop::Storage(format!("storage: {error}")));
+                            }
+                            Ok(Err(crate::chain::ConnectBlocksError::Block { error, .. })) => {
+                                let end = PeerEnd::Run(crate::net::RunError::Peer(
+                                    crate::net_processing::PeerError::BlockConnect(error),
+                                ));
+                                self.drop_connected_peer(peer_id, &end, on_log)?;
+                                self.recover_after_peer_drop(on_log).await?;
+                                return Ok(());
+                            }
+                            Err(crate::chain_owner::ChainCallError::Closed) => {
+                                return Err(RunStop::Fatal(
+                                    crate::net::RunError::ChainClosed.to_string(),
+                                ));
+                            }
+                        }
                     }
                     PeerMessageOutcome::Pong(nonce) => {
                         if let Err(error) = self
@@ -3492,6 +3523,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 
     fn apply_peer_reorg(&mut self, reorg: crate::chain_owner::AppliedReorg) -> Reorg {
         assert!(self.in_flight_connect.is_none());
+        self.sync_connected_height_from_chain();
         let crate::chain_owner::AppliedReorg {
             fork_height,
             connected_height,
@@ -3769,8 +3801,20 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         Ok(())
     }
 
+    fn sync_connected_height_from_chain(&mut self) {
+        if self.in_flight_connect.is_none() {
+            let actual_connected = self.connected_height();
+            if actual_connected > self.synced_connected_height {
+                self.downloader.clear();
+                self.window_positions.clear();
+                self.synced_connected_height = actual_connected;
+            }
+        }
+    }
+
     #[cfg_attr(false, mutants::skip)]
-    fn assert_sync_invariants(&self) {
+    fn assert_sync_invariants(&mut self) {
+        self.sync_connected_height_from_chain();
         if self.tip().work() >= self.work_min {
             assert!(self.initial_sync_peer.is_none());
             assert!(
@@ -3906,12 +3950,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     _ => None,
                 })
                 .collect();
-            let actual_connected = self.connected_height();
-            if actual_connected > self.synced_connected_height && self.in_flight_connect.is_none() {
-                self.downloader.clear();
-                self.window_positions.clear();
-                self.synced_connected_height = actual_connected;
-            }
+            self.sync_connected_height_from_chain();
             let connected_height = self.synced_connected_height;
             let tip = self.tip();
             let tip_height = tip.height();
@@ -3992,25 +4031,38 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.update_rpc_stats(request.peer, now);
             }
             if !dropped_in_pass {
-                if let Some((bg_height, snapshot_height)) =
-                    self.chain.snapshot().background_validation()
-                    && bg_height < snapshot_height
+                if let Some(progress) = self.chain.snapshot().background_validation()
                     && self.in_flight_connect.is_none()
                 {
-                    if let Some((bg_peer, pos, requested_at)) = self.bg_in_flight
-                        && (pos.height().get() <= bg_height
-                            || !self.connected.contains_key(&bg_peer)
-                            || now.saturating_duration_since(requested_at)
-                                > std::time::Duration::from_secs(30))
-                    {
-                        self.bg_in_flight = None;
+                    let mut timed_out_peer = None;
+                    if let Some(in_flight) = self.bg_in_flight {
+                        let timed_out = now.saturating_duration_since(in_flight.requested_at)
+                            > BACKGROUND_BLOCK_TIMEOUT;
+                        if in_flight.position.height().get() <= progress.height
+                            || !self.connected.contains_key(&in_flight.peer)
+                            || timed_out
+                        {
+                            if timed_out {
+                                timed_out_peer = Some(in_flight.peer);
+                            }
+                            self.bg_in_flight = None;
+                        }
                     }
                     if self.bg_in_flight.is_none()
                         && let Some(candidate) = candidates
                             .iter()
-                            .find(|c| c.best.is_some_and(|b| b.height() > bg_height))
+                            .find(|c| {
+                                Some(c.peer) != timed_out_peer
+                                    && c.best.is_some_and(|b| b.height() > progress.height)
+                            })
+                            .or_else(|| {
+                                candidates
+                                    .iter()
+                                    .find(|c| c.best.is_some_and(|b| b.height() > progress.height))
+                            })
+                            .or_else(|| candidates.iter().find(|c| Some(c.peer) != timed_out_peer))
                             .or_else(|| candidates.first())
-                        && let Some(next_height) = std::num::NonZeroUsize::new(bg_height + 1)
+                        && let Some(next_height) = std::num::NonZeroUsize::new(progress.height + 1)
                         && let Ok(positions) =
                             self.chain.node_window_positions(next_height, 1).await
                         && let Some(pos) = positions.into_iter().next()
@@ -4035,7 +4087,11 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                 )
                                 .is_ok()
                         {
-                            self.bg_in_flight = Some((candidate.peer, pos, now));
+                            self.bg_in_flight = Some(BackgroundInFlight {
+                                peer: candidate.peer,
+                                position: pos,
+                                requested_at: now,
+                            });
                             self.update_rpc_stats(candidate.peer, now);
                         }
                     }
@@ -4051,6 +4107,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         &mut self,
         on_log: &mut impl FnMut(&crate::logging::Event<'_>) -> Result<(), std::io::Error>,
     ) -> Result<bool, RunStop> {
+        self.sync_connected_height_from_chain();
         let now = tokio::time::Instant::now().into_std();
         let ticked = self.downloader.tick(now, self.synced_connected_height);
         for (peer_id, stall) in ticked.stall_warnings {
@@ -4358,7 +4415,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .remove_peer(peer_id, self.synced_connected_height);
         if self
             .bg_in_flight
-            .is_some_and(|(bg_peer, _, _)| bg_peer == peer_id)
+            .is_some_and(|in_flight| in_flight.peer == peer_id)
         {
             self.bg_in_flight = None;
         }
@@ -4431,6 +4488,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
         {
             self.recover_after_peer_drop(on_log).await?;
         }
+        if self.bg_in_flight.is_some_and(|in_flight| {
+            now_std.saturating_duration_since(in_flight.requested_at) > BACKGROUND_BLOCK_TIMEOUT
+        }) && self.schedule_block_downloads(None, on_log).await?
+        {
+            self.recover_after_peer_drop(on_log).await?;
+        }
 
         let any_manual_ready = self
             .manual_targets
@@ -4469,6 +4532,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
 struct Reorg {
     fork_height: usize,
     disconnected: usize,
+}
+
+const BACKGROUND_BLOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug)]
+struct BackgroundInFlight {
+    peer: crate::p2p_bounds::PeerId,
+    position: crate::chain::BlockPosition,
+    requested_at: std::time::Instant,
 }
 
 enum PeerMessageOutcome {

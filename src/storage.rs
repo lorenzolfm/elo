@@ -2558,7 +2558,18 @@ impl PosixUtxoGridReader {
             return Ok(std::sync::Arc::clone(handle));
         }
         let path = self.dir.join(FileId::SnapshotUtxoGrid.name());
-        let file = open_existing_data_file(&path, FileId::SnapshotUtxoGrid)?;
+        let file = match open_existing_rw_file(&path, FileId::SnapshotUtxoGrid) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+                return Err(StorageError::from_io(
+                    FileId::SnapshotUtxoGrid,
+                    Operation::Read,
+                    &eof,
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         let handle = std::sync::Arc::new(file);
         *slot = Some(std::sync::Arc::clone(&handle));
         Ok(handle)
@@ -4674,50 +4685,88 @@ impl UtxoCheckpoint {
     };
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UtxoGridSlot {
+    #[default]
+    Primary,
+    Snapshot,
+}
+
+impl UtxoGridSlot {
+    pub(crate) const fn file(self) -> FileId {
+        match self {
+            UtxoGridSlot::Primary => FileId::UtxoGrid,
+            UtxoGridSlot::Snapshot => FileId::SnapshotUtxoGrid,
+        }
+    }
+
+    pub(crate) const fn other(self) -> UtxoGridSlot {
+        match self {
+            UtxoGridSlot::Primary => UtxoGridSlot::Snapshot,
+            UtxoGridSlot::Snapshot => UtxoGridSlot::Primary,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingAssumeUtxo {
     pub(crate) snapshot_height: std::num::NonZeroU64,
     pub(crate) snapshot_block_hash: [u8; 32],
     pub(crate) snapshot_utxo_hash: [u8; 32],
-    pub(crate) snapshot_tx_count: u64,
+    pub(crate) snapshot_tx_count: std::num::NonZeroU64,
     pub(crate) bg_height: u64,
     pub(crate) bg_best_block: [u8; 32],
-    pub(crate) bg_tx_count: u64,
+    pub(crate) bg_tx_count: std::num::NonZeroU64,
     pub(crate) bg_utxo: UtxoCheckpoint,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct AssumeUtxoSuperblock {
-    pub(crate) active_grid_slot: u8,
-    pub(crate) snapshot_backed: bool,
-    pub(crate) active_utxo_height: u64,
-    pub(crate) active_tx_count: u64,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SnapshotBackedSuperblock {
+    pub(crate) active_grid_slot: UtxoGridSlot,
+    pub(crate) active_utxo_height: std::num::NonZeroU64,
+    pub(crate) active_tx_count: std::num::NonZeroU64,
     pub(crate) pending: Option<PendingAssumeUtxo>,
 }
 
-impl AssumeUtxoSuperblock {
-    pub(crate) const EMPTY: AssumeUtxoSuperblock = AssumeUtxoSuperblock {
-        active_grid_slot: 0,
-        snapshot_backed: false,
-        active_utxo_height: 0,
-        active_tx_count: 0,
-        pending: None,
-    };
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AssumeUtxoSuperblock {
+    #[default]
+    Standard,
+    SnapshotBacked(Box<SnapshotBackedSuperblock>),
+}
 
-    pub(crate) const fn active_utxo_file(&self) -> FileId {
-        if self.active_grid_slot == 0 {
-            FileId::UtxoGrid
-        } else {
-            FileId::SnapshotUtxoGrid
+impl AssumeUtxoSuperblock {
+    pub(crate) const EMPTY: AssumeUtxoSuperblock = AssumeUtxoSuperblock::Standard;
+
+    pub(crate) const fn is_snapshot_backed(&self) -> bool {
+        matches!(self, AssumeUtxoSuperblock::SnapshotBacked(_))
+    }
+
+    pub(crate) fn active_grid_slot(&self) -> UtxoGridSlot {
+        match self {
+            AssumeUtxoSuperblock::Standard => UtxoGridSlot::Primary,
+            AssumeUtxoSuperblock::SnapshotBacked(snapshot) => snapshot.active_grid_slot,
         }
     }
 
-    pub(crate) const fn inactive_utxo_file(&self) -> FileId {
-        if self.active_grid_slot == 0 {
-            FileId::SnapshotUtxoGrid
-        } else {
-            FileId::UtxoGrid
+    pub(crate) fn active_utxo_file(&self) -> FileId {
+        self.active_grid_slot().file()
+    }
+
+    pub(crate) fn inactive_utxo_file(&self) -> FileId {
+        self.active_grid_slot().other().file()
+    }
+
+    pub(crate) fn snapshot_backed(&self) -> Option<&SnapshotBackedSuperblock> {
+        match self {
+            AssumeUtxoSuperblock::Standard => None,
+            AssumeUtxoSuperblock::SnapshotBacked(snapshot) => Some(snapshot.as_ref()),
         }
+    }
+
+    pub(crate) fn pending(&self) -> Option<&PendingAssumeUtxo> {
+        self.snapshot_backed()
+            .and_then(|snapshot| snapshot.pending.as_ref())
     }
 }
 
@@ -5043,7 +5092,7 @@ fn encode_superblock_common(
         assert_eq!(superblock.blocks.undo_active_sectors, 0);
         assert_eq!(superblock.blocks.next_tx_num, 0);
         assert_eq!(superblock.blocks.next_out_num, 0);
-        if !superblock.assumeutxo.snapshot_backed {
+        if !superblock.assumeutxo.is_snapshot_backed() {
             assert_eq!(superblock.utxo.coins_count, 0);
             if let Some(grid) = &superblock.utxo.grid {
                 assert!(grid.user_root.is_none());
@@ -5055,8 +5104,23 @@ fn encode_superblock_common(
         assert!(superblock.blocks.next_tx_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num >= superblock.blocks.height);
         assert!(superblock.blocks.next_out_num <= crate::utxo_forest::OUT_NUM_COUNT_MAX);
-        if !superblock.assumeutxo.snapshot_backed {
+        if !superblock.assumeutxo.is_snapshot_backed() {
             assert!(superblock.utxo.coins_count <= superblock.blocks.next_out_num);
+        }
+    }
+    if let AssumeUtxoSuperblock::SnapshotBacked(snapshot) = &superblock.assumeutxo {
+        assert!(snapshot.active_utxo_height.get() < superblock.header_count);
+        if let Some(pending) = &snapshot.pending {
+            assert!(pending.snapshot_height.get() < superblock.header_count);
+            assert!(snapshot.active_utxo_height.get() >= pending.snapshot_height.get());
+            assert!(snapshot.active_tx_count.get() >= pending.snapshot_tx_count.get());
+            assert!(pending.bg_height <= pending.snapshot_height.get());
+            if pending.bg_height == 0 {
+                assert_eq!(pending.bg_utxo.coins_count, 0);
+                if let Some(grid) = &pending.bg_utxo.grid {
+                    assert!(grid.user_root.is_none());
+                }
+            }
         }
     }
     match superblock.filters {
@@ -5352,28 +5416,25 @@ fn encode_superblock(
 fn encode_assumeutxo_into(bytes: &mut [u8], assumeutxo: &AssumeUtxoSuperblock) {
     assert_eq!(bytes.len(), SECTOR_SIZE - SUPERBLOCK_ASSUMEUTXO_OFFSET);
     assert!(bytes.iter().all(|&byte| byte == 0));
-    assert!(assumeutxo.active_grid_slot <= 1);
-    let mut flags = 0_u32;
-    if assumeutxo.active_grid_slot == 1 {
-        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1;
-    }
-    if assumeutxo.pending.is_some() {
-        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING;
-    }
-    if assumeutxo.snapshot_backed {
-        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED;
-    }
-    if flags == 0 {
-        assert_eq!(assumeutxo.active_utxo_height, 0);
-        assert_eq!(assumeutxo.active_tx_count, 0);
-        return;
-    }
-    bytes[0..4].copy_from_slice(&flags.to_le_bytes());
-    bytes[4..12].copy_from_slice(&assumeutxo.active_utxo_height.to_le_bytes());
-    bytes[12..20].copy_from_slice(&assumeutxo.active_tx_count.to_le_bytes());
-    let Some(pending) = &assumeutxo.pending else {
+    let AssumeUtxoSuperblock::SnapshotBacked(snapshot) = assumeutxo else {
         return;
     };
+    let mut flags = SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED;
+    if snapshot.active_grid_slot == UtxoGridSlot::Snapshot {
+        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1;
+    }
+    if snapshot.pending.is_some() {
+        flags |= SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING;
+    }
+    bytes[0..4].copy_from_slice(&flags.to_le_bytes());
+    bytes[4..12].copy_from_slice(&snapshot.active_utxo_height.get().to_le_bytes());
+    bytes[12..20].copy_from_slice(&snapshot.active_tx_count.get().to_le_bytes());
+    let Some(pending) = &snapshot.pending else {
+        return;
+    };
+    assert!(snapshot.active_utxo_height >= pending.snapshot_height);
+    assert!(snapshot.active_tx_count >= pending.snapshot_tx_count);
+    assert!(pending.bg_height <= pending.snapshot_height.get());
     let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
     bytes[off..off + 8].copy_from_slice(&pending.snapshot_height.get().to_le_bytes());
     off += 8;
@@ -5381,13 +5442,13 @@ fn encode_assumeutxo_into(bytes: &mut [u8], assumeutxo: &AssumeUtxoSuperblock) {
     off += 32;
     bytes[off..off + 32].copy_from_slice(&pending.snapshot_utxo_hash);
     off += 32;
-    bytes[off..off + 8].copy_from_slice(&pending.snapshot_tx_count.to_le_bytes());
+    bytes[off..off + 8].copy_from_slice(&pending.snapshot_tx_count.get().to_le_bytes());
     off += 8;
     bytes[off..off + 8].copy_from_slice(&pending.bg_height.to_le_bytes());
     off += 8;
     bytes[off..off + 32].copy_from_slice(&pending.bg_best_block);
     off += 32;
-    bytes[off..off + 8].copy_from_slice(&pending.bg_tx_count.to_le_bytes());
+    bytes[off..off + 8].copy_from_slice(&pending.bg_tx_count.get().to_le_bytes());
     off += 8;
     bytes[off..off + 8].copy_from_slice(&pending.bg_utxo.coins_count.to_le_bytes());
     off += 8;
@@ -5412,11 +5473,29 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
     if (flags & !SUPERBLOCK_ASSUMEUTXO_FLAGS_MASK) != 0 {
         return None;
     }
-    let active_grid_slot = u8::from((flags & SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1) != 0);
+    let active_grid_slot = if (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1) != 0 {
+        UtxoGridSlot::Snapshot
+    } else {
+        UtxoGridSlot::Primary
+    };
     let has_pending = (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING) != 0;
     let snapshot_backed = (flags & SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED) != 0;
-    let active_utxo_height = u64::from_le_bytes(read_array(&bytes[4..12]));
-    let active_tx_count = u64::from_le_bytes(read_array(&bytes[12..20]));
+    let active_utxo_height_raw = u64::from_le_bytes(read_array(&bytes[4..12]));
+    let active_tx_count_raw = u64::from_le_bytes(read_array(&bytes[12..20]));
+    if !snapshot_backed {
+        if flags != 0
+            || active_utxo_height_raw != 0
+            || active_tx_count_raw != 0
+            || !bytes[SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE..]
+                .iter()
+                .all(|&byte| byte == 0)
+        {
+            return None;
+        }
+        return Some(AssumeUtxoSuperblock::Standard);
+    }
+    let active_utxo_height = std::num::NonZeroU64::new(active_utxo_height_raw)?;
+    let active_tx_count = std::num::NonZeroU64::new(active_tx_count_raw)?;
     if !has_pending {
         if !bytes[SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE..]
             .iter()
@@ -5424,16 +5503,14 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
         {
             return None;
         }
-        if !snapshot_backed && (active_utxo_height != 0 || active_tx_count != 0) {
-            return None;
-        }
-        return Some(AssumeUtxoSuperblock {
-            active_grid_slot,
-            snapshot_backed,
-            active_utxo_height,
-            active_tx_count,
-            pending: None,
-        });
+        return Some(AssumeUtxoSuperblock::SnapshotBacked(Box::new(
+            SnapshotBackedSuperblock {
+                active_grid_slot,
+                active_utxo_height,
+                active_tx_count,
+                pending: None,
+            },
+        )));
     }
     let mut off = SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE;
     let snapshot_height =
@@ -5443,13 +5520,15 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
     off += 32;
     let snapshot_utxo_hash = read_array::<32>(&bytes[off..off + 32]);
     off += 32;
-    let snapshot_tx_count = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
+    let snapshot_tx_count =
+        std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
     off += 8;
     let bg_height = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
     off += 8;
     let bg_best_block = read_array::<32>(&bytes[off..off + 32]);
     off += 32;
-    let bg_tx_count = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
+    let bg_tx_count =
+        std::num::NonZeroU64::new(u64::from_le_bytes(read_array(&bytes[off..off + 8])))?;
     off += 8;
     let bg_coins_count = u64::from_le_bytes(read_array(&bytes[off..off + 8]));
     off += 8;
@@ -5459,34 +5538,46 @@ fn decode_assumeutxo_from(bytes: &[u8]) -> Option<AssumeUtxoSuperblock> {
         crate::grid::FREE_SET_POINTERS_MAX,
     )?;
     off += SUPERBLOCK_ASSUMEUTXO_BG_GRID_SIZE;
+    if active_utxo_height < snapshot_height || active_tx_count < snapshot_tx_count {
+        return None;
+    }
     if bg_grid.is_none() && bg_coins_count != 0 {
         return None;
     }
     if bg_height > snapshot_height.get() {
         return None;
     }
+    if bg_height == 0
+        && (bg_coins_count != 0
+            || bg_grid
+                .as_ref()
+                .is_some_and(|grid| grid.user_root.is_some()))
+    {
+        return None;
+    }
     if !bytes[off..].iter().all(|&byte| byte == 0) {
         return None;
     }
-    Some(AssumeUtxoSuperblock {
-        active_grid_slot,
-        snapshot_backed,
-        active_utxo_height,
-        active_tx_count,
-        pending: Some(PendingAssumeUtxo {
-            snapshot_height,
-            snapshot_block_hash,
-            snapshot_utxo_hash,
-            snapshot_tx_count,
-            bg_height,
-            bg_best_block,
-            bg_tx_count,
-            bg_utxo: UtxoCheckpoint {
-                coins_count: bg_coins_count,
-                grid: bg_grid,
-            },
-        }),
-    })
+    Some(AssumeUtxoSuperblock::SnapshotBacked(Box::new(
+        SnapshotBackedSuperblock {
+            active_grid_slot,
+            active_utxo_height,
+            active_tx_count,
+            pending: Some(PendingAssumeUtxo {
+                snapshot_height,
+                snapshot_block_hash,
+                snapshot_utxo_hash,
+                snapshot_tx_count,
+                bg_height,
+                bg_best_block,
+                bg_tx_count,
+                bg_utxo: UtxoCheckpoint {
+                    coins_count: bg_coins_count,
+                    grid: bg_grid,
+                },
+            }),
+        },
+    )))
 }
 
 fn encode_txid_cursor_into(
@@ -6048,11 +6139,27 @@ fn decode_superblock_inner(
     }
     let assumeutxo = match electrum_sectors {
         Some([electrum_meta_sector, _]) if version == FormatVersion::V7 => {
+            let expected_ext_digest = read_array::<DIGEST_SIZE>(
+                &meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_PRUNE_OFFSET],
+            );
+            if sha256_bytes(electrum_meta_sector.as_bytes()) != expected_ext_digest {
+                return DecodedSuperblock::Corrupt;
+            }
             let Some(assumeutxo) =
                 decode_assumeutxo_from(&electrum_meta_sector.0[SUPERBLOCK_ASSUMEUTXO_OFFSET..])
             else {
                 return DecodedSuperblock::Corrupt;
             };
+            if let AssumeUtxoSuperblock::SnapshotBacked(snapshot) = &assumeutxo {
+                if snapshot.active_utxo_height.get() >= header_count {
+                    return DecodedSuperblock::Corrupt;
+                }
+                if let Some(pending) = &snapshot.pending
+                    && pending.snapshot_height.get() >= header_count
+                {
+                    return DecodedSuperblock::Corrupt;
+                }
+            }
             assumeutxo
         }
         _ => AssumeUtxoSuperblock::EMPTY,
@@ -6064,7 +6171,7 @@ fn decode_superblock_inner(
             || undo_active_sectors != 0
             || next_tx_num != 0
             || next_out_num != 0
-            || (!assumeutxo.snapshot_backed
+            || (!assumeutxo.is_snapshot_backed()
                 && (utxo_coins_count != 0
                     || utxo_grid
                         .as_ref()
@@ -6077,7 +6184,7 @@ fn decode_superblock_inner(
         || next_tx_num < blocks_height
         || next_out_num < blocks_height
         || next_out_num > crate::utxo_forest::OUT_NUM_COUNT_MAX
-        || (!assumeutxo.snapshot_backed && utxo_coins_count > next_out_num)
+        || (!assumeutxo.is_snapshot_backed() && utxo_coins_count > next_out_num)
     {
         return DecodedSuperblock::Corrupt;
     }
@@ -6425,12 +6532,6 @@ fn decode_superblock_inner(
 
     let [electrum_meta_sector, electrum_meta_tail_sector] =
         electrum_sectors.expect("checked electrum sectors present");
-    let expected_ext_digest = read_array::<DIGEST_SIZE>(
-        &meta.0[SUPERBLOCK_ELECTRUM_EXT_DIGEST_OFFSET..SUPERBLOCK_PRUNE_OFFSET],
-    );
-    if sha256_bytes(electrum_meta_sector.as_bytes()) != expected_ext_digest {
-        return DecodedSuperblock::Corrupt;
-    }
     let prune_height = u64::from_le_bytes(read_array(
         &meta.0[SUPERBLOCK_PRUNE_OFFSET..SUPERBLOCK_PRUNE_OFFSET + 8],
     ));
@@ -9464,8 +9565,7 @@ fn load_verified_store_files(
     }
     let inactive_grid_needed = active
         .assumeutxo
-        .pending
-        .as_ref()
+        .pending()
         .is_some_and(|pending| pending.bg_utxo.grid.is_some());
     if !inactive_grid_needed && storage.file_bytes(inactive_grid_file)? != 0 {
         storage.truncate_sectors(inactive_grid_file, 0)?;
@@ -10337,9 +10437,12 @@ impl HeaderStore {
     pub(crate) fn commit_assumeutxo_load(
         &mut self,
         utxo: UtxoCheckpoint,
-        assumeutxo: AssumeUtxoSuperblock,
+        snapshot: SnapshotBackedSuperblock,
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
+        assert!(!self.assumeutxo.is_snapshot_backed());
+        assert!(snapshot.active_utxo_height.get() < self.header_count);
+        let assumeutxo = AssumeUtxoSuperblock::SnapshotBacked(Box::new(snapshot));
         let next_sequence = self.sequence.next()?;
         let superblock = Superblock {
             utxo: utxo.clone(),
@@ -10351,6 +10454,9 @@ impl HeaderStore {
             self.needs_recovery = true;
             return Err(error);
         }
+        if self.staged_blocks_height() > self.blocks_height() {
+            self.discard_staged_blocks_to(self.blocks_height());
+        }
         self.sequence = next_sequence;
         self.utxo = utxo;
         self.assumeutxo = assumeutxo;
@@ -10360,14 +10466,23 @@ impl HeaderStore {
 
     pub(crate) fn commit_snapshot_active_utxo(
         &mut self,
-        active_utxo_height: u64,
-        active_tx_count: u64,
+        active_utxo_height: std::num::NonZeroU64,
+        active_tx_count: std::num::NonZeroU64,
         utxo: UtxoCheckpoint,
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        let mut next_assumeutxo = self.assumeutxo.clone();
-        next_assumeutxo.active_utxo_height = active_utxo_height;
-        next_assumeutxo.active_tx_count = active_tx_count;
+        assert!(active_utxo_height.get() < self.header_count);
+        let AssumeUtxoSuperblock::SnapshotBacked(current) = &self.assumeutxo else {
+            panic!("commit_snapshot_active_utxo requires snapshot-backed store");
+        };
+        let mut next_snapshot = (**current).clone();
+        if let Some(pending) = &next_snapshot.pending {
+            assert!(active_utxo_height >= pending.snapshot_height);
+            assert!(active_tx_count >= pending.snapshot_tx_count);
+        }
+        next_snapshot.active_utxo_height = active_utxo_height;
+        next_snapshot.active_tx_count = active_tx_count;
+        let next_assumeutxo = AssumeUtxoSuperblock::SnapshotBacked(Box::new(next_snapshot));
         let next_sequence = self.sequence.next()?;
         let superblock = Superblock {
             utxo: utxo.clone(),
@@ -10392,8 +10507,12 @@ impl HeaderStore {
         truncate_inactive_grid: bool,
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        let mut next_assumeutxo = self.assumeutxo.clone();
-        next_assumeutxo.pending = pending;
+        let AssumeUtxoSuperblock::SnapshotBacked(current) = &self.assumeutxo else {
+            panic!("commit_assumeutxo_background requires snapshot-backed store");
+        };
+        let mut next_snapshot = (**current).clone();
+        next_snapshot.pending = pending;
+        let next_assumeutxo = AssumeUtxoSuperblock::SnapshotBacked(Box::new(next_snapshot));
         let next_sequence = self.sequence.next()?;
         let superblock = Superblock {
             assumeutxo: next_assumeutxo.clone(),
@@ -11313,7 +11432,7 @@ impl HeaderStore {
 
     pub(crate) fn commit_utxo_only(&mut self, utxo: UtxoCheckpoint) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        if !self.assumeutxo.snapshot_backed {
+        if !self.assumeutxo.is_snapshot_backed() {
             assert!(utxo.coins_count <= self.blocks.next_out_num);
             if self.blocks.height == 0 {
                 assert_eq!(utxo.coins_count, 0);
@@ -32968,11 +33087,23 @@ mod tests {
         let shared =
             super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
         let (mut store, _) = super::HeaderStore::open(Box::new(shared.clone()), network).unwrap();
+        let headers = regtest_chain_headers(10);
+        let tip = *headers.last().unwrap();
+        store
+            .commit(
+                0,
+                &[],
+                &headers[0],
+                &headers[1..],
+                tip.hash(),
+                work_of_chain(network, &headers),
+            )
+            .unwrap();
         assert_eq!(
             store.assumeutxo().active_utxo_file(),
             super::FileId::UtxoGrid
         );
-        assert!(store.assumeutxo().pending.is_none());
+        assert!(store.assumeutxo().pending().is_none());
 
         let snapshot_hash = [0x33_u8; 32];
         let expected_hash = [0x44_u8; 32];
@@ -32983,20 +33114,19 @@ mod tests {
             snapshot_height: std::num::NonZeroU64::new(10).unwrap(),
             snapshot_block_hash: snapshot_hash,
             snapshot_utxo_hash: expected_hash,
-            snapshot_tx_count: 11,
+            snapshot_tx_count: std::num::NonZeroU64::new(11).unwrap(),
             bg_height: 0,
             bg_best_block: [0_u8; 32],
-            bg_tx_count: 1,
+            bg_tx_count: std::num::NonZeroU64::new(1).unwrap(),
             bg_utxo,
         };
         store
             .commit_assumeutxo_load(
                 active_utxo,
-                super::AssumeUtxoSuperblock {
-                    active_grid_slot: 1,
-                    snapshot_backed: true,
-                    active_utxo_height: 10,
-                    active_tx_count: 11,
+                super::SnapshotBackedSuperblock {
+                    active_grid_slot: super::UtxoGridSlot::Snapshot,
+                    active_utxo_height: std::num::NonZeroU64::new(10).unwrap(),
+                    active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
                     pending: Some(pending_initial.clone()),
                 },
             )
@@ -33009,13 +33139,21 @@ mod tests {
             store.assumeutxo().inactive_utxo_file(),
             super::FileId::UtxoGrid
         );
-        assert_eq!(store.assumeutxo().active_utxo_height, 10);
+        assert_eq!(
+            store
+                .assumeutxo()
+                .snapshot_backed()
+                .unwrap()
+                .active_utxo_height
+                .get(),
+            10
+        );
         assert_eq!(store.utxo_checkpoint().coins_count, 0);
 
         let pending_mid = super::PendingAssumeUtxo {
             bg_height: 5,
             bg_best_block: bg_block_mid,
-            bg_tx_count: 6,
+            bg_tx_count: std::num::NonZeroU64::new(6).unwrap(),
             bg_utxo: super::UtxoCheckpoint::EMPTY,
             ..pending_initial
         };
@@ -33031,9 +33169,17 @@ mod tests {
             reopened.assumeutxo().active_utxo_file(),
             super::FileId::SnapshotUtxoGrid
         );
-        assert!(reopened.assumeutxo().snapshot_backed);
-        assert_eq!(reopened.assumeutxo().active_utxo_height, 10);
-        let pending = reopened.assumeutxo().pending.as_ref().unwrap();
+        assert!(reopened.assumeutxo().is_snapshot_backed());
+        assert_eq!(
+            reopened
+                .assumeutxo()
+                .snapshot_backed()
+                .unwrap()
+                .active_utxo_height
+                .get(),
+            10
+        );
+        let pending = reopened.assumeutxo().pending().unwrap();
         assert_eq!(pending.snapshot_height.get(), 10);
         assert_eq!(pending.snapshot_block_hash, snapshot_hash);
         assert_eq!(pending.snapshot_utxo_hash, expected_hash);
@@ -33042,7 +33188,7 @@ mod tests {
         assert_eq!(pending.bg_utxo.coins_count, 0);
 
         reopened.commit_assumeutxo_background(None, true).unwrap();
-        assert!(reopened.assumeutxo().pending.is_none());
+        assert!(reopened.assumeutxo().pending().is_none());
         assert_eq!(
             reopened.assumeutxo().active_utxo_file(),
             super::FileId::SnapshotUtxoGrid
@@ -33051,10 +33197,139 @@ mod tests {
 
         let rebooted2 = super::test_support::SharedSimStorage::new(rebooted.disk().reboot());
         let (reopened2, _) = super::HeaderStore::open(Box::new(rebooted2), network).unwrap();
-        assert!(reopened2.assumeutxo().pending.is_none());
+        assert!(reopened2.assumeutxo().pending().is_none());
         assert_eq!(
             reopened2.assumeutxo().active_utxo_file(),
             super::FileId::SnapshotUtxoGrid
         );
+    }
+
+    #[test]
+    fn decode_assumeutxo_rejects_illegal_states() {
+        let buf_len = super::SECTOR_SIZE - super::SUPERBLOCK_ASSUMEUTXO_OFFSET;
+
+        let mut pending_without_snapshot = vec![0u8; buf_len];
+        pending_without_snapshot[0..4]
+            .copy_from_slice(&super::SUPERBLOCK_ASSUMEUTXO_FLAG_HAS_PENDING.to_le_bytes());
+        assert_eq!(
+            super::decode_assumeutxo_from(&pending_without_snapshot),
+            None
+        );
+
+        let mut slot1_without_snapshot = vec![0u8; buf_len];
+        slot1_without_snapshot[0..4]
+            .copy_from_slice(&super::SUPERBLOCK_ASSUMEUTXO_FLAG_ACTIVE_SLOT_1.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&slot1_without_snapshot), None);
+
+        let mut zero_active_height = vec![0u8; buf_len];
+        zero_active_height[0..4]
+            .copy_from_slice(&super::SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED.to_le_bytes());
+        zero_active_height[12..20].copy_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&zero_active_height), None);
+
+        let mut zero_active_tx = vec![0u8; buf_len];
+        zero_active_tx[0..4]
+            .copy_from_slice(&super::SUPERBLOCK_ASSUMEUTXO_FLAG_SNAPSHOT_BACKED.to_le_bytes());
+        zero_active_tx[4..12].copy_from_slice(&10_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&zero_active_tx), None);
+
+        let mut valid_buf = vec![0u8; buf_len];
+        let valid = super::AssumeUtxoSuperblock::SnapshotBacked(Box::new(
+            super::SnapshotBackedSuperblock {
+                active_grid_slot: super::UtxoGridSlot::Snapshot,
+                active_utxo_height: std::num::NonZeroU64::new(10).unwrap(),
+                active_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                pending: Some(super::PendingAssumeUtxo {
+                    snapshot_height: std::num::NonZeroU64::new(10).unwrap(),
+                    snapshot_block_hash: [0x11; 32],
+                    snapshot_utxo_hash: [0x22; 32],
+                    snapshot_tx_count: std::num::NonZeroU64::new(11).unwrap(),
+                    bg_height: 0,
+                    bg_best_block: [0x33; 32],
+                    bg_tx_count: std::num::NonZeroU64::new(1).unwrap(),
+                    bg_utxo: super::UtxoCheckpoint::EMPTY,
+                }),
+            },
+        ));
+        super::encode_assumeutxo_into(&mut valid_buf, &valid);
+        assert_eq!(super::decode_assumeutxo_from(&valid_buf), Some(valid));
+
+        let mut active_below_snapshot = valid_buf.clone();
+        active_below_snapshot[4..12].copy_from_slice(&9_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&active_below_snapshot), None);
+
+        let mut active_tx_below_snapshot = valid_buf.clone();
+        active_tx_below_snapshot[12..20].copy_from_slice(&10_u64.to_le_bytes());
+        assert_eq!(
+            super::decode_assumeutxo_from(&active_tx_below_snapshot),
+            None
+        );
+
+        let mut bg_zero_with_coins = valid_buf;
+        let bg_coins_off = super::SUPERBLOCK_ASSUMEUTXO_HEADER_SIZE + 128;
+        bg_zero_with_coins[bg_coins_off..bg_coins_off + 8].copy_from_slice(&1_u64.to_le_bytes());
+        assert_eq!(super::decode_assumeutxo_from(&bg_zero_with_coins), None);
+    }
+
+    #[test]
+    fn posix_snapshot_utxo_grid_remains_writable_after_read_first_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-snapshot-grid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sector0 = super::Sector([0xaa; super::SECTOR_SIZE]);
+        let sector1 = super::Sector([0xbb; super::SECTOR_SIZE]);
+        {
+            let mut storage = super::PosixStorage::open(&dir).unwrap();
+            super::Storage::write_sectors(
+                &mut storage,
+                super::FileId::SnapshotUtxoGrid,
+                0,
+                &[sector0],
+            )
+            .unwrap();
+            super::Storage::sync(&mut storage, super::FileId::SnapshotUtxoGrid).unwrap();
+        }
+        {
+            let mut reopened = super::PosixStorage::open(&dir).unwrap();
+            let mut read_back = [super::Sector::ZERO];
+            super::Storage::read_sectors(
+                &reopened,
+                super::FileId::SnapshotUtxoGrid,
+                0,
+                &mut read_back,
+            )
+            .unwrap();
+            assert_eq!(read_back[0], sector0);
+            super::Storage::write_sectors(
+                &mut reopened,
+                super::FileId::SnapshotUtxoGrid,
+                1,
+                &[sector1],
+            )
+            .unwrap();
+            super::Storage::sync(&mut reopened, super::FileId::SnapshotUtxoGrid).unwrap();
+            let mut read_second = [super::Sector::ZERO];
+            super::Storage::read_sectors(
+                &reopened,
+                super::FileId::SnapshotUtxoGrid,
+                1,
+                &mut read_second,
+            )
+            .unwrap();
+            assert_eq!(read_second[0], sector1);
+            super::Storage::truncate_sectors(&mut reopened, super::FileId::SnapshotUtxoGrid, 0)
+                .unwrap();
+            assert_eq!(
+                super::Storage::file_bytes(&reopened, super::FileId::SnapshotUtxoGrid).unwrap(),
+                0
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

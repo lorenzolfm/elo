@@ -189,6 +189,15 @@ impl MempoolDesk {
         chain.publish_zmq_mempool_events(&events);
     }
 
+    pub(crate) fn on_snapshot_loaded(
+        &mut self,
+        chain: &mut crate::chain::ChainInner,
+        clock: u64,
+    ) -> Option<crate::mempool_follow::Wipe> {
+        self.follower
+            .reset_to_chain(chain, &mut self.mempool, clock)
+    }
+
     fn announce(&self, txid: Hash) {
         if let Some(entry) = self.mempool.get(txid) {
             let _ = self
