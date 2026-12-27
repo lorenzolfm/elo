@@ -715,6 +715,205 @@ pub(crate) struct IoScratch {
     buffer: std::sync::Mutex<Option<AlignedSectorBuf>>,
 }
 
+const READER_IO_SCRATCH_POOL_MAX: usize = 8;
+const _: () = assert!(READER_IO_SCRATCH_POOL_MAX >= 1);
+
+#[derive(Debug)]
+struct IoScratchPoolState {
+    free: Vec<AlignedSectorBuf>,
+    checked_out: usize,
+}
+
+impl IoScratchPoolState {
+    fn assert_invariants(&self) {
+        assert_eq!(self.free.capacity(), READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.free.len() <= READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.checked_out <= READER_IO_SCRATCH_POOL_MAX);
+        assert!(self.free.len() + self.checked_out <= READER_IO_SCRATCH_POOL_MAX);
+    }
+}
+
+enum ScratchCheckout {
+    Reused(AlignedSectorBuf),
+    AllocatePooled,
+    Fallback,
+}
+
+struct ScratchPoolReservation<'a> {
+    pool: &'a IoScratchPool,
+    armed: bool,
+}
+
+impl<'a> ScratchPoolReservation<'a> {
+    fn new(pool: &'a IoScratchPool) -> ScratchPoolReservation<'a> {
+        ScratchPoolReservation { pool, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        assert!(self.armed);
+        self.armed = false;
+    }
+}
+
+impl Drop for ScratchPoolReservation<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.pool.lock_state();
+        state.assert_invariants();
+        assert!(state.checked_out >= 1);
+        state.checked_out -= 1;
+        state.assert_invariants();
+    }
+}
+
+#[derive(Debug)]
+struct IoScratchPool {
+    state: std::sync::Mutex<IoScratchPoolState>,
+}
+
+impl IoScratchPool {
+    fn new() -> IoScratchPool {
+        let free = Vec::with_capacity(READER_IO_SCRATCH_POOL_MAX);
+        assert_eq!(free.capacity(), READER_IO_SCRATCH_POOL_MAX);
+        assert!(free.is_empty());
+        IoScratchPool {
+            state: std::sync::Mutex::new(IoScratchPoolState {
+                free,
+                checked_out: 0,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, IoScratchPoolState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn checkout(&self, sector_count: usize) -> IoScratchGuard<'_> {
+        assert!(sector_count >= 1);
+        let action = {
+            let mut state = self.lock_state();
+            state.assert_invariants();
+            if let Some(buf) = state.free.pop() {
+                state.checked_out += 1;
+                state.assert_invariants();
+                ScratchCheckout::Reused(buf)
+            } else if state.checked_out < READER_IO_SCRATCH_POOL_MAX {
+                state.checked_out += 1;
+                state.assert_invariants();
+                ScratchCheckout::AllocatePooled
+            } else {
+                ScratchCheckout::Fallback
+            }
+        };
+        let guard = match action {
+            ScratchCheckout::Reused(buf) => {
+                assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+                IoScratchGuard::Pooled {
+                    pool: self,
+                    buf: Some(buf),
+                }
+            }
+            ScratchCheckout::AllocatePooled => {
+                let mut reservation = ScratchPoolReservation::new(self);
+                #[cfg(test)]
+                record_scratch_alloc();
+                let buf = AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX);
+                assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+                reservation.disarm();
+                IoScratchGuard::Pooled {
+                    pool: self,
+                    buf: Some(buf),
+                }
+            }
+            ScratchCheckout::Fallback => {
+                #[cfg(test)]
+                record_scratch_alloc();
+                let target_sectors = sector_count.min(IO_CHUNK_SECTORS_MAX);
+                let buf = AlignedSectorBuf::new(target_sectors);
+                assert_eq!(buf.sector_count, target_sectors);
+                IoScratchGuard::Fallback(buf)
+            }
+        };
+        assert!(guard.sector_count() >= sector_count.min(IO_CHUNK_SECTORS_MAX));
+        assert!(guard.sector_count() <= IO_CHUNK_SECTORS_MAX);
+        guard
+    }
+
+    #[cfg(test)]
+    fn allocated_count(&self) -> usize {
+        let state = self.lock_state();
+        state.assert_invariants();
+        state.free.len() + state.checked_out
+    }
+}
+
+enum IoScratchGuard<'a> {
+    Pooled {
+        pool: &'a IoScratchPool,
+        buf: Option<AlignedSectorBuf>,
+    },
+    Fallback(AlignedSectorBuf),
+}
+
+impl IoScratchGuard<'_> {
+    fn sector_count(&self) -> usize {
+        match self {
+            IoScratchGuard::Pooled { buf, .. } => {
+                buf.as_ref()
+                    .expect("pooled scratch buffer present")
+                    .sector_count
+            }
+            IoScratchGuard::Fallback(buf) => buf.sector_count,
+        }
+    }
+
+    fn buf_mut(&mut self) -> &mut AlignedSectorBuf {
+        match self {
+            IoScratchGuard::Pooled { buf, .. } => {
+                buf.as_mut().expect("pooled scratch buffer present")
+            }
+            IoScratchGuard::Fallback(buf) => buf,
+        }
+    }
+}
+
+impl Drop for IoScratchGuard<'_> {
+    fn drop(&mut self) {
+        let IoScratchGuard::Pooled { pool, buf } = self else {
+            return;
+        };
+        let buf = buf.take().expect("pooled scratch buffer present");
+        assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+        let mut state = pool.lock_state();
+        state.assert_invariants();
+        assert!(state.checked_out >= 1);
+        assert!(state.free.len() < state.free.capacity());
+        state.checked_out -= 1;
+        state.free.push(buf);
+        state.assert_invariants();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IoScratchSource<'a> {
+    None,
+    Single(&'a IoScratch),
+    Pool(&'a IoScratchPool),
+}
+
+impl<'a> IoScratchSource<'a> {
+    fn from_option(scratch: Option<&'a IoScratch>) -> IoScratchSource<'a> {
+        match scratch {
+            Some(scratch) => IoScratchSource::Single(scratch),
+            None => IoScratchSource::None,
+        }
+    }
+}
+
 pub(crate) struct AlignedReadBuffer<'a>(&'a mut [[u8; SECTOR_SIZE]]);
 
 impl AlignedReadBuffer<'_> {
@@ -1643,27 +1842,369 @@ fn sync_files_in_parallel(
     })
 }
 
-#[derive(Debug)]
-struct PosixBlockSectorReader {
-    dir: std::path::PathBuf,
-    block_meta: std::fs::File,
+const READER_BLOCK_SEGMENT_CACHE_MAX: usize = 8;
+const READER_UNDO_SEGMENT_CACHE_MAX: usize = 4;
+const READER_FILTER_SEGMENT_CACHE_MAX: usize = 4;
+const INDEX_READER_FILE_COUNT: usize = 5;
+const _: () = {
+    assert!(READER_BLOCK_SEGMENT_CACHE_MAX >= 2);
+    assert!(READER_UNDO_SEGMENT_CACHE_MAX >= 2);
+    assert!(READER_FILTER_SEGMENT_CACHE_MAX >= 2);
+    assert!(INDEX_READER_FILE_COUNT == 5);
+};
+
+const fn index_reader_file_slot(file: FileId) -> usize {
+    match file {
+        FileId::FilterMeta => 0,
+        FileId::TxposMeta => 1,
+        FileId::TxposDir => 2,
+        FileId::TxposData => 3,
+        FileId::ElectrumMeta => 4,
+        _ => panic!("not an index reader file"),
+    }
 }
 
-impl PosixBlockSectorReader {
-    fn open_segment(
+enum SegmentLruLookup {
+    Hit(std::sync::Arc<std::fs::File>),
+    Miss { invalidation_epoch: u64 },
+}
+
+#[derive(Debug)]
+struct CachedReaderSegment {
+    segment: u32,
+    handle: std::sync::Arc<std::fs::File>,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct SegmentHandleLru<const CAP: usize> {
+    slots: [Option<CachedReaderSegment>; CAP],
+    clock: u64,
+    invalidation_epoch: u64,
+}
+
+impl<const CAP: usize> SegmentHandleLru<CAP> {
+    fn new() -> SegmentHandleLru<CAP> {
+        const { assert!(CAP >= 1) };
+        SegmentHandleLru {
+            slots: [const { None }; CAP],
+            clock: 0,
+            invalidation_epoch: 0,
+        }
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self
+            .clock
+            .checked_add(1)
+            .expect("reader segment cache clock fits in u64");
+        assert!(self.clock >= 1);
+        self.clock
+    }
+
+    fn advance_invalidation_epoch(&mut self) {
+        self.invalidation_epoch = self
+            .invalidation_epoch
+            .checked_add(1)
+            .expect("reader segment cache invalidation epoch fits in u64");
+    }
+
+    fn get_or_epoch(&mut self, segment: u32) -> SegmentLruLookup {
+        let Some(entry) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|entry| entry.segment == segment)
+        else {
+            return SegmentLruLookup::Miss {
+                invalidation_epoch: self.invalidation_epoch,
+            };
+        };
+        let next_clock = self
+            .clock
+            .checked_add(1)
+            .expect("reader segment cache clock fits in u64");
+        assert_eq!(entry.segment, segment);
+        assert!(entry.last_used < next_clock);
+        entry.last_used = next_clock;
+        self.clock = next_clock;
+        SegmentLruLookup::Hit(std::sync::Arc::clone(&entry.handle))
+    }
+
+    fn insert_if_epoch(
+        &mut self,
+        segment: u32,
+        handle: std::sync::Arc<std::fs::File>,
+        observed_epoch: u64,
+    ) -> (
+        std::sync::Arc<std::fs::File>,
+        Option<std::sync::Arc<std::fs::File>>,
+    ) {
+        const { assert!(CAP >= 1) };
+        assert!(observed_epoch <= self.invalidation_epoch);
+        if observed_epoch != self.invalidation_epoch {
+            return (handle, None);
+        }
+        let tick = self.next_tick();
+        let mut empty_slot: Option<usize> = None;
+        let mut evict_slot: Option<(usize, u64)> = None;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            match slot {
+                Some(entry) if entry.segment == segment => {
+                    assert!(entry.last_used < tick);
+                    entry.last_used = tick;
+                    return (std::sync::Arc::clone(&entry.handle), Some(handle));
+                }
+                Some(entry) => {
+                    assert!(entry.last_used < tick);
+                    if evict_slot.is_none_or(|(_, oldest_tick)| entry.last_used < oldest_tick) {
+                        evict_slot = Some((index, entry.last_used));
+                    }
+                }
+                None if empty_slot.is_none() => {
+                    empty_slot = Some(index);
+                }
+                None => {}
+            }
+        }
+        let target_slot = match empty_slot {
+            Some(index) => index,
+            None => {
+                evict_slot
+                    .expect("full segment lru has an eviction candidate")
+                    .0
+            }
+        };
+        assert!(target_slot < CAP);
+        let displaced = self.slots[target_slot]
+            .replace(CachedReaderSegment {
+                segment,
+                handle: std::sync::Arc::clone(&handle),
+                last_used: tick,
+            })
+            .map(|entry| entry.handle);
+        assert_eq!(
+            self.slots[target_slot]
+                .as_ref()
+                .expect("inserted segment slot present")
+                .segment,
+            segment
+        );
+        (handle, displaced)
+    }
+
+    fn invalidate_above(
+        &mut self,
+        max_segment: u32,
+    ) -> [Option<std::sync::Arc<std::fs::File>>; CAP] {
+        self.advance_invalidation_epoch();
+        let mut evicted = [const { None }; CAP];
+        for (slot, out) in self.slots.iter_mut().zip(evicted.iter_mut()) {
+            if matches!(slot, Some(entry) if entry.segment > max_segment) {
+                *out = slot.take().map(|entry| entry.handle);
+            }
+        }
+        assert!(
+            self.slots
+                .iter()
+                .flatten()
+                .all(|entry| entry.segment <= max_segment)
+        );
+        evicted
+    }
+
+    fn invalidate_below(
+        &mut self,
+        min_segment: u32,
+    ) -> [Option<std::sync::Arc<std::fs::File>>; CAP] {
+        self.advance_invalidation_epoch();
+        let mut evicted = [const { None }; CAP];
+        for (slot, out) in self.slots.iter_mut().zip(evicted.iter_mut()) {
+            if matches!(slot, Some(entry) if entry.segment < min_segment) {
+                *out = slot.take().map(|entry| entry.handle);
+            }
+        }
+        assert!(
+            self.slots
+                .iter()
+                .flatten()
+                .all(|entry| entry.segment >= min_segment)
+        );
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, segment: u32) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|entry| entry.segment == segment)
+    }
+
+    #[cfg(test)]
+    fn invalidation_epoch(&self) -> u64 {
+        self.invalidation_epoch
+    }
+}
+
+fn lock_segment_lru<const CAP: usize>(
+    cache: &std::sync::Mutex<SegmentHandleLru<CAP>>,
+) -> std::sync::MutexGuard<'_, SegmentHandleLru<CAP>> {
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn open_segment_in_lru<const CAP: usize>(
+    dir: &std::path::Path,
+    kind: SegmentKind,
+    segment: u32,
+    cache: &std::sync::Mutex<SegmentHandleLru<CAP>>,
+) -> Result<std::sync::Arc<std::fs::File>, ReadBlockError> {
+    let observed_epoch = match lock_segment_lru(cache).get_or_epoch(segment) {
+        SegmentLruLookup::Hit(handle) => return Ok(handle),
+        SegmentLruLookup::Miss { invalidation_epoch } => invalidation_epoch,
+    };
+    let path = dir.join(kind.dir_name()).join(kind.file_name(segment));
+    let opened = open_read_only_file(&path, kind.file_id(segment)).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ReadBlockError::Corrupt
+        } else {
+            ReadBlockError::Io(error)
+        }
+    })?;
+    let handle = std::sync::Arc::new(opened);
+    let (result, displaced) =
+        lock_segment_lru(cache).insert_if_epoch(segment, handle, observed_epoch);
+    drop(displaced);
+    Ok(result)
+}
+
+#[derive(Debug)]
+struct ReaderSegmentCache {
+    dir: std::path::PathBuf,
+    block: std::sync::Mutex<SegmentHandleLru<READER_BLOCK_SEGMENT_CACHE_MAX>>,
+    undo: std::sync::Mutex<SegmentHandleLru<READER_UNDO_SEGMENT_CACHE_MAX>>,
+    filter: std::sync::Mutex<SegmentHandleLru<READER_FILTER_SEGMENT_CACHE_MAX>>,
+}
+
+impl ReaderSegmentCache {
+    fn new(dir: std::path::PathBuf) -> ReaderSegmentCache {
+        ReaderSegmentCache {
+            dir,
+            block: std::sync::Mutex::new(SegmentHandleLru::new()),
+            undo: std::sync::Mutex::new(SegmentHandleLru::new()),
+            filter: std::sync::Mutex::new(SegmentHandleLru::new()),
+        }
+    }
+
+    fn open(
         &self,
         kind: SegmentKind,
         segment: u32,
-    ) -> Result<std::fs::File, ReadBlockError> {
-        let path = self.dir.join(kind.dir_name()).join(kind.file_name(segment));
-        open_read_only_file(&path, kind.file_id(segment)).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                ReadBlockError::Corrupt
-            } else {
-                ReadBlockError::Io(error)
-            }
-        })
+    ) -> Result<std::sync::Arc<std::fs::File>, ReadBlockError> {
+        match kind {
+            SegmentKind::Block => open_segment_in_lru(&self.dir, kind, segment, &self.block),
+            SegmentKind::Undo => open_segment_in_lru(&self.dir, kind, segment, &self.undo),
+            SegmentKind::Filter => open_segment_in_lru(&self.dir, kind, segment, &self.filter),
+        }
     }
+
+    fn invalidate_above(&self, kind: SegmentKind, max_segment: u32) {
+        match kind {
+            SegmentKind::Block => {
+                let evicted = lock_segment_lru(&self.block).invalidate_above(max_segment);
+                drop(evicted);
+            }
+            SegmentKind::Undo => {
+                let evicted = lock_segment_lru(&self.undo).invalidate_above(max_segment);
+                drop(evicted);
+            }
+            SegmentKind::Filter => {
+                let evicted = lock_segment_lru(&self.filter).invalidate_above(max_segment);
+                drop(evicted);
+            }
+        }
+    }
+
+    fn invalidate_below(&self, kind: SegmentKind, min_segment: u32) {
+        match kind {
+            SegmentKind::Block => {
+                let evicted = lock_segment_lru(&self.block).invalidate_below(min_segment);
+                drop(evicted);
+            }
+            SegmentKind::Undo => {
+                let evicted = lock_segment_lru(&self.undo).invalidate_below(min_segment);
+                drop(evicted);
+            }
+            SegmentKind::Filter => {
+                let evicted = lock_segment_lru(&self.filter).invalidate_below(min_segment);
+                drop(evicted);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn cached_len(&self, kind: SegmentKind) -> usize {
+        match kind {
+            SegmentKind::Block => lock_segment_lru(&self.block).len(),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).len(),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, kind: SegmentKind, segment: u32) -> bool {
+        match kind {
+            SegmentKind::Block => lock_segment_lru(&self.block).contains(segment),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).contains(segment),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).contains(segment),
+        }
+    }
+
+    #[cfg(test)]
+    fn invalidation_epoch(&self, kind: SegmentKind) -> u64 {
+        match kind {
+            SegmentKind::Block => lock_segment_lru(&self.block).invalidation_epoch(),
+            SegmentKind::Undo => lock_segment_lru(&self.undo).invalidation_epoch(),
+            SegmentKind::Filter => lock_segment_lru(&self.filter).invalidation_epoch(),
+        }
+    }
+
+    #[cfg(test)]
+    fn insert_if_epoch(
+        &self,
+        kind: SegmentKind,
+        segment: u32,
+        handle: std::sync::Arc<std::fs::File>,
+        observed_epoch: u64,
+    ) -> std::sync::Arc<std::fs::File> {
+        let (result, displaced) = match kind {
+            SegmentKind::Block => {
+                lock_segment_lru(&self.block).insert_if_epoch(segment, handle, observed_epoch)
+            }
+            SegmentKind::Undo => {
+                lock_segment_lru(&self.undo).insert_if_epoch(segment, handle, observed_epoch)
+            }
+            SegmentKind::Filter => {
+                lock_segment_lru(&self.filter).insert_if_epoch(segment, handle, observed_epoch)
+            }
+        };
+        drop(displaced);
+        result
+    }
+}
+
+#[derive(Debug)]
+struct PosixBlockSectorReader {
+    block_meta: std::fs::File,
+    segments: std::sync::Arc<ReaderSegmentCache>,
+    io_scratch: std::sync::Arc<IoScratchPool>,
 }
 
 impl BlockRead for PosixBlockSectorReader {
@@ -1673,23 +2214,26 @@ impl BlockRead for PosixBlockSectorReader {
             FileId::BlockMeta,
             index,
             std::slice::from_mut(sector),
-            None,
+            IoScratchSource::None,
         )
     }
 
     fn read_block_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::BlockSegment(meta.blk_segment);
-        let handle = self.open_segment(SegmentKind::Block, meta.blk_segment)?;
-        read_payload_chunks(None, meta.blk_sector, meta.blk_len, |start_sector, out| {
-            read_aligned_bytes_from_handle(&handle, file, start_sector, out)
-        })
+        let handle = self.segments.open(SegmentKind::Block, meta.blk_segment)?;
+        read_payload_chunks(
+            IoScratchSource::Pool(&self.io_scratch),
+            meta.blk_sector,
+            meta.blk_len,
+            |start_sector, out| read_aligned_bytes_from_handle(&handle, file, start_sector, out),
+        )
     }
 
     fn read_undo_payload(&self, meta: &BlockMeta) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::UndoSegment(meta.undo_segment);
-        let handle = self.open_segment(SegmentKind::Undo, meta.undo_segment)?;
+        let handle = self.segments.open(SegmentKind::Undo, meta.undo_segment)?;
         read_payload_chunks(
-            None,
+            IoScratchSource::Pool(&self.io_scratch),
             meta.undo_sector,
             meta.undo_len,
             |start_sector, out| read_aligned_bytes_from_handle(&handle, file, start_sector, out),
@@ -1703,9 +2247,15 @@ impl BlockRead for PosixBlockSectorReader {
         len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::BlockSegment(meta.blk_segment);
-        let handle = self.open_segment(SegmentKind::Block, meta.blk_segment)?;
+        let handle = self.segments.open(SegmentKind::Block, meta.blk_segment)?;
         read_block_part_with(meta, offset, len, |start_sector, sectors| {
-            read_sectors_from_handle(&handle, file, start_sector, sectors, None)
+            read_sectors_from_handle(
+                &handle,
+                file,
+                start_sector,
+                sectors,
+                IoScratchSource::Pool(&self.io_scratch),
+            )
         })
     }
 }
@@ -1713,8 +2263,28 @@ impl BlockRead for PosixBlockSectorReader {
 #[derive(Debug)]
 struct PosixIndexSectorReader {
     dir: std::path::PathBuf,
+    files: [std::sync::OnceLock<std::fs::File>; INDEX_READER_FILE_COUNT],
+    segments: std::sync::Arc<ReaderSegmentCache>,
+    io_scratch: std::sync::Arc<IoScratchPool>,
     txid_grid: std::sync::Arc<PosixGridReader>,
     electrum_grid: std::sync::Arc<PosixGridReader>,
+}
+
+impl PosixIndexSectorReader {
+    fn file_handle(&self, file: FileId) -> Result<&std::fs::File, StorageError> {
+        let slot_index = index_reader_file_slot(file);
+        assert!(slot_index < INDEX_READER_FILE_COUNT);
+        let slot = &self.files[slot_index];
+        if let Some(handle) = slot.get() {
+            return Ok(handle);
+        }
+        let path = self.dir.join(file.name());
+        let opened = open_existing_data_file(&path, file)?;
+        if let Err(duplicate) = slot.set(opened) {
+            drop(duplicate);
+        }
+        Ok(slot.get().expect("index reader handle initialized"))
+    }
 }
 
 impl IndexRead for PosixIndexSectorReader {
@@ -1724,17 +2294,14 @@ impl IndexRead for PosixIndexSectorReader {
         index: u64,
         sector: &mut Sector,
     ) -> Result<(), StorageError> {
-        assert!(matches!(
+        let handle = self.file_handle(file)?;
+        read_sectors_from_handle(
+            handle,
             file,
-            FileId::FilterMeta
-                | FileId::TxposMeta
-                | FileId::TxposDir
-                | FileId::TxposData
-                | FileId::ElectrumMeta
-        ));
-        let path = self.dir.join(file.name());
-        let handle = open_existing_data_file(&path, file)?;
-        read_sectors_from_handle(&handle, file, index, std::slice::from_mut(sector), None)
+            index,
+            std::slice::from_mut(sector),
+            IoScratchSource::None,
+        )
     }
 
     fn read_filter_payload(
@@ -1744,20 +2311,13 @@ impl IndexRead for PosixIndexSectorReader {
         byte_len: u32,
     ) -> Result<Vec<u8>, ReadBlockError> {
         let file = FileId::FilterSegment(segment);
-        let path = self
-            .dir
-            .join(SegmentKind::Filter.dir_name())
-            .join(SegmentKind::Filter.file_name(segment));
-        let handle = match open_read_only_file(&path, file) {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Err(ReadBlockError::Corrupt);
-            }
-            Err(error) => return Err(ReadBlockError::Io(error)),
-        };
-        read_payload_chunks(None, start_sector, byte_len, |start_sector, out| {
-            read_aligned_bytes_from_handle(&handle, file, start_sector, out)
-        })
+        let handle = self.segments.open(SegmentKind::Filter, segment)?;
+        read_payload_chunks(
+            IoScratchSource::Pool(&self.io_scratch),
+            start_sector,
+            byte_len,
+            |start_sector, out| read_aligned_bytes_from_handle(&handle, file, start_sector, out),
+        )
     }
 
     fn txid_grid(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn SectorReader> {
@@ -1883,7 +2443,13 @@ trait PosixFileGroup: std::fmt::Debug + Send + Sync + 'static {
         Self::check_file(file);
         assert!(!out.is_empty());
         self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, Some(scratch))
+            read_sectors_from_handle(
+                handle,
+                file,
+                start_sector,
+                out,
+                IoScratchSource::Single(scratch),
+            )
         })
     }
 
@@ -2583,7 +3149,13 @@ impl SectorReader for PosixSnapshotUtxoGridReader {
     fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         let handle = self.0.snapshot_handle_for_read()?;
-        read_sectors_from_handle(&handle, FileId::SnapshotUtxoGrid, start_sector, out, None)
+        read_sectors_from_handle(
+            &handle,
+            FileId::SnapshotUtxoGrid,
+            start_sector,
+            out,
+            IoScratchSource::None,
+        )
     }
 
     fn read_aligned_bytes(
@@ -2599,7 +3171,13 @@ impl SectorReader for PosixSnapshotUtxoGridReader {
 impl SectorReader for PosixUtxoGridReader {
     fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
         assert!(!out.is_empty());
-        read_sectors_from_handle(&self.utxo_grid, FileId::UtxoGrid, start_sector, out, None)
+        read_sectors_from_handle(
+            &self.utxo_grid,
+            FileId::UtxoGrid,
+            start_sector,
+            out,
+            IoScratchSource::None,
+        )
     }
 
     fn read_aligned_bytes(
@@ -2729,7 +3307,7 @@ impl SectorReader for PosixGridReader {
     fn read_sectors(&self, start_sector: u64, out: &mut [Sector]) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         let handle = self.handle()?;
-        read_sectors_from_handle(handle, self.file, start_sector, out, None)
+        read_sectors_from_handle(handle, self.file, start_sector, out, IoScratchSource::None)
     }
 
     fn read_aligned_bytes(
@@ -2789,7 +3367,7 @@ impl SegmentReader for PosixSegmentReader {
     ) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         self.with_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, None)
+            read_sectors_from_handle(handle, file, start_sector, out, IoScratchSource::None)
         })
     }
 
@@ -2965,6 +3543,9 @@ pub(crate) struct PosixStorage {
     index_io_scratch: [std::sync::Arc<IoScratch>; crate::index::IndexName::COUNT],
     block_sector_reader: BlockSectorReader,
     index_sector_reader: IndexSectorReader,
+    reader_segment_cache: std::sync::Arc<ReaderSegmentCache>,
+    #[cfg(test)]
+    reader_io_scratch: std::sync::Arc<IoScratchPool>,
     cached_read_segments: std::sync::Arc<std::sync::Mutex<[Option<CachedSegment>; 3]>>,
     io_scratch: IoScratch,
 }
@@ -3039,12 +3620,18 @@ impl PosixStorage {
 
         let block_meta_reader =
             open_read_only_file(&dir.join(FileId::BlockMeta.name()), FileId::BlockMeta)?;
+        let reader_segment_cache = std::sync::Arc::new(ReaderSegmentCache::new(dir.to_path_buf()));
+        let reader_io_scratch = std::sync::Arc::new(IoScratchPool::new());
         let block_sector_reader = std::sync::Arc::new(PosixBlockSectorReader {
-            dir: dir.to_path_buf(),
             block_meta: block_meta_reader,
+            segments: std::sync::Arc::clone(&reader_segment_cache),
+            io_scratch: std::sync::Arc::clone(&reader_io_scratch),
         });
         let index_sector_reader = std::sync::Arc::new(PosixIndexSectorReader {
             dir: dir.to_path_buf(),
+            files: std::array::from_fn(|_| std::sync::OnceLock::new()),
+            segments: std::sync::Arc::clone(&reader_segment_cache),
+            io_scratch: std::sync::Arc::clone(&reader_io_scratch),
             txid_grid: std::sync::Arc::new(PosixGridReader::new(
                 dir.to_path_buf(),
                 FileId::TxidGrid,
@@ -3078,6 +3665,9 @@ impl PosixStorage {
             index_io_scratch: std::array::from_fn(|_| std::sync::Arc::new(IoScratch::default())),
             block_sector_reader,
             index_sector_reader,
+            reader_segment_cache,
+            #[cfg(test)]
+            reader_io_scratch,
             cached_read_segments,
             io_scratch: IoScratch::default(),
         })
@@ -3228,6 +3818,48 @@ impl PosixStorage {
                 .sync_all()
                 .map_err(|error| StorageError::from_io(file, Operation::Sync, &error)),
         }
+    }
+
+    fn remove_matching_segment_files(
+        &self,
+        kind: SegmentKind,
+        segment_dir: &std::path::Path,
+        allow_missing_dir: bool,
+        should_remove: impl Fn(u32) -> bool,
+    ) -> Result<bool, StorageError> {
+        let entries = match std::fs::read_dir(segment_dir) {
+            Ok(entries) => entries,
+            Err(error) if allow_missing_dir && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => {
+                return Err(StorageError::from_io(
+                    FileId::Directory,
+                    Operation::Read,
+                    &error,
+                ));
+            }
+        };
+        let mut removed_any = false;
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                StorageError::from_io(FileId::Directory, Operation::Read, &error)
+            })?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = parse_segment_file_name(kind, name) else {
+                continue;
+            };
+            if should_remove(segment) {
+                std::fs::remove_file(entry.path()).map_err(|error| {
+                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
+                })?;
+                removed_any = true;
+            }
+        }
+        Ok(removed_any)
     }
 
     fn write_handle(&mut self, file: FileId) -> Result<(&std::fs::File, &IoScratch), StorageError> {
@@ -3470,32 +4102,52 @@ fn read_aligned_exact(
     Ok(())
 }
 
+fn with_io_scratch_source<R>(
+    scratch: IoScratchSource<'_>,
+    sector_count: usize,
+    f: impl FnOnce(&mut AlignedSectorBuf) -> R,
+) -> R {
+    assert!(sector_count >= 1);
+    match scratch {
+        IoScratchSource::Pool(pool) => {
+            let mut guard = pool.checkout(sector_count);
+            f(guard.buf_mut())
+        }
+        IoScratchSource::Single(scratch) => {
+            let guard = match scratch.buffer.try_lock() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut guard) = guard {
+                let buf = guard.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    record_scratch_alloc();
+                    AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX)
+                });
+                assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
+                return f(buf);
+            }
+            #[cfg(test)]
+            record_scratch_alloc();
+            let mut fallback = AlignedSectorBuf::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
+            f(&mut fallback)
+        }
+        IoScratchSource::None => {
+            #[cfg(test)]
+            record_scratch_alloc();
+            let mut fallback = AlignedSectorBuf::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
+            f(&mut fallback)
+        }
+    }
+}
+
 fn with_io_scratch<R>(
     scratch: Option<&IoScratch>,
     sector_count: usize,
     f: impl FnOnce(&mut AlignedSectorBuf) -> R,
 ) -> R {
-    assert!(sector_count >= 1);
-    if let Some(scratch) = scratch {
-        let guard = match scratch.buffer.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        };
-        if let Some(mut guard) = guard {
-            let buf = guard.get_or_insert_with(|| {
-                #[cfg(test)]
-                record_scratch_alloc();
-                AlignedSectorBuf::new(IO_CHUNK_SECTORS_MAX)
-            });
-            assert_eq!(buf.sector_count, IO_CHUNK_SECTORS_MAX);
-            return f(buf);
-        }
-    }
-    #[cfg(test)]
-    record_scratch_alloc();
-    let mut fallback = AlignedSectorBuf::new(sector_count.min(IO_CHUNK_SECTORS_MAX));
-    f(&mut fallback)
+    with_io_scratch_source(IoScratchSource::from_option(scratch), sector_count, f)
 }
 
 fn read_aligned_bytes_from_handle(
@@ -3601,7 +4253,7 @@ fn read_sectors_from_handle(
     file: FileId,
     start_sector: u64,
     out: &mut [Sector],
-    scratch: Option<&IoScratch>,
+    scratch: IoScratchSource<'_>,
 ) -> Result<(), StorageError> {
     assert!(!out.is_empty());
     let range = SectorByteRange::new(start_sector, out.len(), file, Operation::Read)?;
@@ -3613,7 +4265,7 @@ fn read_sectors_from_handle(
             single.as_bytes_mut(),
             |remaining, offset| handle.read_at(remaining, offset),
         ),
-        many => with_io_scratch(scratch, many.len(), |chunk_buf| {
+        many => with_io_scratch_source(scratch, many.len(), |chunk_buf| {
             for (chunk_index, out_chunk) in many.chunks_mut(IO_CHUNK_SECTORS_MAX).enumerate() {
                 let sector_offset = chunk_index * IO_CHUNK_SECTORS_MAX;
                 let base_offset = range.byte_offset_at(sector_offset);
@@ -3657,7 +4309,13 @@ impl Storage for PosixStorage {
     ) -> Result<(), StorageError> {
         assert!(!out.is_empty());
         self.with_read_handle(file, |handle| {
-            read_sectors_from_handle(handle, file, start_sector, out, self.io_scratch())
+            read_sectors_from_handle(
+                handle,
+                file,
+                start_sector,
+                out,
+                IoScratchSource::from_option(self.io_scratch()),
+            )
         })
     }
 
@@ -3834,6 +4492,8 @@ impl Storage for PosixStorage {
         max_segment: u32,
     ) -> Result<(), StorageError> {
         self.invalidate_cached_read_segments_above(kind, max_segment);
+        self.reader_segment_cache
+            .invalidate_above(kind, max_segment);
         if kind == SegmentKind::Filter {
             self.index_files
                 .invalidate_filter_segments_above(max_segment);
@@ -3842,40 +4502,15 @@ impl Storage for PosixStorage {
                 .invalidate_segments_above(kind, max_segment);
         }
         let segment_dir = self.dir.join(kind.dir_name());
-        let entries = match std::fs::read_dir(&segment_dir) {
-            Ok(entries) => entries,
-            Err(error)
-                if kind == SegmentKind::Filter && error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Ok(());
-            }
-            Err(error) => {
-                return Err(StorageError::from_io(
-                    FileId::Directory,
-                    Operation::Read,
-                    &error,
-                ));
-            }
-        };
-        let mut removed_any = false;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::Read, &error)
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(segment) = parse_segment_file_name(kind, name) else {
-                continue;
-            };
-            if segment > max_segment {
-                std::fs::remove_file(entry.path()).map_err(|error| {
-                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
-                })?;
-                removed_any = true;
-            }
-        }
+        let remove_result = self.remove_matching_segment_files(
+            kind,
+            &segment_dir,
+            kind == SegmentKind::Filter,
+            |segment| segment > max_segment,
+        );
+        self.reader_segment_cache
+            .invalidate_above(kind, max_segment);
+        let removed_any = remove_result?;
         if removed_any {
             sync_dir(&segment_dir)?;
         }
@@ -3892,30 +4527,18 @@ impl Storage for PosixStorage {
             return Ok(());
         }
         self.invalidate_cached_read_segments_below(kind, min_segment);
+        self.reader_segment_cache
+            .invalidate_below(kind, min_segment);
         self.block_files
             .invalidate_segments_below(kind, min_segment);
         let segment_dir = self.dir.join(kind.dir_name());
-        let entries = std::fs::read_dir(&segment_dir)
-            .map_err(|error| StorageError::from_io(FileId::Directory, Operation::Read, &error))?;
-        let mut removed_any = false;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                StorageError::from_io(FileId::Directory, Operation::Read, &error)
-            })?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let Some(segment) = parse_segment_file_name(kind, name) else {
-                continue;
-            };
-            if segment < min_segment {
-                std::fs::remove_file(entry.path()).map_err(|error| {
-                    StorageError::from_io(kind.file_id(segment), Operation::Remove, &error)
-                })?;
-                removed_any = true;
-            }
-        }
+        let remove_result =
+            self.remove_matching_segment_files(kind, &segment_dir, false, |segment| {
+                segment < min_segment
+            });
+        self.reader_segment_cache
+            .invalidate_below(kind, min_segment);
+        let removed_any = remove_result?;
         if removed_any {
             sync_dir(&segment_dir)?;
         }
@@ -14785,14 +15408,14 @@ fn segment_follows(
 }
 
 fn read_payload_chunks(
-    scratch: Option<&IoScratch>,
+    scratch: IoScratchSource<'_>,
     start_sector: u32,
     byte_len: u32,
     mut read: impl FnMut(u64, AlignedReadBuffer<'_>) -> Result<(), StorageError>,
 ) -> Result<Vec<u8>, ReadBlockError> {
     assert!(byte_len >= 1);
     let total_sectors = sectors_for_bytes(byte_len) as usize;
-    with_io_scratch(scratch, total_sectors, |chunk_buf| {
+    with_io_scratch_source(scratch, total_sectors, |chunk_buf| {
         let mut payload = Vec::with_capacity(byte_len as usize);
         for sector_offset in (0..total_sectors).step_by(IO_CHUNK_SECTORS_MAX) {
             let chunk_sectors = (total_sectors - sector_offset).min(IO_CHUNK_SECTORS_MAX);
@@ -14824,7 +15447,7 @@ fn read_payload_sectors(
     byte_len: u32,
 ) -> Result<Vec<u8>, ReadBlockError> {
     read_payload_chunks(
-        storage.io_scratch(),
+        IoScratchSource::from_option(storage.io_scratch()),
         start_sector,
         byte_len,
         |chunk_start, buf| storage.read_aligned_bytes(file, chunk_start, buf),
@@ -14838,9 +15461,12 @@ fn read_payload_verified_with_reader(
     byte_len: u32,
     expected_digest: [u8; DIGEST_SIZE],
 ) -> Result<Vec<u8>, ReadBlockError> {
-    let payload = read_payload_chunks(None, start_sector, byte_len, |chunk_start, buf| {
-        reader.read_aligned_bytes(file, chunk_start, buf)
-    })?;
+    let payload = read_payload_chunks(
+        IoScratchSource::None,
+        start_sector,
+        byte_len,
+        |chunk_start, buf| reader.read_aligned_bytes(file, chunk_start, buf),
+    )?;
     verify_payload(payload, expected_digest)
 }
 
@@ -33331,5 +33957,952 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_scratch_pool_reuses_buffers_and_falls_back_when_saturated() {
+        let pool = super::IoScratchPool::new();
+        super::reset_posix_io_counters();
+
+        let mut guards = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+        let mut addrs = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+        for _ in 0..super::READER_IO_SCRATCH_POOL_MAX {
+            let mut guard = pool.checkout(2);
+            let slice = guard.buf_mut().as_slice_mut(2);
+            assert_eq!(slice.as_ptr().addr() % super::SECTOR_SIZE, 0);
+            addrs.push(slice.as_ptr().addr());
+            guards.push(guard);
+        }
+        assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
+        assert_eq!(
+            super::posix_io_counters().scratch_allocs,
+            super::READER_IO_SCRATCH_POOL_MAX
+        );
+        let unique_addrs: std::collections::BTreeSet<usize> = addrs.iter().copied().collect();
+        assert_eq!(unique_addrs.len(), super::READER_IO_SCRATCH_POOL_MAX);
+
+        {
+            let mut fallback = pool.checkout(3);
+            assert_eq!(fallback.buf_mut().sector_count, 3);
+            let slice = fallback.buf_mut().as_slice_mut(3);
+            assert_eq!(slice.as_ptr().addr() % super::SECTOR_SIZE, 0);
+            assert!(!unique_addrs.contains(&slice.as_ptr().addr()));
+            assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
+            assert_eq!(
+                super::posix_io_counters().scratch_allocs,
+                super::READER_IO_SCRATCH_POOL_MAX + 1
+            );
+            let mut capped_fallback = pool.checkout(super::IO_CHUNK_SECTORS_MAX + 5);
+            assert_eq!(
+                capped_fallback.buf_mut().sector_count,
+                super::IO_CHUNK_SECTORS_MAX
+            );
+        }
+        assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
+
+        drop(guards);
+        super::reset_posix_io_counters();
+
+        let mut reused = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+        for _ in 0..super::READER_IO_SCRATCH_POOL_MAX {
+            let mut guard = pool.checkout(2);
+            let addr = guard.buf_mut().as_slice_mut(2).as_ptr().addr();
+            assert!(unique_addrs.contains(&addr));
+            reused.push(guard);
+        }
+        assert_eq!(super::posix_io_counters().scratch_allocs, 0);
+        drop(reused);
+    }
+
+    #[test]
+    fn posix_reader_caches_and_scratch_pool_eliminate_steady_state_opens_and_allocs() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-steady-state-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+
+        let block_reader = super::Storage::block_sector_reader(&posix);
+        let index_reader = super::Storage::index_sector_reader(&posix);
+
+        let index_files = [
+            super::FileId::FilterMeta,
+            super::FileId::TxposMeta,
+            super::FileId::TxposDir,
+            super::FileId::TxposData,
+            super::FileId::ElectrumMeta,
+        ];
+        let mut scratch_sector = super::Sector::ZERO;
+        for file in index_files {
+            let missing = index_reader
+                .read_sector(file, 0, &mut scratch_sector)
+                .unwrap_err();
+            assert_eq!(missing.kind(), std::io::ErrorKind::UnexpectedEof);
+        }
+
+        for (slot, file) in index_files.into_iter().enumerate() {
+            let sector = super::Sector([(slot as u8).wrapping_add(0x21); super::SECTOR_SIZE]);
+            super::Storage::write_sectors(&mut posix, file, 0, &[sector]).unwrap();
+            super::Storage::sync(&mut posix, file).unwrap();
+        }
+
+        let block_payload: Vec<u8> = (0..(super::SECTOR_SIZE * 2 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let undo_payload: Vec<u8> = (0..(super::SECTOR_SIZE + 77))
+            .map(|i| ((i * 3) % 239) as u8)
+            .collect();
+        let filter_payload: Vec<u8> = (0..(super::SECTOR_SIZE + 55))
+            .map(|i| ((i * 7) % 227) as u8)
+            .collect();
+
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::BlockSegment(0),
+            0,
+            &block_payload,
+        )
+        .unwrap();
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::UndoSegment(0),
+            0,
+            &undo_payload,
+        )
+        .unwrap();
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::FilterSegment(0),
+            0,
+            &filter_payload,
+        )
+        .unwrap();
+        let meta_sector = super::Sector([0x77; super::SECTOR_SIZE]);
+        super::Storage::write_sectors(&mut posix, super::FileId::BlockMeta, 0, &[meta_sector])
+            .unwrap();
+        super::Storage::sync_files(
+            &mut posix,
+            &[
+                super::FileId::BlockMeta,
+                super::FileId::BlockSegment(0),
+                super::FileId::UndoSegment(0),
+                super::FileId::FilterSegment(0),
+            ],
+        )
+        .unwrap();
+
+        let block_meta = super::BlockMeta {
+            blk_segment: 0,
+            blk_sector: 0,
+            blk_len: block_payload.len() as u32,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: undo_payload.len() as u32,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+
+        assert_eq!(
+            block_reader.read_block_payload(&block_meta).unwrap(),
+            block_payload
+        );
+        assert_eq!(
+            block_reader.read_undo_payload(&block_meta).unwrap(),
+            undo_payload
+        );
+        let part_offset = 100u32;
+        let part_len = (super::SECTOR_SIZE + 500) as u32;
+        assert_eq!(
+            block_reader
+                .read_block_part(&block_meta, part_offset, part_len)
+                .unwrap(),
+            block_payload[part_offset as usize..(part_offset + part_len) as usize]
+        );
+        assert_eq!(
+            index_reader
+                .read_filter_payload(0, 0, filter_payload.len() as u32)
+                .unwrap(),
+            filter_payload
+        );
+        for (slot, file) in index_files.into_iter().enumerate() {
+            let mut sector = super::Sector::ZERO;
+            index_reader.read_sector(file, 0, &mut sector).unwrap();
+            assert_eq!(
+                sector,
+                super::Sector([(slot as u8).wrapping_add(0x21); super::SECTOR_SIZE])
+            );
+        }
+
+        super::reset_posix_io_counters();
+        for _ in 0..4 {
+            let mut meta_out = super::Sector::ZERO;
+            block_reader.read_meta_sector(0, &mut meta_out).unwrap();
+            assert_eq!(meta_out, meta_sector);
+            assert_eq!(
+                block_reader.read_block_payload(&block_meta).unwrap(),
+                block_payload
+            );
+            assert_eq!(
+                block_reader.read_undo_payload(&block_meta).unwrap(),
+                undo_payload
+            );
+            assert_eq!(
+                block_reader
+                    .read_block_part(&block_meta, part_offset, part_len)
+                    .unwrap(),
+                block_payload[part_offset as usize..(part_offset + part_len) as usize]
+            );
+            assert_eq!(
+                index_reader
+                    .read_filter_payload(0, 0, filter_payload.len() as u32)
+                    .unwrap(),
+                filter_payload
+            );
+            for (slot, file) in index_files.into_iter().enumerate() {
+                let mut sector = super::Sector::ZERO;
+                index_reader.read_sector(file, 0, &mut sector).unwrap();
+                assert_eq!(
+                    sector,
+                    super::Sector([(slot as u8).wrapping_add(0x21); super::SECTOR_SIZE])
+                );
+            }
+        }
+        let steady = super::posix_io_counters();
+        assert_eq!(steady.open_calls, 0);
+        assert_eq!(steady.scratch_allocs, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_reader_segment_cache_evicts_lru_and_bounds_open_handles() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-lru-eviction-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let block_reader = super::Storage::block_sector_reader(&posix);
+        let index_reader = super::Storage::index_sector_reader(&posix);
+
+        let cases = [
+            (
+                super::SegmentKind::Block,
+                super::READER_BLOCK_SEGMENT_CACHE_MAX,
+            ),
+            (
+                super::SegmentKind::Undo,
+                super::READER_UNDO_SEGMENT_CACHE_MAX,
+            ),
+            (
+                super::SegmentKind::Filter,
+                super::READER_FILTER_SEGMENT_CACHE_MAX,
+            ),
+        ];
+
+        for (kind, cap) in cases {
+            let total = (cap + 2) as u32;
+            for seg in 0..total {
+                let payload = vec![(seg as u8).wrapping_add(0x41); 64];
+                super::Storage::write_padded_bytes(&mut posix, kind.file_id(seg), 0, &payload)
+                    .unwrap();
+                super::Storage::sync(&mut posix, kind.file_id(seg)).unwrap();
+            }
+
+            let read_seg = |seg: u32| -> Vec<u8> {
+                match kind {
+                    super::SegmentKind::Block => {
+                        let meta = super::BlockMeta {
+                            blk_segment: seg,
+                            blk_sector: 0,
+                            blk_len: 64,
+                            undo_segment: 0,
+                            undo_sector: 0,
+                            undo_len: 1,
+                            first_tx_num: 0,
+                            tx_count: 1,
+                            out_count: 1,
+                            first_out_num: 0,
+                            blk_digest: [0; super::DIGEST_SIZE],
+                            undo_digest: [0; super::DIGEST_SIZE],
+                        };
+                        block_reader.read_block_payload(&meta).unwrap()
+                    }
+                    super::SegmentKind::Undo => {
+                        let meta = super::BlockMeta {
+                            blk_segment: 0,
+                            blk_sector: 0,
+                            blk_len: 1,
+                            undo_segment: seg,
+                            undo_sector: 0,
+                            undo_len: 64,
+                            first_tx_num: 0,
+                            tx_count: 1,
+                            out_count: 1,
+                            first_out_num: 0,
+                            blk_digest: [0; super::DIGEST_SIZE],
+                            undo_digest: [0; super::DIGEST_SIZE],
+                        };
+                        block_reader.read_undo_payload(&meta).unwrap()
+                    }
+                    super::SegmentKind::Filter => {
+                        index_reader.read_filter_payload(seg, 0, 64).unwrap()
+                    }
+                }
+            };
+
+            for seg in 0..(cap as u32) {
+                assert_eq!(read_seg(seg), vec![(seg as u8).wrapping_add(0x41); 64]);
+            }
+            assert_eq!(posix.reader_segment_cache.cached_len(kind), cap);
+            for seg in 0..(cap as u32) {
+                assert!(posix.reader_segment_cache.contains(kind, seg));
+            }
+
+            assert_eq!(read_seg(0), vec![0x41; 64]);
+
+            let extra = cap as u32;
+            assert_eq!(read_seg(extra), vec![(extra as u8).wrapping_add(0x41); 64]);
+            assert_eq!(posix.reader_segment_cache.cached_len(kind), cap);
+            assert!(posix.reader_segment_cache.contains(kind, 0));
+            assert!(!posix.reader_segment_cache.contains(kind, 1));
+            assert!(posix.reader_segment_cache.contains(kind, extra));
+
+            super::reset_posix_io_counters();
+            assert_eq!(read_seg(0), vec![0x41; 64]);
+            assert_eq!(super::posix_io_counters().open_calls, 0);
+
+            super::reset_posix_io_counters();
+            assert_eq!(read_seg(1), vec![0x42; 64]);
+            assert_eq!(super::posix_io_counters().open_calls, 1);
+            assert_eq!(posix.reader_segment_cache.cached_len(kind), cap);
+            assert!(posix.reader_segment_cache.contains(kind, 1));
+            assert!(!posix.reader_segment_cache.contains(kind, 2));
+        }
+
+        let mut lru: super::SegmentHandleLru<2> = super::SegmentHandleLru::new();
+        let path0 = posix.segment_path(super::SegmentKind::Block, 0);
+        let path1 = posix.segment_path(super::SegmentKind::Block, 1);
+        let path2 = posix.segment_path(super::SegmentKind::Block, 2);
+        let h0a = std::sync::Arc::new(
+            super::open_read_only_file(&path0, super::FileId::BlockSegment(0)).unwrap(),
+        );
+        let h0b = std::sync::Arc::new(
+            super::open_read_only_file(&path0, super::FileId::BlockSegment(0)).unwrap(),
+        );
+        let h1 = std::sync::Arc::new(
+            super::open_read_only_file(&path1, super::FileId::BlockSegment(1)).unwrap(),
+        );
+        let h2 = std::sync::Arc::new(
+            super::open_read_only_file(&path2, super::FileId::BlockSegment(2)).unwrap(),
+        );
+        let epoch = lru.invalidation_epoch();
+        let (inserted, displaced) = lru.insert_if_epoch(0, std::sync::Arc::clone(&h0a), epoch);
+        assert!(std::sync::Arc::ptr_eq(&inserted, &h0a));
+        assert!(displaced.is_none());
+        let (_, displaced) = lru.insert_if_epoch(1, h1, epoch);
+        assert!(displaced.is_none());
+        let (deduped, displaced) = lru.insert_if_epoch(0, std::sync::Arc::clone(&h0b), epoch);
+        assert!(std::sync::Arc::ptr_eq(&deduped, &h0a));
+        assert!(std::sync::Arc::ptr_eq(displaced.as_ref().unwrap(), &h0b));
+        let (_, displaced) = lru.insert_if_epoch(2, h2, epoch);
+        assert!(displaced.is_some());
+        assert_eq!(lru.len(), 2);
+        assert!(lru.contains(0));
+        assert!(!lru.contains(1));
+        assert!(lru.contains(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_reader_segment_cache_invalidates_on_remove_above_and_below() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-invalidation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let block_reader = super::Storage::block_sector_reader(&posix);
+        let index_reader = super::Storage::index_sector_reader(&posix);
+
+        for seg in 0..4u32 {
+            let blk_data = vec![0x10 + seg as u8; 128];
+            let undo_data = vec![0x20 + seg as u8; 128];
+            super::Storage::write_padded_bytes(
+                &mut posix,
+                super::FileId::BlockSegment(seg),
+                0,
+                &blk_data,
+            )
+            .unwrap();
+            super::Storage::write_padded_bytes(
+                &mut posix,
+                super::FileId::UndoSegment(seg),
+                0,
+                &undo_data,
+            )
+            .unwrap();
+            super::Storage::sync(&mut posix, super::FileId::BlockSegment(seg)).unwrap();
+            super::Storage::sync(&mut posix, super::FileId::UndoSegment(seg)).unwrap();
+        }
+        for seg in 0..3u32 {
+            let fltr_data = vec![0x30 + seg as u8; 128];
+            super::Storage::write_padded_bytes(
+                &mut posix,
+                super::FileId::FilterSegment(seg),
+                0,
+                &fltr_data,
+            )
+            .unwrap();
+            super::Storage::sync(&mut posix, super::FileId::FilterSegment(seg)).unwrap();
+        }
+
+        let make_meta = |blk_segment: u32, undo_segment: u32| super::BlockMeta {
+            blk_segment,
+            blk_sector: 0,
+            blk_len: 128,
+            undo_segment,
+            undo_sector: 0,
+            undo_len: 128,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+
+        for seg in 0..4u32 {
+            let meta = make_meta(seg, seg);
+            assert_eq!(
+                block_reader.read_block_payload(&meta).unwrap(),
+                vec![0x10 + seg as u8; 128]
+            );
+            assert_eq!(
+                block_reader.read_undo_payload(&meta).unwrap(),
+                vec![0x20 + seg as u8; 128]
+            );
+            assert!(
+                posix
+                    .reader_segment_cache
+                    .contains(super::SegmentKind::Block, seg)
+            );
+            assert!(
+                posix
+                    .reader_segment_cache
+                    .contains(super::SegmentKind::Undo, seg)
+            );
+        }
+        for seg in 0..3u32 {
+            assert_eq!(
+                index_reader.read_filter_payload(seg, 0, 128).unwrap(),
+                vec![0x30 + seg as u8; 128]
+            );
+            assert!(
+                posix
+                    .reader_segment_cache
+                    .contains(super::SegmentKind::Filter, seg)
+            );
+        }
+
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Block, 2).unwrap();
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Undo, 2).unwrap();
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Filter, 1).unwrap();
+
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 3)
+        );
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Undo, 3)
+        );
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Filter, 2)
+        );
+
+        let removed_high = make_meta(3, 3);
+        assert_eq!(
+            block_reader.read_block_payload(&removed_high),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            block_reader.read_undo_payload(&removed_high),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            block_reader.read_block_part(&removed_high, 0, 32),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            index_reader.read_filter_payload(2, 0, 128),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
+        super::reset_posix_io_counters();
+        assert_eq!(
+            block_reader.read_block_payload(&make_meta(2, 2)).unwrap(),
+            vec![0x12; 128]
+        );
+        assert_eq!(
+            block_reader.read_undo_payload(&make_meta(2, 2)).unwrap(),
+            vec![0x22; 128]
+        );
+        assert_eq!(
+            index_reader.read_filter_payload(1, 0, 128).unwrap(),
+            vec![0x31; 128]
+        );
+        assert_eq!(super::posix_io_counters().open_calls, 0);
+
+        super::Storage::remove_segments_below(&mut posix, super::SegmentKind::Block, 1).unwrap();
+        super::Storage::remove_segments_below(&mut posix, super::SegmentKind::Undo, 1).unwrap();
+
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 0)
+        );
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Undo, 0)
+        );
+        let removed_low = make_meta(0, 0);
+        assert_eq!(
+            block_reader.read_block_payload(&removed_low),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            block_reader.read_undo_payload(&removed_low),
+            Err(super::ReadBlockError::Corrupt)
+        );
+        assert_eq!(
+            block_reader.read_block_part(&removed_low, 0, 32),
+            Err(super::ReadBlockError::Corrupt)
+        );
+
+        super::reset_posix_io_counters();
+        assert_eq!(
+            block_reader.read_block_payload(&make_meta(1, 1)).unwrap(),
+            vec![0x11; 128]
+        );
+        assert_eq!(
+            block_reader.read_undo_payload(&make_meta(1, 1)).unwrap(),
+            vec![0x21; 128]
+        );
+        assert_eq!(super::posix_io_counters().open_calls, 0);
+
+        posix
+            .reader_segment_cache
+            .invalidate_below(super::SegmentKind::Filter, 1);
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Filter, 0)
+        );
+        assert!(
+            posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Filter, 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_reader_concurrent_overlapping_reads_reuse_handles_and_scratch_pool() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-concurrent-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+
+        let block_segments = 4u32;
+        let filter_segments = super::READER_FILTER_SEGMENT_CACHE_MAX as u32;
+        let payload_len = super::SECTOR_SIZE * 2 + 257;
+
+        let mut expected_blocks = Vec::new();
+        for seg in 0..block_segments {
+            let data: Vec<u8> = (0..payload_len)
+                .map(|i| ((i + (seg as usize) * 17) % 251) as u8)
+                .collect();
+            super::Storage::write_padded_bytes(
+                &mut posix,
+                super::FileId::BlockSegment(seg),
+                0,
+                &data,
+            )
+            .unwrap();
+            super::Storage::sync(&mut posix, super::FileId::BlockSegment(seg)).unwrap();
+            expected_blocks.push(data);
+        }
+
+        let mut expected_filters = Vec::new();
+        for seg in 0..filter_segments {
+            let data: Vec<u8> = (0..payload_len)
+                .map(|i| ((i * 5 + (seg as usize) * 29) % 239) as u8)
+                .collect();
+            super::Storage::write_padded_bytes(
+                &mut posix,
+                super::FileId::FilterSegment(seg),
+                0,
+                &data,
+            )
+            .unwrap();
+            super::Storage::sync(&mut posix, super::FileId::FilterSegment(seg)).unwrap();
+            expected_filters.push(data);
+        }
+
+        let block_reader = super::Storage::block_sector_reader(&posix);
+        let index_reader = super::Storage::index_sector_reader(&posix);
+        let threads = super::READER_IO_SCRATCH_POOL_MAX;
+        let iterations = 16usize;
+
+        for seg in 0..block_segments {
+            let meta = super::BlockMeta {
+                blk_segment: seg,
+                blk_sector: 0,
+                blk_len: payload_len as u32,
+                undo_segment: 0,
+                undo_sector: 0,
+                undo_len: 1,
+                first_tx_num: 0,
+                tx_count: 1,
+                out_count: 1,
+                first_out_num: 0,
+                blk_digest: [0; super::DIGEST_SIZE],
+                undo_digest: [0; super::DIGEST_SIZE],
+            };
+            assert_eq!(
+                block_reader.read_block_payload(&meta).unwrap(),
+                expected_blocks[seg as usize]
+            );
+        }
+        for seg in 0..filter_segments {
+            assert_eq!(
+                index_reader
+                    .read_filter_payload(seg, 0, payload_len as u32)
+                    .unwrap(),
+                expected_filters[seg as usize]
+            );
+        }
+        {
+            let mut warm_guards = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+            for _ in 0..super::READER_IO_SCRATCH_POOL_MAX {
+                warm_guards.push(posix.reader_io_scratch.checkout(1));
+            }
+        }
+        assert_eq!(
+            posix.reader_io_scratch.allocated_count(),
+            super::READER_IO_SCRATCH_POOL_MAX
+        );
+
+        let uncached_barrier = std::sync::Barrier::new(threads);
+        let uncached_totals = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let dir = &dir;
+                let expected_blocks = &expected_blocks;
+                let expected_filters = &expected_filters;
+                let uncached_barrier = &uncached_barrier;
+                handles.push(scope.spawn(move || {
+                    super::reset_posix_io_counters();
+                    uncached_barrier.wait();
+                    for iter in 0..iterations {
+                        let blk_seg = ((tid + iter) as u32) % block_segments;
+                        let fltr_seg = ((tid + iter) as u32) % filter_segments;
+                        let blk_path = dir
+                            .join(super::SegmentKind::Block.dir_name())
+                            .join(super::SegmentKind::Block.file_name(blk_seg));
+                        let blk_file = super::FileId::BlockSegment(blk_seg);
+                        let blk_handle = super::open_read_only_file(&blk_path, blk_file).unwrap();
+                        let got_block = super::read_payload_chunks(
+                            super::IoScratchSource::None,
+                            0,
+                            payload_len as u32,
+                            |start_sector, out| {
+                                super::read_aligned_bytes_from_handle(
+                                    &blk_handle,
+                                    blk_file,
+                                    start_sector,
+                                    out,
+                                )
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(got_block, expected_blocks[blk_seg as usize]);
+
+                        let part_off = 128u32;
+                        let part_len = (super::SECTOR_SIZE + 256) as u32;
+                        let part_handle = super::open_read_only_file(&blk_path, blk_file).unwrap();
+                        let meta = super::BlockMeta {
+                            blk_segment: blk_seg,
+                            blk_sector: 0,
+                            blk_len: payload_len as u32,
+                            undo_segment: 0,
+                            undo_sector: 0,
+                            undo_len: 1,
+                            first_tx_num: 0,
+                            tx_count: 1,
+                            out_count: 1,
+                            first_out_num: 0,
+                            blk_digest: [0; super::DIGEST_SIZE],
+                            undo_digest: [0; super::DIGEST_SIZE],
+                        };
+                        let got_part = super::read_block_part_with(
+                            &meta,
+                            part_off,
+                            part_len,
+                            |start_sector, sectors| {
+                                super::read_sectors_from_handle(
+                                    &part_handle,
+                                    blk_file,
+                                    start_sector,
+                                    sectors,
+                                    super::IoScratchSource::None,
+                                )
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            got_part,
+                            expected_blocks[blk_seg as usize]
+                                [part_off as usize..(part_off + part_len) as usize]
+                        );
+
+                        let fltr_path = dir
+                            .join(super::SegmentKind::Filter.dir_name())
+                            .join(super::SegmentKind::Filter.file_name(fltr_seg));
+                        let fltr_file = super::FileId::FilterSegment(fltr_seg);
+                        let fltr_handle =
+                            super::open_read_only_file(&fltr_path, fltr_file).unwrap();
+                        let got_filter = super::read_payload_chunks(
+                            super::IoScratchSource::None,
+                            0,
+                            payload_len as u32,
+                            |start_sector, out| {
+                                super::read_aligned_bytes_from_handle(
+                                    &fltr_handle,
+                                    fltr_file,
+                                    start_sector,
+                                    out,
+                                )
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(got_filter, expected_filters[fltr_seg as usize]);
+                    }
+                    super::posix_io_counters()
+                }));
+            }
+            let mut open_calls = 0usize;
+            let mut scratch_allocs = 0usize;
+            for handle in handles {
+                let counters = handle.join().unwrap();
+                open_calls += counters.open_calls;
+                scratch_allocs += counters.scratch_allocs;
+            }
+            (open_calls, scratch_allocs)
+        });
+        let expected_ops = threads * iterations * 3;
+        assert_eq!(uncached_totals.0, expected_ops);
+        assert_eq!(uncached_totals.1, expected_ops);
+
+        let steady_barrier = std::sync::Barrier::new(threads);
+        let cached_totals = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for tid in 0..threads {
+                let block_reader = std::sync::Arc::clone(&block_reader);
+                let index_reader = std::sync::Arc::clone(&index_reader);
+                let expected_blocks = &expected_blocks;
+                let expected_filters = &expected_filters;
+                let steady_barrier = &steady_barrier;
+                handles.push(scope.spawn(move || {
+                    super::reset_posix_io_counters();
+                    steady_barrier.wait();
+
+                    for iter in 0..iterations {
+                        let blk_seg = ((tid + iter) as u32) % block_segments;
+                        let fltr_seg = ((tid + iter) as u32) % filter_segments;
+                        let meta = super::BlockMeta {
+                            blk_segment: blk_seg,
+                            blk_sector: 0,
+                            blk_len: payload_len as u32,
+                            undo_segment: 0,
+                            undo_sector: 0,
+                            undo_len: 1,
+                            first_tx_num: 0,
+                            tx_count: 1,
+                            out_count: 1,
+                            first_out_num: 0,
+                            blk_digest: [0; super::DIGEST_SIZE],
+                            undo_digest: [0; super::DIGEST_SIZE],
+                        };
+                        let got_block = block_reader.read_block_payload(&meta).unwrap();
+                        assert_eq!(got_block, expected_blocks[blk_seg as usize]);
+                        let part_off = 128u32;
+                        let part_len = (super::SECTOR_SIZE + 256) as u32;
+                        let got_part = block_reader
+                            .read_block_part(&meta, part_off, part_len)
+                            .unwrap();
+                        assert_eq!(
+                            got_part,
+                            expected_blocks[blk_seg as usize]
+                                [part_off as usize..(part_off + part_len) as usize]
+                        );
+                        let got_filter = index_reader
+                            .read_filter_payload(fltr_seg, 0, payload_len as u32)
+                            .unwrap();
+                        assert_eq!(got_filter, expected_filters[fltr_seg as usize]);
+                    }
+                    super::posix_io_counters()
+                }));
+            }
+            let mut open_calls = 0usize;
+            let mut scratch_allocs = 0usize;
+            for handle in handles {
+                let counters = handle.join().unwrap();
+                open_calls += counters.open_calls;
+                scratch_allocs += counters.scratch_allocs;
+            }
+            (open_calls, scratch_allocs)
+        });
+        assert_eq!(cached_totals.0, 0);
+        assert_eq!(cached_totals.1, 0);
+        assert_eq!(
+            posix.reader_io_scratch.allocated_count(),
+            super::READER_IO_SCRATCH_POOL_MAX
+        );
+        assert_eq!(
+            posix
+                .reader_segment_cache
+                .cached_len(super::SegmentKind::Block),
+            block_segments as usize
+        );
+        assert_eq!(
+            posix
+                .reader_segment_cache
+                .cached_len(super::SegmentKind::Filter),
+            filter_segments as usize
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn posix_reader_segment_cache_rejects_stale_insert_across_invalidation_and_recreate() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-posix-reader-stale-insert-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut posix = super::PosixStorage::open(&dir).unwrap();
+        let block_reader = super::Storage::block_sector_reader(&posix);
+
+        let old_payload = vec![0xAA; 128];
+        let new_payload = vec![0x55; 128];
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::BlockSegment(1),
+            0,
+            &old_payload,
+        )
+        .unwrap();
+        super::Storage::sync(&mut posix, super::FileId::BlockSegment(1)).unwrap();
+
+        let observed_epoch = posix
+            .reader_segment_cache
+            .invalidation_epoch(super::SegmentKind::Block);
+        let stale_handle = std::sync::Arc::new(
+            super::open_read_only_file(
+                &posix.segment_path(super::SegmentKind::Block, 1),
+                super::FileId::BlockSegment(1),
+            )
+            .unwrap(),
+        );
+
+        super::Storage::remove_segments_above(&mut posix, super::SegmentKind::Block, 0).unwrap();
+        assert!(
+            posix
+                .reader_segment_cache
+                .invalidation_epoch(super::SegmentKind::Block)
+                > observed_epoch
+        );
+
+        super::Storage::write_padded_bytes(
+            &mut posix,
+            super::FileId::BlockSegment(1),
+            0,
+            &new_payload,
+        )
+        .unwrap();
+        super::Storage::sync(&mut posix, super::FileId::BlockSegment(1)).unwrap();
+
+        let returned = posix.reader_segment_cache.insert_if_epoch(
+            super::SegmentKind::Block,
+            1,
+            std::sync::Arc::clone(&stale_handle),
+            observed_epoch,
+        );
+        assert!(std::sync::Arc::ptr_eq(&returned, &stale_handle));
+        assert!(
+            !posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 1)
+        );
+
+        let meta = super::BlockMeta {
+            blk_segment: 1,
+            blk_sector: 0,
+            blk_len: new_payload.len() as u32,
+            undo_segment: 0,
+            undo_sector: 0,
+            undo_len: 1,
+            first_tx_num: 0,
+            tx_count: 1,
+            out_count: 1,
+            first_out_num: 0,
+            blk_digest: [0; super::DIGEST_SIZE],
+            undo_digest: [0; super::DIGEST_SIZE],
+        };
+        assert_eq!(block_reader.read_block_payload(&meta).unwrap(), new_payload);
+        assert!(
+            posix
+                .reader_segment_cache
+                .contains(super::SegmentKind::Block, 1)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn io_scratch_pool_reservation_restores_checked_out_on_drop() {
+        let pool = super::IoScratchPool::new();
+        {
+            let mut state = pool.lock_state();
+            state.checked_out += 1;
+        }
+        assert_eq!(pool.allocated_count(), 1);
+        {
+            let _reservation = super::ScratchPoolReservation::new(&pool);
+        }
+        assert_eq!(pool.allocated_count(), 0);
+        let mut guards = Vec::with_capacity(super::READER_IO_SCRATCH_POOL_MAX);
+        for _ in 0..super::READER_IO_SCRATCH_POOL_MAX {
+            guards.push(pool.checkout(1));
+        }
+        assert_eq!(pool.allocated_count(), super::READER_IO_SCRATCH_POOL_MAX);
+        drop(guards);
     }
 }
