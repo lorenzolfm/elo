@@ -5434,6 +5434,240 @@ mod tests {
     }
 
     #[test]
+    fn zmq_publishes_submit_package_transactions_in_order_and_deduplicates_after_initial_download()
+    {
+        use crate::mempool_accept::support::{OP_TRUE, witness, witness_script_hash};
+        use crate::serialize::Encode;
+
+        const COIN_VALUE: i64 = 10_000_000;
+
+        let (_, confirmed_hex) = crate::fixtures::mempool_accept::CONFIRMED[0];
+        let confirmed_txid = crate::fixtures::transaction(confirmed_hex).txid();
+        let coin = |vout| crate::transaction::OutPoint {
+            txid: confirmed_txid,
+            vout,
+        };
+        let output = |value| crate::transaction::TxOut {
+            value,
+            script_pubkey: witness_script_hash(&[OP_TRUE]),
+        };
+        let encoded_and_hash = |transaction: &crate::transaction::Transaction| {
+            let mut raw = Vec::new();
+            transaction.encode(&mut raw);
+            let mut hash = transaction.txid().to_byte_array();
+            hash.reverse();
+            (raw, hash.to_vec())
+        };
+
+        let parent = crate::transaction::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(0),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![
+                output(COIN_VALUE),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![0x51, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let child = crate::transaction::Transaction::new(
+            3,
+            vec![
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent.txid(),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[vec![OP_TRUE]]),
+                },
+                crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: parent.txid(),
+                        vout: 1,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: witness(&[]),
+                },
+            ],
+            vec![output(COIN_VALUE - 5_000)],
+            0,
+        )
+        .unwrap();
+
+        let existing_parent = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(1),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![output(COIN_VALUE - 2_000)],
+            0,
+        )
+        .unwrap();
+        let new_child = crate::transaction::Transaction::new(
+            2,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: existing_parent.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![output(COIN_VALUE - 4_000)],
+            0,
+        )
+        .unwrap();
+
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let (ibd_sender, mut ibd_published) = crate::zmq::test_support::channel_with_topics(
+                &[crate::zmq::Topic::RawTx, crate::zmq::Topic::HashTx],
+                || u64::MAX,
+            );
+            chain.handle.attach_zmq(ibd_sender).await.unwrap();
+            let result = chain
+                .handle
+                .submit_package(vec![parent.clone(), child.clone()], 0, false, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.package_msg(), "success");
+            assert_eq!(result.accepted_txids(), &[parent.txid(), child.txid()]);
+            assert_eq!(ibd_published.take(), None);
+            assert!(
+                chain
+                    .handle
+                    .unbroadcast_transactions()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+
+        let chain = crate::mempool_accept::support::core_chain();
+        let chain = super::test_support::TestChain::from_inner(chain);
+        block_on(async {
+            let (sender, mut published) = crate::zmq::test_support::channel_with_topics(
+                &[crate::zmq::Topic::RawTx, crate::zmq::Topic::HashTx],
+                || 0,
+            );
+            chain.handle.attach_zmq(sender).await.unwrap();
+
+            let (parent_raw, parent_hash) = encoded_and_hash(&parent);
+            let (child_raw, child_hash) = encoded_and_hash(&child);
+            let result = chain
+                .handle
+                .submit_package(vec![parent.clone(), child.clone()], 0, true, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.package_msg(), "success");
+            assert_eq!(result.accepted_txids(), &[parent.txid(), child.txid()]);
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, parent_raw, 0))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, parent_hash, 0))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, child_raw, 1))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, child_hash, 1))
+            );
+            assert_eq!(published.take(), None);
+
+            let unbroadcast: Vec<_> = chain
+                .handle
+                .unbroadcast_transactions()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|announcement| announcement.txid)
+                .collect();
+            assert!(unbroadcast.contains(&parent.txid()));
+            assert!(unbroadcast.contains(&child.txid()));
+
+            let duplicate = chain
+                .handle
+                .submit_package(vec![parent, child], 0, false, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(duplicate.package_msg(), "success");
+            assert!(duplicate.accepted_txids().is_empty());
+            assert_eq!(published.take(), None);
+
+            let (existing_raw, existing_hash) = encoded_and_hash(&existing_parent);
+            assert_eq!(
+                chain
+                    .handle
+                    .accept_transaction(existing_parent.clone(), 7)
+                    .await
+                    .unwrap(),
+                Ok(())
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, existing_raw, 2))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, existing_hash, 2))
+            );
+            assert_eq!(published.take(), None);
+
+            let (new_child_raw, new_child_hash) = encoded_and_hash(&new_child);
+            let partial = chain
+                .handle
+                .submit_package(vec![existing_parent, new_child.clone()], 0, false, 7)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(partial.package_msg(), "success");
+            assert_eq!(partial.accepted_txids(), &[new_child.txid()]);
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::RawTx, new_child_raw, 3))
+            );
+            assert_eq!(
+                published.take(),
+                Some((crate::zmq::Topic::HashTx, new_child_hash, 3))
+            );
+            assert_eq!(published.take(), None);
+
+            let unbroadcast_after: Vec<_> = chain
+                .handle
+                .unbroadcast_transactions()
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|announcement| announcement.txid)
+                .collect();
+            assert!(!unbroadcast_after.contains(&new_child.txid()));
+        });
+    }
+
+    #[test]
     fn zmq_sequence_waits_for_checkpoint_and_tracks_mempool_events() {
         fn sequence_block(hash: bitcoin_hashes::sha256d::Hash, label: u8) -> Vec<u8> {
             let mut body = hash.to_byte_array().to_vec();
