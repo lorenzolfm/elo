@@ -1960,6 +1960,7 @@ impl Server {
 
     #[must_use]
     pub fn with_indexes(mut self, indexes: crate::index::IndexConfig) -> Self {
+        assert!(indexes.txindex || !indexes.electrumindex);
         self.indexes = indexes;
         self
     }
@@ -3353,46 +3354,58 @@ impl Server {
     }
 
     fn get_index_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
-        let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
-        let filter_name = optional_str_param(index_name_value.as_ref())?.unwrap_or("");
         assert!(self.indexes.txindex || !self.indexes.electrumindex);
-        let mut selected = [false; crate::index::RpcIndex::COUNT];
-        let mut selected_count = 0usize;
-        for (slot, index) in crate::index::RpcIndex::ALL.into_iter().enumerate() {
-            let enabled = match index {
-                crate::index::RpcIndex::TxIndex => self.indexes.txindex,
-                crate::index::RpcIndex::BasicBlockFilter => self.indexes.blockfilterindex,
-                crate::index::RpcIndex::ElectrumIndex => self.indexes.electrumindex,
-            };
-            if enabled && (filter_name.is_empty() || filter_name == index.name()) {
-                selected[slot] = true;
-                selected_count += 1;
-            }
-        }
-        let mut entries = Vec::with_capacity(crate::index::RpcIndex::COUNT);
-        if selected_count > 0 {
-            let (block_count, heights) = self
-                .chain
-                .index_status()
-                .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?;
-            for (slot, index) in crate::index::RpcIndex::ALL.into_iter().enumerate() {
-                if !selected[slot] {
-                    continue;
+        let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
+        let selection = match optional_str_param(index_name_value.as_ref())? {
+            None | Some("") => {
+                if !crate::index::RpcIndex::ALL
+                    .into_iter()
+                    .any(|index| index.is_enabled(self.indexes))
+                {
+                    return Ok(crate::json::Value::Object(Vec::new()));
                 }
-                let best_height = match index {
-                    crate::index::RpcIndex::TxIndex => {
-                        heights.txpos.zip(heights.txid).map(|(pos, id)| pos.min(id))
-                    }
-                    crate::index::RpcIndex::BasicBlockFilter => heights.blockfilter,
-                    crate::index::RpcIndex::ElectrumIndex => heights.electrum,
-                };
-                entries.push((
-                    String::from(index.name()),
-                    index_info_entry(best_height, block_count),
-                ));
+                RpcIndexSelection::All
             }
-        }
-        assert_eq!(entries.len(), selected_count);
+            Some(name) => {
+                let Some(index) = crate::index::RpcIndex::from_name(name) else {
+                    return Ok(crate::json::Value::Object(Vec::new()));
+                };
+                if !index.is_enabled(self.indexes) {
+                    return Ok(crate::json::Value::Object(Vec::new()));
+                }
+                RpcIndexSelection::One(index)
+            }
+        };
+        let (block_count, heights) = self
+            .chain
+            .index_status()
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?;
+        let entry_for = |index: crate::index::RpcIndex| {
+            let best_height = match index {
+                crate::index::RpcIndex::TxIndex => {
+                    heights.txpos.zip(heights.txid).map(|(pos, id)| pos.min(id))
+                }
+                crate::index::RpcIndex::BasicBlockFilter => heights.blockfilter,
+                crate::index::RpcIndex::ElectrumIndex => heights.electrum,
+            };
+            (
+                String::from(index.name()),
+                index_info_entry(best_height, block_count),
+            )
+        };
+        let entries = match selection {
+            RpcIndexSelection::All => {
+                let mut entries = Vec::with_capacity(crate::index::RpcIndex::COUNT);
+                for index in crate::index::RpcIndex::ALL {
+                    if index.is_enabled(self.indexes) {
+                        entries.push(entry_for(index));
+                    }
+                }
+                entries
+            }
+            RpcIndexSelection::One(index) => vec![entry_for(index)],
+        };
+        assert!(!entries.is_empty());
         assert!(entries.len() <= crate::index::RpcIndex::COUNT);
         Ok(crate::json::Value::Object(entries))
     }
@@ -4186,6 +4199,11 @@ fn require_hash_param(
 ) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
     let text = require_str_param(value, name)?;
     parse_hash_argument(name, text)
+}
+
+enum RpcIndexSelection {
+    All,
+    One(crate::index::RpcIndex),
 }
 
 fn index_info_entry(best_height: Option<usize>, block_count: usize) -> crate::json::Value {
@@ -15917,7 +15935,42 @@ mod tests {
             call(r#"{"jsonrpc":"2.0","id":7,"method":"getindexinfo","params":["txindex"]}"#);
         let only_txindex_res = field(&only_txindex, "result");
         assert!(has_field(only_txindex_res, "txindex"));
+        assert!(!has_field(only_txindex_res, "basic block filter index"));
         assert!(!has_field(only_txindex_res, "electrumindex"));
+
+        let unknown =
+            call(r#"{"jsonrpc":"2.0","id":8,"method":"getindexinfo","params":["unknown"]}"#);
+        assert_eq!(
+            field(&unknown, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let server_no_filter = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("electrum-index-no-filter"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_indexes(crate::index::IndexConfig {
+            blockfilterindex: false,
+            txindex: true,
+            electrumindex: true,
+        });
+        let auth_no_filter = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server_no_filter).as_bytes())
+        );
+        let no_filter_all = ok_json(post(
+            &server_no_filter,
+            Some(&auth_no_filter),
+            r#"{"jsonrpc":"2.0","id":9,"method":"getindexinfo","params":[]}"#,
+        ));
+        let no_filter_res = field(&no_filter_all, "result");
+        assert!(has_field(no_filter_res, "txindex"));
+        assert!(has_field(no_filter_res, "electrumindex"));
+        assert!(!has_field(no_filter_res, "basic block filter index"));
 
         let alt_header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
             version: crate::fixtures::HEADER_VERSION,
@@ -15947,7 +16000,7 @@ mod tests {
         });
 
         let rewound =
-            call(r#"{"jsonrpc":"2.0","id":8,"method":"getindexinfo","params":["electrumindex"]}"#);
+            call(r#"{"jsonrpc":"2.0","id":10,"method":"getindexinfo","params":["electrumindex"]}"#);
         let rewound_res = field(&rewound, "result");
         assert_eq!(
             field(field(rewound_res, "electrumindex"), "synced").as_bool(),
@@ -15957,5 +16010,31 @@ mod tests {
             field(field(rewound_res, "electrumindex"), "best_block_height").as_i64(),
             Some(0)
         );
+    }
+
+    #[test]
+    #[should_panic]
+    fn with_indexes_rejects_electrumindex_without_txindex() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(GatedIndexedStorage::new()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+        let _ = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("electrum-without-txindex"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_indexes(crate::index::IndexConfig {
+            blockfilterindex: false,
+            txindex: false,
+            electrumindex: true,
+        });
     }
 }
