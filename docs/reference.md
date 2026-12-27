@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [tcp://][<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [tcp://][<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [tcp://][<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [tcp://][<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [tcp://][<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -177,9 +177,9 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--no-rest` turns it off when `rest = true` is set in configuration.
 `--electrum [<ip>:]<port>` serves the Electrum 1.4 JSON-RPC protocol over plain TCP and requires
 `--electrumindex`. Terminate TLS in front of it with a reverse proxy when remote access is needed.
-`--zmqpubrawblock [tcp://][<ip>:]<port>`, `--zmqpubhashblock [tcp://][<ip>:]<port>`,
-`--zmqpubrawtx [tcp://][<ip>:]<port>`, `--zmqpubhashtx [tcp://][<ip>:]<port>`, and
-`--zmqpubsequence [tcp://][<ip>:]<port>` publish connected blocks, block disconnects, and mempool
+`--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
+`--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
+`--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
 additions, confirmations, or removals over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
 messages (`topic`, `body`, and 4-byte little-endian sequence per topic), sharing one listener when
 multiple topics bind the same non-zero address. For `sequence`, block connects and disconnects carry

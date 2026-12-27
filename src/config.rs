@@ -1536,6 +1536,7 @@ fn expect_zmq_address(
     key: &'static str,
     value: TomlValue,
 ) -> Result<ZmqEndpointSetting, ConfigErrorKind> {
+    assert!(key.starts_with("zmqpub"));
     let value = expect_string_or_integer(key, value)?;
     match zmq_bind_address(&value) {
         Some(address) => Ok(ZmqEndpointSetting::Address(address)),
@@ -1547,6 +1548,7 @@ fn expect_zmq_disabled(
     key: &'static str,
     value: TomlValue,
 ) -> Result<ZmqEndpointSetting, ConfigErrorKind> {
+    assert!(key.starts_with("no-zmqpub"));
     if expect_bool(key, value)? {
         Ok(ZmqEndpointSetting::Disabled)
     } else {
@@ -1560,6 +1562,8 @@ fn set_zmq_endpoint(
     setting: ZmqEndpointSetting,
     line: usize,
 ) -> Result<(), ConfigErrorKind> {
+    assert!(positive.starts_with("zmqpub"));
+    assert_eq!(negative.strip_prefix("no-"), Some(positive));
     match (slot.map(|entry| entry.value), setting) {
         (None, _) => {
             *slot = Some(Spanned::new(setting, line));
@@ -2082,96 +2086,81 @@ pub(crate) mod fuzz {
     }
 
     fn assert_sections_equal_values(left: &super::Section, right: &super::Section) {
+        fn value<T>(slot: &Option<super::Spanned<T>>) -> Option<&T> {
+            slot.as_ref().map(|entry| &entry.value)
+        }
+        let super::Section {
+            datadir,
+            blockfilterindex,
+            txindex,
+            electrumindex,
+            nursery_bytes,
+            prune,
+            mempool_bytes,
+            metrics,
+            rpc,
+            rpc_cookie,
+            rpc_auth,
+            rpc_allowip,
+            rpc_whitelist,
+            rpc_whitelist_default,
+            rest,
+            electrum,
+            zmqpubrawblock,
+            zmqpubhashblock,
+            zmqpubrawtx,
+            zmqpubhashtx,
+            zmqpubsequence,
+            v1,
+            listen,
+            bind,
+            port,
+            maxconnections,
+            script_threads,
+            asmap,
+            proxy,
+            onion,
+            onlynet,
+            peers,
+            signet,
+            signet_seed_nodes,
+        } = left;
+        assert_eq!(value(datadir), value(&right.datadir));
+        assert_eq!(value(blockfilterindex), value(&right.blockfilterindex));
+        assert_eq!(value(txindex), value(&right.txindex));
+        assert_eq!(value(electrumindex), value(&right.electrumindex));
+        assert_eq!(value(nursery_bytes), value(&right.nursery_bytes));
+        assert_eq!(value(prune), value(&right.prune));
+        assert_eq!(value(mempool_bytes), value(&right.mempool_bytes));
+        assert_eq!(value(metrics), value(&right.metrics));
+        assert_eq!(value(rpc), value(&right.rpc));
+        assert_eq!(value(rpc_cookie), value(&right.rpc_cookie));
+        assert_eq!(value(rpc_auth), value(&right.rpc_auth));
+        assert_eq!(value(rpc_allowip), value(&right.rpc_allowip));
+        assert_eq!(value(rpc_whitelist), value(&right.rpc_whitelist));
         assert_eq!(
-            left.datadir.as_ref().map(|entry| &entry.value),
-            right.datadir.as_ref().map(|entry| &entry.value)
+            value(rpc_whitelist_default),
+            value(&right.rpc_whitelist_default)
         );
-        assert_eq!(
-            left.blockfilterindex.map(|entry| entry.value),
-            right.blockfilterindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.txindex.map(|entry| entry.value),
-            right.txindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.electrumindex.map(|entry| entry.value),
-            right.electrumindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.nursery_bytes.as_ref().map(|entry| &entry.value),
-            right.nursery_bytes.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.prune.as_ref().map(|entry| &entry.value),
-            right.prune.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.mempool_bytes.as_ref().map(|entry| &entry.value),
-            right.mempool_bytes.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.metrics.as_ref().map(|entry| &entry.value),
-            right.metrics.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc.as_ref().map(|entry| &entry.value),
-            right.rpc.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_cookie.as_ref().map(|entry| &entry.value),
-            right.rpc_cookie.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_auth.as_ref().map(|entry| &entry.value),
-            right.rpc_auth.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_allowip.as_ref().map(|entry| &entry.value),
-            right.rpc_allowip.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_whitelist.as_ref().map(|entry| &entry.value),
-            right.rpc_whitelist.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_whitelist_default.map(|entry| entry.value),
-            right.rpc_whitelist_default.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.rest.map(|entry| entry.value),
-            right.rest.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.electrum.as_ref().map(|entry| &entry.value),
-            right.electrum.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.v1.map(|entry| entry.value),
-            right.v1.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.script_threads.as_ref().map(|entry| &entry.value),
-            right.script_threads.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.asmap.as_ref().map(|entry| &entry.value),
-            right.asmap.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.proxy.map(|entry| entry.value),
-            right.proxy.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.onion.map(|entry| entry.value),
-            right.onion.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.onlynet.map(|entry| entry.value),
-            right.onlynet.map(|entry| entry.value)
-        );
-        let values = |section: &super::Section| {
-            section.peers.as_ref().map(|peers| {
+        assert_eq!(value(rest), value(&right.rest));
+        assert_eq!(value(electrum), value(&right.electrum));
+        assert_eq!(value(zmqpubrawblock), value(&right.zmqpubrawblock));
+        assert_eq!(value(zmqpubhashblock), value(&right.zmqpubhashblock));
+        assert_eq!(value(zmqpubrawtx), value(&right.zmqpubrawtx));
+        assert_eq!(value(zmqpubhashtx), value(&right.zmqpubhashtx));
+        assert_eq!(value(zmqpubsequence), value(&right.zmqpubsequence));
+        assert_eq!(value(v1), value(&right.v1));
+        assert_eq!(value(listen), value(&right.listen));
+        assert_eq!(value(bind), value(&right.bind));
+        assert_eq!(value(port), value(&right.port));
+        assert_eq!(value(maxconnections), value(&right.maxconnections));
+        assert_eq!(value(script_threads), value(&right.script_threads));
+        assert_eq!(value(asmap), value(&right.asmap));
+        assert_eq!(value(proxy), value(&right.proxy));
+        assert_eq!(value(onion), value(&right.onion));
+        assert_eq!(value(onlynet), value(&right.onlynet));
+        let peer_values = |slot: &Option<super::Spanned<super::PeerConfig>>| {
+            slot.as_ref().map(|peers| {
                 (
                     peers.value.kind,
                     peers
@@ -2183,15 +2172,9 @@ pub(crate) mod fuzz {
                 )
             })
         };
-        assert_eq!(values(left), values(right));
-        assert_eq!(
-            left.signet.as_ref().map(|entry| &entry.value),
-            right.signet.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.signet_seed_nodes.as_ref().map(|entry| &entry.value),
-            right.signet_seed_nodes.as_ref().map(|entry| &entry.value)
-        );
+        assert_eq!(peer_values(peers), peer_values(&right.peers));
+        assert_eq!(value(signet), value(&right.signet));
+        assert_eq!(value(signet_seed_nodes), value(&right.signet_seed_nodes));
     }
 
     fn assert_configs_equal_values(left: &super::Config, right: &super::Config) {
@@ -2247,6 +2230,7 @@ pub(crate) mod fuzz {
     }
 
     fn push_zmq_setting(out: &mut String, key: &str, setting: super::ZmqEndpointSetting) {
+        assert!(key.starts_with("zmqpub"));
         match setting {
             super::ZmqEndpointSetting::Address(address) => {
                 out.push_str(key);
@@ -2260,6 +2244,7 @@ pub(crate) mod fuzz {
                 out.push_str(" = true\n");
             }
         }
+        assert!(out.ends_with('\n'));
     }
 
     fn push_onlynet_array(out: &mut String, onlynet: crate::net::AllowedNetworks) {
@@ -4446,6 +4431,11 @@ no-onion = true
             "tcp://28332",
             "tcp://",
             "tcp://:28332",
+            "tcp://tcp://127.0.0.1:28332",
+            "TCP://127.0.0.1:28332",
+            "tcp://127.0.0.1",
+            "tcp://*:28332",
+            "tcp://127.0.0.1:28332/",
             "ipc:///tmp/elo.sock",
         ] {
             let invalid = parse(&format!("zmqpubrawblock = '{bad}'\n")).unwrap_err();
@@ -4461,28 +4451,24 @@ no-onion = true
                 "{bad}"
             );
         }
-        let metrics_tcp = parse("metrics = 'tcp://127.0.0.1:9090'\n").unwrap_err();
-        assert_eq!(
-            (metrics_tcp.line, metrics_tcp.kind),
-            (
-                Some(1),
-                ConfigErrorKind::InvalidAddress {
-                    key: "metrics",
-                    value: "tcp://127.0.0.1:9090".to_owned(),
-                }
-            )
-        );
-        let rpc_tcp = parse("rpc = 'tcp://127.0.0.1:8332'\n").unwrap_err();
-        assert_eq!(
-            (rpc_tcp.line, rpc_tcp.kind),
-            (
-                Some(1),
-                ConfigErrorKind::InvalidAddress {
-                    key: "rpc",
-                    value: "tcp://127.0.0.1:8332".to_owned(),
-                }
-            )
-        );
+        for (key, value) in [
+            ("metrics", "tcp://127.0.0.1:9090"),
+            ("rpc", "tcp://127.0.0.1:8332"),
+            ("electrum", "tcp://127.0.0.1:50001"),
+        ] {
+            let err = parse(&format!("{key} = '{value}'\n")).unwrap_err();
+            assert_eq!(
+                (err.line, err.kind),
+                (
+                    Some(1),
+                    ConfigErrorKind::InvalidAddress {
+                        key,
+                        value: value.to_owned(),
+                    }
+                ),
+                "{key}"
+            );
+        }
     }
 
     #[test]

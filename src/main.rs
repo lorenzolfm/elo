@@ -112,35 +112,35 @@ Options:
   --electrum [<ip>:]<port>
       Serve the Electrum 1.4 JSON-RPC protocol over plain TCP. Port alone binds
       127.0.0.1:<port>. Requires --electrumindex.
-  --zmqpubrawblock [tcp://][<ip>:]<port>
+  --zmqpubrawblock [[tcp://]<ip>:]<port>
       Publish connected raw blocks over ZMQ (ZMTP 3.1 PUB). Port alone binds
       127.0.0.1:<port>. Also accepts tcp://<ip>:<port> and tcp://localhost:<port>.
       Mutually exclusive with --no-zmqpubrawblock.
   --no-zmqpubrawblock
       Clear the configured ZMQ rawblock endpoint (overrides config).
       Mutually exclusive with --zmqpubrawblock.
-  --zmqpubhashblock [tcp://][<ip>:]<port>
+  --zmqpubhashblock [[tcp://]<ip>:]<port>
       Publish connected block hashes over ZMQ (ZMTP 3.1 PUB). Port alone binds
       127.0.0.1:<port>. Also accepts tcp://<ip>:<port> and tcp://localhost:<port>.
       Mutually exclusive with --no-zmqpubhashblock.
   --no-zmqpubhashblock
       Clear the configured ZMQ hashblock endpoint (overrides config).
       Mutually exclusive with --zmqpubhashblock.
-  --zmqpubrawtx [tcp://][<ip>:]<port>
+  --zmqpubrawtx [[tcp://]<ip>:]<port>
       Publish accepted and confirmed raw transactions over ZMQ (ZMTP 3.1 PUB).
       Port alone binds 127.0.0.1:<port>. Also accepts tcp://<ip>:<port> and
       tcp://localhost:<port>. Mutually exclusive with --no-zmqpubrawtx.
   --no-zmqpubrawtx
       Clear the configured ZMQ rawtx endpoint (overrides config).
       Mutually exclusive with --zmqpubrawtx.
-  --zmqpubhashtx [tcp://][<ip>:]<port>
+  --zmqpubhashtx [[tcp://]<ip>:]<port>
       Publish accepted and confirmed transaction hashes over ZMQ (ZMTP 3.1 PUB).
       Port alone binds 127.0.0.1:<port>. Also accepts tcp://<ip>:<port> and
       tcp://localhost:<port>. Mutually exclusive with --no-zmqpubhashtx.
   --no-zmqpubhashtx
       Clear the configured ZMQ hashtx endpoint (overrides config).
       Mutually exclusive with --zmqpubhashtx.
-  --zmqpubsequence [tcp://][<ip>:]<port>
+  --zmqpubsequence [[tcp://]<ip>:]<port>
       Publish block connect/disconnect and mempool add/remove sequence events
       over ZMQ (ZMTP 3.1 PUB). Port alone binds 127.0.0.1:<port>. Also accepts
       tcp://<ip>:<port> and tcp://localhost:<port>. Mutually exclusive with
@@ -1782,6 +1782,7 @@ fn parse_zmq_address(
     flag: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::net::SocketAddr, ParseError> {
+    assert!(flag.starts_with("--zmqpub"));
     value
         .to_str()
         .and_then(elo::config::zmq_bind_address)
@@ -1801,6 +1802,8 @@ fn parse_zmq_setting(
 ) -> Result<elo::config::ZmqEndpointSetting, ParseError> {
     use elo::config::ZmqEndpointSetting;
 
+    assert!(positive.starts_with("--zmqpub"));
+    assert_eq!(negative.strip_prefix("--no-"), positive.strip_prefix("--"));
     if name == negative.as_bytes() {
         if inline.is_some() {
             return Err(ParseError::UnexpectedValue(negative));
@@ -7237,6 +7240,28 @@ peer = [
         assert_eq!(cleared.zmqpubhashtx, None);
         assert_eq!(cleared.zmqpubsequence, None);
 
+        let disabled_conf = dir.join("disabled.toml");
+        std::fs::write(
+            &disabled_conf,
+            "zmqpubrawblock = 28332\n[main]\nno-zmqpubrawblock = true\n",
+        )
+        .unwrap();
+        let disabled_conf_str = disabled_conf.to_str().unwrap();
+        let cleared_by_section = parse_options(&["--conf", disabled_conf_str, "mainnet"]).unwrap();
+        assert_eq!(cleared_by_section.zmqpubrawblock, None);
+        let reenabled_by_cli = parse_options(&[
+            "--conf",
+            disabled_conf_str,
+            "--zmqpubrawblock",
+            "tcp://127.0.0.1:29332",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            reenabled_by_cli.zmqpubrawblock,
+            Some("127.0.0.1:29332".parse().unwrap())
+        );
+
         let tcp = parse_options(&[
             "--zmqpubrawblock",
             "tcp://[::1]:28332",
@@ -7305,6 +7330,10 @@ peer = [
                 Err(super::ParseError::UnexpectedValue(neg_flag))
             );
             assert_eq!(
+                parse_result(&[&format!("{neg_flag}="), "mainnet"]),
+                Err(super::ParseError::UnexpectedValue(neg_flag))
+            );
+            assert_eq!(
                 parse_result(&[flag, "28332", neg_flag, "mainnet"]),
                 Err(super::ParseError::ConflictingFlags(flag, neg_flag))
             );
@@ -7313,7 +7342,17 @@ peer = [
                 Err(super::ParseError::ConflictingFlags(flag, neg_flag))
             );
         }
-        for bad in ["tcp://28332", "tcp://", "ipc:///tmp/elo.sock"] {
+        for bad in [
+            "tcp://28332",
+            "tcp://",
+            "tcp://:28332",
+            "tcp://tcp://127.0.0.1:28332",
+            "TCP://127.0.0.1:28332",
+            "tcp://127.0.0.1",
+            "tcp://*:28332",
+            "tcp://127.0.0.1:28332/",
+            "ipc:///tmp/elo.sock",
+        ] {
             assert_eq!(
                 parse_result(&["--zmqpubrawblock", bad, "mainnet"]),
                 Err(super::ParseError::InvalidZmqAddress {
@@ -7323,20 +7362,20 @@ peer = [
                 "{bad}"
             );
         }
-        assert_eq!(
-            parse_result(&["--metrics", "tcp://127.0.0.1:9090", "mainnet"]),
-            Err(super::ParseError::InvalidAddress {
-                flag: "--metrics",
-                value: "tcp://127.0.0.1:9090".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse_result(&["--rpc", "tcp://127.0.0.1:8332", "mainnet"]),
-            Err(super::ParseError::InvalidAddress {
-                flag: "--rpc",
-                value: "tcp://127.0.0.1:8332".to_owned(),
-            })
-        );
+        for (flag, value) in [
+            ("--metrics", "tcp://127.0.0.1:9090"),
+            ("--rpc", "tcp://127.0.0.1:8332"),
+            ("--electrum", "tcp://127.0.0.1:50001"),
+        ] {
+            assert_eq!(
+                parse_result(&[flag, value, "mainnet"]),
+                Err(super::ParseError::InvalidAddress {
+                    flag,
+                    value: value.to_owned(),
+                }),
+                "{flag}"
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
