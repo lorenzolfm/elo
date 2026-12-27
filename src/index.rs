@@ -71,6 +71,75 @@ impl IndexName {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcIndex {
+    TxIndex,
+    BasicBlockFilter,
+    ElectrumIndex,
+}
+
+impl RpcIndex {
+    pub const COUNT: usize = 3;
+
+    pub const ALL: [RpcIndex; RpcIndex::COUNT] = [
+        RpcIndex::TxIndex,
+        RpcIndex::BasicBlockFilter,
+        RpcIndex::ElectrumIndex,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            RpcIndex::TxIndex => "txindex",
+            RpcIndex::BasicBlockFilter => "basic block filter index",
+            RpcIndex::ElectrumIndex => "electrumindex",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<RpcIndex> {
+        Self::ALL.into_iter().find(|index| index.name() == name)
+    }
+
+    pub const fn is_enabled(self, config: IndexConfig) -> bool {
+        assert!(config.txindex || !config.electrumindex);
+        match self {
+            RpcIndex::TxIndex => config.txindex,
+            RpcIndex::BasicBlockFilter => config.blockfilterindex,
+            RpcIndex::ElectrumIndex => config.electrumindex,
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            RpcIndex::TxIndex => 0,
+            RpcIndex::BasicBlockFilter => 1,
+            RpcIndex::ElectrumIndex => 2,
+        }
+    }
+}
+
+const _: () = {
+    let mut left = 0usize;
+    while left < RpcIndex::COUNT {
+        let left_index = RpcIndex::ALL[left];
+        assert!(left_index.slot() == left);
+        let left_bytes = left_index.name().as_bytes();
+        assert!(!left_bytes.is_empty());
+        let mut right = left + 1;
+        while right < RpcIndex::COUNT {
+            let right_bytes = RpcIndex::ALL[right].name().as_bytes();
+            let mut same = left_bytes.len() == right_bytes.len();
+            let mut byte_index = 0usize;
+            while same && byte_index < left_bytes.len() {
+                same = left_bytes[byte_index] == right_bytes[byte_index];
+                byte_index += 1;
+            }
+            assert!(!same);
+            right += 1;
+        }
+        left += 1;
+    }
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexProgress {
     pub name: IndexName,
     pub height: usize,
@@ -9685,5 +9754,35 @@ mod tests {
         eprintln!(
             "64 SegWit blocks x 500 txs (all 3 backends): legacy Block::decode median={legacy_median:?} ({legacy_bps:.1} blk/s) vs unified raw scanner median={unified_median:?} ({unified_bps:.1} blk/s), speedup={speedup:.2}x"
         );
+    }
+
+    #[test]
+    fn rpc_index_name_lookup_and_config_enablement() {
+        for index in super::RpcIndex::ALL {
+            assert_eq!(super::RpcIndex::from_name(index.name()), Some(index));
+        }
+        assert_eq!(super::RpcIndex::from_name(""), None);
+        assert_eq!(super::RpcIndex::from_name("unknown"), None);
+        assert_eq!(super::RpcIndex::from_name("electrum"), None);
+
+        let only_tx_and_electrum = super::IndexConfig {
+            blockfilterindex: false,
+            txindex: true,
+            electrumindex: true,
+        };
+        assert!(super::RpcIndex::TxIndex.is_enabled(only_tx_and_electrum));
+        assert!(!super::RpcIndex::BasicBlockFilter.is_enabled(only_tx_and_electrum));
+        assert!(super::RpcIndex::ElectrumIndex.is_enabled(only_tx_and_electrum));
+    }
+
+    #[test]
+    #[should_panic]
+    fn rpc_index_is_enabled_rejects_electrumindex_without_txindex() {
+        let invalid = super::IndexConfig {
+            blockfilterindex: false,
+            txindex: false,
+            electrumindex: true,
+        };
+        let _ = super::RpcIndex::ElectrumIndex.is_enabled(invalid);
     }
 }

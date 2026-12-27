@@ -485,7 +485,7 @@ level=info event=stop signal=SIGTERM
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
-| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, or `txid`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
+| `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |
 | `mempool_reload` | `info` | `loaded` `expired` `rejected` `errors`: summary of transactions reloaded from `mempool.dat` at startup |
@@ -541,7 +541,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_mempool_rejects_total` | counter | The transactions that the mempool rejected, without those from `mempool.dat`, by `reason`: the string that Bitcoin Core gives, such as `min relay fee not met`. A script failure counts as `mempool-script-verify-flag-failed` without the script error |
 | `elo_mempool_errors_total` | counter | The internal storage or mempool errors hit while syncing or accepting transactions, by `source` (`sync` or `accept`) |
 | `elo_tx_relay_lagged_announcements_total` | counter | The mempool transaction announcements dropped because the relay receiver lagged behind the broadcast channel |
-| `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, or `txid`) |
+| `elo_index_enabled` | gauge | Whether each background index is enabled (1) or disabled (0), by `name` (`blockfilter`, `txpos`, `txid`, or `electrum`) |
 | `elo_index_height` | gauge | The active tip height of each background index, or 0 when disabled, empty or awaiting rewind, by `name` |
 | `elo_index_lag_blocks` | gauge | The number of connected blocks each enabled background index is behind `elo_block_height`, or 0 when disabled or caught up, by `name` |
 | `elo_peer_state` | gauge | 1 for the step of the connection, and 0 for each other. The `state` label is `dial`, `sync`, `synced` or `wait` |
@@ -805,7 +805,7 @@ progress continue. Send the request again later.
 On signet, `getblockchaininfo` has `signet_challenge`, the block challenge in hex. Other networks
 do not have this field.
 
-`getindexinfo` accepts `txindex` or `basic block filter index`. An empty name returns all
+`getindexinfo` accepts `txindex`, `basic block filter index`, or `electrumindex`. An empty name returns all
 enabled indexes. The transaction index reports the lower of its `txpos` and `txid` heights.
 During a reorganization, an index whose tip has left the active chain reports height 0
 and `synced: false` until it rewinds to an active block.

@@ -943,6 +943,77 @@ fn parse_logging_rs(logging_rs: &str) -> Events {
     events
 }
 
+fn extract_delimited_clause<'a>(
+    text: &'a str,
+    start_marker: &str,
+    end_marker: &str,
+    context: &str,
+) -> Result<&'a str, String> {
+    assert!(!start_marker.is_empty());
+    assert!(!end_marker.is_empty());
+    assert!(!context.is_empty());
+    let (_, after_start) = text
+        .split_once(start_marker)
+        .ok_or_else(|| format!("{context} missing '{start_marker}'"))?;
+    let (clause, _) = after_start
+        .split_once(end_marker)
+        .ok_or_else(|| format!("{context} missing '{end_marker}' after '{start_marker}'"))?;
+    Ok(clause)
+}
+
+fn check_exact_backtick_names(
+    clause: &str,
+    expected_names: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    assert!(!expected_names.is_empty());
+    assert!(!context.is_empty());
+    let mut actual = std::collections::BTreeSet::new();
+    for token in backtick_tokens(clause) {
+        if !actual.insert(token) {
+            return Err(format!("{context} lists duplicate index name '{token}'"));
+        }
+    }
+    let expected: std::collections::BTreeSet<&str> = expected_names.iter().copied().collect();
+    assert_eq!(expected.len(), expected_names.len());
+    if actual != expected {
+        return Err(format!(
+            "{context} drifted from expected index names:\nexpected: {expected:#?}\nactual: {actual:#?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_table_row_index_names(
+    reference: &str,
+    section_name: &str,
+    row_key: &str,
+    start_marker: &str,
+    end_marker: &str,
+    expected_names: &[&str],
+) -> Result<(), String> {
+    assert!(!section_name.is_empty());
+    assert!(!row_key.is_empty());
+    assert!(!expected_names.is_empty());
+    let section = markdown_section(reference, section_name);
+    let rows = parse_table_rows(section);
+    let row = rows
+        .into_iter()
+        .find(|row| {
+            row.len() == 3
+                && backtick_tokens(&row[0])
+                    .into_iter()
+                    .next()
+                    .is_some_and(|name| name == row_key)
+        })
+        .ok_or_else(|| {
+            format!("missing '{row_key}' row in docs/reference.md {section_name} table")
+        })?;
+    let context = format!("docs/reference.md {section_name} table row '{row_key}'");
+    let clause = extract_delimited_clause(&row[2], start_marker, end_marker, &context)?;
+    check_exact_backtick_names(clause, expected_names, &context)
+}
+
 fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
     let expected = parse_logging_rs(logging_rs);
     let actual = parse_reference_log_table(reference)?;
@@ -951,6 +1022,8 @@ fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
             "docs/reference.md Log table drifted from src/logging.rs:\nexpected: {expected:#?}\nactual: {actual:#?}"
         ));
     }
+    let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
+    check_table_row_index_names(reference, "Log", "index", "(`name` is ", ")", &index_names)?;
     Ok(())
 }
 
@@ -989,6 +1062,15 @@ fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<()
             "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
     }
+    let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
+    check_table_row_index_names(
+        reference,
+        "Metrics",
+        "elo_index_enabled",
+        "by `name` (",
+        ")",
+        &index_names,
+    )?;
     Ok(())
 }
 
@@ -1224,6 +1306,24 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
             "docs/reference.md RPC table drifted from elo::rpc::Server:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
     }
+    let getindexinfo_paragraph = section
+        .split("\n\n")
+        .find(|paragraph| paragraph.trim_start().starts_with("`getindexinfo`"))
+        .ok_or_else(|| {
+            "docs/reference.md RPC section missing `getindexinfo` paragraph".to_owned()
+        })?;
+    let clause = extract_delimited_clause(
+        getindexinfo_paragraph,
+        "`getindexinfo` accepts ",
+        ".",
+        "docs/reference.md RPC `getindexinfo` paragraph",
+    )?;
+    let rpc_index_names = elo::index::RpcIndex::ALL.map(elo::index::RpcIndex::name);
+    check_exact_backtick_names(
+        clause,
+        &rpc_index_names,
+        "docs/reference.md RPC `getindexinfo` paragraph",
+    )?;
     Ok(())
 }
 
@@ -1579,4 +1679,67 @@ fn drift_checks_detect_removed_interfaces() {
     );
     assert_ne!(missing_rpc, reference);
     assert!(check_rpc_parity(&missing_rpc, &live_rpc).is_err());
+
+    let index_log_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `index` |"))
+        .expect("missing index log row in docs/reference.md");
+    for index in elo::index::IndexName::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_row = index_log_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, index_log_row);
+        let mutated = reference.replacen(index_log_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_log_parity(&mutated, &logging_rs).is_err());
+    }
+    for replacement in ["`electrum`, `stale`", "`electrum`, `electrum`"] {
+        let mutated_row = index_log_row.replacen("`electrum`", replacement, 1);
+        assert_ne!(mutated_row, index_log_row);
+        let mutated = reference.replacen(index_log_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_log_parity(&mutated, &logging_rs).is_err());
+    }
+
+    let index_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_index_enabled` |"))
+        .expect("missing elo_index_enabled metric row in docs/reference.md");
+    for index in elo::index::IndexName::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_row = index_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, index_metric_row);
+        let mutated = reference.replacen(index_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+    for replacement in ["`electrum`, `stale`", "`electrum`, `electrum`"] {
+        let mutated_row = index_metric_row.replacen("`electrum`", replacement, 1);
+        assert_ne!(mutated_row, index_metric_row);
+        let mutated = reference.replacen(index_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    let getindexinfo_paragraph = markdown_section(&reference, "RPC")
+        .split("\n\n")
+        .find(|paragraph| paragraph.trim_start().starts_with("`getindexinfo`"))
+        .expect("missing getindexinfo paragraph in docs/reference.md");
+    for index in elo::index::RpcIndex::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_paragraph = getindexinfo_paragraph.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_paragraph, getindexinfo_paragraph);
+        let mutated = reference.replacen(getindexinfo_paragraph, &mutated_paragraph, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_rpc_parity(&mutated, &live_rpc).is_err());
+    }
+    for replacement in [
+        "`electrumindex`, `stale`",
+        "`electrumindex`, `electrumindex`",
+    ] {
+        let mutated_paragraph = getindexinfo_paragraph.replacen("`electrumindex`", replacement, 1);
+        assert_ne!(mutated_paragraph, getindexinfo_paragraph);
+        let mutated = reference.replacen(getindexinfo_paragraph, &mutated_paragraph, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_rpc_parity(&mutated, &live_rpc).is_err());
+    }
 }
