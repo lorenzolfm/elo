@@ -2020,6 +2020,7 @@ pub mod fuzz {
     use super::*;
 
     const FUZZ_LINES_MAX: usize = 64;
+    const _: () = assert!(FUZZ_LINES_MAX >= 1);
 
     pub fn electrum(data: &[u8]) {
         if data.is_empty() {
@@ -2417,7 +2418,8 @@ mod tests {
                     if id > 0 {
                         out.push(',');
                     }
-                    let _ = write!(out, r#"{{"id":{id},"method":"server.ping"}}"#);
+                    write!(out, r#"{{"id":{id},"method":"server.ping"}}"#)
+                        .expect("writing to String is infallible");
                 }
                 out.push(']');
                 out
@@ -2448,7 +2450,9 @@ mod tests {
             assert_eq!(items_max.len(), BATCH_REQUESTS_MAX);
             assert_eq!(
                 field(&items_max[BATCH_REQUESTS_MAX - 1], "id").as_i64(),
-                Some((BATCH_REQUESTS_MAX - 1) as i64)
+                Some(
+                    i64::try_from(BATCH_REQUESTS_MAX - 1).expect("batch request index fits in i64")
+                )
             );
             assert!(field(&items_max[BATCH_REQUESTS_MAX - 1], "result").is_null());
 
@@ -2467,7 +2471,9 @@ mod tests {
                 Some("batch exceeds maximum length")
             );
 
-            let _ = shutdown_tx.send(true);
+            shutdown_tx
+                .send(true)
+                .expect("server is listening for shutdown");
             tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
                 .await
                 .expect("server shutdown timed out")
@@ -2496,7 +2502,9 @@ mod tests {
                 Some("response exceeds maximum size")
             );
 
-            let _ = small_shutdown_tx.send(true);
+            small_shutdown_tx
+                .send(true)
+                .expect("small server is listening for shutdown");
             tokio::time::timeout(std::time::Duration::from_secs(2), small_serve_task)
                 .await
                 .expect("small server shutdown timed out")
