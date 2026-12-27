@@ -1923,7 +1923,7 @@ fn map_send_error(error: crate::mempool_accept::SendError) -> RpcError {
         crate::mempool_accept::SendError::Confirmed => {
             RpcError::new(ERR_ELECTRUM, "transaction already in block chain")
         }
-        crate::mempool_accept::SendError::FeeTooHigh { .. } => {
+        crate::mempool_accept::SendError::FeeTooHigh(_) => {
             RpcError::new(ERR_ELECTRUM, "transaction fee rate exceeds maximum")
         }
         crate::mempool_accept::SendError::Accept(crate::mempool_accept::Error::Reject(reject)) => {

@@ -86,10 +86,7 @@ pub(crate) fn check_package(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PackageTxReject {
     Policy(Reject),
-    FeeTooHigh {
-        tested: Tested,
-        sat_per_kvb_max: u64,
-    },
+    FeeTooHigh(FeeTooHigh),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -905,13 +902,44 @@ impl Tested {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeeTooHigh {
+    tested: Tested,
+    sat_per_kvb_max: std::num::NonZeroU64,
+}
+
+impl FeeTooHigh {
+    pub(crate) fn check(
+        tested: Tested,
+        sat_per_kvb_max: Option<std::num::NonZeroU64>,
+    ) -> Result<(), FeeTooHigh> {
+        assert!(tested.virtual_size > 0);
+        let Some(sat_per_kvb_max) = sat_per_kvb_max else {
+            return Ok(());
+        };
+        if exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
+            Err(FeeTooHigh {
+                tested,
+                sat_per_kvb_max,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn tested(self) -> Tested {
+        self.tested
+    }
+
+    pub(crate) fn sat_per_kvb_max(self) -> std::num::NonZeroU64 {
+        self.sat_per_kvb_max
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SendError {
     Accept(Error),
     Confirmed,
-    FeeTooHigh {
-        tested: Tested,
-        sat_per_kvb_max: u64,
-    },
+    FeeTooHigh(FeeTooHigh),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -923,11 +951,13 @@ pub(crate) enum Sent {
 pub(crate) fn exceeds_fee_rate(
     fee: crate::transaction::Amount,
     virtual_size: usize,
-    sat_per_kvb_max: u64,
+    sat_per_kvb_max: std::num::NonZeroU64,
 ) -> bool {
-    let fee_max = crate::policy::fee_at_rate(sat_per_kvb_max, virtual_size);
-    let fee = u64::try_from(fee.satoshis()).unwrap_or(0);
-    fee_max > 0 && fee > fee_max
+    assert!(virtual_size > 0);
+    let fee_max = crate::policy::fee_at_rate(sat_per_kvb_max.get(), virtual_size);
+    assert!(fee_max > 0);
+    let fee = u64::try_from(fee.satoshis()).expect("mempool fee is non-negative");
+    fee > fee_max
 }
 
 fn check_unknown(
@@ -1361,10 +1391,7 @@ fn stage_subpackage_tx(
 
 enum SingleAttemptError {
     Reject(Reject),
-    FeeTooHigh {
-        tested: Tested,
-        sat_per_kvb_max: u64,
-    },
+    FeeTooHigh(FeeTooHigh),
     Fault(Fault),
 }
 
@@ -1386,10 +1413,7 @@ enum SubPackageFailure {
     Parent(Reject),
     Child(Reject),
     Package(Reject),
-    FeeTooHigh {
-        tested: Tested,
-        sat_per_kvb_max: u64,
-    },
+    FeeTooHigh(FeeTooHigh),
     Fault(Fault),
 }
 
@@ -1597,7 +1621,7 @@ impl crate::mempool::Mempool {
         &mut self,
         chain: &mut crate::chain::ChainInner,
         transaction: crate::transaction::Transaction,
-        sat_per_kvb_max: u64,
+        sat_per_kvb_max: Option<std::num::NonZeroU64>,
         now: u64,
     ) -> Result<(Tested, Vec<crate::mempool::Hash>), SingleAttemptError> {
         let txid = transaction.txid();
@@ -1610,18 +1634,8 @@ impl crate::mempool::Mempool {
                 Err(Error::Reject(reject)) => return Err(SingleAttemptError::Reject(reject)),
                 Err(Error::Fault(fault)) => return Err(SingleAttemptError::Fault(fault)),
             };
-        if sat_per_kvb_max > 0
-            && exceeds_fee_rate(
-                staged.tested.fee,
-                staged.tested.virtual_size,
-                sat_per_kvb_max,
-            )
-        {
-            return Err(SingleAttemptError::FeeTooHigh {
-                tested: staged.tested,
-                sat_per_kvb_max,
-            });
-        }
+        FeeTooHigh::check(staged.tested, sat_per_kvb_max)
+            .map_err(SingleAttemptError::FeeTooHigh)?;
         let replaced = changes.removed_txids();
         changes
             .commit(now)
@@ -1642,7 +1656,7 @@ impl crate::mempool::Mempool {
         chain: &mut crate::chain::ChainInner,
         parent: crate::transaction::Transaction,
         child: crate::transaction::Transaction,
-        sat_per_kvb_max: u64,
+        sat_per_kvb_max: Option<std::num::NonZeroU64>,
         now: u64,
     ) -> Result<SubPackageAccepted, SubPackageFailure> {
         let parent_txid = parent.txid();
@@ -1680,6 +1694,10 @@ impl crate::mempool::Mempool {
             .virtual_size
             .saturating_add(child_staged.tested.virtual_size);
         assert!(package_vsize > 0);
+        let package_tested = Tested {
+            fee: package_fee,
+            virtual_size: package_vsize,
+        };
         let min_fee_rate = changes.min_fee_rate(now);
         if let Err(detail) = check_fee(package_fee, package_vsize, min_fee_rate) {
             return Err(SubPackageFailure::Package(Reject::Detailed(detail)));
@@ -1691,15 +1709,8 @@ impl crate::mempool::Mempool {
         ) {
             return Err(SubPackageFailure::Child(Reject::Detailed(detail)));
         }
-        if sat_per_kvb_max > 0 && exceeds_fee_rate(package_fee, package_vsize, sat_per_kvb_max) {
-            return Err(SubPackageFailure::FeeTooHigh {
-                tested: Tested {
-                    fee: package_fee,
-                    virtual_size: package_vsize,
-                },
-                sat_per_kvb_max,
-            });
-        }
+        FeeTooHigh::check(package_tested, sat_per_kvb_max)
+            .map_err(SubPackageFailure::FeeTooHigh)?;
         let mut all_conflicts =
             Vec::with_capacity(parent_staged.conflicts.len() + child_staged.conflicts.len());
         push_unique_hashes(
@@ -1710,18 +1721,12 @@ impl crate::mempool::Mempool {
                 .chain(child_staged.conflicts),
         );
         if !all_conflicts.is_empty() {
-            check_replacement_fee(
-                &mut changes,
-                &all_conflicts,
-                Tested {
-                    fee: package_fee,
-                    virtual_size: package_vsize,
+            check_replacement_fee(&mut changes, &all_conflicts, package_tested).map_err(
+                |error| match error {
+                    Error::Reject(reject) => SubPackageFailure::Package(reject),
+                    Error::Fault(fault) => SubPackageFailure::Fault(fault),
                 },
-            )
-            .map_err(|error| match error {
-                Error::Reject(reject) => SubPackageFailure::Package(reject),
-                Error::Fault(fault) => SubPackageFailure::Fault(fault),
-            })?;
+            )?;
         }
         if changes.is_oversized() {
             return Err(SubPackageFailure::Package(Reject::Rule(
@@ -1800,6 +1805,7 @@ impl crate::mempool::Mempool {
         }
         let tx_count = transactions.len();
         assert!(tx_count <= PACKAGE_COUNT_MAX);
+        let sat_per_kvb_max = std::num::NonZeroU64::new(sat_per_kvb_max);
 
         let mut tx_results: Vec<Option<PackageTxResult>> = vec![None; tx_count];
         let mut replaced_transactions: Vec<crate::mempool::Hash> = Vec::new();
@@ -1850,17 +1856,15 @@ impl crate::mempool::Mempool {
                     self.count_accept_error();
                     return Err(fault);
                 }
-                Err(SingleAttemptError::FeeTooHigh {
-                    tested,
-                    sat_per_kvb_max,
-                }) => {
+                Err(SingleAttemptError::FeeTooHigh(fee_too_high)) => {
+                    assert_eq!(Some(fee_too_high.sat_per_kvb_max()), sat_per_kvb_max);
+                    assert!(tx_results[index].is_none());
                     tx_results[index] = Some(PackageTxResult {
                         txid,
                         wtxid,
-                        outcome: PackageTxOutcome::Rejected(PackageTxReject::FeeTooHigh {
-                            tested,
-                            sat_per_kvb_max,
-                        }),
+                        outcome: PackageTxOutcome::Rejected(PackageTxReject::FeeTooHigh(
+                            fee_too_high,
+                        )),
                     });
                 }
                 Err(SingleAttemptError::Reject(reject)) => {
@@ -1945,28 +1949,22 @@ impl crate::mempool::Mempool {
                                 self.count_accept_error();
                                 return Err(fault);
                             }
-                            Err(SubPackageFailure::FeeTooHigh {
-                                tested,
-                                sat_per_kvb_max,
-                            }) => {
+                            Err(SubPackageFailure::FeeTooHigh(fee_too_high)) => {
+                                assert_eq!(Some(fee_too_high.sat_per_kvb_max()), sat_per_kvb_max);
+                                assert!(tx_results[parent.index].is_none());
+                                assert!(tx_results[index].is_none());
                                 tx_results[parent.index] = Some(PackageTxResult {
                                     txid: parent.txid,
                                     wtxid: parent.wtxid,
                                     outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh {
-                                            tested,
-                                            sat_per_kvb_max,
-                                        },
+                                        PackageTxReject::FeeTooHigh(fee_too_high),
                                     ),
                                 });
                                 tx_results[index] = Some(PackageTxResult {
                                     txid,
                                     wtxid,
                                     outcome: PackageTxOutcome::Rejected(
-                                        PackageTxReject::FeeTooHigh {
-                                            tested,
-                                            sat_per_kvb_max,
-                                        },
+                                        PackageTxReject::FeeTooHigh(fee_too_high),
                                     ),
                                 });
                             }
@@ -2053,17 +2051,12 @@ impl crate::mempool::Mempool {
         if self.get(txid).is_some() {
             return Ok(Sent::AlreadyInMempool);
         }
-        if sat_per_kvb_max > 0 {
+        if let Some(sat_per_kvb_max) = std::num::NonZeroU64::new(sat_per_kvb_max) {
             let results = self
                 .test_accept(chain, vec![transaction.clone()], now)
                 .map_err(|fault| self.send_fault(fault))?;
-            if let Some(&Ok(tested)) = results.first()
-                && exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max)
-            {
-                return Err(SendError::FeeTooHigh {
-                    tested,
-                    sat_per_kvb_max,
-                });
+            if let Some(&Ok(tested)) = results.first() {
+                FeeTooHigh::check(tested, Some(sat_per_kvb_max)).map_err(SendError::FeeTooHigh)?;
             }
         }
         match self.accept(chain, transaction, now) {
@@ -4428,15 +4421,18 @@ mod tests {
             );
             assert_eq!(reject.to_string(), text);
         }
+        let max_rate = std::num::NonZeroU64::new(10_000).unwrap();
+        let expected_fee_too_high = super::FeeTooHigh::check(
+            super::Tested {
+                fee: satoshis(50_000),
+                virtual_size,
+            },
+            Some(max_rate),
+        )
+        .unwrap_err();
         assert_eq!(
-            open.send(&mut chain, costly, 10_000, 0),
-            Err(super::SendError::FeeTooHigh {
-                tested: super::Tested {
-                    fee: satoshis(50_000),
-                    virtual_size,
-                },
-                sat_per_kvb_max: 10_000,
-            })
+            open.send(&mut chain, costly, max_rate.get(), 0),
+            Err(super::SendError::FeeTooHigh(expected_fee_too_high))
         );
 
         assert_eq!(open.accept(&mut chain, cheap.clone(), 0), Ok(()));
@@ -4896,5 +4892,81 @@ mod tests {
                 .collect();
             assert_eq!(counted, [(detail.name(), 1)]);
         }
+    }
+
+    #[test]
+    fn accept_package_fee_too_high_enforces_limit_boundaries_for_single_and_1p1c() {
+        let mut chain = chain_with(&[VALUE; 2]);
+        let mut pool = pool(100_000_000);
+        let max_rate = std::num::NonZeroU64::new(10_000).unwrap();
+
+        let boundary_vsize = 200;
+        let boundary_fee = crate::policy::fee_at_rate(max_rate.get(), boundary_vsize);
+        let at_limit = super::Tested {
+            fee: satoshis(i64::try_from(boundary_fee).unwrap()),
+            virtual_size: boundary_vsize,
+        };
+        let over_limit = super::Tested {
+            fee: satoshis(i64::try_from(boundary_fee + 1).unwrap()),
+            virtual_size: boundary_vsize,
+        };
+        assert_eq!(super::FeeTooHigh::check(over_limit, None), Ok(()));
+        assert_eq!(super::FeeTooHigh::check(at_limit, Some(max_rate)), Ok(()));
+        let rejected = super::FeeTooHigh::check(over_limit, Some(max_rate)).unwrap_err();
+        assert_eq!(rejected.tested(), over_limit);
+        assert_eq!(rejected.sat_per_kvb_max(), max_rate);
+
+        let single = spend(&[confirmed(1)], &[VALUE - 50_000]);
+        let single_vsize = single.weight().div_ceil(4);
+        let single_result = pool
+            .accept_package(&mut chain, vec![single.clone()], max_rate.get(), 0)
+            .unwrap();
+        assert_eq!(single_result.package_msg(), "transaction failed");
+        let expected_single = super::FeeTooHigh::check(
+            super::Tested {
+                fee: satoshis(50_000),
+                virtual_size: single_vsize,
+            },
+            Some(max_rate),
+        )
+        .unwrap_err();
+        assert_eq!(
+            single_result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_single))
+        );
+        assert!(pool.get(single.txid()).is_none());
+
+        let coin = |tag| (confirmed(tag), vec![vec![OP_TRUE]]);
+        let parent = anchored(3, &[coin(2)], VALUE);
+        let child = spend_with(3, &inputs_of(&parent), plain_outputs(&[VALUE - 50_000]));
+        let package_vsize = parent.weight().div_ceil(4) + child.weight().div_ceil(4);
+        let expected_package = super::FeeTooHigh::check(
+            super::Tested {
+                fee: satoshis(50_000),
+                virtual_size: package_vsize,
+            },
+            Some(max_rate),
+        )
+        .unwrap_err();
+        let package_result = pool
+            .accept_package(
+                &mut chain,
+                vec![parent.clone(), child.clone()],
+                max_rate.get(),
+                0,
+            )
+            .unwrap();
+        assert_eq!(package_result.package_msg(), "transaction failed");
+        assert_eq!(
+            package_result.tx_results()[0].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_package))
+        );
+        assert_eq!(
+            package_result.tx_results()[1].outcome,
+            super::PackageTxOutcome::Rejected(super::PackageTxReject::FeeTooHigh(expected_package))
+        );
+        assert!(pool.get(parent.txid()).is_none());
+        assert!(pool.get(child.txid()).is_none());
+        pool.assert_consistent();
     }
 }

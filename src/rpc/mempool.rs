@@ -677,10 +677,9 @@ fn package_tx_result_json(result: &crate::mempool_accept::PackageTxResult) -> cr
         PackageTxOutcome::Rejected(reject) => {
             let message = match reject {
                 crate::mempool_accept::PackageTxReject::Policy(reject) => reject.to_string(),
-                crate::mempool_accept::PackageTxReject::FeeTooHigh {
-                    tested,
-                    sat_per_kvb_max,
-                } => fee_too_high_details(*tested, *sat_per_kvb_max),
+                crate::mempool_accept::PackageTxReject::FeeTooHigh(fee_too_high) => {
+                    fee_too_high_details(*fee_too_high)
+                }
             };
             entries.push((String::from("error"), crate::json::Value::String(message)));
         }
@@ -784,9 +783,17 @@ fn orphan_json(
     crate::json::Value::Object(entries)
 }
 
-fn fee_too_high_details(tested: crate::mempool_accept::Tested, sat_per_kvb_max: u64) -> String {
+fn fee_too_high_details(fee_too_high: crate::mempool_accept::FeeTooHigh) -> String {
+    let tested = fee_too_high.tested();
+    let sat_per_kvb_max = fee_too_high.sat_per_kvb_max();
+    assert!(tested.virtual_size > 0);
+    assert!(crate::mempool_accept::exceeds_fee_rate(
+        tested.fee,
+        tested.virtual_size,
+        sat_per_kvb_max,
+    ));
     let actual = rate_value(tested.sat_per_kvb()).to_json();
-    let max = rate_value(sat_per_kvb_max).to_json();
+    let max = rate_value(sat_per_kvb_max.get()).to_json();
     format!(
         "Fee rate {actual} BTC/kvB exceeds maximum configured by user (maxfeerate: {max} BTC/kvB)"
     )
@@ -823,10 +830,12 @@ fn test_json(
             return refused(reject.reason(), Some(reject.to_string()));
         }
     };
-    if crate::mempool_accept::exceeds_fee_rate(tested.fee, tested.virtual_size, sat_per_kvb_max) {
+    if let Err(fee_too_high) =
+        crate::mempool_accept::FeeTooHigh::check(tested, std::num::NonZeroU64::new(sat_per_kvb_max))
+    {
         return refused(
             String::from("max-fee-exceeded"),
-            Some(fee_too_high_details(tested, sat_per_kvb_max)),
+            Some(fee_too_high_details(fee_too_high)),
         );
     }
     let fees = super::object([
@@ -877,13 +886,9 @@ fn send_error(error: crate::mempool_accept::SendError) -> super::RpcError {
             RPC_VERIFY_ALREADY_IN_UTXO_SET,
             "Transaction outputs already in utxo set",
         ),
-        SendError::FeeTooHigh {
-            tested,
-            sat_per_kvb_max,
-        } => super::RpcError::new(
-            super::RPC_VERIFY_ERROR,
-            fee_too_high_details(tested, sat_per_kvb_max),
-        ),
+        SendError::FeeTooHigh(fee_too_high) => {
+            super::RpcError::new(super::RPC_VERIFY_ERROR, fee_too_high_details(fee_too_high))
+        }
     }
 }
 
@@ -2875,6 +2880,22 @@ pub(super) mod tests {
                 )
             ),
             error(-25, &expected_burn_error)
+        );
+        let second_burn_txid = crate::chain::hash_display(burn_second.txid()).to_string();
+        let expected_second_burn_error = format!(
+            "Unspendable output exceeds maximum configured by user (maxburnamount) at index 2 ({second_burn_txid})"
+        );
+        assert_eq!(
+            rpc.error(
+                "submitpackage",
+                &format!(
+                    r#"[["{}","{}","{}"], 0.1, 0.00001]"#,
+                    hex(&clean_tx),
+                    hex(&burn_first),
+                    hex(&burn_second)
+                )
+            ),
+            error(-25, &expected_second_burn_error)
         );
         assert_eq!(rpc.result("getrawmempool", "[]"), "[]");
     }
