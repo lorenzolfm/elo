@@ -11,6 +11,20 @@ work="$(mktemp --directory)"
 trap 'rm --recursive --force -- "$work"' EXIT
 export REGISTRY_AUTH_FILE="$work/auth.json"
 
+retry() {
+  local delay status
+  for delay in 5 10 20; do
+    status=0
+    "$@" || status=$?
+    if (( status == 0 )); then
+      return 0
+    fi
+    echo "exit code $status, next try in ${delay}s: $*" >&2
+    sleep "$delay"
+  done
+  "$@"
+}
+
 keep_build() {
   local roots=/nix/var/nix/gcroots/deploy
   if [ -d "$roots" ] && [ -w "$roots" ]; then
@@ -20,6 +34,10 @@ keep_build() {
 
 registry() {
   skopeo --tmpdir "$work" --command-timeout 5m "$@"
+}
+
+login() {
+  registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
 }
 
 copy() {
@@ -38,8 +56,13 @@ built_from() {
 }
 
 main_tip() {
-  timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
+  retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
   git rev-parse FETCH_HEAD
+}
+
+clone_homelab() {
+  rm --recursive --force -- "$1" \
+    && timeout 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$1"
 }
 
 is_ancestor() {
@@ -79,7 +102,7 @@ if [[ $built != "$sha" ]]; then
   exit 1
 fi
 
-registry login --username "$GHCR_USERNAME" --password-stdin ghcr.io <<< "$GHCR_TOKEN"
+retry login
 unset GHCR_USERNAME GHCR_TOKEN
 
 copy --digestfile "$work/digest" "docker-archive:$ELO_IMAGE" "docker://$repository:sha-$sha"
@@ -88,10 +111,10 @@ if [[ ! $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
   echo "the push of $sha gave no digest: $digest" >&2
   exit 1
 fi
-copy "docker://$repository@$digest" "docker://$repository:$sha"
+copy --preserve-digests "docker://$repository@$digest" "docker://$repository:$sha"
 tip="$(main_tip)"
 if [[ $tip == "$sha" ]]; then
-  copy "docker://$repository@$digest" "docker://$repository:main"
+  copy --preserve-digests "docker://$repository@$digest" "docker://$repository:main"
 fi
 
 export GH_TOKEN="$HOMELAB_REPO_TOKEN" GIT_TERMINAL_PROMPT=0
@@ -101,7 +124,7 @@ export GIT_CONFIG_VALUE_0='!gh auth git-credential'
 
 for attempt in 1 2 3; do
   homelab="$work/homelab-$attempt"
-  timeout 2m git clone --quiet --depth 1 --branch main https://github.com/lorenzolfm/homelab.git "$homelab"
+  retry clone_homelab "$homelab"
   deployed="$(pinned "$homelab")"
   if [[ $deployed == "$sha" ]]; then
     keep_build
