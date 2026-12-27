@@ -50,6 +50,40 @@ const GET_TX_OUT_SET_INFO_ARGS: [super::HelpArg; 3] = [
     },
 ];
 
+const DUMP_TX_OUT_SET_ARGS: [super::HelpArg; 3] = [
+    super::HelpArg {
+        name: "path",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Required,
+        description: "Path to the output snapshot file",
+    },
+    super::HelpArg {
+        name: "type",
+        aliases: &[],
+        arg_type: "string",
+        requirement: super::Requirement::Optional {
+            default: "\"latest\"",
+        },
+        description: "The type of snapshot to write: \"latest\"",
+    },
+    super::HelpArg {
+        name: "options",
+        aliases: &[],
+        arg_type: "json object",
+        requirement: super::Requirement::Optional { default: "{}" },
+        description: "Optional snapshot options object",
+    },
+];
+
+const LOAD_TX_OUT_SET_ARGS: [super::HelpArg; 1] = [super::HelpArg {
+    name: "path",
+    aliases: &[],
+    arg_type: "string",
+    requirement: super::Requirement::Required,
+    description: "Path to the UTXO snapshot file to load",
+}];
+
 pub(super) const GET_TX_OUT_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "gettxout",
@@ -91,6 +125,64 @@ pub(super) const GET_TX_OUT_SET_INFO_HELP: super::HelpEntry = super::HelpEntry {
   \"hash_serialized_3\": \"hex\",    (string, optional) The hash of the set, absent when hash_type is none
   \"total_amount\": n,             (numeric) The sum of the values in BTC
   \"transactions\": n              (numeric) The number of transactions with unspent outputs
+}",
+};
+
+pub(super) const DUMP_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "dumptxoutset",
+    synopsis: "dumptxoutset \"path\" ( \"type\" options )",
+    description: "Writes the serialized UTXO set to a file for use with loadtxoutset. Not available in a batch.",
+    args: &DUMP_TX_OUT_SET_ARGS,
+    result: "\
+{
+  \"coins_written\": n,            (numeric) The number of coins written in the snapshot
+  \"base_hash\": \"hex\",            (string) The hash of the base of the snapshot
+  \"base_height\": n,              (numeric) The height of the base of the snapshot
+  \"path\": \"str\",                 (string) The path that the snapshot was written to
+  \"txoutset_hash\": \"hex\",        (string) The hash of the UTXO set contents
+  \"nchaintx\": n                  (numeric) The number of transactions in the chain up to and including the base block
+}",
+};
+
+pub(super) const LOAD_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "loadtxoutset",
+    synopsis: "loadtxoutset \"path\"",
+    description: "Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch.",
+    args: &LOAD_TX_OUT_SET_ARGS,
+    result: "\
+{
+  \"coins_loaded\": n,             (numeric) The number of coins loaded from the snapshot
+  \"tip_hash\": \"hex\",             (string) The hash of the base of the snapshot
+  \"base_height\": n,              (numeric) The height of the base of the snapshot
+  \"path\": \"str\"                  (string) The path that the snapshot was loaded from
+}",
+};
+
+pub(super) const GET_CHAIN_STATES_HELP: super::HelpEntry = super::HelpEntry {
+    category: super::HelpCategory::Blockchain,
+    name: "getchainstates",
+    synopsis: "getchainstates",
+    description: "Returns information about active chainstates.",
+    args: &[],
+    result: "\
+{
+  \"headers\": n,                  (numeric) The number of headers seen so far
+  \"chainstates\": [
+    {
+      \"blocks\": n,               (numeric) Number of blocks in this chainstate
+      \"bestblockhash\": \"hex\",    (string) Blockhash of the tip
+      \"bits\": \"hex\",             (string) nBits: compact representation of the block difficulty target
+      \"target\": \"hex\",           (string) The difficulty target
+      \"difficulty\": n,           (numeric) Difficulty of the tip
+      \"verificationprogress\": n, (numeric) Progress towards the network tip
+      \"coins_tip_hash\": \"hex\",   (string) The hash of the UTXO set tip block
+      \"coins_db_cache_bytes\": n, (numeric) Size of the UTXO cache in bytes
+      \"snapshot_blockhash\": \"hex\", (string, optional) Base blockhash of the assumeutxo snapshot
+      \"validated\": bool          (boolean) Whether this chainstate has been fully validated from genesis
+    }
+  ]
 }",
 };
 
@@ -205,6 +297,275 @@ fn set_info_params(params: super::Params) -> Result<crate::utxo::UtxoSetHash, su
     Ok(hash)
 }
 
+fn require_path_param(
+    value: Option<&crate::json::Value>,
+) -> Result<std::path::PathBuf, super::RpcError> {
+    let raw = value
+        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: path"))?
+        .as_str()
+        .ok_or_else(|| {
+            super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not a string as expected",
+            )
+        })?;
+    if raw.is_empty() {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "path must not be empty",
+        ));
+    }
+    Ok(std::path::PathBuf::from(raw))
+}
+
+fn dump_tx_out_set_params(params: super::Params) -> Result<std::path::PathBuf, super::RpcError> {
+    let [path, dump_type, options] = super::take_params(params, &DUMP_TX_OUT_SET_ARGS)?;
+    let path = require_path_param(path.as_ref())?;
+    match super::optional_str_param(dump_type.as_ref())? {
+        None | Some("latest") => {}
+        Some("rollback") => {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                "rollback snapshot type is not supported, use latest",
+            ));
+        }
+        Some(other) => {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("'{other}' is not a valid snapshot type"),
+            ));
+        }
+    }
+    if let Some(value) = options.as_ref().filter(|v| !v.is_null()) {
+        let crate::json::Value::Object(entries) = value else {
+            return Err(super::RpcError::new(
+                super::RPC_TYPE_ERROR,
+                "JSON value is not an object as expected",
+            ));
+        };
+        if let Some((key, _)) = entries.first() {
+            return Err(super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!("Unsupported dumptxoutset option '{key}'"),
+            ));
+        }
+    }
+    Ok(path)
+}
+
+fn load_tx_out_set_params(params: super::Params) -> Result<std::path::PathBuf, super::RpcError> {
+    let [path] = super::take_params(params, &LOAD_TX_OUT_SET_ARGS)?;
+    require_path_param(path.as_ref())
+}
+
+fn dump_info_json(info: &crate::utxo::DumpTxOutSetInfo) -> crate::json::Value {
+    super::object([
+        (
+            "coins_written",
+            crate::json::Value::unsigned(info.coins_written),
+        ),
+        (
+            "base_hash",
+            crate::json::Value::String(crate::chain::hash_display(info.base_hash).to_string()),
+        ),
+        (
+            "base_height",
+            crate::json::Value::unsigned(super::usize_to_u64(info.base_height)),
+        ),
+        (
+            "path",
+            crate::json::Value::String(info.path.to_string_lossy().into_owned()),
+        ),
+        (
+            "txoutset_hash",
+            crate::json::Value::String(crate::chain::hash_display(info.txoutset_hash).to_string()),
+        ),
+        ("nchaintx", crate::json::Value::unsigned(info.nchaintx)),
+    ])
+}
+
+fn load_info_json(info: &crate::chain::LoadTxOutSetInfo) -> crate::json::Value {
+    super::object([
+        (
+            "coins_loaded",
+            crate::json::Value::unsigned(info.coins_loaded),
+        ),
+        (
+            "tip_hash",
+            crate::json::Value::String(crate::chain::hash_display(info.tip_hash).to_string()),
+        ),
+        (
+            "base_height",
+            crate::json::Value::unsigned(super::usize_to_u64(info.base_height)),
+        ),
+        (
+            "path",
+            crate::json::Value::String(info.path.to_string_lossy().into_owned()),
+        ),
+    ])
+}
+
+fn chain_states_json(info: &crate::chain::ChainStatesInfo) -> crate::json::Value {
+    let chainstates = info
+        .chainstates
+        .iter()
+        .map(|state| {
+            let mut fields = vec![
+                (
+                    String::from("blocks"),
+                    crate::json::Value::unsigned(super::usize_to_u64(state.blocks)),
+                ),
+                (
+                    String::from("bestblockhash"),
+                    crate::json::Value::String(
+                        crate::chain::hash_display(state.best_block_hash).to_string(),
+                    ),
+                ),
+                (
+                    String::from("bits"),
+                    crate::json::Value::String(format!("{:08x}", state.bits)),
+                ),
+                (
+                    String::from("target"),
+                    crate::json::Value::String(super::hex_lower(&state.target)),
+                ),
+                (
+                    String::from("difficulty"),
+                    crate::json::Value::float(state.difficulty),
+                ),
+                (
+                    String::from("verificationprogress"),
+                    crate::json::Value::float(state.verification_progress),
+                ),
+                (
+                    String::from("coins_tip_hash"),
+                    crate::json::Value::String(
+                        crate::chain::hash_display(state.coins_tip_hash).to_string(),
+                    ),
+                ),
+                (
+                    String::from("coins_db_cache_bytes"),
+                    crate::json::Value::unsigned(state.coins_db_cache_bytes),
+                ),
+            ];
+            if let Some(snapshot_hash) = state.snapshot_blockhash {
+                fields.push((
+                    String::from("snapshot_blockhash"),
+                    crate::json::Value::String(
+                        crate::chain::hash_display(snapshot_hash).to_string(),
+                    ),
+                ));
+            }
+            fields.push((
+                String::from("validated"),
+                crate::json::Value::Bool(state.validated),
+            ));
+            crate::json::Value::Object(fields)
+        })
+        .collect();
+    super::object([
+        (
+            "headers",
+            crate::json::Value::unsigned(super::usize_to_u64(info.headers)),
+        ),
+        ("chainstates", crate::json::Value::Array(chainstates)),
+    ])
+}
+
+fn dump_error(error: crate::chain_owner::DumpTxOutSetCallError) -> super::RpcError {
+    match error {
+        crate::chain_owner::DumpTxOutSetCallError::ReadUtxo(error) => read_error(error),
+        crate::chain_owner::DumpTxOutSetCallError::Dump(
+            crate::utxo::DumpSnapshotError::FileExists,
+        ) => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "File already exists; refusing to overwrite existing snapshot file",
+        ),
+        crate::chain_owner::DumpTxOutSetCallError::Dump(
+            crate::utxo::DumpSnapshotError::Interrupted,
+        ) => super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down"),
+        crate::chain_owner::DumpTxOutSetCallError::Dump(
+            crate::utxo::DumpSnapshotError::Storage(error),
+        ) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Unable to read UTXO set: {error}"),
+        ),
+        crate::chain_owner::DumpTxOutSetCallError::Dump(
+            crate::utxo::DumpSnapshotError::Snapshot(error),
+        ) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            format!("Unable to write UTXO snapshot: {error}"),
+        ),
+    }
+}
+
+fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
+    use crate::chain::LoadSnapshotError;
+    match error {
+        LoadSnapshotError::SnapshotAlreadyActive => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            "Unable to load UTXO snapshot, assumeutxo block hash already active",
+        ),
+        LoadSnapshotError::CommitInFlight => {
+            super::RpcError::new(super::RPC_INTERNAL_ERROR, "Storage commit in flight")
+        }
+        LoadSnapshotError::Io(error) => super::RpcError::new(
+            super::RPC_MISC_ERROR,
+            format!("Unable to open UTXO snapshot: {error}"),
+        ),
+        LoadSnapshotError::Snapshot(error) => super::RpcError::new(
+            super::RPC_DESERIALIZATION_ERROR,
+            format!("Unable to parse UTXO snapshot: {error}"),
+        ),
+        LoadSnapshotError::NetworkMismatch { expected, found } => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Snapshot network magic mismatch: expected {expected:?}, found {found:?}"),
+        ),
+        LoadSnapshotError::BlockNotInHeaderChain(hash) => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!(
+                "A block corresponding to snapshot base blockhash {} is not in the validated header chain",
+                crate::chain::hash_display(hash)
+            ),
+        ),
+        LoadSnapshotError::BlockNotAheadOfTip {
+            snapshot_height,
+            connected_height,
+        } => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!(
+                "Snapshot height {snapshot_height} is not ahead of current chain tip height {connected_height}"
+            ),
+        ),
+        LoadSnapshotError::UnknownSnapshotBlock { height, hash } => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!(
+                "Assumeutxo parameters are not known for snapshot block {} at height {height}",
+                crate::chain::hash_display(hash)
+            ),
+        ),
+        LoadSnapshotError::CoinHeightExceedsSnapshot {
+            coin_height,
+            snapshot_height,
+        } => super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("Snapshot coin height {coin_height} exceeds snapshot height {snapshot_height}"),
+        ),
+        LoadSnapshotError::UtxoHashMismatch { expected, actual } => super::RpcError::new(
+            super::RPC_VERIFY_ERROR,
+            format!(
+                "Snapshot UTXO hash mismatch: expected {}, got {}",
+                crate::chain::hash_display(expected),
+                crate::chain::hash_display(actual)
+            ),
+        ),
+        LoadSnapshotError::Storage(error) => super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            format!("Unable to persist UTXO snapshot: {error}"),
+        ),
+    }
+}
+
 impl super::Server {
     pub(super) async fn get_tx_out(
         &self,
@@ -268,6 +629,91 @@ impl super::Server {
                 })),
             }),
         }
+    }
+
+    async fn dump_utxo_set(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+        if self.is_stopping() {
+            return Err(shutting_down());
+        }
+        let mut stop = self.stop.subscribe();
+        let stopped = stop.wait_for(|stopping| *stopping);
+        crate::http::unless(self.chain.dump_tx_out_set(path), stopped)
+            .await
+            .map_err(|_| shutting_down())?
+            .map_err(super::chain_unavailable)?
+            .map(|info| dump_info_json(&info))
+            .map_err(dump_error)
+    }
+
+    pub(super) async fn answer_dump_tx_out_set(
+        &self,
+        params: super::Params,
+        reply: super::ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        let started =
+            dump_tx_out_set_params(params).and_then(|path| Ok((path, self.wait_permit()?)));
+        match started {
+            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
+                .await
+                .into(),
+            Ok((path, permit)) => crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(super::reply_singleton(reply, async move |target| {
+                    super::encode_reply(&self.dump_utxo_set(path).await?, target)
+                })),
+            }),
+        }
+    }
+
+    async fn load_utxo_set(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<crate::json::Value, super::RpcError> {
+        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+        if self.is_stopping() {
+            return Err(shutting_down());
+        }
+        let mut stop = self.stop.subscribe();
+        let stopped = stop.wait_for(|stopping| *stopping);
+        crate::http::unless(self.chain.load_tx_out_set(path), stopped)
+            .await
+            .map_err(|_| shutting_down())?
+            .map_err(super::chain_unavailable)?
+            .map(|info| load_info_json(&info))
+            .map_err(load_error)
+    }
+
+    pub(super) async fn answer_load_tx_out_set(
+        &self,
+        params: super::Params,
+        reply: super::ReplyMode,
+    ) -> crate::http::Answer<'_> {
+        let started =
+            load_tx_out_set_params(params).and_then(|path| Ok((path, self.wait_permit()?)));
+        match started {
+            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
+                .await
+                .into(),
+            Ok((path, permit)) => crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(super::reply_singleton(reply, async move |target| {
+                    super::encode_reply(&self.load_utxo_set(path).await?, target)
+                })),
+            }),
+        }
+    }
+
+    pub(super) async fn get_chain_states(&self) -> Result<crate::json::Value, super::RpcError> {
+        let info = self
+            .chain
+            .chain_states(crate::net::clock())
+            .await
+            .map_err(super::chain_unavailable)?;
+        Ok(chain_states_json(&info))
     }
 }
 
@@ -551,5 +997,112 @@ mod tests {
             assert_refused(start(&body("[]")).await).await;
             server.finish_waits().await;
         });
+    }
+
+    #[test]
+    fn dumptxoutset_loadtxoutset_and_getchainstates_rpc_behavior_and_batch_exclusion() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-assumeutxo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot_path = dir.join("snapshot.dat");
+        let snapshot_str = snapshot_path.to_str().unwrap();
+
+        let (chain, block) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("assumeutxo")).unwrap();
+        let auth = basic_auth(&server);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let block_hash_str = crate::chain::hash_display(block.header.hash()).to_string();
+        runtime.block_on(async {
+            let call = async |body: &str| {
+                let request = crate::http::Request {
+                    method: "POST",
+                    target: "/",
+                    authorization: Some(&auth),
+                    body: body.as_bytes(),
+                };
+                match server.answer(request).await {
+                    crate::http::Answer::Reply(reply) => reply,
+                    crate::http::Answer::Wait(wait) => {
+                        let response = wait.reply.await;
+                        drop(wait.permit);
+                        response
+                    }
+                }
+            };
+
+            let states = ok_json(
+                call(r#"{"jsonrpc":"2.0","id":1,"method":"getchainstates","params":[]}"#).await,
+            );
+            let result = field(&states, "result");
+            assert_eq!(field(result, "headers").as_i64(), Some(1));
+            let crate::json::Value::Array(chainstates) = field(result, "chainstates") else {
+                panic!("chainstates must be an array");
+            };
+            assert_eq!(chainstates.len(), 1);
+            assert_eq!(field(&chainstates[0], "blocks").as_i64(), Some(1));
+            assert_eq!(field(&chainstates[0], "validated"), &crate::json::Value::Bool(true));
+            assert_eq!(
+                field(&chainstates[0], "bestblockhash").as_str(),
+                Some(block_hash_str.as_str())
+            );
+
+            let dump_req = format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"dumptxoutset","params":["{snapshot_str}","latest"]}}"#
+            );
+            let dumped = ok_json(call(&dump_req).await);
+            let dump_result = field(&dumped, "result");
+            assert_eq!(field(dump_result, "coins_written").as_i64(), Some(1));
+            assert_eq!(field(dump_result, "base_height").as_i64(), Some(1));
+            assert_eq!(
+                field(dump_result, "base_hash").as_str(),
+                Some(block_hash_str.as_str())
+            );
+            assert!(snapshot_path.exists());
+
+            let overwrite = ok_json(call(&dump_req).await);
+            assert_eq!(field(field(&overwrite, "error"), "code").as_i64(), Some(-8));
+
+            let rollback = ok_json(
+                call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":3,"method":"dumptxoutset","params":["{snapshot_str}.2","rollback"]}}"#
+                ))
+                .await,
+            );
+            assert_eq!(field(field(&rollback, "error"), "code").as_i64(), Some(-8));
+
+            let batch = ok_json(
+                call(&format!(
+                    r#"[{{"jsonrpc":"2.0","id":4,"method":"dumptxoutset","params":["{snapshot_str}.3"]}},{{"jsonrpc":"2.0","id":5,"method":"loadtxoutset","params":["{snapshot_str}"]}}]"#
+                ))
+                .await,
+            );
+            let crate::json::Value::Array(items) = &batch else {
+                panic!("batch response must be an array");
+            };
+            assert_eq!(items.len(), 2);
+            assert_eq!(field(field(&items[0], "error"), "code").as_i64(), Some(-32600));
+            assert_eq!(field(field(&items[1], "error"), "code").as_i64(), Some(-32600));
+
+            let missing_load = ok_json(
+                call(&format!(
+                    r#"{{"jsonrpc":"2.0","id":6,"method":"loadtxoutset","params":["{snapshot_str}.missing"]}}"#
+                ))
+                .await,
+            );
+            assert_eq!(field(field(&missing_load, "error"), "code").as_i64(), Some(-1));
+
+            server.stop();
+            server.finish_waits().await;
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

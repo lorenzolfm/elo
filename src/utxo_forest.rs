@@ -5975,12 +5975,39 @@ impl<'a> LevelCursor<'a> {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum CoinVisitError<E> {
+    Forest(ForestError),
+    Visit(E),
+}
+
 fn for_each_coin_from_reader<G: GridBlockReader>(
     grid: &G,
     nursery_entries: Vec<TableEntry>,
     manifest: &LevelManifest,
     mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin),
 ) -> Result<(), ForestError> {
+    match try_for_each_coin_from_reader(
+        grid,
+        nursery_entries,
+        manifest,
+        |outpoint, coin| -> Result<(), std::convert::Infallible> {
+            visit(outpoint, coin);
+            Ok(())
+        },
+    ) {
+        Ok(()) => Ok(()),
+        Err(CoinVisitError::Forest(error)) => Err(error),
+        Err(CoinVisitError::Visit(never)) => match never {},
+    }
+}
+
+fn try_for_each_coin_from_reader<G: GridBlockReader, E>(
+    grid: &G,
+    nursery_entries: Vec<TableEntry>,
+    manifest: &LevelManifest,
+    mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin) -> Result<(), E>,
+) -> Result<(), CoinVisitError<E>> {
     let mut cursors: Vec<LevelCursor<'_>> =
         Vec::with_capacity(1 + manifest.levels[0].len() + (FOREST_LEVELS_COUNT - 1));
     let mut total_entries: usize = nursery_entries.len();
@@ -5995,14 +6022,15 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
         cursors.push(LevelCursor::from_entries(nursery_entries));
     }
     for table in manifest.levels[0].iter() {
-        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))?;
+        let cursor = LevelCursor::from_tables(grid, std::slice::from_ref(table))
+            .map_err(CoinVisitError::Forest)?;
         if cursor.current().is_some() {
             cursors.push(cursor);
         }
     }
     for level in &manifest.levels[1..] {
         if !level.is_empty() {
-            let cursor = LevelCursor::from_tables(grid, level)?;
+            let cursor = LevelCursor::from_tables(grid, level).map_err(CoinVisitError::Forest)?;
             if cursor.current().is_some() {
                 cursors.push(cursor);
             }
@@ -6030,10 +6058,12 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
                 .expect("heap cursor has current entry");
             assert_eq!(entry.outpoint(), outpoint);
             if let TableValue::Coin(coin) = &entry.value {
-                visit(outpoint, coin);
+                visit(outpoint, coin).map_err(CoinVisitError::Visit)?;
             }
         }
-        cursors[winner_index].advance(grid)?;
+        cursors[winner_index]
+            .advance(grid)
+            .map_err(CoinVisitError::Forest)?;
         if let Some(next) = cursors[winner_index].current() {
             assert!(next.outpoint() > outpoint);
             heap.push(std::cmp::Reverse((next.outpoint(), winner_index)));
@@ -6049,7 +6079,9 @@ fn for_each_coin_from_reader<G: GridBlockReader>(
             assert!(dup_index > winner_index);
             assert_eq!(heap.pop(), Some(std::cmp::Reverse((outpoint, dup_index))));
             popped += 1;
-            cursors[dup_index].advance(grid)?;
+            cursors[dup_index]
+                .advance(grid)
+                .map_err(CoinVisitError::Forest)?;
             if let Some(next) = cursors[dup_index].current() {
                 assert!(next.outpoint() > outpoint);
                 heap.push(std::cmp::Reverse((next.outpoint(), dup_index)));
@@ -6198,6 +6230,21 @@ impl CoinScan {
             return Ok(());
         };
         for_each_coin_from_reader(&reader, self.nursery_entries, &version.0, visit)
+    }
+
+    pub(crate) fn try_for_each_coin<E>(
+        self,
+        mut visit: impl FnMut(crate::transaction::NonNullOutPoint, &ForestCoin) -> Result<(), E>,
+    ) -> Result<(), CoinVisitError<E>> {
+        let Some(ScannedTables { version, reader }) = self.tables else {
+            for entry in &self.nursery_entries {
+                if let TableValue::Coin(coin) = &entry.value {
+                    visit(entry.outpoint(), coin).map_err(CoinVisitError::Visit)?;
+                }
+            }
+            return Ok(());
+        };
+        try_for_each_coin_from_reader(&reader, self.nursery_entries, &version.0, visit)
     }
 }
 
@@ -6962,6 +7009,12 @@ fn stream_kway_merge<G: GridReader + GridWriter>(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) enum SnapshotIngestError<E> {
+    Forest(ForestError),
+    Feed(E),
+}
+
 impl ExternalCoinForest {
     pub(crate) fn new_empty(
         file: crate::storage::FileId,
@@ -7013,6 +7066,98 @@ impl ExternalCoinForest {
             #[cfg(test)]
             last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub(crate) fn ingest_snapshot_bottom_level<E>(
+        storage: &mut dyn crate::storage::Storage,
+        file: crate::storage::FileId,
+        block_count_max: u64,
+        config: ForestConfig,
+        mut feed: impl FnMut(&mut dyn FnMut(TableEntry) -> Result<(), ForestError>) -> Result<(), E>,
+    ) -> Result<(ExternalCoinForest, crate::grid::GridCheckpoint), SnapshotIngestError<E>> {
+        if !config.is_valid() {
+            return Err(SnapshotIngestError::Forest(ForestError::InvalidConfig));
+        }
+        assert!(block_count_max >= crate::grid::GRID_BLOCKS_MIN);
+        assert!(block_count_max <= crate::grid::GRID_BLOCKS_MAX);
+        let mut grid = crate::grid::ExternalGrid::new_empty(file, block_count_max);
+        let mut table_writer = StreamingTableWriter::new(config.target_table_bytes, 1);
+        let mut forest_error: Option<ForestError> = None;
+        let mut last_outpoint: Option<crate::transaction::NonNullOutPoint> = None;
+        {
+            let mut grid_writer = grid.as_writer(storage);
+            let mut push = |entry: TableEntry| -> Result<(), ForestError> {
+                let outpoint = entry.outpoint();
+                if let Some(prev) = last_outpoint
+                    && outpoint <= prev
+                {
+                    let error = ForestError::Table(TableError::UnsortedOrDuplicateEntries);
+                    forest_error = Some(error);
+                    return Err(error);
+                }
+                last_outpoint = Some(outpoint);
+                match table_writer.push_entry(&mut grid_writer, entry) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        forest_error = Some(error);
+                        Err(error)
+                    }
+                }
+            };
+            if let Err(error) = feed(&mut push) {
+                if let Some(forest_error) = forest_error {
+                    return Err(SnapshotIngestError::Forest(forest_error));
+                }
+                return Err(SnapshotIngestError::Feed(error));
+            }
+            let (emitted_metas, next_table_id, _output_bytes) = table_writer
+                .finish(&mut grid_writer)
+                .map_err(SnapshotIngestError::Forest)?;
+            let mut manifest = LevelManifest::empty();
+            manifest.next_table_id = next_table_id;
+            let (manifest_root, manifest_blocks) = if emitted_metas.is_empty() {
+                (None, Vec::new())
+            } else {
+                manifest.levels[FOREST_LEVELS_COUNT - 1] = std::sync::Arc::new(emitted_metas);
+                for level in 0..(FOREST_LEVELS_COUNT - 1) {
+                    assert!(manifest.levels[level].is_empty());
+                }
+                let payload = manifest
+                    .encode_payload()
+                    .map_err(SnapshotIngestError::Forest)?;
+                let (root, blocks) = write_manifest_payload_to_grid(&mut grid_writer, &payload)
+                    .map_err(SnapshotIngestError::Forest)?;
+                (Some(root), blocks)
+            };
+            let written_grid = grid
+                .write_checkpoint(storage, manifest_root)
+                .map_err(|error| SnapshotIngestError::Forest(ForestError::Checkpoint(error)))?;
+            let prepared = written_grid
+                .sync(storage)
+                .map_err(|error| SnapshotIngestError::Forest(ForestError::Grid(error.into())))?;
+            let checkpoint = prepared.checkpoint().clone();
+            grid.finish_checkpoint(prepared);
+            Ok((
+                ExternalCoinForest {
+                    grid,
+                    nursery: std::sync::Arc::new(Nursery::new(config.nursery_bytes_budget)),
+                    manifest: std::sync::Arc::new(manifest),
+                    manifest_blocks,
+                    config,
+                    has_pending_checkpoint: false,
+                    prefetch_pool: PrefetchPool::new(),
+                    #[cfg(test)]
+                    prefetch_calls: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(test)]
+                    last_prefetch_in_flight_max: std::sync::atomic::AtomicUsize::new(0),
+                },
+                checkpoint,
+            ))
+        }
+    }
+
+    pub(crate) fn config(&self) -> ForestConfig {
+        self.config
     }
 
     pub(crate) fn nursery(&self) -> &Nursery {
@@ -18119,5 +18264,100 @@ mod tests {
             open_times[rounds / 2],
         );
         assert!(open_times[rounds / 2] < sequential_times[rounds / 2]);
+    }
+
+    #[test]
+    fn ingest_snapshot_bottom_level_writes_to_deepest_level_and_reopens() {
+        let mut storage = crate::grid::sim::SimStorage::new();
+        let file = crate::storage::FileId::SnapshotUtxoGrid;
+        let config = super::ForestConfig {
+            target_table_bytes: 512,
+            ..super::ForestConfig::for_chain(std::num::NonZeroUsize::new(1024).unwrap())
+        };
+        let mut ops: Vec<_> = (1_u64..=40)
+            .map(|i| make_outpoint(i, (i % 3) as u32))
+            .collect();
+        ops.sort();
+        let coins: Vec<_> = ops
+            .iter()
+            .enumerate()
+            .map(|(i, &op)| {
+                let coin = make_coin(
+                    1_000 + i as i64,
+                    vec![0x51; 16 + (i % 7)],
+                    (i as u32) + 1,
+                    i == 0,
+                    i as u64,
+                );
+                (op, coin)
+            })
+            .collect();
+
+        let (forest, checkpoint) = super::ExternalCoinForest::ingest_snapshot_bottom_level(
+            &mut storage,
+            file,
+            1024,
+            config,
+            |push| -> Result<(), ()> {
+                for (op, coin) in &coins {
+                    push(super::TableEntry::new(
+                        *op,
+                        super::TableValue::Coin(coin.clone()),
+                    ))
+                    .unwrap();
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        let bottom = super::FOREST_LEVELS_COUNT - 1;
+        for level in 0..bottom {
+            assert_eq!(forest.manifest.level(level).len(), 0);
+        }
+        assert!(forest.manifest.level(bottom).len() >= 2);
+        assert!(forest.nursery().is_empty());
+
+        for (op, expected) in &coins {
+            assert_eq!(forest.get(&storage, *op).unwrap(), Some(expected.clone()));
+        }
+        assert_eq!(forest.get(&storage, make_outpoint(999, 0)).unwrap(), None);
+
+        let reopened =
+            super::ExternalCoinForest::open(&storage, file, &checkpoint, config).unwrap();
+        assert_eq!(
+            reopened.manifest.level(bottom).len(),
+            forest.manifest.level(bottom).len()
+        );
+        for (op, expected) in &coins {
+            assert_eq!(reopened.get(&storage, *op).unwrap(), Some(expected.clone()));
+        }
+
+        let mut unsorted_storage = crate::grid::sim::SimStorage::new();
+        let err = super::ExternalCoinForest::ingest_snapshot_bottom_level(
+            &mut unsorted_storage,
+            file,
+            1024,
+            config,
+            |push| -> Result<(), ()> {
+                push(super::TableEntry::new(
+                    coins[1].0,
+                    super::TableValue::Coin(coins[1].1.clone()),
+                ))
+                .unwrap();
+                let res = push(super::TableEntry::new(
+                    coins[0].0,
+                    super::TableValue::Coin(coins[0].1.clone()),
+                ));
+                assert!(res.is_err());
+                Err(())
+            },
+        );
+        assert!(matches!(
+            err,
+            Err(super::SnapshotIngestError::Forest(
+                super::ForestError::Table(super::TableError::UnsortedOrDuplicateEntries)
+            ))
+        ));
     }
 }

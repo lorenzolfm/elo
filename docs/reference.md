@@ -728,6 +728,7 @@ progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
+| `Blockchain` | `dumptxoutset "path" ( "type" options )` | Writes the serialized UTXO set to a file for use with loadtxoutset. Not available in a batch. |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
 | `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
@@ -735,6 +736,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `getblockfilter "blockhash" ( "filtertype" )` | Retrieve a BIP 157 content filter for a particular block. Requires --blockfilterindex. |
 | `Blockchain` | `getblockhash height` | Returns hash of block in best-block-chain at height provided. |
 | `Blockchain` | `getblockheader "blockhash" ( verbose )` | If verbose is false, returns serialized hex-encoded data for blockheader 'hash'. If verbose is true, returns a JSON object with information about blockheader 'hash'. |
+| `Blockchain` | `getchainstates` | Returns information about active chainstates. |
 | `Blockchain` | `getchaintips` | Return information about all known tips in the block tree. |
 | `Blockchain` | `getdifficulty` | Returns the proof-of-work difficulty as a multiple of the minimum difficulty. |
 | `Blockchain` | `getindexinfo ( "index_name" )` | Returns the status of one or all available indices currently running in the node. |
@@ -749,6 +751,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `gettxout "txid" n ( include_mempool )` | Returns details about an unspent transaction output, or null when it is spent or unknown. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
+| `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
 | `Blockchain` | `waitforblockheight height ( timeout )` | Waits until the best chain has at least a height, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |

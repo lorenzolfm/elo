@@ -1391,3 +1391,69 @@ fn electrum_server_serves_all_methods_mempool_overlay_reorgs_and_push_notificati
     drop(writer);
     elo.stop();
 }
+
+#[test]
+fn assumeutxo_dumptxoutset_loadtxoutset_and_getchainstates_standalone() {
+    let datadir_a = TempDir::new("assumeutxo-a");
+    let node_a = Elo::start(&datadir_a, &[]);
+    let hashes = node_a.generate(5, ADDRESSES[0].0);
+    let tip = hashes.last().unwrap();
+
+    let states = node_a.result("getchainstates", "[]");
+    assert!(states.contains("\"headers\":5"), "{states}");
+    assert!(states.contains("\"blocks\":5"), "{states}");
+    assert!(
+        states.contains(&format!("\"bestblockhash\":\"{tip}\"")),
+        "{states}"
+    );
+    assert!(states.contains("\"validated\":true"), "{states}");
+
+    let snapshot_path = datadir_a.0.join("utxo.dat");
+    let snapshot_str = snapshot_path.to_str().unwrap();
+    let dumped = node_a.result("dumptxoutset", &format!(r#"["{snapshot_str}","latest"]"#));
+    assert!(dumped.contains("\"coins_written\":5"), "{dumped}");
+    assert!(dumped.contains("\"base_height\":5"), "{dumped}");
+    assert!(
+        dumped.contains(&format!("\"base_hash\":\"{tip}\"")),
+        "{dumped}"
+    );
+    assert!(dumped.contains("\"nchaintx\":6"), "{dumped}");
+    assert!(snapshot_path.exists());
+
+    let overwrite = node_a.call("dumptxoutset", &format!(r#"["{snapshot_str}"]"#));
+    assert!(overwrite.contains("\"code\":-8"), "{overwrite}");
+
+    let batch = node_a.post(&format!(
+        r#"[{{"jsonrpc":"2.0","id":1,"method":"dumptxoutset","params":["{snapshot_str}.2"]}},{{"jsonrpc":"2.0","id":2,"method":"loadtxoutset","params":["{snapshot_str}"]}}]"#
+    ));
+    assert!(batch.contains("\"code\":-32600"), "{batch}");
+
+    let datadir_b = TempDir::new("assumeutxo-b");
+    let node_b = Elo::start(&datadir_b, &[]);
+    let unknown_load = node_b.call("loadtxoutset", &format!(r#"["{snapshot_str}"]"#));
+    assert!(unknown_load.contains("\"code\":-8"), "{unknown_load}");
+    let states_b = node_b.result("getchainstates", "[]");
+    assert!(states_b.contains("\"blocks\":0"), "{states_b}");
+    assert!(states_b.contains("\"validated\":true"), "{states_b}");
+    node_b.stop();
+
+    node_a.stop();
+    let mut node_a_reopened = Elo::start(&datadir_a, &[]);
+    node_a_reopened.process.kill().unwrap();
+    let _ = node_a_reopened.process.wait();
+    let node_a_restarted = Elo::start(&datadir_a, &[]);
+    let restarted_states = node_a_restarted.result("getchainstates", "[]");
+    assert!(
+        restarted_states.contains("\"headers\":5"),
+        "{restarted_states}"
+    );
+    assert!(
+        restarted_states.contains("\"blocks\":5"),
+        "{restarted_states}"
+    );
+    assert!(
+        restarted_states.contains(&format!("\"bestblockhash\":\"{tip}\"")),
+        "{restarted_states}"
+    );
+    node_a_restarted.stop();
+}

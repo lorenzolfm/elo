@@ -169,7 +169,7 @@ pub(crate) enum UtxoSetHash {
 }
 
 #[derive(Debug)]
-struct UtxoSetTally {
+pub(crate) struct UtxoSetTally {
     engine: Option<bitcoin_hashes::sha256d::HashEngine>,
     prev_txid: Option<bitcoin_hashes::sha256d::Hash>,
     transactions: u64,
@@ -180,7 +180,7 @@ struct UtxoSetTally {
 }
 
 impl UtxoSetTally {
-    fn new(hash: UtxoSetHash) -> UtxoSetTally {
+    pub(crate) fn new(hash: UtxoSetHash) -> UtxoSetTally {
         UtxoSetTally {
             engine: match hash {
                 UtxoSetHash::None => None,
@@ -195,7 +195,7 @@ impl UtxoSetTally {
         }
     }
 
-    fn visit(
+    pub(crate) fn visit(
         &mut self,
         outpoint: crate::transaction::NonNullOutPoint,
         coin: &crate::utxo_forest::ForestCoin,
@@ -224,6 +224,10 @@ impl UtxoSetTally {
         height_code.encode(&mut self.buf);
         coin.output().encode(&mut self.buf);
         bitcoin_hashes::HashEngine::input(engine, &self.buf);
+    }
+
+    pub(crate) fn finish_hash(self) -> Option<bitcoin_hashes::sha256d::Hash> {
+        self.engine.map(bitcoin_hashes::sha256d::Hash::from_engine)
     }
 }
 
@@ -275,6 +279,63 @@ pub(crate) struct UtxoScan {
     coins: crate::utxo_forest::CoinScan,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DumpTxOutSetInfo {
+    pub(crate) coins_written: u64,
+    pub(crate) base_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) base_height: usize,
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) txoutset_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) nchaintx: u64,
+}
+
+#[derive(Debug)]
+pub(crate) enum DumpSnapshotError {
+    FileExists,
+    Interrupted,
+    Storage(crate::storage::StorageError),
+    Snapshot(crate::swiftsync::SnapshotIoError),
+}
+
+struct TempSnapshotFile {
+    path: std::path::PathBuf,
+    keep: bool,
+}
+
+impl TempSnapshotFile {
+    fn new(path: std::path::PathBuf) -> TempSnapshotFile {
+        TempSnapshotFile { path, keep: false }
+    }
+
+    fn disarmed(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for TempSnapshotFile {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+static DUMP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
+    let seq = DUMP_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("snapshot"));
+    let tmp_name = format!(".{file_name}.elo-tmp-{pid}-{seq}");
+    match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    }
+}
+
 impl UtxoScan {
     pub(crate) fn version(&self) -> Option<crate::utxo_forest::ForestVersion> {
         self.coins.version()
@@ -294,6 +355,97 @@ impl UtxoScan {
             self.coins_count,
             tally,
         ))
+    }
+
+    pub(crate) fn dump_snapshot(
+        self,
+        network: crate::chainparams::Network,
+        nchaintx: u64,
+        dest_path: &std::path::Path,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<DumpTxOutSetInfo, DumpSnapshotError> {
+        if dest_path.exists() {
+            return Err(DumpSnapshotError::FileExists);
+        }
+        let tmp_path = temp_snapshot_path(dest_path);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
+        let mut guard = TempSnapshotFile::new(tmp_path.clone());
+        let header =
+            crate::swiftsync::SnapshotHeader::new(network, self.best_block, self.coins_count)
+                .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
+        let buffered = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut writer = crate::swiftsync::SnapshotFileWriter::new(buffered, header)
+            .map_err(DumpSnapshotError::Snapshot)?;
+        let mut tally = UtxoSetTally::new(UtxoSetHash::Serialized3);
+        let scan_result = self.coins.try_for_each_coin(|outpoint, coin| {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(DumpSnapshotError::Interrupted);
+            }
+            tally.visit(outpoint, coin);
+            let raw = outpoint.outpoint();
+            let amount = u64::try_from(coin.value().satoshis()).expect("Amount is non-negative");
+            let snapshot_coin = crate::swiftsync::SnapshotCoin::from_parts(
+                raw.txid,
+                raw.vout,
+                coin.height(),
+                coin.is_coinbase(),
+                amount,
+                coin.script_pubkey().clone(),
+            )
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
+            writer
+                .push_coin(snapshot_coin)
+                .map_err(DumpSnapshotError::Snapshot)
+        });
+        if let Err(error) = scan_result {
+            return Err(match error {
+                crate::utxo_forest::CoinVisitError::Visit(error) => error,
+                crate::utxo_forest::CoinVisitError::Forest(error) => {
+                    DumpSnapshotError::Storage(error.to_storage_error())
+                }
+            });
+        }
+        assert_eq!(tally.txouts, self.coins_count);
+        let buffered = writer.finish().map_err(DumpSnapshotError::Snapshot)?;
+        let file = buffered
+            .into_inner()
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into_error().into()))?;
+        file.sync_all()
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
+        drop(file);
+        match std::fs::hard_link(&tmp_path, dest_path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                guard.disarmed();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(DumpSnapshotError::FileExists);
+            }
+            Err(error) => {
+                return Err(DumpSnapshotError::Snapshot(error.into()));
+            }
+        }
+        if let Some(parent) = dest_path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        let txoutset_hash = tally
+            .finish_hash()
+            .expect("Serialized3 tally produces a hash");
+        Ok(DumpTxOutSetInfo {
+            coins_written: self.coins_count,
+            base_hash: self.best_block,
+            base_height: self.height,
+            path: dest_path.to_path_buf(),
+            txoutset_hash,
+            nchaintx,
+        })
     }
 }
 
@@ -1230,6 +1382,68 @@ impl UtxoSet {
 
     pub(crate) fn best_block(&self) -> bitcoin_hashes::sha256d::Hash {
         self.best_block
+    }
+
+    pub(crate) fn coins_db_cache_bytes(&self) -> u64 {
+        const { assert!(usize::BITS <= u64::BITS) };
+        u64::try_from(self.nursery().bytes_used()).expect("usize fits in u64")
+    }
+
+    pub(crate) fn from_snapshot_nursery(
+        network: crate::chainparams::Network,
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins_count: u64,
+        nursery: crate::utxo_forest::Nursery,
+    ) -> UtxoSet {
+        UtxoSet {
+            network,
+            height,
+            best_block,
+            coins_count,
+            next_out_num: coins_count,
+            counters: UtxoForestCounters::default(),
+            backend: CoinBackend::NurseryOnly {
+                nursery,
+                undo: Vec::new(),
+                #[cfg(any(test, fuzzing))]
+                spent_bitset: None,
+            },
+        }
+    }
+
+    pub(crate) fn from_snapshot_forest(
+        network: crate::chainparams::Network,
+        height: usize,
+        best_block: bitcoin_hashes::sha256d::Hash,
+        coins_count: u64,
+        forest: crate::utxo_forest::ExternalCoinForest,
+    ) -> UtxoSet {
+        UtxoSet {
+            network,
+            height,
+            best_block,
+            coins_count,
+            next_out_num: coins_count,
+            counters: UtxoForestCounters::default(),
+            backend: CoinBackend::Forest {
+                forest: Box::new(forest),
+                #[cfg(any(test, fuzzing))]
+                spent_bitset: None,
+            },
+        }
+    }
+
+    pub(crate) fn compute_hash_serialized_3(
+        &self,
+        reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
+    ) -> Result<bitcoin_hashes::sha256d::Hash, crate::storage::StorageError> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scan = self.scan(reader, &stop)?;
+        let stats = scan.run(UtxoSetHash::Serialized3)?;
+        Ok(stats
+            .hash_serialized_3
+            .expect("Serialized3 scan produces a hash"))
     }
 
     pub(crate) fn scan(

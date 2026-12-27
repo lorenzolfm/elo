@@ -392,7 +392,7 @@ mod tests {
                 hash: header.hash(),
                 status: crate::chain::HeaderStatus::Connected {
                     confirmations: std::num::NonZeroU64::MIN,
-                    tx_count: std::num::NonZeroU32::new(3).unwrap(),
+                    tx_count: Some(std::num::NonZeroU32::new(3).unwrap()),
                     next_hash: None,
                 },
                 height: 150,
