@@ -221,7 +221,7 @@ pub(crate) enum SequenceEventKind {
 pub(crate) struct SequenceEvent {
     pub(crate) kind: SequenceEventKind,
     pub(crate) txid: Hash,
-    pub(crate) sequence: u64,
+    pub(crate) sequence: std::num::NonZeroU64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -669,7 +669,7 @@ pub(crate) struct Mempool {
     stats: tokio::sync::watch::Sender<Stats>,
     deltas: tokio::sync::broadcast::Sender<ScriptDelta>,
     pending_deltas: PendingScriptDeltas,
-    next_sequence: u64,
+    next_sequence: std::num::NonZeroU64,
     pending_sequence_events: Vec<SequenceEvent>,
     estimator: crate::fee_estimator::FeeEstimator,
     unbroadcast: std::collections::BTreeSet<Hash>,
@@ -820,7 +820,7 @@ impl Mempool {
             stats: tokio::sync::watch::Sender::new(Stats::EMPTY),
             deltas: tokio::sync::broadcast::Sender::new(MEMPOOL_DELTAS_MAX),
             pending_deltas: PendingScriptDeltas::Empty,
-            next_sequence: 1,
+            next_sequence: std::num::NonZeroU64::MIN,
             pending_sequence_events: Vec::new(),
             estimator: crate::fee_estimator::FeeEstimator::new(),
             unbroadcast: std::collections::BTreeSet::new(),
@@ -835,16 +835,28 @@ impl Mempool {
         self.deltas.clone()
     }
 
+    pub(crate) fn has_pending_sequence_events(&self) -> bool {
+        !self.pending_sequence_events.is_empty()
+    }
+
     pub(crate) fn take_sequence_events(&mut self) -> Vec<SequenceEvent> {
-        std::mem::take(&mut self.pending_sequence_events)
+        let events = std::mem::take(&mut self.pending_sequence_events);
+        assert!(self.pending_sequence_events.is_empty());
+        events
+    }
+
+    pub(crate) fn reset_sequence(&mut self) {
+        self.pending_sequence_events.clear();
+        self.next_sequence = std::num::NonZeroU64::MIN;
+        assert!(!self.has_pending_sequence_events());
     }
 
     fn record_sequence_event(&mut self, kind: SequenceEventKind, txid: Hash) {
         let sequence = self.next_sequence;
-        assert!(sequence >= 1);
         self.next_sequence = sequence
             .checked_add(1)
             .expect("mempool sequence number does not overflow u64");
+        assert!(self.next_sequence > sequence);
         self.pending_sequence_events.push(SequenceEvent {
             kind,
             txid,
@@ -3039,6 +3051,10 @@ mod tests {
 
     #[test]
     fn sequence_events_track_all_additions_and_non_block_removals_monotonically() {
+        fn seq(value: u64) -> std::num::NonZeroU64 {
+            std::num::NonZeroU64::new(value).unwrap()
+        }
+
         let mut mempool = pool(100_000);
 
         let a = spend(&[(txid(1), 0)], 1, 0);
@@ -3063,27 +3079,27 @@ mod tests {
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: a_txid,
-                    sequence: 1,
+                    sequence: seq(1),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: b_txid,
-                    sequence: 2,
+                    sequence: seq(2),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: c_txid,
-                    sequence: 3,
+                    sequence: seq(3),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: d_txid,
-                    sequence: 4,
+                    sequence: seq(4),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: e_txid,
-                    sequence: 5,
+                    sequence: seq(5),
                 },
             ]
         );
@@ -3105,7 +3121,7 @@ mod tests {
             vec![super::SequenceEvent {
                 kind: super::SequenceEventKind::Removed,
                 txid: b_txid,
-                sequence: 6,
+                sequence: seq(6),
             }]
         );
 
@@ -3121,12 +3137,12 @@ mod tests {
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Removed,
                     txid: c_txid,
-                    sequence: 7,
+                    sequence: seq(7),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: replacement_c_txid,
-                    sequence: 8,
+                    sequence: seq(8),
                 },
             ]
         );
@@ -3137,7 +3153,7 @@ mod tests {
             vec![super::SequenceEvent {
                 kind: super::SequenceEventKind::Removed,
                 txid: d_txid,
-                sequence: 9,
+                sequence: seq(9),
             }]
         );
 
@@ -3152,13 +3168,13 @@ mod tests {
             super::SequenceEvent {
                 kind: super::SequenceEventKind::Added,
                 txid: fresh_txid,
-                sequence: 10,
+                sequence: seq(10),
             }
         );
         assert_eq!(events[1].kind, super::SequenceEventKind::Removed);
         assert_eq!(events[2].kind, super::SequenceEventKind::Removed);
-        assert_eq!(events[1].sequence, 11);
-        assert_eq!(events[2].sequence, 12);
+        assert_eq!(events[1].sequence, seq(11));
+        assert_eq!(events[2].sequence, seq(12));
         let expired_txids: std::collections::BTreeSet<_> =
             events[1..].iter().map(|event| event.txid).collect();
         assert_eq!(
@@ -3172,7 +3188,7 @@ mod tests {
             vec![super::SequenceEvent {
                 kind: super::SequenceEventKind::Removed,
                 txid: fresh_txid,
-                sequence: 13,
+                sequence: seq(13),
             }]
         );
 
@@ -3186,12 +3202,12 @@ mod tests {
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Added,
                     txid: low_txid,
-                    sequence: 1,
+                    sequence: seq(1),
                 },
                 super::SequenceEvent {
                     kind: super::SequenceEventKind::Removed,
                     txid: low_txid,
-                    sequence: 2,
+                    sequence: seq(2),
                 },
             ]
         );

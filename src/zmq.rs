@@ -65,6 +65,10 @@ const PING_CONTEXT_LENGTH_MAX: usize = 16;
 
 const PONG_BACKLOG_LENGTH_MAX: usize = 1_024;
 
+const SEQUENCE_BLOCK_BODY_LENGTH: usize = 33;
+
+const SEQUENCE_MEMPOOL_BODY_LENGTH: usize = 41;
+
 const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY_U32 > 0);
 const _: () = assert!(SUBSCRIBER_QUEUE_CAPACITY == 1_000);
 const _: () = assert!(VALID_TRANSACTION_SIZE_MIN == 60);
@@ -91,6 +95,8 @@ const _: () = assert!(SUBSCRIPTION_LENGTH_MAX < FRAME_BODY_LENGTH_MAX);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(UNSUBSCRIBED_TIMEOUT.as_millis() > HANDSHAKE_TIMEOUT.as_millis());
 const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
+const _: () = assert!(SEQUENCE_BLOCK_BODY_LENGTH == 32 + 1);
+const _: () = assert!(SEQUENCE_MEMPOOL_BODY_LENGTH == 32 + 1 + std::mem::size_of::<u64>());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -193,29 +199,44 @@ fn reversed_hash(hash: bitcoin_hashes::sha256d::Hash) -> std::sync::Arc<[u8]> {
     std::sync::Arc::from(bytes)
 }
 
-fn sequence_block_body(hash: bitcoin_hashes::sha256d::Hash, label: u8) -> std::sync::Arc<[u8]> {
-    assert!(matches!(label, b'C' | b'D'));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockSequenceEvent {
+    Connected,
+    Disconnected,
+}
+
+impl BlockSequenceEvent {
+    const fn label(self) -> u8 {
+        match self {
+            BlockSequenceEvent::Connected => b'C',
+            BlockSequenceEvent::Disconnected => b'D',
+        }
+    }
+}
+
+fn sequence_block_body(
+    hash: bitcoin_hashes::sha256d::Hash,
+    event: BlockSequenceEvent,
+) -> std::sync::Arc<[u8]> {
     let mut hash_bytes = hash.to_byte_array();
     hash_bytes.reverse();
-    let mut body = [0u8; 33];
+    let mut body = [0u8; SEQUENCE_BLOCK_BODY_LENGTH];
     body[..32].copy_from_slice(&hash_bytes);
-    body[32] = label;
+    body[32] = event.label();
     std::sync::Arc::from(body)
 }
 
-fn sequence_mempool_body(
-    txid: bitcoin_hashes::sha256d::Hash,
-    label: u8,
-    mempool_sequence: u64,
-) -> std::sync::Arc<[u8]> {
-    assert!(matches!(label, b'A' | b'R'));
-    assert!(mempool_sequence >= 1);
-    let mut txid_bytes = txid.to_byte_array();
+fn sequence_mempool_body(event: crate::mempool::SequenceEvent) -> std::sync::Arc<[u8]> {
+    let label = match event.kind {
+        crate::mempool::SequenceEventKind::Added => b'A',
+        crate::mempool::SequenceEventKind::Removed => b'R',
+    };
+    let mut txid_bytes = event.txid.to_byte_array();
     txid_bytes.reverse();
-    let mut body = [0u8; 41];
+    let mut body = [0u8; SEQUENCE_MEMPOOL_BODY_LENGTH];
     body[..32].copy_from_slice(&txid_bytes);
     body[32] = label;
-    body[33..41].copy_from_slice(&mempool_sequence.to_le_bytes());
+    body[33..SEQUENCE_MEMPOOL_BODY_LENGTH].copy_from_slice(&event.sequence.get().to_le_bytes());
     std::sync::Arc::from(body)
 }
 
@@ -305,7 +326,7 @@ fn append_block_bodies(
     if wants_sequence {
         bodies.push(BlockBody {
             topic: Topic::Sequence,
-            body: sequence_block_body(block.position().hash(), b'C'),
+            body: sequence_block_body(block.position().hash(), BlockSequenceEvent::Connected),
         });
     }
     assert_eq!(bodies.len() - len_before, additional);
@@ -429,19 +450,29 @@ impl MessageSender {
         }
     }
 
+    pub(crate) fn wants_sequence_publication(&mut self, is_initial_download: bool) -> bool {
+        if !is_initial_download {
+            self.has_left_initial_download = true;
+        }
+        self.has_left_initial_download && self.topics.contains(Topic::Sequence)
+    }
+
     pub(crate) fn publish_block_disconnects(
         &mut self,
         hashes: &[bitcoin_hashes::sha256d::Hash],
         is_initial_download: bool,
     ) {
-        if !is_initial_download {
-            self.has_left_initial_download = true;
-        }
-        if !self.has_left_initial_download || !self.topics.contains(Topic::Sequence) {
+        assert!(!hashes.is_empty());
+        if !self.wants_sequence_publication(is_initial_download) {
             return;
         }
+        assert!(self.has_left_initial_download);
+        assert!(self.topics.contains(Topic::Sequence));
         for &hash in hashes {
-            self.send(Topic::Sequence, sequence_block_body(hash, b'D'));
+            self.send(
+                Topic::Sequence,
+                sequence_block_body(hash, BlockSequenceEvent::Disconnected),
+            );
         }
     }
 
@@ -450,21 +481,21 @@ impl MessageSender {
         events: &[crate::mempool::SequenceEvent],
         is_initial_download: bool,
     ) {
-        if !is_initial_download {
-            self.has_left_initial_download = true;
+        assert!(!events.is_empty());
+        let mut previous_sequence: Option<std::num::NonZeroU64> = None;
+        for &event in events {
+            if let Some(previous) = previous_sequence {
+                assert!(event.sequence > previous);
+            }
+            previous_sequence = Some(event.sequence);
         }
-        if !self.has_left_initial_download || !self.topics.contains(Topic::Sequence) {
+        if !self.wants_sequence_publication(is_initial_download) {
             return;
         }
-        for event in events {
-            let label = match event.kind {
-                crate::mempool::SequenceEventKind::Added => b'A',
-                crate::mempool::SequenceEventKind::Removed => b'R',
-            };
-            self.send(
-                Topic::Sequence,
-                sequence_mempool_body(event.txid, label, event.sequence),
-            );
+        assert!(self.has_left_initial_download);
+        assert!(self.topics.contains(Topic::Sequence));
+        for &event in events {
+            self.send(Topic::Sequence, sequence_mempool_body(event));
         }
     }
 
@@ -2721,12 +2752,13 @@ mod tests {
                 let mut reversed_txid = txid_bytes;
                 reversed_txid.reverse();
 
+                let seq = |value| std::num::NonZeroU64::new(value).unwrap();
                 sender.publish_block_disconnects(&[block_hash], true);
                 sender.publish_mempool_events(
                     &[crate::mempool::SequenceEvent {
                         kind: crate::mempool::SequenceEventKind::Added,
                         txid,
-                        sequence: 1,
+                        sequence: seq(1),
                     }],
                     true,
                 );
@@ -2739,12 +2771,12 @@ mod tests {
                         crate::mempool::SequenceEvent {
                             kind: crate::mempool::SequenceEventKind::Added,
                             txid,
-                            sequence: 1,
+                            sequence: seq(1),
                         },
                         crate::mempool::SequenceEvent {
                             kind: crate::mempool::SequenceEventKind::Removed,
                             txid,
-                            sequence: 2,
+                            sequence: seq(2),
                         },
                     ],
                     true,

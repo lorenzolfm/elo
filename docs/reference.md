@@ -467,7 +467,7 @@ level=info event=stop signal=SIGTERM
 | `rpc_exposed` | `warn` | `address` `reason`: JSON-RPC is bound to a non-loopback address and `--rpc-allowip` permits non-loopback clients with cleartext HTTP Basic auth. With `--rest`, also `rest=true`, and `reason` also warns about unauthenticated `GET /rest/` access |
 | `rpc_failure` | `warn` | `kind`: a connection to the RPC server failed (`accept`, `io`, `timeout` or `busy`) |
 | `rpc_denied` | `warn` | `reason` `peer` `user` `method` `suppressed`: an RPC or REST request was denied by access control (`reason` is `allowip`, `allowip_dropped`, `whitelist` or `whitelist_default`; `peer` is emitted for IP rejections, `user` and `method` for whitelist rejections, and `suppressed` when lines were coalesced under the rate limit of at most 8 lines each 5 s) |
-| `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) there |
+| `zmq` | `info` | `topic` `address`: elo publishes ZMQ notifications for `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) there |
 | `zmq_exposed` | `warn` | `address` `reason`: ZMQ is bound to a non-loopback address with unauthenticated cleartext ZMTP |
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
@@ -551,9 +551,9 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_rpc_failures_total` | counter | The connections to the RPC server that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in time, or `busy` for a connection that got `503`. An idle connection that elo closes, after 30 s or for a newer one, does not count |
 | `elo_rpc_denials_total` | counter | The RPC and REST requests denied by access control. The `reason` label is `allowip` for a client IP rejected with `403`, `allowip_dropped` for a disallowed client IP dropped when all 8 refusal slots are busy, `whitelist` for a method rejected by `--rpc-whitelist`, or `whitelist_default` for a user rejected by `--no-rpc-whitelist-default` |
 | `elo_zmq_connections` | gauge | The open ZMQ peer connections, including handshaking and unsubscribed peers |
-| `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
-| `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
-| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, or `hashtx`) |
+| `elo_zmq_subscribers` | gauge | The active ZMQ subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
+| `elo_zmq_messages_sent_total` | counter | The ZMQ messages sent to subscribers, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
+| `elo_zmq_messages_dropped_total` | counter | The ZMQ messages that subscribers lost because a queue was full, by `topic` (`rawblock`, `hashblock`, `rawtx`, `hashtx`, or `sequence`) |
 | `elo_zmq_failures_total` | counter | The ZMQ publisher or subscriber connections that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, or `timeout` for a handshake or unsubscribed timeout |
 | `elo_metrics_failures_total` | counter | The connections to the metrics that failed. The `kind` label is `accept` for an accept error, `io` for a read or write error, `timeout` for no answer in 1 s, or `evicted` for a connection that elo closed before its answer, because a newer one came and none of the 8 was idle. An idle connection that elo closes, after 1 s or for a newer one, does not count |
 

@@ -2793,6 +2793,8 @@ impl ChainInner {
         hashes: &[bitcoin_hashes::sha256d::Hash],
         is_initial_download: bool,
     ) {
+        assert!(!self.has_uncommitted_batch());
+        assert!(!hashes.is_empty());
         let Some(sender) = &mut self.zmq_sender else {
             return;
         };
@@ -4426,15 +4428,18 @@ impl ChainInner {
                 );
                 let connected_after = self.utxo.height();
                 assert!(connected_after <= connected_before);
-                let disconnected_hashes: Vec<_> =
-                    if self.zmq_sender.is_some() && connected_after < connected_before {
-                        ((connected_after + 1)..=connected_before)
-                            .rev()
-                            .map(|height| self.header_at(height).hash())
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                let should_publish_disconnects = connected_after < connected_before
+                    && self.zmq_sender.as_mut().is_some_and(|sender| {
+                        sender.wants_sequence_publication(was_initial_download)
+                    });
+                let disconnected_hashes: Vec<_> = if should_publish_disconnects {
+                    ((connected_after + 1)..=connected_before)
+                        .rev()
+                        .map(|height| self.header_at(height).hash())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 self.truncate_headers_to(validated.fork_height);
                 assert_eq!(self.work, validated.work_at_fork);
                 self.extend_store(

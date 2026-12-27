@@ -160,11 +160,11 @@ pub(crate) struct MempoolDesk {
 
 impl MempoolDesk {
     pub(crate) fn new(
-        mut mempool: crate::mempool::Mempool,
+        mempool: crate::mempool::Mempool,
         chain: &mut crate::chain::ChainInner,
         announcements: tokio::sync::broadcast::Sender<crate::tx_relay::Announcement>,
     ) -> MempoolDesk {
-        let _ = mempool.take_sequence_events();
+        assert!(!mempool.has_pending_sequence_events());
         MempoolDesk {
             mempool,
             follower: crate::mempool_follow::MempoolFollower::new(chain),
@@ -179,11 +179,13 @@ impl MempoolDesk {
     ) -> Option<crate::mempool_follow::Wipe> {
         let wipe = self.follower.follow(chain, &mut self.mempool, clock);
         self.publish_zmq_sequence_events(chain);
+        assert!(!self.mempool.has_pending_sequence_events());
         wipe
     }
 
     fn publish_zmq_sequence_events(&mut self, chain: &mut crate::chain::ChainInner) {
         let events = self.mempool.take_sequence_events();
+        assert!(!self.mempool.has_pending_sequence_events());
         chain.publish_zmq_mempool_events(&events);
     }
 
@@ -404,6 +406,7 @@ impl MempoolDesk {
                 let _ = reply.send(self.mempool.fee_estimator_snapshot());
             }
         }
+        assert!(!self.mempool.has_pending_sequence_events());
     }
 
     fn unspent(

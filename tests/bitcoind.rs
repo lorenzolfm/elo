@@ -7519,12 +7519,12 @@ fn zmtp_connect(addr: &str, prefix: &[u8]) -> std::net::TcpStream {
     let mut stream = std::net::TcpStream::connect(addr).unwrap();
     stream.set_read_timeout(Some(SYNC_TIMEOUT)).unwrap();
     stream.set_write_timeout(Some(SYNC_TIMEOUT)).unwrap();
+    stream.write_all(&zmtp_greeting()).unwrap();
     let mut greeting = [0u8; 64];
     stream.read_exact(&mut greeting).unwrap();
     assert_eq!(greeting[0], 0xFF);
     assert_eq!(greeting[9], 0x7F);
     assert_eq!(greeting[10], 3);
-    stream.write_all(&zmtp_greeting()).unwrap();
 
     let mut ready_data = Vec::new();
     ready_data.push(11);
@@ -7538,9 +7538,18 @@ fn zmtp_connect(addr: &str, prefix: &[u8]) -> std::net::TcpStream {
     assert_eq!(flags & 0x04, 0x04);
     assert!(ready_body.starts_with(b"\x05READY"));
 
-    stream
-        .write_all(&zmtp_command(b"SUBSCRIBE", prefix))
-        .unwrap();
+    if greeting[11] == 0 {
+        let mut frame = Vec::with_capacity(3 + prefix.len());
+        frame.push(0x00);
+        frame.push(u8::try_from(1 + prefix.len()).unwrap());
+        frame.push(0x01);
+        frame.extend_from_slice(prefix);
+        stream.write_all(&frame).unwrap();
+    } else {
+        stream
+            .write_all(&zmtp_command(b"SUBSCRIBE", prefix))
+            .unwrap();
+    }
     stream.write_all(&zmtp_command(b"PING", b"\0\0")).unwrap();
     assert_eq!(zmtp_read_frame(&mut stream), (0x04, b"\x04PONG".to_vec()));
     stream
@@ -8110,7 +8119,21 @@ fn zmq_sequence_matches_bitcoind_byte_for_byte_on_regtest() {
     assert_eq!(elo_body[32], b'C');
     assert_eq!(bytes_to_hex(&elo_body[..32]), block_102_hash);
 
-    bitcoind.cli(&["invalidateblock", &block_102_hash]);
+    let mined_103 = bitcoind.cli(&["generatetodescriptor", "1", WITNESS_OP_TRUE]);
+    let block_103_hash = mined_103
+        .split('"')
+        .find(|part| part.len() == 64 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap()
+        .to_owned();
+    let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
+    let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 5));
+    assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
+    assert_eq!(elo_body.len(), 33);
+    assert_eq!(elo_body[32], b'C');
+    assert_eq!(bytes_to_hex(&elo_body[..32]), block_103_hash);
+
+    bitcoind.cli(&["invalidateblock", &block_103_hash]);
     let reorg_blocks = bitcoind.cli(&["generatetodescriptor", "2", WITNESS_OP_TRUE]);
     let reorg_hashes: Vec<String> = reorg_blocks
         .split('"')
@@ -8121,14 +8144,14 @@ fn zmq_sequence_matches_bitcoind_byte_for_byte_on_regtest() {
 
     let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
     let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
-    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 5));
+    assert_eq!((elo_topic.as_slice(), elo_seq), (b"sequence".as_slice(), 6));
     assert_eq!((btc_topic, btc_body), (elo_topic, elo_body.clone()));
     assert_eq!(elo_body.len(), 33);
     assert_eq!(elo_body[32], b'D');
-    assert_eq!(bytes_to_hex(&elo_body[..32]), block_102_hash);
+    assert_eq!(bytes_to_hex(&elo_body[..32]), block_103_hash);
 
     for (offset, expected_hash) in reorg_hashes.iter().enumerate() {
-        let expected_seq = 6 + u32::try_from(offset).unwrap();
+        let expected_seq = 7 + u32::try_from(offset).unwrap();
         let (btc_topic, btc_body, _) = zmtp_read_multipart(&mut bitcoind_sub);
         let (elo_topic, elo_body, elo_seq) = zmtp_read_multipart(&mut elo_sub);
         assert_eq!(
