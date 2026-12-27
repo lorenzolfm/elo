@@ -625,6 +625,9 @@ impl PeerActivity {
             crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
             self.unsolicited_block(now)?;
             Ok(LocalReceive::NoReply(()))
+        } else if msg_type == crate::protocol::CMPCTBLOCK {
+            self.unsolicited_block(now)?;
+            Ok(LocalReceive::NoReply(()))
         } else if msg_type == crate::protocol::INV {
             let mut input = message.payload();
             let inv = crate::protocol::Inv::decode(&mut input).map_err(PeerError::Inv)?;
@@ -1127,11 +1130,17 @@ enum Answer<D> {
     Skipped(D),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingBlockReply {
+    hash: bitcoin_hashes::sha256d::Hash,
+    kind: crate::protocol::GetDataKind,
+}
+
 #[derive(Debug)]
 enum SendHeadersState {
     Unsent,
     Sent {
-        pending_replies: Vec<bitcoin_hashes::sha256d::Hash>,
+        pending_replies: Vec<PendingBlockReply>,
     },
 }
 
@@ -1150,7 +1159,13 @@ impl SendHeadersState {
         if pending_replies.len() + request.count() > PENDING_BLOCK_REPLIES_MAX {
             return Err(PeerError::TooManyPendingBlockReplies);
         }
-        pending_replies.extend(request.hashes().copied());
+        let kind = request.kind();
+        pending_replies.extend(
+            request
+                .hashes()
+                .copied()
+                .map(|hash| PendingBlockReply { hash, kind }),
+        );
         assert!(pending_replies.len() <= PENDING_BLOCK_REPLIES_MAX);
         Ok(())
     }
@@ -1168,7 +1183,13 @@ impl SendHeadersState {
             if pending_replies.len() + request.count() > PENDING_BLOCK_REPLIES_MAX {
                 return Err(PeerError::TooManyPendingBlockReplies);
             }
-            pending_replies.extend(request.hashes().copied());
+            let kind = request.kind();
+            pending_replies.extend(
+                request
+                    .hashes()
+                    .copied()
+                    .map(|hash| PendingBlockReply { hash, kind }),
+            );
         }
         let action = if first {
             SyncedAction::SendHeaders(get_data)
@@ -1182,7 +1203,24 @@ impl SendHeadersState {
         let Self::Sent { pending_replies } = self else {
             return false;
         };
-        if let Some(index) = pending_replies.iter().position(|pending| *pending == hash) {
+        if let Some(index) = pending_replies
+            .iter()
+            .position(|pending| pending.hash == hash)
+        {
+            pending_replies.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        let Self::Sent { pending_replies } = self else {
+            return false;
+        };
+        if let Some(index) = pending_replies.iter().position(|pending| {
+            pending.hash == hash && pending.kind == crate::protocol::GetDataKind::CompactBlock
+        }) {
             pending_replies.swap_remove(index);
             true
         } else {
@@ -2097,19 +2135,23 @@ impl SyncedState {
         self.send_headers.record_request(request)
     }
 
-    pub(crate) fn take_block_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
-        self.send_headers.take_reply(hash)
+    pub(crate) fn take_compact_reply(&mut self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.send_headers.take_compact_reply(hash)
     }
 
     pub(crate) fn receive_block_header<'m>(
         &mut self,
         message: &'m crate::transport::Message,
         now: std::time::Instant,
+        take_compact_partial: impl FnOnce(bitcoin_hashes::sha256d::Hash) -> bool,
     ) -> Result<Option<(crate::block::BlockHeader, &'m [u8])>, PeerError> {
         assert_eq!(message.msg_type(), crate::protocol::BLOCK);
         let mut input = message.payload();
         let header = crate::block::BlockHeader::decode(&mut input).map_err(PeerError::Block)?;
-        if !self.send_headers.take_reply(header.hash()) {
+        let hash = header.hash();
+        let expected = self.send_headers.take_reply(hash);
+        let had_partial = take_compact_partial(hash);
+        if !expected && !had_partial {
             self.activity.unsolicited_block(now)?;
             return Ok(None);
         }
@@ -2121,7 +2163,7 @@ impl SyncedState {
         header: crate::block::BlockHeader,
         now: std::time::Instant,
     ) -> Result<bool, PeerError> {
-        if !self.send_headers.take_reply(header.hash()) {
+        if !self.send_headers.take_compact_reply(header.hash()) {
             self.activity.unsolicited_block(now)?;
             return Ok(false);
         }
@@ -2491,9 +2533,8 @@ impl SyncedState {
             }
             PostSyncTick::Synced(tip) => {
                 assert!(tip.work() >= self.work_min);
-                let allow_compact = self.activity.supports_compact_block_v2();
                 let (get_data, blocks_wake, block_stall) = match &mut blocks {
-                    Some((chain, blocks)) => blocks.tick_request(now, *chain, allow_compact)?,
+                    Some((chain, blocks)) => blocks.tick_request(now, *chain)?,
                     None => (None, None, None),
                 };
                 let (send_headers, action) = self.send_headers.request(get_data)?;
@@ -2758,7 +2799,6 @@ impl Blocks {
         &mut self,
         now: std::time::Instant,
         chain: &impl crate::chain::ChainAccess,
-        allow_compact: bool,
     ) -> Result<BlockRequestTick, PeerError> {
         let (mut wake, stall) = self.tick_waiting(now, chain)?;
         let connected = chain.connected_height();
@@ -2777,20 +2817,13 @@ impl Blocks {
             return Ok((None, wake, stall));
         };
         let rest_positions: Vec<_> = positions.collect();
-        let is_tip_single = rest_positions.is_empty()
-            && first.height().get() == chain.tip().height()
-            && chain.tip().work() >= crate::pow::chain_work_min(chain.network());
-        let get_data = if allow_compact && is_tip_single {
-            crate::protocol::GetData::compact_block(first.hash())
-        } else {
-            crate::protocol::GetData::witness_blocks(
-                first.hash(),
-                rest_positions
-                    .iter()
-                    .map(crate::chain::BlockPosition::hash)
-                    .collect(),
-            )
-        };
+        let get_data = crate::protocol::GetData::witness_blocks(
+            first.hash(),
+            rest_positions
+                .iter()
+                .map(crate::chain::BlockPosition::hash)
+                .collect(),
+        );
         match &mut self.window {
             None => {
                 self.window = Some(BlockWindow::new(first, rest_positions, now));
@@ -5475,6 +5508,17 @@ pub(crate) mod fuzz {
                     connected.push(next);
                 }
                 Ok(ReceivedExpected::Blocks(connected))
+            } else if msg_type == crate::protocol::CMPCTBLOCK {
+                if self.unsolicited_block_deadline.is_none_or(|end| now >= end) {
+                    self.unsolicited_block_deadline =
+                        Some(now + crate::p2p_bounds::UNSOLICITED_BLOCK_INTERVAL);
+                    self.unsolicited_blocks = 0;
+                }
+                self.unsolicited_blocks += 1;
+                if self.unsolicited_blocks > crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+                    return Err(super::PeerError::UnsolicitedBlockFlood);
+                }
+                Ok(ReceivedExpected::NoReply)
             } else if msg_type == crate::protocol::INV {
                 let has_block = message_inv_has_block(message).map_err(super::PeerError::Inv)?;
                 if has_block && matches!(self.get_headers, GetHeadersModel::Ended) {
@@ -6297,7 +6341,7 @@ mod tests {
             &mut self,
             now: std::time::Instant,
         ) -> Result<super::BlockRequestTick, super::PeerError> {
-            self.blocks.tick_request(now, self.chain, false)
+            self.blocks.tick_request(now, self.chain)
         }
     }
 
@@ -11018,6 +11062,54 @@ mod tests {
                 &chain
             ),
             Some(super::PeerBest::for_test(tip_2.work(), 2))
+        );
+    }
+
+    #[test]
+    fn compact_reply_kind_and_unsolicited_cmpctblock_rules() {
+        let start = std::time::Instant::now();
+        let h1_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let h2_hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x22; 32]);
+
+        let mut send_headers = super::SendHeadersState::Sent {
+            pending_replies: Vec::new(),
+        };
+        send_headers
+            .record_request(&crate::protocol::GetData::witness_blocks(
+                h1_hash,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert!(!send_headers.take_compact_reply(h1_hash));
+        assert!(send_headers.take_reply(h1_hash));
+
+        send_headers
+            .record_request(&crate::protocol::GetData::compact_block(h2_hash))
+            .unwrap();
+        assert!(send_headers.take_reply(h2_hash));
+
+        send_headers
+            .record_request(&crate::protocol::GetData::compact_block(h2_hash))
+            .unwrap();
+        assert!(send_headers.take_compact_reply(h2_hash));
+        assert!(!send_headers.take_compact_reply(h2_hash));
+
+        let mut waiting = super::WaitingState::new(crate::headerssync::Salt::new([1, 2], 0), 0);
+        let cmpct = message(&crate::transport::encode(
+            crate::chainparams::Network::Regtest,
+            crate::protocol::CMPCTBLOCK,
+            &[],
+        ));
+        for _ in 0..crate::p2p_bounds::UNSOLICITED_BLOCKS_MAX {
+            let super::LocalReceive::NoReply(next) = waiting.receive_local(&cmpct, start).unwrap()
+            else {
+                panic!("expected NoReply");
+            };
+            waiting = next;
+        }
+        assert_eq!(
+            waiting.receive_local(&cmpct, start).unwrap_err(),
+            super::PeerError::UnsolicitedBlockFlood
         );
     }
 }

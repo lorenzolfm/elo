@@ -170,6 +170,10 @@ impl UnconfirmedTransaction {
         self.wtxid
     }
 
+    pub(crate) fn weight(&self) -> usize {
+        self.weight
+    }
+
     pub(crate) fn encoded(&self, encoding: crate::protocol::TxEncoding) -> Vec<u8> {
         let transaction = self.checked().to_transaction();
         let mut bytes = Vec::new();

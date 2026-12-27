@@ -145,7 +145,7 @@ pub(crate) enum MempoolCommand {
     MatchCompactShortIds {
         keys: (u64, u64),
         short_ids: Vec<crate::protocol::ShortTxId>,
-        reply: Reply<Vec<crate::compact_block::MempoolMatch>>,
+        reply: Reply<crate::compact_block::MempoolMatchOutcome>,
     },
 }
 
@@ -443,37 +443,55 @@ impl MempoolDesk {
         &self,
         keys: (u64, u64),
         short_ids: &[crate::protocol::ShortTxId],
-    ) -> Vec<crate::compact_block::MempoolMatch> {
+    ) -> crate::compact_block::MempoolMatchOutcome {
         assert!(short_ids.len() <= crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX);
         if short_ids.is_empty() {
-            return Vec::new();
+            return crate::compact_block::MempoolMatchOutcome::Matched(Vec::new());
         }
-        let mut wanted: std::collections::HashMap<crate::protocol::ShortTxId, u8> =
+        let mut wanted: std::collections::HashMap<crate::protocol::ShortTxId, bool> =
             std::collections::HashMap::with_capacity(short_ids.len());
         for &short_id in short_ids {
-            wanted.entry(short_id).or_insert(0);
+            wanted.entry(short_id).or_insert(false);
         }
         let mut matches = Vec::new();
+        let mut matched_weight: usize = 0;
+        let mut matched_bytes: usize = 0;
         for entry in self.mempool.entries() {
             let wtxid = entry.transaction.wtxid();
             let short_id = crate::compact_block::short_tx_id(keys, wtxid);
-            let Some(seen_count) = wanted.get_mut(&short_id) else {
+            let Some(seen) = wanted.get_mut(&short_id) else {
                 continue;
             };
-            if *seen_count >= 2 {
-                continue;
+            if *seen {
+                return crate::compact_block::MempoolMatchOutcome::Collision;
             }
-            *seen_count += 1;
+            let Some(next_weight) = matched_weight.checked_add(entry.transaction.weight()) else {
+                return crate::compact_block::MempoolMatchOutcome::Oversized;
+            };
+            if next_weight > crate::transaction::BLOCK_WEIGHT_MAX {
+                return crate::compact_block::MempoolMatchOutcome::Oversized;
+            }
+            let raw = entry
+                .transaction
+                .encoded(crate::protocol::TxEncoding::Witness);
+            let Some(next_bytes) = matched_bytes.checked_add(raw.len()) else {
+                return crate::compact_block::MempoolMatchOutcome::Oversized;
+            };
+            if next_bytes > crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX {
+                return crate::compact_block::MempoolMatchOutcome::Oversized;
+            }
+            *seen = true;
+            matched_weight = next_weight;
+            matched_bytes = next_bytes;
             matches.push(crate::compact_block::MempoolMatch {
                 short_id,
                 wtxid,
-                raw: entry
-                    .transaction
-                    .encoded(crate::protocol::TxEncoding::Witness),
+                raw,
             });
         }
-        assert!(matches.len() <= wanted.len() * 2);
-        matches
+        assert!(matches.len() <= wanted.len());
+        assert!(matched_bytes <= crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX);
+        crate::compact_block::MempoolMatchOutcome::Matched(matches)
     }
 
     fn unspent(

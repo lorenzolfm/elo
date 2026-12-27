@@ -38,6 +38,13 @@ pub(crate) struct MempoolMatch {
     pub(crate) raw: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MempoolMatchOutcome {
+    Matched(Vec<MempoolMatch>),
+    Collision,
+    Oversized,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackReason {
     ShortIdCollision,
@@ -59,6 +66,13 @@ pub(crate) enum InitOutcome {
     Fallback(FallbackReason),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FillOutcome {
+    Unknown,
+    Complete(FilledCompactBlock),
+    Fallback(crate::chain::BlockPosition),
+}
+
 #[derive(Clone, Debug, Default)]
 struct RecentTxPool {
     entries: std::collections::VecDeque<(bitcoin_hashes::sha256d::Hash, Vec<u8>)>,
@@ -69,6 +83,15 @@ impl RecentTxPool {
     fn assert_invariants(&self) {
         assert!(self.entries.len() <= crate::p2p_bounds::COMPACT_BLOCK_RECENT_TXS_MAX);
         assert!(self.bytes <= crate::p2p_bounds::COMPACT_BLOCK_RECENT_TXS_BYTES_MAX);
+        let tracked_bytes: usize = self
+            .entries
+            .iter()
+            .map(|(_, raw)| {
+                assert!(!raw.is_empty());
+                raw.len()
+            })
+            .sum();
+        assert_eq!(self.bytes, tracked_bytes);
     }
 
     fn record(&mut self, wtxid: bitcoin_hashes::sha256d::Hash, raw: Vec<u8>) {
@@ -113,6 +136,38 @@ struct PartiallyDownloadedBlock {
     bytes: usize,
 }
 
+impl PartiallyDownloadedBlock {
+    fn assert_invariants(&self) {
+        assert_eq!(self.header.hash(), self.position.hash());
+        assert!(!self.txns.is_empty());
+        assert!(self.txns.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        assert!(!self.missing_indices.is_empty());
+        assert!(self.missing_indices.len() <= self.txns.len());
+        assert!(
+            crate::serialize::compact_size_length(self.txns.len()) + self.bytes
+                <= crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX
+        );
+        #[cfg(any(debug_assertions, test))]
+        {
+            for pair in self.missing_indices.windows(2) {
+                assert!(pair[0] < pair[1]);
+            }
+            for &index in &self.missing_indices {
+                assert!(index < self.txns.len());
+                assert!(self.txns[index].is_none());
+            }
+            let missing_count = self.txns.iter().filter(|slot| slot.is_none()).count();
+            assert_eq!(missing_count, self.missing_indices.len());
+            let slot_bytes: usize = self
+                .txns
+                .iter()
+                .filter_map(|slot| slot.as_ref().map(Vec::len))
+                .sum();
+            assert_eq!(self.bytes, slot_bytes);
+        }
+    }
+}
+
 fn assemble_body(txns: &[Option<Vec<u8>>]) -> Vec<u8> {
     assert!(!txns.is_empty());
     assert!(txns.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
@@ -120,14 +175,58 @@ fn assemble_body(txns: &[Option<Vec<u8>>]) -> Vec<u8> {
         .iter()
         .map(|slot| slot.as_ref().expect("all transactions present").len())
         .sum();
-    let mut body =
-        Vec::with_capacity(crate::serialize::compact_size_length(txns.len()) + body_tx_bytes);
+    let expected_len = crate::serialize::compact_size_length(txns.len()) + body_tx_bytes;
+    assert!(expected_len <= crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX);
+    let mut body = Vec::with_capacity(expected_len);
     crate::serialize::write_compact_size(&mut body, txns.len());
     for slot in txns {
         let raw = slot.as_ref().expect("all transactions present");
         body.extend_from_slice(raw);
     }
+    assert_eq!(body.len(), expected_len);
     body
+}
+
+struct MatchPlacement<'a> {
+    short_id_slots: &'a std::collections::HashMap<crate::protocol::ShortTxId, usize>,
+    used_wtxids: &'a mut std::collections::HashSet<bitcoin_hashes::sha256d::Hash>,
+    slot_wtxids: &'a mut [Option<bitcoin_hashes::sha256d::Hash>],
+    txns: &'a mut [Option<Vec<u8>>],
+    stored_bytes: &'a mut usize,
+    body_bytes_max: usize,
+}
+
+impl MatchPlacement<'_> {
+    fn try_place(
+        &mut self,
+        short_id: crate::protocol::ShortTxId,
+        wtxid: bitcoin_hashes::sha256d::Hash,
+        raw: impl FnOnce() -> Vec<u8>,
+        raw_len: usize,
+    ) -> Result<(), FallbackReason> {
+        let Some(&slot_index) = self.short_id_slots.get(&short_id) else {
+            return Ok(());
+        };
+        if let Some(existing_wtxid) = self.slot_wtxids[slot_index] {
+            if existing_wtxid != wtxid {
+                return Err(FallbackReason::DuplicateTxMatch);
+            }
+            return Ok(());
+        }
+        if !self.used_wtxids.insert(wtxid) {
+            return Err(FallbackReason::DuplicateTxMatch);
+        }
+        let Some(next_bytes) = self.stored_bytes.checked_add(raw_len) else {
+            return Err(FallbackReason::ResourceLimit);
+        };
+        if next_bytes > self.body_bytes_max {
+            return Err(FallbackReason::ResourceLimit);
+        }
+        *self.stored_bytes = next_bytes;
+        self.slot_wtxids[slot_index] = Some(wtxid);
+        self.txns[slot_index] = Some(raw());
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -148,9 +247,41 @@ impl CompactBlockManager {
     fn assert_invariants(&self) {
         assert!(self.partials.len() <= crate::p2p_bounds::COMPACT_BLOCK_IN_FLIGHT_MAX);
         assert!(self.partial_bytes <= crate::p2p_bounds::COMPACT_BLOCK_PARTIAL_BYTES_MAX);
-        let tracked_bytes: usize = self.partials.values().map(|partial| partial.bytes).sum();
+        let mut tracked_bytes: usize = 0;
+        for partial in self.partials.values() {
+            partial.assert_invariants();
+            tracked_bytes += partial.bytes;
+        }
         assert_eq!(self.partial_bytes, tracked_bytes);
         self.recent_txs.assert_invariants();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.assert_invariants();
+        self.partials.clear();
+        self.partial_bytes = 0;
+        self.assert_invariants();
+    }
+
+    pub(crate) fn prune_connected(&mut self, connected_height: usize) {
+        self.assert_invariants();
+        let keys: Vec<(crate::p2p_bounds::PeerId, bitcoin_hashes::sha256d::Hash)> = self
+            .partials
+            .iter()
+            .filter(|(_, partial)| partial.position.height().get() <= connected_height)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in keys {
+            let removed = self
+                .partials
+                .remove(&key)
+                .expect("connected key exists in partials");
+            self.partial_bytes = self
+                .partial_bytes
+                .checked_sub(removed.bytes)
+                .expect("partial byte accounting matches entries");
+        }
+        self.assert_invariants();
     }
 
     pub(crate) fn record_recent_tx(&mut self, wtxid: bitcoin_hashes::sha256d::Hash, raw: Vec<u8>) {
@@ -176,102 +307,13 @@ impl CompactBlockManager {
         peer: crate::p2p_bounds::PeerId,
         position: crate::chain::BlockPosition,
         cmpct_block: &crate::protocol::CmpctBlock,
-        mempool_matches: Vec<MempoolMatch>,
+        mempool_outcome: MempoolMatchOutcome,
         now: std::time::Instant,
-    ) -> Result<InitOutcome, crate::protocol::CmpctBlockError> {
+    ) -> InitOutcome {
         self.assert_invariants();
-        let block_hash = cmpct_block.header.hash();
+        let header = cmpct_block.header();
+        let block_hash = header.hash();
         assert_eq!(block_hash, position.hash());
-
-        let total_txs = cmpct_block.total_tx_count();
-        let mut txns: Vec<Option<Vec<u8>>> = vec![None; total_txs];
-        let mut used_wtxids: std::collections::HashSet<bitcoin_hashes::sha256d::Hash> =
-            std::collections::HashSet::with_capacity(total_txs.min(1024));
-        let mut stored_bytes: usize = 0;
-
-        let mut last_prefilled_index: Option<usize> = None;
-        for prefilled in &cmpct_block.prefilled_txns {
-            let absolute_index = match last_prefilled_index {
-                None => prefilled.diff_index,
-                Some(prev) => prev
-                    .checked_add(prefilled.diff_index)
-                    .and_then(|sum| sum.checked_add(1))
-                    .ok_or(crate::protocol::CmpctBlockError::InvalidDiffIndex)?,
-            };
-            if absolute_index >= total_txs {
-                return Err(crate::protocol::CmpctBlockError::InvalidDiffIndex);
-            }
-            last_prefilled_index = Some(absolute_index);
-            let mut raw = Vec::new();
-            prefilled.transaction.encode(&mut raw);
-            let wtxid = prefilled.transaction.wtxid();
-            if !used_wtxids.insert(wtxid) {
-                return Ok(InitOutcome::Fallback(FallbackReason::DuplicateTxMatch));
-            }
-            stored_bytes = stored_bytes.saturating_add(raw.len());
-            txns[absolute_index] = Some(raw);
-        }
-
-        let mut short_id_slots: std::collections::HashMap<crate::protocol::ShortTxId, usize> =
-            std::collections::HashMap::with_capacity(cmpct_block.short_ids.len());
-        let mut short_id_cursor = 0usize;
-        for (slot_index, slot) in txns.iter().enumerate() {
-            if slot.is_some() {
-                continue;
-            }
-            let short_id = cmpct_block.short_ids[short_id_cursor];
-            short_id_cursor += 1;
-            if short_id_slots.insert(short_id, slot_index).is_some() {
-                return Ok(InitOutcome::Fallback(FallbackReason::ShortIdCollision));
-            }
-        }
-        assert_eq!(short_id_cursor, cmpct_block.short_ids.len());
-
-        let mut slot_wtxids: Vec<Option<bitcoin_hashes::sha256d::Hash>> = vec![None; total_txs];
-        for matched in mempool_matches {
-            let Some(&slot_index) = short_id_slots.get(&matched.short_id) else {
-                continue;
-            };
-            if let Some(existing_wtxid) = slot_wtxids[slot_index] {
-                if existing_wtxid != matched.wtxid {
-                    return Ok(InitOutcome::Fallback(FallbackReason::DuplicateTxMatch));
-                }
-                continue;
-            }
-            if !used_wtxids.insert(matched.wtxid) {
-                return Ok(InitOutcome::Fallback(FallbackReason::DuplicateTxMatch));
-            }
-            stored_bytes = stored_bytes.saturating_add(matched.raw.len());
-            slot_wtxids[slot_index] = Some(matched.wtxid);
-            txns[slot_index] = Some(matched.raw);
-        }
-
-        let keys = siphash_keys(&cmpct_block.header, cmpct_block.nonce);
-        for (wtxid, raw) in self.recent_txs.iter() {
-            let short_id = short_tx_id(keys, wtxid);
-            let Some(&slot_index) = short_id_slots.get(&short_id) else {
-                continue;
-            };
-            if let Some(existing_wtxid) = slot_wtxids[slot_index] {
-                if existing_wtxid != wtxid {
-                    return Ok(InitOutcome::Fallback(FallbackReason::DuplicateTxMatch));
-                }
-                continue;
-            }
-            if !used_wtxids.insert(wtxid) {
-                return Ok(InitOutcome::Fallback(FallbackReason::DuplicateTxMatch));
-            }
-            stored_bytes = stored_bytes.saturating_add(raw.len());
-            slot_wtxids[slot_index] = Some(wtxid);
-            txns[slot_index] = Some(raw.to_vec());
-        }
-
-        let mut missing_indices = Vec::new();
-        for (index, slot) in txns.iter().enumerate() {
-            if slot.is_none() {
-                missing_indices.push(index);
-            }
-        }
 
         let key = (peer, block_hash);
         if let Some(previous) = self.partials.remove(&key) {
@@ -281,14 +323,109 @@ impl CompactBlockManager {
                 .expect("partial byte accounting matches entries");
         }
 
+        let mempool_matches = match mempool_outcome {
+            MempoolMatchOutcome::Matched(matches) => matches,
+            MempoolMatchOutcome::Collision => {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::DuplicateTxMatch);
+            }
+            MempoolMatchOutcome::Oversized => {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::ResourceLimit);
+            }
+        };
+        assert!(mempool_matches.len() <= cmpct_block.short_ids().len());
+
+        let total_txs = cmpct_block.total_tx_count();
+        let body_tx_bytes_max = crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX
+            - crate::serialize::compact_size_length(total_txs);
+        let mut txns: Vec<Option<Vec<u8>>> = vec![None; total_txs];
+        let mut used_wtxids: std::collections::HashSet<bitcoin_hashes::sha256d::Hash> =
+            std::collections::HashSet::with_capacity(total_txs.min(1024));
+        let mut stored_bytes: usize = 0;
+
+        for prefilled in cmpct_block.prefilled_txns() {
+            let absolute_index = prefilled.index();
+            assert!(absolute_index < total_txs);
+            assert!(txns[absolute_index].is_none());
+            let mut raw = Vec::new();
+            prefilled.transaction().encode(&mut raw);
+            let wtxid = prefilled.transaction().wtxid();
+            if !used_wtxids.insert(wtxid) {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::DuplicateTxMatch);
+            }
+            let Some(next_bytes) = stored_bytes.checked_add(raw.len()) else {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::ResourceLimit);
+            };
+            if next_bytes > body_tx_bytes_max {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::ResourceLimit);
+            }
+            stored_bytes = next_bytes;
+            txns[absolute_index] = Some(raw);
+        }
+
+        let mut short_id_slots: std::collections::HashMap<crate::protocol::ShortTxId, usize> =
+            std::collections::HashMap::with_capacity(cmpct_block.short_ids().len());
+        let mut short_id_cursor = 0usize;
+        for (slot_index, slot) in txns.iter().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let short_id = cmpct_block.short_ids()[short_id_cursor];
+            short_id_cursor += 1;
+            if short_id_slots.insert(short_id, slot_index).is_some() {
+                self.assert_invariants();
+                return InitOutcome::Fallback(FallbackReason::ShortIdCollision);
+            }
+        }
+        assert_eq!(short_id_cursor, cmpct_block.short_ids().len());
+
+        let mut slot_wtxids: Vec<Option<bitcoin_hashes::sha256d::Hash>> = vec![None; total_txs];
+        let mut placement = MatchPlacement {
+            short_id_slots: &short_id_slots,
+            used_wtxids: &mut used_wtxids,
+            slot_wtxids: &mut slot_wtxids,
+            txns: &mut txns,
+            stored_bytes: &mut stored_bytes,
+            body_bytes_max: body_tx_bytes_max,
+        };
+        for matched in mempool_matches {
+            let raw_len = matched.raw.len();
+            if let Err(reason) =
+                placement.try_place(matched.short_id, matched.wtxid, || matched.raw, raw_len)
+            {
+                self.assert_invariants();
+                return InitOutcome::Fallback(reason);
+            }
+        }
+
+        let keys = siphash_keys(&header, cmpct_block.nonce());
+        for (wtxid, raw) in self.recent_txs.iter() {
+            let short_id = short_tx_id(keys, wtxid);
+            if let Err(reason) = placement.try_place(short_id, wtxid, || raw.to_vec(), raw.len()) {
+                self.assert_invariants();
+                return InitOutcome::Fallback(reason);
+            }
+        }
+
+        let mut missing_indices = Vec::new();
+        for (index, slot) in txns.iter().enumerate() {
+            if slot.is_none() {
+                missing_indices.push(index);
+            }
+        }
+
         if missing_indices.is_empty() {
             let raw_body = assemble_body(&txns);
             self.assert_invariants();
-            return Ok(InitOutcome::Complete(FilledCompactBlock {
+            return InitOutcome::Complete(FilledCompactBlock {
                 position,
-                header: cmpct_block.header,
+                header,
                 raw_body,
-            }));
+            });
         }
 
         if self.partials.len() >= crate::p2p_bounds::COMPACT_BLOCK_IN_FLIGHT_MAX
@@ -298,35 +435,34 @@ impl CompactBlockManager {
                 .is_none_or(|next| next > crate::p2p_bounds::COMPACT_BLOCK_PARTIAL_BYTES_MAX)
         {
             self.assert_invariants();
-            return Ok(InitOutcome::Fallback(FallbackReason::ResourceLimit));
+            return InitOutcome::Fallback(FallbackReason::ResourceLimit);
         }
 
         let request = crate::protocol::GetBlockTxn::new(block_hash, missing_indices.clone());
+        let partial = PartiallyDownloadedBlock {
+            position,
+            header,
+            txns,
+            missing_indices,
+            requested_at: now,
+            bytes: stored_bytes,
+        };
+        partial.assert_invariants();
         self.partial_bytes += stored_bytes;
-        self.partials.insert(
-            key,
-            PartiallyDownloadedBlock {
-                position,
-                header: cmpct_block.header,
-                txns,
-                missing_indices,
-                requested_at: now,
-                bytes: stored_bytes,
-            },
-        );
+        self.partials.insert(key, partial);
         self.assert_invariants();
-        Ok(InitOutcome::NeedTransactions(request))
+        InitOutcome::NeedTransactions(request)
     }
 
     pub(crate) fn fill_block_txn(
         &mut self,
         peer: crate::p2p_bounds::PeerId,
         block_txn: &crate::protocol::BlockTxn,
-    ) -> Result<Option<FilledCompactBlock>, crate::protocol::BlockTxnError> {
+    ) -> Result<FillOutcome, crate::protocol::BlockTxnError> {
         self.assert_invariants();
         let key = (peer, block_txn.block_hash);
         let Some(mut partial) = self.partials.remove(&key) else {
-            return Ok(None);
+            return Ok(FillOutcome::Unknown);
         };
         self.partial_bytes = self
             .partial_bytes
@@ -341,6 +477,9 @@ impl CompactBlockManager {
             });
         }
 
+        let body_tx_bytes_max = crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX
+            - crate::serialize::compact_size_length(partial.txns.len());
+        let mut total_bytes = partial.bytes;
         for (&slot_index, tx) in partial
             .missing_indices
             .iter()
@@ -349,11 +488,18 @@ impl CompactBlockManager {
             assert!(partial.txns[slot_index].is_none());
             let mut raw = Vec::new();
             tx.encode(&mut raw);
+            let Some(next_bytes) = total_bytes.checked_add(raw.len()) else {
+                return Ok(FillOutcome::Fallback(partial.position));
+            };
+            if next_bytes > body_tx_bytes_max {
+                return Ok(FillOutcome::Fallback(partial.position));
+            }
+            total_bytes = next_bytes;
             partial.txns[slot_index] = Some(raw);
         }
 
         let raw_body = assemble_body(&partial.txns);
-        Ok(Some(FilledCompactBlock {
+        Ok(FillOutcome::Complete(FilledCompactBlock {
             position: partial.position,
             header: partial.header,
             raw_body,
@@ -490,15 +636,15 @@ pub mod fuzz {
             let position = crate::chain::BlockPosition::new(
                 crate::chainparams::Network::Regtest,
                 std::num::NonZeroUsize::new(1).expect("height 1 is non-zero"),
-                cmpct_block.header.hash(),
+                cmpct_block.header().hash(),
                 0,
             );
-            let keys = super::siphash_keys(&cmpct_block.header, cmpct_block.nonce);
+            let keys = super::siphash_keys(&cmpct_block.header(), cmpct_block.nonce());
             let mut mempool_matches = Vec::new();
-            for prefilled in cmpct_block.prefilled_txns.iter().take(4) {
+            for prefilled in cmpct_block.prefilled_txns().iter().take(4) {
                 let mut raw = Vec::new();
-                prefilled.transaction.encode(&mut raw);
-                let wtxid = prefilled.transaction.wtxid();
+                prefilled.transaction().encode(&mut raw);
+                let wtxid = prefilled.transaction().wtxid();
                 manager.record_recent_tx(wtxid, raw.clone());
                 mempool_matches.push(super::MempoolMatch {
                     short_id: super::short_tx_id(keys, wtxid),
@@ -506,8 +652,13 @@ pub mod fuzz {
                     raw,
                 });
             }
-            let _ =
-                manager.init_compact_block(peer, position, &cmpct_block, mempool_matches, start);
+            let _ = manager.init_compact_block(
+                peer,
+                position,
+                &cmpct_block,
+                super::MempoolMatchOutcome::Matched(mempool_matches),
+                start,
+            );
             let _ = manager.take_timeouts(start + crate::p2p_bounds::COMPACT_BLOCK_TXN_TIMEOUT);
         }
 
@@ -661,6 +812,14 @@ mod tests {
         assert_eq!(&bytes[32..], &[4, 0, 0, 2, 5]);
         assert_eq!(crate::protocol::GetBlockTxn::from_bytes(&bytes), Ok(req));
 
+        let mut empty = Vec::new();
+        block_hash.encode(&mut empty);
+        crate::serialize::write_compact_size(&mut empty, 0);
+        assert_eq!(
+            crate::protocol::GetBlockTxn::from_bytes(&empty),
+            Err(crate::protocol::GetBlockTxnError::Empty)
+        );
+
         let mut overflow = Vec::new();
         block_hash.encode(&mut overflow);
         crate::serialize::write_compact_size(&mut overflow, 2);
@@ -696,15 +855,16 @@ mod tests {
         let sid_recent = super::short_tx_id(keys, tx_recent.wtxid());
         let sid_missing = super::short_tx_id(keys, tx_missing.wtxid());
 
-        let cmpct = crate::protocol::CmpctBlock {
+        let cmpct = crate::protocol::CmpctBlock::new(
             header,
             nonce,
-            short_ids: vec![sid_mempool, sid_recent, sid_missing],
-            prefilled_txns: vec![crate::protocol::PrefilledTransaction {
-                diff_index: 0,
-                transaction: coinbase.clone(),
-            }],
-        };
+            vec![sid_mempool, sid_recent, sid_missing],
+            vec![crate::protocol::PrefilledTransaction::new(
+                0,
+                coinbase.clone(),
+            )],
+        )
+        .unwrap();
 
         let mut encoded_cmpct = Vec::new();
         cmpct.encode(&mut encoded_cmpct);
@@ -718,34 +878,33 @@ mod tests {
         let mut manager = super::CompactBlockManager::new();
         manager.record_recent_tx(tx_recent.wtxid(), raw_recent);
 
-        let outcome = manager
-            .init_compact_block(
-                peer,
-                position,
-                &cmpct,
-                vec![super::MempoolMatch {
-                    short_id: sid_mempool,
-                    wtxid: tx_mempool.wtxid(),
-                    raw: raw_mempool,
-                }],
-                start,
-            )
-            .unwrap();
+        let outcome = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(vec![super::MempoolMatch {
+                short_id: sid_mempool,
+                wtxid: tx_mempool.wtxid(),
+                raw: raw_mempool,
+            }]),
+            start,
+        );
         let super::InitOutcome::NeedTransactions(get_block_txn) = outcome else {
             panic!("expected NeedTransactions");
         };
-        assert_eq!(get_block_txn.block_hash, header.hash());
-        assert_eq!(get_block_txn.indexes, vec![3]);
+        assert_eq!(get_block_txn.block_hash(), header.hash());
+        assert_eq!(get_block_txn.indexes(), &[3]);
         assert_eq!(manager.partial_count(), 1);
 
         let block_txn = crate::protocol::BlockTxn {
             block_hash: header.hash(),
             transactions: vec![tx_missing.clone()],
         };
-        let filled = manager
-            .fill_block_txn(peer, &block_txn)
-            .unwrap()
-            .expect("matching partial block");
+        let super::FillOutcome::Complete(filled) =
+            manager.fill_block_txn(peer, &block_txn).unwrap()
+        else {
+            panic!("expected Complete");
+        };
         assert_eq!(manager.partial_count(), 0);
         assert_eq!(filled.position, position);
 
@@ -770,62 +929,87 @@ mod tests {
         let tx_b = sample_spend_tx(6, 20_000);
         let sid_a = super::short_tx_id(keys, tx_a.wtxid());
 
-        let colliding_cmpct = crate::protocol::CmpctBlock {
+        let colliding_cmpct = crate::protocol::CmpctBlock::new(
             header,
             nonce,
-            short_ids: vec![sid_a, sid_a],
-            prefilled_txns: vec![crate::protocol::PrefilledTransaction {
-                diff_index: 0,
-                transaction: coinbase.clone(),
-            }],
-        };
+            vec![sid_a, sid_a],
+            vec![crate::protocol::PrefilledTransaction::new(
+                0,
+                coinbase.clone(),
+            )],
+        )
+        .unwrap();
         let peer = crate::p2p_bounds::PeerId::new(1);
         let now = std::time::Instant::now();
         let mut manager = super::CompactBlockManager::new();
         assert_eq!(
-            manager
-                .init_compact_block(peer, position, &colliding_cmpct, Vec::new(), now)
-                .unwrap(),
+            manager.init_compact_block(
+                peer,
+                position,
+                &colliding_cmpct,
+                super::MempoolMatchOutcome::Matched(Vec::new()),
+                now,
+            ),
             super::InitOutcome::Fallback(super::FallbackReason::ShortIdCollision)
         );
         assert_eq!(manager.partial_count(), 0);
 
-        let single_cmpct = crate::protocol::CmpctBlock {
+        let single_cmpct = crate::protocol::CmpctBlock::new(
             header,
             nonce,
-            short_ids: vec![sid_a],
-            prefilled_txns: vec![crate::protocol::PrefilledTransaction {
-                diff_index: 0,
-                transaction: coinbase,
-            }],
-        };
+            vec![sid_a],
+            vec![crate::protocol::PrefilledTransaction::new(0, coinbase)],
+        )
+        .unwrap();
+        assert_eq!(
+            manager.init_compact_block(
+                peer,
+                position,
+                &single_cmpct,
+                super::MempoolMatchOutcome::Collision,
+                now,
+            ),
+            super::InitOutcome::Fallback(super::FallbackReason::DuplicateTxMatch)
+        );
+        assert_eq!(
+            manager.init_compact_block(
+                peer,
+                position,
+                &single_cmpct,
+                super::MempoolMatchOutcome::Oversized,
+                now,
+            ),
+            super::InitOutcome::Fallback(super::FallbackReason::ResourceLimit)
+        );
         let mut raw_a = Vec::new();
         tx_a.encode(&mut raw_a);
         let mut raw_b = Vec::new();
         tx_b.encode(&mut raw_b);
         assert_eq!(
-            manager
-                .init_compact_block(
-                    peer,
-                    position,
-                    &single_cmpct,
-                    vec![
-                        super::MempoolMatch {
-                            short_id: sid_a,
-                            wtxid: tx_a.wtxid(),
-                            raw: raw_a,
-                        },
-                        super::MempoolMatch {
-                            short_id: sid_a,
-                            wtxid: tx_b.wtxid(),
-                            raw: raw_b,
-                        },
-                    ],
-                    now,
-                )
-                .unwrap(),
-            super::InitOutcome::Fallback(super::FallbackReason::DuplicateTxMatch)
+            manager.init_compact_block(
+                peer,
+                position,
+                &single_cmpct,
+                super::MempoolMatchOutcome::Matched(vec![super::MempoolMatch {
+                    short_id: sid_a,
+                    wtxid: tx_a.wtxid(),
+                    raw: raw_a,
+                }]),
+                now,
+            ),
+            super::InitOutcome::Complete(super::FilledCompactBlock {
+                position,
+                header,
+                raw_body: {
+                    let mut body = Vec::new();
+                    crate::serialize::write_compact_size(&mut body, 2);
+                    sample_coinbase(1).encode(&mut body);
+                    tx_a.encode(&mut body);
+                    body
+                },
+            })
         );
+        manager.record_recent_tx(tx_b.wtxid(), raw_b);
         assert_eq!(manager.partial_count(), 0);
     }
 
@@ -834,21 +1018,23 @@ mod tests {
         let header = sample_header(13);
         let position = sample_position(&header, 14);
         let coinbase = sample_coinbase(1);
-        let cmpct = crate::protocol::CmpctBlock {
+        let cmpct = crate::protocol::CmpctBlock::new(
             header,
-            nonce: 5,
-            short_ids: vec![crate::protocol::ShortTxId::from_bytes([1, 2, 3, 4, 5, 6])],
-            prefilled_txns: vec![crate::protocol::PrefilledTransaction {
-                diff_index: 0,
-                transaction: coinbase,
-            }],
-        };
+            5,
+            vec![crate::protocol::ShortTxId::from_bytes([1, 2, 3, 4, 5, 6])],
+            vec![crate::protocol::PrefilledTransaction::new(0, coinbase)],
+        )
+        .unwrap();
         let peer = crate::p2p_bounds::PeerId::new(2);
         let start = std::time::Instant::now();
         let mut manager = super::CompactBlockManager::new();
-        let outcome = manager
-            .init_compact_block(peer, position, &cmpct, Vec::new(), start)
-            .unwrap();
+        let outcome = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(Vec::new()),
+            start,
+        );
         assert!(matches!(outcome, super::InitOutcome::NeedTransactions(_)));
 
         let bad_txn = crate::protocol::BlockTxn {
@@ -864,12 +1050,100 @@ mod tests {
         );
         assert_eq!(manager.partial_count(), 0);
 
-        let _ = manager
-            .init_compact_block(peer, position, &cmpct, Vec::new(), start)
-            .unwrap();
+        let _ = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(Vec::new()),
+            start,
+        );
         assert!(manager.take_timeouts(start).is_empty());
         let timed_out = manager.take_timeouts(start + crate::p2p_bounds::COMPACT_BLOCK_TXN_TIMEOUT);
         assert_eq!(timed_out, vec![(peer, position)]);
+        assert_eq!(manager.partial_count(), 0);
+    }
+
+    #[test]
+    fn oversized_compact_reconstruction_and_cleanup_fall_back() {
+        let header = sample_header(17);
+        let position = sample_position(&header, 18);
+        let nonce = 123u64;
+        let keys = super::siphash_keys(&header, nonce);
+        let coinbase = sample_coinbase(1);
+        let tx = sample_spend_tx(9, 10_000);
+        let sid = super::short_tx_id(keys, tx.wtxid());
+
+        let cmpct = crate::protocol::CmpctBlock::new(
+            header,
+            nonce,
+            vec![sid],
+            vec![crate::protocol::PrefilledTransaction::new(0, coinbase)],
+        )
+        .unwrap();
+        let peer = crate::p2p_bounds::PeerId::new(3);
+        let now = std::time::Instant::now();
+        let mut manager = super::CompactBlockManager::new();
+
+        let oversized_outcome = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(vec![super::MempoolMatch {
+                short_id: sid,
+                wtxid: tx.wtxid(),
+                raw: vec![0u8; crate::p2p_bounds::COMPACT_BLOCK_BODY_BYTES_MAX],
+            }]),
+            now,
+        );
+        assert_eq!(
+            oversized_outcome,
+            super::InitOutcome::Fallback(super::FallbackReason::ResourceLimit)
+        );
+        assert_eq!(manager.partial_count(), 0);
+
+        let _ = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(Vec::new()),
+            now,
+        );
+        assert_eq!(manager.partial_count(), 1);
+        let fallback_reinit = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Collision,
+            now,
+        );
+        assert_eq!(
+            fallback_reinit,
+            super::InitOutcome::Fallback(super::FallbackReason::DuplicateTxMatch)
+        );
+        assert_eq!(manager.partial_count(), 0);
+
+        let _ = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(Vec::new()),
+            now,
+        );
+        assert_eq!(manager.partial_count(), 1);
+        manager.prune_connected(17);
+        assert_eq!(manager.partial_count(), 1);
+        manager.prune_connected(18);
+        assert_eq!(manager.partial_count(), 0);
+
+        let _ = manager.init_compact_block(
+            peer,
+            position,
+            &cmpct,
+            super::MempoolMatchOutcome::Matched(Vec::new()),
+            now,
+        );
+        assert_eq!(manager.partial_count(), 1);
+        manager.clear();
         assert_eq!(manager.partial_count(), 0);
     }
 }

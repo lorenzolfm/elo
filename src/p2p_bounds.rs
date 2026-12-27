@@ -49,12 +49,14 @@ pub(crate) const ORPHAN_LATENCY_SCORE_MAX: usize = 3_000;
 
 pub(crate) const COMPACT_BLOCK_SHORT_ID_BYTES: usize = 6;
 
-pub(crate) const COMPACT_BLOCK_SHORT_IDS_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+pub(crate) const COMPACT_BLOCK_TXN_MAX: usize = (u16::MAX as usize) + 1;
 
-pub(crate) const COMPACT_BLOCK_PREFILLED_TXS_MAX: usize =
-    crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+pub(crate) const COMPACT_BLOCK_SHORT_IDS_MAX: usize = COMPACT_BLOCK_TXN_MAX;
 
-pub(crate) const COMPACT_BLOCK_TXN_MAX: usize = crate::block::BLOCK_TRANSACTIONS_COUNT_MAX;
+pub(crate) const COMPACT_BLOCK_PREFILLED_TXS_MAX: usize = COMPACT_BLOCK_TXN_MAX;
+
+pub(crate) const COMPACT_BLOCK_BODY_BYTES_MAX: usize =
+    crate::transaction::BLOCK_WEIGHT_MAX - crate::block::BLOCK_HEADER_SIZE;
 
 pub(crate) const COMPACT_BLOCK_IN_FLIGHT_MAX: usize = BLOCKS_IN_FLIGHT_MAX;
 
@@ -152,6 +154,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(COMPACT_BLOCK_SHORT_ID_BYTES == 6);
+const _: () = assert!(COMPACT_BLOCK_TXN_MAX == (u16::MAX as usize) + 1);
+const _: () = assert!(COMPACT_BLOCK_TXN_MAX <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
 const _: () = assert!(COMPACT_BLOCK_SHORT_IDS_MAX >= 1);
 const _: () = assert!(
     crate::block::BLOCK_HEADER_SIZE
@@ -164,6 +168,11 @@ const _: () = assert!(COMPACT_BLOCK_PREFILLED_TXS_MAX >= 1);
 const _: () = assert!(COMPACT_BLOCK_PREFILLED_TXS_MAX == COMPACT_BLOCK_SHORT_IDS_MAX);
 const _: () = assert!(COMPACT_BLOCK_TXN_MAX >= 1);
 const _: () = assert!(COMPACT_BLOCK_TXN_MAX == COMPACT_BLOCK_SHORT_IDS_MAX);
+const _: () = assert!(
+    COMPACT_BLOCK_BODY_BYTES_MAX + crate::block::BLOCK_HEADER_SIZE
+        == crate::transaction::BLOCK_WEIGHT_MAX
+);
+const _: () = assert!(COMPACT_BLOCK_BODY_BYTES_MAX <= COMPACT_BLOCK_PARTIAL_BYTES_MAX);
 const _: () = assert!(COMPACT_BLOCK_IN_FLIGHT_MAX >= 1);
 const _: () = assert!(COMPACT_BLOCK_IN_FLIGHT_MAX <= BLOCKS_IN_FLIGHT_MAX);
 const _: () = assert!(COMPACT_BLOCK_PARTIAL_BYTES_MAX == 16 * 1024 * 1024);

@@ -2055,7 +2055,7 @@ impl ChainHandle {
         &self,
         keys: (u64, u64),
         short_ids: Vec<crate::protocol::ShortTxId>,
-    ) -> Result<Vec<crate::compact_block::MempoolMatch>, ChainCallError> {
+    ) -> Result<crate::compact_block::MempoolMatchOutcome, ChainCallError> {
         assert!(short_ids.len() <= crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX);
         self.call_mempool(
             |reply| crate::mempool_desk::MempoolCommand::MatchCompactShortIds {
