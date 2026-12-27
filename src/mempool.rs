@@ -1261,7 +1261,10 @@ impl Mempool {
     }
 
     fn fee_delta_sats(&self, txid: Hash) -> i64 {
-        self.fee_deltas.get(&txid).map_or(0, FeeDelta::satoshis)
+        self.fee_deltas
+            .get(&txid)
+            .copied()
+            .map_or(0, FeeDelta::satoshis)
     }
 
     fn modified_fee_sats(&self, entry: &Entry) -> i64 {
@@ -3696,17 +3699,36 @@ mod tests {
     #[test]
     fn block_template_skips_non_final_absolute_lock_time() {
         let mut pool = pool(10_000_000);
-        let final_tx = spend(&[(txid(1), 0)], 1, 99);
-        let locked_height = spend(&[(txid(2), 0)], 1, 100);
-        let locked_time = spend(&[(txid(3), 0)], 1, 1_700_000_000);
+        let locked = |source, lock_time| {
+            crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: outpoint(source, 0),
+                    script_sig: vec![0],
+                    sequence: u32::MAX - 1,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![ANYONE, 0x87],
+                }],
+                lock_time,
+            )
+            .unwrap()
+        };
+        let final_tx = locked(txid(1), 99);
+        let locked_height = locked(txid(2), 100);
+        let locked_time = locked(txid(3), 1_700_000_000);
+        let final_sequence_tx = spend(&[(txid(4), 0)], 1, 200);
 
         add(&mut pool, &final_tx, 1_000);
         add(&mut pool, &locked_height, 5_000);
         add(&mut pool, &locked_time, 5_000);
+        add(&mut pool, &final_sequence_tx, 2_000);
 
         let selection = pool.block_template(100, 1_700_000_000).unwrap();
         let txids: Vec<_> = selection.transactions.iter().map(|tx| tx.txid).collect();
-        assert_eq!(txids, vec![final_tx.txid()]);
-        assert_eq!(selection.total_fees.satoshis(), 1_000);
+        assert_eq!(txids, vec![final_sequence_tx.txid(), final_tx.txid()]);
+        assert_eq!(selection.total_fees.satoshis(), 3_000);
     }
 }
