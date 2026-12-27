@@ -126,6 +126,7 @@ const _: () = assert!(TXID_INDEX_HEADER_SIZE == 29);
 const _: () = assert!(TXID_INDEX_ENTRY_SIZE == 53);
 const _: () = assert!(TXID_INDEX_CHUNKS_MAX == 1_234);
 const _: () = assert!(TXID_TABLE_KEYS_TARGET_DEFAULT <= TXID_TABLE_KEYS_MAX);
+const _: () = assert!(TXID_TABLE_KEYS_MAX <= crate::utxo_forest::FILTER_KEYS_MAX as usize);
 const _: () = assert!(TXID_TABLE_KEYS_MAX <= TXID_DATA_KEYS_MAX * TXID_INDEX_CHUNKS_MAX);
 const _: () = assert!(TXID_LSM_LEVELS >= 2);
 const _: () = assert!(TXID_L0_COMPACTION_TRIGGER_DEFAULT >= 2);
@@ -1328,13 +1329,13 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
     assert!(keys.len() <= TXID_TABLE_KEYS_MAX);
     let mut min_tx_num = u64::MAX;
     let mut max_tx_num = 0u64;
-    let mut prefix_hashes = if unique_tx_nums {
-        Vec::with_capacity(keys.len())
-    } else {
-        Vec::new()
-    };
+    let mut prefix_hashes =
+        crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(if unique_tx_nums {
+            keys.len()
+        } else {
+            0
+        });
     let mut prev: Option<TxidKey> = None;
-    let mut prev_prefix: Option<u64> = None;
     for &key in keys {
         if let Some(previous) = prev {
             assert!(previous < key);
@@ -1342,22 +1343,24 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
         let tx_num = key.tx_num().get();
         min_tx_num = min_tx_num.min(tx_num);
         max_tx_num = max_tx_num.max(tx_num);
-        let prefix_u64 = key.prefix_u64();
-        if prev_prefix != Some(prefix_u64) {
-            prefix_hashes.push(prefix_u64);
-            prev_prefix = Some(prefix_u64);
-        }
+        prefix_hashes.push_le_bytes(key.prefix());
         prev = Some(key);
     }
+    let prefix_hashes = prefix_hashes.finish();
+    assert!(!prefix_hashes.is_empty());
+    assert!(prefix_hashes.len() <= keys.len());
     assert!(min_tx_num <= max_tx_num);
     if unique_tx_nums && max_tx_num - min_tx_num < usize_to_u64(keys.len() - 1) {
         return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
     }
-    let filter = crate::utxo_forest::BinaryFuse8::build_unique(&prefix_hashes)?;
-    drop(prefix_hashes);
-    let (filter_len, filter_blocks) = crate::utxo_forest::write_filter_to_grid(grid, &filter)?;
     let min_key = *keys.first().expect("keys non-empty");
     let max_key = *keys.last().expect("keys non-empty");
+    let filter = crate::utxo_forest::BinaryFuse8::build_unique(&prefix_hashes)?;
+    drop(prefix_hashes);
+    assert!(!filter.is_empty());
+    assert!(filter.contains(min_key.prefix_u64()));
+    assert!(filter.contains(max_key.prefix_u64()));
+    let (filter_len, filter_blocks) = crate::utxo_forest::write_filter_to_grid(grid, &filter)?;
     let entry_count = std::num::NonZeroU32::new(usize_to_u32(keys.len()))
         .expect("non-empty keys count is nonzero");
 
@@ -5980,6 +5983,7 @@ mod tests {
     fn benchmark_repeated_prefix_table_write() {
         let total_keys = TXID_TABLE_KEYS_TARGET_DEFAULT;
         let unique_prefixes = 4_096usize;
+        assert_eq!(total_keys % unique_prefixes, 0);
         let repeats_per_prefix = total_keys / unique_prefixes;
         let mut keys = Vec::with_capacity(total_keys);
         for prefix_index in 0..unique_prefixes {
@@ -6002,7 +6006,7 @@ mod tests {
                 write_table_to_grid_with_multiplicity(&mut fake, usize_to_u64(round), &keys, false)
                     .unwrap();
             times.push(start.elapsed());
-            assert_eq!(meta.entry_count.get() as usize, total_keys);
+            assert_eq!(u32_to_usize(meta.entry_count.get()), total_keys);
         }
         times.sort_unstable();
         eprintln!(
