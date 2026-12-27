@@ -30,6 +30,21 @@ impl ProxySetting {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZmqEndpointSetting {
+    Address(std::net::SocketAddr),
+    Disabled,
+}
+
+impl ZmqEndpointSetting {
+    pub fn address(self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            Self::Disabled => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RpcAuthSetting {
     Users(Vec<crate::rpc::RpcAuth>),
@@ -277,11 +292,11 @@ pub struct Section {
     pub rpc_whitelist_default: Option<Spanned<bool>>,
     pub rest: Option<Spanned<bool>>,
     pub electrum: Option<Spanned<std::net::SocketAddr>>,
-    pub zmqpubrawblock: Option<Spanned<std::net::SocketAddr>>,
-    pub zmqpubhashblock: Option<Spanned<std::net::SocketAddr>>,
-    pub zmqpubrawtx: Option<Spanned<std::net::SocketAddr>>,
-    pub zmqpubhashtx: Option<Spanned<std::net::SocketAddr>>,
-    pub zmqpubsequence: Option<Spanned<std::net::SocketAddr>>,
+    pub zmqpubrawblock: Option<Spanned<ZmqEndpointSetting>>,
+    pub zmqpubhashblock: Option<Spanned<ZmqEndpointSetting>>,
+    pub zmqpubrawtx: Option<Spanned<ZmqEndpointSetting>>,
+    pub zmqpubhashtx: Option<Spanned<ZmqEndpointSetting>>,
+    pub zmqpubsequence: Option<Spanned<ZmqEndpointSetting>>,
     pub v1: Option<Spanned<bool>>,
     pub listen: Option<Spanned<bool>>,
     pub bind: Option<Spanned<P2pBindAddr>>,
@@ -363,6 +378,10 @@ pub enum ConfigErrorKind {
     NegationNotTrue(&'static str),
     EmptyPath(&'static str),
     InvalidAddress {
+        key: &'static str,
+        value: String,
+    },
+    InvalidZmqAddress {
         key: &'static str,
         value: String,
     },
@@ -476,6 +495,11 @@ impl std::fmt::Display for ConfigError {
             ConfigErrorKind::InvalidAddress { key, value } => write!(
                 f,
                 "invalid address '{}' for '{key}' (expected <port> or <ip>:<port>)",
+                value.escape_debug()
+            ),
+            ConfigErrorKind::InvalidZmqAddress { key, value } => write!(
+                f,
+                "invalid address '{}' for '{key}' (expected <port>, <ip>:<port>, or tcp://<ip>:<port>)",
                 value.escape_debug()
             ),
             ConfigErrorKind::InvalidProxyAddress { key, value } => write!(
@@ -1437,6 +1461,13 @@ pub fn bind_address(text: &str) -> Option<std::net::SocketAddr> {
     localhost_address(text).or_else(|| text.parse().ok())
 }
 
+pub fn zmq_bind_address(text: &str) -> Option<std::net::SocketAddr> {
+    if let Some(rest) = text.strip_prefix("tcp://") {
+        return localhost_address(rest).or_else(|| rest.parse().ok());
+    }
+    bind_address(text)
+}
+
 pub fn proxy_address(text: &str) -> Option<std::net::SocketAddr> {
     let address = localhost_address(text).or_else(|| text.parse().ok())?;
     if address.port() == 0 || address.ip().to_canonical().is_unspecified() {
@@ -1499,6 +1530,56 @@ fn expect_address(
 ) -> Result<std::net::SocketAddr, ConfigErrorKind> {
     let value = expect_string_or_integer(key, value)?;
     bind_address(&value).ok_or(ConfigErrorKind::InvalidAddress { key, value })
+}
+
+fn expect_zmq_address(
+    key: &'static str,
+    value: TomlValue,
+) -> Result<ZmqEndpointSetting, ConfigErrorKind> {
+    assert!(key.starts_with("zmqpub"));
+    let value = expect_string_or_integer(key, value)?;
+    match zmq_bind_address(&value) {
+        Some(address) => Ok(ZmqEndpointSetting::Address(address)),
+        None => Err(ConfigErrorKind::InvalidZmqAddress { key, value }),
+    }
+}
+
+fn expect_zmq_disabled(
+    key: &'static str,
+    value: TomlValue,
+) -> Result<ZmqEndpointSetting, ConfigErrorKind> {
+    assert!(key.starts_with("no-zmqpub"));
+    if expect_bool(key, value)? {
+        Ok(ZmqEndpointSetting::Disabled)
+    } else {
+        Err(ConfigErrorKind::NegationNotTrue(key))
+    }
+}
+
+fn set_zmq_endpoint(
+    slot: &mut Option<Spanned<ZmqEndpointSetting>>,
+    [positive, negative]: [&'static str; 2],
+    setting: ZmqEndpointSetting,
+    line: usize,
+) -> Result<(), ConfigErrorKind> {
+    assert!(positive.starts_with("zmqpub"));
+    assert_eq!(negative.strip_prefix("no-"), Some(positive));
+    match (slot.map(|entry| entry.value), setting) {
+        (None, _) => {
+            *slot = Some(Spanned::new(setting, line));
+            Ok(())
+        }
+        (Some(ZmqEndpointSetting::Address(_)), ZmqEndpointSetting::Address(_)) => {
+            Err(ConfigErrorKind::DuplicateKey(positive))
+        }
+        (Some(ZmqEndpointSetting::Disabled), ZmqEndpointSetting::Disabled) => {
+            Err(ConfigErrorKind::DuplicateKey(negative))
+        }
+        (Some(ZmqEndpointSetting::Address(_)), ZmqEndpointSetting::Disabled)
+        | (Some(ZmqEndpointSetting::Disabled), ZmqEndpointSetting::Address(_)) => {
+            Err(ConfigErrorKind::ConflictingKeys(positive, negative))
+        }
+    }
 }
 
 fn set_once<T>(
@@ -1615,29 +1696,94 @@ fn apply_key(
             set_once(&mut section.electrum, "electrum", address, line)
         }
         "zmqpubrawblock" => {
-            let address = expect_address("zmqpubrawblock", value)?;
-            set_once(&mut section.zmqpubrawblock, "zmqpubrawblock", address, line)
+            let setting = expect_zmq_address("zmqpubrawblock", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubrawblock,
+                ["zmqpubrawblock", "no-zmqpubrawblock"],
+                setting,
+                line,
+            )
+        }
+        "no-zmqpubrawblock" => {
+            let setting = expect_zmq_disabled("no-zmqpubrawblock", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubrawblock,
+                ["zmqpubrawblock", "no-zmqpubrawblock"],
+                setting,
+                line,
+            )
         }
         "zmqpubhashblock" => {
-            let address = expect_address("zmqpubhashblock", value)?;
-            set_once(
+            let setting = expect_zmq_address("zmqpubhashblock", value)?;
+            set_zmq_endpoint(
                 &mut section.zmqpubhashblock,
-                "zmqpubhashblock",
-                address,
+                ["zmqpubhashblock", "no-zmqpubhashblock"],
+                setting,
+                line,
+            )
+        }
+        "no-zmqpubhashblock" => {
+            let setting = expect_zmq_disabled("no-zmqpubhashblock", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubhashblock,
+                ["zmqpubhashblock", "no-zmqpubhashblock"],
+                setting,
                 line,
             )
         }
         "zmqpubrawtx" => {
-            let address = expect_address("zmqpubrawtx", value)?;
-            set_once(&mut section.zmqpubrawtx, "zmqpubrawtx", address, line)
+            let setting = expect_zmq_address("zmqpubrawtx", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubrawtx,
+                ["zmqpubrawtx", "no-zmqpubrawtx"],
+                setting,
+                line,
+            )
+        }
+        "no-zmqpubrawtx" => {
+            let setting = expect_zmq_disabled("no-zmqpubrawtx", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubrawtx,
+                ["zmqpubrawtx", "no-zmqpubrawtx"],
+                setting,
+                line,
+            )
         }
         "zmqpubhashtx" => {
-            let address = expect_address("zmqpubhashtx", value)?;
-            set_once(&mut section.zmqpubhashtx, "zmqpubhashtx", address, line)
+            let setting = expect_zmq_address("zmqpubhashtx", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubhashtx,
+                ["zmqpubhashtx", "no-zmqpubhashtx"],
+                setting,
+                line,
+            )
+        }
+        "no-zmqpubhashtx" => {
+            let setting = expect_zmq_disabled("no-zmqpubhashtx", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubhashtx,
+                ["zmqpubhashtx", "no-zmqpubhashtx"],
+                setting,
+                line,
+            )
         }
         "zmqpubsequence" => {
-            let address = expect_address("zmqpubsequence", value)?;
-            set_once(&mut section.zmqpubsequence, "zmqpubsequence", address, line)
+            let setting = expect_zmq_address("zmqpubsequence", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubsequence,
+                ["zmqpubsequence", "no-zmqpubsequence"],
+                setting,
+                line,
+            )
+        }
+        "no-zmqpubsequence" => {
+            let setting = expect_zmq_disabled("no-zmqpubsequence", value)?;
+            set_zmq_endpoint(
+                &mut section.zmqpubsequence,
+                ["zmqpubsequence", "no-zmqpubsequence"],
+                setting,
+                line,
+            )
         }
         "v1" => {
             let flag = expect_bool("v1", value)?;
@@ -1940,96 +2086,81 @@ pub(crate) mod fuzz {
     }
 
     fn assert_sections_equal_values(left: &super::Section, right: &super::Section) {
+        fn value<T>(slot: &Option<super::Spanned<T>>) -> Option<&T> {
+            slot.as_ref().map(|entry| &entry.value)
+        }
+        let super::Section {
+            datadir,
+            blockfilterindex,
+            txindex,
+            electrumindex,
+            nursery_bytes,
+            prune,
+            mempool_bytes,
+            metrics,
+            rpc,
+            rpc_cookie,
+            rpc_auth,
+            rpc_allowip,
+            rpc_whitelist,
+            rpc_whitelist_default,
+            rest,
+            electrum,
+            zmqpubrawblock,
+            zmqpubhashblock,
+            zmqpubrawtx,
+            zmqpubhashtx,
+            zmqpubsequence,
+            v1,
+            listen,
+            bind,
+            port,
+            maxconnections,
+            script_threads,
+            asmap,
+            proxy,
+            onion,
+            onlynet,
+            peers,
+            signet,
+            signet_seed_nodes,
+        } = left;
+        assert_eq!(value(datadir), value(&right.datadir));
+        assert_eq!(value(blockfilterindex), value(&right.blockfilterindex));
+        assert_eq!(value(txindex), value(&right.txindex));
+        assert_eq!(value(electrumindex), value(&right.electrumindex));
+        assert_eq!(value(nursery_bytes), value(&right.nursery_bytes));
+        assert_eq!(value(prune), value(&right.prune));
+        assert_eq!(value(mempool_bytes), value(&right.mempool_bytes));
+        assert_eq!(value(metrics), value(&right.metrics));
+        assert_eq!(value(rpc), value(&right.rpc));
+        assert_eq!(value(rpc_cookie), value(&right.rpc_cookie));
+        assert_eq!(value(rpc_auth), value(&right.rpc_auth));
+        assert_eq!(value(rpc_allowip), value(&right.rpc_allowip));
+        assert_eq!(value(rpc_whitelist), value(&right.rpc_whitelist));
         assert_eq!(
-            left.datadir.as_ref().map(|entry| &entry.value),
-            right.datadir.as_ref().map(|entry| &entry.value)
+            value(rpc_whitelist_default),
+            value(&right.rpc_whitelist_default)
         );
-        assert_eq!(
-            left.blockfilterindex.map(|entry| entry.value),
-            right.blockfilterindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.txindex.map(|entry| entry.value),
-            right.txindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.electrumindex.map(|entry| entry.value),
-            right.electrumindex.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.nursery_bytes.as_ref().map(|entry| &entry.value),
-            right.nursery_bytes.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.prune.as_ref().map(|entry| &entry.value),
-            right.prune.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.mempool_bytes.as_ref().map(|entry| &entry.value),
-            right.mempool_bytes.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.metrics.as_ref().map(|entry| &entry.value),
-            right.metrics.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc.as_ref().map(|entry| &entry.value),
-            right.rpc.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_cookie.as_ref().map(|entry| &entry.value),
-            right.rpc_cookie.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_auth.as_ref().map(|entry| &entry.value),
-            right.rpc_auth.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_allowip.as_ref().map(|entry| &entry.value),
-            right.rpc_allowip.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_whitelist.as_ref().map(|entry| &entry.value),
-            right.rpc_whitelist.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.rpc_whitelist_default.map(|entry| entry.value),
-            right.rpc_whitelist_default.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.rest.map(|entry| entry.value),
-            right.rest.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.electrum.as_ref().map(|entry| &entry.value),
-            right.electrum.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.v1.map(|entry| entry.value),
-            right.v1.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.script_threads.as_ref().map(|entry| &entry.value),
-            right.script_threads.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.asmap.as_ref().map(|entry| &entry.value),
-            right.asmap.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.proxy.map(|entry| entry.value),
-            right.proxy.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.onion.map(|entry| entry.value),
-            right.onion.map(|entry| entry.value)
-        );
-        assert_eq!(
-            left.onlynet.map(|entry| entry.value),
-            right.onlynet.map(|entry| entry.value)
-        );
-        let values = |section: &super::Section| {
-            section.peers.as_ref().map(|peers| {
+        assert_eq!(value(rest), value(&right.rest));
+        assert_eq!(value(electrum), value(&right.electrum));
+        assert_eq!(value(zmqpubrawblock), value(&right.zmqpubrawblock));
+        assert_eq!(value(zmqpubhashblock), value(&right.zmqpubhashblock));
+        assert_eq!(value(zmqpubrawtx), value(&right.zmqpubrawtx));
+        assert_eq!(value(zmqpubhashtx), value(&right.zmqpubhashtx));
+        assert_eq!(value(zmqpubsequence), value(&right.zmqpubsequence));
+        assert_eq!(value(v1), value(&right.v1));
+        assert_eq!(value(listen), value(&right.listen));
+        assert_eq!(value(bind), value(&right.bind));
+        assert_eq!(value(port), value(&right.port));
+        assert_eq!(value(maxconnections), value(&right.maxconnections));
+        assert_eq!(value(script_threads), value(&right.script_threads));
+        assert_eq!(value(asmap), value(&right.asmap));
+        assert_eq!(value(proxy), value(&right.proxy));
+        assert_eq!(value(onion), value(&right.onion));
+        assert_eq!(value(onlynet), value(&right.onlynet));
+        let peer_values = |slot: &Option<super::Spanned<super::PeerConfig>>| {
+            slot.as_ref().map(|peers| {
                 (
                     peers.value.kind,
                     peers
@@ -2041,15 +2172,9 @@ pub(crate) mod fuzz {
                 )
             })
         };
-        assert_eq!(values(left), values(right));
-        assert_eq!(
-            left.signet.as_ref().map(|entry| &entry.value),
-            right.signet.as_ref().map(|entry| &entry.value)
-        );
-        assert_eq!(
-            left.signet_seed_nodes.as_ref().map(|entry| &entry.value),
-            right.signet_seed_nodes.as_ref().map(|entry| &entry.value)
-        );
+        assert_eq!(peer_values(peers), peer_values(&right.peers));
+        assert_eq!(value(signet), value(&right.signet));
+        assert_eq!(value(signet_seed_nodes), value(&right.signet_seed_nodes));
     }
 
     fn assert_configs_equal_values(left: &super::Config, right: &super::Config) {
@@ -2102,6 +2227,24 @@ pub(crate) mod fuzz {
                 out.push_str(" = true\n");
             }
         }
+    }
+
+    fn push_zmq_setting(out: &mut String, key: &str, setting: super::ZmqEndpointSetting) {
+        assert!(key.starts_with("zmqpub"));
+        match setting {
+            super::ZmqEndpointSetting::Address(address) => {
+                out.push_str(key);
+                out.push_str(" = ");
+                push_escaped_string(out, &address.to_string());
+                out.push('\n');
+            }
+            super::ZmqEndpointSetting::Disabled => {
+                out.push_str("no-");
+                out.push_str(key);
+                out.push_str(" = true\n");
+            }
+        }
+        assert!(out.ends_with('\n'));
     }
 
     fn push_onlynet_array(out: &mut String, onlynet: crate::net::AllowedNetworks) {
@@ -2268,29 +2411,19 @@ pub(crate) mod fuzz {
             out.push('\n');
         }
         if let Some(zmqpubrawblock) = zmqpubrawblock {
-            out.push_str("zmqpubrawblock = ");
-            push_escaped_string(out, &zmqpubrawblock.value.to_string());
-            out.push('\n');
+            push_zmq_setting(out, "zmqpubrawblock", zmqpubrawblock.value);
         }
         if let Some(zmqpubhashblock) = zmqpubhashblock {
-            out.push_str("zmqpubhashblock = ");
-            push_escaped_string(out, &zmqpubhashblock.value.to_string());
-            out.push('\n');
+            push_zmq_setting(out, "zmqpubhashblock", zmqpubhashblock.value);
         }
         if let Some(zmqpubrawtx) = zmqpubrawtx {
-            out.push_str("zmqpubrawtx = ");
-            push_escaped_string(out, &zmqpubrawtx.value.to_string());
-            out.push('\n');
+            push_zmq_setting(out, "zmqpubrawtx", zmqpubrawtx.value);
         }
         if let Some(zmqpubhashtx) = zmqpubhashtx {
-            out.push_str("zmqpubhashtx = ");
-            push_escaped_string(out, &zmqpubhashtx.value.to_string());
-            out.push('\n');
+            push_zmq_setting(out, "zmqpubhashtx", zmqpubhashtx.value);
         }
         if let Some(zmqpubsequence) = zmqpubsequence {
-            out.push_str("zmqpubsequence = ");
-            push_escaped_string(out, &zmqpubsequence.value.to_string());
-            out.push('\n');
+            push_zmq_setting(out, "zmqpubsequence", zmqpubsequence.value);
         }
         if let Some(rpc) = rpc {
             out.push_str("rpc = ");
@@ -2527,6 +2660,26 @@ pub(crate) mod fuzz {
                             .or(config.global.rpc_whitelist_default)
                     );
                     assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
+                    assert_eq!(
+                        resolved.zmqpubrawblock,
+                        specific.zmqpubrawblock.or(config.global.zmqpubrawblock)
+                    );
+                    assert_eq!(
+                        resolved.zmqpubhashblock,
+                        specific.zmqpubhashblock.or(config.global.zmqpubhashblock)
+                    );
+                    assert_eq!(
+                        resolved.zmqpubrawtx,
+                        specific.zmqpubrawtx.or(config.global.zmqpubrawtx)
+                    );
+                    assert_eq!(
+                        resolved.zmqpubhashtx,
+                        specific.zmqpubhashtx.or(config.global.zmqpubhashtx)
+                    );
+                    assert_eq!(
+                        resolved.zmqpubsequence,
+                        specific.zmqpubsequence.or(config.global.zmqpubsequence)
+                    );
                     assert_eq!(resolved.v1, specific.v1.or(config.global.v1));
                     assert_eq!(
                         resolved.script_threads,
@@ -2632,7 +2785,7 @@ pub(crate) mod fuzz {
 mod tests {
     use super::{
         AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, PeerKind,
-        ProxySetting, RpcAuthSetting, Spanned,
+        ProxySetting, RpcAuthSetting, Spanned, ZmqEndpointSetting,
     };
     use crate::chainparams::Network;
 
@@ -3310,6 +3463,16 @@ connect = [ # comment after open
                 }
             ),
             "/etc/elo/elo.toml:3: invalid address 'bad' for 'rpc' (expected <port> or <ip>:<port>)"
+        );
+        assert_eq!(
+            render(
+                3,
+                ConfigErrorKind::InvalidZmqAddress {
+                    key: "zmqpubrawblock",
+                    value: "ipc:///tmp/elo.sock".to_owned(),
+                }
+            ),
+            "/etc/elo/elo.toml:3: invalid address 'ipc:///tmp/elo.sock' for 'zmqpubrawblock' (expected <port>, <ip>:<port>, or tcp://<ip>:<port>)"
         );
         assert_eq!(
             render(
@@ -4125,65 +4288,185 @@ no-onion = true
 
     #[test]
     fn zmq_keys_parse_and_override_per_network() {
-        let parsed = parse(
-            "zmqpubrawblock = 28332\nzmqpubhashblock = '127.0.0.1:28332'\nzmqpubrawtx = 28334\nzmqpubhashtx = '127.0.0.1:28335'\nzmqpubsequence = 28336\n\n[regtest]\nzmqpubhashblock = 'localhost:28333'\nzmqpubrawtx = '[::1]:28336'\nzmqpubhashtx = 28337\nzmqpubsequence = 'localhost:28338'\n",
-        )
-        .unwrap();
+        let text = "zmqpubrawblock = 28332\nzmqpubhashblock = 'tcp://127.0.0.1:28332'\nzmqpubrawtx = 28334\nzmqpubhashtx = 'tcp://127.0.0.1:28335'\nzmqpubsequence = 28336\n\n[regtest]\nzmqpubhashblock = 'tcp://localhost:28333'\nno-zmqpubrawblock = true\nzmqpubrawtx = 'tcp://[::1]:28336'\nno-zmqpubhashtx = true\nzmqpubsequence = 'tcp://localhost:28338'\n\n[signet]\nzmqpubrawblock = 'tcp://[::1]:28332'\nno-zmqpubhashblock = true\nno-zmqpubrawtx = true\nzmqpubhashtx = 28337\nno-zmqpubsequence = true\n";
+        super::fuzz::config_toml(text.as_bytes());
+        let parsed = parse(text).unwrap();
         let main = parsed.for_network(Network::Mainnet);
         assert_eq!(
             main.zmqpubrawblock.map(|s| s.value),
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28332".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            main.zmqpubrawblock.and_then(|s| s.value.address()),
             Some("127.0.0.1:28332".parse().unwrap())
         );
         assert_eq!(
             main.zmqpubhashblock.map(|s| s.value),
-            Some("127.0.0.1:28332".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28332".parse().unwrap()
+            ))
         );
         assert_eq!(
             main.zmqpubrawtx.map(|s| s.value),
-            Some("127.0.0.1:28334".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28334".parse().unwrap()
+            ))
         );
         assert_eq!(
             main.zmqpubhashtx.map(|s| s.value),
-            Some("127.0.0.1:28335".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28335".parse().unwrap()
+            ))
         );
         assert_eq!(
             main.zmqpubsequence.map(|s| s.value),
-            Some("127.0.0.1:28336".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28336".parse().unwrap()
+            ))
         );
 
         let regtest = parsed.for_network(Network::Regtest);
         assert_eq!(
             regtest.zmqpubrawblock.map(|s| s.value),
-            Some("127.0.0.1:28332".parse().unwrap())
+            Some(ZmqEndpointSetting::Disabled)
         );
+        assert_eq!(regtest.zmqpubrawblock.and_then(|s| s.value.address()), None);
         assert_eq!(
             regtest.zmqpubhashblock.map(|s| s.value),
-            Some("127.0.0.1:28333".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28333".parse().unwrap()
+            ))
         );
         assert_eq!(
             regtest.zmqpubrawtx.map(|s| s.value),
-            Some("[::1]:28336".parse().unwrap())
+            Some(ZmqEndpointSetting::Address("[::1]:28336".parse().unwrap()))
         );
         assert_eq!(
             regtest.zmqpubhashtx.map(|s| s.value),
-            Some("127.0.0.1:28337".parse().unwrap())
+            Some(ZmqEndpointSetting::Disabled)
         );
+        assert_eq!(regtest.zmqpubhashtx.and_then(|s| s.value.address()), None);
         assert_eq!(
             regtest.zmqpubsequence.map(|s| s.value),
-            Some("127.0.0.1:28338".parse().unwrap())
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28338".parse().unwrap()
+            ))
         );
 
-        for key in [
-            "zmqpubrawblock",
-            "zmqpubhashblock",
-            "zmqpubrawtx",
-            "zmqpubhashtx",
-            "zmqpubsequence",
+        let signet = parsed.for_network(Network::Signet);
+        assert_eq!(
+            signet.zmqpubrawblock.map(|s| s.value),
+            Some(ZmqEndpointSetting::Address("[::1]:28332".parse().unwrap()))
+        );
+        assert_eq!(
+            signet.zmqpubhashblock.map(|s| s.value),
+            Some(ZmqEndpointSetting::Disabled)
+        );
+        assert_eq!(signet.zmqpubhashblock.and_then(|s| s.value.address()), None);
+        assert_eq!(
+            signet.zmqpubrawtx.map(|s| s.value),
+            Some(ZmqEndpointSetting::Disabled)
+        );
+        assert_eq!(signet.zmqpubrawtx.and_then(|s| s.value.address()), None);
+        assert_eq!(
+            signet.zmqpubhashtx.map(|s| s.value),
+            Some(ZmqEndpointSetting::Address(
+                "127.0.0.1:28337".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            signet.zmqpubsequence.map(|s| s.value),
+            Some(ZmqEndpointSetting::Disabled)
+        );
+        assert_eq!(signet.zmqpubsequence.and_then(|s| s.value.address()), None);
+
+        for (key, neg_key) in [
+            ("zmqpubrawblock", "no-zmqpubrawblock"),
+            ("zmqpubhashblock", "no-zmqpubhashblock"),
+            ("zmqpubrawtx", "no-zmqpubrawtx"),
+            ("zmqpubhashtx", "no-zmqpubhashtx"),
+            ("zmqpubsequence", "no-zmqpubsequence"),
         ] {
             let dup = parse(&format!("{key} = 28332\n{key} = 28333\n")).unwrap_err();
             assert_eq!(
                 (dup.line, dup.kind),
                 (Some(2), ConfigErrorKind::DuplicateKey(key))
+            );
+            let dup_neg = parse(&format!("{neg_key} = true\n{neg_key} = true\n")).unwrap_err();
+            assert_eq!(
+                (dup_neg.line, dup_neg.kind),
+                (Some(2), ConfigErrorKind::DuplicateKey(neg_key))
+            );
+            let conflict = parse(&format!("{key} = 28332\n{neg_key} = true\n")).unwrap_err();
+            assert_eq!(
+                (conflict.line, conflict.kind),
+                (Some(2), ConfigErrorKind::ConflictingKeys(key, neg_key))
+            );
+            let reverse_conflict =
+                parse(&format!("{neg_key} = true\n{key} = '127.0.0.1:28332'\n")).unwrap_err();
+            assert_eq!(
+                (reverse_conflict.line, reverse_conflict.kind),
+                (Some(2), ConfigErrorKind::ConflictingKeys(key, neg_key))
+            );
+            let not_true = parse(&format!("{neg_key} = false\n")).unwrap_err();
+            assert_eq!(
+                (not_true.line, not_true.kind),
+                (Some(1), ConfigErrorKind::NegationNotTrue(neg_key))
+            );
+            let wrong_type = parse(&format!("{neg_key} = 'true'\n")).unwrap_err();
+            assert_eq!(
+                (wrong_type.line, wrong_type.kind),
+                (
+                    Some(1),
+                    ConfigErrorKind::InvalidType {
+                        key: neg_key,
+                        expected: "boolean",
+                    }
+                )
+            );
+        }
+        for bad in [
+            "tcp://28332",
+            "tcp://",
+            "tcp://:28332",
+            "tcp://tcp://127.0.0.1:28332",
+            "TCP://127.0.0.1:28332",
+            "tcp://127.0.0.1",
+            "tcp://*:28332",
+            "tcp://127.0.0.1:28332/",
+            "ipc:///tmp/elo.sock",
+        ] {
+            let invalid = parse(&format!("zmqpubrawblock = '{bad}'\n")).unwrap_err();
+            assert_eq!(
+                (invalid.line, invalid.kind),
+                (
+                    Some(1),
+                    ConfigErrorKind::InvalidZmqAddress {
+                        key: "zmqpubrawblock",
+                        value: bad.to_owned(),
+                    }
+                ),
+                "{bad}"
+            );
+        }
+        for (key, value) in [
+            ("metrics", "tcp://127.0.0.1:9090"),
+            ("rpc", "tcp://127.0.0.1:8332"),
+            ("electrum", "tcp://127.0.0.1:50001"),
+        ] {
+            let err = parse(&format!("{key} = '{value}'\n")).unwrap_err();
+            assert_eq!(
+                (err.line, err.kind),
+                (
+                    Some(1),
+                    ConfigErrorKind::InvalidAddress {
+                        key,
+                        value: value.to_owned(),
+                    }
+                ),
+                "{key}"
             );
         }
     }

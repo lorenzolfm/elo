@@ -557,6 +557,11 @@ const RESET_SETTINGS: &[&str] = &[
     "no-proxy = true",
     "no-onion = true",
     "no-rpc-auth = true",
+    "no-zmqpubrawblock = true",
+    "no-zmqpubhashblock = true",
+    "no-zmqpubrawtx = true",
+    "no-zmqpubhashtx = true",
+    "no-zmqpubsequence = true",
 ];
 
 fn check_config_parity(

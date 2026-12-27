@@ -128,7 +128,7 @@ the minimum work starts again from genesis.
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [<ip>:]<port>] [--zmqpubhashblock [<ip>:]<port>] [--zmqpubrawtx [<ip>:]<port>] [--zmqpubhashtx [<ip>:]<port>] [--zmqpubsequence [<ip>:]<port>] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -177,15 +177,19 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--no-rest` turns it off when `rest = true` is set in configuration.
 `--electrum [<ip>:]<port>` serves the Electrum 1.4 JSON-RPC protocol over plain TCP and requires
 `--electrumindex`. Terminate TLS in front of it with a reverse proxy when remote access is needed.
-`--zmqpubrawblock [<ip>:]<port>`, `--zmqpubhashblock [<ip>:]<port>`,
-`--zmqpubrawtx [<ip>:]<port>`, `--zmqpubhashtx [<ip>:]<port>`, and
-`--zmqpubsequence [<ip>:]<port>` publish connected blocks, block disconnects, and mempool
+`--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
+`--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
+`--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
 additions, confirmations, or removals over a ZMTP 3.1 NULL-mechanism PUB socket as 3-frame
 messages (`topic`, `body`, and 4-byte little-endian sequence per topic), sharing one listener when
 multiple topics bind the same non-zero address. For `sequence`, block connects and disconnects carry
 a 33-byte body (reversed 32-byte block hash plus `C` or `D`), and mempool additions and non-block
 removals carry a 41-byte body (reversed 32-byte txid, `A` or `R`, and an 8-byte little-endian
 monotonic mempool sequence number starting at 1).
+All five flags also accept `tcp://<ip>:<port>` and `tcp://localhost:<port>` URIs (bare ports after
+`tcp://` and non-TCP schemes such as `ipc://` are rejected). `--no-zmqpubrawblock`,
+`--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and `--no-zmqpubsequence` clear a
+ZMQ endpoint set in configuration (each mutually exclusive with its positive flag).
 As in Bitcoin Core, elo publishes nothing during the initial block download: it starts when the
 tip has the minimum work and is at most 24 h old. elo serves up to 64 subscribers at a time and
 keeps up to 1,000 messages for each one. It drops the newest messages above that, so a gap in the
@@ -319,12 +323,13 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 39 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 44 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`,
-`zmqpubrawtx`, `zmqpubhashtx`, `zmqpubsequence`, `v1`, `listen`, `bind`, `port`,
-`maxconnections`,
+`rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
+`zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
+`zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
+`listen`, `bind`, `port`, `maxconnections`,
 `script-threads`, `asmap`, `no-asmap`, `proxy`, `no-proxy`, `onion`,
 `no-onion`, `onlynet`,
 `signetchallenge`, `signetseednode`, `peer`, and
@@ -337,7 +342,14 @@ multi-line arrays of quoted strings (with optional trailing commas and `#`
 comments), booleans, non-negative decimal integers up to 2⁶³ − 1, and `#`
 comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
-for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`. Set `no-asmap = false`
+for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
+`zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
+`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-zmqpubrawblock = true`,
+`no-zmqpubhashblock = true`, `no-zmqpubrawtx = true`, `no-zmqpubhashtx = true`, or
+`no-zmqpubsequence = true` in a section to clear the global ZMQ endpoint (the TOML equivalent of
+`--no-zmqpubrawblock`, `--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and
+`--no-zmqpubsequence`); `false` is an error, as is pairing any `zmqpub*` key with its
+`no-zmqpub*` counterpart in the same section. Set `no-asmap = false`
 in a section to restore the embedded ASMap (the TOML equivalent of `--embedded-asmap`)
 when a global setting specifies `asmap` or `no-asmap = true`.
 
