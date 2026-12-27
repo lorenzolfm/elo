@@ -351,6 +351,7 @@ pub enum ConfigErrorKind {
     InvalidScriptThreads(String),
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
+    IncompatibleWithPrune(&'static str),
     RpcRequiresCredentials,
     RpcCookieRequiresRpc,
     InvalidRpcAuth,
@@ -483,6 +484,9 @@ impl std::fmt::Display for ConfigError {
             }
             ConfigErrorKind::RequiresTxindex(key) => {
                 write!(f, "'{key}' requires 'txindex'")
+            }
+            ConfigErrorKind::IncompatibleWithPrune(key) => {
+                write!(f, "'{key}' cannot be used with 'prune'")
             }
             ConfigErrorKind::RpcRequiresCredentials => {
                 write!(f, "'rpc' requires 'datadir', 'rpc-cookie', or 'rpc-auth'")

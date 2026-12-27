@@ -769,7 +769,12 @@ impl ChainOwner {
                 );
                 match opened {
                     Ok((mut inner, outcome)) => {
-                        inner.set_prune_mode(prune_mode);
+                        if let Err(error) = inner.configure_prune_mode(prune_mode) {
+                            let _ = open_tx.send(Err(OpenChainProgressError::Open(
+                                OpenChainError::Open(error),
+                            )));
+                            return;
+                        }
                         let initial = inner.snapshot();
                         let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(initial);
                         inner.attach_snapshot_sender(snapshot_tx);
@@ -2093,6 +2098,7 @@ struct Owner {
     worker: crate::utxo_worker::UtxoWorker,
     running_job: Option<tokio::sync::oneshot::Receiver<crate::chain::CompletedUtxoJob>>,
     compaction: tokio::sync::watch::Sender<CompactionState>,
+    auto_prune_pending: bool,
     deferred: std::collections::VecDeque<ChainCommand>,
     parked: Option<ParkedReply>,
     stopped: Option<StoppedOwner>,
@@ -2116,6 +2122,7 @@ impl Owner {
             worker,
             running_job: None,
             compaction,
+            auto_prune_pending: false,
             deferred: std::collections::VecDeque::new(),
             parked: None,
             stopped: None,
@@ -2216,6 +2223,13 @@ impl Owner {
                 }
             }
             Ok(None) => {
+                if self.auto_prune_pending {
+                    self.auto_prune_pending = false;
+                    if let Err(error) = self.inner.maybe_auto_prune() {
+                        self.reply_failed(error);
+                        return;
+                    }
+                }
                 self.set_compaction(CompactionState::Idle);
                 self.reply_committed();
                 self.reply_idle();
@@ -2383,13 +2397,21 @@ impl Owner {
                 let _ = reply.send(inner.tx_index_read_epoch());
             }
             ChainCommand::OpenIndexes { config, reply } => {
-                inner.set_index_config(config);
                 let result = inner
-                    .with_store(|store| crate::index::open_consumers_with_heights(store, config))
-                    .map(|(consumers, heights)| crate::index::OpenedIndexes { consumers, heights })
-                    .ok_or_else(|| {
-                        crate::index::IndexError::new(crate::index::IndexErrorKind::NoStore)
+                    .with_store(|store| {
+                        let (consumers, heights) =
+                            crate::index::open_consumers_with_heights(store, config);
+                        crate::index::check_consumers_against_prune(store, &consumers)?;
+                        Ok(crate::index::OpenedIndexes { consumers, heights })
+                    })
+                    .unwrap_or_else(|| {
+                        Err(crate::index::IndexError::new(
+                            crate::index::IndexErrorKind::NoStore,
+                        ))
                     });
+                if result.is_ok() {
+                    inner.set_index_config(config);
+                }
                 let _ = reply.send(result);
             }
             ChainCommand::PlanIndexBatch { request, reply } => {
@@ -2401,8 +2423,16 @@ impl Owner {
                 let _ = reply.send(result);
             }
             ChainCommand::PublishSnapshot { reply } => {
-                let _ = inner.maybe_auto_prune();
+                let prune_error = if self.running_job.is_none() {
+                    inner.maybe_auto_prune_without_publish().err()
+                } else {
+                    self.auto_prune_pending = true;
+                    None
+                };
                 inner.publish_snapshot();
+                if let Some(error) = prune_error {
+                    self.set_compaction(CompactionState::Failed(error));
+                }
                 let _ = reply.send(());
             }
             ChainCommand::RestartIfBelow { work_min, reply } => {

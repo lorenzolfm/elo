@@ -51,6 +51,7 @@ Options:
       Reduce storage requirements by deleting old block and undo segments.
       0 disables pruning (default), 1 enables manual pruning via pruneblockchain,
       and >= 550 enables automatic pruning to target <MiB> MiB. Requires --datadir.
+      Cannot be combined with --txindex or --electrumindex.
   --mempool-bytes <bytes>
       Mempool memory bound in bytes (positive integer).
       Default: 300000000 (300 MB).
@@ -1208,6 +1209,7 @@ enum ParseError {
     RestRequiresRpc,
     RequiresDatadir(&'static str),
     RequiresTxindex(&'static str),
+    IncompatibleWithPrune(&'static str),
     CookieOverwritesConfig(std::path::PathBuf),
     SignetOnly(&'static str),
     InvalidSignetChallenge(elo::chainparams::SignetChallengeError),
@@ -1350,6 +1352,9 @@ impl std::fmt::Display for ParseError {
             ParseError::RestRequiresRpc => write!(f, "'--rest' requires '--rpc'"),
             ParseError::RequiresDatadir(flag) => write!(f, "'{flag}' requires '--datadir'"),
             ParseError::RequiresTxindex(flag) => write!(f, "'{flag}' requires '--txindex'"),
+            ParseError::IncompatibleWithPrune(flag) => {
+                write!(f, "'{flag}' cannot be used with '--prune'")
+            }
             ParseError::CookieOverwritesConfig(path) => {
                 write!(
                     f,
@@ -2477,6 +2482,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 ConfigErrorKind::RequiresTxindex("electrumindex"),
             ));
         }
+        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
+        if prune_mode.is_enabled()
+            && let Some(txindex_source) = txindex
+        {
+            return Err(txindex_source.error(
+                ParseError::IncompatibleWithPrune("--txindex"),
+                ConfigErrorKind::IncompatibleWithPrune("txindex"),
+            ));
+        }
         Some((
             StorageOptions {
                 datadir,
@@ -2485,7 +2499,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 electrumindex: electrumindex.is_some(),
                 nursery_bytes: nursery_bytes
                     .map_or(elo::chain::DEFAULT_NURSERY_BYTES_BUDGET, |(bytes, _)| bytes),
-                prune: prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode),
+                prune: prune_mode,
             },
             source,
         ))
@@ -7178,6 +7192,66 @@ rpc-whitelist-default = true
         std::fs::write(&no_datadir_conf, "prune = 550\n").unwrap();
         let no_datadir_str = no_datadir_conf.to_str().unwrap();
         assert!(parse_result(&["--conf", no_datadir_str, "mainnet"]).is_err());
+
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--txindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::IncompatibleWithPrune("--txindex"))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "1",
+                "--txindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::IncompatibleWithPrune("--txindex"))
+        );
+        assert!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "0",
+                "--txindex",
+                "mainnet",
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--blockfilterindex",
+                "mainnet",
+            ])
+            .is_ok()
+        );
+
+        let txindex_prune_conf = dir.join("txindex-prune.toml");
+        std::fs::write(
+            &txindex_prune_conf,
+            "datadir = '/tmp/elo'\ntxindex = true\nprune = 550\n",
+        )
+        .unwrap();
+        let txindex_prune_str = txindex_prune_conf.to_str().unwrap();
+        assert!(parse_result(&["--conf", txindex_prune_str, "mainnet"]).is_err());
+        assert!(parse_options(&["--conf", txindex_prune_str, "--prune", "0", "mainnet"]).is_ok());
+        assert!(parse_options(&["--conf", txindex_prune_str, "--no-txindex", "mainnet"]).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

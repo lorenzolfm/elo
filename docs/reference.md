@@ -181,7 +181,7 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
-`--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB).
+`--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
 `--no-blockfilterindex`, `--no-txindex`, and `--no-electrumindex` disable those indexes when enabled in

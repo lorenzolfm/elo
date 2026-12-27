@@ -153,6 +153,11 @@ pub(crate) enum IndexErrorKind {
     ChangedDuringRead,
     ReadTaskFailed,
     BatchTaskFailed,
+    PrunedBlocks {
+        index: IndexName,
+        tip_height: usize,
+        prune_height: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -183,7 +188,8 @@ impl IndexError {
             | IndexErrorKind::ScriptHistoryTooLong { .. }
             | IndexErrorKind::ChangedDuringRead
             | IndexErrorKind::ReadTaskFailed
-            | IndexErrorKind::BatchTaskFailed => false,
+            | IndexErrorKind::BatchTaskFailed
+            | IndexErrorKind::PrunedBlocks { .. } => false,
         }
     }
 
@@ -250,6 +256,15 @@ impl std::fmt::Display for IndexError {
             }
             IndexErrorKind::ReadTaskFailed => write!(f, "index read task failed"),
             IndexErrorKind::BatchTaskFailed => write!(f, "index batch task failed"),
+            IndexErrorKind::PrunedBlocks {
+                index,
+                tip_height,
+                prune_height,
+            } => write!(
+                f,
+                "cannot build {} from height {tip_height}: blocks up to height {prune_height} are pruned",
+                index.name()
+            ),
         }
     }
 }
@@ -2467,6 +2482,28 @@ pub struct IndexRunner {
     #[cfg(test)]
     batch_pause_gate: Option<crate::block_decode_pool::DecodePauseGate>,
     _guard: std::sync::Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+pub(crate) fn check_consumers_against_prune(
+    store: &crate::storage::HeaderStore,
+    consumers: &[Box<dyn IndexConsumer>],
+) -> Result<(), IndexError> {
+    const { assert!(usize::BITS <= u64::BITS) };
+    let prune_height = store.prune_state().prune_height();
+    if prune_height == 0 {
+        return Ok(());
+    }
+    for consumer in consumers {
+        let tip_height = consumer.committed_tip().map_or(0, |tip| tip.height);
+        if (tip_height as u64) < prune_height {
+            return Err(IndexError::new(IndexErrorKind::PrunedBlocks {
+                index: consumer.name(),
+                tip_height,
+                prune_height,
+            }));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn open_consumers_with_heights(
@@ -6854,6 +6891,14 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
@@ -6945,6 +6990,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
@@ -7272,6 +7325,14 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             self.inner.block_sector_reader()
         }
@@ -7365,6 +7426,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {

@@ -2851,6 +2851,14 @@ mod tests {
                 self.inner.remove_segments_above(kind, max_segment)
             }
 
+            fn remove_segments_below(
+                &mut self,
+                kind: crate::storage::SegmentKind,
+                min_segment: u32,
+            ) -> Result<(), crate::storage::StorageError> {
+                self.inner.remove_segments_below(kind, min_segment)
+            }
+
             fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
                 self.inner.block_sector_reader()
             }

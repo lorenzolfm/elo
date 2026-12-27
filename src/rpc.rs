@@ -3079,14 +3079,14 @@ impl Server {
             ),
             (
                 String::from("pruned"),
-                crate::json::Value::Bool(info.pruned),
+                crate::json::Value::Bool(info.prune.is_some()),
             ),
         ];
-        if info.pruned {
-            let pruneheight = if info.prune_height == 0 {
+        if let Some(prune) = info.prune {
+            let pruneheight = if prune.prune_height == 0 {
                 0
             } else {
-                info.prune_height.saturating_add(1)
+                prune.prune_height.saturating_add(1)
             };
             fields.push((
                 String::from("pruneheight"),
@@ -3094,9 +3094,9 @@ impl Server {
             ));
             fields.push((
                 String::from("automatic_pruning"),
-                crate::json::Value::Bool(info.prune_mode.is_automatic()),
+                crate::json::Value::Bool(prune.target_bytes.is_some()),
             ));
-            if let Some(target_size) = info.prune_mode.target_bytes() {
+            if let Some(target_size) = prune.target_bytes {
                 fields.push((
                     String::from("prune_target_size"),
                     crate::json::Value::unsigned(target_size),
@@ -9625,6 +9625,14 @@ mod tests {
             self.inner.remove_segments_above(kind, max_segment)
         }
 
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
+        }
+
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
             std::sync::Arc::new(self.clone())
         }
@@ -11075,6 +11083,14 @@ mod tests {
             max_segment: u32,
         ) -> Result<(), crate::storage::StorageError> {
             self.inner.remove_segments_above(kind, max_segment)
+        }
+
+        fn remove_segments_below(
+            &mut self,
+            kind: crate::storage::SegmentKind,
+            min_segment: u32,
+        ) -> Result<(), crate::storage::StorageError> {
+            self.inner.remove_segments_below(kind, min_segment)
         }
 
         fn block_sector_reader(&self) -> crate::storage::BlockSectorReader {
