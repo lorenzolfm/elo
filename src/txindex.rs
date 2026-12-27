@@ -126,6 +126,7 @@ const _: () = assert!(TXID_INDEX_HEADER_SIZE == 29);
 const _: () = assert!(TXID_INDEX_ENTRY_SIZE == 53);
 const _: () = assert!(TXID_INDEX_CHUNKS_MAX == 1_234);
 const _: () = assert!(TXID_TABLE_KEYS_TARGET_DEFAULT <= TXID_TABLE_KEYS_MAX);
+const _: () = assert!(TXID_TABLE_KEYS_MAX <= crate::utxo_forest::FILTER_KEYS_MAX as usize);
 const _: () = assert!(TXID_TABLE_KEYS_MAX <= TXID_DATA_KEYS_MAX * TXID_INDEX_CHUNKS_MAX);
 const _: () = assert!(TXID_LSM_LEVELS >= 2);
 const _: () = assert!(TXID_L0_COMPACTION_TRIGGER_DEFAULT >= 2);
@@ -1328,7 +1329,12 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
     assert!(keys.len() <= TXID_TABLE_KEYS_MAX);
     let mut min_tx_num = u64::MAX;
     let mut max_tx_num = 0u64;
-    let mut prefix_hashes = Vec::with_capacity(keys.len());
+    let mut prefix_hashes =
+        crate::utxo_forest::OrderedPrefixFilterKeys::with_capacity(if unique_tx_nums {
+            keys.len()
+        } else {
+            0
+        });
     let mut prev: Option<TxidKey> = None;
     for &key in keys {
         if let Some(previous) = prev {
@@ -1337,18 +1343,24 @@ fn write_table_to_grid_with_multiplicity<G: GridWriter>(
         let tx_num = key.tx_num().get();
         min_tx_num = min_tx_num.min(tx_num);
         max_tx_num = max_tx_num.max(tx_num);
-        prefix_hashes.push(key.prefix_u64());
+        prefix_hashes.push_le_bytes(key.prefix());
         prev = Some(key);
     }
+    let prefix_hashes = prefix_hashes.finish();
+    assert!(!prefix_hashes.is_empty());
+    assert!(prefix_hashes.len() <= keys.len());
     assert!(min_tx_num <= max_tx_num);
     if unique_tx_nums && max_tx_num - min_tx_num < usize_to_u64(keys.len() - 1) {
         return Err(TxidError::Corrupt(TxidCorruptReason::DataBlockOrder));
     }
-    let filter = crate::utxo_forest::BinaryFuse8::build(&prefix_hashes)?;
-    drop(prefix_hashes);
-    let (filter_len, filter_blocks) = crate::utxo_forest::write_filter_to_grid(grid, &filter)?;
     let min_key = *keys.first().expect("keys non-empty");
     let max_key = *keys.last().expect("keys non-empty");
+    let filter = crate::utxo_forest::BinaryFuse8::build_unique(&prefix_hashes)?;
+    drop(prefix_hashes);
+    assert!(!filter.is_empty());
+    assert!(filter.contains(min_key.prefix_u64()));
+    assert!(filter.contains(max_key.prefix_u64()));
+    let (filter_len, filter_blocks) = crate::utxo_forest::write_filter_to_grid(grid, &filter)?;
     let entry_count = std::num::NonZeroU32::new(usize_to_u32(keys.len()))
         .expect("non-empty keys count is nonzero");
 
@@ -5469,6 +5481,169 @@ mod tests {
     }
 
     #[test]
+    fn write_table_with_repeated_electrum_prefixes_matches_build_filter() {
+        let mut keys = Vec::new();
+        for script_index in 0..32u64 {
+            let prefix = script_hash_prefix(script_hash(&script_index.to_le_bytes()));
+            for repeat in 0..16u64 {
+                keys.push(TxidKey::new(
+                    prefix,
+                    TxNum::new(repeat * 32 + script_index).unwrap(),
+                ));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+
+        let all_prefix_hashes: Vec<u64> = keys.iter().map(TxidKey::prefix_u64).collect();
+        let mut deduped_order = Vec::new();
+        for &prefix_u64 in &all_prefix_hashes {
+            if deduped_order.last().copied() != Some(prefix_u64) {
+                deduped_order.push(prefix_u64);
+            }
+        }
+        assert_eq!(deduped_order.len(), 32);
+        assert!(!deduped_order.windows(2).all(|pair| pair[0] <= pair[1]));
+
+        let mut fake = FakeGrid::new();
+        let meta = write_table_to_grid_with_multiplicity(&mut fake, 1, &keys, false).unwrap();
+        let expected_filter = crate::utxo_forest::BinaryFuse8::build(&all_prefix_hashes).unwrap();
+        assert_eq!(meta.filter, expected_filter);
+        let mut actual_bytes = Vec::new();
+        let mut expected_bytes = Vec::new();
+        meta.filter.encode(&mut actual_bytes);
+        expected_filter.encode(&mut expected_bytes);
+        assert_eq!(actual_bytes, expected_bytes);
+        for &prefix_u64 in &deduped_order {
+            assert!(meta.filter.contains(prefix_u64));
+        }
+
+        let single_prefix = script_hash_prefix(script_hash(b"single-repeated-script"));
+        let single_prefix_keys: Vec<TxidKey> = (0..64u64)
+            .map(|tx_num| TxidKey::new(single_prefix, TxNum::new(tx_num).unwrap()))
+            .collect();
+        let single_meta =
+            write_table_to_grid_with_multiplicity(&mut fake, 2, &single_prefix_keys, false)
+                .unwrap();
+        let expected_single =
+            crate::utxo_forest::BinaryFuse8::build(&[single_prefix_keys[0].prefix_u64()]).unwrap();
+        assert_eq!(single_meta.filter, expected_single);
+        let mut actual_single_bytes = Vec::new();
+        let mut expected_single_bytes = Vec::new();
+        single_meta.filter.encode(&mut actual_single_bytes);
+        expected_single.encode(&mut expected_single_bytes);
+        assert_eq!(actual_single_bytes, expected_single_bytes);
+        assert!(
+            single_meta
+                .filter
+                .contains(single_prefix_keys[0].prefix_u64())
+        );
+    }
+
+    #[test]
+    fn electrum_repeated_prefixes_survive_flush_compaction_and_rewind() {
+        let mut storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let file = crate::storage::FileId::ElectrumGrid;
+        let config = TxidLsmConfig {
+            l0_compaction_trigger: 2,
+            target_table_keys: 64,
+        };
+        let mut lsm = TxidLsm::new_empty(file, 512, config);
+
+        let hot_prefix = script_hash_prefix(script_hash(b"hot-electrum-script"));
+        let warm_prefix = script_hash_prefix(script_hash(b"warm-electrum-script"));
+        let absent_prefix = script_hash_prefix(script_hash(b"absent-electrum-script"));
+
+        let mut expected_hot = Vec::new();
+        let mut expected_warm = Vec::new();
+        for round in 0..6u64 {
+            let mut batch = Vec::new();
+            let base = round * 30;
+            for offset in 0..30u64 {
+                let tx_num = TxNum::new(base + offset).unwrap();
+                batch.push(TxidKey::new(hot_prefix, tx_num));
+                expected_hot.push(tx_num);
+                if offset % 2 == 0 {
+                    batch.push(TxidKey::new(warm_prefix, tx_num));
+                    expected_warm.push(tx_num);
+                }
+                let unique_prefix = script_hash_prefix(script_hash(&(base + offset).to_le_bytes()));
+                batch.push(TxidKey::new(unique_prefix, tx_num));
+            }
+            let prep = lsm.prepare_append(&mut storage, batch).unwrap();
+            let checkpoint = prep.grid_checkpoint().clone();
+            lsm.finish_update(prep);
+            assert_eq!(lsm.allocated_block_count(), lsm.live_block_count().unwrap());
+
+            let reopened = TxidLsm::open(&storage, file, &checkpoint, config).unwrap();
+            assert_eq!(
+                reopened.find_candidates(&storage, hot_prefix).unwrap(),
+                expected_hot
+            );
+            assert_eq!(
+                reopened.find_candidates(&storage, warm_prefix).unwrap(),
+                expected_warm
+            );
+            assert_eq!(
+                reopened.find_candidates(&storage, absent_prefix).unwrap(),
+                Vec::new()
+            );
+        }
+
+        assert!(
+            lsm.manifest.levels[1..]
+                .iter()
+                .any(|level| !level.is_empty())
+        );
+
+        let rewind_target = 75u64;
+        let prep_rewind = lsm.prepare_rewind(&mut storage, rewind_target).unwrap();
+        let cp_rewind = prep_rewind.grid_checkpoint().clone();
+        lsm.finish_update(prep_rewind);
+        assert_eq!(lsm.allocated_block_count(), lsm.live_block_count().unwrap());
+
+        let reopened_rewind = TxidLsm::open(&storage, file, &cp_rewind, config).unwrap();
+        let kept_hot: Vec<TxNum> = expected_hot
+            .into_iter()
+            .filter(|tx_num| tx_num.get() < rewind_target)
+            .collect();
+        let kept_warm: Vec<TxNum> = expected_warm
+            .into_iter()
+            .filter(|tx_num| tx_num.get() < rewind_target)
+            .collect();
+        assert_eq!(
+            reopened_rewind
+                .find_candidates(&storage, hot_prefix)
+                .unwrap(),
+            kept_hot
+        );
+        assert_eq!(
+            reopened_rewind
+                .find_candidates(&storage, warm_prefix)
+                .unwrap(),
+            kept_warm
+        );
+        assert_eq!(
+            reopened_rewind
+                .find_candidates(&storage, absent_prefix)
+                .unwrap(),
+            Vec::new()
+        );
+
+        let prep_zero = lsm.prepare_rewind(&mut storage, 0).unwrap();
+        let cp_zero = prep_zero.grid_checkpoint().clone();
+        lsm.finish_update(prep_zero);
+        assert_eq!(cp_zero.user_root, None);
+        let reopened_zero = TxidLsm::open(&storage, file, &cp_zero, config).unwrap();
+        assert_eq!(
+            reopened_zero.find_candidates(&storage, hot_prefix).unwrap(),
+            Vec::new()
+        );
+    }
+
+    #[test]
     #[ignore]
     fn benchmark_posix_txid_lsm_open_against_sequential_reads() {
         let file = crate::storage::FileId::TxidGrid;
@@ -5801,5 +5976,43 @@ mod tests {
         assert_eq!(reads.len(), 53);
         assert_eq!(reads.iter().filter(|read| read.blocks == 4).count(), 52);
         assert_eq!(reads.iter().filter(|read| read.blocks == 1).count(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_repeated_prefix_table_write() {
+        let total_keys = TXID_TABLE_KEYS_TARGET_DEFAULT;
+        let unique_prefixes = 4_096usize;
+        assert_eq!(total_keys % unique_prefixes, 0);
+        let repeats_per_prefix = total_keys / unique_prefixes;
+        let mut keys = Vec::with_capacity(total_keys);
+        for prefix_index in 0..unique_prefixes {
+            let prefix = script_hash_prefix(script_hash(&usize_to_u64(prefix_index).to_le_bytes()));
+            for repeat in 0..repeats_per_prefix {
+                let tx_num = usize_to_u64(repeat * unique_prefixes + prefix_index);
+                keys.push(TxidKey::new(prefix, TxNum::new(tx_num).unwrap()));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), total_keys);
+
+        let rounds = 5;
+        let mut times = Vec::with_capacity(rounds);
+        for round in 0..rounds {
+            let mut fake = FakeGrid::new();
+            let start = std::time::Instant::now();
+            let meta =
+                write_table_to_grid_with_multiplicity(&mut fake, usize_to_u64(round), &keys, false)
+                    .unwrap();
+            times.push(start.elapsed());
+            assert_eq!(u32_to_usize(meta.entry_count.get()), total_keys);
+        }
+        times.sort_unstable();
+        eprintln!(
+            "repeated-prefix table write: keys={total_keys} unique_prefixes={unique_prefixes} min={:?} median={:?}",
+            times[0],
+            times[rounds / 2],
+        );
     }
 }

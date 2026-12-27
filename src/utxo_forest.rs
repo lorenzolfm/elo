@@ -29,7 +29,7 @@ const FILTER_SEGMENT_LENGTH_MIN: u32 = 4;
 
 const FILTER_SEGMENT_LENGTH_MAX: u32 = 1 << 18;
 
-const FILTER_KEYS_MAX: u32 = 16_777_216;
+pub(crate) const FILTER_KEYS_MAX: u32 = 16_777_216;
 
 const FILTER_ARRAY_LENGTH_MAX: u32 = 24_000_000;
 
@@ -612,6 +612,80 @@ enum BinaryFuse8Inner {
     },
 }
 
+mod filter_keys {
+    use super::{FILTER_KEYS_MAX, u32_to_usize};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct UniqueFilterKeys {
+        keys: Vec<u64>,
+    }
+
+    impl UniqueFilterKeys {
+        pub(super) fn from_unsorted(keys: &[u64]) -> UniqueFilterKeys {
+            assert!(keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
+            let mut unique = keys.to_vec();
+            unique.sort_unstable();
+            unique.dedup();
+            assert!(unique.len() <= keys.len());
+            assert_eq!(unique.is_empty(), keys.is_empty());
+            UniqueFilterKeys { keys: unique }
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            let len = self.keys.len();
+            assert!(len <= u32_to_usize(FILTER_KEYS_MAX));
+            len
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        pub(super) fn as_slice(&self) -> &[u64] {
+            let slice = self.keys.as_slice();
+            assert!(slice.len() <= u32_to_usize(FILTER_KEYS_MAX));
+            slice
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(crate) struct OrderedPrefixFilterKeys {
+        keys: Vec<u64>,
+        last_prefix: Option<[u8; 8]>,
+    }
+
+    impl OrderedPrefixFilterKeys {
+        pub(crate) fn with_capacity(capacity: usize) -> OrderedPrefixFilterKeys {
+            assert!(capacity <= u32_to_usize(FILTER_KEYS_MAX));
+            OrderedPrefixFilterKeys {
+                keys: Vec::with_capacity(capacity),
+                last_prefix: None,
+            }
+        }
+
+        pub(crate) fn push_le_bytes(&mut self, prefix: [u8; 8]) {
+            if let Some(previous) = self.last_prefix {
+                assert!(previous <= prefix);
+                if previous == prefix {
+                    return;
+                }
+                assert!(previous < prefix);
+            }
+            assert!(self.keys.len() < u32_to_usize(FILTER_KEYS_MAX));
+            self.keys.push(u64::from_le_bytes(prefix));
+            self.last_prefix = Some(prefix);
+        }
+
+        pub(crate) fn finish(self) -> UniqueFilterKeys {
+            assert!(self.keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
+            assert_eq!(self.keys.is_empty(), self.last_prefix.is_none());
+            UniqueFilterKeys { keys: self.keys }
+        }
+    }
+}
+
+pub(crate) use filter_keys::{OrderedPrefixFilterKeys, UniqueFilterKeys};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BinaryFuse8(BinaryFuse8Inner);
 
@@ -620,12 +694,28 @@ impl BinaryFuse8 {
         BinaryFuse8::build_with_attempts(keys, FILTER_BUILD_ATTEMPTS_MAX)
     }
 
+    pub(crate) fn build_unique(unique_keys: &UniqueFilterKeys) -> Result<BinaryFuse8, FilterError> {
+        assert!(unique_keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
+        let filter =
+            BinaryFuse8::build_unique_with_attempts(unique_keys, FILTER_BUILD_ATTEMPTS_MAX)?;
+        assert_eq!(filter.is_empty(), unique_keys.is_empty());
+        Ok(filter)
+    }
+
     fn build_with_attempts(keys: &[u64], attempts_max: u32) -> Result<BinaryFuse8, FilterError> {
         assert!(keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
         assert!(attempts_max <= FILTER_BUILD_ATTEMPTS_MAX);
-        let mut unique_keys = keys.to_vec();
-        unique_keys.sort_unstable();
-        unique_keys.dedup();
+        let unique_keys = UniqueFilterKeys::from_unsorted(keys);
+        BinaryFuse8::build_unique_with_attempts(&unique_keys, attempts_max)
+    }
+
+    fn build_unique_with_attempts(
+        unique_keys: &UniqueFilterKeys,
+        attempts_max: u32,
+    ) -> Result<BinaryFuse8, FilterError> {
+        let unique_keys = unique_keys.as_slice();
+        assert!(unique_keys.len() <= u32_to_usize(FILTER_KEYS_MAX));
+        assert!(attempts_max <= FILTER_BUILD_ATTEMPTS_MAX);
         if unique_keys.is_empty() {
             return Ok(BinaryFuse8(BinaryFuse8Inner::Empty));
         }
@@ -649,7 +739,7 @@ impl BinaryFuse8 {
             reverse_order.clear();
             reverse_slot.clear();
 
-            for &key in &unique_keys {
+            for &key in unique_keys {
                 let hash = mix64(key.wrapping_add(seed));
                 let (h0, h1, h2) = hashes_for(hash, segment_length, segment_count_length);
                 for slot in [h0, h1, h2] {
@@ -717,7 +807,7 @@ impl BinaryFuse8 {
                     segment_count_length,
                     fingerprints,
                 });
-                for &key in &unique_keys {
+                for &key in unique_keys {
                     assert!(filter.contains(key));
                 }
                 return Ok(filter);
@@ -8977,6 +9067,87 @@ mod tests {
             let decoded = super::BinaryFuse8::decode(&bytes).unwrap();
             assert_eq!(decoded, filter);
         }
+    }
+
+    #[test]
+    fn binary_fuse_build_unique_matches_build_for_ordered_prefixes() {
+        let empty_keys = super::OrderedPrefixFilterKeys::with_capacity(0).finish();
+        assert!(empty_keys.is_empty());
+        assert_eq!(empty_keys.len(), 0);
+        let empty_unique = super::BinaryFuse8::build_unique(&empty_keys).unwrap();
+        let empty_build = super::BinaryFuse8::build(&[]).unwrap();
+        assert_eq!(empty_unique, empty_build);
+        let mut empty_unique_bytes = Vec::new();
+        let mut empty_build_bytes = Vec::new();
+        empty_unique.encode(&mut empty_unique_bytes);
+        empty_build.encode(&mut empty_build_bytes);
+        assert_eq!(empty_unique_bytes, empty_build_bytes);
+
+        let single_prefix = 42u64.to_le_bytes();
+        let mut single_builder = super::OrderedPrefixFilterKeys::with_capacity(1);
+        single_builder.push_le_bytes(single_prefix);
+        single_builder.push_le_bytes(single_prefix);
+        let single_keys = single_builder.finish();
+        assert_eq!(single_keys.len(), 1);
+        let single_unique = super::BinaryFuse8::build_unique(&single_keys).unwrap();
+        let single_build = super::BinaryFuse8::build(&[42]).unwrap();
+        assert_eq!(single_unique, single_build);
+        assert!(single_unique.contains(42));
+
+        for size in [2usize, 3, 7, 16, 64, 300] {
+            let mut prefixes: Vec<[u8; 8]> = (0..size)
+                .map(|index| {
+                    super::mix64(u64::try_from(index).unwrap() ^ 0x1357_9bdf).to_be_bytes()
+                })
+                .collect();
+            prefixes.sort_unstable();
+            prefixes.dedup();
+            assert_eq!(prefixes.len(), size);
+
+            let le_keys: Vec<u64> = prefixes
+                .iter()
+                .map(|&prefix| u64::from_le_bytes(prefix))
+                .collect();
+            if size >= 16 {
+                assert!(!le_keys.is_sorted());
+            }
+
+            let mut builder = super::OrderedPrefixFilterKeys::with_capacity(0);
+            for (index, &prefix) in prefixes.iter().enumerate() {
+                for _ in 0..=(index % 3) {
+                    builder.push_le_bytes(prefix);
+                }
+            }
+            let unique_keys = builder.finish();
+            assert_eq!(unique_keys.len(), size);
+
+            let expected = super::BinaryFuse8::build(&le_keys).unwrap();
+            let mut expected_bytes = Vec::new();
+            expected.encode(&mut expected_bytes);
+
+            let unique = super::BinaryFuse8::build_unique(&unique_keys).unwrap();
+            assert_eq!(unique, expected);
+            let mut unique_bytes = Vec::new();
+            unique.encode(&mut unique_bytes);
+            assert_eq!(unique_bytes, expected_bytes);
+            for &key in &le_keys {
+                assert!(unique.contains(key));
+            }
+        }
+
+        let zero_attempt_keys = super::UniqueFilterKeys::from_unsorted(&[1, 2, 3]);
+        assert_eq!(
+            super::BinaryFuse8::build_unique_with_attempts(&zero_attempt_keys, 0),
+            Err(super::FilterError::BuildFailed)
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn ordered_prefix_filter_keys_rejects_out_of_order_prefix() {
+        let mut builder = super::OrderedPrefixFilterKeys::with_capacity(2);
+        builder.push_le_bytes(2u64.to_be_bytes());
+        builder.push_le_bytes(1u64.to_be_bytes());
     }
 
     #[test]
