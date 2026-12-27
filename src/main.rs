@@ -1439,16 +1439,16 @@ fn rpc_exposed_event(
 fn zmq_exposed_events(
     addresses: impl IntoIterator<Item = std::net::SocketAddr>,
 ) -> Vec<elo::logging::Event<'static>> {
-    let mut seen = Vec::new();
-    let mut events = Vec::new();
+    let mut unique = Vec::new();
     for address in addresses {
-        if !address.ip().to_canonical().is_loopback() && !seen.contains(&address) {
-            seen.push(address);
-            events.push(elo::logging::Event::ZmqExposed { address });
+        if !address.ip().to_canonical().is_loopback() && !unique.contains(&address) {
+            unique.push(address);
         }
     }
-    assert_eq!(events.len(), seen.len());
-    events
+    unique
+        .into_iter()
+        .map(|address| elo::logging::Event::ZmqExposed { address })
+        .collect()
 }
 
 fn bootstrap_warning(

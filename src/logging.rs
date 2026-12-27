@@ -198,8 +198,7 @@ pub enum Event<'a> {
         kind: crate::zmq::Failure,
     },
     ZmqSaturated {
-        connections: usize,
-        limit: usize,
+        limit: std::num::NonZeroUsize,
     },
     Electrum {
         address: std::net::SocketAddr,
@@ -561,14 +560,13 @@ impl Event<'_> {
                 line.field("address", address);
             }
             Event::ZmqExposed { address } => {
+                assert!(!address.ip().to_canonical().is_loopback());
                 line.field("address", address);
                 line.field("reason", ZMQ_EXPOSED_REASON);
             }
             Event::ZmqFailure { kind } => line.field("kind", kind.name()),
-            Event::ZmqSaturated { connections, limit } => {
-                assert!(connections > 0);
-                assert_eq!(connections, limit);
-                line.field("connections", connections);
+            Event::ZmqSaturated { limit } => {
+                line.field("connections", limit);
                 line.field("limit", limit);
             }
             Event::Electrum { address } => line.field("address", address),
@@ -1259,8 +1257,7 @@ mod tests {
             ),
             (
                 super::Event::ZmqSaturated {
-                    connections: 64,
-                    limit: 64,
+                    limit: std::num::NonZeroUsize::new(64).unwrap(),
                 },
                 "level=warn event=zmq_saturated connections=64 limit=64",
             ),

@@ -330,9 +330,7 @@ pub struct Metrics {
     zmq_subscribers: [std::cell::Cell<usize>; crate::zmq::Topic::ALL.len()],
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
-    zmq_accept_failures: std::cell::Cell<u64>,
-    zmq_io_failures: std::cell::Cell<u64>,
-    zmq_timeout_failures: std::cell::Cell<u64>,
+    zmq_failures: [std::cell::Cell<u64>; crate::zmq::Failure::ALL.len()],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -499,9 +497,7 @@ impl Metrics {
             zmq_subscribers: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
-            zmq_accept_failures: std::cell::Cell::new(0),
-            zmq_io_failures: std::cell::Cell::new(0),
-            zmq_timeout_failures: std::cell::Cell::new(0),
+            zmq_failures: [const { std::cell::Cell::new(0) }; crate::zmq::Failure::ALL.len()],
         }
     }
 
@@ -679,6 +675,7 @@ impl Metrics {
     }
 
     pub(crate) fn set_zmq_subscribers(&self, topic: crate::zmq::Topic, count: usize) {
+        assert!(count <= crate::zmq::SUBSCRIBERS_MAX);
         self.zmq_subscribers[topic.index()].set(count);
     }
 
@@ -693,12 +690,12 @@ impl Metrics {
     }
 
     pub fn zmq_failed(&self, failure: crate::zmq::Failure) {
-        let failures = match failure {
-            crate::zmq::Failure::Accept => &self.zmq_accept_failures,
-            crate::zmq::Failure::Io => &self.zmq_io_failures,
-            crate::zmq::Failure::Timeout => &self.zmq_timeout_failures,
-        };
-        failures.set(failures.get().saturating_add(1));
+        let index = failure.index();
+        assert!(index < self.zmq_failures.len());
+        let failures = &self.zmq_failures[index];
+        let before = failures.get();
+        failures.set(before.saturating_add(1));
+        assert!(failures.get() >= before);
     }
 
     pub fn listen(
@@ -978,12 +975,12 @@ impl Metrics {
             );
         }
         let mut family = text.family(ZMQ_FAILURES);
-        for (kind, failures) in [
-            ("accept", &self.zmq_accept_failures),
-            ("io", &self.zmq_io_failures),
-            ("timeout", &self.zmq_timeout_failures),
-        ] {
-            family.sample_labelled("kind", kind, failures.get());
+        for failure in crate::zmq::Failure::ALL {
+            family.sample_labelled(
+                "kind",
+                failure.name(),
+                self.zmq_failures[failure.index()].get(),
+            );
         }
         let mut family = text.family(METRICS_FAILURES);
         for (kind, failures) in [
