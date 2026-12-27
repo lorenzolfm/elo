@@ -56,6 +56,23 @@ fetch_main() {
   retry timeout 2m git fetch --quiet --no-tags https://github.com/lorenzolfm/elo.git refs/heads/main
 }
 
+has_commit() {
+  local commit="$1" status=0 kind
+  if [[ ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+    echo "has_commit requires a commit hash: $commit" >&2
+    exit 1
+  fi
+  git cat-file -e "$commit" || status=$?
+  if (( status > 1 )); then
+    exit "$status"
+  fi
+  if (( status != 0 )); then
+    return 1
+  fi
+  kind="$(git cat-file -t "$commit")" || exit $?
+  [[ $kind == commit ]]
+}
+
 is_ancestor() {
   local status=0
   git merge-base --is-ancestor "$1" "$2" || status=$?
@@ -90,12 +107,27 @@ echo "pushed $repository:sha-$sha@$digest"
 
 published="$(built_from "docker://$repository:main")"
 fetch_main
-if git cat-file -e "$published^{commit}" 2>/dev/null && is_ancestor "$published" "$sha"; then
+if ! is_ancestor "$sha" FETCH_HEAD; then
+  echo "$sha is not on main" >&2
+  exit 1
+fi
+if ! has_commit "$published"; then
+  echo "$repository:main points to $published, which is not a commit in this repository" >&2
+  exit 1
+fi
+if is_ancestor "$published" "$sha"; then
   copy --preserve-digests "docker://$repository@$digest" "docker://$repository:main"
   echo "$repository:main moved from $published to $sha"
-elif git cat-file -e "$published^{commit}" 2>/dev/null && is_ancestor "$sha" "$published" && is_ancestor "$published" FETCH_HEAD; then
-  echo "$repository:main keeps $published, which is newer than $sha"
 else
-  echo "$repository:main points to $published, which is not in the history of $sha" >&2
-  exit 1
+  if is_ancestor "$sha" "$published"; then
+    if is_ancestor "$published" FETCH_HEAD; then
+      echo "$repository:main keeps $published, which is newer than $sha"
+    else
+      echo "$repository:main points to $published, which is not on main" >&2
+      exit 1
+    fi
+  else
+    echo "$repository:main points to $published, which is not in the history of $sha" >&2
+    exit 1
+  fi
 fi
