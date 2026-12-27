@@ -149,6 +149,7 @@ struct HelpEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RpcMethod {
+    DumpTxOutSet,
     GetBestBlockHash,
     GetBlock,
     GetBlockchainInfo,
@@ -156,6 +157,7 @@ enum RpcMethod {
     GetBlockFilter,
     GetBlockHash,
     GetBlockHeader,
+    GetChainStates,
     GetChainTips,
     GetDifficulty,
     GetIndexInfo,
@@ -170,6 +172,7 @@ enum RpcMethod {
     GetTxOut,
     GetTxOutSetInfo,
     GetTxSpendingPrevout,
+    LoadTxOutSet,
     PruneBlockchain,
     Help,
     Stop,
@@ -462,6 +465,7 @@ macro_rules! block_header_help_fields {
 
 impl RpcMethod {
     const ALL: &[RpcMethod] = &[
+        RpcMethod::DumpTxOutSet,
         RpcMethod::GetBestBlockHash,
         RpcMethod::GetBlock,
         RpcMethod::GetBlockchainInfo,
@@ -469,6 +473,7 @@ impl RpcMethod {
         RpcMethod::GetBlockFilter,
         RpcMethod::GetBlockHash,
         RpcMethod::GetBlockHeader,
+        RpcMethod::GetChainStates,
         RpcMethod::GetChainTips,
         RpcMethod::GetDifficulty,
         RpcMethod::GetIndexInfo,
@@ -483,6 +488,7 @@ impl RpcMethod {
         RpcMethod::GetTxOut,
         RpcMethod::GetTxOutSetInfo,
         RpcMethod::GetTxSpendingPrevout,
+        RpcMethod::LoadTxOutSet,
         RpcMethod::PruneBlockchain,
         RpcMethod::Wait(WaitMethod::Block),
         RpcMethod::Wait(WaitMethod::BlockHeight),
@@ -776,7 +782,10 @@ For verbose = true:
             RpcMethod::GetOrphanTxs => mempool::GET_ORPHAN_TXS_HELP,
             RpcMethod::GetRawMempool => mempool::GET_RAW_MEMPOOL_HELP,
             RpcMethod::GetTxOut => utxo::GET_TX_OUT_HELP,
+            RpcMethod::DumpTxOutSet => utxo::DUMP_TX_OUT_SET_HELP,
+            RpcMethod::GetChainStates => utxo::GET_CHAIN_STATES_HELP,
             RpcMethod::GetTxOutSetInfo => utxo::GET_TX_OUT_SET_INFO_HELP,
+            RpcMethod::LoadTxOutSet => utxo::LOAD_TX_OUT_SET_HELP,
             RpcMethod::GetTxSpendingPrevout => mempool::GET_TX_SPENDING_PREVOUT_HELP,
             RpcMethod::SendRawTransaction => mempool::SEND_RAW_TRANSACTION_HELP,
             RpcMethod::SubmitPackage => mempool::SUBMIT_PACKAGE_HELP,
@@ -2124,6 +2133,16 @@ impl Server {
                     .answer_tx_out_set_info(request.params, request.reply)
                     .await);
             }
+            Some(RpcMethod::DumpTxOutSet) => {
+                return Ok(self
+                    .answer_dump_tx_out_set(request.params, request.reply)
+                    .await);
+            }
+            Some(RpcMethod::LoadTxOutSet) => {
+                return Ok(self
+                    .answer_load_tx_out_set(request.params, request.reply)
+                    .await);
+            }
             _ => {}
         }
         let stop = std::cell::Cell::new(false);
@@ -2561,6 +2580,10 @@ impl Server {
                 self.get_blockchain_info()
             }
             RpcMethod::PruneBlockchain => self.prune_blockchain(params).await?,
+            RpcMethod::GetChainStates => {
+                require_no_params(params)?;
+                self.get_chain_states().await?
+            }
             RpcMethod::GetChainTips => {
                 require_no_params(params)?;
                 self.get_chain_tips()
@@ -2631,7 +2654,10 @@ impl Server {
                 require_no_params(params)?;
                 self.get_zmq_notifications()
             }
-            RpcMethod::Wait(_) | RpcMethod::GetTxOutSetInfo => {
+            RpcMethod::Wait(_)
+            | RpcMethod::GetTxOutSetInfo
+            | RpcMethod::DumpTxOutSet
+            | RpcMethod::LoadTxOutSet => {
                 return Err(RpcError::new(
                     RPC_INVALID_REQUEST,
                     format!("{} is not available in a batch", method.help().name),
@@ -8622,6 +8648,8 @@ mod tests {
                 method,
                 super::RpcMethod::Stop
                     | super::RpcMethod::GetTxOutSetInfo
+                    | super::RpcMethod::DumpTxOutSet
+                    | super::RpcMethod::LoadTxOutSet
                     | super::RpcMethod::Wait(super::WaitMethod::NewBlock)
             ) {
                 let probe = call(&format!(

@@ -691,6 +691,11 @@ pub struct Node<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng>
     rng: R,
     downloader: crate::block_download::BlockDownloader,
     window_positions: std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
+    bg_in_flight: Option<(
+        crate::p2p_bounds::PeerId,
+        crate::chain::BlockPosition,
+        std::time::Instant,
+    )>,
     decode_pool: Option<crate::block_decode_pool::BlockDecodePool>,
     in_flight_connect:
         Option<tokio::sync::oneshot::Receiver<crate::chain_owner::NodeConnectBlocksOutcome>>,
@@ -809,6 +814,7 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             rng,
             downloader: crate::block_download::BlockDownloader::new(),
             window_positions: std::collections::BTreeMap::new(),
+            bg_in_flight: None,
             decode_pool: None,
             in_flight_connect: None,
             compaction,
@@ -3096,7 +3102,37 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                                     header,
                                     self.synced_connected_height,
                                 ) {
-                                    None => Ok((PeerSync::Synced(state), PeerMessageOutcome::None)),
+                                    None => {
+                                        let bg_match = self
+                                            .bg_in_flight
+                                            .filter(|(bg_peer, pos, _)| {
+                                                *bg_peer == peer_id && pos.hash() == header.hash()
+                                            })
+                                            .map(|(_, pos, _)| pos);
+                                        if let Some(pos) = bg_match {
+                                            self.bg_in_flight = None;
+                                            if let Some(checked) =
+                                                crate::block::CheckedBlock::decode_raw(
+                                                    pos,
+                                                    message.payload(),
+                                                )
+                                            {
+                                                Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::BackgroundBlock(Box::new(
+                                                        checked,
+                                                    )),
+                                                ))
+                                            } else {
+                                                Ok((
+                                                    PeerSync::Synced(state),
+                                                    PeerMessageOutcome::None,
+                                                ))
+                                            }
+                                        } else {
+                                            Ok((PeerSync::Synced(state), PeerMessageOutcome::None))
+                                        }
+                                    }
                                     Some(matched) => {
                                         let position = matched.position();
                                         let job_bytes = message.payload().len();
@@ -3332,6 +3368,10 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 match outcome {
                     PeerMessageOutcome::None | PeerMessageOutcome::SyncProgress(_) => {}
                     PeerMessageOutcome::BlockQueued => {
+                        should_schedule = true;
+                    }
+                    PeerMessageOutcome::BackgroundBlock(checked) => {
+                        let _ = self.chain.connect_background_block(*checked).await;
                         should_schedule = true;
                     }
                     PeerMessageOutcome::Pong(nonce) => {
@@ -3866,6 +3906,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                     _ => None,
                 })
                 .collect();
+            let actual_connected = self.connected_height();
+            if actual_connected > self.synced_connected_height && self.in_flight_connect.is_none() {
+                self.downloader.clear();
+                self.window_positions.clear();
+                self.synced_connected_height = actual_connected;
+            }
             let connected_height = self.synced_connected_height;
             let tip = self.tip();
             let tip_height = tip.height();
@@ -3946,6 +3992,54 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 self.update_rpc_stats(request.peer, now);
             }
             if !dropped_in_pass {
+                if let Some((bg_height, snapshot_height)) =
+                    self.chain.snapshot().background_validation()
+                    && bg_height < snapshot_height
+                    && self.in_flight_connect.is_none()
+                {
+                    if let Some((bg_peer, pos, requested_at)) = self.bg_in_flight
+                        && (pos.height().get() <= bg_height
+                            || !self.connected.contains_key(&bg_peer)
+                            || now.saturating_duration_since(requested_at)
+                                > std::time::Duration::from_secs(30))
+                    {
+                        self.bg_in_flight = None;
+                    }
+                    if self.bg_in_flight.is_none()
+                        && let Some(candidate) = candidates
+                            .iter()
+                            .find(|c| c.best.is_some_and(|b| b.height() > bg_height))
+                            .or_else(|| candidates.first())
+                        && let Some(next_height) = std::num::NonZeroUsize::new(bg_height + 1)
+                        && let Ok(positions) =
+                            self.chain.node_window_positions(next_height, 1).await
+                        && let Some(pos) = positions.into_iter().next()
+                    {
+                        let get_data =
+                            crate::protocol::GetData::witness_blocks(pos.hash(), Vec::new());
+                        let record_result = {
+                            let session = self
+                                .connected
+                                .get_mut(&candidate.peer)
+                                .expect("candidate peer must be connected");
+                            let PeerSync::Synced(state) = &mut session.sync else {
+                                unreachable!("candidate peer must be synced");
+                            };
+                            state.record_block_request(&get_data)
+                        };
+                        if record_result.is_ok()
+                            && self
+                                .send_to_peer(
+                                    candidate.peer,
+                                    crate::net_processing::PeerOutbound::GetData(get_data),
+                                )
+                                .is_ok()
+                        {
+                            self.bg_in_flight = Some((candidate.peer, pos, now));
+                            self.update_rpc_stats(candidate.peer, now);
+                        }
+                    }
+                }
                 break;
             }
         }
@@ -4262,6 +4356,12 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             .remove_peer(peer_id, tokio::time::Instant::now().into_std());
         self.downloader
             .remove_peer(peer_id, self.synced_connected_height);
+        if self
+            .bg_in_flight
+            .is_some_and(|(bg_peer, _, _)| bg_peer == peer_id)
+        {
+            self.bg_in_flight = None;
+        }
 
         let now_secs = self.now_secs(tokio::time::Instant::now());
         if self.peer_manager.peer(peer_id).is_some()
@@ -4374,6 +4474,7 @@ struct Reorg {
 enum PeerMessageOutcome {
     None,
     BlockQueued,
+    BackgroundBlock(Box<crate::block::CheckedBlock>),
     SyncProgress(Option<crate::net::SyncProgress>),
     Pong(u64),
     InitialSynced(crate::chain::Tip),

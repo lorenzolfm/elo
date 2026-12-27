@@ -141,6 +141,12 @@ impl crate::net_processing::BlockReorg for RecordReorg {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum DumpTxOutSetCallError {
+    ReadUtxo(crate::chain::ReadUtxoError),
+    Dump(crate::utxo::DumpSnapshotError),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CompactionState {
     Idle,
@@ -271,6 +277,28 @@ enum ChainCommand {
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::utxo::UtxoScan, crate::chain::ReadUtxoError>,
+        >,
+    },
+    DumpUtxoScan {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<(crate::utxo::UtxoScan, u64), crate::chain::ReadUtxoError>,
+        >,
+    },
+    ChainStates {
+        clock: u64,
+        reply: tokio::sync::oneshot::Sender<crate::chain::ChainStatesInfo>,
+    },
+    LoadTxOutSet {
+        path: std::path::PathBuf,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::LoadTxOutSetInfo, crate::chain::LoadSnapshotError>,
+        >,
+    },
+    ConnectBackgroundBlock {
+        block: Box<crate::block::CheckedBlock>,
+        reply: tokio::sync::oneshot::Sender<
+            Result<crate::chain::BackgroundValidationStep, crate::chain::ConnectBlocksError>,
         >,
     },
     ForestVersion {
@@ -514,12 +542,15 @@ impl ChainCommand {
             | ChainCommand::NodeWaitingReceive { .. }
             | ChainCommand::NodeWindowPositions { .. }
             | ChainCommand::NodeSyncingTick { .. }
-            | ChainCommand::NodeSyncedTick { .. } => CommandAccess::Anytime,
-            ChainCommand::UtxoScan { .. } | ChainCommand::MiningBase { .. } => {
-                CommandAccess::CommittedTip
-            }
+            | ChainCommand::NodeSyncedTick { .. }
+            | ChainCommand::ChainStates { .. } => CommandAccess::Anytime,
+            ChainCommand::UtxoScan { .. }
+            | ChainCommand::DumpUtxoScan { .. }
+            | ChainCommand::MiningBase { .. } => CommandAccess::CommittedTip,
             ChainCommand::Flush { .. }
             | ChainCommand::PruneBlockchain { .. }
+            | ChainCommand::LoadTxOutSet { .. }
+            | ChainCommand::ConnectBackgroundBlock { .. }
             | ChainCommand::RestartIfBelow { .. }
             | ChainCommand::DropUnconnectedHeaders { .. }
             | ChainCommand::CheckBlockOnTip { .. }
@@ -1137,6 +1168,97 @@ impl ChainHandle {
             }
         }
         Ok(Err(crate::chain::ReadUtxoError::ChangedDuringScan))
+    }
+
+    pub(crate) async fn chain_states(
+        &self,
+        clock: u64,
+    ) -> Result<crate::chain::ChainStatesInfo, ChainCallError> {
+        self.call(|reply| ChainCommand::ChainStates { clock, reply })
+            .await
+    }
+
+    pub(crate) async fn dump_tx_out_set(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<Result<crate::utxo::DumpTxOutSetInfo, DumpTxOutSetCallError>, ChainCallError> {
+        let slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        let slot = std::sync::Arc::new(slot);
+        let network = self.snapshot().network();
+        let stop = StopOnDrop::default();
+        for _ in 0..UTXO_SCAN_ATTEMPTS_MAX {
+            let scan_result = self
+                .call(|reply| ChainCommand::DumpUtxoScan {
+                    stop: std::sync::Arc::clone(&stop.0),
+                    reply,
+                })
+                .await?;
+            let (scan, nchaintx) = match scan_result {
+                Ok(pair) => pair,
+                Err(error) => return Ok(Err(DumpTxOutSetCallError::ReadUtxo(error))),
+            };
+            let version = scan.version();
+            let slot = std::sync::Arc::clone(&slot);
+            let path_clone = path.clone();
+            let stop_flag = std::sync::Arc::clone(&stop.0);
+            let dumped = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                scan.dump_snapshot(network, nchaintx, &path_clone, &stop_flag)
+            })
+            .await;
+            let error = match dumped {
+                Ok(Ok(info)) => return Ok(Ok(info)),
+                Ok(Err(error)) => error,
+                Err(_) => {
+                    return Ok(Err(DumpTxOutSetCallError::ReadUtxo(
+                        crate::chain::ReadUtxoError::ScanTaskFailed,
+                    )));
+                }
+            };
+            if matches!(
+                error,
+                crate::utxo::DumpSnapshotError::FileExists
+                    | crate::utxo::DumpSnapshotError::Interrupted
+                    | crate::utxo::DumpSnapshotError::Snapshot(_)
+            ) {
+                return Ok(Err(DumpTxOutSetCallError::Dump(error)));
+            }
+            let current = self
+                .call(|reply| ChainCommand::ForestVersion { reply })
+                .await?;
+            if version == current {
+                return Ok(Err(DumpTxOutSetCallError::Dump(error)));
+            }
+        }
+        Ok(Err(DumpTxOutSetCallError::ReadUtxo(
+            crate::chain::ReadUtxoError::ChangedDuringScan,
+        )))
+    }
+
+    pub(crate) async fn load_tx_out_set(
+        &self,
+        path: std::path::PathBuf,
+    ) -> Result<
+        Result<crate::chain::LoadTxOutSetInfo, crate::chain::LoadSnapshotError>,
+        ChainCallError,
+    > {
+        let _slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
+        self.call(|reply| ChainCommand::LoadTxOutSet { path, reply })
+            .await
+    }
+
+    pub(crate) async fn connect_background_block(
+        &self,
+        block: crate::block::CheckedBlock,
+    ) -> Result<
+        Result<crate::chain::BackgroundValidationStep, crate::chain::ConnectBlocksError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::ConnectBackgroundBlock {
+            block: Box::new(block),
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn unspent_output(
@@ -2569,8 +2691,12 @@ impl Owner {
                 let _ = reply.send(inner.block_read_plan_by_height(height));
             }
             ChainCommand::Flush { reply } => {
-                inner.request_checkpoint();
-                self.park(ParkedReply::Flush(reply));
+                if let Err(error) = inner.flush_background() {
+                    let _ = reply.send(Err(error));
+                } else {
+                    inner.request_checkpoint();
+                    self.park(ParkedReply::Flush(reply));
+                }
             }
             ChainCommand::PruneBlockchain {
                 height_or_timestamp,
@@ -2588,6 +2714,19 @@ impl Owner {
             }
             ChainCommand::UtxoScan { stop, reply } => {
                 let _ = reply.send(inner.utxo_scan(&stop));
+            }
+            ChainCommand::DumpUtxoScan { stop, reply } => {
+                let nchaintx = inner.snapshot().connected_tx_total();
+                let _ = reply.send(inner.utxo_scan(&stop).map(|scan| (scan, nchaintx)));
+            }
+            ChainCommand::ChainStates { clock, reply } => {
+                let _ = reply.send(inner.chain_states(clock));
+            }
+            ChainCommand::LoadTxOutSet { path, reply } => {
+                let _ = reply.send(inner.load_utxo_snapshot(&path));
+            }
+            ChainCommand::ConnectBackgroundBlock { block, reply } => {
+                let _ = reply.send(inner.connect_background_block(&block));
             }
             ChainCommand::ForestVersion { reply } => {
                 let _ = reply.send(inner.forest_version());
@@ -2705,6 +2844,20 @@ impl Owner {
             }
             ChainCommand::SubmitBlock { raw, clock, reply } => {
                 let result = crate::submission::submit(inner, &mut self.block_pool, &raw, clock);
+                if matches!(
+                    result,
+                    Err(crate::submission::SubmitError::Reject(
+                        crate::submission::Reject::Duplicate
+                    ))
+                ) && let Some((bg_height, snapshot_height)) =
+                    inner.snapshot().background_validation()
+                    && bg_height < snapshot_height
+                    && let Some(next_height) = std::num::NonZeroUsize::new(bg_height + 1)
+                    && let Some(position) = inner.block_position(next_height)
+                    && let Some(checked) = crate::block::CheckedBlock::decode_raw(position, &raw)
+                {
+                    let _ = inner.connect_background_block(&checked);
+                }
                 inner.publish_snapshot();
                 self.reply_submitted(result, reply);
             }
@@ -2925,6 +3078,7 @@ impl Owner {
             }
             ChainCommand::Shutdown { flush, reply } => {
                 if flush {
+                    let _ = inner.flush_background();
                     inner.request_checkpoint();
                     self.park(ParkedReply::Shutdown(reply));
                 } else {

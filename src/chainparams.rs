@@ -213,6 +213,80 @@ const CHAIN_TX_DATA_CUSTOM_SIGNET: ChainTxData = ChainTxData {
     tx_rate: 0.0,
 };
 
+const fn hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => panic!("invalid hex digit"),
+    }
+}
+
+const fn hash_from_display_hex(hex: &[u8; 64]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let hi = hex_nibble(hex[i * 2]);
+        let lo = hex_nibble(hex[i * 2 + 1]);
+        out[31 - i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AssumeUtxoData {
+    pub(crate) height: usize,
+    pub(crate) block_hash: [u8; 32],
+    pub(crate) hash_serialized_3: [u8; 32],
+    pub(crate) chain_tx_count: u64,
+}
+
+const ASSUMEUTXO_MAINNET: [AssumeUtxoData; 1] = [AssumeUtxoData {
+    height: 840_000,
+    block_hash: hash_from_display_hex(
+        b"0000000000000000000320283a032748cef8227873ff4872689bf23f1cda83a5",
+    ),
+    hash_serialized_3: hash_from_display_hex(
+        b"51c8d11d8b5c1de51543c579736e786aa2736206d1e11e627568029ce092cf62",
+    ),
+    chain_tx_count: 991_032_194,
+}];
+
+const ASSUMEUTXO_SIGNET: [AssumeUtxoData; 1] = [AssumeUtxoData {
+    height: 160_000,
+    block_hash: hash_from_display_hex(
+        b"000000d1a0e224fa4679d2fb2187ba55431c284fa1b74cbc8cfda866fd4d2c09",
+    ),
+    hash_serialized_3: hash_from_display_hex(
+        b"fe0a44309b74d6b5883d246cb419c6221bcccf0b308c9b59b7d70783dbdf928a",
+    ),
+    chain_tx_count: 2_289_496,
+}];
+
+const ASSUMEUTXO_REGTEST: [AssumeUtxoData; 2] = [
+    AssumeUtxoData {
+        height: 10,
+        block_hash: hash_from_display_hex(
+            b"4ae91de8567d94c1324d17404ba016a36375777ab6aac439a5ee50db43092a9f",
+        ),
+        hash_serialized_3: hash_from_display_hex(
+            b"f2c06f2632413659dd2953f18915ec73c4531f396ca5278d8b0f0417975a4988",
+        ),
+        chain_tx_count: 11,
+    },
+    AssumeUtxoData {
+        height: 110,
+        block_hash: hash_from_display_hex(
+            b"6affe030b7965ab538f820a56ef56c8149b7dc1d1c144af57113be080db7c397",
+        ),
+        hash_serialized_3: hash_from_display_hex(
+            b"b952555c8ab81fec46f3d4253b7af256d766ceb39fb7752b9d18cdf4a0141327",
+        ),
+        chain_tx_count: 111,
+    },
+];
+
 const ZERO_HASH: [u8; 32] = [0; 32];
 
 const PORT_MAINNET: std::num::NonZeroU16 = std::num::NonZeroU16::new(8333).expect("not 0");
@@ -628,6 +702,21 @@ impl Network {
             Network::Regtest => CHAIN_TX_DATA_REGTEST,
             Network::CustomSignet(_) => CHAIN_TX_DATA_CUSTOM_SIGNET,
         }
+    }
+
+    pub(crate) const fn assumeutxo_data(self) -> &'static [AssumeUtxoData] {
+        match self {
+            Network::Mainnet => &ASSUMEUTXO_MAINNET,
+            Network::Signet => &ASSUMEUTXO_SIGNET,
+            Network::Regtest => &ASSUMEUTXO_REGTEST,
+            Network::Testnet4 | Network::CustomSignet(_) => &[],
+        }
+    }
+
+    pub(crate) fn assumeutxo_for_height(self, height: usize) -> Option<&'static AssumeUtxoData> {
+        self.assumeutxo_data()
+            .iter()
+            .find(|data| data.height == height)
     }
 
     pub(crate) const fn commitment_period(self) -> usize {

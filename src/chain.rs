@@ -273,12 +273,150 @@ impl std::error::Error for ProduceHintsError {}
 
 pub(crate) type SharedHeaderStore = std::sync::Arc<StoreLocks>;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChainStateInfo {
+    pub(crate) blocks: usize,
+    pub(crate) best_block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) bits: u32,
+    pub(crate) target: [u8; 32],
+    pub(crate) difficulty: f64,
+    pub(crate) verification_progress: f64,
+    pub(crate) coins_tip_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) coins_db_cache_bytes: u64,
+    pub(crate) snapshot_blockhash: Option<bitcoin_hashes::sha256d::Hash>,
+    pub(crate) validated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ChainStatesInfo {
+    pub(crate) headers: usize,
+    pub(crate) chainstates: Vec<ChainStateInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LoadTxOutSetInfo {
+    pub(crate) coins_loaded: u64,
+    pub(crate) tip_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) base_height: usize,
+    pub(crate) path: std::path::PathBuf,
+}
+
+#[derive(Debug)]
+pub(crate) enum LoadSnapshotError {
+    SnapshotAlreadyActive,
+    CommitInFlight,
+    Io(std::io::Error),
+    Snapshot(crate::swiftsync::SnapshotIoError),
+    NetworkMismatch {
+        expected: crate::chainparams::Network,
+        found: crate::chainparams::Network,
+    },
+    BlockNotInHeaderChain(bitcoin_hashes::sha256d::Hash),
+    BlockNotAheadOfTip {
+        snapshot_height: usize,
+        connected_height: usize,
+    },
+    UnknownSnapshotBlock {
+        height: usize,
+        hash: bitcoin_hashes::sha256d::Hash,
+    },
+    CoinHeightExceedsSnapshot {
+        coin_height: u32,
+        snapshot_height: usize,
+    },
+    UtxoHashMismatch {
+        expected: bitcoin_hashes::sha256d::Hash,
+        actual: bitcoin_hashes::sha256d::Hash,
+    },
+    Storage(crate::storage::StorageError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundValidationStep {
+    NoBackground,
+    Progress {
+        height: usize,
+        target: usize,
+    },
+    Completed {
+        snapshot_height: usize,
+    },
+    HashMismatch {
+        expected: bitcoin_hashes::sha256d::Hash,
+        actual: bitcoin_hashes::sha256d::Hash,
+    },
+}
+
+#[derive(Debug)]
+struct BackgroundChainState {
+    snapshot_height: usize,
+    snapshot_block_hash: bitcoin_hashes::sha256d::Hash,
+    snapshot_utxo_hash: bitcoin_hashes::sha256d::Hash,
+    snapshot_tx_count: u64,
+    utxo: crate::utxo::UtxoSet,
+    tx_total: u64,
+    dirty_blocks: usize,
+}
+
+const BACKGROUND_CHECKPOINT_INTERVAL: usize = 16;
+
+fn snapshot_coin_to_forest_entry(
+    coin: crate::swiftsync::SnapshotCoin,
+    snapshot_height: usize,
+    out_num_index: u64,
+) -> Result<
+    (
+        crate::transaction::NonNullOutPoint,
+        crate::utxo_forest::ForestCoin,
+    ),
+    LoadSnapshotError,
+> {
+    let coin_height = coin.height().get();
+    if (coin_height as usize) > snapshot_height {
+        return Err(LoadSnapshotError::CoinHeightExceedsSnapshot {
+            coin_height,
+            snapshot_height,
+        });
+    }
+    let txid = coin.txid();
+    let vout = coin.vout();
+    let height = coin.height();
+    let is_coinbase = coin.is_coinbase();
+    let amount_i64 = i64::try_from(coin.amount()).map_err(|_| {
+        LoadSnapshotError::Snapshot(crate::swiftsync::SnapshotIoError::Snapshot(
+            crate::swiftsync::SnapshotError::AmountOverflow,
+        ))
+    })?;
+    let amount = crate::transaction::Amount::from_satoshis(amount_i64).map_err(|_| {
+        LoadSnapshotError::Snapshot(crate::swiftsync::SnapshotIoError::Snapshot(
+            crate::swiftsync::SnapshotError::AmountOverflow,
+        ))
+    })?;
+    let script = coin.into_spendable_script();
+    let outpoint =
+        crate::transaction::NonNullOutPoint::new(crate::transaction::OutPoint { txid, vout })
+            .ok_or(LoadSnapshotError::Snapshot(
+                crate::swiftsync::SnapshotIoError::Snapshot(
+                    crate::swiftsync::SnapshotError::NullOutPoint,
+                ),
+            ))?;
+    let out_num = crate::utxo_forest::OutNum::new(out_num_index).ok_or(
+        LoadSnapshotError::Snapshot(crate::swiftsync::SnapshotIoError::Snapshot(
+            crate::swiftsync::SnapshotError::CoinsCountTooLarge(out_num_index),
+        )),
+    )?;
+    let forest_coin =
+        crate::utxo_forest::ForestCoin::new(amount, script, height, is_coinbase, out_num);
+    Ok((outpoint, forest_coin))
+}
+
 #[derive(Debug)]
 pub(crate) struct StoreLocks {
     store: std::sync::Mutex<crate::storage::HeaderStore>,
     index_writer: std::sync::Mutex<()>,
     size_on_disk: std::sync::Arc<std::sync::atomic::AtomicU64>,
     utxo_grid_reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
+    snapshot_utxo_grid_reader: Option<std::sync::Arc<dyn crate::storage::SectorReader>>,
     #[cfg(test)]
     lock_count: std::sync::atomic::AtomicU64,
 }
@@ -289,9 +427,13 @@ impl StoreLocks {
         let utxo_grid_reader = store
             .storage()
             .sector_reader(crate::storage::FileId::UtxoGrid);
+        let snapshot_utxo_grid_reader = store
+            .storage()
+            .sector_reader(crate::storage::FileId::SnapshotUtxoGrid);
         Self {
             size_on_disk,
             utxo_grid_reader,
+            snapshot_utxo_grid_reader,
             store: std::sync::Mutex::new(store),
             index_writer: std::sync::Mutex::new(()),
             #[cfg(test)]
@@ -299,10 +441,22 @@ impl StoreLocks {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn utxo_grid_reader(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
         self.utxo_grid_reader.clone()
+    }
+
+    pub(crate) fn utxo_grid_reader_for(
+        &self,
+        file: crate::storage::FileId,
+    ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+        match file {
+            crate::storage::FileId::UtxoGrid => self.utxo_grid_reader.clone(),
+            crate::storage::FileId::SnapshotUtxoGrid => self.snapshot_utxo_grid_reader.clone(),
+            other => unreachable!("unexpected utxo grid file {other:?}"),
+        }
     }
 
     pub(crate) fn lock_index_writer(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -356,9 +510,12 @@ enum StoreState {
 }
 
 impl StoreState {
-    fn utxo_grid_reader(&self) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
+    fn utxo_grid_reader_for(
+        &self,
+        file: crate::storage::FileId,
+    ) -> Option<std::sync::Arc<dyn crate::storage::SectorReader>> {
         match self {
-            StoreState::Persistent(store) => store.utxo_grid_reader(),
+            StoreState::Persistent(store) => store.utxo_grid_reader_for(file),
             StoreState::Memory => None,
             StoreState::CommitInFlight => unreachable!("storage commit already in flight"),
         }
@@ -443,9 +600,17 @@ pub struct ChainSnapshot {
     size_on_disk: u64,
     prune_mode: crate::storage::PruneMode,
     prune_state: crate::storage::PruneState,
+    background_validation: Option<(usize, usize)>,
 }
 
 impl ChainSnapshot {
+    pub(crate) fn background_validation(self) -> Option<(usize, usize)> {
+        self.background_validation
+    }
+
+    pub(crate) fn connected_tx_total(self) -> u64 {
+        self.connected_tx_total
+    }
     pub(crate) fn chain_id(self) -> ChainId {
         self.chain_id
     }
@@ -664,6 +829,9 @@ pub(crate) struct ChainInner {
     prune_mode: crate::storage::PruneMode,
     index_config: crate::index::IndexConfig,
     utxo_io: UtxoIo,
+    snapshot_backed: bool,
+    active_grid_file: crate::storage::FileId,
+    background: Option<BackgroundChainState>,
     snapshot_tx: Option<tokio::sync::watch::Sender<ChainSnapshot>>,
     zmq_sender: Option<crate::zmq::MessageSender>,
     connect_log: Option<Vec<LoggedBlock>>,
@@ -978,6 +1146,9 @@ enum UtxoWork {
         blocks: Box<crate::storage::StagedBlocksPrepareSnapshot>,
         forest: crate::utxo_forest::ForestFlushJob,
     },
+    SnapshotCheckpoint {
+        forest: crate::utxo_forest::ForestFlushJob,
+    },
     Compaction(crate::utxo_forest::ForestCompactionJob),
 }
 
@@ -998,6 +1169,9 @@ struct PreparedCheckpoint {
 #[derive(Debug)]
 enum UtxoWorkResult {
     Checkpoint(Result<Box<PreparedCheckpoint>, crate::storage::StorageError>),
+    SnapshotCheckpoint(
+        Result<Option<Box<crate::utxo_forest::PreparedForestFlush>>, crate::storage::StorageError>,
+    ),
     Compaction(
         Result<
             Option<Box<crate::utxo_forest::PreparedForestCompaction>>,
@@ -1030,6 +1204,14 @@ impl UtxoJob {
                         .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
                     let (blocks, forest) = blocks.and(forest).sync(storage)?;
                     Ok(Box::new(PreparedCheckpoint { blocks, forest }))
+                }))
+            }
+            UtxoWork::SnapshotCheckpoint { forest } => {
+                UtxoWorkResult::SnapshotCheckpoint(storage.with(|storage| {
+                    let written = forest
+                        .write(storage)
+                        .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+                    Ok(written.sync(storage)?.map(Box::new))
                 }))
             }
             UtxoWork::Compaction(forest) => UtxoWorkResult::Compaction(
@@ -2088,17 +2270,105 @@ impl ChainAccess for ChainInner {
     }
 }
 
-#[cfg_attr(any(test, fuzzing), expect(clippy::too_many_arguments))]
+#[expect(clippy::too_many_arguments)]
 fn restore_ready_utxo_state(
     chain: &mut ChainInner,
     store: &mut crate::storage::HeaderStore,
     loaded: &crate::storage::LoadedHeaders,
     mut forest: crate::utxo_forest::ExternalCoinForest,
+    forest_config: crate::utxo_forest::ForestConfig,
     network: crate::chainparams::Network,
     #[cfg(any(test, fuzzing))] track_spent_bitset: bool,
     work_cache: &mut crate::pow::WorkCache,
     forest_open_error: impl Fn(crate::utxo_forest::ForestError) -> crate::storage::OpenError,
 ) -> Result<(), crate::storage::OpenError> {
+    let assumeutxo = store.assumeutxo().clone();
+    if assumeutxo.snapshot_backed {
+        let active_height = usize::try_from(assumeutxo.active_utxo_height).map_err(|_| {
+            crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::Superblock)
+        })?;
+        if active_height > chain.below_tip.len() {
+            return Err(crate::storage::OpenError::Corrupt(
+                crate::storage::CorruptReason::Superblock,
+            ));
+        }
+        let mut connected_work = chain.connected_work;
+        for height in 1..=active_height {
+            let block_work = stored_work_cached(work_cache, chain.header_at(height));
+            connected_work = connected_work.saturating_add(block_work);
+        }
+        assert!(connected_work <= chain.work);
+        chain.connected_work = connected_work;
+        chain.connected_tx_total = assumeutxo.active_tx_count.max(1);
+        const { assert!(usize::BITS <= u64::BITS) };
+        chain.blocks_connected = active_height as u64;
+        chain.snapshot_backed = true;
+        chain.active_grid_file = assumeutxo.active_utxo_file();
+        let best_block = chain.header_at(active_height).hash();
+        chain.utxo = crate::utxo::UtxoSet::from_snapshot_forest(
+            network,
+            active_height,
+            best_block,
+            store.utxo_checkpoint().coins_count,
+            forest,
+        );
+        if let Some(ref pending) = assumeutxo.pending {
+            let snapshot_height = usize::try_from(pending.snapshot_height.get()).map_err(|_| {
+                crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::Superblock)
+            })?;
+            let bg_height = usize::try_from(pending.bg_height).map_err(|_| {
+                crate::storage::OpenError::Corrupt(crate::storage::CorruptReason::Superblock)
+            })?;
+            if snapshot_height > chain.below_tip.len() || bg_height > snapshot_height {
+                return Err(crate::storage::OpenError::Corrupt(
+                    crate::storage::CorruptReason::Superblock,
+                ));
+            }
+            let bg_file = assumeutxo.inactive_utxo_file();
+            let bg_forest = if let Some(grid_checkpoint) = &pending.bg_utxo.grid {
+                crate::utxo_forest::ExternalCoinForest::open(
+                    store.storage(),
+                    bg_file,
+                    grid_checkpoint,
+                    forest_config,
+                )
+                .map_err(&forest_open_error)?
+            } else {
+                crate::utxo_forest::ExternalCoinForest::new_empty(
+                    bg_file,
+                    UTXO_GRID_BLOCKS_MAX,
+                    forest_config,
+                )
+                .map_err(&forest_open_error)?
+            };
+            let bg_best_block =
+                bitcoin_hashes::sha256d::Hash::from_byte_array(pending.bg_best_block);
+            let bg_utxo = crate::utxo::UtxoSet::from_forest(
+                network,
+                bg_height,
+                bg_best_block,
+                pending.bg_utxo.coins_count,
+                pending.bg_utxo.coins_count,
+                #[cfg(any(test, fuzzing))]
+                None,
+                bg_forest,
+            );
+            chain.background = Some(BackgroundChainState {
+                snapshot_height,
+                snapshot_block_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(
+                    pending.snapshot_block_hash,
+                ),
+                snapshot_utxo_hash: bitcoin_hashes::sha256d::Hash::from_byte_array(
+                    pending.snapshot_utxo_hash,
+                ),
+                snapshot_tx_count: pending.snapshot_tx_count,
+                utxo: bg_utxo,
+                tx_total: pending.bg_tx_count.max(1),
+                dirty_blocks: 0,
+            });
+        }
+        return Ok(());
+    }
     let stored_blocks = store.blocks_height();
     assert!(stored_blocks <= chain.below_tip.len());
     if chain.work < chain.work_min {
@@ -2320,6 +2590,7 @@ impl ChainInner {
         let forest_config = crate::utxo_forest::ForestConfig::for_chain(nursery_bytes_budget);
 
         let open_forest_from_checkpoint = |storage: &dyn crate::storage::Storage,
+                                           file: crate::storage::FileId,
                                            utxo_checkpoint: &crate::storage::UtxoCheckpoint,
                                            stored_blocks: usize|
          -> Result<
@@ -2329,7 +2600,7 @@ impl ChainInner {
             if let Some(grid_checkpoint) = &utxo_checkpoint.grid {
                 crate::utxo_forest::ExternalCoinForest::open(
                     storage,
-                    crate::storage::FileId::UtxoGrid,
+                    file,
                     grid_checkpoint,
                     forest_config,
                 )
@@ -2342,7 +2613,7 @@ impl ChainInner {
                     ));
                 }
                 crate::utxo_forest::ExternalCoinForest::new_empty(
-                    crate::storage::FileId::UtxoGrid,
+                    file,
                     UTXO_GRID_BLOCKS_MAX,
                     forest_config,
                 )
@@ -2357,16 +2628,24 @@ impl ChainInner {
              -> Result<crate::storage::HeaderStore, crate::storage::OpenError> {
                 let stored_blocks = store.blocks_height();
                 assert!(stored_blocks <= chain.below_tip.len());
+                let active_file = store.active_utxo_file();
+                let forest_blocks = if store.assumeutxo().snapshot_backed {
+                    0
+                } else {
+                    stored_blocks
+                };
                 let forest = open_forest_from_checkpoint(
                     store.storage(),
+                    active_file,
                     store.utxo_checkpoint(),
-                    stored_blocks,
+                    forest_blocks,
                 )?;
                 restore_ready_utxo_state(
                     chain,
                     &mut store,
                     loaded,
                     forest,
+                    forest_config,
                     network,
                     #[cfg(any(test, fuzzing))]
                     track_spent_bitset,
@@ -2448,6 +2727,7 @@ impl ChainInner {
                 assert!(stored_blocks <= header_height);
                 let forest = open_forest_from_checkpoint(
                     legacy.storage(),
+                    crate::storage::FileId::UtxoGrid,
                     legacy.utxo_checkpoint(),
                     stored_blocks,
                 )?;
@@ -2471,6 +2751,7 @@ impl ChainInner {
                     &mut migrated,
                     &loaded,
                     forest,
+                    forest_config,
                     network,
                     #[cfg(any(test, fuzzing))]
                     track_spent_bitset,
@@ -2670,8 +2951,16 @@ impl ChainInner {
                 }
             }
         };
-        assert_eq!(chain.utxo.height(), store.blocks_height());
-        assert_eq!(chain.utxo.next_out_num(), store.next_out_num());
+        if store.assumeutxo().snapshot_backed {
+            assert_eq!(
+                chain.utxo.height(),
+                usize::try_from(store.assumeutxo().active_utxo_height)
+                    .expect("snapshot active height fits in usize")
+            );
+        } else {
+            assert_eq!(chain.utxo.height(), store.blocks_height());
+            assert_eq!(chain.utxo.next_out_num(), store.next_out_num());
+        }
         assert_eq!(
             chain.utxo.coins_count(),
             store.utxo_checkpoint().coins_count
@@ -2735,6 +3024,9 @@ impl ChainInner {
             prune_mode: crate::storage::PruneMode::Disabled,
             index_config: crate::index::IndexConfig::default(),
             utxo_io: UtxoIo::Idle,
+            snapshot_backed: false,
+            active_grid_file: crate::storage::FileId::UtxoGrid,
+            background: None,
             snapshot_tx: None,
             zmq_sender: None,
             connect_log: None,
@@ -2899,6 +3191,10 @@ impl ChainInner {
             size_on_disk,
             prune_mode: self.prune_mode,
             prune_state,
+            background_validation: self
+                .background
+                .as_ref()
+                .map(|bg| (bg.utxo.height(), bg.snapshot_height)),
         }
     }
 
@@ -4809,7 +5105,456 @@ impl ChainInner {
         if self.is_commit_in_flight() {
             return Err(ReadUtxoError::CommitInFlight);
         }
-        Ok(self.utxo.scan(self.store.utxo_grid_reader(), stop)?)
+        Ok(self
+            .utxo
+            .scan(self.store.utxo_grid_reader_for(self.active_grid_file), stop)?)
+    }
+
+    pub(crate) fn chain_states(&self, clock: u64) -> ChainStatesInfo {
+        let headers = self.below_tip.len();
+        let network = self.network();
+        let build_info = |utxo: &crate::utxo::UtxoSet,
+                          tx_total: u64,
+                          snapshot_blockhash: Option<bitcoin_hashes::sha256d::Hash>,
+                          validated: bool|
+         -> ChainStateInfo {
+            let blocks = utxo.height();
+            let header = *self.header_at(blocks);
+            let Some(target) = crate::pow::target_bytes(header.bits, network) else {
+                unreachable!("a header of the chain has bits with no target");
+            };
+            let difficulty = crate::pow::difficulty(header.bits);
+            let progress = verification_progress(
+                network.chain_tx_data(),
+                tx_total,
+                header.time,
+                headers.saturating_sub(blocks),
+                clock,
+            );
+            ChainStateInfo {
+                blocks,
+                best_block_hash: header.hash(),
+                bits: header.bits,
+                target,
+                difficulty,
+                verification_progress: progress,
+                coins_tip_hash: utxo.best_block(),
+                coins_db_cache_bytes: utxo.coins_db_cache_bytes(),
+                snapshot_blockhash,
+                validated,
+            }
+        };
+        let mut chainstates = Vec::with_capacity(if self.background.is_some() { 2 } else { 1 });
+        if let Some(bg) = &self.background {
+            chainstates.push(build_info(&bg.utxo, bg.tx_total, None, true));
+            chainstates.push(build_info(
+                &self.utxo,
+                self.connected_tx_total,
+                Some(bg.snapshot_block_hash),
+                false,
+            ));
+        } else {
+            chainstates.push(build_info(&self.utxo, self.connected_tx_total, None, true));
+        }
+        ChainStatesInfo {
+            headers,
+            chainstates,
+        }
+    }
+
+    pub(crate) fn load_utxo_snapshot(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<LoadTxOutSetInfo, LoadSnapshotError> {
+        if self.is_commit_in_flight() {
+            return Err(LoadSnapshotError::CommitInFlight);
+        }
+        if self.background.is_some() || self.snapshot_backed {
+            return Err(LoadSnapshotError::SnapshotAlreadyActive);
+        }
+        let file = std::fs::File::open(path).map_err(LoadSnapshotError::Io)?;
+        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let mut snapshot_reader = crate::swiftsync::SnapshotFileReader::open(reader)
+            .map_err(LoadSnapshotError::Snapshot)?;
+        let header = snapshot_reader.header();
+        let network = self.network();
+        if header.network() != network {
+            return Err(LoadSnapshotError::NetworkMismatch {
+                expected: network,
+                found: header.network(),
+            });
+        }
+        let base_hash = header.base_blockhash();
+        let Some(&snapshot_height) = self.header_heights.get(&base_hash) else {
+            return Err(LoadSnapshotError::BlockNotInHeaderChain(base_hash));
+        };
+        let connected_height = self.utxo.height();
+        if snapshot_height <= connected_height {
+            return Err(LoadSnapshotError::BlockNotAheadOfTip {
+                snapshot_height,
+                connected_height,
+            });
+        }
+        let snapshot_height_u64 = u64::try_from(snapshot_height).map_err(|_| {
+            LoadSnapshotError::UnknownSnapshotBlock {
+                height: snapshot_height,
+                hash: base_hash,
+            }
+        })?;
+        let Some(expected) = network
+            .assumeutxo_for_height(snapshot_height)
+            .filter(|data| data.block_hash == *base_hash.as_byte_array())
+        else {
+            return Err(LoadSnapshotError::UnknownSnapshotBlock {
+                height: snapshot_height,
+                hash: base_hash,
+            });
+        };
+        let expected_utxo_hash =
+            bitcoin_hashes::sha256d::Hash::from_byte_array(expected.hash_serialized_3);
+        let Some(snapshot_height_nz) = std::num::NonZeroU64::new(snapshot_height_u64) else {
+            return Err(LoadSnapshotError::BlockNotAheadOfTip {
+                snapshot_height,
+                connected_height,
+            });
+        };
+
+        let mut tally = crate::utxo::UtxoSetTally::new(crate::utxo::UtxoSetHash::Serialized3);
+        let mut coins_loaded = 0u64;
+        let mut connected_work = self.connected_work;
+        for height in (connected_height + 1)..=snapshot_height {
+            connected_work =
+                connected_work.saturating_add(self.stored_work(self.header_at(height)));
+        }
+
+        let new_utxo = match &self.store {
+            StoreState::Persistent(store_locks) => {
+                let mut store = lock_header_store(store_locks);
+                let target_file = store.assumeutxo().inactive_utxo_file();
+                let target_slot = u8::from(target_file == crate::storage::FileId::SnapshotUtxoGrid);
+                if store
+                    .storage()
+                    .file_bytes(target_file)
+                    .map_err(LoadSnapshotError::Storage)?
+                    != 0
+                {
+                    store
+                        .storage_mut()
+                        .truncate_sectors(target_file, 0)
+                        .map_err(LoadSnapshotError::Storage)?;
+                    store
+                        .storage_mut()
+                        .sync(target_file)
+                        .map_err(LoadSnapshotError::Storage)?;
+                }
+                let forest_config = self
+                    .utxo
+                    .forest()
+                    .map(crate::utxo_forest::ExternalCoinForest::config)
+                    .unwrap_or_else(|| {
+                        crate::utxo_forest::ForestConfig::for_chain(DEFAULT_NURSERY_BYTES_BUDGET)
+                    });
+                let ingest_result =
+                    crate::utxo_forest::ExternalCoinForest::ingest_snapshot_bottom_level(
+                        store.storage_mut(),
+                        target_file,
+                        UTXO_GRID_BLOCKS_MAX,
+                        forest_config,
+                        |push| -> Result<(), LoadSnapshotError> {
+                            while let Some(mut group) = snapshot_reader
+                                .next_txid_group()
+                                .map_err(LoadSnapshotError::Snapshot)?
+                            {
+                                group.sort_unstable_by_key(crate::swiftsync::SnapshotCoin::vout);
+                                for coin in group {
+                                    let (outpoint, forest_coin) = snapshot_coin_to_forest_entry(
+                                        coin,
+                                        snapshot_height,
+                                        coins_loaded,
+                                    )?;
+                                    tally.visit(outpoint, &forest_coin);
+                                    coins_loaded += 1;
+                                    push(crate::utxo_forest::TableEntry::new(
+                                        outpoint,
+                                        crate::utxo_forest::TableValue::Coin(forest_coin),
+                                    ))
+                                    .map_err(|error| {
+                                        LoadSnapshotError::Storage(error.to_storage_error())
+                                    })?;
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                let (new_forest, grid_checkpoint) = match ingest_result {
+                    Ok(ok) => ok,
+                    Err(error) => {
+                        let _ = store.storage_mut().truncate_sectors(target_file, 0);
+                        let _ = store.storage_mut().sync(target_file);
+                        return Err(match error {
+                            crate::utxo_forest::SnapshotIngestError::Feed(feed) => feed,
+                            crate::utxo_forest::SnapshotIngestError::Forest(forest) => {
+                                LoadSnapshotError::Storage(forest.to_storage_error())
+                            }
+                        });
+                    }
+                };
+                let computed_hash = tally
+                    .finish_hash()
+                    .unwrap_or_else(|| bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]));
+                if computed_hash != expected_utxo_hash {
+                    let _ = store.storage_mut().truncate_sectors(target_file, 0);
+                    let _ = store.storage_mut().sync(target_file);
+                    return Err(LoadSnapshotError::UtxoHashMismatch {
+                        expected: expected_utxo_hash,
+                        actual: computed_hash,
+                    });
+                }
+                let mut bg_grid_checkpoint = store.utxo_checkpoint().grid.clone();
+                if let Some(bg_forest) = self.utxo.forest_mut()
+                    && !bg_forest.nursery().is_empty()
+                    && let Some(prepared) =
+                        bg_forest
+                            .prepare_flush_all(store.storage_mut(), true)
+                            .map_err(|error| LoadSnapshotError::Storage(error.to_storage_error()))?
+                {
+                    bg_grid_checkpoint = Some(prepared.grid_checkpoint().clone());
+                    let (flushes, flush_bytes) = bg_forest.finish_flush(prepared);
+                    self.utxo.record_flush(flushes, flush_bytes);
+                }
+                let bg_checkpoint = crate::storage::UtxoCheckpoint {
+                    coins_count: self.utxo.coins_count(),
+                    grid: bg_grid_checkpoint,
+                };
+                let active_checkpoint = crate::storage::UtxoCheckpoint {
+                    coins_count: coins_loaded,
+                    grid: Some(grid_checkpoint),
+                };
+                let assumeutxo = crate::storage::AssumeUtxoSuperblock {
+                    active_grid_slot: target_slot,
+                    snapshot_backed: true,
+                    active_utxo_height: snapshot_height_u64,
+                    active_tx_count: expected.chain_tx_count,
+                    pending: Some(crate::storage::PendingAssumeUtxo {
+                        snapshot_height: snapshot_height_nz,
+                        snapshot_block_hash: *base_hash.as_byte_array(),
+                        snapshot_utxo_hash: expected.hash_serialized_3,
+                        snapshot_tx_count: expected.chain_tx_count,
+                        bg_height: connected_height as u64,
+                        bg_best_block: *self.utxo.best_block().as_byte_array(),
+                        bg_tx_count: self.connected_tx_total,
+                        bg_utxo: bg_checkpoint,
+                    }),
+                };
+                if let Err(error) = store.commit_assumeutxo_load(active_checkpoint, assumeutxo) {
+                    let _ = store.storage_mut().truncate_sectors(target_file, 0);
+                    let _ = store.storage_mut().sync(target_file);
+                    return Err(LoadSnapshotError::Storage(error));
+                }
+                self.active_grid_file = target_file;
+                crate::utxo::UtxoSet::from_snapshot_forest(
+                    network,
+                    snapshot_height,
+                    base_hash,
+                    coins_loaded,
+                    new_forest,
+                )
+            }
+            StoreState::Memory => {
+                let mut nursery =
+                    crate::utxo_forest::Nursery::new(DEFAULT_NURSERY_BYTES_BUDGET.get());
+                while let Some(mut group) = snapshot_reader
+                    .next_txid_group()
+                    .map_err(LoadSnapshotError::Snapshot)?
+                {
+                    group.sort_unstable_by_key(crate::swiftsync::SnapshotCoin::vout);
+                    let mut created = Vec::with_capacity(group.len());
+                    for coin in group {
+                        let (outpoint, forest_coin) =
+                            snapshot_coin_to_forest_entry(coin, snapshot_height, coins_loaded)?;
+                        tally.visit(outpoint, &forest_coin);
+                        coins_loaded += 1;
+                        created.push((outpoint, forest_coin));
+                    }
+                    let _ = nursery.apply_block(crate::utxo_forest::BlockChanges {
+                        created,
+                        spent: Vec::new(),
+                        overwritten: Vec::new(),
+                    });
+                }
+                let computed_hash = tally
+                    .finish_hash()
+                    .unwrap_or_else(|| bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]));
+                if computed_hash != expected_utxo_hash {
+                    return Err(LoadSnapshotError::UtxoHashMismatch {
+                        expected: expected_utxo_hash,
+                        actual: computed_hash,
+                    });
+                }
+                crate::utxo::UtxoSet::from_snapshot_nursery(
+                    network,
+                    snapshot_height,
+                    base_hash,
+                    coins_loaded,
+                    nursery,
+                )
+            }
+            StoreState::CommitInFlight => return Err(LoadSnapshotError::CommitInFlight),
+        };
+
+        let old_utxo = std::mem::replace(&mut self.utxo, new_utxo);
+        let old_tx_total = self.connected_tx_total;
+        self.snapshot_backed = true;
+        self.connected_work = connected_work;
+        self.connected_tx_total = expected.chain_tx_count;
+        self.blocks_connected = snapshot_height_u64;
+        self.background = Some(BackgroundChainState {
+            snapshot_height,
+            snapshot_block_hash: base_hash,
+            snapshot_utxo_hash: expected_utxo_hash,
+            snapshot_tx_count: expected.chain_tx_count,
+            utxo: old_utxo,
+            tx_total: old_tx_total,
+            dirty_blocks: 0,
+        });
+        self.publish_snapshot();
+        Ok(LoadTxOutSetInfo {
+            coins_loaded,
+            tip_hash: base_hash,
+            base_height: snapshot_height,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub(crate) fn connect_background_block(
+        &mut self,
+        block: &crate::block::CheckedBlock,
+    ) -> Result<BackgroundValidationStep, ConnectBlocksError> {
+        let Some(bg) = self.background.as_ref() else {
+            return Ok(BackgroundValidationStep::NoBackground);
+        };
+        let expected_height = bg.utxo.height() + 1;
+        if expected_height > bg.snapshot_height {
+            return Ok(BackgroundValidationStep::NoBackground);
+        }
+        let block_height = block.position().height().get();
+        if block_height != expected_height
+            || block.position().hash() != self.header_at(expected_height).hash()
+        {
+            return Ok(BackgroundValidationStep::NoBackground);
+        }
+        let height_nz = block.position().height();
+        let bip30 = self.bip30_check(height_nz);
+        let below_tip = &self.below_tip;
+        let tip = &self.tip;
+        let bg = self
+            .background
+            .as_mut()
+            .expect("background state verified present");
+        {
+            let guard = self.store.lock_if_persistent();
+            let storage = guard.as_deref().map(crate::storage::HeaderStore::storage);
+            bg.utxo
+                .connect_block_with_storage(
+                    storage,
+                    block,
+                    bip30,
+                    |h| median_time_past_at(below_tip, tip, h),
+                    &mut self.script_pool,
+                )
+                .map_err(|error| ConnectBlocksError::from_block(0, error))?;
+        }
+        bg.tx_total = bg
+            .tx_total
+            .saturating_add(u64::try_from(block.transactions_count().get()).unwrap_or(u64::MAX));
+        bg.dirty_blocks += 1;
+
+        let new_height = bg.utxo.height();
+        let target = bg.snapshot_height;
+        if new_height == target {
+            let bg_file = match self.active_grid_file {
+                crate::storage::FileId::UtxoGrid => crate::storage::FileId::SnapshotUtxoGrid,
+                crate::storage::FileId::SnapshotUtxoGrid => crate::storage::FileId::UtxoGrid,
+                other => unreachable!("unexpected active grid file {other:?}"),
+            };
+            let bg_reader = self.store.utxo_grid_reader_for(bg_file);
+            let actual_hash = bg
+                .utxo
+                .compute_hash_serialized_3(bg_reader)
+                .map_err(ConnectBlocksError::Storage)?;
+            let expected_hash = bg.snapshot_utxo_hash;
+            if actual_hash != expected_hash {
+                return Ok(BackgroundValidationStep::HashMismatch {
+                    expected: expected_hash,
+                    actual: actual_hash,
+                });
+            }
+            if let StoreState::Persistent(store) = &self.store {
+                lock_header_store(store)
+                    .commit_assumeutxo_background(None, true)
+                    .map_err(ConnectBlocksError::Storage)?;
+            }
+            self.background = None;
+            self.publish_snapshot();
+            return Ok(BackgroundValidationStep::Completed {
+                snapshot_height: target,
+            });
+        }
+
+        if bg.utxo.needs_flush() || bg.dirty_blocks >= BACKGROUND_CHECKPOINT_INTERVAL {
+            self.flush_background()
+                .map_err(ConnectBlocksError::Storage)?;
+        }
+        self.publish_snapshot();
+        Ok(BackgroundValidationStep::Progress {
+            height: new_height,
+            target,
+        })
+    }
+
+    pub(crate) fn flush_background(&mut self) -> Result<(), crate::storage::StorageError> {
+        let Some(bg) = self.background.as_mut() else {
+            return Ok(());
+        };
+        if let StoreState::Persistent(store_locks) = &self.store {
+            let mut store = lock_header_store(store_locks);
+            let mut grid_checkpoint = store
+                .assumeutxo()
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.bg_utxo.grid.clone());
+            if let Some(forest) = bg.utxo.forest_mut()
+                && !forest.nursery().is_empty()
+                && let Some(prepared) = forest
+                    .prepare_flush_all(store.storage_mut(), true)
+                    .map_err(crate::utxo_forest::ForestError::to_storage_error)?
+            {
+                grid_checkpoint = Some(prepared.grid_checkpoint().clone());
+                let (flushes, flush_bytes) = forest.finish_flush(prepared);
+                bg.utxo.record_flush(flushes, flush_bytes);
+            }
+            let Some(snapshot_height_nz) =
+                std::num::NonZeroU64::new(u64::try_from(bg.snapshot_height).unwrap_or(0))
+            else {
+                return Ok(());
+            };
+            let pending = crate::storage::PendingAssumeUtxo {
+                snapshot_height: snapshot_height_nz,
+                snapshot_block_hash: *bg.snapshot_block_hash.as_byte_array(),
+                snapshot_utxo_hash: *bg.snapshot_utxo_hash.as_byte_array(),
+                snapshot_tx_count: bg.snapshot_tx_count,
+                bg_height: bg.utxo.height() as u64,
+                bg_best_block: *bg.utxo.best_block().as_byte_array(),
+                bg_tx_count: bg.tx_total,
+                bg_utxo: crate::storage::UtxoCheckpoint {
+                    coins_count: bg.utxo.coins_count(),
+                    grid: grid_checkpoint,
+                },
+            };
+            store.commit_assumeutxo_background(Some(pending), false)?;
+            bg.dirty_blocks = 0;
+        }
+        Ok(())
     }
 
     pub(crate) fn forest_version(&self) -> Option<crate::utxo_forest::ForestVersion> {
@@ -5151,6 +5896,15 @@ impl ChainInner {
                 self.utxo_io = UtxoIo::CompactionReady;
                 Ok(())
             }
+            (UtxoIo::CheckpointRunning(batch), UtxoWorkResult::SnapshotCheckpoint(prepared)) => {
+                if let Err(error) = self.commit_snapshot_checkpoint(prepared) {
+                    self.drop_batch(batch);
+                    return Err(error);
+                }
+                self.publish_batch(batch);
+                self.utxo_io = UtxoIo::CompactionReady;
+                Ok(())
+            }
             (UtxoIo::CompactionRunning, UtxoWorkResult::Compaction(prepared)) => {
                 self.commit_compaction(prepared)
             }
@@ -5209,6 +5963,29 @@ impl ChainInner {
         let StoreState::Persistent(store) = &self.store else {
             return Ok(None);
         };
+        if self.snapshot_backed {
+            let needs_commit = {
+                let guard = lock_header_store(store);
+                !self.utxo.nursery().is_empty()
+                    || guard.assumeutxo().active_utxo_height != self.utxo.height() as u64
+            };
+            if !needs_commit {
+                return Ok(None);
+            }
+            let detached = lock_header_store(store).storage().utxo_grid_storage();
+            let storage = UtxoJobStorage::new(detached, store);
+            let forest = self
+                .utxo
+                .forest_mut()
+                .expect("persistent store has a forest")
+                .begin_flush(true)
+                .map_err(crate::utxo_forest::ForestError::to_storage_error)?;
+            return Ok(Some(UtxoJob {
+                chain_id: self.id,
+                storage,
+                work: UtxoWork::SnapshotCheckpoint { forest },
+            }));
+        }
         let crate::storage::StagedBlocksPreparePlan { snapshot, storage } = {
             let store = lock_header_store(store);
             assert_eq!(store.staged_blocks_height(), self.utxo.height());
@@ -5235,6 +6012,54 @@ impl ChainInner {
                 forest,
             },
         }))
+    }
+
+    fn commit_snapshot_checkpoint(
+        &mut self,
+        prepared: Result<
+            Option<Box<crate::utxo_forest::PreparedForestFlush>>,
+            crate::storage::StorageError,
+        >,
+    ) -> Result<(), crate::storage::StorageError> {
+        let StoreState::Persistent(store) = &self.store else {
+            unreachable!("a checkpoint runs with a persistent store");
+        };
+        let coins_count = self.utxo.coins_count();
+        let active_height = self.utxo.height() as u64;
+        let active_tx_count = self.connected_tx_total;
+        let forest = self
+            .utxo
+            .forest_mut()
+            .expect("persistent store has a forest");
+        let prepared_forest = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                forest.cancel_checkpoint();
+                return Err(error);
+            }
+        };
+        let mut store = lock_header_store(store);
+        let utxo_checkpoint = crate::storage::UtxoCheckpoint {
+            coins_count,
+            grid: prepared_forest
+                .as_ref()
+                .map(|flush| flush.grid_checkpoint().clone())
+                .or_else(|| store.utxo_checkpoint().grid.clone()),
+        };
+        if let Err(error) =
+            store.commit_snapshot_active_utxo(active_height, active_tx_count, utxo_checkpoint)
+        {
+            forest.mark_needs_recovery();
+            return Err(error);
+        }
+        if let Some(flush) = prepared_forest {
+            let (flushes, flush_bytes) = forest.finish_flush(*flush);
+            self.utxo.record_flush(flushes, flush_bytes);
+        } else {
+            forest.cancel_checkpoint();
+        }
+        assert!(self.utxo.nursery().is_empty());
+        Ok(())
     }
 
     fn commit_checkpoint(
@@ -5319,7 +6144,9 @@ impl ChainInner {
         let Some(batch) = batch else {
             return;
         };
-        if let StoreState::Persistent(store) = &self.store {
+        if !self.snapshot_backed
+            && let StoreState::Persistent(store) = &self.store
+        {
             lock_header_store(store).discard_staged_blocks_to(batch.connected_before);
         }
         self.rollback_batch(batch.rollbacks);
@@ -5739,19 +6566,20 @@ impl ChainInner {
                     &self.tip,
                     &blocks[batch_start..batch_end],
                 );
-                let prefetched = if let Some(reader) = self.store.utxo_grid_reader() {
-                    self.utxo.prefetch_blocks(
-                        Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
-                        &candidates,
-                    )
-                } else {
-                    let guard = self.store.lock_if_persistent();
-                    let storage = guard
-                        .as_deref()
-                        .map(crate::storage::HeaderStore::storage)
-                        .map(crate::utxo_forest::PrefetchSource::Storage);
-                    self.utxo.prefetch_blocks(storage, &candidates)
-                };
+                let prefetched =
+                    if let Some(reader) = self.store.utxo_grid_reader_for(self.active_grid_file) {
+                        self.utxo.prefetch_blocks(
+                            Some(crate::utxo_forest::PrefetchSource::SectorReader(reader)),
+                            &candidates,
+                        )
+                    } else {
+                        let guard = self.store.lock_if_persistent();
+                        let storage = guard
+                            .as_deref()
+                            .map(crate::storage::HeaderStore::storage)
+                            .map(crate::utxo_forest::PrefetchSource::Storage);
+                        self.utxo.prefetch_blocks(storage, &candidates)
+                    };
                 let prefetched = match prefetched {
                     Ok(prefetched) => prefetched,
                     Err(_) if candidates.len() > 1 => {
@@ -5897,7 +6725,9 @@ impl ChainInner {
         } = match self.connect_batch_in_memory(first, rest, stop_on_flush) {
             Ok(batch) => batch,
             Err(error) => {
-                if let StoreState::Persistent(store) = &self.store {
+                if !self.snapshot_backed
+                    && let StoreState::Persistent(store) = &self.store
+                {
                     assert_eq!(
                         self.utxo.next_out_num(),
                         lock_header_store(store).staged_next_out_num()
@@ -5908,11 +6738,21 @@ impl ChainInner {
         };
         let connected_rest_len = rest_connected.len();
         let connected_blocks = 1 + connected_rest_len;
-        for tx_count in tx_counts {
-            self.push_connected_tx_count(tx_count);
+        if self.snapshot_backed {
+            for tx_count in tx_counts {
+                self.connected_tx_total = self
+                    .connected_tx_total
+                    .saturating_add(u64::from(tx_count.get()));
+            }
+        } else {
+            for tx_count in tx_counts {
+                self.push_connected_tx_count(tx_count);
+            }
+            assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
         }
-        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
-        if let StoreState::Persistent(store) = &self.store {
+        if !self.snapshot_backed
+            && let StoreState::Persistent(store) = &self.store
+        {
             assert_eq!(undos.len(), connected_blocks);
             let mut records = Vec::with_capacity(undos.len());
             for (block, undo) in std::iter::once(first)
@@ -6027,8 +6867,10 @@ impl ChainInner {
             self.utxo.rollback_batch_block(rollback);
             self.connected_work = self.connected_work.minus(block_work);
         }
-        self.truncate_connected_tx_counts(self.utxo.height() + 1);
-        assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
+        if !self.snapshot_backed {
+            self.truncate_connected_tx_counts(self.utxo.height() + 1);
+            assert_eq!(self.connected_tx_counts.len(), self.utxo.height() + 1);
+        }
         assert!(self.connected_work <= self.work);
     }
 
@@ -7768,6 +8610,9 @@ mod tests {
             prune_mode: crate::storage::PruneMode::Disabled,
             index_config: crate::index::IndexConfig::default(),
             utxo_io: super::UtxoIo::Idle,
+            snapshot_backed: false,
+            active_grid_file: crate::storage::FileId::UtxoGrid,
+            background: None,
             snapshot_tx: None,
             zmq_sender: None,
             connect_log: None,
@@ -18884,5 +19729,174 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(reorg_err, super::ExtendError::Storage(_)));
+    }
+
+    #[test]
+    fn assumeutxo_snapshot_load_background_validation_and_restart() {
+        let network = crate::chainparams::Network::Regtest;
+        let blocks = coinbase_branch(network, 10, 0);
+        let headers: Vec<_> = blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(blocks.last().unwrap().header.time) + 1_000;
+
+        let source_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut source =
+            super::Chain::open_with_storage(network, Box::new(source_shared), clock).unwrap();
+        source
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+        for (height, block) in (1..).zip(&blocks) {
+            let checked = decode_checked(&source, height, block);
+            source.connect_blocks(&checked, &[]).unwrap();
+        }
+        source.inner.borrow_mut().checkpoint_utxo().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-assumeutxo-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot_path = dir.join("utxo.dat");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dump_info = {
+            let inner = source.inner.borrow();
+            let scan = inner.utxo_scan(&stop).unwrap();
+            scan.dump_snapshot(network, 11, &snapshot_path, &stop)
+                .unwrap()
+        };
+        assert_eq!(dump_info.coins_written, 10);
+        assert_eq!(dump_info.base_height, 10);
+        assert_eq!(dump_info.nchaintx, 11);
+
+        let target_shared = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let mut target =
+            super::Chain::open_with_storage(network, Box::new(target_shared.clone()), clock)
+                .unwrap();
+
+        assert!(matches!(
+            target.inner.borrow_mut().load_utxo_snapshot(&snapshot_path),
+            Err(super::LoadSnapshotError::BlockNotInHeaderChain(_))
+        ));
+
+        target
+            .extend(crate::fixtures::headers_batch(&headers), clock)
+            .unwrap();
+
+        let bad_magic_path = dir.join("bad_magic.dat");
+        let mut bad_bytes = std::fs::read(&snapshot_path).unwrap();
+        bad_bytes[0] ^= 0xff;
+        std::fs::write(&bad_magic_path, &bad_bytes).unwrap();
+        assert!(matches!(
+            target
+                .inner
+                .borrow_mut()
+                .load_utxo_snapshot(&bad_magic_path),
+            Err(super::LoadSnapshotError::Snapshot(_))
+        ));
+
+        let bad_hash_path = dir.join("bad_hash.dat");
+        let mut tampered = std::fs::read(&snapshot_path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        std::fs::write(&bad_hash_path, &tampered).unwrap();
+        assert!(matches!(
+            target.inner.borrow_mut().load_utxo_snapshot(&bad_hash_path),
+            Err(super::LoadSnapshotError::UtxoHashMismatch { .. }
+                | super::LoadSnapshotError::Snapshot(_))
+        ));
+
+        let before = target.inner.borrow().chain_states(clock);
+        assert_eq!(before.headers, 10);
+        assert_eq!(before.chainstates.len(), 1);
+        assert!(before.chainstates[0].validated);
+        assert_eq!(before.chainstates[0].blocks, 0);
+
+        let load_info = target
+            .inner
+            .borrow_mut()
+            .load_utxo_snapshot(&snapshot_path)
+            .unwrap();
+        assert_eq!(load_info.coins_loaded, 10);
+        assert_eq!(load_info.base_height, 10);
+        assert_eq!(load_info.tip_hash, blocks[9].header.hash());
+
+        let loaded = target.inner.borrow().chain_states(clock);
+        assert_eq!(loaded.chainstates.len(), 2);
+        assert!(loaded.chainstates[0].validated);
+        assert_eq!(loaded.chainstates[0].blocks, 0);
+        assert!(!loaded.chainstates[1].validated);
+        assert_eq!(loaded.chainstates[1].blocks, 10);
+        assert_eq!(
+            loaded.chainstates[1].snapshot_blockhash,
+            Some(blocks[9].header.hash())
+        );
+
+        assert!(matches!(
+            target.inner.borrow_mut().load_utxo_snapshot(&snapshot_path),
+            Err(super::LoadSnapshotError::SnapshotAlreadyActive)
+        ));
+
+        for (height, block) in (1..=5).zip(&blocks[..5]) {
+            let checked = decode_checked(&target, height, block);
+            let step = target
+                .inner
+                .borrow_mut()
+                .connect_background_block(&checked)
+                .unwrap();
+            assert!(matches!(
+                step,
+                super::BackgroundValidationStep::Progress { .. }
+            ));
+        }
+        target.inner.borrow_mut().flush_background().unwrap();
+        let mid = target.inner.borrow().chain_states(clock);
+        assert_eq!(mid.chainstates.len(), 2);
+        assert_eq!(mid.chainstates[0].blocks, 5);
+        assert_eq!(mid.chainstates[1].blocks, 10);
+        drop(target);
+
+        let rebooted =
+            crate::storage::test_support::SharedSimStorage::new(target_shared.disk().reboot());
+        let reopened = super::Chain::open_with_storage(network, Box::new(rebooted), clock).unwrap();
+        let after_restart = reopened.inner.borrow().chain_states(clock);
+        assert_eq!(after_restart.chainstates.len(), 2);
+        assert_eq!(after_restart.chainstates[0].blocks, 5);
+        assert!(!after_restart.chainstates[1].validated);
+        assert_eq!(after_restart.chainstates[1].blocks, 10);
+
+        for (idx, block) in blocks[5..].iter().enumerate() {
+            let checked = decode_checked(&reopened, idx + 6, block);
+            let step = reopened
+                .inner
+                .borrow_mut()
+                .connect_background_block(&checked)
+                .unwrap();
+            if idx + 1 == 5 {
+                assert!(matches!(
+                    step,
+                    super::BackgroundValidationStep::Completed { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    step,
+                    super::BackgroundValidationStep::Progress { .. }
+                ));
+            }
+        }
+
+        let completed = reopened.inner.borrow().chain_states(clock);
+        assert_eq!(completed.chainstates.len(), 1);
+        assert!(completed.chainstates[0].validated);
+        assert_eq!(completed.chainstates[0].blocks, 10);
+        assert_eq!(completed.chainstates[0].snapshot_blockhash, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
