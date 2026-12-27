@@ -71,6 +71,31 @@ impl IndexName {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RpcIndex {
+    TxIndex,
+    BasicBlockFilter,
+    ElectrumIndex,
+}
+
+impl RpcIndex {
+    pub const COUNT: usize = 3;
+
+    pub const ALL: [RpcIndex; RpcIndex::COUNT] = [
+        RpcIndex::TxIndex,
+        RpcIndex::BasicBlockFilter,
+        RpcIndex::ElectrumIndex,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            RpcIndex::TxIndex => "txindex",
+            RpcIndex::BasicBlockFilter => "basic block filter index",
+            RpcIndex::ElectrumIndex => "electrumindex",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndexProgress {
     pub name: IndexName,
     pub height: usize,

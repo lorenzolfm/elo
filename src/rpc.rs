@@ -318,7 +318,7 @@ const GET_INDEX_INFO_ARGS: [HelpArg; 1] = [HelpArg {
     aliases: &[],
     arg_type: "string",
     requirement: Requirement::Optional { default: "\"\"" },
-    description: "Return txindex, basic block filter index, or all enabled indexes for an empty name",
+    description: "Return txindex, basic block filter index, electrumindex, or all enabled indexes for an empty name",
 }];
 
 const GET_RAW_TRANSACTION_ARGS: [HelpArg; 3] = [
@@ -3355,29 +3355,45 @@ impl Server {
     fn get_index_info(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [index_name_value] = take_params(params, &GET_INDEX_INFO_ARGS)?;
         let filter_name = optional_str_param(index_name_value.as_ref())?.unwrap_or("");
-        let txindex = self.indexes.txindex && matches!(filter_name, "" | "txindex");
-        let blockfilter =
-            self.indexes.blockfilterindex && matches!(filter_name, "" | "basic block filter index");
-        let mut entries = Vec::with_capacity(2);
-        if txindex || blockfilter {
+        assert!(self.indexes.txindex || !self.indexes.electrumindex);
+        let mut selected = [false; crate::index::RpcIndex::COUNT];
+        let mut selected_count = 0usize;
+        for (slot, index) in crate::index::RpcIndex::ALL.into_iter().enumerate() {
+            let enabled = match index {
+                crate::index::RpcIndex::TxIndex => self.indexes.txindex,
+                crate::index::RpcIndex::BasicBlockFilter => self.indexes.blockfilterindex,
+                crate::index::RpcIndex::ElectrumIndex => self.indexes.electrumindex,
+            };
+            if enabled && (filter_name.is_empty() || filter_name == index.name()) {
+                selected[slot] = true;
+                selected_count += 1;
+            }
+        }
+        let mut entries = Vec::with_capacity(crate::index::RpcIndex::COUNT);
+        if selected_count > 0 {
             let (block_count, heights) = self
                 .chain
                 .index_status()
                 .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?;
-            if txindex {
-                let best_height = heights.txpos.zip(heights.txid).map(|(pos, id)| pos.min(id));
+            for (slot, index) in crate::index::RpcIndex::ALL.into_iter().enumerate() {
+                if !selected[slot] {
+                    continue;
+                }
+                let best_height = match index {
+                    crate::index::RpcIndex::TxIndex => {
+                        heights.txpos.zip(heights.txid).map(|(pos, id)| pos.min(id))
+                    }
+                    crate::index::RpcIndex::BasicBlockFilter => heights.blockfilter,
+                    crate::index::RpcIndex::ElectrumIndex => heights.electrum,
+                };
                 entries.push((
-                    String::from("txindex"),
+                    String::from(index.name()),
                     index_info_entry(best_height, block_count),
                 ));
             }
-            if blockfilter {
-                entries.push((
-                    String::from("basic block filter index"),
-                    index_info_entry(heights.blockfilter, block_count),
-                ));
-            }
         }
+        assert_eq!(entries.len(), selected_count);
+        assert!(entries.len() <= crate::index::RpcIndex::COUNT);
         Ok(crate::json::Value::Object(entries))
     }
 
@@ -15761,5 +15777,185 @@ mod tests {
             super::read_stored_block_error(crate::chain::ReadStoredBlockError::Pruned);
         assert_eq!(pruned_rpc_err.code, super::RPC_MISC_ERROR);
         assert_eq!(pruned_rpc_err.message, "Block not available (pruned data)");
+    }
+
+    #[test]
+    fn getindexinfo_reports_electrumindex_states_filters_and_rewind() {
+        let regtest = crate::chainparams::Network::Regtest;
+        let genesis = regtest.genesis();
+        let mut chain = crate::chain::Chain::open_with_storage(
+            regtest,
+            Box::new(GatedIndexedStorage::new()),
+            crate::fixtures::CLOCK,
+        )
+        .unwrap();
+        let _ = connect_regtest_block_1(&mut chain, regtest);
+        let chain = crate::chain_owner::test_support::TestChain::from_chain(chain);
+
+        let disabled_indexes = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+            electrumindex: false,
+        };
+        let server_disabled = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("electrum-index-disabled"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_indexes(disabled_indexes);
+        let auth_disabled = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server_disabled).as_bytes())
+        );
+        let call_disabled =
+            |body: &str| ok_json(post(&server_disabled, Some(&auth_disabled), body));
+
+        let disabled_all =
+            call_disabled(r#"{"jsonrpc":"2.0","id":1,"method":"getindexinfo","params":[]}"#);
+        assert!(!has_field(field(&disabled_all, "result"), "electrumindex"));
+        let disabled_filtered = call_disabled(
+            r#"{"jsonrpc":"2.0","id":2,"method":"getindexinfo","params":["electrumindex"]}"#,
+        );
+        assert_eq!(
+            field(&disabled_filtered, "result"),
+            &crate::json::Value::Object(Vec::new())
+        );
+
+        let indexes = crate::index::IndexConfig {
+            blockfilterindex: true,
+            txindex: true,
+            electrumindex: true,
+        };
+        let server = super::Server::start_with_handle(
+            chain.handle.clone(),
+            temp_cookie("electrum-index-enabled"),
+            std::time::Instant::now(),
+            Vec::new,
+            || false,
+        )
+        .unwrap()
+        .with_indexes(indexes);
+        let auth = format!(
+            "Basic {}",
+            encode_base64(cookie_credentials(&server).as_bytes())
+        );
+        let call = |body: &str| ok_json(post(&server, Some(&auth), body));
+
+        let help_resp =
+            call(r#"{"jsonrpc":"2.0","id":3,"method":"help","params":["getindexinfo"]}"#);
+        let help_text = field(&help_resp, "result").as_str().unwrap();
+        for index in crate::index::RpcIndex::ALL {
+            assert!(
+                help_text.contains(index.name()),
+                "help getindexinfo missing '{}': {help_text}",
+                index.name()
+            );
+        }
+
+        let unsynced = call(r#"{"jsonrpc":"2.0","id":4,"method":"getindexinfo","params":[]}"#);
+        let unsynced_res = field(&unsynced, "result");
+        assert_eq!(
+            field(field(unsynced_res, "electrumindex"), "synced").as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            field(field(unsynced_res, "electrumindex"), "best_block_height").as_i64(),
+            Some(0)
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut runner = crate::index::IndexRunner::open_handle(chain.handle.clone(), indexes)
+                .await
+                .unwrap();
+            runner.run_all_to_height(indexes, 1).await;
+        });
+
+        let synced_null =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"getindexinfo","params":[null]}"#);
+        let synced_empty =
+            call(r#"{"jsonrpc":"2.0","id":5,"method":"getindexinfo","params":{"index_name":""}}"#);
+        assert_eq!(synced_empty, synced_null);
+        let synced_res = field(&synced_null, "result");
+        for index in crate::index::RpcIndex::ALL {
+            assert_eq!(
+                field(field(synced_res, index.name()), "synced").as_bool(),
+                Some(true)
+            );
+            assert_eq!(
+                field(field(synced_res, index.name()), "best_block_height").as_i64(),
+                Some(1)
+            );
+        }
+
+        let only_electrum =
+            call(r#"{"jsonrpc":"2.0","id":6,"method":"getindexinfo","params":["electrumindex"]}"#);
+        let only_electrum_res = field(&only_electrum, "result");
+        assert!(has_field(only_electrum_res, "electrumindex"));
+        assert!(!has_field(only_electrum_res, "txindex"));
+        assert!(!has_field(only_electrum_res, "basic block filter index"));
+        assert_eq!(
+            field(field(only_electrum_res, "electrumindex"), "synced").as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            field(
+                field(only_electrum_res, "electrumindex"),
+                "best_block_height"
+            )
+            .as_i64(),
+            Some(1)
+        );
+
+        let only_txindex =
+            call(r#"{"jsonrpc":"2.0","id":7,"method":"getindexinfo","params":["txindex"]}"#);
+        let only_txindex_res = field(&only_txindex, "result");
+        assert!(has_field(only_txindex_res, "txindex"));
+        assert!(!has_field(only_txindex_res, "electrumindex"));
+
+        let alt_header_1 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: genesis.hash(),
+            merkle_root: [0xaa; 32],
+            time: genesis.time + 20,
+            ..genesis
+        });
+        let alt_header_2 = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: alt_header_1.hash(),
+            merkle_root: [0xbb; 32],
+            time: alt_header_1.time + 20,
+            ..genesis
+        });
+        runtime.block_on(async {
+            chain
+                .handle
+                .extend_on_locator(
+                    crate::fixtures::headers_batch(&[alt_header_1, alt_header_2]),
+                    crate::fixtures::CLOCK,
+                    crate::pow::Work::ZERO,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        let rewound =
+            call(r#"{"jsonrpc":"2.0","id":8,"method":"getindexinfo","params":["electrumindex"]}"#);
+        let rewound_res = field(&rewound, "result");
+        assert_eq!(
+            field(field(rewound_res, "electrumindex"), "synced").as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            field(field(rewound_res, "electrumindex"), "best_block_height").as_i64(),
+            Some(0)
+        );
     }
 }

@@ -943,6 +943,40 @@ fn parse_logging_rs(logging_rs: &str) -> Events {
     events
 }
 
+fn check_table_row_index_names(
+    reference: &str,
+    section_name: &str,
+    row_key: &str,
+    expected_names: &[&str],
+) -> Result<(), String> {
+    assert!(!section_name.is_empty());
+    assert!(!row_key.is_empty());
+    assert!(!expected_names.is_empty());
+    let section = markdown_section(reference, section_name);
+    let rows = parse_table_rows(section);
+    let row = rows
+        .into_iter()
+        .find(|row| {
+            row.len() == 3
+                && backtick_tokens(&row[0])
+                    .into_iter()
+                    .next()
+                    .is_some_and(|name| name == row_key)
+        })
+        .ok_or_else(|| {
+            format!("missing '{row_key}' row in docs/reference.md {section_name} table")
+        })?;
+    let tokens: std::collections::BTreeSet<&str> = backtick_tokens(&row[2]).into_iter().collect();
+    for expected in expected_names {
+        if !tokens.contains(expected) {
+            return Err(format!(
+                "docs/reference.md {section_name} table row '{row_key}' missing index name '{expected}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
     let expected = parse_logging_rs(logging_rs);
     let actual = parse_reference_log_table(reference)?;
@@ -951,6 +985,8 @@ fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
             "docs/reference.md Log table drifted from src/logging.rs:\nexpected: {expected:#?}\nactual: {actual:#?}"
         ));
     }
+    let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
+    check_table_row_index_names(reference, "Log", "index", &index_names)?;
     Ok(())
 }
 
@@ -989,6 +1025,8 @@ fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<()
             "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
     }
+    let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
+    check_table_row_index_names(reference, "Metrics", "elo_index_enabled", &index_names)?;
     Ok(())
 }
 
@@ -1223,6 +1261,24 @@ fn check_rpc_parity(reference: &str, live: &[RpcRow]) -> Result<(), String> {
         return Err(format!(
             "docs/reference.md RPC table drifted from elo::rpc::Server:\nexpected: {live:#?}\nactual: {documented:#?}"
         ));
+    }
+    let getindexinfo_paragraph = section
+        .split("\n\n")
+        .find(|paragraph| paragraph.trim_start().starts_with("`getindexinfo`"))
+        .ok_or_else(|| {
+            "docs/reference.md RPC section missing `getindexinfo` paragraph".to_owned()
+        })?;
+    let documented_indexes: std::collections::BTreeSet<&str> =
+        backtick_tokens(getindexinfo_paragraph)
+            .into_iter()
+            .collect();
+    for index in elo::index::RpcIndex::ALL {
+        let name = index.name();
+        if !documented_indexes.contains(name) {
+            return Err(format!(
+                "docs/reference.md RPC `getindexinfo` paragraph missing index name '{name}'"
+            ));
+        }
     }
     Ok(())
 }
@@ -1579,4 +1635,43 @@ fn drift_checks_detect_removed_interfaces() {
     );
     assert_ne!(missing_rpc, reference);
     assert!(check_rpc_parity(&missing_rpc, &live_rpc).is_err());
+
+    let index_log_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `index` |"))
+        .expect("missing index log row in docs/reference.md");
+    for index in elo::index::IndexName::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_row = index_log_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, index_log_row);
+        let mutated = reference.replacen(index_log_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_log_parity(&mutated, &logging_rs).is_err());
+    }
+
+    let index_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_index_enabled` |"))
+        .expect("missing elo_index_enabled metric row in docs/reference.md");
+    for index in elo::index::IndexName::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_row = index_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, index_metric_row);
+        let mutated = reference.replacen(index_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    let getindexinfo_paragraph = markdown_section(&reference, "RPC")
+        .split("\n\n")
+        .find(|paragraph| paragraph.trim_start().starts_with("`getindexinfo`"))
+        .expect("missing getindexinfo paragraph in docs/reference.md");
+    for index in elo::index::RpcIndex::ALL {
+        let token = format!("`{}`", index.name());
+        let mutated_paragraph = getindexinfo_paragraph.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_paragraph, getindexinfo_paragraph);
+        let mutated = reference.replacen(getindexinfo_paragraph, &mutated_paragraph, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_rpc_parity(&mutated, &live_rpc).is_err());
+    }
 }
