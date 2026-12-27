@@ -1,5 +1,6 @@
 use crate::fee_estimator::{
-    BUCKETS_COUNT, LONG_PERIODS, MEDIUM_PERIODS, SHORT_PERIODS, SavedFeeEstimator, SavedHorizon,
+    BUCKETS_COUNT, ConfirmedHeights, LONG_PERIODS, MEDIUM_PERIODS, SHORT_PERIODS,
+    SavedFeeEstimator, SavedHeights, SavedHorizon, SavedPopulated,
 };
 use crate::serialize::Encode;
 
@@ -8,44 +9,70 @@ const FILENAME_TMP: &str = "fee_estimates.dat.tmp";
 
 const FILE_MAGIC: [u8; crate::peer_file::MAGIC_LEN] = *b"ELOFEE01";
 
+const STATE_EMPTY: u8 = 0;
+const STATE_TRACKING: u8 = 1;
+const STATE_CONFIRMED: u8 = 2;
+
 const HORIZON_ROWS_TOTAL: usize =
     (2 + 2 * SHORT_PERIODS) + (2 + 2 * MEDIUM_PERIODS) + (2 + 2 * LONG_PERIODS);
 
-const HEADER_PAYLOAD_BYTES_MIN: usize = size_of::<u64>() + 1 + 1 + size_of::<u32>();
-const HEADER_PAYLOAD_BYTES_MAX: usize = HEADER_PAYLOAD_BYTES_MIN + size_of::<u64>();
+const TRACKING_HEADER_BYTES: usize = 1 + size_of::<u64>() + size_of::<u32>();
+const CONFIRMED_HEADER_BYTES: usize = 1 + size_of::<u64>() + size_of::<u64>() + size_of::<u32>();
 
-const fn file_bytes_min(buckets_count: usize) -> usize {
+const EMPTY_FILE_BYTES: usize =
+    crate::peer_file::ENVELOPE_HEADER_LEN + 1 + crate::peer_file::CHECKSUM_LEN;
+
+const fn tracking_file_bytes(buckets_count: usize) -> usize {
     crate::peer_file::ENVELOPE_HEADER_LEN
-        + HEADER_PAYLOAD_BYTES_MIN
+        + TRACKING_HEADER_BYTES
         + HORIZON_ROWS_TOTAL * buckets_count * size_of::<f64>()
         + crate::peer_file::CHECKSUM_LEN
 }
 
-const fn file_bytes_max(buckets_count: usize) -> usize {
+const fn confirmed_file_bytes(buckets_count: usize) -> usize {
     crate::peer_file::ENVELOPE_HEADER_LEN
-        + HEADER_PAYLOAD_BYTES_MAX
+        + CONFIRMED_HEADER_BYTES
         + HORIZON_ROWS_TOTAL * buckets_count * size_of::<f64>()
         + crate::peer_file::CHECKSUM_LEN
 }
 
-const FILE_BYTES_MIN: usize = file_bytes_min(BUCKETS_COUNT);
-const FILE_BYTES_MAX: usize = file_bytes_max(BUCKETS_COUNT);
+const TRACKING_FILE_BYTES: usize = tracking_file_bytes(BUCKETS_COUNT);
+const FILE_BYTES_MAX: usize = confirmed_file_bytes(BUCKETS_COUNT);
 const READ_BYTES_MAX: u64 = FILE_BYTES_MAX as u64 + 1;
 
 const _: () = assert!(HORIZON_ROWS_TOTAL == 162);
-const _: () = assert!(HEADER_PAYLOAD_BYTES_MIN == 14);
-const _: () = assert!(HEADER_PAYLOAD_BYTES_MAX == 22);
-const _: () = assert!(FILE_BYTES_MIN == 307_210);
-const _: () = assert!(FILE_BYTES_MAX == 307_218);
-const _: () = assert!(READ_BYTES_MAX == 307_219);
+const _: () = assert!(TRACKING_HEADER_BYTES == 13);
+const _: () = assert!(CONFIRMED_HEADER_BYTES == 21);
+const _: () = assert!(EMPTY_FILE_BYTES == 45);
+const _: () = assert!(TRACKING_FILE_BYTES == 307_209);
+const _: () = assert!(FILE_BYTES_MAX == 307_217);
+const _: () = assert!(READ_BYTES_MAX == 307_218);
 const _: () = assert!(FILE_BYTES_MAX <= u32::MAX as usize);
 const _: () = assert!(READ_BYTES_MAX > FILE_BYTES_MAX as u64);
+const _: () = assert!(usize::BITS >= u32::BITS);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
     Loaded,
     Missing,
     Corrupt,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum LoadResult {
+    Loaded(SavedFeeEstimator),
+    Missing,
+    Corrupt,
+}
+
+impl LoadResult {
+    pub(crate) fn outcome(&self) -> LoadOutcome {
+        match self {
+            LoadResult::Loaded(_) => LoadOutcome::Loaded,
+            LoadResult::Missing => LoadOutcome::Missing,
+            LoadResult::Corrupt => LoadOutcome::Corrupt,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +82,7 @@ enum DecodeError {
     BadMagic,
     WrongNetwork,
     ChecksumMismatch,
-    InvalidBool(u8),
+    InvalidState(u8),
     InvalidHeight,
     BucketCountMismatch(u32),
     NonFiniteFloat,
@@ -75,18 +102,18 @@ pub(crate) fn save(
 pub(crate) fn load(
     dir: &std::path::Path,
     network: crate::chainparams::Network,
-) -> std::io::Result<(Option<SavedFeeEstimator>, LoadOutcome)> {
+) -> std::io::Result<LoadResult> {
     let path = dir.join(FILENAME);
     let bytes = match read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((None, LoadOutcome::Missing));
+            return Ok(LoadResult::Missing);
         }
         Err(error) => return Err(error),
     };
     Ok(match decode(network, &bytes) {
-        Ok(saved) => (Some(saved), LoadOutcome::Loaded),
-        Err(_) => (None, LoadOutcome::Corrupt),
+        Ok(saved) => LoadResult::Loaded(saved),
+        Err(_) => LoadResult::Corrupt,
     })
 }
 
@@ -108,35 +135,44 @@ fn encode_for_buckets(
     expected_buckets: usize,
 ) -> Vec<u8> {
     assert!(expected_buckets >= 1);
-    assert_eq!(saved.buckets_count as usize, expected_buckets);
-    if let Some(first_height) = saved.first_height {
-        assert!(saved.has_data);
-        assert!(first_height <= saved.best_height);
-    }
-    let exact_len = if saved.first_height.is_some() {
-        file_bytes_max(expected_buckets)
-    } else {
-        file_bytes_min(expected_buckets)
-    };
-    let out = crate::peer_file::encode(FILE_MAGIC, network, exact_len, |out| {
-        saved.best_height.encode(out);
-        match saved.first_height {
-            Some(height) => {
-                1_u8.encode(out);
-                height.encode(out);
-            }
-            None => {
-                0_u8.encode(out);
-            }
+    assert!(expected_buckets <= BUCKETS_COUNT);
+    match saved {
+        SavedFeeEstimator::Empty => {
+            let out = crate::peer_file::encode(FILE_MAGIC, network, EMPTY_FILE_BYTES, |out| {
+                STATE_EMPTY.encode(out);
+            });
+            assert_eq!(out.len(), EMPTY_FILE_BYTES);
+            out
         }
-        u8::from(saved.has_data).encode(out);
-        saved.buckets_count.encode(out);
-        encode_horizon(&saved.short, SHORT_PERIODS, expected_buckets, out);
-        encode_horizon(&saved.medium, MEDIUM_PERIODS, expected_buckets, out);
-        encode_horizon(&saved.long, LONG_PERIODS, expected_buckets, out);
-    });
-    assert_eq!(out.len(), exact_len);
-    out
+        SavedFeeEstimator::Populated(populated) => {
+            assert_eq!(populated.buckets_count(), expected_buckets);
+            let buckets_count =
+                u32::try_from(populated.buckets_count()).expect("buckets_count fits in u32");
+            let exact_len = match populated.heights() {
+                SavedHeights::Tracking { .. } => tracking_file_bytes(expected_buckets),
+                SavedHeights::Confirmed(_) => confirmed_file_bytes(expected_buckets),
+            };
+            let out = crate::peer_file::encode(FILE_MAGIC, network, exact_len, |out| {
+                match populated.heights() {
+                    SavedHeights::Tracking { best_height } => {
+                        STATE_TRACKING.encode(out);
+                        best_height.encode(out);
+                    }
+                    SavedHeights::Confirmed(confirmed) => {
+                        STATE_CONFIRMED.encode(out);
+                        confirmed.best_height().encode(out);
+                        confirmed.first_height().get().encode(out);
+                    }
+                }
+                buckets_count.encode(out);
+                encode_horizon(populated.short(), SHORT_PERIODS, expected_buckets, out);
+                encode_horizon(populated.medium(), MEDIUM_PERIODS, expected_buckets, out);
+                encode_horizon(populated.long(), LONG_PERIODS, expected_buckets, out);
+            });
+            assert_eq!(out.len(), exact_len);
+            out
+        }
+    }
 }
 
 fn encode_horizon(
@@ -145,17 +181,17 @@ fn encode_horizon(
     expected_buckets: usize,
     out: &mut Vec<u8>,
 ) {
-    assert_eq!(horizon.confirmed.len(), expected_buckets);
-    assert_eq!(horizon.rate_sums.len(), expected_buckets);
-    assert_eq!(horizon.confirmed_within.len(), expected_periods);
-    assert_eq!(horizon.failed_within.len(), expected_periods);
-    encode_f64_slice(&horizon.confirmed, out);
-    encode_f64_slice(&horizon.rate_sums, out);
-    for row in &horizon.confirmed_within {
+    assert_eq!(horizon.confirmed().len(), expected_buckets);
+    assert_eq!(horizon.rate_sums().len(), expected_buckets);
+    assert_eq!(horizon.confirmed_within().len(), expected_periods);
+    assert_eq!(horizon.failed_within().len(), expected_periods);
+    encode_f64_slice(horizon.confirmed(), out);
+    encode_f64_slice(horizon.rate_sums(), out);
+    for row in horizon.confirmed_within() {
         assert_eq!(row.len(), expected_buckets);
         encode_f64_slice(row, out);
     }
-    for row in &horizon.failed_within {
+    for row in horizon.failed_within() {
         assert_eq!(row.len(), expected_buckets);
         encode_f64_slice(row, out);
     }
@@ -183,18 +219,12 @@ fn take<T: crate::serialize::Decode>(cursor: &mut &[u8]) -> Result<T, DecodeErro
     T::decode(cursor).map_err(|_| DecodeError::TooShort)
 }
 
-fn take_bool(cursor: &mut &[u8]) -> Result<bool, DecodeError> {
-    match take::<u8>(cursor)? {
-        0 => Ok(false),
-        1 => Ok(true),
-        byte => Err(DecodeError::InvalidBool(byte)),
-    }
-}
-
 fn take_f64_vec(cursor: &mut &[u8], count: usize) -> Result<Vec<f64>, DecodeError> {
+    assert!(count >= 1);
+    assert!(count <= BUCKETS_COUNT);
     let byte_len = count
         .checked_mul(size_of::<f64>())
-        .ok_or(DecodeError::TooShort)?;
+        .expect("buckets byte length fits in usize");
     let Some((chunk, rest)) = cursor.split_at_checked(byte_len) else {
         return Err(DecodeError::TooShort);
     };
@@ -221,6 +251,9 @@ fn decode_horizon(
     periods: usize,
     buckets_count: usize,
 ) -> Result<SavedHorizon, DecodeError> {
+    assert!(periods >= 1);
+    assert!(buckets_count >= 1);
+    assert!(buckets_count <= BUCKETS_COUNT);
     let confirmed = take_f64_vec(cursor, buckets_count)?;
     let rate_sums = take_f64_vec(cursor, buckets_count)?;
     let mut confirmed_within = Vec::with_capacity(periods);
@@ -231,14 +264,14 @@ fn decode_horizon(
     for _ in 0..periods {
         failed_within.push(take_f64_vec(cursor, buckets_count)?);
     }
-    assert_eq!(confirmed_within.len(), periods);
-    assert_eq!(failed_within.len(), periods);
-    Ok(SavedHorizon {
+    Ok(SavedHorizon::new(
+        periods,
+        buckets_count,
         confirmed,
         rate_sums,
         confirmed_within,
         failed_within,
-    })
+    ))
 }
 
 fn decode(
@@ -254,25 +287,36 @@ fn decode_for_buckets(
     expected_buckets: usize,
 ) -> Result<SavedFeeEstimator, DecodeError> {
     assert!(expected_buckets >= 1);
-    let len_min = file_bytes_min(expected_buckets);
-    let len_max = file_bytes_max(expected_buckets);
+    assert!(expected_buckets <= BUCKETS_COUNT);
+    let len_min = EMPTY_FILE_BYTES;
+    let len_max = confirmed_file_bytes(expected_buckets);
     let mut cursor = crate::peer_file::decode(bytes, FILE_MAGIC, network, len_min, len_max)
         .map_err(map_envelope_error)?;
-    let best_height: u64 = take(&mut cursor)?;
-    let has_first_height = take_bool(&mut cursor)?;
-    let first_height = if has_first_height {
-        Some(take::<u64>(&mut cursor)?)
-    } else {
-        None
+    let state: u8 = take(&mut cursor)?;
+    let heights = match state {
+        STATE_EMPTY => {
+            if !cursor.is_empty() {
+                return Err(DecodeError::TrailingBytes);
+            }
+            return Ok(SavedFeeEstimator::Empty);
+        }
+        STATE_TRACKING => {
+            let best_height: u64 = take(&mut cursor)?;
+            SavedHeights::Tracking { best_height }
+        }
+        STATE_CONFIRMED => {
+            let best_height: u64 = take(&mut cursor)?;
+            let first_height: u64 = take(&mut cursor)?;
+            let confirmed = std::num::NonZeroU64::new(first_height)
+                .and_then(|first_height| ConfirmedHeights::new(first_height, best_height))
+                .ok_or(DecodeError::InvalidHeight)?;
+            SavedHeights::Confirmed(confirmed)
+        }
+        tag => return Err(DecodeError::InvalidState(tag)),
     };
-    let has_data = take_bool(&mut cursor)?;
-    if let Some(first_height) = first_height
-        && (!has_data || first_height > best_height)
-    {
-        return Err(DecodeError::InvalidHeight);
-    }
+    let expected_buckets_u32 = u32::try_from(expected_buckets).expect("buckets_count fits in u32");
     let buckets_count: u32 = take(&mut cursor)?;
-    if buckets_count as usize != expected_buckets {
+    if buckets_count != expected_buckets_u32 {
         return Err(DecodeError::BucketCountMismatch(buckets_count));
     }
     let short = decode_horizon(&mut cursor, SHORT_PERIODS, expected_buckets)?;
@@ -281,15 +325,9 @@ fn decode_for_buckets(
     if !cursor.is_empty() {
         return Err(DecodeError::TrailingBytes);
     }
-    Ok(SavedFeeEstimator {
-        best_height,
-        first_height,
-        has_data,
-        buckets_count,
-        short,
-        medium,
-        long,
-    })
+    Ok(SavedFeeEstimator::Populated(Box::new(SavedPopulated::new(
+        heights, short, medium, long,
+    ))))
 }
 
 #[cfg(any(test, fuzzing))]
@@ -297,33 +335,61 @@ pub(crate) mod fuzz {
     const NETWORK: crate::chainparams::Network = crate::chainparams::Network::Regtest;
     const FUZZ_BUCKETS: usize = 1;
 
-    pub fn fee_persist(data: &[u8]) -> Option<bool> {
+    pub fn fee_persist(data: &[u8]) -> Option<u8> {
         check(data, super::BUCKETS_COUNT);
         let len =
             crate::peer_file::ENVELOPE_HEADER_LEN + data.len() + crate::peer_file::CHECKSUM_LEN;
         let signed = crate::peer_file::encode(super::FILE_MAGIC, NETWORK, len, |out| {
             out.extend_from_slice(data);
         });
-        check(&signed, super::BUCKETS_COUNT);
-        check(&signed, FUZZ_BUCKETS)
+        check(&signed, super::BUCKETS_COUNT).or_else(|| check(&signed, FUZZ_BUCKETS))
     }
 
-    fn check(file: &[u8], expected_buckets: usize) -> Option<bool> {
+    fn check(file: &[u8], expected_buckets: usize) -> Option<u8> {
         let saved = super::decode_for_buckets(NETWORK, file, expected_buckets).ok()?;
         assert_eq!(
             super::encode_for_buckets(NETWORK, &saved, expected_buckets),
             file
         );
-        Some(saved.has_data)
+        let tag = match &saved {
+            super::SavedFeeEstimator::Empty => super::STATE_EMPTY,
+            super::SavedFeeEstimator::Populated(populated) => match populated.heights() {
+                super::SavedHeights::Tracking { .. } => super::STATE_TRACKING,
+                super::SavedHeights::Confirmed(_) => super::STATE_CONFIRMED,
+            },
+        };
+        if expected_buckets == super::BUCKETS_COUNT {
+            let best_height = match &saved {
+                super::SavedFeeEstimator::Empty => 0,
+                super::SavedFeeEstimator::Populated(populated) => {
+                    usize::try_from(populated.heights().best_height()).unwrap_or(0)
+                }
+            };
+            for connected_height in [
+                0,
+                best_height,
+                best_height.saturating_add(1),
+                best_height.saturating_add(crate::fee_estimator::STALE_GAP_MAX + 1),
+            ] {
+                let estimator =
+                    crate::fee_estimator::FeeEstimator::from_saved(saved.clone(), connected_height);
+                let _ = estimator.estimate(6, crate::fee_estimator::Mode::Economical);
+                let _ = estimator.snapshot();
+            }
+        }
+        Some(tag)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodeError, FILE_BYTES_MAX, FILE_BYTES_MIN, LoadOutcome};
+    use super::{
+        DecodeError, EMPTY_FILE_BYTES, FILE_BYTES_MAX, LoadOutcome, LoadResult, STATE_CONFIRMED,
+        STATE_EMPTY, STATE_TRACKING, TRACKING_FILE_BYTES,
+    };
     use crate::fee_estimator::{
-        BUCKETS_COUNT, FeeEstimator, LONG_PERIODS, MEDIUM_PERIODS, Mode, SHORT_PERIODS,
-        SavedFeeEstimator, SavedHorizon,
+        BUCKETS_COUNT, ConfirmedHeights, FeeEstimator, LONG_PERIODS, MEDIUM_PERIODS, Mode,
+        SHORT_PERIODS, SavedFeeEstimator, SavedHeights, SavedHorizon, SavedPopulated,
     };
 
     fn sign(mut body: Vec<u8>) -> Vec<u8> {
@@ -361,26 +427,23 @@ mod tests {
         estimator
     }
 
-    fn sample_saved(
-        buckets_count: usize,
-        first_height: Option<u64>,
-        has_data: bool,
-    ) -> SavedFeeEstimator {
-        let make_horizon = |periods: usize, seed: f64| SavedHorizon {
-            confirmed: vec![seed; buckets_count],
-            rate_sums: vec![seed * 1000.0; buckets_count],
-            confirmed_within: vec![vec![seed * 0.5; buckets_count]; periods],
-            failed_within: vec![vec![seed * 0.25; buckets_count]; periods],
+    fn sample_populated(buckets_count: usize, heights: SavedHeights) -> SavedFeeEstimator {
+        let make_horizon = |periods: usize, seed: f64| {
+            SavedHorizon::new(
+                periods,
+                buckets_count,
+                vec![seed; buckets_count],
+                vec![seed * 1000.0; buckets_count],
+                vec![vec![seed * 0.5; buckets_count]; periods],
+                vec![vec![seed * 0.25; buckets_count]; periods],
+            )
         };
-        SavedFeeEstimator {
-            best_height: 42,
-            first_height,
-            has_data,
-            buckets_count: u32::try_from(buckets_count).unwrap(),
-            short: make_horizon(SHORT_PERIODS, 1.0),
-            medium: make_horizon(MEDIUM_PERIODS, 2.0),
-            long: make_horizon(LONG_PERIODS, 3.0),
-        }
+        SavedFeeEstimator::Populated(Box::new(SavedPopulated::new(
+            heights,
+            make_horizon(SHORT_PERIODS, 1.0),
+            make_horizon(MEDIUM_PERIODS, 2.0),
+            make_horizon(LONG_PERIODS, 3.0),
+        )))
     }
 
     fn strip_checksum(encoded: &[u8]) -> Vec<u8> {
@@ -391,20 +454,29 @@ mod tests {
     fn encode_and_decode_round_trip_exact_wire_and_estimates() {
         let net = crate::chainparams::Network::Regtest;
         let empty = FeeEstimator::new().snapshot();
+        assert_eq!(empty, SavedFeeEstimator::Empty);
         let empty_bytes = super::encode(net, &empty);
-        assert_eq!(empty_bytes.len(), FILE_BYTES_MIN);
+        assert_eq!(empty_bytes.len(), EMPTY_FILE_BYTES);
         assert_eq!(super::decode(net, &empty_bytes), Ok(empty));
+
+        let tracking = sample_populated(BUCKETS_COUNT, SavedHeights::Tracking { best_height: 42 });
+        let tracking_bytes = super::encode(net, &tracking);
+        assert_eq!(tracking_bytes.len(), TRACKING_FILE_BYTES);
+        assert_eq!(super::decode(net, &tracking_bytes), Ok(tracking));
 
         let estimator = trained_estimator();
         let saved = estimator.snapshot();
-        assert!(saved.first_height.is_some());
+        let SavedFeeEstimator::Populated(ref populated) = saved else {
+            panic!("trained estimator must be populated");
+        };
+        assert!(matches!(populated.heights(), SavedHeights::Confirmed(_)));
+        let best_height = usize::try_from(populated.heights().best_height()).unwrap();
         let encoded = super::encode(net, &saved);
         assert_eq!(encoded.len(), FILE_BYTES_MAX);
         let decoded = super::decode(net, &encoded).unwrap();
         assert_eq!(decoded, saved);
 
-        let restored =
-            FeeEstimator::from_saved(decoded, usize::try_from(saved.best_height).unwrap());
+        let restored = FeeEstimator::from_saved(decoded, best_height);
         for target in [2, 6, 12] {
             for mode in [Mode::Economical, Mode::Conservative] {
                 assert_eq!(
@@ -419,7 +491,7 @@ mod tests {
     fn decode_rejects_every_corruption_case() {
         let net = crate::chainparams::Network::Mainnet;
         assert_eq!(
-            super::decode(net, &[0_u8; FILE_BYTES_MIN - 1]),
+            super::decode(net, &[0_u8; EMPTY_FILE_BYTES - 1]),
             Err(DecodeError::TooShort)
         );
         assert_eq!(
@@ -427,10 +499,19 @@ mod tests {
             Err(DecodeError::TooLarge)
         );
 
-        let valid_some = super::encode(net, &sample_saved(BUCKETS_COUNT, Some(10), true));
-        let valid_none = super::encode(net, &sample_saved(BUCKETS_COUNT, None, false));
+        let valid_empty = super::encode(net, &SavedFeeEstimator::Empty);
+        let valid_tracking = super::encode(
+            net,
+            &sample_populated(BUCKETS_COUNT, SavedHeights::Tracking { best_height: 42 }),
+        );
+        let confirmed_heights =
+            ConfirmedHeights::new(std::num::NonZeroU64::new(10).unwrap(), 42).unwrap();
+        let valid_confirmed = super::encode(
+            net,
+            &sample_populated(BUCKETS_COUNT, SavedHeights::Confirmed(confirmed_heights)),
+        );
 
-        let mut bad_checksum = valid_some.clone();
+        let mut bad_checksum = valid_confirmed.clone();
         let last = bad_checksum.len() - 1;
         bad_checksum[last] ^= 0xff;
         assert_eq!(
@@ -438,7 +519,7 @@ mod tests {
             Err(DecodeError::ChecksumMismatch)
         );
 
-        let mut bad_magic = strip_checksum(&valid_some);
+        let mut bad_magic = strip_checksum(&valid_confirmed);
         bad_magic[..8].copy_from_slice(b"BADMAGIC");
         assert_eq!(
             super::decode(net, &sign(bad_magic)),
@@ -446,36 +527,35 @@ mod tests {
         );
 
         assert_eq!(
-            super::decode(crate::chainparams::Network::Testnet4, &valid_some),
+            super::decode(crate::chainparams::Network::Testnet4, &valid_confirmed),
             Err(DecodeError::WrongNetwork)
         );
 
         let custom = crate::fixtures::mutinynet();
         let signet = crate::chainparams::Network::Signet;
-        let signet_bytes = super::encode(signet, &sample_saved(BUCKETS_COUNT, None, false));
+        let signet_bytes = super::encode(signet, &SavedFeeEstimator::Empty);
         assert_eq!(
             super::decode(custom, &signet_bytes),
             Err(DecodeError::WrongNetwork)
         );
 
-        let first_flag_offset = crate::peer_file::ENVELOPE_HEADER_LEN + size_of::<u64>();
-        let mut bad_first_flag = strip_checksum(&valid_none);
-        bad_first_flag[first_flag_offset] = 2;
+        let state_offset = crate::peer_file::ENVELOPE_HEADER_LEN;
+        let mut bad_state = strip_checksum(&valid_empty);
+        bad_state[state_offset] = 3;
         assert_eq!(
-            super::decode(net, &sign(bad_first_flag)),
-            Err(DecodeError::InvalidBool(2))
+            super::decode(net, &sign(bad_state)),
+            Err(DecodeError::InvalidState(3))
         );
 
-        let has_data_offset_none = first_flag_offset + 1;
-        let mut bad_has_data = strip_checksum(&valid_none);
-        bad_has_data[has_data_offset_none] = 7;
+        let mut empty_trailing = strip_checksum(&valid_empty);
+        empty_trailing.push(0x00);
         assert_eq!(
-            super::decode(net, &sign(bad_has_data)),
-            Err(DecodeError::InvalidBool(7))
+            super::decode(net, &sign(empty_trailing)),
+            Err(DecodeError::TrailingBytes)
         );
 
-        let first_height_offset = first_flag_offset + 1;
-        let mut first_gt_best = strip_checksum(&valid_some);
+        let first_height_offset = state_offset + 1 + size_of::<u64>();
+        let mut first_gt_best = strip_checksum(&valid_confirmed);
         first_gt_best[first_height_offset..first_height_offset + 8]
             .copy_from_slice(&43_u64.to_le_bytes());
         assert_eq!(
@@ -483,26 +563,25 @@ mod tests {
             Err(DecodeError::InvalidHeight)
         );
 
-        let has_data_offset_some = first_height_offset + size_of::<u64>();
-        let mut first_without_data = strip_checksum(&valid_some);
-        first_without_data[has_data_offset_some] = 0;
+        let mut first_zero = strip_checksum(&valid_confirmed);
+        first_zero[first_height_offset..first_height_offset + 8]
+            .copy_from_slice(&0_u64.to_le_bytes());
         assert_eq!(
-            super::decode(net, &sign(first_without_data)),
+            super::decode(net, &sign(first_zero)),
             Err(DecodeError::InvalidHeight)
         );
 
-        let buckets_offset_some = has_data_offset_some + 1;
-        let mut wrong_buckets = strip_checksum(&valid_some);
-        wrong_buckets[buckets_offset_some..buckets_offset_some + 4]
-            .copy_from_slice(&99_u32.to_le_bytes());
+        let buckets_offset = first_height_offset + size_of::<u64>();
+        let mut wrong_buckets = strip_checksum(&valid_confirmed);
+        wrong_buckets[buckets_offset..buckets_offset + 4].copy_from_slice(&99_u32.to_le_bytes());
         assert_eq!(
             super::decode(net, &sign(wrong_buckets)),
             Err(DecodeError::BucketCountMismatch(99))
         );
 
-        let first_float_offset = buckets_offset_some + size_of::<u32>();
+        let first_float_offset = buckets_offset + size_of::<u32>();
         for bad_float in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let mut body = strip_checksum(&valid_some);
+            let mut body = strip_checksum(&valid_confirmed);
             body[first_float_offset..first_float_offset + 8]
                 .copy_from_slice(&bad_float.to_le_bytes());
             assert_eq!(
@@ -512,7 +591,7 @@ mod tests {
         }
 
         for bad_float in [-1.0_f64, -0.0_f64] {
-            let mut body = strip_checksum(&valid_some);
+            let mut body = strip_checksum(&valid_confirmed);
             body[first_float_offset..first_float_offset + 8]
                 .copy_from_slice(&bad_float.to_le_bytes());
             assert_eq!(
@@ -521,17 +600,17 @@ mod tests {
             );
         }
 
-        let mut trailing = strip_checksum(&valid_none);
-        trailing.push(0xaa);
+        let mut tracking_trailing = strip_checksum(&valid_tracking);
+        tracking_trailing.push(0xaa);
         assert_eq!(
-            super::decode(net, &sign(trailing)),
+            super::decode(net, &sign(tracking_trailing)),
             Err(DecodeError::TrailingBytes)
         );
 
-        let mut truncated_some = strip_checksum(&valid_some);
-        truncated_some.pop();
+        let mut truncated_confirmed = strip_checksum(&valid_confirmed);
+        truncated_confirmed.pop();
         assert_eq!(
-            super::decode(net, &sign(truncated_some)),
+            super::decode(net, &sign(truncated_confirmed)),
             Err(DecodeError::TooShort)
         );
     }
@@ -539,12 +618,17 @@ mod tests {
     #[test]
     fn fuzz_seeds_reach_each_outcome_past_the_checksum() {
         let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/corpus/fee_persist");
-        let outcomes: std::collections::BTreeSet<Option<bool>> = std::fs::read_dir(directory)
+        let outcomes: std::collections::BTreeSet<Option<u8>> = std::fs::read_dir(directory)
             .unwrap()
             .map(|seed| std::fs::read(seed.unwrap().path()).unwrap())
             .map(|data| super::fuzz::fee_persist(&data))
             .collect();
-        for expected in [None, Some(false), Some(true)] {
+        for expected in [
+            None,
+            Some(STATE_EMPTY),
+            Some(STATE_TRACKING),
+            Some(STATE_CONFIRMED),
+        ] {
             assert!(outcomes.contains(&expected), "{expected:?}: {outcomes:?}");
         }
     }
@@ -555,10 +639,9 @@ mod tests {
         let net = crate::chainparams::Network::Regtest;
         let path = dir.join(super::FILENAME);
 
-        assert_eq!(
-            super::load(&dir, net).unwrap(),
-            (None, LoadOutcome::Missing)
-        );
+        let missing = super::load(&dir, net).unwrap();
+        assert_eq!(missing, LoadResult::Missing);
+        assert_eq!(missing.outcome(), LoadOutcome::Missing);
 
         let saved = trained_estimator().snapshot();
         super::save(&dir, net, &saved).unwrap();
@@ -566,22 +649,17 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
         assert_eq!(mode & 0o777, 0o600);
         assert!(!dir.join(super::FILENAME_TMP).exists());
-        assert_eq!(
-            super::load(&dir, net).unwrap(),
-            (Some(saved.clone()), LoadOutcome::Loaded)
-        );
+        let loaded = super::load(&dir, net).unwrap();
+        assert_eq!(loaded.outcome(), LoadOutcome::Loaded);
+        assert_eq!(loaded, LoadResult::Loaded(saved.clone()));
         assert!(path.exists());
 
-        assert_eq!(
-            super::load(&dir, crate::chainparams::Network::Mainnet).unwrap(),
-            (None, LoadOutcome::Corrupt)
-        );
+        let wrong_net = super::load(&dir, crate::chainparams::Network::Mainnet).unwrap();
+        assert_eq!(wrong_net, LoadResult::Corrupt);
+        assert_eq!(wrong_net.outcome(), LoadOutcome::Corrupt);
 
         std::fs::write(&path, b"truncated").unwrap();
-        assert_eq!(
-            super::load(&dir, net).unwrap(),
-            (None, LoadOutcome::Corrupt)
-        );
+        assert_eq!(super::load(&dir, net).unwrap(), LoadResult::Corrupt);
 
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();

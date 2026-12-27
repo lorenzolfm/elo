@@ -2248,9 +2248,10 @@ fn open_chain_and_mempool<E>(
         script_pool,
         &mut |event| on_event(OpenEvent::Migration(event)),
     )?;
-    let (saved_fees, fee_outcome) = crate::fee_persist::load(dir, network)
+    let loaded_fees = crate::fee_persist::load(dir, network)
         .map_err(|error| OpenChainProgressError::Open(OpenChainError::FeeEstimates(error)))?;
-    if let Some(saved) = saved_fees {
+    let fee_outcome = loaded_fees.outcome();
+    if let crate::fee_persist::LoadResult::Loaded(saved) = loaded_fees {
         mempool.restore_fee_estimator(saved, inner.connected_height());
     }
     let (entries, mempool_outcome) = crate::mempool_persist::load(dir, network)

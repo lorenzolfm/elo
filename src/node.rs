@@ -5263,8 +5263,10 @@ mod tests {
 
         let shut_anchors = super::ShutdownError::Anchors(std::io::Error::other("disk"));
         let shut_addrman = super::ShutdownError::AddrMan(std::io::Error::other("disk"));
+        let shut_fees = super::ShutdownError::FeeEstimates(std::io::Error::other("disk"));
         assert!(format!("{shut_anchors}").starts_with("anchors:"));
         assert!(format!("{shut_addrman}").starts_with("addrman:"));
+        assert!(format!("{shut_fees}").starts_with("fee estimates:"));
     }
 
     #[test]
