@@ -2314,10 +2314,6 @@ mod tests {
                     assert_eq!(logs.borrow().len(), 2);
 
                     tokio::time::pause();
-                    tokio::time::advance(super::UNSUBSCRIBED_TIMEOUT).await;
-                    while connections_metric(metrics) > 0 {
-                        tokio::task::yield_now().await;
-                    }
                     for peer in &mut peers {
                         assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
                     }
