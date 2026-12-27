@@ -151,6 +151,13 @@ impl RpcWhitelistEntry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WhitelistDecision {
+    Allowed,
+    MethodDenied,
+    DefaultDenied,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RpcWhitelist {
     rules: std::collections::BTreeMap<String, MethodSet>,
@@ -167,18 +174,31 @@ impl RpcWhitelist {
                 .and_modify(|existing: &mut MethodSet| *existing = existing.union(entry.methods))
                 .or_insert(entry.methods);
         }
+        assert!(rules.len() <= RPC_WHITELIST_MAX);
         RpcWhitelist {
             rules,
             default_allow,
         }
     }
 
-    pub(super) fn allows(&self, user: &str, method: &str) -> bool {
+    pub(super) fn allows(&self, user: &str, method: &str) -> WhitelistDecision {
+        assert!(!user.is_empty());
+        assert!(self.rules.len() <= RPC_WHITELIST_MAX);
         match self.rules.get(user) {
             Some(allowed) => {
-                super::RpcMethod::parse(method).is_some_and(|method| allowed.contains(method))
+                if super::RpcMethod::parse(method).is_some_and(|method| allowed.contains(method)) {
+                    WhitelistDecision::Allowed
+                } else {
+                    WhitelistDecision::MethodDenied
+                }
             }
-            None => self.default_allow,
+            None => {
+                if self.default_allow {
+                    WhitelistDecision::Allowed
+                } else {
+                    WhitelistDecision::DefaultDenied
+                }
+            }
         }
     }
 }
@@ -532,20 +552,56 @@ mod tests {
         );
 
         let whitelist = super::RpcWhitelist::new(&[e1, e2, empty, cookie], true);
-        assert!(whitelist.allows("alice", "getblockcount"));
-        assert!(whitelist.allows("alice", "getblockchaininfo"));
-        assert!(whitelist.allows("alice", "waitfornewblock"));
-        assert!(!whitelist.allows("alice", "stop"));
-        assert!(!whitelist.allows("alice", "nonexistent"));
-        assert!(!whitelist.allows("locked", "getblockcount"));
-        assert!(whitelist.allows("__cookie__", "getblockcount"));
-        assert!(!whitelist.allows("__cookie__", "stop"));
-        assert!(whitelist.allows("bob", "stop"));
-        assert!(whitelist.allows("bob", "nonexistent"));
+        assert_eq!(
+            whitelist.allows("alice", "getblockcount"),
+            super::WhitelistDecision::Allowed
+        );
+        assert_eq!(
+            whitelist.allows("alice", "getblockchaininfo"),
+            super::WhitelistDecision::Allowed
+        );
+        assert_eq!(
+            whitelist.allows("alice", "waitfornewblock"),
+            super::WhitelistDecision::Allowed
+        );
+        assert_eq!(
+            whitelist.allows("alice", "stop"),
+            super::WhitelistDecision::MethodDenied
+        );
+        assert_eq!(
+            whitelist.allows("alice", "nonexistent"),
+            super::WhitelistDecision::MethodDenied
+        );
+        assert_eq!(
+            whitelist.allows("locked", "getblockcount"),
+            super::WhitelistDecision::MethodDenied
+        );
+        assert_eq!(
+            whitelist.allows("__cookie__", "getblockcount"),
+            super::WhitelistDecision::Allowed
+        );
+        assert_eq!(
+            whitelist.allows("__cookie__", "stop"),
+            super::WhitelistDecision::MethodDenied
+        );
+        assert_eq!(
+            whitelist.allows("bob", "stop"),
+            super::WhitelistDecision::Allowed
+        );
+        assert_eq!(
+            whitelist.allows("bob", "nonexistent"),
+            super::WhitelistDecision::Allowed
+        );
 
         let deny_default = super::RpcWhitelist::new(&[], false);
-        assert!(!deny_default.allows("bob", "getblockcount"));
-        assert!(!deny_default.allows("__cookie__", "getblockcount"));
+        assert_eq!(
+            deny_default.allows("bob", "getblockcount"),
+            super::WhitelistDecision::DefaultDenied
+        );
+        assert_eq!(
+            deny_default.allows("__cookie__", "getblockcount"),
+            super::WhitelistDecision::DefaultDenied
+        );
 
         for bad_format in [
             "",
@@ -579,9 +635,14 @@ mod tests {
             assert_eq!(entry.to_text(), text);
             let whitelist = super::RpcWhitelist::new(&[entry], true);
             for other in crate::rpc::RpcMethod::ALL {
+                let expected = if other == method {
+                    super::WhitelistDecision::Allowed
+                } else {
+                    super::WhitelistDecision::MethodDenied
+                };
                 assert_eq!(
                     whitelist.allows("alice", other.help().name),
-                    other == method,
+                    expected,
                     "{name}"
                 );
             }
@@ -672,18 +733,41 @@ mod tests {
             ),
             crate::http::Response::Ok { .. }
         ));
-        for forbidden in [
-            r#"{"jsonrpc":"2.0","id":3,"method":"stop","params":[]}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"setban","params":["10.0.0.1","add"]}"#,
-            r#"{"jsonrpc":"2.0","id":5,"method":"waitfornewblock","params":[1]}"#,
-            r#"{"jsonrpc":"2.0","id":6,"method":"gettxoutsetinfo","params":[]}"#,
-            r#"{"jsonrpc":"2.0","id":7,"method":"unknownmethod","params":[]}"#,
-            r#"[{"jsonrpc":"2.0","id":8,"method":"getblockcount","params":[]},{"jsonrpc":"2.0","id":9,"method":"stop","params":[]}]"#,
-            r#"[{"jsonrpc":"2.0","id":10,"method":"stop","params":[]},{"jsonrpc":"2.0","id":11,"method":"getblockcount","params":[]}]"#,
+        for (forbidden, expected_method) in [
+            (
+                r#"{"jsonrpc":"2.0","id":3,"method":"stop","params":[]}"#,
+                "stop",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":4,"method":"setban","params":["10.0.0.1","add"]}"#,
+                "setban",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":5,"method":"waitfornewblock","params":[1]}"#,
+                "waitfornewblock",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":6,"method":"gettxoutsetinfo","params":[]}"#,
+                "gettxoutsetinfo",
+            ),
+            (
+                r#"{"jsonrpc":"2.0","id":7,"method":"unknownmethod","params":[]}"#,
+                "unknownmethod",
+            ),
+            (
+                r#"[{"jsonrpc":"2.0","id":8,"method":"getblockcount","params":[]},{"jsonrpc":"2.0","id":9,"method":"stop","params":[]}]"#,
+                "stop",
+            ),
+            (
+                r#"[{"jsonrpc":"2.0","id":10,"method":"stop","params":[]},{"jsonrpc":"2.0","id":11,"method":"getblockcount","params":[]}]"#,
+                "stop",
+            ),
         ] {
             assert_eq!(
                 call(&alice, forbidden),
-                crate::http::Response::Forbidden,
+                crate::http::Response::forbidden(format!(
+                    "forbidden: method {expected_method} not allowed\n"
+                )),
                 "{forbidden}"
             );
         }
@@ -700,7 +784,7 @@ mod tests {
                 &bob,
                 r#"{"jsonrpc":"2.0","id":14,"method":"getblockcount","params":[]}"#
             ),
-            crate::http::Response::Forbidden
+            crate::http::Response::forbidden("forbidden: user has no rpc-whitelist rule\n")
         );
     }
 
@@ -727,9 +811,20 @@ mod tests {
         runtime.block_on(async {
             let listener = crate::rpc::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
             let address = listener.local_addr().unwrap();
-            let serve = server.serve(listener, |failure| -> Result<(), crate::rpc::Failure> {
-                Err(failure)
-            });
+            let denials = std::cell::RefCell::new(Vec::new());
+            let serve = server.serve(
+                listener,
+                |failure| -> Result<(), crate::rpc::Failure> { Err(failure) },
+                |denial| -> Result<(), crate::rpc::Failure> {
+                    match denial {
+                        crate::rpc::Denial::AllowIp { peer } => {
+                            denials.borrow_mut().push((denial.reason(), peer));
+                        }
+                        other => panic!("unexpected denial: {other:?}"),
+                    }
+                    Ok(())
+                },
+            );
             let check = async {
                 let rpc_body = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
                 let rpc_req = format!(
@@ -748,6 +843,10 @@ mod tests {
                         reply.starts_with("HTTP/1.1 403 Forbidden\r\n"),
                         "expected 403 for {raw:?}, got {reply:?}"
                     );
+                    assert!(
+                        reply.ends_with("\r\n\r\nforbidden: client IP not allowed\n"),
+                        "expected allowip reason for {raw:?}, got {reply:?}"
+                    );
                 }
             };
             let mut serve = std::pin::pin!(serve);
@@ -757,6 +856,12 @@ mod tests {
                 check.as_mut().poll(context)
             })
             .await;
+            let denials = denials.borrow();
+            assert_eq!(denials.len(), 2);
+            for (reason, peer) in denials.iter() {
+                assert_eq!(*reason, crate::rpc::DenialReason::AllowIp);
+                assert!(peer.ip().is_loopback());
+            }
         });
     }
 }

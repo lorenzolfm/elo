@@ -261,6 +261,11 @@ const RPC_FAILURES: Definition = Definition::counter(
     "The connections to the RPC server that failed: an accept error, a read or write error, no answer in time, or too many connections.",
 );
 
+const RPC_DENIALS: Definition = Definition::counter(
+    "elo_rpc_denials_total",
+    "The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, or whitelist_default.",
+);
+
 const ZMQ_SUBSCRIBERS: Definition = Definition::gauge(
     "elo_zmq_subscribers",
     "The active ZMQ subscribers, by topic.",
@@ -310,6 +315,7 @@ pub struct Metrics {
     rpc_io_failures: std::cell::Cell<u64>,
     rpc_timeout_failures: std::cell::Cell<u64>,
     rpc_busy_failures: std::cell::Cell<u64>,
+    rpc_denials: [std::cell::Cell<u64>; crate::rpc::DenialReason::ALL.len()],
     zmq_subscribers: [std::cell::Cell<usize>; crate::zmq::Topic::ALL.len()],
     zmq_messages_sent: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
     zmq_messages_dropped: [std::cell::Cell<u64>; crate::zmq::Topic::ALL.len()],
@@ -474,6 +480,7 @@ impl Metrics {
             rpc_io_failures: std::cell::Cell::new(0),
             rpc_timeout_failures: std::cell::Cell::new(0),
             rpc_busy_failures: std::cell::Cell::new(0),
+            rpc_denials: [const { std::cell::Cell::new(0) }; crate::rpc::DenialReason::ALL.len()],
             zmq_subscribers: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_sent: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
             zmq_messages_dropped: [const { std::cell::Cell::new(0) }; crate::zmq::Topic::ALL.len()],
@@ -590,6 +597,15 @@ impl Metrics {
             crate::rpc::Failure::Busy => &self.rpc_busy_failures,
         };
         failures.set(failures.get().saturating_add(1));
+    }
+
+    pub fn rpc_denied(&self, reason: crate::rpc::DenialReason) {
+        let index = reason.index();
+        assert!(index < self.rpc_denials.len());
+        let denials = &self.rpc_denials[index];
+        let before = denials.get();
+        denials.set(before.saturating_add(1));
+        assert!(denials.get() >= before);
     }
 
     pub(crate) fn record_reconnect(&self) {
@@ -894,6 +910,14 @@ impl Metrics {
             ("busy", &self.rpc_busy_failures),
         ] {
             family.sample_labelled("kind", kind, failures.get());
+        }
+        let mut family = text.family(RPC_DENIALS);
+        for reason in crate::rpc::DenialReason::ALL {
+            family.sample_labelled(
+                "reason",
+                reason.name(),
+                self.rpc_denials[reason.index()].get(),
+            );
         }
         let mut family = text.family(ZMQ_SUBSCRIBERS);
         for topic in crate::zmq::Topic::ALL {
@@ -1361,6 +1385,11 @@ elo_peer_addresses_total{outcome=\"rate_limited\"} 0
 # TYPE elo_rpc_failures_total counter
 ";
 
+    const EXPECTED_RPC_DENIALS_HEAD: &str = "\
+# HELP elo_rpc_denials_total The RPC and REST requests denied by access control, by reason: allowip, allowip_dropped, whitelist, or whitelist_default.
+# TYPE elo_rpc_denials_total counter
+";
+
     const EXPECTED_ZMQ_ZERO: &str = "\
 # HELP elo_zmq_subscribers The active ZMQ subscribers, by topic.
 # TYPE elo_zmq_subscribers gauge
@@ -1588,6 +1617,20 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
         )
     }
 
+    fn rpc_denials(
+        allowip: u8,
+        allowip_dropped: u8,
+        whitelist: u8,
+        whitelist_default: u8,
+    ) -> String {
+        format!(
+            "elo_rpc_denials_total{{reason=\"allowip\"}} {allowip}\n\
+             elo_rpc_denials_total{{reason=\"allowip_dropped\"}} {allowip_dropped}\n\
+             elo_rpc_denials_total{{reason=\"whitelist\"}} {whitelist}\n\
+             elo_rpc_denials_total{{reason=\"whitelist_default\"}} {whitelist_default}\n"
+        )
+    }
+
     fn traffic(family: usize, counts: [u64; 19]) -> String {
         let name = [
             "elo_peer_received_messages_total",
@@ -1651,13 +1694,14 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
     #[test]
     fn text_has_the_tip_of_the_chain_the_dial_and_no_reconnect_at_start() {
         let expected = format!(
-            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_FAILURES_HEAD}{}",
+            "{EXPECTED_START}{}{EXPECTED_END}elo_reconnects_total 0\n{EXPECTED_PEER_POOL}{}{}{}{}{EXPECTED_ADDRESSES}{EXPECTED_RPC_FAILURES_HEAD}{}{EXPECTED_RPC_DENIALS_HEAD}{}{EXPECTED_ZMQ_ZERO}{EXPECTED_FAILURES_HEAD}{}",
             states(1, 0, 0, 0),
             traffic(0, [0; 19]),
             traffic(1, [0; 19]),
             traffic(2, [0; 19]),
             traffic(3, [0; 19]),
             rpc_failures(0, 0, 0, 0),
+            rpc_denials(0, 0, 0, 0),
             failures(0, 0, 0, 0)
         );
         assert_eq!(metrics().text(), expected);
@@ -2530,6 +2574,23 @@ elo_zmq_messages_dropped_total{topic=\"hashtx\"} 0
         }
         let text = metrics.text();
         assert!(text.contains(&rpc_failures(1, 2, 3, 4)), "{text}");
+    }
+
+    #[test]
+    fn rpc_denied_increments_each_denial_reason() {
+        let metrics = metrics();
+        metrics.rpc_denied(crate::rpc::DenialReason::AllowIp);
+        metrics.rpc_denied(crate::rpc::DenialReason::AllowIpDropped);
+        metrics.rpc_denied(crate::rpc::DenialReason::AllowIpDropped);
+        metrics.rpc_denied(crate::rpc::DenialReason::Whitelist);
+        metrics.rpc_denied(crate::rpc::DenialReason::Whitelist);
+        metrics.rpc_denied(crate::rpc::DenialReason::Whitelist);
+        for _ in 0..4 {
+            metrics.rpc_denied(crate::rpc::DenialReason::WhitelistDefault);
+        }
+        let text = metrics.text();
+        assert!(text.contains(&rpc_denials(1, 2, 3, 4)), "{text}");
+        assert!(text.contains(&rpc_failures(0, 0, 0, 0)), "{text}");
     }
 
     #[test]

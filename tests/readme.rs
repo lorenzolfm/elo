@@ -1119,7 +1119,11 @@ fn scrape_live_rpc_methods() -> Vec<RpcRow> {
         let bound = listener.local_addr().expect("local_addr");
 
         let client = rpc_rows(bound, &auth);
-        let serve = server.serve(listener, |_| Ok::<(), std::convert::Infallible>(()));
+        let serve = server.serve(
+            listener,
+            |_| Ok::<(), std::convert::Infallible>(()),
+            |_| Ok(()),
+        );
         let mut serve = std::pin::pin!(serve);
         let mut client = std::pin::pin!(client);
         let scrape = std::future::poll_fn(|context| {
