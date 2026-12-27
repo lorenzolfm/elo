@@ -15,7 +15,13 @@ const BECH32_LENGTH_MAX: usize =
 
 const BECH32_SPEC_LENGTH_MAX: usize = 90;
 
-const BECH32_ERROR_ENTRIES_MAX: usize = BECH32_LENGTH_MAX * 31;
+const BECH32_ERROR_MASKS_PER_SYMBOL: usize = BECH32_CHARSET.len() - 1;
+
+const BECH32_ERROR_MASK_MAX: u8 = 31;
+
+const BECH32_ERROR_ENTRIES_MAX: usize = BECH32_LENGTH_MAX * BECH32_ERROR_MASKS_PER_SYMBOL;
+
+const BECH32_POLYMOD_LIMIT: u32 = 1 << 30;
 
 const BECH32_CONSTANT: u32 = 1;
 
@@ -51,8 +57,12 @@ const PROGRAM_LENGTH_MAX: usize = 40;
 
 const _: () = assert!(BASE58_PAYLOAD_LENGTH + BASE58_CHECKSUM_LENGTH == 25);
 const _: () = assert!(BECH32_LENGTH_MAX == 76);
+const _: () = assert!(BECH32_LENGTH_MAX <= u8::MAX as usize);
 const _: () = assert!(BECH32_LENGTH_MAX < BECH32_SPEC_LENGTH_MAX);
 const _: () = assert!(BASE58_LENGTH_MAX < BECH32_LENGTH_MAX);
+const _: () = assert!(BECH32_ERROR_MASK_MAX as usize == BECH32_ERROR_MASKS_PER_SYMBOL);
+const _: () = assert!(BECH32_CONSTANT < BECH32_POLYMOD_LIMIT);
+const _: () = assert!(BECH32M_CONSTANT < BECH32_POLYMOD_LIMIT);
 const _: () = assert!(PAY_TO_ANCHOR_PROGRAM.len() == PROGRAM_LENGTH_MIN);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,6 +296,7 @@ fn has_bech32_prefix(address: &str, hrp: &str) -> bool {
 }
 
 fn has_unknown_bech32_prefix(address: &str) -> bool {
+    assert!(!address.is_empty());
     let bytes = address.as_bytes();
     if bytes.len() > BECH32_SPEC_LENGTH_MAX {
         return false;
@@ -306,10 +317,17 @@ fn has_unknown_bech32_prefix(address: &str) -> bool {
         return false;
     }
     let data = &bytes[separator + 1..];
+    assert_eq!(hrp.len() + 1 + data.len(), bytes.len());
     if data.len() < BECH32_CHECKSUM_LENGTH {
         return false;
     }
-    let mut values = [0_u8; BECH32_SPEC_LENGTH_MAX];
+    if bytes.len() > BASE58_LENGTH_MAX {
+        return data
+            .iter()
+            .all(|byte| BECH32_CHARSET.contains(&byte.to_ascii_lowercase()));
+    }
+    let mut values = [0_u8; BASE58_LENGTH_MAX];
+    assert!(data.len() <= values.len());
     for (slot, &byte) in values.iter_mut().zip(data.iter()) {
         let lower = byte.to_ascii_lowercase();
         let Some(position) = BECH32_CHARSET.iter().position(|&symbol| symbol == lower) else {
@@ -317,10 +335,8 @@ fn has_unknown_bech32_prefix(address: &str) -> bool {
         };
         *slot = u8::try_from(position).expect("bech32 charset fits in u8");
     }
-    if bytes.len() > BASE58_LENGTH_MAX {
-        return true;
-    }
-    let mut lower_hrp = [0_u8; BECH32_SPEC_LENGTH_MAX];
+    let mut lower_hrp = [0_u8; BASE58_LENGTH_MAX];
+    assert!(hrp.len() <= lower_hrp.len());
     for (slot, &byte) in lower_hrp.iter_mut().zip(hrp.iter()) {
         *slot = byte.to_ascii_lowercase();
     }
@@ -381,10 +397,23 @@ fn decode_segwit(address: &str, hrp: &str) -> Result<DecodedAddress, AddressErro
             locations: Vec::new(),
         });
     };
+    let residue = bech32_polymod(hrp.as_bytes(), &values);
     if version > WITNESS_VERSION_MAX {
+        if residue == BECH32_CONSTANT || residue == BECH32M_CONSTANT {
+            return Err(AddressError {
+                reason: "Invalid witness version",
+                locations: Vec::new(),
+            });
+        }
+        let locations = locate_bech32_errors(Bech32ErrorSearch {
+            data_offset: hrp.len() + 1,
+            values_len: values.len(),
+            version,
+            syndrome: residue ^ BECH32M_CONSTANT,
+        });
         return Err(AddressError {
-            reason: "Invalid witness version",
-            locations: Vec::new(),
+            reason: "Invalid Bech32m checksum",
+            locations,
         });
     }
     let (expected_constant, alternate_constant) = if version == 0 {
@@ -392,7 +421,6 @@ fn decode_segwit(address: &str, hrp: &str) -> Result<DecodedAddress, AddressErro
     } else {
         (BECH32M_CONSTANT, BECH32_CONSTANT)
     };
-    let residue = bech32_polymod(hrp.as_bytes(), &values);
     if residue != expected_constant {
         if residue == alternate_constant {
             let reason = if version == 0 {
@@ -410,12 +438,12 @@ fn decode_segwit(address: &str, hrp: &str) -> Result<DecodedAddress, AddressErro
         } else {
             "Invalid Bech32m checksum"
         };
-        let locations = locate_bech32_errors(
-            hrp.len() + 1,
-            values.len(),
+        let locations = locate_bech32_errors(Bech32ErrorSearch {
+            data_offset: hrp.len() + 1,
+            values_len: values.len(),
             version,
-            residue ^ expected_constant,
-        );
+            syndrome: residue ^ expected_constant,
+        });
         return Err(AddressError { reason, locations });
     }
     let Some(program) = bytes_from_base32(program_values) else {
@@ -470,10 +498,11 @@ fn bech32_polymod(hrp: &[u8], data: &[u8]) -> u32 {
 }
 
 fn bech32_polymod_step(checksum: u32, value: u8) -> u32 {
-    assert!(value < 32);
+    assert!(checksum < BECH32_POLYMOD_LIMIT);
+    assert!(usize::from(value) < BECH32_CHARSET.len());
     let top = checksum >> 25;
     let shifted = ((checksum & 0x01ff_ffff) << 5) ^ u32::from(value);
-    [
+    let next = [
         0x3b6a_57b2,
         0x2650_8e6d,
         0x1ea1_19fa,
@@ -483,28 +512,54 @@ fn bech32_polymod_step(checksum: u32, value: u8) -> u32 {
     .into_iter()
     .enumerate()
     .filter(|(bit, _)| (top >> bit) & 1 == 1)
-    .fold(shifted, |next, (_, generator)| next ^ generator)
+    .fold(shifted, |next, (_, generator)| next ^ generator);
+    assert!(next < BECH32_POLYMOD_LIMIT);
+    next
 }
 
-fn locate_bech32_errors(
+struct Bech32ErrorSearch {
     data_offset: usize,
     values_len: usize,
     version: u8,
     syndrome: u32,
-) -> Vec<usize> {
-    assert!(values_len > BECH32_CHECKSUM_LENGTH);
-    assert!(data_offset + values_len <= BECH32_LENGTH_MAX);
-    assert!(version <= WITNESS_VERSION_MAX);
-    assert!(syndrome != 0);
+}
 
-    let mut entries = Vec::with_capacity(values_len * 31);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ErrorMatch<T> {
+    None,
+    Unique(T),
+    Ambiguous,
+}
+
+impl<T: Copy + Eq> ErrorMatch<T> {
+    fn record(&mut self, candidate: T) {
+        *self = match *self {
+            Self::None => Self::Unique(candidate),
+            Self::Unique(existing) if existing == candidate => Self::Unique(existing),
+            Self::Unique(_) | Self::Ambiguous => Self::Ambiguous,
+        };
+    }
+}
+
+fn locate_bech32_errors(search: Bech32ErrorSearch) -> Vec<usize> {
+    assert!(search.data_offset > HRP_MAINNET.len());
+    assert!(search.values_len > BECH32_CHECKSUM_LENGTH);
+    assert!(search.data_offset + search.values_len <= BECH32_LENGTH_MAX);
+    assert!(usize::from(search.version) < BECH32_CHARSET.len());
+    assert!(search.syndrome != 0);
+    assert!(search.syndrome < BECH32_POLYMOD_LIMIT);
+    assert_ne!(search.syndrome, BECH32_CONSTANT ^ BECH32M_CONSTANT);
+
+    let requires_version_fix = search.version > WITNESS_VERSION_MAX;
+    let mut entries: Vec<(u32, u8)> =
+        Vec::with_capacity(search.values_len * BECH32_ERROR_MASKS_PER_SYMBOL);
     let mut basis = [1_u32, 2, 4, 8, 16];
-    let mut single_match: Option<usize> = None;
-    let mut single_ambiguous = false;
+    let mut single_match = ErrorMatch::None;
 
-    for distance in 0..values_len {
-        let position = values_len - 1 - distance;
-        for error_mask in 1_u8..32 {
+    for distance in 0..search.values_len {
+        let position = u8::try_from(search.values_len - 1 - distance)
+            .expect("bech32 data position fits in u8");
+        for error_mask in 1_u8..=BECH32_ERROR_MASK_MAX {
             let mut contribution = 0_u32;
             for (bit, &basis_value) in basis.iter().enumerate() {
                 if (error_mask >> bit) & 1 == 1 {
@@ -512,20 +567,16 @@ fn locate_bech32_errors(
                 }
             }
             if position == 0 {
-                let corrected_version = version ^ error_mask;
+                let corrected_version = search.version ^ error_mask;
                 if corrected_version > WITNESS_VERSION_MAX {
                     continue;
                 }
-                if (corrected_version == 0) != (version == 0) {
+                if (corrected_version == 0) != (search.version == 0) {
                     contribution ^= BECH32_CONSTANT ^ BECH32M_CONSTANT;
                 }
             }
-            if contribution == syndrome {
-                match single_match {
-                    None => single_match = Some(position),
-                    Some(existing) if existing == position => {}
-                    Some(_) => single_ambiguous = true,
-                }
+            if contribution == search.syndrome && (!requires_version_fix || position == 0) {
+                single_match.record(position);
             }
             entries.push((contribution, position));
         }
@@ -535,17 +586,20 @@ fn locate_bech32_errors(
     }
 
     assert!(entries.len() <= BECH32_ERROR_ENTRIES_MAX);
-    if single_ambiguous {
-        return Vec::new();
-    }
-    if let Some(position) = single_match {
-        return vec![data_offset + position];
+    match single_match {
+        ErrorMatch::Ambiguous => return Vec::new(),
+        ErrorMatch::Unique(position) => {
+            let index = search.data_offset + usize::from(position);
+            assert!(index < search.data_offset + search.values_len);
+            return vec![index];
+        }
+        ErrorMatch::None => {}
     }
 
     entries.sort_unstable();
-    let mut double_match: Option<(usize, usize)> = None;
+    let mut double_match = ErrorMatch::None;
     for &(contribution, first_position) in &entries {
-        let needed = contribution ^ syndrome;
+        let needed = contribution ^ search.syndrome;
         if needed <= contribution {
             continue;
         }
@@ -557,25 +611,30 @@ fn locate_bech32_errors(
             if first_position == second_position {
                 continue;
             }
+            if requires_version_fix && first_position != 0 && second_position != 0 {
+                continue;
+            }
             let pair = if first_position < second_position {
                 (first_position, second_position)
             } else {
                 (second_position, first_position)
             };
-            match double_match {
-                None => double_match = Some(pair),
-                Some(existing) if existing == pair => {}
-                Some(_) => return Vec::new(),
+            double_match.record(pair);
+            if double_match == ErrorMatch::Ambiguous {
+                return Vec::new();
             }
         }
     }
 
     match double_match {
-        Some((first, second)) => {
+        ErrorMatch::Unique((first, second)) => {
             assert!(first < second);
-            vec![data_offset + first, data_offset + second]
+            let first_index = search.data_offset + usize::from(first);
+            let second_index = search.data_offset + usize::from(second);
+            assert!(second_index < search.data_offset + search.values_len);
+            vec![first_index, second_index]
         }
-        None => Vec::new(),
+        ErrorMatch::None | ErrorMatch::Ambiguous => Vec::new(),
     }
 }
 
@@ -763,7 +822,10 @@ pub(crate) mod fuzz {
                     assert_eq!(super::regtest_script_pubkey(text), Some(script));
                 }
                 Err(error) => {
+                    let char_count = text.chars().count();
                     assert!(error.locations.len() <= super::BECH32_LENGTH_MAX);
+                    assert!(error.locations.windows(2).all(|pair| pair[0] < pair[1]));
+                    assert!(error.locations.iter().all(|&index| index < char_count));
                     assert_eq!(super::regtest_script_pubkey(text), None);
                 }
             }
@@ -1158,6 +1220,8 @@ mod tests {
         let v0 = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
         for (index, replacement, expected_reason) in [
             (5, 'p', "Invalid Bech32m checksum"),
+            (5, '3', "Invalid Bech32m checksum"),
+            (5, 'l', "Invalid Bech32m checksum"),
             (6, 'q', "Invalid Bech32 checksum"),
             (20, 'q', "Invalid Bech32 checksum"),
             (43, 'q', "Invalid Bech32 checksum"),
@@ -1188,9 +1252,23 @@ mod tests {
         );
         assert_eq!(v0_version_and_checksum_error.locations, vec![5, 43]);
 
+        let v0_out_of_range_version_and_checksum =
+            replace_bech32_char(&replace_bech32_char(v0, 5, '3'), 43, 'q');
+        let v0_out_of_range_version_and_checksum_error =
+            super::decode(&v0_out_of_range_version_and_checksum, Network::Regtest).unwrap_err();
+        assert_eq!(
+            v0_out_of_range_version_and_checksum_error.reason,
+            "Invalid Bech32m checksum"
+        );
+        assert_eq!(
+            v0_out_of_range_version_and_checksum_error.locations,
+            vec![5, 43]
+        );
+
         let v1 = "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6";
         for (index, replacement, expected_reason) in [
             (5, 'q', "Invalid Bech32 checksum"),
+            (5, 'l', "Invalid Bech32m checksum"),
             (10, 'q', "Invalid Bech32m checksum"),
             (63, 'q', "Invalid Bech32m checksum"),
         ] {
@@ -1199,6 +1277,38 @@ mod tests {
             assert_eq!(error.reason, expected_reason, "{mutated}");
             assert_eq!(error.locations, vec![index], "{mutated}");
         }
+
+        let valid_v17 = super::segwit_address(super::HRP_REGTEST, 17, &[0xa5; 32]);
+        let valid_v17_error = super::decode(&valid_v17, Network::Regtest).unwrap_err();
+        assert_eq!(valid_v17_error.reason, "Invalid witness version");
+        assert!(valid_v17_error.locations.is_empty());
+
+        let valid_v17_bech32 = flip_bech32_checksum_form(&valid_v17, super::HRP_REGTEST);
+        let valid_v17_bech32_error =
+            super::decode(&valid_v17_bech32, Network::Regtest).unwrap_err();
+        assert_eq!(valid_v17_bech32_error.reason, "Invalid witness version");
+        assert!(valid_v17_bech32_error.locations.is_empty());
+
+        let v17_body_typo = replace_bech32_char(&valid_v17, 10, 'q');
+        let v17_body_typo_error = super::decode(&v17_body_typo, Network::Regtest).unwrap_err();
+        assert_eq!(v17_body_typo_error.reason, "Invalid Bech32m checksum");
+        assert!(v17_body_typo_error.locations.is_empty());
+
+        let v17_double_body_typo =
+            replace_bech32_char(&replace_bech32_char(&valid_v17, 10, 'q'), 20, 'q');
+        let v17_double_body_typo_error =
+            super::decode(&v17_double_body_typo, Network::Regtest).unwrap_err();
+        assert_eq!(
+            v17_double_body_typo_error.reason,
+            "Invalid Bech32m checksum"
+        );
+        assert!(v17_double_body_typo_error.locations.is_empty());
+
+        let v0_ambiguous_double = replace_bech32_char(&replace_bech32_char(v0, 38, '0'), 40, 'd');
+        let v0_ambiguous_double_error =
+            super::decode(&v0_ambiguous_double, Network::Regtest).unwrap_err();
+        assert_eq!(v0_ambiguous_double_error.reason, "Invalid Bech32 checksum");
+        assert!(v0_ambiguous_double_error.locations.is_empty());
 
         let v1_double = replace_bech32_char(&replace_bech32_char(v1, 7, 'q'), 58, 'p');
         let v1_double_error = super::decode(&v1_double, Network::Regtest).unwrap_err();
@@ -1295,6 +1405,17 @@ mod tests {
             mixed_case_unknown.reason,
             "Invalid length for Base58-encoded address"
         );
+
+        let invalid_char_unknown = super::decode(
+            "bv1bw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4",
+            Network::Mainnet,
+        )
+        .unwrap_err();
+        assert_eq!(
+            invalid_char_unknown.reason,
+            "Invalid length for Base58-encoded address"
+        );
+        assert!(invalid_char_unknown.locations.is_empty());
 
         let oversized_with_separator = format!("{}1qqqqqq", "a".repeat(90));
         let oversized_error =
