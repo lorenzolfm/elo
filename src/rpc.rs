@@ -2587,8 +2587,8 @@ impl Server {
             RpcMethod::GetRawTransaction => {
                 return self.get_raw_transaction(params, target).await;
             }
-            RpcMethod::DecodeRawTransaction => self.decode_raw_transaction(params)?,
-            RpcMethod::DecodeScript => self.decode_script(params)?,
+            RpcMethod::DecodeRawTransaction => self.decode_raw_transaction(params).await?,
+            RpcMethod::DecodeScript => self.decode_script(params).await?,
             RpcMethod::ValidateAddress => self.validate_address(params)?,
             RpcMethod::Uptime => {
                 require_no_params(params)?;
@@ -3537,86 +3537,124 @@ impl Server {
         crate::json::Value::Array(items)
     }
 
-    fn decode_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn decode_raw_transaction(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hex_value, is_witness_value] = take_params(params, &DECODE_RAW_TRANSACTION_ARGS)?;
-        let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
-        let is_witness = optional_bool_param(is_witness_value.as_ref())?;
-        let raw = hex_bytes(hex)
-            .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
-        let hashed = decode_transaction_with_mode(&raw, is_witness)
-            .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
-        Ok(decoded_transaction_json(
-            &hashed,
-            &raw,
-            self.chain.network(),
-        ))
+        let network = self.chain.network();
+        run_blocking(move || {
+            let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
+            let is_witness = optional_bool_param(is_witness_value.as_ref())?;
+            let raw = hex_bytes(hex)
+                .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+            let hashed = decode_transaction_with_mode(&raw, is_witness)
+                .ok_or_else(|| RpcError::new(RPC_DESERIALIZATION_ERROR, "TX decode failed"))?;
+            Ok(decoded_transaction_json(&hashed, &raw, network))
+        })
+        .await?
     }
 
-    fn decode_script(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+    async fn decode_script(&self, params: Params) -> Result<crate::json::Value, RpcError> {
         let [hex_value] = take_params(params, &DECODE_SCRIPT_ARGS)?;
-        let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
-        let script = hex_bytes(hex).ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!("argument must be hexadecimal string (not '{hex}')"),
-            )
-        })?;
         let network = self.chain.network();
-        let script_type = script_pubkey_type(&script);
-        let mut fields = crate::script_text::script_pubkey_fields(&script, network, false);
-        if script_type != "scripthash" {
-            fields.push((
-                String::from("p2sh"),
-                crate::json::Value::String(p2sh_address_for_script(&script, network)),
-            ));
-            if let Some(segwit_script) = segwit_wrapping_script(&script, script_type) {
-                let mut segwit_fields =
-                    crate::script_text::script_pubkey_fields(&segwit_script, network, true);
-                segwit_fields.push((
-                    String::from("p2sh-segwit"),
-                    crate::json::Value::String(p2sh_address_for_script(&segwit_script, network)),
-                ));
+        run_blocking(move || {
+            let hex = require_str_param(hex_value.as_ref(), "hexstring")?;
+            let script = hex_bytes(hex).ok_or_else(|| {
+                RpcError::new(
+                    RPC_INVALID_PARAMETER,
+                    format!("argument must be hexadecimal string (not '{hex}')"),
+                )
+            })?;
+            let script_type = classify_script_pubkey(&script);
+            let mut fields = crate::script_text::script_pubkey_fields(
+                &script,
+                network,
+                crate::script_text::ScriptHex::Omit,
+            );
+            if can_wrap_p2sh(&script, script_type) {
                 fields.push((
-                    String::from("segwit"),
-                    crate::json::Value::Object(segwit_fields),
+                    String::from("p2sh"),
+                    crate::json::Value::String(p2sh_address_for_script(&script, network)),
                 ));
+                if let Some(segwit_script) = segwit_wrapping_script(&script, script_type) {
+                    let multisig_redeem =
+                        (script_type == ScriptPubKeyType::Multisig).then_some(script.as_slice());
+                    let mut segwit_fields = crate::script_text::segwit_script_pubkey_fields(
+                        &segwit_script,
+                        multisig_redeem,
+                        network,
+                    );
+                    segwit_fields.push((
+                        String::from("p2sh-segwit"),
+                        crate::json::Value::String(p2sh_address_for_script(
+                            &segwit_script,
+                            network,
+                        )),
+                    ));
+                    fields.push((
+                        String::from("segwit"),
+                        crate::json::Value::Object(segwit_fields),
+                    ));
+                }
             }
-        }
-        Ok(crate::json::Value::Object(fields))
+            Ok(crate::json::Value::Object(fields))
+        })
+        .await?
     }
 
     fn validate_address(&self, params: Params) -> Result<crate::json::Value, RpcError> {
+        use crate::address::AddressPayload;
+
         let [address_value] = take_params(params, &VALIDATE_ADDRESS_ARGS)?;
         let address = require_str_param(address_value.as_ref(), "address")?;
         match crate::address::decode(address, self.chain.network()) {
             Ok(decoded) => {
+                let script_pubkey = decoded.script_pubkey();
                 let mut fields = vec![
                     (String::from("isvalid"), crate::json::Value::Bool(true)),
                     (
                         String::from("address"),
-                        crate::json::Value::String(decoded.address),
+                        crate::json::Value::String(String::from(decoded.address())),
                     ),
                     (
                         String::from("scriptPubKey"),
-                        crate::json::Value::String(hex_lower(&decoded.script_pubkey)),
-                    ),
-                    (
-                        String::from("isscript"),
-                        crate::json::Value::Bool(decoded.is_script),
-                    ),
-                    (
-                        String::from("iswitness"),
-                        crate::json::Value::Bool(decoded.witness.is_some()),
+                        crate::json::Value::String(hex_lower(&script_pubkey)),
                     ),
                 ];
-                if let Some(witness) = decoded.witness {
+                let (is_script, is_witness, witness) = match decoded.payload() {
+                    AddressPayload::PubKeyHash(_) => (Some(false), false, None),
+                    AddressPayload::ScriptHash(_) => (Some(true), false, None),
+                    AddressPayload::WitnessV0KeyHash(program) => {
+                        (Some(false), true, Some((0_u8, program.as_slice())))
+                    }
+                    AddressPayload::WitnessV0ScriptHash(program) => {
+                        (Some(true), true, Some((0_u8, program.as_slice())))
+                    }
+                    AddressPayload::WitnessV1Taproot(program) => {
+                        (Some(true), true, Some((1_u8, program.as_slice())))
+                    }
+                    AddressPayload::PayToAnchor => (Some(true), true, None),
+                    AddressPayload::WitnessUnknown(unknown) => {
+                        (None, true, Some((unknown.version(), unknown.program())))
+                    }
+                };
+                if let Some(is_script) = is_script {
+                    fields.push((
+                        String::from("isscript"),
+                        crate::json::Value::Bool(is_script),
+                    ));
+                }
+                fields.push((
+                    String::from("iswitness"),
+                    crate::json::Value::Bool(is_witness),
+                ));
+                if let Some((version, program)) = witness {
+                    assert!(is_witness);
                     fields.push((
                         String::from("witness_version"),
-                        crate::json::Value::unsigned(u64::from(witness.version)),
+                        crate::json::Value::unsigned(u64::from(version)),
                     ));
                     fields.push((
                         String::from("witness_program"),
-                        crate::json::Value::String(hex_lower(&witness.program)),
+                        crate::json::Value::String(hex_lower(program)),
                     ));
                 }
                 Ok(crate::json::Value::Object(fields))
@@ -3934,36 +3972,75 @@ fn index_error(error: crate::chain::ReadIndexError) -> RpcError {
     }
 }
 
-pub(crate) fn script_pubkey_type(script: &[u8]) -> &'static str {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptPubKeyType {
+    NonStandard,
+    PubKey,
+    PubKeyHash,
+    ScriptHash,
+    Multisig,
+    NullData,
+    WitnessV0KeyHash,
+    WitnessV0ScriptHash,
+    WitnessV1Taproot,
+    WitnessUnknown,
+    Anchor,
+}
+
+impl ScriptPubKeyType {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NonStandard => "nonstandard",
+            Self::PubKey => "pubkey",
+            Self::PubKeyHash => "pubkeyhash",
+            Self::ScriptHash => "scripthash",
+            Self::Multisig => "multisig",
+            Self::NullData => "nulldata",
+            Self::WitnessV0KeyHash => "witness_v0_keyhash",
+            Self::WitnessV0ScriptHash => "witness_v0_scripthash",
+            Self::WitnessV1Taproot => "witness_v1_taproot",
+            Self::WitnessUnknown => "witness_unknown",
+            Self::Anchor => "anchor",
+        }
+    }
+}
+
+pub(crate) fn classify_script_pubkey(script: &[u8]) -> ScriptPubKeyType {
     use crate::script::{OP_1, OP_16, OP_CHECKMULTISIG, OP_CHECKSIG, OP_RETURN, WitnessProgram};
     match script {
         [OP_RETURN, data @ ..] => {
             let mut remaining = data;
             while !remaining.is_empty() {
                 let Some((opcode, _)) = crate::script::next_op(&mut remaining) else {
-                    return "nonstandard";
+                    return ScriptPubKeyType::NonStandard;
                 };
                 if opcode > OP_16 {
-                    return "nonstandard";
+                    return ScriptPubKeyType::NonStandard;
                 }
             }
-            "nulldata"
+            ScriptPubKeyType::NullData
         }
-        [0x76, 0xa9, 20, hash @ .., 0x88, OP_CHECKSIG] if hash.len() == 20 => "pubkeyhash",
-        [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => "scripthash",
+        [0x76, 0xa9, 20, hash @ .., 0x88, OP_CHECKSIG] if hash.len() == 20 => {
+            ScriptPubKeyType::PubKeyHash
+        }
+        [0xa9, 20, hash @ .., 0x87] if hash.len() == 20 => ScriptPubKeyType::ScriptHash,
         [size, key @ .., OP_CHECKSIG] if usize::from(*size) == key.len() && is_pubkey(key) => {
-            "pubkey"
+            ScriptPubKeyType::PubKey
         }
-        [body @ .., OP_CHECKMULTISIG] if multisig(body).is_some() => "multisig",
-        [OP_1, 2, 0x4e, 0x73] => "anchor",
+        [body @ .., OP_CHECKMULTISIG] if multisig(body).is_some() => ScriptPubKeyType::Multisig,
+        [OP_1, 2, 0x4e, 0x73] => ScriptPubKeyType::Anchor,
         _ => match crate::script::witness_program(script) {
-            Some(WitnessProgram::KeyHash(_)) => "witness_v0_keyhash",
-            Some(WitnessProgram::ScriptHash(_)) => "witness_v0_scripthash",
-            Some(WitnessProgram::Taproot(_)) => "witness_v1_taproot",
-            Some(WitnessProgram::Upgradable) => "witness_unknown",
-            Some(WitnessProgram::WrongLength) | None => "nonstandard",
+            Some(WitnessProgram::KeyHash(_)) => ScriptPubKeyType::WitnessV0KeyHash,
+            Some(WitnessProgram::ScriptHash(_)) => ScriptPubKeyType::WitnessV0ScriptHash,
+            Some(WitnessProgram::Taproot(_)) => ScriptPubKeyType::WitnessV1Taproot,
+            Some(WitnessProgram::Upgradable) => ScriptPubKeyType::WitnessUnknown,
+            Some(WitnessProgram::WrongLength) | None => ScriptPubKeyType::NonStandard,
         },
     }
+}
+
+pub(crate) fn script_pubkey_type(script: &[u8]) -> &'static str {
+    classify_script_pubkey(script).as_str()
 }
 
 fn is_pubkey(key: &[u8]) -> bool {
@@ -4189,6 +4266,8 @@ fn decoded_transaction_json(
     network: crate::chainparams::Network,
 ) -> crate::json::Value {
     let tx = hashed.transaction();
+    assert!(tx.inputs().len() <= crate::transaction::TX_INPUTS_COUNT_MAX);
+    assert!(tx.outputs().len() <= crate::transaction::TX_OUTPUTS_COUNT_MAX);
     let is_coinbase = tx.coinbase_input().is_some();
     let mut vin = Vec::with_capacity(tx.inputs().len());
     for input in tx.inputs() {
@@ -4227,7 +4306,7 @@ fn decoded_transaction_json(
         ));
         vin.push(crate::json::Value::Object(entry));
     }
-    let vout = tx
+    let vout: Vec<crate::json::Value> = tx
         .outputs()
         .iter()
         .enumerate()
@@ -4248,6 +4327,8 @@ fn decoded_transaction_json(
             ])
         })
         .collect();
+    assert_eq!(vin.len(), tx.inputs().len());
+    assert_eq!(vout.len(), tx.outputs().len());
     let mut fields = transaction_head_fields(hashed, raw_tx);
     fields.push((String::from("vin"), crate::json::Value::Array(vin)));
     fields.push((String::from("vout"), crate::json::Value::Array(vout)));
@@ -4261,23 +4342,59 @@ fn p2sh_address_for_script(script: &[u8], network: crate::chainparams::Network) 
         .expect("a P2SH script always encodes to an address")
 }
 
-fn segwit_wrapping_script(script: &[u8], script_type: &str) -> Option<Vec<u8>> {
-    use crate::script::{OP_0, OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+fn can_wrap_p2sh(script: &[u8], script_type: ScriptPubKeyType) -> bool {
+    if !crate::transaction::is_spendable_script(script) {
+        return false;
+    }
     match script_type {
-        "pubkey" => match script {
-            [33, key @ .., OP_CHECKSIG]
-                if matches!(key.first(), Some(2 | 3)) && key.len() == 33 =>
+        ScriptPubKeyType::NonStandard
+        | ScriptPubKeyType::PubKey
+        | ScriptPubKeyType::PubKeyHash
+        | ScriptPubKeyType::Multisig
+        | ScriptPubKeyType::WitnessV0KeyHash
+        | ScriptPubKeyType::WitnessV0ScriptHash => true,
+        ScriptPubKeyType::ScriptHash
+        | ScriptPubKeyType::NullData
+        | ScriptPubKeyType::WitnessV1Taproot
+        | ScriptPubKeyType::WitnessUnknown
+        | ScriptPubKeyType::Anchor => false,
+    }
+}
+
+fn witness_v0_script(program: &[u8]) -> Vec<u8> {
+    const WITNESS_V0_KEYHASH_LENGTH: usize = 20;
+    const WITNESS_V0_SCRIPTHASH_LENGTH: usize = 32;
+    assert!(
+        program.len() == WITNESS_V0_KEYHASH_LENGTH || program.len() == WITNESS_V0_SCRIPTHASH_LENGTH
+    );
+    let push = u8::try_from(program.len()).expect("a witness v0 program fits in a direct push");
+    let mut out = Vec::with_capacity(2 + program.len());
+    out.push(crate::script::OP_0);
+    out.push(push);
+    out.extend_from_slice(program);
+    assert_eq!(out.len(), 2 + program.len());
+    assert!(crate::script::witness_program(&out).is_some());
+    out
+}
+
+fn segwit_wrapping_script(script: &[u8], script_type: ScriptPubKeyType) -> Option<Vec<u8>> {
+    use crate::script::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_DUP, OP_EQUALVERIFY, OP_HASH160};
+    const COMPRESSED_PUBKEY_LENGTH: usize = 33;
+    const PUBKEY_HASH_LENGTH: usize = 20;
+    assert!(can_wrap_p2sh(script, script_type));
+    match script_type {
+        ScriptPubKeyType::PubKey => match script {
+            [size, key @ .., OP_CHECKSIG]
+                if usize::from(*size) == COMPRESSED_PUBKEY_LENGTH
+                    && key.len() == COMPRESSED_PUBKEY_LENGTH
+                    && matches!(key.first(), Some(2 | 3)) =>
             {
                 let hash = bitcoin_hashes::hash160::Hash::hash(key).to_byte_array();
-                let mut out = Vec::with_capacity(22);
-                out.push(OP_0);
-                out.push(20);
-                out.extend_from_slice(&hash);
-                Some(out)
+                Some(witness_v0_script(&hash))
             }
             _ => None,
         },
-        "pubkeyhash" => match script {
+        ScriptPubKeyType::PubKeyHash => match script {
             [
                 OP_DUP,
                 OP_HASH160,
@@ -4285,42 +4402,36 @@ fn segwit_wrapping_script(script: &[u8], script_type: &str) -> Option<Vec<u8>> {
                 hash @ ..,
                 OP_EQUALVERIFY,
                 OP_CHECKSIG,
-            ] if hash.len() == 20 => {
-                let mut out = Vec::with_capacity(22);
-                out.push(OP_0);
-                out.push(20);
-                out.extend_from_slice(hash);
-                Some(out)
-            }
+            ] if hash.len() == PUBKEY_HASH_LENGTH => Some(witness_v0_script(hash)),
             _ => None,
         },
-        "multisig" => match script {
+        ScriptPubKeyType::Multisig => match script {
             [body @ .., OP_CHECKMULTISIG] => {
                 let (_, keys) = multisig(body)?;
-                if !keys
-                    .iter()
-                    .all(|key| matches!((key.first(), key.len()), (Some(2 | 3), 33)))
-                {
+                if !keys.iter().all(|key| {
+                    matches!(
+                        (key.first(), key.len()),
+                        (Some(2 | 3), COMPRESSED_PUBKEY_LENGTH)
+                    )
+                }) {
                     return None;
                 }
                 let hash = bitcoin_hashes::sha256::Hash::hash(script).to_byte_array();
-                let mut out = Vec::with_capacity(34);
-                out.push(OP_0);
-                out.push(32);
-                out.extend_from_slice(&hash);
-                Some(out)
+                Some(witness_v0_script(&hash))
             }
             _ => None,
         },
-        "nonstandard" if crate::script::witness_program(script).is_none() => {
+        ScriptPubKeyType::NonStandard => {
             let hash = bitcoin_hashes::sha256::Hash::hash(script).to_byte_array();
-            let mut out = Vec::with_capacity(34);
-            out.push(OP_0);
-            out.push(32);
-            out.extend_from_slice(&hash);
-            Some(out)
+            Some(witness_v0_script(&hash))
         }
-        _ => None,
+        ScriptPubKeyType::ScriptHash
+        | ScriptPubKeyType::NullData
+        | ScriptPubKeyType::WitnessV0KeyHash
+        | ScriptPubKeyType::WitnessV0ScriptHash
+        | ScriptPubKeyType::WitnessV1Taproot
+        | ScriptPubKeyType::WitnessUnknown
+        | ScriptPubKeyType::Anchor => None,
     }
 }
 
@@ -14351,13 +14462,50 @@ mod tests {
 
         let p2tr = call("512079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
         assert_eq!(field(&p2tr, "type").as_str(), Some("witness_v1_taproot"));
-        assert!(has_field(&p2tr, "p2sh"));
+        assert!(!has_field(&p2tr, "p2sh"));
         assert!(!has_field(&p2tr, "segwit"));
+
+        let witness_unknown = call("5204deadbeef");
+        assert_eq!(
+            field(&witness_unknown, "type").as_str(),
+            Some("witness_unknown")
+        );
+        assert!(!has_field(&witness_unknown, "p2sh"));
+        assert!(!has_field(&witness_unknown, "segwit"));
+
+        let anchor = call("51024e73");
+        assert_eq!(field(&anchor, "type").as_str(), Some("anchor"));
+        assert!(!has_field(&anchor, "p2sh"));
+        assert!(!has_field(&anchor, "segwit"));
 
         let nulldata = call("6a04deadbeef");
         assert_eq!(field(&nulldata, "type").as_str(), Some("nulldata"));
-        assert!(has_field(&nulldata, "p2sh"));
+        assert!(!has_field(&nulldata, "p2sh"));
         assert!(!has_field(&nulldata, "segwit"));
+
+        let unspendable_nonstandard = call("6aff");
+        assert_eq!(
+            field(&unspendable_nonstandard, "type").as_str(),
+            Some("nonstandard")
+        );
+        assert!(!has_field(&unspendable_nonstandard, "p2sh"));
+        assert!(!has_field(&unspendable_nonstandard, "segwit"));
+
+        let oversized_script = call(&"51".repeat(crate::script::SCRIPT_SIZE_MAX + 1));
+        assert_eq!(
+            field(&oversized_script, "type").as_str(),
+            Some("nonstandard")
+        );
+        assert!(!has_field(&oversized_script, "p2sh"));
+        assert!(!has_field(&oversized_script, "segwit"));
+
+        let wrong_len_v0 = call("0002dead");
+        assert_eq!(field(&wrong_len_v0, "type").as_str(), Some("nonstandard"));
+        assert!(has_field(&wrong_len_v0, "p2sh"));
+        assert_eq!(
+            field(field(&wrong_len_v0, "segwit"), "type").as_str(),
+            Some("witness_v0_scripthash")
+        );
 
         let compressed_p2pk =
             call("210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ac");
@@ -14377,9 +14525,16 @@ mod tests {
         let multisig =
             call("51210279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179851ae");
         assert_eq!(field(&multisig, "type").as_str(), Some("multisig"));
+        let multisig_segwit = field(&multisig, "segwit");
         assert_eq!(
-            field(field(&multisig, "segwit"), "type").as_str(),
+            field(multisig_segwit, "type").as_str(),
             Some("witness_v0_scripthash")
+        );
+        assert_eq!(
+            field(multisig_segwit, "desc").as_str(),
+            Some(
+                "wsh(multi(1,0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798))#ukecy0kt"
+            )
         );
 
         for (params, code) in [
@@ -14462,9 +14617,36 @@ mod tests {
             "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6",
         );
         assert_eq!(field(&p2tr, "isvalid").as_bool(), Some(true));
-        assert_eq!(field(&p2tr, "isscript").as_bool(), Some(false));
+        assert_eq!(field(&p2tr, "isscript").as_bool(), Some(true));
         assert_eq!(field(&p2tr, "iswitness").as_bool(), Some(true));
         assert_eq!(field(&p2tr, "witness_version").as_i64(), Some(1));
+
+        let anchor = validate(&regtest, &regtest_auth, "bcrt1pfeesnyr2tx");
+        assert_eq!(field(&anchor, "isvalid").as_bool(), Some(true));
+        assert_eq!(field(&anchor, "scriptPubKey").as_str(), Some("51024e73"));
+        assert_eq!(field(&anchor, "isscript").as_bool(), Some(true));
+        assert_eq!(field(&anchor, "iswitness").as_bool(), Some(true));
+        assert!(!has_field(&anchor, "witness_version"));
+        assert!(!has_field(&anchor, "witness_program"));
+
+        let witness_v2 = validate(&regtest, &regtest_auth, "bcrt1zm6kmamc3nn4nq");
+        assert_eq!(field(&witness_v2, "isvalid").as_bool(), Some(true));
+        assert_eq!(
+            field(&witness_v2, "scriptPubKey").as_str(),
+            Some("5204deadbeef")
+        );
+        assert!(!has_field(&witness_v2, "isscript"));
+        assert_eq!(field(&witness_v2, "iswitness").as_bool(), Some(true));
+        assert_eq!(field(&witness_v2, "witness_version").as_i64(), Some(2));
+        assert_eq!(
+            field(&witness_v2, "witness_program").as_str(),
+            Some("deadbeef")
+        );
+
+        let oversized_invalid = validate(&regtest, &regtest_auth, &"0".repeat(1_000));
+        assert_eq!(field(&oversized_invalid, "isvalid").as_bool(), Some(false));
+        assert!(has_field(&oversized_invalid, "error"));
+        assert!(!has_field(&oversized_invalid, "error_locations"));
 
         let wrong_net = validate(
             &regtest,

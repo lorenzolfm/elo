@@ -122,28 +122,63 @@ pub(crate) fn script_sig_json(script_sig: &[u8]) -> Value {
     ])
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScriptHex {
+    Include,
+    Omit,
+}
+
 pub(crate) fn script_pubkey_json(script: &[u8], network: crate::chainparams::Network) -> Value {
-    Value::Object(script_pubkey_fields(script, network, true))
+    Value::Object(script_pubkey_fields(script, network, ScriptHex::Include))
 }
 
 pub(crate) fn script_pubkey_fields(
     script: &[u8],
     network: crate::chainparams::Network,
-    include_hex: bool,
+    script_hex: ScriptHex,
 ) -> Vec<(String, Value)> {
     let address = crate::address::from_script_pubkey(script, network);
+    let desc = with_checksum(descriptor(script, address.as_deref()));
+    script_pubkey_fields_with_desc(script, address, desc, script_hex)
+}
+
+pub(crate) fn segwit_script_pubkey_fields(
+    segwit_script: &[u8],
+    multisig_redeem_script: Option<&[u8]>,
+    network: crate::chainparams::Network,
+) -> Vec<(String, Value)> {
+    assert!(crate::script::witness_program(segwit_script).is_some());
+    let address = crate::address::from_script_pubkey(segwit_script, network);
+    assert!(address.is_some());
+    let desc = match multisig_redeem_script {
+        Some(redeem_script) => {
+            let inner = descriptor(redeem_script, None);
+            assert!(inner.starts_with("multi("));
+            with_checksum(format!("wsh({inner})"))
+        }
+        None => with_checksum(descriptor(segwit_script, address.as_deref())),
+    };
+    script_pubkey_fields_with_desc(segwit_script, address, desc, ScriptHex::Include)
+}
+
+fn script_pubkey_fields_with_desc(
+    script: &[u8],
+    address: Option<String>,
+    desc: String,
+    script_hex: ScriptHex,
+) -> Vec<(String, Value)> {
     let mut fields = vec![
         (
             String::from("asm"),
             Value::String(asm(script, PushText::Hex)),
         ),
-        (
-            String::from("desc"),
-            Value::String(with_checksum(descriptor(script, address.as_deref()))),
-        ),
+        (String::from("desc"), Value::String(desc)),
     ];
-    if include_hex {
-        fields.push((String::from("hex"), Value::String(hex_lower(script))));
+    match script_hex {
+        ScriptHex::Include => {
+            fields.push((String::from("hex"), Value::String(hex_lower(script))));
+        }
+        ScriptHex::Omit => {}
     }
     if let Some(address) = address {
         fields.push((String::from("address"), Value::String(address)));

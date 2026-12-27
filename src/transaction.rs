@@ -778,9 +778,28 @@ impl NonEmptyInputs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct NonEmptyOutputs(Vec<TxOut>);
+
+impl NonEmptyOutputs {
+    fn new(outputs: Vec<TxOut>) -> Option<Self> {
+        (!outputs.is_empty()).then_some(Self(outputs))
+    }
+
+    fn as_slice(&self) -> &[TxOut] {
+        assert!(!self.0.is_empty());
+        &self.0
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [TxOut] {
+        assert!(!self.0.is_empty());
+        &mut self.0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Transfers {
     Empty,
-    WithoutInputs(Vec<TxOut>),
+    WithoutInputs(NonEmptyOutputs),
     NonEmpty {
         inputs: NonEmptyInputs,
         outputs: Vec<TxOut>,
@@ -1322,7 +1341,8 @@ impl Transaction {
     pub(crate) fn outputs(&self) -> &[TxOut] {
         match &self.transfers {
             Transfers::Empty => &[],
-            Transfers::WithoutInputs(outputs) | Transfers::NonEmpty { outputs, .. } => outputs,
+            Transfers::WithoutInputs(outputs) => outputs.as_slice(),
+            Transfers::NonEmpty { outputs, .. } => outputs,
         }
     }
 
@@ -1464,8 +1484,10 @@ impl Transaction {
 
     pub(crate) fn with_output_script(&self, index: usize, script_pubkey: Vec<u8>) -> Transaction {
         let mut transaction = self.clone();
-        let Transfers::NonEmpty { outputs, .. } = &mut transaction.transfers else {
-            panic!("a transaction with the output {index} has transfers");
+        let outputs = match &mut transaction.transfers {
+            Transfers::WithoutInputs(outputs) => outputs.as_mut_slice(),
+            Transfers::NonEmpty { outputs, .. } => outputs.as_mut_slice(),
+            Transfers::Empty => panic!("a transaction with the output {index} has transfers"),
         };
         outputs[index].script_pubkey = script_pubkey;
         transaction
@@ -1621,7 +1643,7 @@ impl Transaction {
             }
             Transfers::WithoutInputs(outputs) => {
                 crate::serialize::write_compact_size(out, 0);
-                write_vector(out, outputs);
+                write_vector(out, outputs.as_slice());
             }
             Transfers::NonEmpty { inputs, outputs } => {
                 write_vector(out, inputs.as_slice());
@@ -2111,10 +2133,17 @@ impl Transaction {
         let lock_time = u32::decode(input)?;
         let raw = &start[..start.len() - input.len()];
         assert!(raw.len() >= Transaction::SIZE_MIN);
-        let transfers = match NonEmptyInputs::new(inputs) {
-            Some(inputs) => Transfers::NonEmpty { inputs, outputs },
-            None if outputs.is_empty() => Transfers::Empty,
-            None => Transfers::WithoutInputs(outputs),
+        let transfers = match (NonEmptyInputs::new(inputs), NonEmptyOutputs::new(outputs)) {
+            (Some(inputs), Some(outputs)) => Transfers::NonEmpty {
+                inputs,
+                outputs: outputs.0,
+            },
+            (Some(inputs), None) => Transfers::NonEmpty {
+                inputs,
+                outputs: Vec::new(),
+            },
+            (None, Some(outputs)) => Transfers::WithoutInputs(outputs),
+            (None, None) => Transfers::Empty,
         };
         let transaction = Self {
             version,
@@ -2125,6 +2154,8 @@ impl Transaction {
             raw,
             transfers: None,
         };
+        assert_eq!(transaction.size_without_witness(), raw.len());
+        assert_eq!(span.witness_bytes(), 0);
         Ok((transaction, span))
     }
 }
@@ -2140,7 +2171,10 @@ impl HashedTransaction {
         input: &mut &[u8],
     ) -> Result<Self, crate::serialize::Error> {
         let (transaction, span) = Transaction::decode_without_witness_with_span(input)?;
-        Ok(Self::from_span(transaction, span, span.txid()))
+        let hashed = Self::from_span(transaction, span, span.txid());
+        assert!(!hashed.has_witness());
+        assert_eq!(hashed.txid(), hashed.wtxid());
+        Ok(hashed)
     }
 }
 
