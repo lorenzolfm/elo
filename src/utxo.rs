@@ -620,8 +620,11 @@ pub(crate) fn decode_block_disconnect(
 ) -> Option<DecodedBlockDisconnect> {
     let block_hash = block.position().hash();
     let spends = crate::undo::BlockSpends::from_checked(block)?;
-    let crate::undo::DecodedUndo { spent, overwritten } =
-        crate::undo::decode_undo(&spends, raw_undo).ok()?;
+    let decoded = crate::undo::decode_undo(&spends, raw_undo).ok()?;
+    assert_eq!(decoded.block_hash(), block_hash);
+    let crate::undo::DecodedUndo {
+        spent, overwritten, ..
+    } = decoded;
     if !overwritten.is_empty() && !crate::chainparams::is_bip30_repeat(block.position()) {
         return None;
     }
