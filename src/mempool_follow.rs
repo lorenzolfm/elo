@@ -461,6 +461,9 @@ mod tests {
         let dusty = truc(&[node.coin(4)], &[VALUE - 1, 1]);
         let other_dusty = truc(&[node.coin(5)], &[VALUE - 1, 1]);
         let skips_dust = truc(&[output_at(&other_dusty, 0)], &[VALUE - 1_000]);
+        let chain_parent = truc(&[node.coin(6)], &[VALUE / 2, VALUE / 2 - 1_000]);
+        let chain_child = truc(&[output_at(&chain_parent, 0)], &[VALUE / 2 - 1_000]);
+        let chain_grandchild = truc(&[output_at(&chain_child, 0)], &[VALUE / 2 - 2_000]);
         let mined = [
             &plain,
             &truc_of_plain,
@@ -471,6 +474,9 @@ mod tests {
             &dusty,
             &other_dusty,
             &skips_dust,
+            &chain_parent,
+            &chain_child,
+            &chain_grandchild,
         ];
         node.mine(mined.map(Transaction::clone).to_vec());
         for transaction in [&pool_child, &joined_child] {
@@ -485,20 +491,64 @@ mod tests {
         let refused = [
             (
                 truc(&[output_at(&parent, 2)], &[VALUE / 4 - 100_000]),
-                crate::mempool_accept::Rule::Truc,
+                crate::mempool_accept::RejectDetail::TrucTooManySiblings {
+                    parent: parent.txid(),
+                    sibling_count: 2,
+                },
+                "TRUC-violation",
+                format!(
+                    "TRUC-violation, parent {} already has 2 unconfirmed children",
+                    crate::chain::hash_display(parent.txid())
+                ),
             ),
             (
                 truc(&[output_at(&shared, 1)], &[VALUE / 2 - 100_000]),
-                crate::mempool_accept::Rule::Truc,
+                crate::mempool_accept::RejectDetail::TrucSiblingNotEvictable {
+                    parent: shared.txid(),
+                    sibling: joined_child.txid(),
+                    sibling_parent_count: 2,
+                    sibling_child_count: 0,
+                },
+                "TRUC-violation",
+                format!(
+                    "TRUC-violation, sibling {} of parent {} cannot be evicted (2 unconfirmed parents, 0 unconfirmed children)",
+                    crate::chain::hash_display(joined_child.txid()),
+                    crate::chain::hash_display(shared.txid())
+                ),
+            ),
+            (
+                truc(&[output_at(&chain_parent, 1)], &[VALUE / 2 - 100_000]),
+                crate::mempool_accept::RejectDetail::TrucSiblingNotEvictable {
+                    parent: chain_parent.txid(),
+                    sibling: chain_child.txid(),
+                    sibling_parent_count: 1,
+                    sibling_child_count: 1,
+                },
+                "TRUC-violation",
+                format!(
+                    "TRUC-violation, sibling {} of parent {} cannot be evicted (1 unconfirmed parents, 1 unconfirmed children)",
+                    crate::chain::hash_display(chain_child.txid()),
+                    crate::chain::hash_display(chain_parent.txid())
+                ),
             ),
             (
                 truc(&[output(&dusty, u32::MAX)], &[VALUE - 1_000]),
-                crate::mempool_accept::Rule::MissingEphemeralSpends,
+                crate::mempool_accept::RejectDetail::MissingEphemeralSpend {
+                    outpoint: crate::transaction::NonNullOutPoint::from_txid_vout(dusty.txid(), 1),
+                },
+                "missing-ephemeral-spends",
+                format!(
+                    "missing-ephemeral-spends, unspent ephemeral dust output {}:1",
+                    crate::chain::hash_display(dusty.txid())
+                ),
             ),
         ];
-        for (transaction, rule) in refused {
+        for (transaction, detail, reason, text) in refused {
+            let reject = crate::mempool_accept::Reject::Detailed(detail);
             let result = node.mempool.accept(&mut node.chain, transaction, clock());
-            assert_eq!(result, Err(rule.into()));
+            assert_eq!(result, Err(crate::mempool_accept::Error::Reject(reject)));
+            assert_eq!(reject.reason(), reason);
+            assert_eq!(reject.to_string(), text);
         }
         node.accept(&truc(
             &[output_at(&dusty, 0), output_at(&dusty, 1)],

@@ -887,13 +887,15 @@ mempool. It refuses a fee rate above `maxfeerate` (0.10 BTC/kvB by default, 0 fo
 unspendable output with more than `maxburnamount` BTC (0 by default) with error `-25`. For the fee
 rate, the error gives the actual and the maximum rate. A rule of the mempool gives error `-26` with
 the reason of Bitcoin Core. A fee that is too low adds the numbers in satoshis, such as
-`min relay fee not met, 0 < 11`, or `insufficient fee, 2001 < 2000 + 11` for a replacement. elo does
-not add the text that Bitcoin Core adds to other reasons. A transaction with a spent or unknown input
-gives error `-25`, and a confirmed one gives `-27`.
+`min relay fee not met, 0 < 11`, or `insufficient fee, 2001 < 2000 + 11` for a replacement. TRUC
+and ephemeral dust rejections also add diagnostic details after the reason, such as the offending
+version, virtual size, or outpoint. elo does not add the text that Bitcoin Core adds to other
+reasons. A transaction with a spent or unknown input gives error `-25`, and a confirmed one gives
+`-27`.
 
 `testmempoolaccept` takes up to 25 transactions, parents first. It gives `allowed`, `txid`, `wtxid`,
 `vsize` and `fees`, or a `reject-reason`, and never changes the mempool. `reject-details` is the
-reason with the same numbers as in the error `-26`. A transaction with a spent or unknown input has no
+reason with the same details as in the error `-26`. A transaction with a spent or unknown input has no
 `reject-details`. Above `maxfeerate`, elo gives the two rates there, where Bitcoin Core gives
 nothing. After the first refusal, the later results have only their ids. A parent without a fee that
 has dust is allowed when a later transaction in the list spends the dust and pays the minimum fee for

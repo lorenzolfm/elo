@@ -2084,6 +2084,129 @@ pub(super) mod tests {
         );
         assert!(tests.ends_with(&refused), "{tests}");
 
+        let truc_parent = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(1),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![output(COIN_VALUE - 2_000)],
+            0,
+        )
+        .unwrap();
+        rpc.result(
+            "sendrawtransaction",
+            &format!(r#"["{}"]"#, hex(&truc_parent)),
+        );
+        let truc_child = spend(
+            &[crate::transaction::OutPoint {
+                txid: truc_parent.txid(),
+                vout: 0,
+            }],
+            vec![output(COIN_VALUE - 4_000)],
+        );
+        let truc_details = format!(
+            "TRUC-violation, version 2 transaction cannot spend version 3 unconfirmed parent {}",
+            txid(&truc_parent)
+        );
+        let truc_child_hex = hex(&truc_child);
+        assert_eq!(
+            rpc.error("sendrawtransaction", &format!(r#"["{truc_child_hex}"]"#)),
+            error(-26, &truc_details)
+        );
+        let tests = rpc.result("testmempoolaccept", &format!(r#"[["{truc_child_hex}"]]"#));
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"TRUC-violation","reject-details":"{truc_details}"}}]"#
+        );
+        assert!(tests.ends_with(&refused), "{tests}");
+
+        let dusty_with_fee = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(2),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![
+                output(COIN_VALUE - 1_000),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_1, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let dust_details = format!(
+            "dust, ephemeral dust output {}:1 requires 0 fee, got 1000",
+            txid(&dusty_with_fee)
+        );
+        let dusty_with_fee_hex = hex(&dusty_with_fee);
+        assert_eq!(
+            rpc.error(
+                "sendrawtransaction",
+                &format!(r#"["{dusty_with_fee_hex}"]"#)
+            ),
+            error(-26, &dust_details)
+        );
+        let tests = rpc.result(
+            "testmempoolaccept",
+            &format!(r#"[["{dusty_with_fee_hex}"]]"#),
+        );
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"dust","reject-details":"{dust_details}"}}]"#
+        );
+        assert!(tests.ends_with(&refused), "{tests}");
+
+        let dusty_free = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: coin(2),
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![
+                output(COIN_VALUE),
+                crate::transaction::TxOut {
+                    value: 0,
+                    script_pubkey: vec![crate::script::OP_1, 0x02, 0x4e, 0x73],
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let skips_dust = super::Transaction::new(
+            3,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: dusty_free.txid(),
+                    vout: 0,
+                },
+                script_sig: Vec::new(),
+                sequence: u32::MAX,
+                witness: witness(&[vec![OP_TRUE]]),
+            }],
+            vec![output(COIN_VALUE - 2_000)],
+            0,
+        )
+        .unwrap();
+        let missing_dust_details = format!(
+            "missing-ephemeral-spends, unspent ephemeral dust output {}:1",
+            txid(&dusty_free)
+        );
+        let tests = rpc.result(
+            "testmempoolaccept",
+            &format!(r#"[["{}","{}"]]"#, hex(&dusty_free), hex(&skips_dust)),
+        );
+        let refused = format!(
+            r#""allowed":false,"reject-reason":"missing-ephemeral-spends","reject-details":"{missing_dust_details}"}}]"#
+        );
+        assert!(tests.ends_with(&refused), "{tests}");
+
         let policy_script = format!("mempool-script-verify-flag-failed ({SCRIPT_ERROR})");
         let consensus_script = format!("block-script-verify-flag-failed ({SCRIPT_ERROR})");
         for (reject, reason, details) in [
