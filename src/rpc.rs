@@ -5008,6 +5008,11 @@ pub(crate) fn block_fields(
     if summary.header.hash() != info.hash {
         return Err("Block data hash mismatch");
     }
+    let sizes = BlockSizes {
+        stripped: summary.size_without_witness(),
+        total: summary.size_with_witness(),
+        weight: summary.weight(),
+    };
     let transactions = summary
         .transactions
         .ok_or("Block data has no transactions")?;
@@ -5024,16 +5029,7 @@ pub(crate) fn block_fields(
         return Err("Block data transaction count mismatch");
     }
 
-    let fields = block_summary_fields(
-        info,
-        BlockSizes {
-            stripped: summary.size_without_witness(),
-            total: summary.size_with_witness(),
-            weight: summary.weight(),
-        },
-        &transactions.first,
-        coinbase_in,
-    );
+    let fields = block_summary_fields(info, sizes, &transactions.first, coinbase_in);
     Ok((fields, transactions.txids))
 }
 
