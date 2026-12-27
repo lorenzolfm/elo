@@ -3026,7 +3026,9 @@ impl SimPeerManager {
             crate::misbehavior::Violation::UnconnectedHeaders
             | crate::misbehavior::Violation::UnsolicitedBlockFlood
             | crate::misbehavior::Violation::OversizedAddrMessage
-            | crate::misbehavior::Violation::OversizedInvMessage => {}
+            | crate::misbehavior::Violation::OversizedInvMessage
+            | crate::misbehavior::Violation::InvalidCompactBlock
+            | crate::misbehavior::Violation::OversizedCompactBlockMessage => {}
         }
     }
 

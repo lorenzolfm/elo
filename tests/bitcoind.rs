@@ -3354,6 +3354,9 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             total_blocks - run.start_blocks,
             "seed={seed}: final start downloaded more than blocks after last commit ({})",
@@ -3389,6 +3392,9 @@ fn sigkill_during_sync_recovers_tip_utxo_and_resumes_from_last_commit() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             0,
             "seed={seed}: clean restart downloaded blocks"
@@ -3595,6 +3601,9 @@ fn offline_reorg_while_elo_is_down_recovers_tip_and_utxo_across_sigkill() {
             metric_u64(
                 &metrics,
                 "elo_peer_received_messages_total{command=\"block\"}"
+            ) + metric_u64(
+                &metrics,
+                "elo_peer_received_messages_total{command=\"cmpctblock\"}"
             ),
             branch_b_tip - effective_start,
             "seed={seed}: reorg recovery downloaded blocks below fork/commit ({effective_start})"
@@ -4111,7 +4120,7 @@ fn pong_from(bitcoind: &Bitcoind, elo: &Elo, ends: usize) {
     assert_eq!(all.len(), ends, "elo ended the connection: {all:?}");
 }
 
-const COMMANDS: [&str; 18] = [
+const COMMANDS: [&str; 22] = [
     "version",
     "verack",
     "ping",
@@ -4130,6 +4139,10 @@ const COMMANDS: [&str; 18] = [
     "tx",
     "notfound",
     "feefilter",
+    "sendcmpct",
+    "cmpctblock",
+    "getblocktxn",
+    "blocktxn",
 ];
 
 fn per_message_bytes(bitcoind: &Bitcoind, field: &str) -> Vec<(String, u64)> {
@@ -8398,4 +8411,48 @@ fn electrum_server_matches_bitcoind_and_electrs_on_regtest() {
 
     elo.signal("SIGTERM");
     assert_eq!(elo.exit_code(), Some(0));
+}
+
+#[test]
+fn compact_block_relay_negotiates_v2_and_reconstructs_block_with_mempool_txs() {
+    let pair = RelayPair::start(2);
+
+    let start = std::time::Instant::now();
+    loop {
+        let peer_info = pair.bitcoind.cli(&["getpeerinfo"]);
+        let received = object_text(&peer_info, "bytesrecv_per_msg");
+        if received.contains("\"sendcmpct\"") {
+            break;
+        }
+        assert!(
+            start.elapsed() < PEER_INFO_TIMEOUT,
+            "bitcoind did not receive sendcmpct from elo: {peer_info}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let (known_hex, known_txid, _) = pair.spend(&[pair.coins[0]], 2_000);
+    pair.elo_cli(&["sendrawtransaction", &known_hex]);
+    pair.wait_for_mempools(&[&known_txid]);
+
+    let (missing_hex, _missing_txid, _) = pair.spend(&[pair.coins[1]], 2_000);
+    pair.generate_block(&[&known_txid, &missing_hex]);
+    pair.wait_for_same(&["getbestblockhash"]);
+    pair.wait_for_mempools(&[]);
+
+    let best = pair.bitcoind.cli(&["getbestblockhash"]);
+    let best = best.trim_end();
+    pair.assert_same(&["getblock", best, "0"]);
+
+    let peer_info = pair.bitcoind.cli(&["getpeerinfo"]);
+    let sent = object_text(&peer_info, "bytessent_per_msg");
+    let received = object_text(&peer_info, "bytesrecv_per_msg");
+    assert!(
+        sent.contains("\"cmpctblock\""),
+        "bitcoind did not send cmpctblock: {peer_info}"
+    );
+    assert!(
+        received.contains("\"getblocktxn\"") && sent.contains("\"blocktxn\""),
+        "expected getblocktxn/blocktxn exchange for missing tx: {peer_info}"
+    );
 }

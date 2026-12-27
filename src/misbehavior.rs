@@ -20,6 +20,8 @@ pub enum Violation {
     OversizedMessage,
     OversizedHeadersMessage,
     OversizedInvMessage,
+    InvalidCompactBlock,
+    OversizedCompactBlockMessage,
 }
 
 impl std::fmt::Display for Violation {
@@ -35,6 +37,8 @@ impl std::fmt::Display for Violation {
             Violation::OversizedMessage => "oversized message",
             Violation::OversizedHeadersMessage => "oversized headers message",
             Violation::OversizedInvMessage => "oversized inv message",
+            Violation::InvalidCompactBlock => "invalid compact block",
+            Violation::OversizedCompactBlockMessage => "oversized compact block message",
         };
         f.write_str(text)
     }
@@ -51,7 +55,9 @@ impl Violation {
             | Violation::PreHandshakeMessage
             | Violation::OversizedMessage
             | Violation::OversizedHeadersMessage
-            | Violation::OversizedInvMessage => Penalty::DisconnectAndDiscourage,
+            | Violation::OversizedInvMessage
+            | Violation::InvalidCompactBlock
+            | Violation::OversizedCompactBlockMessage => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -158,6 +164,25 @@ impl Violation {
             crate::net_processing::PeerError::Inv(crate::protocol::InvError::TooMany(_)) => {
                 Some(Violation::OversizedInvMessage)
             }
+            crate::net_processing::PeerError::CmpctBlock(
+                crate::protocol::CmpctBlockError::TooManyShortIds(_)
+                | crate::protocol::CmpctBlockError::TooManyPrefilled(_)
+                | crate::protocol::CmpctBlockError::TooManyTransactions(_),
+            )
+            | crate::net_processing::PeerError::BlockTxn(
+                crate::protocol::BlockTxnError::TooManyTransactions(_),
+            ) => Some(Violation::OversizedCompactBlockMessage),
+            crate::net_processing::PeerError::CmpctBlock(
+                crate::protocol::CmpctBlockError::Payload(_)
+                | crate::protocol::CmpctBlockError::EmptyBlock
+                | crate::protocol::CmpctBlockError::InvalidDiffIndex
+                | crate::protocol::CmpctBlockError::TrailingBytes(_),
+            )
+            | crate::net_processing::PeerError::BlockTxn(
+                crate::protocol::BlockTxnError::Payload(_)
+                | crate::protocol::BlockTxnError::CountMismatch { .. }
+                | crate::protocol::BlockTxnError::TrailingBytes(_),
+            ) => Some(Violation::InvalidCompactBlock),
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
                 | crate::chain::ExtendError::NotOnBranch

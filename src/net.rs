@@ -2758,6 +2758,11 @@ impl PeerSocket {
                 get_data.encode(&mut payload);
                 (crate::protocol::GETDATA, payload)
             }
+            crate::net_processing::PeerOutbound::GetBlockTxn(get_block_txn) => {
+                let mut payload = Vec::new();
+                get_block_txn.encode(&mut payload);
+                (crate::protocol::GETBLOCKTXN, payload)
+            }
             crate::net_processing::PeerOutbound::Relay(outbound) => outbound.payload(),
         };
         let send = self.send(msg_type, &payload);
@@ -3030,6 +3035,13 @@ async fn run_connection_handshake(
                     addr_format: _addr_format,
                     tx_id_kind,
                 } => {
+                    let mut payload = Vec::new();
+                    crate::protocol::SendCmpct::LOW_BANDWIDTH_V2.encode(&mut payload);
+                    let len = socket
+                        .send(crate::protocol::SENDCMPCT, &payload)
+                        .await
+                        .map_err(HandshakeError::Io)?;
+                    sent.push((crate::protocol::SENDCMPCT, len));
                     return Ok((socket, version, tx_id_kind));
                 }
             }
@@ -3916,6 +3928,12 @@ mod tests {
             let mut frames = crate::fixtures::hex(crate::fixtures::VERACK_FRAME);
             frames.extend(crate::fixtures::hex(crate::fixtures::PING_FRAME));
             stream.write_all(&frames).unwrap();
+            let sendcmpct = read_message(&mut stream);
+            assert_eq!(sendcmpct.msg_type(), crate::protocol::SENDCMPCT);
+            assert_eq!(
+                crate::protocol::SendCmpct::from_bytes(sendcmpct.payload()),
+                Ok(crate::protocol::SendCmpct::LOW_BANDWIDTH_V2)
+            );
             read_frame(&mut stream)
         });
 
@@ -4515,6 +4533,12 @@ mod tests {
                 0,
                 Some(crate::protocol::VERACK),
                 &[],
+            );
+            let sendcmpct = v2_recv(&mut stream, &mut cipher);
+            assert_eq!(sendcmpct[0], 20);
+            assert_eq!(
+                crate::protocol::SendCmpct::from_bytes(&sendcmpct[1..]),
+                Ok(crate::protocol::SendCmpct::LOW_BANDWIDTH_V2)
             );
             let getaddr = v2_recv(&mut stream, &mut cipher);
             assert_eq!(&getaddr[1..], crate::protocol::GETADDR.as_bytes());
@@ -5141,6 +5165,12 @@ mod tests {
         let peer = listener.local_addr().unwrap();
         let peer_thread = std::thread::spawn(move || {
             let mut stream = accept_handshake(&listener);
+            let sendcmpct = read_message(&mut stream);
+            assert_eq!(sendcmpct.msg_type(), crate::protocol::SENDCMPCT);
+            assert_eq!(
+                crate::protocol::SendCmpct::from_bytes(sendcmpct.payload()),
+                Ok(crate::protocol::SendCmpct::LOW_BANDWIDTH_V2)
+            );
             let ping = read_message(&mut stream);
             assert_eq!(ping.msg_type(), crate::protocol::PING);
             let pong = crate::transport::encode(

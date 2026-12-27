@@ -38,6 +38,7 @@ const _: () = assert!(WINDOW_BLOCK_BYTES_MAX <= crate::p2p_bounds::GLOBAL_MEMORY
 pub(crate) struct DownloadCandidate {
     pub(crate) peer: crate::p2p_bounds::PeerId,
     pub(crate) best: Option<crate::net_processing::PeerBest>,
+    pub(crate) supports_compact_block_v2: bool,
 }
 
 #[derive(Debug)]
@@ -178,11 +179,16 @@ struct WindowStall {
     since: std::time::Instant,
 }
 
+const COMPACT_FALLBACK_HASHES_MAX: usize = crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX * 2;
+
+const _: () = assert!(COMPACT_FALLBACK_HASHES_MAX >= crate::p2p_bounds::BLOCKS_IN_FLIGHT_MAX);
+
 #[derive(Debug)]
 pub(crate) struct BlockDownloader {
     window: Option<DownloadWindow>,
     stalling_timeout: std::time::Duration,
     connect_paused: bool,
+    compact_fallback_hashes: std::collections::VecDeque<bitcoin_hashes::sha256d::Hash>,
 }
 
 impl Default for BlockDownloader {
@@ -203,12 +209,44 @@ impl BlockDownloader {
             window: None,
             stalling_timeout: BLOCK_STALLING_TIMEOUT_DEFAULT,
             connect_paused: false,
+            compact_fallback_hashes: std::collections::VecDeque::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.window = None;
         self.connect_paused = false;
+        self.compact_fallback_hashes.clear();
+    }
+
+    pub(crate) fn mark_compact_fallback(&mut self, hash: bitcoin_hashes::sha256d::Hash) {
+        assert!(self.compact_fallback_hashes.len() <= COMPACT_FALLBACK_HASHES_MAX);
+        if self.compact_fallback_hashes.contains(&hash) {
+            return;
+        }
+        if self.compact_fallback_hashes.len() == COMPACT_FALLBACK_HASHES_MAX {
+            let _ = self.compact_fallback_hashes.pop_front();
+        }
+        self.compact_fallback_hashes.push_back(hash);
+        assert!(self.compact_fallback_hashes.len() <= COMPACT_FALLBACK_HASHES_MAX);
+    }
+
+    fn is_compact_fallback(&self, hash: bitcoin_hashes::sha256d::Hash) -> bool {
+        self.compact_fallback_hashes.contains(&hash)
+    }
+
+    pub(crate) fn find_in_flight_position(
+        &self,
+        peer: crate::p2p_bounds::PeerId,
+        hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Option<crate::chain::BlockPosition> {
+        let window = self.window.as_ref()?;
+        let entry = window.peers.get(&peer)?;
+        entry
+            .positions
+            .iter()
+            .copied()
+            .find(|position| position.hash() == hash)
     }
 
     pub(crate) fn is_connect_paused(&self) -> bool {
@@ -881,10 +919,35 @@ impl BlockDownloader {
             |height| chain.block_position(height),
             candidates,
             preferred,
+            false,
             now,
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn assign_blocks_with_compact(
+        &mut self,
+        chain: &impl crate::chain::ChainAccess,
+        candidates: &[DownloadCandidate],
+        preferred: Option<crate::p2p_bounds::PeerId>,
+        allow_compact: bool,
+        now: std::time::Instant,
+    ) -> Vec<AssignedRequest> {
+        self.assign_blocks_inner(
+            chain.connected_height(),
+            chain.tip(),
+            |height| chain.block_position(height),
+            candidates,
+            preferred,
+            allow_compact,
+            now,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "block assignment needs connected height, tip, window positions, candidates, preferred peer, compact flag, and clock"
+    )]
     pub(crate) fn assign_blocks_with_positions(
         &mut self,
         connected_height: usize,
@@ -892,6 +955,7 @@ impl BlockDownloader {
         positions: &std::collections::BTreeMap<usize, crate::chain::BlockPosition>,
         candidates: &[DownloadCandidate],
         preferred: Option<crate::p2p_bounds::PeerId>,
+        allow_compact: bool,
         now: std::time::Instant,
     ) -> Vec<AssignedRequest> {
         self.assign_blocks_inner(
@@ -900,10 +964,15 @@ impl BlockDownloader {
             |height| positions.get(&height.get()).copied(),
             candidates,
             preferred,
+            allow_compact,
             now,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inner block assignment needs connected height, tip, position lookup, candidates, preferred peer, compact flag, and clock"
+    )]
     fn assign_blocks_inner(
         &mut self,
         connected_height: usize,
@@ -911,6 +980,7 @@ impl BlockDownloader {
         lookup_position: impl Fn(std::num::NonZeroUsize) -> Option<crate::chain::BlockPosition>,
         candidates: &[DownloadCandidate],
         preferred: Option<crate::p2p_bounds::PeerId>,
+        allow_compact: bool,
         now: std::time::Instant,
     ) -> Vec<AssignedRequest> {
         assert!(candidates.len() <= crate::p2p_bounds::PEERS_COUNT_MAX);
@@ -990,7 +1060,16 @@ impl BlockDownloader {
             let first = iter.next().expect("picked is non-empty");
             let rest: Vec<bitcoin_hashes::sha256d::Hash> =
                 iter.map(|position| position.hash()).collect();
-            let get_data = crate::protocol::GetData::witness_blocks(first.hash(), rest);
+            let use_compact = allow_compact
+                && candidate.supports_compact_block_v2
+                && rest.is_empty()
+                && first.height().get() == tip_height
+                && !self.is_compact_fallback(first.hash());
+            let get_data = if use_compact {
+                crate::protocol::GetData::compact_block(first.hash())
+            } else {
+                crate::protocol::GetData::witness_blocks(first.hash(), rest)
+            };
             requests.push(AssignedRequest {
                 peer: candidate.peer,
                 get_data,
@@ -1741,6 +1820,7 @@ mod tests {
         super::DownloadCandidate {
             peer: crate::p2p_bounds::PeerId::new(id),
             best: None,
+            supports_compact_block_v2: false,
         }
     }
 
@@ -1905,6 +1985,7 @@ mod tests {
                 super::DownloadCandidate {
                     peer: next_staller,
                     best: None,
+                    supports_compact_block_v2: false,
                 },
                 candidate_unknown(2),
             ];
@@ -2587,6 +2668,7 @@ mod tests {
         let c_p1_tip = super::DownloadCandidate {
             peer: p1,
             best: Some(crate::net_processing::PeerBest::for_test(tip_work, total)),
+            supports_compact_block_v2: false,
         };
         let c_p2_behind = super::DownloadCandidate {
             peer: p2,
@@ -2594,6 +2676,7 @@ mod tests {
                 crate::pow::Work::ZERO,
                 20,
             )),
+            supports_compact_block_v2: false,
         };
 
         let assigned = downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_behind], None, t0);
@@ -2610,6 +2693,7 @@ mod tests {
         let c_p2_tip = super::DownloadCandidate {
             peer: p2,
             best: Some(crate::net_processing::PeerBest::for_test(tip_work, total)),
+            supports_compact_block_v2: false,
         };
         loop {
             let heights = downloader.peer_in_flight_heights(p2);
@@ -2636,10 +2720,12 @@ mod tests {
                 new_tip_work,
                 total + 20,
             )),
+            supports_compact_block_v2: false,
         };
         let c_p2_still_behind = super::DownloadCandidate {
             peer: p2,
             best: Some(crate::net_processing::PeerBest::for_test(tip_work, total)),
+            supports_compact_block_v2: false,
         };
         let _ = downloader.assign_blocks(&chain, &[c_p1_new, c_p2_still_behind], None, t0);
         assert_eq!(downloader.active_stalling_peer(), None);
@@ -2650,6 +2736,7 @@ mod tests {
                 new_tip_work,
                 total + 20,
             )),
+            supports_compact_block_v2: false,
         };
         let _ = downloader.assign_blocks(&chain, &[c_p1_new, c_p2_new], None, t0);
         assert_eq!(downloader.active_stalling_peer(), Some(p1));
@@ -3082,6 +3169,7 @@ mod tests {
         let c_p1_tip = super::DownloadCandidate {
             peer: p1,
             best: Some(crate::net_processing::PeerBest::for_test(tip_work, 83)),
+            supports_compact_block_v2: false,
         };
         let c_p2_behind = super::DownloadCandidate {
             peer: p2,
@@ -3089,6 +3177,7 @@ mod tests {
                 crate::pow::Work::ZERO,
                 81,
             )),
+            supports_compact_block_v2: false,
         };
         let behind_while_full =
             downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_behind], None, t0);
@@ -3098,6 +3187,7 @@ mod tests {
         let c_p2_tip = super::DownloadCandidate {
             peer: p2,
             best: Some(crate::net_processing::PeerBest::for_test(tip_work, 83)),
+            supports_compact_block_v2: false,
         };
         let stalled = downloader.assign_blocks(&chain, &[c_p1_tip, c_p2_tip], None, t0);
         assert!(stalled.is_empty());
@@ -3130,6 +3220,7 @@ mod tests {
                 chain.tip().work(),
                 5,
             )),
+            supports_compact_block_v2: false,
         };
 
         let reqs = downloader.assign_blocks(&chain, &[candidate], None, now);
@@ -3138,5 +3229,46 @@ mod tests {
             downloader.peer_in_flight_heights(p1),
             (1..=16).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn schedules_compact_block_for_tip_outside_ibd_and_falls_back() {
+        let mut chain = crate::chain::Chain::new(crate::chainparams::Network::Regtest);
+        let mined = mine_regtest_blocks(crate::chainparams::Network::Regtest.genesis(), 1, 1, 0);
+        extend_chain(&mut chain, &mined);
+
+        let now = std::time::Instant::now();
+        let p1 = crate::p2p_bounds::PeerId::new(1);
+        let v2_peer = super::DownloadCandidate {
+            peer: p1,
+            best: Some(crate::net_processing::PeerBest::for_test(
+                chain.tip().work(),
+                1,
+            )),
+            supports_compact_block_v2: true,
+        };
+
+        let mut ibd_downloader = super::BlockDownloader::new();
+        let ibd_reqs =
+            ibd_downloader.assign_blocks_with_compact(&chain, &[v2_peer], None, false, now);
+        assert_eq!(ibd_reqs.len(), 1);
+        assert!(!ibd_reqs[0].get_data.is_compact());
+
+        let mut tip_downloader = super::BlockDownloader::new();
+        let tip_reqs =
+            tip_downloader.assign_blocks_with_compact(&chain, &[v2_peer], None, true, now);
+        assert_eq!(tip_reqs.len(), 1);
+        assert!(tip_reqs[0].get_data.is_compact());
+
+        let tip_hash = mined[0].header.hash();
+        let position = tip_downloader
+            .find_in_flight_position(p1, tip_hash)
+            .unwrap();
+        tip_downloader.shed_in_flight(p1, position, now, 0);
+        tip_downloader.mark_compact_fallback(tip_hash);
+        let fallback_reqs =
+            tip_downloader.assign_blocks_with_compact(&chain, &[v2_peer], None, true, now);
+        assert_eq!(fallback_reqs.len(), 1);
+        assert!(!fallback_reqs[0].get_data.is_compact());
     }
 }

@@ -12,6 +12,8 @@ const INV_TYPE_TX: u32 = 1;
 
 const INV_TYPE_BLOCK: u32 = 2;
 
+pub(crate) const INV_TYPE_CMPCT_BLOCK: u32 = 4;
+
 const INV_TYPE_WTX: u32 = 5;
 
 const INV_TYPE_WITNESS_TX: u32 = 0x4000_0001;
@@ -42,6 +44,7 @@ pub(crate) const PROOF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_HASHES_MA
 #[cfg(any(test, fuzzing))]
 pub(crate) const LEAF_BITMAP_BYTES_MAX: usize = crate::utreexo::PROOF_TARGETS_MAX.div_ceil(8);
 
+const _: () = assert!(INV_TYPE_CMPCT_BLOCK == 4);
 const _: () = assert!(INV_TYPE_WITNESS_BLOCK == INV_TYPE_BLOCK | (1 << 30));
 const _: () = assert!(INV_TYPE_WITNESS_TX == INV_TYPE_TX | (1 << 30));
 #[cfg(test)]
@@ -99,6 +102,10 @@ message_types! {
     TX = "tx",
     NOTFOUND = "notfound",
     FEEFILTER = "feefilter",
+    SENDCMPCT = "sendcmpct",
+    CMPCTBLOCK = "cmpctblock",
+    GETBLOCKTXN = "getblocktxn",
+    BLOCKTXN = "blocktxn",
 }
 
 pub(crate) const SENDTXRCNCL: MessageType = MessageType::from_name("sendtxrcncl");
@@ -405,19 +412,56 @@ impl Encode for GetHeaders {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GetDataKind {
+    WitnessBlock,
+    CompactBlock,
+}
+
+impl GetDataKind {
+    const fn inv_type(self) -> u32 {
+        match self {
+            GetDataKind::WitnessBlock => INV_TYPE_WITNESS_BLOCK,
+            GetDataKind::CompactBlock => INV_TYPE_CMPCT_BLOCK,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GetData {
-    first: bitcoin_hashes::sha256d::Hash,
-    rest: Vec<bitcoin_hashes::sha256d::Hash>,
+pub(crate) enum GetData {
+    WitnessBlocks {
+        first: bitcoin_hashes::sha256d::Hash,
+        rest: Vec<bitcoin_hashes::sha256d::Hash>,
+    },
+    CompactBlock(bitcoin_hashes::sha256d::Hash),
 }
 
 impl GetData {
+    pub(crate) fn kind(&self) -> GetDataKind {
+        match self {
+            GetData::WitnessBlocks { .. } => GetDataKind::WitnessBlock,
+            GetData::CompactBlock(_) => GetDataKind::CompactBlock,
+        }
+    }
+
     pub(crate) fn count(&self) -> usize {
-        1 + self.rest.len()
+        match self {
+            GetData::WitnessBlocks { rest, .. } => 1 + rest.len(),
+            GetData::CompactBlock(_) => 1,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_compact(&self) -> bool {
+        self.kind() == GetDataKind::CompactBlock
     }
 
     pub(crate) fn hashes(&self) -> impl Iterator<Item = &bitcoin_hashes::sha256d::Hash> {
-        std::iter::once(&self.first).chain(&self.rest)
+        let (first, rest) = match self {
+            GetData::WitnessBlocks { first, rest } => (first, rest.as_slice()),
+            GetData::CompactBlock(hash) => (hash, [].as_slice()),
+        };
+        std::iter::once(first).chain(rest)
     }
 
     pub(crate) fn witness_blocks(
@@ -425,7 +469,11 @@ impl GetData {
         rest: Vec<bitcoin_hashes::sha256d::Hash>,
     ) -> GetData {
         assert!(rest.len() < INV_COUNT_MAX);
-        GetData { first, rest }
+        GetData::WitnessBlocks { first, rest }
+    }
+
+    pub(crate) fn compact_block(hash: bitcoin_hashes::sha256d::Hash) -> GetData {
+        GetData::CompactBlock(hash)
     }
 }
 
@@ -437,8 +485,9 @@ impl Encode for GetData {
         crate::serialize::write_compact_size(out, count);
         let entries_start = out.len();
         out.reserve(entries_size);
+        let inv_type = self.kind().inv_type();
         for hash in self.hashes() {
-            INV_TYPE_WITNESS_BLOCK.encode(out);
+            inv_type.encode(out);
             hash.encode(out);
         }
         assert_eq!(out.len() - entries_start, entries_size);
@@ -675,7 +724,6 @@ impl Encode for TxEntries {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotFoundError {
     Payload(crate::serialize::Error),
@@ -683,7 +731,6 @@ pub(crate) enum NotFoundError {
     TrailingBytes(usize),
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for NotFoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -698,23 +745,19 @@ impl std::fmt::Display for NotFoundError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for NotFoundError {}
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InvItem {
     pub(crate) inv_type: u32,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct NotFound {
     items: Vec<InvItem>,
 }
 
-#[cfg(any(test, fuzzing))]
 impl NotFound {
     #[cfg(test)]
     pub(crate) fn utreexo_proof(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
@@ -727,6 +770,15 @@ impl NotFound {
     }
 
     #[cfg(test)]
+    pub(crate) fn compact_block(block_hash: bitcoin_hashes::sha256d::Hash) -> Self {
+        Self {
+            items: vec![InvItem {
+                inv_type: INV_TYPE_CMPCT_BLOCK,
+                hash: block_hash,
+            }],
+        }
+    }
+
     pub(crate) fn items(&self) -> &[InvItem] {
         &self.items
     }
@@ -770,6 +822,550 @@ impl Encode for NotFound {
             item.hash.encode(out);
         }
         assert_eq!(out.len() - entries_start, entries_size);
+    }
+}
+
+pub(crate) const COMPACT_BLOCK_VERSION_2: u64 = 2;
+
+const SENDCMPCT_PAYLOAD_BYTES: usize = 1 + size_of::<u64>();
+
+const _: () = assert!(SENDCMPCT_PAYLOAD_BYTES == 9);
+const _: () = assert!(COMPACT_BLOCK_VERSION_2 == 2);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SendCmpct {
+    pub(crate) announce: bool,
+    pub(crate) version: u64,
+}
+
+impl SendCmpct {
+    pub(crate) const LOW_BANDWIDTH_V2: Self = Self {
+        announce: false,
+        version: COMPACT_BLOCK_VERSION_2,
+    };
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        let start = input.len();
+        let announce = bool::decode(input)?;
+        let version = u64::decode(input)?;
+        assert_eq!(start - input.len(), SENDCMPCT_PAYLOAD_BYTES);
+        Ok(Self { announce, version })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, crate::serialize::Error> {
+        let mut input = bytes;
+        let message = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(crate::serialize::Error::UnexpectedEnd);
+        }
+        Ok(message)
+    }
+}
+
+impl Encode for SendCmpct {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let start = out.len();
+        self.announce.encode(out);
+        self.version.encode(out);
+        assert_eq!(out.len() - start, SENDCMPCT_PAYLOAD_BYTES);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ShortTxId([u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES]);
+
+impl ShortTxId {
+    #[cfg(test)]
+    pub(crate) const fn from_bytes(
+        bytes: [u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES],
+    ) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) const fn from_siphash(hash: u64) -> Self {
+        let [b0, b1, b2, b3, b4, b5, _, _] = hash.to_le_bytes();
+        Self([b0, b1, b2, b3, b4, b5])
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_bytes(&self) -> &[u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES] {
+        &self.0
+    }
+}
+
+impl Encode for ShortTxId {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.0);
+    }
+}
+
+impl Decode for ShortTxId {
+    fn decode(input: &mut &[u8]) -> Result<Self, crate::serialize::Error> {
+        let bytes = <[u8; crate::p2p_bounds::COMPACT_BLOCK_SHORT_ID_BYTES]>::decode(input)?;
+        Ok(Self(bytes))
+    }
+}
+
+fn decode_differential_index(
+    last_index: Option<usize>,
+    diff: usize,
+    limit: usize,
+) -> Option<usize> {
+    assert!(limit <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+    let absolute = match last_index {
+        None => diff,
+        Some(prev) => prev.checked_add(diff).and_then(|sum| sum.checked_add(1))?,
+    };
+    (absolute < limit).then_some(absolute)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefilledTransaction {
+    index: usize,
+    transaction: crate::transaction::Transaction,
+}
+
+impl PrefilledTransaction {
+    #[cfg(test)]
+    pub(crate) fn new(index: usize, transaction: crate::transaction::Transaction) -> Self {
+        assert!(index < crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        Self { index, transaction }
+    }
+
+    pub(crate) fn index(&self) -> usize {
+        assert!(self.index < crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        self.index
+    }
+
+    pub(crate) fn transaction(&self) -> &crate::transaction::Transaction {
+        &self.transaction
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpctBlockError {
+    Payload(crate::serialize::Error),
+    TooManyShortIds(usize),
+    TooManyPrefilled(usize),
+    TooManyTransactions(usize),
+    EmptyBlock,
+    InvalidDiffIndex,
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for CmpctBlockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CmpctBlockError::Payload(error) => write!(f, "cmpctblock payload: {error}"),
+            CmpctBlockError::TooManyShortIds(count) => write!(
+                f,
+                "{count} compact block short ids exceeds {}",
+                crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX
+            ),
+            CmpctBlockError::TooManyPrefilled(count) => write!(
+                f,
+                "{count} compact block prefilled transactions exceeds {}",
+                crate::p2p_bounds::COMPACT_BLOCK_PREFILLED_TXS_MAX
+            ),
+            CmpctBlockError::TooManyTransactions(count) => write!(
+                f,
+                "{count} compact block transactions exceeds {}",
+                crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX
+            ),
+            CmpctBlockError::EmptyBlock => write!(f, "compact block has no transactions"),
+            CmpctBlockError::InvalidDiffIndex => {
+                write!(f, "compact block has out-of-range differential index")
+            }
+            CmpctBlockError::TrailingBytes(remaining) => {
+                write!(f, "cmpctblock payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CmpctBlockError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CmpctBlock {
+    header: crate::block::BlockHeader,
+    nonce: u64,
+    short_ids: Vec<ShortTxId>,
+    prefilled_txns: Vec<PrefilledTransaction>,
+}
+
+impl CmpctBlock {
+    #[cfg(test)]
+    pub(crate) fn new(
+        header: crate::block::BlockHeader,
+        nonce: u64,
+        short_ids: Vec<ShortTxId>,
+        prefilled_txns: Vec<PrefilledTransaction>,
+    ) -> Result<Self, CmpctBlockError> {
+        if crate::p2p_bounds::check_compact_short_ids_count(short_ids.len()).is_err() {
+            return Err(CmpctBlockError::TooManyShortIds(short_ids.len()));
+        }
+        if crate::p2p_bounds::check_compact_prefilled_count(prefilled_txns.len()).is_err() {
+            return Err(CmpctBlockError::TooManyPrefilled(prefilled_txns.len()));
+        }
+        let total_txs = short_ids
+            .len()
+            .checked_add(prefilled_txns.len())
+            .ok_or(CmpctBlockError::TooManyTransactions(usize::MAX))?;
+        if total_txs == 0 {
+            return Err(CmpctBlockError::EmptyBlock);
+        }
+        if crate::p2p_bounds::check_compact_block_txn_count(total_txs).is_err() {
+            return Err(CmpctBlockError::TooManyTransactions(total_txs));
+        }
+        let mut last_index: Option<usize> = None;
+        for prefilled in &prefilled_txns {
+            if prefilled.index >= total_txs {
+                return Err(CmpctBlockError::InvalidDiffIndex);
+            }
+            if let Some(prev) = last_index
+                && prefilled.index <= prev
+            {
+                return Err(CmpctBlockError::InvalidDiffIndex);
+            }
+            last_index = Some(prefilled.index);
+        }
+        Ok(Self {
+            header,
+            nonce,
+            short_ids,
+            prefilled_txns,
+        })
+    }
+
+    pub(crate) fn header(&self) -> crate::block::BlockHeader {
+        self.header
+    }
+
+    pub(crate) fn nonce(&self) -> u64 {
+        self.nonce
+    }
+
+    pub(crate) fn short_ids(&self) -> &[ShortTxId] {
+        &self.short_ids
+    }
+
+    pub(crate) fn prefilled_txns(&self) -> &[PrefilledTransaction] {
+        &self.prefilled_txns
+    }
+
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, CmpctBlockError> {
+        let header = crate::block::BlockHeader::decode(input).map_err(CmpctBlockError::Payload)?;
+        let nonce = u64::decode(input).map_err(CmpctBlockError::Payload)?;
+
+        let short_id_count =
+            crate::serialize::read_compact_size(input).map_err(CmpctBlockError::Payload)?;
+        if crate::p2p_bounds::check_compact_short_ids_count(short_id_count).is_err() {
+            return Err(CmpctBlockError::TooManyShortIds(short_id_count));
+        }
+        let mut short_ids = Vec::with_capacity(short_id_count.min(1024));
+        for _ in 0..short_id_count {
+            short_ids.push(ShortTxId::decode(input).map_err(CmpctBlockError::Payload)?);
+        }
+        assert_eq!(short_ids.len(), short_id_count);
+
+        let prefilled_count =
+            crate::serialize::read_compact_size(input).map_err(CmpctBlockError::Payload)?;
+        if crate::p2p_bounds::check_compact_prefilled_count(prefilled_count).is_err() {
+            return Err(CmpctBlockError::TooManyPrefilled(prefilled_count));
+        }
+        let total_txs = short_id_count
+            .checked_add(prefilled_count)
+            .ok_or(CmpctBlockError::TooManyTransactions(usize::MAX))?;
+        if total_txs == 0 {
+            return Err(CmpctBlockError::EmptyBlock);
+        }
+        if crate::p2p_bounds::check_compact_block_txn_count(total_txs).is_err() {
+            return Err(CmpctBlockError::TooManyTransactions(total_txs));
+        }
+
+        let mut prefilled_txns = Vec::with_capacity(prefilled_count.min(64));
+        let mut last_index: Option<usize> = None;
+        for _ in 0..prefilled_count {
+            let diff_index =
+                crate::serialize::read_compact_size(input).map_err(CmpctBlockError::Payload)?;
+            let transaction =
+                crate::transaction::Transaction::decode(input).map_err(CmpctBlockError::Payload)?;
+            let absolute_index = decode_differential_index(last_index, diff_index, total_txs)
+                .ok_or(CmpctBlockError::InvalidDiffIndex)?;
+            last_index = Some(absolute_index);
+            prefilled_txns.push(PrefilledTransaction {
+                index: absolute_index,
+                transaction,
+            });
+        }
+        assert_eq!(prefilled_txns.len(), prefilled_count);
+        Ok(Self {
+            header,
+            nonce,
+            short_ids,
+            prefilled_txns,
+        })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, CmpctBlockError> {
+        let mut input = bytes;
+        let block = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(CmpctBlockError::TrailingBytes(input.len()));
+        }
+        Ok(block)
+    }
+
+    pub(crate) fn total_tx_count(&self) -> usize {
+        let total = self.short_ids.len() + self.prefilled_txns.len();
+        assert!(total >= 1);
+        assert!(total <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        total
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+impl Encode for CmpctBlock {
+    fn encode(&self, out: &mut Vec<u8>) {
+        let total_txs = self.total_tx_count();
+        assert!(self.short_ids.len() <= crate::p2p_bounds::COMPACT_BLOCK_SHORT_IDS_MAX);
+        assert!(self.prefilled_txns.len() <= crate::p2p_bounds::COMPACT_BLOCK_PREFILLED_TXS_MAX);
+        self.header.encode(out);
+        self.nonce.encode(out);
+        crate::serialize::write_compact_size(out, self.short_ids.len());
+        for short_id in &self.short_ids {
+            short_id.encode(out);
+        }
+        crate::serialize::write_compact_size(out, self.prefilled_txns.len());
+        let mut prev: Option<usize> = None;
+        for prefilled in &self.prefilled_txns {
+            assert!(prefilled.index < total_txs);
+            let diff = match prev {
+                None => prefilled.index,
+                Some(previous) => {
+                    assert!(prefilled.index > previous);
+                    prefilled.index - previous - 1
+                }
+            };
+            crate::serialize::write_compact_size(out, diff);
+            prefilled.transaction.encode(out);
+            prev = Some(prefilled.index);
+        }
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GetBlockTxnError {
+    Payload(crate::serialize::Error),
+    Empty,
+    TooManyIndexes(usize),
+    InvalidDiffIndex,
+    TrailingBytes(usize),
+}
+
+#[cfg(any(test, fuzzing))]
+impl std::fmt::Display for GetBlockTxnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GetBlockTxnError::Payload(error) => write!(f, "getblocktxn payload: {error}"),
+            GetBlockTxnError::Empty => write!(f, "getblocktxn has no indexes"),
+            GetBlockTxnError::TooManyIndexes(count) => write!(
+                f,
+                "{count} getblocktxn indexes exceeds {}",
+                crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX
+            ),
+            GetBlockTxnError::InvalidDiffIndex => {
+                write!(f, "getblocktxn has out-of-range differential index")
+            }
+            GetBlockTxnError::TrailingBytes(remaining) => {
+                write!(f, "getblocktxn payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+impl std::error::Error for GetBlockTxnError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GetBlockTxn {
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    indexes: Vec<usize>,
+}
+
+impl GetBlockTxn {
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        indexes: Vec<usize>,
+    ) -> GetBlockTxn {
+        assert!(!indexes.is_empty());
+        assert!(indexes.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        for pair in indexes.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+        assert!(
+            *indexes.last().expect("indexes is non-empty")
+                < crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX
+        );
+        GetBlockTxn {
+            block_hash,
+            indexes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    #[cfg(test)]
+    pub(crate) fn indexes(&self) -> &[usize] {
+        &self.indexes
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, GetBlockTxnError> {
+        let block_hash =
+            bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetBlockTxnError::Payload)?;
+        let count =
+            crate::serialize::read_compact_size(input).map_err(GetBlockTxnError::Payload)?;
+        if count == 0 {
+            return Err(GetBlockTxnError::Empty);
+        }
+        if crate::p2p_bounds::check_compact_block_txn_count(count).is_err() {
+            return Err(GetBlockTxnError::TooManyIndexes(count));
+        }
+        let mut indexes = Vec::with_capacity(count.min(1024));
+        let mut last_index: Option<usize> = None;
+        for _ in 0..count {
+            let diff =
+                crate::serialize::read_compact_size(input).map_err(GetBlockTxnError::Payload)?;
+            let absolute = decode_differential_index(
+                last_index,
+                diff,
+                crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX,
+            )
+            .ok_or(GetBlockTxnError::InvalidDiffIndex)?;
+            last_index = Some(absolute);
+            indexes.push(absolute);
+        }
+        assert_eq!(indexes.len(), count);
+        Ok(Self {
+            block_hash,
+            indexes,
+        })
+    }
+
+    #[cfg(any(test, fuzzing))]
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, GetBlockTxnError> {
+        let mut input = bytes;
+        let request = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(GetBlockTxnError::TrailingBytes(input.len()));
+        }
+        Ok(request)
+    }
+}
+
+impl Encode for GetBlockTxn {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(!self.indexes.is_empty());
+        assert!(self.indexes.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        self.block_hash.encode(out);
+        crate::serialize::write_compact_size(out, self.indexes.len());
+        let mut prev: Option<usize> = None;
+        for &index in &self.indexes {
+            assert!(index < crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+            let diff = match prev {
+                None => index,
+                Some(previous) => {
+                    assert!(index > previous);
+                    index - previous - 1
+                }
+            };
+            crate::serialize::write_compact_size(out, diff);
+            prev = Some(index);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockTxnError {
+    Payload(crate::serialize::Error),
+    TooManyTransactions(usize),
+    CountMismatch { expected: usize, actual: usize },
+    TrailingBytes(usize),
+}
+
+impl std::fmt::Display for BlockTxnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BlockTxnError::Payload(error) => write!(f, "blocktxn payload: {error}"),
+            BlockTxnError::TooManyTransactions(count) => write!(
+                f,
+                "{count} blocktxn transactions exceeds {}",
+                crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX
+            ),
+            BlockTxnError::CountMismatch { expected, actual } => write!(
+                f,
+                "blocktxn returned {actual} transactions, expected {expected}"
+            ),
+            BlockTxnError::TrailingBytes(remaining) => {
+                write!(f, "blocktxn payload has {remaining} trailing bytes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BlockTxnError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockTxn {
+    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
+    pub(crate) transactions: Vec<crate::transaction::Transaction>,
+}
+
+impl BlockTxn {
+    pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockTxnError> {
+        let block_hash =
+            bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockTxnError::Payload)?;
+        let count = crate::serialize::read_compact_size(input).map_err(BlockTxnError::Payload)?;
+        if crate::p2p_bounds::check_compact_block_txn_count(count).is_err() {
+            return Err(BlockTxnError::TooManyTransactions(count));
+        }
+        let mut transactions = Vec::with_capacity(count.min(64));
+        for _ in 0..count {
+            let tx =
+                crate::transaction::Transaction::decode(input).map_err(BlockTxnError::Payload)?;
+            transactions.push(tx);
+        }
+        assert_eq!(transactions.len(), count);
+        Ok(Self {
+            block_hash,
+            transactions,
+        })
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, BlockTxnError> {
+        let mut input = bytes;
+        let block_txn = Self::decode(&mut input)?;
+        if !input.is_empty() {
+            return Err(BlockTxnError::TrailingBytes(input.len()));
+        }
+        Ok(block_txn)
+    }
+}
+
+#[cfg(any(test, fuzzing))]
+impl Encode for BlockTxn {
+    fn encode(&self, out: &mut Vec<u8>) {
+        assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        self.block_hash.encode(out);
+        crate::serialize::write_compact_size(out, self.transactions.len());
+        for tx in &self.transactions {
+            tx.encode(out);
+        }
     }
 }
 
