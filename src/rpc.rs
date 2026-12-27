@@ -1798,6 +1798,13 @@ fn forbidden_method_response(method: &str) -> crate::http::Response {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RouteHead<'a> {
+    method: &'a str,
+    target: &'a str,
+    authorization: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route<'a> {
     Rest,
     Rpc { user: &'a str },
@@ -1808,6 +1815,27 @@ impl Route<'_> {
         match self {
             Route::Rest => BODY_LENGTH_MAX,
             Route::Rpc { .. } => BLOCK_BODY_LENGTH_MAX,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteRejection {
+    NotFound,
+    MethodNotAllowed { allow: &'static str },
+    Unauthorized,
+}
+
+impl RouteRejection {
+    fn into_response(self) -> crate::http::Response {
+        match self {
+            RouteRejection::NotFound => crate::http::Response::NotFound,
+            RouteRejection::MethodNotAllowed { allow } => {
+                crate::http::Response::MethodNotAllowed { allow }
+            }
+            RouteRejection::Unauthorized => crate::http::Response::Unauthorized {
+                authenticate: WWW_AUTHENTICATE,
+            },
         }
     }
 }
@@ -2054,7 +2082,16 @@ impl Server {
                 denied(denial)
             },
             |head| self.check_head(head, &denied),
-            async |request| self.answer_with_denial(request, &denied).await,
+            async |request| {
+                let route = self
+                    .route(RouteHead {
+                        method: request.method,
+                        target: request.target,
+                        authorization: request.authorization,
+                    })
+                    .expect("check_head already routed this request");
+                self.answer_routed(route, request, &denied).await
+            },
             |failure| failed(Failure::of(failure)),
             || self.is_stopping(),
         )
@@ -2066,40 +2103,48 @@ impl Server {
         head: crate::http::RequestHead<'_>,
         on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
     ) -> Result<crate::http::HeadDecision, E> {
-        match self.route(head.method, head.target, head.authorization) {
-            Ok(route) => Ok(crate::http::HeadDecision::ReadBody(route.body_length_max())),
-            Err(response) => {
-                if matches!(response, crate::http::Response::Unauthorized { .. }) {
-                    on_denial(Denial::Auth { peer: head.peer })?;
-                }
+        match self.route(RouteHead {
+            method: head.method,
+            target: head.target,
+            authorization: head.authorization,
+        }) {
+            Ok(route) => {
+                let body_length_max = route.body_length_max();
+                assert!(body_length_max >= BODY_LENGTH_MAX);
+                Ok(crate::http::HeadDecision::ReadBody(body_length_max))
+            }
+            Err(rejection) => {
+                let response = match rejection {
+                    RouteRejection::Unauthorized => {
+                        on_denial(Denial::Auth { peer: head.peer })?;
+                        rejection.into_response()
+                    }
+                    RouteRejection::NotFound | RouteRejection::MethodNotAllowed { .. } => {
+                        rejection.into_response()
+                    }
+                };
                 Ok(crate::http::HeadDecision::Respond(response))
             }
         }
     }
 
-    fn route(
-        &self,
-        method: &str,
-        target: &str,
-        authorization: Option<&str>,
-    ) -> Result<Route<'_>, crate::http::Response> {
-        if self.rest && target.starts_with(crate::rest::PREFIX) {
-            if method != "GET" {
-                return Err(crate::http::Response::MethodNotAllowed { allow: "GET" });
+    fn route(&self, head: RouteHead<'_>) -> Result<Route<'_>, RouteRejection> {
+        if self.rest && head.target.starts_with(crate::rest::PREFIX) {
+            if head.method != "GET" {
+                return Err(RouteRejection::MethodNotAllowed { allow: "GET" });
             }
             return Ok(Route::Rest);
         }
-        if target != "/" {
-            return Err(crate::http::Response::NotFound);
+        if head.target != "/" {
+            return Err(RouteRejection::NotFound);
         }
-        if method != "POST" {
-            return Err(crate::http::Response::MethodNotAllowed { allow: "POST" });
+        if head.method != "POST" {
+            return Err(RouteRejection::MethodNotAllowed { allow: "POST" });
         }
-        let Some(user) = self.authorized(authorization) else {
-            return Err(crate::http::Response::Unauthorized {
-                authenticate: WWW_AUTHENTICATE,
-            });
+        let Some(user) = self.authorized(head.authorization) else {
+            return Err(RouteRejection::Unauthorized);
         };
+        assert!(!user.is_empty());
         Ok(Route::Rpc { user })
     }
 
@@ -2133,31 +2178,48 @@ impl Server {
 
     #[cfg(any(test, fuzzing))]
     async fn answer(&self, request: crate::http::Request<'_>) -> crate::http::Answer<'_> {
-        match self
-            .answer_with_denial(request, &|_| Ok::<(), std::convert::Infallible>(()))
-            .await
-        {
-            Ok(answer) => answer,
-            Err(never) => match never {},
+        match self.route(RouteHead {
+            method: request.method,
+            target: request.target,
+            authorization: request.authorization,
+        }) {
+            Ok(route) => match self
+                .answer_routed(route, request, &|_| Ok::<(), std::convert::Infallible>(()))
+                .await
+            {
+                Ok(answer) => answer,
+                Err(never) => match never {},
+            },
+            Err(rejection) => rejection.into_response().into(),
         }
     }
 
-    async fn answer_with_denial<E>(
+    async fn answer_routed<E>(
         &self,
+        route: Route<'_>,
         request: crate::http::Request<'_>,
         on_denial: &impl Fn(Denial<'_>) -> Result<(), E>,
     ) -> Result<crate::http::Answer<'_>, E> {
-        match self.route(request.method, request.target, request.authorization) {
-            Ok(Route::Rest) => Ok(crate::rest::answer(
-                &self.chain,
-                &self.block_reads,
-                || self.get_blockchain_info(),
-                request.target,
-            )
-            .await
-            .into()),
-            Ok(Route::Rpc { user }) => self.answer_rpc(request.body, user, on_denial).await,
-            Err(response) => Ok(response.into()),
+        match route {
+            Route::Rest => {
+                assert!(self.rest);
+                assert!(request.target.starts_with(crate::rest::PREFIX));
+                assert_eq!(request.method, "GET");
+                Ok(crate::rest::answer(
+                    &self.chain,
+                    &self.block_reads,
+                    || self.get_blockchain_info(),
+                    request.target,
+                )
+                .await
+                .into())
+            }
+            Route::Rpc { user } => {
+                assert_eq!(request.target, "/");
+                assert_eq!(request.method, "POST");
+                assert!(!user.is_empty());
+                self.answer_rpc(request.body, user, on_denial).await
+            }
         }
     }
 
@@ -6772,7 +6834,9 @@ mod tests {
                     target: "/rest/chaininfo.json",
                     authorization: Some(&basic_auth(&server)),
                 },
-                &|_| Ok::<(), std::convert::Infallible>(()),
+                &|denial| -> Result<(), std::convert::Infallible> {
+                    unreachable!("REST request is not denied: {denial:?}");
+                },
             ),
             Ok(crate::http::HeadDecision::ReadBody(super::BODY_LENGTH_MAX))
         );
@@ -14689,6 +14753,79 @@ mod tests {
             .expect("serve must not hang on active wait when auth denial callback fails");
             assert_eq!(result, Err("auth-denial-log-failed"));
             assert_eq!(denied_peer.get(), expected_peer.get());
+        });
+    }
+
+    #[test]
+    fn keep_alive_connection_reports_auth_denial_with_same_peer_and_closes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let chain =
+            crate::chain_owner::test_support::TestChain::new(crate::chainparams::Network::Regtest);
+        let alice_auth = super::RpcAuth::parse(
+            "alice:f7efda5c189b999524f151318c0c86d5$6dcbfd927b54a01434d4c56e91fd0ea6e9a9f3122d6cbab322f9858bddd5210e",
+        )
+        .unwrap();
+        let config = super::AuthConfig::new(None, vec![alice_auth]).unwrap();
+        let server = start_server(&chain, config).unwrap();
+        let good_basic = encode_base64(b"alice:correct:horse");
+        let wrong_basic = encode_base64(b"alice:wrong");
+
+        runtime.block_on(async {
+            let listener = super::Server::listen("127.0.0.1:0".parse().unwrap()).unwrap();
+            let address = listener.local_addr().unwrap();
+            let recorded_peers = std::cell::RefCell::new(Vec::new());
+            let serve = server.serve(
+                listener,
+                |failure| -> Result<(), super::Failure> { Err(failure) },
+                |denial| -> Result<(), super::Failure> {
+                    match denial {
+                        super::Denial::Auth { peer } => recorded_peers.borrow_mut().push(peer),
+                        other => panic!("unexpected denial: {other:?}"),
+                    }
+                    Ok(())
+                },
+            );
+            let client_peer = std::cell::Cell::new(None);
+            let check = async {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                client_peer.set(Some(stream.local_addr().unwrap()));
+
+                let good_body = r#"{"jsonrpc":"2.0","id":1,"method":"getblockcount","params":[]}"#;
+                let good_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {good_basic}\r\nContent-Length: {}\r\n\r\n{good_body}",
+                    good_body.len()
+                );
+                let bad_req = format!(
+                    "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {wrong_basic}\r\nContent-Length: 2\r\n\r\n{{}}"
+                );
+                stream.write_all(good_req.as_bytes()).await.unwrap();
+                stream.write_all(bad_req.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+
+                let mut replies = String::new();
+                stream.read_to_string(&mut replies).await.unwrap();
+                let (first, second) = replies
+                    .split_once("\nHTTP/1.1 ")
+                    .expect("keep-alive reply followed by second HTTP response");
+                assert!(first.starts_with("HTTP/1.1 200 OK\r\n"), "{first}");
+                assert!(second.starts_with("401 Unauthorized\r\n"), "{second}");
+                assert!(second.contains("Connection: close\r\n"), "{second}");
+            };
+            let mut serve = std::pin::pin!(serve);
+            let mut check = std::pin::pin!(check);
+            std::future::poll_fn(|context| {
+                assert!(serve.as_mut().poll(context).is_pending());
+                check.as_mut().poll(context)
+            })
+            .await;
+
+            assert_eq!(*recorded_peers.borrow(), [client_peer.get().unwrap()]);
         });
     }
 
