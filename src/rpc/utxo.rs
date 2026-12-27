@@ -346,15 +346,12 @@ fn set_info_params(params: super::Params) -> Result<crate::utxo::UtxoSetHash, su
     Ok(hash)
 }
 
-fn txids_param(
-    value: Option<&crate::json::Value>,
-) -> Result<
-    (
-        bitcoin_hashes::sha256d::Hash,
-        std::collections::HashSet<bitcoin_hashes::sha256d::Hash>,
-    ),
-    super::RpcError,
-> {
+struct RequestedTxids {
+    first: bitcoin_hashes::sha256d::Hash,
+    set: std::collections::HashSet<bitcoin_hashes::sha256d::Hash>,
+}
+
+fn txids_param(value: Option<&crate::json::Value>) -> Result<RequestedTxids, super::RpcError> {
     let value = value
         .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "Missing parameter: txids"))?;
     let crate::json::Value::Array(items) = value else {
@@ -363,17 +360,19 @@ fn txids_param(
             "JSON value is not an array as expected",
         ));
     };
-    if items.is_empty() {
+    let Some((first_item, rest_items)) = items.split_first() else {
         return Err(super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
             "Parameter 'txids' cannot be empty",
         ));
-    }
-    let mut first = None;
+    };
     let mut set = std::collections::HashSet::with_capacity(
-        items.len().min(crate::block::BLOCK_TRANSACTIONS_COUNT_MAX),
+        items.len().min(crate::merkle::PARTIAL_MERKLE_TX_COUNT_MAX),
     );
-    for item in items {
+    let first = super::parse_hash_argument("txid", super::parse_str_param(first_item)?)?;
+    let inserted = set.insert(first);
+    assert!(inserted);
+    for item in rest_items {
         let text = super::parse_str_param(item)?;
         let txid = super::parse_hash_argument("txid", text)?;
         if !set.insert(txid) {
@@ -385,18 +384,20 @@ fn txids_param(
                 ),
             ));
         }
-        first.get_or_insert(txid);
     }
-    let first = first.unwrap_or_else(|| unreachable!());
-    Ok((first, set))
+    assert_eq!(set.len(), items.len());
+    assert!(set.contains(&first));
+    Ok(RequestedTxids { first, set })
 }
 
 fn build_tx_out_proof(
     plan: &crate::chain::BlockReadPlan,
-    requested: &std::collections::HashSet<bitcoin_hashes::sha256d::Hash>,
+    requested: &RequestedTxids,
 ) -> Result<String, super::RpcError> {
     use crate::serialize::Encode;
 
+    assert!(!requested.set.is_empty());
+    assert!(requested.set.contains(&requested.first));
     let raw = plan.read_raw().map_err(super::read_stored_block_error)?;
     let summary = crate::block::Block::scan_summary(&raw).ok_or_else(|| {
         super::RpcError::new(super::RPC_INTERNAL_ERROR, "Block data could not be decoded")
@@ -410,36 +411,96 @@ fn build_tx_out_proof(
     let transactions = summary.transactions.ok_or_else(|| {
         super::RpcError::new(super::RPC_INTERNAL_ERROR, "Block data has no transactions")
     })?;
-    if transactions.txids.len() > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX {
+    if transactions.txids.len() > crate::merkle::PARTIAL_MERKLE_TX_COUNT_MAX {
         return Err(super::RpcError::new(
             super::RPC_INTERNAL_ERROR,
             "Block data transaction count exceeds limit",
         ));
     }
-    let mut found = std::collections::HashSet::with_capacity(requested.len());
+    if requested.set.len() > transactions.txids.len() {
+        return Err(super::RpcError::new(
+            super::RPC_INVALID_ADDRESS_OR_KEY,
+            "Not all transactions found in specified or retrieved block",
+        ));
+    }
+    let mut found = std::collections::HashSet::with_capacity(requested.set.len());
     let mut txid_bytes = Vec::with_capacity(transactions.txids.len());
     let mut matches = Vec::with_capacity(transactions.txids.len());
     for txid in &transactions.txids {
-        let is_match = requested.contains(txid);
+        let is_match = requested.set.contains(txid);
         if is_match {
             found.insert(*txid);
         }
         txid_bytes.push(txid.to_byte_array());
         matches.push(is_match);
     }
-    if found.len() != requested.len() {
+    if found.len() != requested.set.len() {
         return Err(super::RpcError::new(
             super::RPC_INVALID_ADDRESS_OR_KEY,
             "Not all transactions found in specified or retrieved block",
         ));
     }
+    let built = crate::merkle::PartialMerkleTree::build_with_root(&txid_bytes, &matches);
+    if built.root != summary.header.merkle_root {
+        return Err(super::RpcError::new(
+            super::RPC_INTERNAL_ERROR,
+            "Block data merkle root mismatch",
+        ));
+    }
+    assert_eq!(
+        usize::try_from(built.tree.tx_count()).expect("tx_count fits in usize"),
+        transactions.txids.len()
+    );
     let merkle_block = crate::merkle::MerkleBlock {
         header: summary.header,
-        partial_tree: crate::merkle::PartialMerkleTree::build(&txid_bytes, &matches),
+        partial_tree: built.tree,
     };
     let mut encoded = Vec::new();
     merkle_block.encode(&mut encoded);
     Ok(crate::json::hex_lower(&encoded))
+}
+
+enum ParsedTxOutProof {
+    Invalid,
+    Verified {
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        tx_count: std::num::NonZeroU32,
+        matched: Vec<[u8; 32]>,
+    },
+}
+
+fn parse_tx_out_proof(
+    proof_value: Option<&crate::json::Value>,
+) -> Result<ParsedTxOutProof, super::RpcError> {
+    let proof_hex = super::require_str_param(proof_value, "proof")?;
+    let raw = super::hex_bytes(proof_hex).ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_INVALID_PARAMETER,
+            format!("argument must be hexadecimal string (not '{proof_hex}')"),
+        )
+    })?;
+    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw).ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_DESERIALIZATION_ERROR,
+            "MerkleBlock decode failed",
+        )
+    })?;
+    let Some(extracted) = merkle_block.partial_tree.extract_matches() else {
+        return Ok(ParsedTxOutProof::Invalid);
+    };
+    if extracted.root != merkle_block.header.merkle_root {
+        return Ok(ParsedTxOutProof::Invalid);
+    }
+    let tx_count = std::num::NonZeroU32::new(merkle_block.partial_tree.tx_count())
+        .expect("extracted partial merkle tree has non-zero tx_count");
+    assert!(
+        extracted.matched.len() <= usize::try_from(tx_count.get()).expect("tx_count fits in usize")
+    );
+    Ok(ParsedTxOutProof::Verified {
+        block_hash: merkle_block.header.hash(),
+        tx_count,
+        matched: extracted.matched,
+    })
 }
 
 fn require_path_param(
@@ -717,7 +778,7 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [txids_value, blockhash_value] = super::take_params(params, &GET_TX_OUT_PROOF_ARGS)?;
-        let (first_txid, txids) = txids_param(txids_value.as_ref())?;
+        let requested = txids_param(txids_value.as_ref())?;
         let blockhash = super::optional_str_param(blockhash_value.as_ref())?
             .map(super::parse_display_hash)
             .transpose()?;
@@ -737,7 +798,7 @@ impl super::Server {
                     ));
                 }
                 self.chain
-                    .indexed_block_read_plan(first_txid, std::sync::Arc::clone(&read_slot))
+                    .indexed_block_read_plan(requested.first, std::sync::Arc::clone(&read_slot))
                     .await
                     .map_err(super::chain_unavailable)?
                     .map_err(|error| match error {
@@ -751,7 +812,7 @@ impl super::Server {
         };
         let hex = super::run_blocking(move || {
             let _read_slot = read_slot;
-            build_tx_out_proof(&plan, &txids)
+            build_tx_out_proof(&plan, &requested)
         })
         .await??;
         Ok(crate::json::Value::String(hex))
@@ -762,33 +823,25 @@ impl super::Server {
         params: super::Params,
     ) -> Result<crate::json::Value, super::RpcError> {
         let [proof_value] = super::take_params(params, &VERIFY_TX_OUT_PROOF_ARGS)?;
-        let proof_hex = super::require_str_param(proof_value.as_ref(), "proof")?;
-        let raw = super::hex_bytes(proof_hex).ok_or_else(|| {
-            super::RpcError::new(
-                super::RPC_INVALID_PARAMETER,
-                format!("argument must be hexadecimal string (not '{proof_hex}')"),
-            )
-        })?;
-        let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw).ok_or_else(|| {
-            super::RpcError::new(
-                super::RPC_DESERIALIZATION_ERROR,
-                "MerkleBlock decode failed",
-            )
-        })?;
-        let Some(extracted) = merkle_block.partial_tree.extract_matches() else {
+        let ParsedTxOutProof::Verified {
+            block_hash,
+            tx_count: proof_tx_count,
+            matched,
+        } = super::run_blocking(move || parse_tx_out_proof(proof_value.as_ref())).await??
+        else {
             return Ok(crate::json::Value::Array(Vec::new()));
         };
-        if extracted.root != merkle_block.header.merkle_root {
-            return Ok(crate::json::Value::Array(Vec::new()));
-        }
-        let block_hash = merkle_block.header.hash();
         let info = self
             .chain
             .header_info(block_hash)
             .await
             .map_err(super::chain_unavailable)?;
         let Some(crate::chain::HeaderInfo {
-            status: crate::chain::HeaderStatus::Connected { tx_count, .. },
+            status:
+                crate::chain::HeaderStatus::Connected {
+                    tx_count: Some(block_tx_count),
+                    ..
+                },
             ..
         }) = info
         else {
@@ -797,14 +850,15 @@ impl super::Server {
                 "Block not found in chain",
             ));
         };
-        if let Some(tx_count) = tx_count
-            && merkle_block.partial_tree.tx_count() != tx_count.get()
-        {
+        if proof_tx_count != block_tx_count {
             return Ok(crate::json::Value::Array(Vec::new()));
         }
+        assert!(
+            matched.len() <= usize::try_from(block_tx_count.get()).expect("tx_count fits in usize")
+        );
         Ok(crate::json::Value::reversed_hex_array(
-            extracted.matched.len(),
-            extracted.matched.into_iter(),
+            matched.len(),
+            matched.into_iter(),
         ))
     }
 
@@ -1482,6 +1536,32 @@ mod tests {
             "[]"
         );
 
+        let mut oversized_tx_count_bytes = Vec::new();
+        unconnected.header.encode(&mut oversized_tx_count_bytes);
+        ((crate::merkle::PARTIAL_MERKLE_TX_COUNT_MAX + 1) as u32)
+            .encode(&mut oversized_tx_count_bytes);
+        crate::serialize::write_compact_size(&mut oversized_tx_count_bytes, 1);
+        unconnected
+            .header
+            .merkle_root
+            .encode(&mut oversized_tx_count_bytes);
+        crate::serialize::write_string(&mut oversized_tx_count_bytes, &[0x01]);
+        assert_eq!(
+            field(
+                &call(
+                    &plain,
+                    "verifytxoutproof",
+                    &format!(
+                        r#"["{}"]"#,
+                        crate::json::hex_lower(&oversized_tx_count_bytes)
+                    )
+                ),
+                "result"
+            )
+            .to_json(),
+            "[]"
+        );
+
         let unconnected_txid = unconnected
             .transactions
             .as_ref()
@@ -1663,6 +1743,130 @@ mod tests {
             server.stop();
             server.finish_waits().await;
         });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifytxoutproof_rejects_unvalidated_assumeutxo_snapshot_block() {
+        use crate::serialize::Encode;
+
+        let network = crate::chainparams::Network::Regtest;
+        let mut snapshot_blocks = Vec::with_capacity(10);
+        let mut prev = network.genesis();
+        for height in 1usize..=10 {
+            let mut script_sig =
+                crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                    .as_slice()
+                    .to_vec();
+            script_sig.extend_from_slice(&(height as u32).to_le_bytes());
+            let coinbase = crate::transaction::Transaction::new(
+                1,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                        vout: u32::MAX,
+                    },
+                    script_sig,
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 50_0000_0000,
+                    script_pubkey: vec![0x51; 32],
+                }],
+                0,
+            )
+            .unwrap();
+            let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+                version: crate::fixtures::HEADER_VERSION,
+                prev: prev.hash(),
+                merkle_root: crate::merkle::root(vec![coinbase.txid().to_byte_array()]).hash,
+                time: prev.time + 1,
+                ..network.genesis()
+            });
+            prev = header;
+            snapshot_blocks.push(crate::block::Block {
+                header,
+                transactions: Some(crate::block::Transactions {
+                    first: coinbase,
+                    rest: Vec::new(),
+                }),
+            });
+        }
+        let headers: Vec<_> = snapshot_blocks.iter().map(|block| block.header).collect();
+        let clock = u64::from(snapshot_blocks.last().unwrap().header.time) + 1_000;
+
+        let source_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let source_chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(source_storage), clock)
+                .unwrap();
+        let source = crate::chain_owner::test_support::TestChain::from_chain(source_chain);
+        source.extend_at(&headers, clock);
+        source.connect_range(1, &snapshot_blocks);
+        source.flush();
+
+        let dir = std::env::temp_dir().join(format!(
+            "elo-rpc-verifytxoutproof-snapshot-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let snapshot_path = dir.join("utxo.dat");
+        source
+            .block_on(source.handle.dump_tx_out_set(snapshot_path.clone()))
+            .unwrap()
+            .unwrap();
+
+        let target_storage = crate::storage::test_support::SharedSimStorage::new(
+            crate::storage::test_support::SimDisk::new(),
+        );
+        let target_chain =
+            crate::chain::Chain::open_with_storage(network, Box::new(target_storage), clock)
+                .unwrap();
+        let target = crate::chain_owner::test_support::TestChain::from_chain(target_chain);
+        target.extend_at(&headers, clock);
+        target
+            .block_on(target.handle.load_tx_out_set(snapshot_path))
+            .unwrap()
+            .unwrap();
+
+        let tip_block = snapshot_blocks.last().unwrap();
+        let tip_info = target
+            .block_on(target.handle.header_info(tip_block.header.hash()))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            tip_info.status,
+            crate::chain::HeaderStatus::Connected { tx_count: None, .. }
+        ));
+
+        let server = start_server(&target, temp_cookie("verifytxoutproof-snapshot")).unwrap();
+        let forged_proof = crate::merkle::MerkleBlock {
+            header: tip_block.header,
+            partial_tree: crate::merkle::PartialMerkleTree::build(
+                &[tip_block.header.merkle_root],
+                &[true],
+            ),
+        };
+        let mut forged_bytes = Vec::new();
+        forged_proof.encode(&mut forged_bytes);
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"verifytxoutproof","params":["{}"]}}"#,
+            crate::json::hex_lower(&forged_bytes)
+        );
+        let reply = ok_json(post(&server, Some(&basic_auth(&server)), &body));
+        let error = field(&reply, "error");
+        assert_eq!(field(error, "code").as_i64(), Some(-5));
+        assert_eq!(
+            field(error, "message").as_str(),
+            Some("Block not found in chain")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

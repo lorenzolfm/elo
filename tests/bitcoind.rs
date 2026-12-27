@@ -7391,8 +7391,11 @@ fn txoutproof_matches_bitcoind_with_blockhash_and_txindex() {
     let multi_tx2 = array_string(&multi_block, "tx", 2).to_owned();
 
     let datadir = TempDir(
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("elo-txoutproof-{}", std::process::id())),
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-txoutproof-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
     );
     std::fs::create_dir(&datadir.0).unwrap();
 
