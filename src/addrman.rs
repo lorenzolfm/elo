@@ -890,7 +890,7 @@ impl Snapshot {
             assert_eq!(ref_count, new_entry.buckets.refs().as_usize());
             total_bucket_refs += ref_count;
             exact_len +=
-                encoded_entry_common_len(&new_entry.entry) + 1 + ref_count * size_of::<u16>();
+                encoded_entry_common_len(&new_entry.entry) + 1 + size_of_val(active_buckets);
         }
         assert!(total_bucket_refs <= NEW_CAPACITY);
         assert!(exact_len >= FILE_BYTES_MIN, "{exact_len}");
