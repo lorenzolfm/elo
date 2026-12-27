@@ -1617,6 +1617,7 @@ fn find_prefix_in_overlapping_table<G: GridBlockReader>(
     candidates_max: usize,
     out: &mut Vec<TxNum>,
 ) -> Result<(), TxidError> {
+    assert!(candidates_max >= 1);
     assert!(meta.overlaps_prefix(prefix));
     let prefix_u64 = u64::from_le_bytes(prefix);
     if !meta.filter.contains(prefix_u64) {
@@ -1631,27 +1632,41 @@ fn find_prefix_in_overlapping_table<G: GridBlockReader>(
             scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
         }
         TxidTableStorage::Indexed { chunks, .. } => {
+            assert!(chunks.len() >= 2);
+            assert!(chunks.len() <= TXID_INDEX_CHUNKS_MAX);
+            assert_eq!(chunks[0].first_key, meta.min_key);
             let first_after_low = chunks.partition_point(|chunk| chunk.first_key <= low);
             let start_chunk = first_after_low.saturating_sub(1);
-            let end_chunk = chunks.partition_point(|chunk| chunk.first_key <= high);
+            let end_chunk = first_after_low
+                + chunks[first_after_low..].partition_point(|chunk| chunk.first_key <= high);
+            assert!(start_chunk < end_chunk);
+            assert!(end_chunk <= chunks.len());
             let matching = &chunks[start_chunk..end_chunk];
-            assert!(!matching.is_empty());
-            if let [chunk] = matching {
-                let raw = grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
-                let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
-                scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
-            } else {
-                let mut pointers =
-                    Vec::with_capacity(matching.len().min(crate::grid::GRID_IO_BATCH_BLOCKS_MAX));
-                for window in matching.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
-                    pointers.clear();
-                    pointers.extend(window.iter().map(|chunk| chunk.pointer));
-                    let payloads =
-                        grid.read_blocks(&pointers, crate::grid::UserBlockKind::TableData)?;
-                    assert_eq!(payloads.len(), pointers.len());
-                    for raw in &payloads {
-                        let entries = parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
-                        scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
+            match matching {
+                [] => unreachable!("overlapping indexed table matches at least one chunk"),
+                [chunk] => {
+                    let raw =
+                        grid.read_block(chunk.pointer, crate::grid::UserBlockKind::TableData)?;
+                    let entries = parse_data_block_entries(&raw).map_err(TxidError::Corrupt)?;
+                    scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
+                }
+                [first, _, ..] => {
+                    let mut pointers = [first.pointer; crate::grid::GRID_IO_BATCH_BLOCKS_MAX];
+                    for window in matching.chunks(crate::grid::GRID_IO_BATCH_BLOCKS_MAX) {
+                        assert!(!window.is_empty());
+                        assert!(window.len() <= crate::grid::GRID_IO_BATCH_BLOCKS_MAX);
+                        for (slot, chunk) in pointers.iter_mut().zip(window) {
+                            *slot = chunk.pointer;
+                        }
+                        let batch = &pointers[..window.len()];
+                        let payloads =
+                            grid.read_blocks(batch, crate::grid::UserBlockKind::TableData)?;
+                        assert_eq!(payloads.len(), batch.len());
+                        for raw in &payloads {
+                            let entries =
+                                parse_data_block_entries(raw).map_err(TxidError::Corrupt)?;
+                            scan_data_block_for_prefix(entries, prefix, candidates_max, out)?;
+                        }
                     }
                 }
             }
@@ -5592,7 +5607,6 @@ mod tests {
             matching_chunks
         );
 
-        fake.clear_reads();
         out.clear();
         let single_prefix_keys: Vec<TxidKey> = (0..(TXID_DATA_KEYS_MAX * 2 + 5))
             .map(|i| key((i as u64) * 2 + 100, i as u64))
@@ -5612,16 +5626,55 @@ mod tests {
         assert!(fake.take_read_batches().is_empty());
         assert_eq!(fake.read_count(), 1);
 
+        let mid_before_count = TXID_DATA_KEYS_MAX / 2;
+        let mid_target_count = TXID_DATA_KEYS_MAX * 5 + 31;
+        let mid_after_count = TXID_DATA_KEYS_MAX;
+        let mut mid_keys =
+            Vec::with_capacity(mid_before_count + mid_target_count + mid_after_count);
+        for i in 0..mid_before_count {
+            let tx_num = TxNum::new((mid_target_count + i) as u64).unwrap();
+            mid_keys.push(TxidKey::new(before_prefix, tx_num));
+        }
+        let mut mid_expected = Vec::with_capacity(mid_target_count);
+        for i in 0..mid_target_count {
+            let tx_num = TxNum::new(i as u64).unwrap();
+            mid_expected.push(tx_num);
+            mid_keys.push(TxidKey::new(target_prefix, tx_num));
+        }
+        for i in 0..mid_after_count {
+            let tx_num = TxNum::new((mid_target_count + mid_before_count + i) as u64).unwrap();
+            mid_keys.push(TxidKey::new(after_prefix, tx_num));
+        }
+        let mid_meta = write_table_to_grid(&mut fake, 3, &mid_keys).unwrap();
+        fake.clear_reads();
+        out.clear();
+        find_prefix_in_overlapping_table(
+            &fake,
+            &mid_meta,
+            target_prefix,
+            ELECTRUM_PREFIX_CANDIDATES_MAX,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, mid_expected);
+        assert_eq!(
+            fake.take_read_batches(),
+            vec![
+                (crate::grid::UserBlockKind::TableData, 4),
+                (crate::grid::UserBlockKind::TableData, 2),
+            ]
+        );
+
         let max_boundary_prefix = 40u64.to_be_bytes();
         let mut boundary_keys = Vec::with_capacity(TXID_DATA_KEYS_MAX + 1);
         for i in 0..TXID_DATA_KEYS_MAX {
             boundary_keys.push(TxidKey::new(
                 max_boundary_prefix,
-                TxNum::new(i as u64).unwrap(),
+                TxNum::new((i + 1) as u64).unwrap(),
             ));
         }
         boundary_keys.push(TxidKey::new(max_boundary_prefix, TxNum::MAX));
-        let boundary_meta = write_table_to_grid(&mut fake, 3, &boundary_keys).unwrap();
+        let boundary_meta = write_table_to_grid(&mut fake, 4, &boundary_keys).unwrap();
         fake.clear_reads();
         out.clear();
         find_prefix_in_overlapping_table(
@@ -5633,6 +5686,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out.len(), TXID_DATA_KEYS_MAX + 1);
+        assert_eq!(out.first().copied(), Some(TxNum::new(1).unwrap()));
         assert_eq!(out.last().copied(), Some(TxNum::MAX));
         assert_eq!(
             fake.take_read_batches(),
