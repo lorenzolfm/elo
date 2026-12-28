@@ -2782,14 +2782,15 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
                 assert!(previous_conn.is_none());
                 assert!(self.connected.len() <= crate::peer_manager::PEERS_COUNT_MAX);
                 let now = tokio::time::Instant::now().into_std();
-                if role.relay() == crate::tx_relay::Relay::Transactions && version.relay() {
-                    let direction = if role == crate::peer_manager::PeerRole::Inbound {
-                        crate::tx_relay::PeerDirection::Inbound
-                    } else {
-                        crate::tx_relay::PeerDirection::Outbound
-                    };
+                if version.relay()
+                    && let Some(direction) = role.tx_relay_direction()
+                {
                     self.relay.add_peer(peer_id, tx_relay, direction, now);
                 }
+                assert_eq!(
+                    self.relay.has_peer(peer_id),
+                    self.rpc_peers.borrow()[&peer_id].relays_transactions()
+                );
                 self.update_rpc_stats(peer_id, now);
                 self.refresh_metrics(now);
                 on_log(&crate::logging::Event::Version {
@@ -3755,16 +3756,17 @@ impl<'a, G: crate::netgroup::GroupMapper, R: crate::addrman::AddrRng> Node<'a, G
             }
             if message.msg_type() == crate::protocol::TX {
                 self.update_rpc_stats(peer_id, tokio::time::Instant::now().into_std());
-                if let Some(transaction) = crate::tx_relay::decode_transaction(message.payload()) {
-                    let size = transaction.size_with_witness();
+                if let Some(transaction) = crate::tx_relay::decode_transaction(message.payload())
+                    && let Some(received) =
+                        self.relay.receive_transaction(peer_id, transaction, permit)
+                {
+                    let size = received.transaction.size_with_witness();
                     if size <= crate::p2p_bounds::COMPACT_BLOCK_RECENT_TXS_BYTES_MAX {
                         let mut raw = Vec::with_capacity(size);
-                        crate::serialize::Encode::encode(&transaction, &mut raw);
+                        crate::serialize::Encode::encode(&received.transaction, &mut raw);
                         assert_eq!(raw.len(), size);
-                        self.compact_blocks
-                            .record_recent_tx(transaction.wtxid(), raw);
+                        self.compact_blocks.record_recent_tx(received.wtxid(), raw);
                     }
-                    self.relay.receive_transaction(peer_id, transaction, permit);
                 }
                 return Ok(());
             }
@@ -18256,6 +18258,65 @@ mod tests {
                     ])),
                 )]
             );
+
+            let sample_tx = crate::transaction::Transaction::new(
+                2,
+                vec![crate::transaction::TxIn {
+                    previous_output: crate::transaction::OutPoint {
+                        txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0x55; 32]),
+                        vout: 0,
+                    },
+                    script_sig: Vec::new(),
+                    sequence: u32::MAX,
+                    witness: crate::transaction::Witness::default(),
+                }],
+                vec![crate::transaction::TxOut {
+                    value: 1_000,
+                    script_pubkey: vec![0x51],
+                }],
+                0,
+            )
+            .unwrap();
+            let mut sample_tx_payload = Vec::new();
+            sample_tx.encode(&mut sample_tx_payload);
+            node.handle_peer_message(
+                relaying_id,
+                test_message(crate::protocol::TX, &sample_tx_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.compact_blocks.recent_tx_count(), 0);
+
+            let offer_time = tokio::time::Instant::now().into_std();
+            node.relay.receive_inv(
+                relaying_id,
+                &[crate::protocol::TxEntry::Wtxid(sample_tx.wtxid())],
+                offer_time,
+            );
+            let ready_conditions = crate::tx_relay::Conditions {
+                now: offer_time + std::time::Duration::from_secs(3),
+                is_initial_download: false,
+                min_sat_per_kvb: 0,
+            };
+            let request_job = node
+                .relay
+                .next_job(&ready_conditions, |_| true)
+                .expect("inbound offer becomes requestable after non-preferred delay");
+            let request_done = request_job.run(chain.handle.clone(), 0).await.unwrap();
+            let request_outbounds = node
+                .relay
+                .finish_job(request_done, ready_conditions.now)
+                .unwrap();
+            assert_eq!(request_outbounds.len(), 1);
+            node.handle_peer_message(
+                relaying_id,
+                test_message(crate::protocol::TX, &sample_tx_payload),
+                &mut on_log,
+            )
+            .await
+            .unwrap();
+            assert_eq!(node.compact_blocks.recent_tx_count(), 1);
         });
     }
 

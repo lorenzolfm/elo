@@ -1300,13 +1300,20 @@ impl ConnectionType {
         matches!(self, ConnectionType::Inbound)
     }
 
-    const fn relays_transactions(self) -> bool {
+    const fn peer_role(self) -> crate::peer_manager::PeerRole {
         match self {
-            ConnectionType::BlockRelayOnly => false,
-            ConnectionType::OutboundFullRelay
-            | ConnectionType::Manual
-            | ConnectionType::Inbound => true,
+            ConnectionType::BlockRelayOnly => crate::peer_manager::PeerRole::BlockRelayOnly,
+            ConnectionType::OutboundFullRelay => crate::peer_manager::PeerRole::OutboundFull,
+            ConnectionType::Manual => crate::peer_manager::PeerRole::Manual,
+            ConnectionType::Inbound => crate::peer_manager::PeerRole::Inbound,
         }
+    }
+
+    const fn relays_transactions(self) -> bool {
+        matches!(
+            self.peer_role().relay(),
+            crate::tx_relay::Relay::Transactions
+        )
     }
 
     fn as_str(self) -> &'static str {
@@ -1424,6 +1431,10 @@ impl PeerInfo {
 
     pub const fn is_inbound(&self) -> bool {
         self.connection_type.is_inbound()
+    }
+
+    pub(crate) const fn relays_transactions(&self) -> bool {
+        self.relays_transactions
     }
 
     pub fn set_synced_headers(&mut self, height: usize) {
