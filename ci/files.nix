@@ -20,7 +20,14 @@
       (fileset.fileFilter (file: file.hasExt "sh") ../ci)
     ];
     elo-clippy = compiledTests;
-    elo-fmt = fileset.unions [manifests ../build.rs (rustOf ../src) (rustOf ../tests)];
+    elo-fmt = fileset.unions [
+      manifests
+      ../build.rs
+      (rustOf ../src)
+      (rustOf ../tests)
+      ../fuzz/Cargo.toml
+      (rustOf ../fuzz/fuzz_targets)
+    ];
     elo-fuzz = fileset.unions [
       program
       (rustOf ../tests)

@@ -32,7 +32,10 @@
 
     elo-fmt = {
       tools = [craneLib.cargo craneLib.rustfmt];
-      text = "cargo fmt -- --check";
+      text = ''
+        cargo fmt -- --check
+        cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      '';
     };
 
     elo-garimpo = {
