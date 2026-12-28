@@ -366,6 +366,59 @@ pub enum ErrorStyle {
     Cli,
 }
 
+impl ErrorStyle {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Config => "",
+            Self::Cli => "--",
+        }
+    }
+
+    fn setting(self, name: &'static str) -> FormattedSetting {
+        assert!(!name.is_empty());
+        assert!(!name.starts_with('-'));
+        FormattedSetting { name, style: self }
+    }
+
+    fn escape(self, value: &str) -> FormattedValue<'_> {
+        FormattedValue { value, style: self }
+    }
+
+    fn item_noun(self) -> &'static str {
+        match self {
+            Self::Config => "entry",
+            Self::Cli => "value",
+        }
+    }
+
+    fn fmt_limit(
+        self,
+        setting: &'static str,
+        limit: usize,
+        noun: &'static str,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        assert!(limit > 0);
+        assert!(!noun.is_empty());
+        let formatted = self.setting(setting);
+        match self {
+            Self::Config => write!(f, "expected at most {limit} {noun} for '{formatted}'"),
+            Self::Cli => write!(f, "too many '{formatted}' arguments (maximum {limit})"),
+        }
+    }
+}
+
+struct FormattedSetting {
+    name: &'static str,
+    style: ErrorStyle,
+}
+
+impl std::fmt::Display for FormattedSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", self.style.prefix(), self.name)
+    }
+}
+
 struct FormattedValue<'a> {
     value: &'a str,
     style: ErrorStyle,
@@ -376,32 +429,6 @@ impl std::fmt::Display for FormattedValue<'_> {
         match self.style {
             ErrorStyle::Config => write!(f, "{}", self.value.escape_debug()),
             ErrorStyle::Cli => f.write_str(self.value),
-        }
-    }
-}
-
-impl ErrorStyle {
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Config => "",
-            Self::Cli => "--",
-        }
-    }
-
-    fn escape(self, value: &str) -> FormattedValue<'_> {
-        FormattedValue { value, style: self }
-    }
-
-    fn fmt_limit(
-        self,
-        f: &mut std::fmt::Formatter<'_>,
-        setting: &str,
-        limit: usize,
-        noun: &str,
-    ) -> std::fmt::Result {
-        match self {
-            Self::Config => write!(f, "expected at most {limit} {noun} for '{setting}'"),
-            Self::Cli => write!(f, "too many '{setting}' arguments (maximum {limit})"),
         }
     }
 }
@@ -436,7 +463,7 @@ pub enum SettingError {
     PeerNetworkDisabled {
         setting: &'static str,
         peer: String,
-        onlynet: &'static str,
+        onlynet: ErrorStyle,
     },
     OnionPeerRequiresProxy {
         setting: &'static str,
@@ -468,7 +495,9 @@ pub enum SettingError {
     UnknownRpcWhitelistUser(String),
     TooManyRpcWhitelist,
     RpcWhitelistRequiresRpc,
-    RpcWhitelistDefaultRequiresRpc(&'static str),
+    RpcWhitelistDefaultRequiresRpc {
+        enabled: bool,
+    },
     RestRequiresRpc,
     SignetOnly(&'static str),
     InvalidSignetChallenge(crate::chainparams::SignetChallengeError),
@@ -479,53 +508,60 @@ pub enum SettingError {
 
 impl SettingError {
     pub fn fmt_with(&self, style: ErrorStyle, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let p = style.prefix();
+        let prefix = style.prefix();
         match self {
             SettingError::EmptyPath(setting) => {
                 let kind = match style {
                     ErrorStyle::Config => "key",
                     ErrorStyle::Cli => "flag",
                 };
-                write!(f, "{kind} '{setting}' requires a non-empty path")
+                write!(
+                    f,
+                    "{kind} '{}' requires a non-empty path",
+                    style.setting(setting)
+                )
             }
             SettingError::InvalidAddress { setting, value } => write!(
                 f,
-                "invalid address '{}' for '{setting}' (expected <port> or <ip>:<port>)",
-                style.escape(value)
+                "invalid address '{}' for '{}' (expected <port> or <ip>:<port>)",
+                style.escape(value),
+                style.setting(setting)
             ),
             SettingError::InvalidZmqAddress { setting, value } => write!(
                 f,
-                "invalid address '{}' for '{setting}' (expected <port>, <ip>:<port>, or tcp://<ip>:<port>)",
-                style.escape(value)
+                "invalid address '{}' for '{}' (expected <port>, <ip>:<port>, or tcp://<ip>:<port>)",
+                style.escape(value),
+                style.setting(setting)
             ),
             SettingError::InvalidProxyAddress { setting, value } => write!(
                 f,
-                "invalid proxy address '{}' for '{setting}' (expected <ip>:<port> or localhost:<port>)",
-                style.escape(value)
+                "invalid proxy address '{}' for '{}' (expected <ip>:<port> or localhost:<port>)",
+                style.escape(value),
+                style.setting(setting)
             ),
             SettingError::InvalidOnlyNet(value) => write!(
                 f,
-                "invalid network '{}' for '{p}onlynet' (expected ipv4, ipv6, or onion)",
+                "invalid network '{}' for '{prefix}onlynet' (expected ipv4, ipv6, or onion)",
                 style.escape(value)
             ),
             SettingError::InvalidPeer { setting, value } => write!(
                 f,
-                "invalid peer '{}' for '{setting}' (expected IPv4, [IPv6], or hostname with optional :port)",
-                style.escape(value)
+                "invalid peer '{}' for '{}' (expected IPv4, [IPv6], or hostname with optional :port)",
+                style.escape(value),
+                style.setting(setting)
             ),
-            SettingError::DuplicatePeer { setting, value } => {
-                write!(
-                    f,
-                    "duplicate peer '{}' for '{setting}'",
-                    style.escape(value)
-                )
-            }
+            SettingError::DuplicatePeer { setting, value } => write!(
+                f,
+                "duplicate peer '{}' for '{}'",
+                style.escape(value),
+                style.setting(setting)
+            ),
             SettingError::TooManyPeers(setting) => {
-                style.fmt_limit(f, setting, crate::peer_manager::MANUAL_PEERS_MAX, "peers")
+                style.fmt_limit(setting, crate::peer_manager::MANUAL_PEERS_MAX, "peers", f)
             }
             SettingError::StandaloneRequiresRpc => write!(
                 f,
-                "standalone regtest requires '{p}rpc' (with '{p}datadir', '{p}rpc-cookie', or '{p}rpc-auth'), or '{p}peer'/'{p}connect' to dial a peer"
+                "standalone regtest requires '{prefix}rpc' (with '{prefix}datadir', '{prefix}rpc-cookie', or '{prefix}rpc-auth'), or '{prefix}peer'/'{prefix}connect' to dial a peer"
             ),
             SettingError::NoReachableNetwork => match style {
                 ErrorStyle::Config => {
@@ -539,160 +575,141 @@ impl SettingError {
                 setting,
                 peer,
                 onlynet,
-            } => {
-                write!(
-                    f,
-                    "peer '{peer}' for '{setting}' is disallowed by '{onlynet}'"
-                )
-            }
+            } => write!(
+                f,
+                "peer '{peer}' for '{}' is disallowed by '{}'",
+                style.setting(setting),
+                onlynet.setting("onlynet")
+            ),
             SettingError::OnionPeerRequiresProxy { setting, peer } => write!(
                 f,
-                "onion peer '{peer}' for '{setting}' requires '{p}proxy' or '{p}onion'"
+                "onion peer '{peer}' for '{}' requires '{prefix}proxy' or '{prefix}onion'",
+                style.setting(setting)
             ),
             SettingError::InvalidBytes { setting, value } => write!(
                 f,
-                "invalid value '{value}' for '{setting}' (expected positive integer)"
+                "invalid value '{value}' for '{}' (expected positive integer)",
+                style.setting(setting)
             ),
             SettingError::InvalidBind(value) => write!(
                 f,
-                "invalid bind address '{}' for '{p}bind' (expected <ip>[:<port>] or localhost[:<port>])",
+                "invalid bind address '{}' for '{prefix}bind' (expected <ip>[:<port>] or localhost[:<port>])",
                 style.escape(value)
             ),
-            SettingError::InvalidPort(value) => {
-                write!(
-                    f,
-                    "invalid port '{value}' for '{p}port' (expected 1..=65535)"
-                )
-            }
+            SettingError::InvalidPort(value) => write!(
+                f,
+                "invalid port '{value}' for '{prefix}port' (expected 1..=65535)"
+            ),
             SettingError::InvalidMaxConnections(value) => write!(
                 f,
-                "invalid value '{value}' for '{p}maxconnections' (expected 1..={})",
+                "invalid value '{value}' for '{prefix}maxconnections' (expected 1..={})",
                 crate::p2p_bounds::PEERS_COUNT_MAX
             ),
             SettingError::InvalidPrune(value) => write!(
                 f,
-                "invalid value '{value}' for '{p}prune' (expected 0, 1, or >= {})",
+                "invalid value '{value}' for '{prefix}prune' (expected 0, 1, or >= {})",
                 crate::storage::PRUNE_TARGET_MIN_MIB
             ),
             SettingError::InvalidScriptThreads(value) => write!(
                 f,
-                "invalid value '{value}' for '{p}script-threads' (expected 1..={})",
+                "invalid value '{value}' for '{prefix}script-threads' (expected 1..={})",
                 crate::script_pool::SCRIPT_THREADS_MAX
             ),
             SettingError::RequiresDatadir(setting) => {
-                write!(f, "'{setting}' requires '{p}datadir'")
+                write!(f, "'{}' requires '{prefix}datadir'", style.setting(setting))
             }
             SettingError::RequiresTxindex(setting) => {
-                write!(f, "'{setting}' requires '{p}txindex'")
+                write!(f, "'{}' requires '{prefix}txindex'", style.setting(setting))
             }
-            SettingError::IncompatibleWithPrune(setting) => {
-                write!(f, "'{setting}' cannot be used with '{p}prune'")
-            }
-            SettingError::RequiresElectrumindex(setting) => {
-                write!(f, "'{setting}' requires '{p}electrumindex'")
-            }
+            SettingError::IncompatibleWithPrune(setting) => write!(
+                f,
+                "'{}' cannot be used with '{prefix}prune'",
+                style.setting(setting)
+            ),
+            SettingError::RequiresElectrumindex(setting) => write!(
+                f,
+                "'{}' requires '{prefix}electrumindex'",
+                style.setting(setting)
+            ),
             SettingError::RpcRequiresCredentials => write!(
                 f,
-                "'{p}rpc' requires '{p}datadir', '{p}rpc-cookie', or '{p}rpc-auth'"
+                "'{prefix}rpc' requires '{prefix}datadir', '{prefix}rpc-cookie', or '{prefix}rpc-auth'"
             ),
             SettingError::RpcCookieRequiresRpc => {
-                write!(f, "'{p}rpc-cookie' requires '{p}rpc'")
+                write!(f, "'{prefix}rpc-cookie' requires '{prefix}rpc'")
             }
-            SettingError::InvalidRpcAuth => {
-                let item = match style {
-                    ErrorStyle::Config => "entry",
-                    ErrorStyle::Cli => "value",
-                };
-                write!(
-                    f,
-                    "invalid {item} for '{p}rpc-auth' (expected {})",
-                    crate::rpc::RPC_AUTH_FORMAT
-                )
-            }
+            SettingError::InvalidRpcAuth => write!(
+                f,
+                "invalid {} for '{prefix}rpc-auth' (expected {})",
+                style.item_noun(),
+                crate::rpc::RPC_AUTH_FORMAT
+            ),
             SettingError::TooManyRpcAuth => {
-                let setting = match style {
-                    ErrorStyle::Config => "rpc-auth",
-                    ErrorStyle::Cli => "--rpc-auth",
-                };
-                style.fmt_limit(f, setting, crate::rpc::RPC_AUTH_MAX, "entries")
+                style.fmt_limit("rpc-auth", crate::rpc::RPC_AUTH_MAX, "entries", f)
             }
-            SettingError::RpcAuthRequiresRpc => write!(f, "'{p}rpc-auth' requires '{p}rpc'"),
-            SettingError::InvalidRpcAllowIp(value) => {
-                let item = match style {
-                    ErrorStyle::Config => "entry",
-                    ErrorStyle::Cli => "value",
-                };
-                write!(
-                    f,
-                    "invalid {item} '{}' for '{p}rpc-allowip' (expected {})",
-                    style.escape(value),
-                    crate::rpc::RPC_ALLOWIP_FORMAT
-                )
+            SettingError::RpcAuthRequiresRpc => {
+                write!(f, "'{prefix}rpc-auth' requires '{prefix}rpc'")
             }
+            SettingError::InvalidRpcAllowIp(value) => write!(
+                f,
+                "invalid {} '{}' for '{prefix}rpc-allowip' (expected {})",
+                style.item_noun(),
+                style.escape(value),
+                crate::rpc::RPC_ALLOWIP_FORMAT
+            ),
             SettingError::TooManyRpcAllowIp => {
-                let setting = match style {
-                    ErrorStyle::Config => "rpc-allowip",
-                    ErrorStyle::Cli => "--rpc-allowip",
-                };
-                style.fmt_limit(f, setting, crate::rpc::RPC_ALLOWIP_MAX, "entries")
+                style.fmt_limit("rpc-allowip", crate::rpc::RPC_ALLOWIP_MAX, "entries", f)
             }
-            SettingError::RpcAllowIpRequiresRpc => write!(f, "'{p}rpc-allowip' requires '{p}rpc'"),
-            SettingError::InvalidRpcWhitelist => {
-                let item = match style {
-                    ErrorStyle::Config => "entry",
-                    ErrorStyle::Cli => "value",
-                };
-                write!(
-                    f,
-                    "invalid {item} for '{p}rpc-whitelist' (expected {})",
-                    crate::rpc::RPC_WHITELIST_FORMAT
-                )
+            SettingError::RpcAllowIpRequiresRpc => {
+                write!(f, "'{prefix}rpc-allowip' requires '{prefix}rpc'")
             }
+            SettingError::InvalidRpcWhitelist => write!(
+                f,
+                "invalid {} for '{prefix}rpc-whitelist' (expected {})",
+                style.item_noun(),
+                crate::rpc::RPC_WHITELIST_FORMAT
+            ),
             SettingError::UnknownRpcWhitelistMethod(method) => write!(
                 f,
-                "unknown RPC method '{}' for '{p}rpc-whitelist'",
+                "unknown RPC method '{}' for '{prefix}rpc-whitelist'",
                 style.escape(method)
             ),
             SettingError::UnknownRpcWhitelistUser(user) => write!(
                 f,
-                "unknown RPC user '{}' for '{p}rpc-whitelist' (expected a user of '{p}rpc-auth', or __cookie__ with a cookie file)",
+                "unknown RPC user '{}' for '{prefix}rpc-whitelist' (expected a user of '{prefix}rpc-auth', or __cookie__ with a cookie file)",
                 style.escape(user)
             ),
             SettingError::TooManyRpcWhitelist => {
-                let setting = match style {
-                    ErrorStyle::Config => "rpc-whitelist",
-                    ErrorStyle::Cli => "--rpc-whitelist",
-                };
-                style.fmt_limit(f, setting, crate::rpc::RPC_WHITELIST_MAX, "entries")
+                style.fmt_limit("rpc-whitelist", crate::rpc::RPC_WHITELIST_MAX, "entries", f)
             }
             SettingError::RpcWhitelistRequiresRpc => {
-                write!(f, "'{p}rpc-whitelist' requires '{p}rpc'")
+                write!(f, "'{prefix}rpc-whitelist' requires '{prefix}rpc'")
             }
-            SettingError::RpcWhitelistDefaultRequiresRpc(setting) => {
-                write!(f, "'{setting}' requires '{p}rpc'")
+            SettingError::RpcWhitelistDefaultRequiresRpc { enabled } => {
+                let setting = match (style, *enabled) {
+                    (ErrorStyle::Cli, false) => "no-rpc-whitelist-default",
+                    _ => "rpc-whitelist-default",
+                };
+                write!(f, "'{}' requires '{prefix}rpc'", style.setting(setting))
             }
-            SettingError::RestRequiresRpc => write!(f, "'{p}rest' requires '{p}rpc'"),
-            SettingError::SignetOnly(setting) => write!(f, "'{setting}' applies only to signet"),
+            SettingError::RestRequiresRpc => write!(f, "'{prefix}rest' requires '{prefix}rpc'"),
+            SettingError::SignetOnly(setting) => {
+                write!(f, "'{}' applies only to signet", style.setting(setting))
+            }
             SettingError::InvalidSignetChallenge(error) => {
-                write!(f, "invalid script for '{p}signetchallenge': {error}")
+                write!(f, "invalid script for '{prefix}signetchallenge': {error}")
             }
             SettingError::InvalidSeedNode(value) => write!(
                 f,
-                "invalid seed node '{}' for '{p}signetseednode' (expected a public IPv4, [IPv6], .onion address, or hostname with optional :port)",
+                "invalid seed node '{}' for '{prefix}signetseednode' (expected a public IPv4, [IPv6], .onion address, or hostname with optional :port)",
                 style.escape(value)
             ),
-            SettingError::TooManySeedNodes => {
-                let setting = match style {
-                    ErrorStyle::Config => "signetseednode",
-                    ErrorStyle::Cli => "--signetseednode",
-                };
-                style.fmt_limit(
-                    f,
-                    setting,
-                    crate::seeds::SIGNET_SEED_NODES_MAX,
-                    "seed nodes",
-                )
-            }
+            SettingError::TooManySeedNodes => style.fmt_limit(
+                "signetseednode",
+                crate::seeds::SIGNET_SEED_NODES_MAX,
+                "seed nodes",
+                f,
+            ),
             SettingError::SeedNodeNeedsDns(value) => match style {
                 ErrorStyle::Config => write!(
                     f,
@@ -2938,8 +2955,8 @@ pub(crate) mod fuzz {
 #[cfg(test)]
 mod tests {
     use super::{
-        AsmapConfig, Config, ConfigError, ConfigErrorKind, LoadError, MAX_CONFIG_BYTES, PeerKind,
-        ProxySetting, RpcAuthSetting, SettingError, Spanned, ZmqEndpointSetting,
+        AsmapConfig, Config, ConfigError, ConfigErrorKind, ErrorStyle, LoadError, MAX_CONFIG_BYTES,
+        PeerKind, ProxySetting, RpcAuthSetting, SettingError, Spanned, ZmqEndpointSetting,
     };
     use crate::chainparams::Network;
 
@@ -3594,6 +3611,13 @@ connect = [ # comment after open
 
     #[test]
     fn formats_semantic_and_cross_option_errors_with_path_line_and_key() {
+        struct CliSetting<'a>(&'a SettingError);
+        impl std::fmt::Display for CliSetting<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt_with(ErrorStyle::Cli, f)
+            }
+        }
+
         let path = std::path::PathBuf::from("/etc/elo/elo.toml");
         let render = |line, kind| {
             ConfigError {
@@ -3728,6 +3752,97 @@ connect = [ # comment after open
         assert_eq!(
             render(12, ConfigErrorKind::DuplicateOnlyNet("onion")),
             "/etc/elo/elo.toml:12: duplicate network 'onion' for 'onlynet'"
+        );
+        assert_eq!(
+            render(
+                14,
+                ConfigErrorKind::Setting(SettingError::PeerNetworkDisabled {
+                    setting: "peer",
+                    peer: "127.0.0.1:18444".to_owned(),
+                    onlynet: ErrorStyle::Cli,
+                })
+            ),
+            "/etc/elo/elo.toml:14: peer '127.0.0.1:18444' for 'peer' is disallowed by '--onlynet'"
+        );
+        assert_eq!(
+            render(
+                15,
+                ConfigErrorKind::Setting(SettingError::RpcWhitelistDefaultRequiresRpc {
+                    enabled: false,
+                })
+            ),
+            "/etc/elo/elo.toml:15: 'rpc-whitelist-default' requires 'rpc'"
+        );
+        assert_eq!(
+            render(
+                16,
+                ConfigErrorKind::Setting(SettingError::TooManyPeers("connect"))
+            ),
+            "/etc/elo/elo.toml:16: expected at most 8 peers for 'connect'"
+        );
+        assert_eq!(
+            render(
+                17,
+                ConfigErrorKind::Setting(SettingError::TooManyRpcAllowIp)
+            ),
+            format!(
+                "/etc/elo/elo.toml:17: expected at most {} entries for 'rpc-allowip'",
+                crate::rpc::RPC_ALLOWIP_MAX
+            )
+        );
+        assert_eq!(
+            render(
+                18,
+                ConfigErrorKind::Setting(SettingError::TooManyRpcWhitelist)
+            ),
+            format!(
+                "/etc/elo/elo.toml:18: expected at most {} entries for 'rpc-whitelist'",
+                crate::rpc::RPC_WHITELIST_MAX
+            )
+        );
+        assert_eq!(
+            render(19, ConfigErrorKind::Setting(SettingError::TooManySeedNodes)),
+            format!(
+                "/etc/elo/elo.toml:19: expected at most {} seed nodes for 'signetseednode'",
+                crate::seeds::SIGNET_SEED_NODES_MAX
+            )
+        );
+        assert_eq!(
+            render(
+                20,
+                ConfigErrorKind::Setting(SettingError::InvalidAddress {
+                    setting: "rpc",
+                    value: "bad\nval".to_owned(),
+                })
+            ),
+            "/etc/elo/elo.toml:20: invalid address 'bad\\nval' for 'rpc' (expected <port> or <ip>:<port>)"
+        );
+
+        assert_eq!(
+            CliSetting(&SettingError::RpcWhitelistDefaultRequiresRpc { enabled: true }).to_string(),
+            "'--rpc-whitelist-default' requires '--rpc'"
+        );
+        assert_eq!(
+            CliSetting(&SettingError::RpcWhitelistDefaultRequiresRpc { enabled: false })
+                .to_string(),
+            "'--no-rpc-whitelist-default' requires '--rpc'"
+        );
+        assert_eq!(
+            CliSetting(&SettingError::PeerNetworkDisabled {
+                setting: "connect",
+                peer: "127.0.0.1:18444".to_owned(),
+                onlynet: ErrorStyle::Config,
+            })
+            .to_string(),
+            "peer '127.0.0.1:18444' for '--connect' is disallowed by 'onlynet'"
+        );
+        assert_eq!(
+            CliSetting(&SettingError::InvalidAddress {
+                setting: "rpc",
+                value: "bad\nval".to_owned(),
+            })
+            .to_string(),
+            "invalid address 'bad\nval' for '--rpc' (expected <port> or <ip>:<port>)"
         );
     }
 

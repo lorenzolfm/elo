@@ -1428,13 +1428,7 @@ fn validate_seed_proxy_compatibility(
         .iter()
         .filter_map(elo::net::SeedNode::peer_target)
         .collect();
-    validate_targets_proxy_compatibility(
-        ("--signetseednode", "signetseednode"),
-        &targets,
-        proxy,
-        source,
-        onlynet_source,
-    )
+    validate_targets_proxy_compatibility("signetseednode", &targets, proxy, source, onlynet_source)
 }
 
 fn validate_peer_proxy_compatibility(
@@ -1443,16 +1437,16 @@ fn validate_peer_proxy_compatibility(
     source: OptionSource,
     onlynet_source: OptionSource,
 ) -> Result<(), ParseError> {
-    let names = if peers.is_connect_only() {
-        ("--connect", "connect")
+    let setting = if peers.is_connect_only() {
+        "connect"
     } else {
-        ("--peer", "peer")
+        "peer"
     };
-    validate_targets_proxy_compatibility(names, peers.targets(), proxy, source, onlynet_source)
+    validate_targets_proxy_compatibility(setting, peers.targets(), proxy, source, onlynet_source)
 }
 
 fn validate_targets_proxy_compatibility(
-    (flag, key): (&'static str, &'static str),
+    setting: &'static str,
     targets: &[elo::node::PeerTarget],
     proxy: elo::net::ProxyConfig,
     source: OptionSource,
@@ -1460,17 +1454,21 @@ fn validate_targets_proxy_compatibility(
 ) -> Result<(), ParseError> {
     use elo::config::SettingError;
 
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
+    assert!(
+        targets.len() <= elo::peer_manager::MANUAL_PEERS_MAX.max(elo::seeds::SIGNET_SEED_NODES_MAX)
+    );
     for target in targets {
         let Err(error) = target.check_route(proxy) else {
             continue;
         };
-        let setting = source.name(flag, key);
         let peer = target.to_string();
         return Err(source.setting_error(match error {
             elo::node::RouteError::NetworkDisabled => SettingError::PeerNetworkDisabled {
                 setting,
                 peer,
-                onlynet: onlynet_source.name("--onlynet", "onlynet"),
+                onlynet: onlynet_source.style(),
             },
             elo::node::RouteError::OnionNeedsProxy => {
                 SettingError::OnionPeerRequiresProxy { setting, peer }
@@ -1529,43 +1527,47 @@ fn parse_switch(
 }
 
 fn parse_path(
-    flag: &'static str,
+    setting: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::path::PathBuf, ParseError> {
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
     if value.is_empty() {
         return Err(ParseError::Setting(elo::config::SettingError::EmptyPath(
-            flag,
+            setting,
         )));
     }
     Ok(std::path::PathBuf::from(value))
 }
 
 fn parse_bind_address(
-    flag: &'static str,
+    setting: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::net::SocketAddr, ParseError> {
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
     value
         .to_str()
         .and_then(elo::config::bind_address)
         .ok_or_else(|| {
             ParseError::Setting(elo::config::SettingError::InvalidAddress {
-                setting: flag,
+                setting,
                 value: value.to_string_lossy().into_owned(),
             })
         })
 }
 
 fn parse_zmq_address(
-    flag: &'static str,
+    setting: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::net::SocketAddr, ParseError> {
-    assert!(flag.starts_with("--zmqpub"));
+    assert!(setting.starts_with("zmqpub"));
     value
         .to_str()
         .and_then(elo::config::zmq_bind_address)
         .ok_or_else(|| {
             ParseError::Setting(elo::config::SettingError::InvalidZmqAddress {
-                setting: flag,
+                setting,
                 value: value.to_string_lossy().into_owned(),
             })
         })
@@ -1581,8 +1583,11 @@ fn parse_zmq_setting(
 ) -> Result<elo::config::ZmqEndpointSetting, ParseError> {
     use elo::config::ZmqEndpointSetting;
 
-    assert!(positive.starts_with("--zmqpub"));
-    assert_eq!(negative.strip_prefix("--no-"), positive.strip_prefix("--"));
+    let setting = positive
+        .strip_prefix("--")
+        .expect("positive ZMQ flag starts with --");
+    assert!(setting.starts_with("zmqpub"));
+    assert_eq!(negative.strip_prefix("--no-"), Some(setting));
     if name == negative.as_bytes() {
         if inline.is_some() {
             return Err(ParseError::UnexpectedValue(negative));
@@ -1599,7 +1604,7 @@ fn parse_zmq_setting(
     match previous {
         None => {
             let value = take_value(positive, inline, args, index)?;
-            parse_zmq_address(positive, value).map(ZmqEndpointSetting::Address)
+            parse_zmq_address(setting, value).map(ZmqEndpointSetting::Address)
         }
         Some(ZmqEndpointSetting::Address(_)) => Err(ParseError::DuplicateFlag(positive)),
         Some(ZmqEndpointSetting::Disabled) => Err(ParseError::ConflictingFlags(positive, negative)),
@@ -1607,15 +1612,17 @@ fn parse_zmq_setting(
 }
 
 fn parse_proxy_address(
-    flag: &'static str,
+    setting: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::net::SocketAddr, ParseError> {
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
     value
         .to_str()
         .and_then(elo::config::proxy_address)
         .ok_or_else(|| {
             ParseError::Setting(elo::config::SettingError::InvalidProxyAddress {
-                setting: flag,
+                setting,
                 value: value.to_string_lossy().into_owned(),
             })
         })
@@ -1631,6 +1638,10 @@ fn parse_proxy_setting(
 ) -> Result<elo::config::ProxySetting, ParseError> {
     use elo::config::ProxySetting;
 
+    let setting = positive
+        .strip_prefix("--")
+        .expect("positive proxy flag starts with --");
+    assert_eq!(negative.strip_prefix("--no-"), Some(setting));
     if name == negative.as_bytes() {
         if inline.is_some() {
             return Err(ParseError::UnexpectedValue(negative));
@@ -1645,7 +1656,7 @@ fn parse_proxy_setting(
     match previous {
         None => {
             let value = take_value(positive, inline, args, index)?;
-            parse_proxy_address(positive, value).map(ProxySetting::Address)
+            parse_proxy_address(setting, value).map(ProxySetting::Address)
         }
         Some(ProxySetting::Address(_)) => Err(ParseError::DuplicateFlag(positive)),
         Some(ProxySetting::Disabled) => Err(ParseError::ConflictingFlags(positive, negative)),
@@ -1671,12 +1682,14 @@ fn parse_onlynet(
 }
 
 fn parse_bytes(
-    flag: &'static str,
+    setting: &'static str,
     value: &std::ffi::OsStr,
 ) -> Result<std::num::NonZeroUsize, ParseError> {
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
     let invalid = || {
         ParseError::Setting(elo::config::SettingError::InvalidBytes {
-            setting: flag,
+            setting,
             value: value.to_string_lossy().into_owned(),
         })
     };
@@ -1780,7 +1793,7 @@ fn parse_signet_seed_node(
     if seeds.contains(&seed) {
         return Err(ParseError::Setting(
             elo::config::SettingError::DuplicatePeer {
-                setting: "--signetseednode",
+                setting: "signetseednode",
                 value: text,
             },
         ));
@@ -1801,10 +1814,10 @@ enum OptionSource<'a> {
 }
 
 impl OptionSource<'_> {
-    fn name(self, cli: &'static str, config: &'static str) -> &'static str {
+    fn style(self) -> elo::config::ErrorStyle {
         match self {
-            Self::Cli => cli,
-            Self::Config(..) => config,
+            Self::Cli => elo::config::ErrorStyle::Cli,
+            Self::Config(..) => elo::config::ErrorStyle::Config,
         }
     }
 
@@ -1844,10 +1857,12 @@ impl<T> ListOption<T> {
 }
 
 fn parse_peer_targets(
-    flag: &'static str,
+    setting: &'static str,
     raw: &[&std::ffi::OsStr],
     network: elo::chainparams::Network,
 ) -> Result<Vec<elo::node::PeerTarget>, ParseError> {
+    assert!(!setting.is_empty());
+    assert!(!setting.starts_with('-'));
     let mut targets = Vec::with_capacity(raw.len());
     for &entry in raw {
         let target = entry
@@ -1855,14 +1870,14 @@ fn parse_peer_targets(
             .and_then(|text| peer_target(text, network))
             .ok_or_else(|| {
                 ParseError::Setting(elo::config::SettingError::InvalidPeer {
-                    setting: flag,
+                    setting,
                     value: entry.to_string_lossy().into_owned(),
                 })
             })?;
         if targets.contains(&target) {
             return Err(ParseError::Setting(
                 elo::config::SettingError::DuplicatePeer {
-                    setting: flag,
+                    setting,
                     value: entry.to_string_lossy().into_owned(),
                 },
             ));
@@ -1987,7 +2002,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         None => {
                             let value = take_value("--conf", inline, args, &mut index)?;
-                            conf = Some(ConfOption::File(parse_path("--conf", value)?));
+                            conf = Some(ConfOption::File(parse_path("conf", value)?));
                         }
                     },
                     b"--no-conf" => {
@@ -2011,7 +2026,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--datadir"));
                         }
                         let value = take_value("--datadir", inline, args, &mut index)?;
-                        datadir = Some(parse_path("--datadir", value)?);
+                        datadir = Some(parse_path("datadir", value)?);
                     }
                     b"--blockfilterindex" | b"--no-blockfilterindex" => {
                         blockfilterindex = Some(parse_switch(
@@ -2042,7 +2057,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--nursery-bytes"));
                         }
                         let value = take_value("--nursery-bytes", inline, args, &mut index)?;
-                        nursery_bytes = Some(parse_bytes("--nursery-bytes", value)?);
+                        nursery_bytes = Some(parse_bytes("nursery-bytes", value)?);
                     }
                     b"--prune" => {
                         if prune.is_some() {
@@ -2056,28 +2071,28 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--mempool-bytes"));
                         }
                         let value = take_value("--mempool-bytes", inline, args, &mut index)?;
-                        mempool_bytes = Some(parse_bytes("--mempool-bytes", value)?);
+                        mempool_bytes = Some(parse_bytes("mempool-bytes", value)?);
                     }
                     b"--metrics" => {
                         if metrics.is_some() {
                             return Err(ParseError::DuplicateFlag("--metrics"));
                         }
                         let value = take_value("--metrics", inline, args, &mut index)?;
-                        metrics = Some(parse_bind_address("--metrics", value)?);
+                        metrics = Some(parse_bind_address("metrics", value)?);
                     }
                     b"--rpc" => {
                         if rpc_address.is_some() {
                             return Err(ParseError::DuplicateFlag("--rpc"));
                         }
                         let value = take_value("--rpc", inline, args, &mut index)?;
-                        rpc_address = Some(parse_bind_address("--rpc", value)?);
+                        rpc_address = Some(parse_bind_address("rpc", value)?);
                     }
                     b"--rpc-cookie" => {
                         if rpc_cookie.is_some() {
                             return Err(ParseError::DuplicateFlag("--rpc-cookie"));
                         }
                         let value = take_value("--rpc-cookie", inline, args, &mut index)?;
-                        rpc_cookie = Some(parse_path("--rpc-cookie", value)?);
+                        rpc_cookie = Some(parse_path("rpc-cookie", value)?);
                     }
                     b"--rpc-auth" => {
                         let mut users = match rpc_auth.take() {
@@ -2238,7 +2253,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             return Err(ParseError::DuplicateFlag("--electrum"));
                         }
                         let value = take_value("--electrum", inline, args, &mut index)?;
-                        electrum = Some(parse_bind_address("--electrum", value)?);
+                        electrum = Some(parse_bind_address("electrum", value)?);
                     }
                     b"--zmqpubrawblock" | b"--no-zmqpubrawblock" => {
                         zmqpubrawblock = Some(parse_zmq_setting(
@@ -2344,7 +2359,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                         }
                         None => {
                             let value = take_value("--asmap", inline, args, &mut index)?;
-                            asmap = Some(AsmapOption::File(parse_path("--asmap", value)?));
+                            asmap = Some(AsmapOption::File(parse_path("asmap", value)?));
                         }
                     },
                     b"--no-asmap" => {
@@ -2427,7 +2442,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             Some((PeerFlagKind::Peer, list)) => {
                                 if list.len() >= elo::peer_manager::MANUAL_PEERS_MAX {
                                     return Err(ParseError::Setting(
-                                        elo::config::SettingError::TooManyPeers("--peer"),
+                                        elo::config::SettingError::TooManyPeers("peer"),
                                     ));
                                 }
                                 list.push(value);
@@ -2446,7 +2461,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                             Some((PeerFlagKind::Connect, list)) => {
                                 if list.len() >= elo::peer_manager::MANUAL_PEERS_MAX {
                                     return Err(ParseError::Setting(
-                                        elo::config::SettingError::TooManyPeers("--connect"),
+                                        elo::config::SettingError::TooManyPeers("connect"),
                                     ));
                                 }
                                 list.push(value);
@@ -2708,23 +2723,21 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     }
     if network != elo::chainparams::Network::Signet {
         if let Some((option, source)) = signet_challenge {
-            let flag = match option {
-                SignetChallengeOption::Challenge(_) => "--signetchallenge",
-                SignetChallengeOption::Default => "--no-signetchallenge",
+            let setting = match option {
+                SignetChallengeOption::Challenge(_) => "signetchallenge",
+                SignetChallengeOption::Default => {
+                    assert!(matches!(source, OptionSource::Cli));
+                    "no-signetchallenge"
+                }
             };
-            return Err(source.setting_error(elo::config::SettingError::SignetOnly(
-                source.name(flag, "signetchallenge"),
-            )));
+            return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
         }
         if let Some((seeds, source)) = signet_seed_nodes {
-            let flag = if seeds.is_empty() {
-                "--no-signetseednode"
-            } else {
-                "--signetseednode"
+            let setting = match (source.style(), seeds.is_empty()) {
+                (elo::config::ErrorStyle::Cli, true) => "no-signetseednode",
+                _ => "signetseednode",
             };
-            return Err(source.setting_error(elo::config::SettingError::SignetOnly(
-                source.name(flag, "signetseednode"),
-            )));
+            return Err(source.setting_error(elo::config::SettingError::SignetOnly(setting)));
         }
     }
     let network = match signet_challenge {
@@ -2739,21 +2752,15 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         if let Some(electrum_source) = electrumindex
             && txindex.is_none()
         {
-            return Err(
-                electrum_source.setting_error(elo::config::SettingError::RequiresTxindex(
-                    electrum_source.name("--electrumindex", "electrumindex"),
-                )),
-            );
+            return Err(electrum_source
+                .setting_error(elo::config::SettingError::RequiresTxindex("electrumindex")));
         }
         let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
         if prune_mode.is_enabled()
             && let Some(txindex_source) = txindex
         {
-            return Err(txindex_source.setting_error(
-                elo::config::SettingError::IncompatibleWithPrune(
-                    txindex_source.name("--txindex", "txindex"),
-                ),
-            ));
+            return Err(txindex_source
+                .setting_error(elo::config::SettingError::IncompatibleWithPrune("txindex")));
         }
         Some((
             StorageOptions {
@@ -2771,37 +2778,25 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
         if let Some(source) = blockfilterindex {
             return Err(
                 source.setting_error(elo::config::SettingError::RequiresDatadir(
-                    source.name("--blockfilterindex", "blockfilterindex"),
+                    "blockfilterindex",
                 )),
             );
         }
         if let Some(source) = txindex {
-            return Err(
-                source.setting_error(elo::config::SettingError::RequiresDatadir(
-                    source.name("--txindex", "txindex"),
-                )),
-            );
+            return Err(source.setting_error(elo::config::SettingError::RequiresDatadir("txindex")));
         }
         if let Some(source) = electrumindex {
             return Err(
-                source.setting_error(elo::config::SettingError::RequiresDatadir(
-                    source.name("--electrumindex", "electrumindex"),
-                )),
+                source.setting_error(elo::config::SettingError::RequiresDatadir("electrumindex"))
             );
         }
         if let Some((_, source)) = nursery_bytes {
             return Err(
-                source.setting_error(elo::config::SettingError::RequiresDatadir(
-                    source.name("--nursery-bytes", "nursery-bytes"),
-                )),
+                source.setting_error(elo::config::SettingError::RequiresDatadir("nursery-bytes"))
             );
         }
         if let Some((_, source)) = prune {
-            return Err(
-                source.setting_error(elo::config::SettingError::RequiresDatadir(
-                    source.name("--prune", "prune"),
-                )),
-            );
+            return Err(source.setting_error(elo::config::SettingError::RequiresDatadir("prune")));
         }
         None
     };
@@ -2886,15 +2881,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                 );
             }
             if let Some((enabled, source)) = rpc_whitelist_default {
-                let flag = if enabled {
-                    "--rpc-whitelist-default"
-                } else {
-                    "--no-rpc-whitelist-default"
-                };
                 return Err(source.setting_error(
-                    elo::config::SettingError::RpcWhitelistDefaultRequiresRpc(
-                        source.name(flag, "rpc-whitelist-default"),
-                    ),
+                    elo::config::SettingError::RpcWhitelistDefaultRequiresRpc { enabled },
                 ));
             }
             if let Some((true, source)) = rest {
@@ -2907,11 +2895,8 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let electrum = match electrum {
         Some((address, source)) => {
             if !storage.as_ref().is_some_and(|s| s.electrumindex) {
-                return Err(source.setting_error(
-                    elo::config::SettingError::RequiresElectrumindex(
-                        source.name("--electrum", "electrum"),
-                    ),
-                ));
+                return Err(source
+                    .setting_error(elo::config::SettingError::RequiresElectrumindex("electrum")));
             }
             Some(address)
         }
@@ -2919,14 +2904,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     let (peers, peers_source) = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
-            let manual_peers = parse_peer_targets("--peer", &raw, network)?;
+            let manual_peers = parse_peer_targets("peer", &raw, network)?;
             (
                 elo::node::PeerMode::Automatic { manual_peers },
                 OptionSource::Cli,
             )
         }
         Some((PeerFlagKind::Connect, raw)) => {
-            let peers = parse_peer_targets("--connect", &raw, network)?;
+            let peers = parse_peer_targets("connect", &raw, network)?;
             (
                 elo::node::PeerMode::ConnectOnly { peers },
                 OptionSource::Cli,
@@ -3195,7 +3180,7 @@ mod tests {
                 })
                 .ok_or_else(|| {
                     super::ParseError::Setting(elo::config::SettingError::InvalidPeer {
-                        setting: "--peer",
+                        setting: "peer",
                         value: peer.to_string(),
                     })
                 });
@@ -3214,7 +3199,7 @@ mod tests {
                 .map(|t| elo::node::PeerMode::ConnectOnly { peers: vec![t] })
                 .ok_or_else(|| {
                     super::ParseError::Setting(elo::config::SettingError::InvalidPeer {
-                        setting: "--connect",
+                        setting: "connect",
                         value: peer.to_string(),
                     })
                 });
@@ -3232,7 +3217,7 @@ mod tests {
             parse(&["regtest", "--peer=-localhost"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidPeer {
-                    setting: "--peer",
+                    setting: "peer",
                     value: String::from("-localhost"),
                 }
             ))
@@ -3245,7 +3230,7 @@ mod tests {
             parse(&["regtest", "--connect=-localhost"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidPeer {
-                    setting: "--connect",
+                    setting: "connect",
                     value: String::from("-localhost"),
                 }
             ))
@@ -3267,7 +3252,7 @@ mod tests {
         assert_eq!(
             parse_options(&nine_refs),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::TooManyPeers("--peer")
+                elo::config::SettingError::TooManyPeers("peer")
             ))
         );
 
@@ -3286,7 +3271,7 @@ mod tests {
         assert_eq!(
             parse_options(&nine_refs),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::TooManyPeers("--connect")
+                elo::config::SettingError::TooManyPeers("connect")
             ))
         );
 
@@ -3308,7 +3293,7 @@ mod tests {
             ]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::DuplicatePeer {
-                    setting: "--peer",
+                    setting: "peer",
                     value: String::from("[::ffff:127.0.0.1]"),
                 }
             ))
@@ -3323,7 +3308,7 @@ mod tests {
             ]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::DuplicatePeer {
-                    setting: "--connect",
+                    setting: "connect",
                     value: String::from("localhost:18444"),
                 }
             ))
@@ -3372,7 +3357,7 @@ mod tests {
         ] {
             let expected_result = expected.map(Some).ok_or_else(|| {
                 super::ParseError::Setting(elo::config::SettingError::InvalidAddress {
-                    setting: "--metrics",
+                    setting: "metrics",
                     value: address.to_string(),
                 })
             });
@@ -3524,13 +3509,13 @@ mod tests {
         assert_eq!(
             parse_options(&["--datadir", ""]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::EmptyPath("--datadir")
+                elo::config::SettingError::EmptyPath("datadir")
             ))
         );
         assert_eq!(
             parse_options(&["--datadir=", "regtest", "--connect", "127.0.0.1"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::EmptyPath("--datadir")
+                elo::config::SettingError::EmptyPath("datadir")
             ))
         );
         assert_eq!(
@@ -3697,7 +3682,7 @@ mod tests {
                 "127.0.0.1",
             ]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::EmptyPath("--rpc-cookie")
+                elo::config::SettingError::EmptyPath("rpc-cookie")
             ))
         );
         assert_eq!(
@@ -3752,7 +3737,7 @@ mod tests {
             ]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidAddress {
-                    setting: "--rpc",
+                    setting: "rpc",
                     value: String::from("notaport"),
                 }
             ))
@@ -4053,7 +4038,7 @@ mod tests {
         assert_eq!(
             parse_options(&["--blockfilterindex", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--blockfilterindex")
+                elo::config::SettingError::RequiresDatadir("blockfilterindex")
             ))
         );
         assert_eq!(
@@ -4082,14 +4067,14 @@ mod tests {
         assert_eq!(
             parse_options(&["--nursery-bytes", "1024", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--nursery-bytes")
+                elo::config::SettingError::RequiresDatadir("nursery-bytes")
             ))
         );
         assert_eq!(
             parse_options(&["--datadir", "/tmp/elo", "--nursery-bytes", "0", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidBytes {
-                    setting: "--nursery-bytes",
+                    setting: "nursery-bytes",
                     value: String::from("0"),
                 }
             ))
@@ -4121,7 +4106,7 @@ mod tests {
             parse_options(&["--mempool-bytes", "0", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidBytes {
-                    setting: "--mempool-bytes",
+                    setting: "mempool-bytes",
                     value: String::from("0"),
                 }
             ))
@@ -4157,7 +4142,7 @@ mod tests {
         assert_eq!(
             parse_options(&["--asmap", ""]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::EmptyPath("--asmap")
+                elo::config::SettingError::EmptyPath("asmap")
             ))
         );
     }
@@ -4472,7 +4457,7 @@ mod tests {
             ]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidPeer {
-                    setting: "--peer",
+                    setting: "peer",
                     value: lossy.clone(),
                 }
             ))
@@ -4525,24 +4510,24 @@ mod tests {
             super::ParseError::DuplicateFlag("--metrics"),
             super::ParseError::ConflictingFlags("--peer", "--connect"),
             super::ParseError::MissingValue("--datadir"),
-            super::ParseError::Setting(elo::config::SettingError::EmptyPath("--datadir")),
+            super::ParseError::Setting(elo::config::SettingError::EmptyPath("datadir")),
             super::ParseError::Setting(elo::config::SettingError::InvalidAddress {
-                setting: "--rpc",
+                setting: "rpc",
                 value: String::from("bad"),
             }),
             super::ParseError::Setting(elo::config::SettingError::InvalidZmqAddress {
-                setting: "--zmqpubrawblock",
+                setting: "zmqpubrawblock",
                 value: String::from("ipc:///tmp/elo.sock"),
             }),
             super::ParseError::Setting(elo::config::SettingError::InvalidProxyAddress {
-                setting: "--proxy",
+                setting: "proxy",
                 value: String::from("bad"),
             }),
             super::ParseError::Setting(elo::config::SettingError::InvalidOnlyNet(String::from(
                 "i2p",
             ))),
             super::ParseError::Setting(elo::config::SettingError::InvalidBytes {
-                setting: "--nursery-bytes",
+                setting: "nursery-bytes",
                 value: String::from("0"),
             }),
             super::ParseError::Setting(elo::config::SettingError::InvalidScriptThreads(
@@ -4552,19 +4537,19 @@ mod tests {
             super::ParseError::UnknownNetwork(String::from("testnet3")),
             super::ParseError::UnexpectedPositional(String::from("extra")),
             super::ParseError::Setting(elo::config::SettingError::InvalidPeer {
-                setting: "--peer",
+                setting: "peer",
                 value: String::from("::1:8333"),
             }),
             super::ParseError::Setting(elo::config::SettingError::DuplicatePeer {
-                setting: "--peer",
+                setting: "peer",
                 value: String::from("127.0.0.1"),
             }),
-            super::ParseError::Setting(elo::config::SettingError::TooManyPeers("--peer")),
+            super::ParseError::Setting(elo::config::SettingError::TooManyPeers("peer")),
             super::ParseError::Setting(elo::config::SettingError::RpcRequiresCredentials),
             super::ParseError::Setting(elo::config::SettingError::RpcCookieRequiresRpc),
             super::ParseError::Setting(elo::config::SettingError::RestRequiresRpc),
             super::ParseError::Setting(elo::config::SettingError::RequiresDatadir(
-                "--blockfilterindex",
+                "blockfilterindex",
             )),
         ];
         for error in errors {
@@ -4843,13 +4828,13 @@ mod tests {
         assert_eq!(
             parse_options(&["--txindex", "regtest", "--connect", "127.0.0.1"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--txindex")
+                elo::config::SettingError::RequiresDatadir("txindex")
             ))
         );
         assert_eq!(
             parse_options(&["--txindex", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--txindex")
+                elo::config::SettingError::RequiresDatadir("txindex")
             ))
         );
         assert_eq!(
@@ -4936,7 +4921,7 @@ mod tests {
             parse_options(&["--proxy", "not-an-addr", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("not-an-addr"),
                 }
             ))
@@ -4945,7 +4930,7 @@ mod tests {
             parse_options(&["--proxy", "127.0.0.1:0", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("127.0.0.1:0"),
                 }
             ))
@@ -4954,7 +4939,7 @@ mod tests {
             parse_options(&["--proxy", "0.0.0.0:9050", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("0.0.0.0:9050"),
                 }
             ))
@@ -4963,7 +4948,7 @@ mod tests {
             parse_options(&["--onion", "[::]:9050", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--onion",
+                    setting: "onion",
                     value: String::from("[::]:9050"),
                 }
             ))
@@ -4972,7 +4957,7 @@ mod tests {
             parse_options(&["--proxy", "[::ffff:0.0.0.0]:9050", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("[::ffff:0.0.0.0]:9050"),
                 }
             ))
@@ -4982,7 +4967,7 @@ mod tests {
             parse_options(&["--peer", &utf8_62, "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidPeer {
-                    setting: "--peer",
+                    setting: "peer",
                     value: utf8_62,
                 }
             ))
@@ -4999,7 +4984,7 @@ mod tests {
             parse_options(&["--onion", "bad", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--onion",
+                    setting: "onion",
                     value: String::from("bad"),
                 }
             ))
@@ -5081,7 +5066,7 @@ mod tests {
             parse_options(&["--proxy", "localhost:0", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("localhost:0"),
                 }
             ))
@@ -5090,7 +5075,7 @@ mod tests {
             parse_options(&["--proxy", "9050", "mainnet"]),
             Err(super::ParseError::Setting(
                 elo::config::SettingError::InvalidProxyAddress {
-                    setting: "--proxy",
+                    setting: "proxy",
                     value: String::from("9050"),
                 }
             ))
@@ -5116,9 +5101,9 @@ mod tests {
         assert_eq!(
             v4_under_onion,
             super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                setting: "--connect",
+                setting: "connect",
                 peer: String::from("127.0.0.1:18444"),
-                onlynet: "--onlynet",
+                onlynet: elo::config::ErrorStyle::Cli,
             })
         );
         assert!(v4_under_onion.to_string().contains("--connect"));
@@ -5129,9 +5114,9 @@ mod tests {
         assert_eq!(
             v6_under_v4,
             super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                setting: "--peer",
+                setting: "peer",
                 peer: String::from("[::1]:18444"),
-                onlynet: "--onlynet",
+                onlynet: elo::config::ErrorStyle::Cli,
             })
         );
 
@@ -5139,7 +5124,7 @@ mod tests {
         assert_eq!(
             onion_no_proxy,
             super::ParseError::Setting(elo::config::SettingError::OnionPeerRequiresProxy {
-                setting: "--connect",
+                setting: "connect",
                 peer: tor_peer.clone(),
             })
         );
@@ -5160,9 +5145,9 @@ mod tests {
         assert_eq!(
             onion_under_v4,
             super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                setting: "--connect",
+                setting: "connect",
                 peer: tor_peer.clone(),
-                onlynet: "--onlynet",
+                onlynet: elo::config::ErrorStyle::Cli,
             })
         );
 
@@ -5170,7 +5155,7 @@ mod tests {
         assert_eq!(
             onion_name_no_proxy,
             super::ParseError::Setting(elo::config::SettingError::OnionPeerRequiresProxy {
-                setting: "--peer",
+                setting: "peer",
                 peer: String::from("foo.onion:18444"),
             })
         );
@@ -5188,9 +5173,9 @@ mod tests {
         assert_eq!(
             onion_name_under_v4,
             super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                setting: "--peer",
+                setting: "peer",
                 peer: String::from("foo.onion:18444"),
-                onlynet: "--onlynet",
+                onlynet: elo::config::ErrorStyle::Cli,
             })
         );
 
@@ -5207,9 +5192,9 @@ mod tests {
         assert_eq!(
             clearnet_host_under_onion,
             super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                setting: "--connect",
+                setting: "connect",
                 peer: String::from("example.com:18444"),
-                onlynet: "--onlynet",
+                onlynet: elo::config::ErrorStyle::Cli,
             })
         );
 
@@ -5877,7 +5862,7 @@ no-asmap = true
         assert_eq!(
             parse_result(&["--conf=", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::EmptyPath("--conf")
+                elo::config::SettingError::EmptyPath("conf")
             ))
         );
         assert_eq!(
@@ -5926,7 +5911,7 @@ no-asmap = true
         assert_eq!(
             parse_result(&["--conf", conf_str, "--txindex", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--txindex")
+                elo::config::SettingError::RequiresDatadir("txindex")
             ))
         );
 
@@ -5945,7 +5930,7 @@ no-asmap = true
         assert_eq!(
             parse_result(&["--conf", conf_str, "--txindex", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--txindex")
+                elo::config::SettingError::RequiresDatadir("txindex")
             ))
         );
 
@@ -6609,7 +6594,7 @@ peer = [
                         elo::config::SettingError::PeerNetworkDisabled {
                             setting: key,
                             peer: String::from("127.0.0.1:18444"),
-                            onlynet: "--onlynet",
+                            onlynet: elo::config::ErrorStyle::Cli,
                         }
                     ),
                 })
@@ -6815,14 +6800,14 @@ peer = [
         use elo::chainparams::SignetChallengeError;
 
         for network in ["mainnet", "testnet4", "regtest"] {
-            for (flag, value) in [
-                ("--signetchallenge", CUSTOM_CHALLENGE),
-                ("--signetseednode", "45.79.52.207"),
+            for (flag, setting, value) in [
+                ("--signetchallenge", "signetchallenge", CUSTOM_CHALLENGE),
+                ("--signetseednode", "signetseednode", "45.79.52.207"),
             ] {
                 let error = parse_result(&[network, flag, value]).unwrap_err();
                 assert_eq!(
                     error,
-                    super::ParseError::Setting(elo::config::SettingError::SignetOnly(flag))
+                    super::ParseError::Setting(elo::config::SettingError::SignetOnly(setting))
                 );
                 assert_eq!(
                     error.to_string(),
@@ -6861,7 +6846,7 @@ peer = [
                     "45.79.52.207:38333",
                 ],
                 super::ParseError::Setting(elo::config::SettingError::DuplicatePeer {
-                    setting: "--signetseednode",
+                    setting: "signetseednode",
                     value: "45.79.52.207:38333".to_owned(),
                 }),
             ),
@@ -6879,9 +6864,9 @@ peer = [
             (
                 &["--signetseednode", "45.79.52.207", "--onlynet", "ipv6"],
                 super::ParseError::Setting(elo::config::SettingError::PeerNetworkDisabled {
-                    setting: "--signetseednode",
+                    setting: "signetseednode",
                     peer: "45.79.52.207:38333".to_owned(),
-                    onlynet: "--onlynet",
+                    onlynet: elo::config::ErrorStyle::Cli,
                 }),
             ),
         ] {
@@ -7034,13 +7019,13 @@ peer = [
         assert_eq!(
             parse_result(&["mainnet", "--txindex", "--electrumindex"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--txindex")
+                elo::config::SettingError::RequiresDatadir("txindex")
             ))
         );
         assert_eq!(
             parse_result(&["mainnet", "--electrumindex"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--electrumindex")
+                elo::config::SettingError::RequiresDatadir("electrumindex")
             ))
         );
         assert_eq!(
@@ -7051,7 +7036,7 @@ peer = [
                 "--electrumindex",
             ]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresTxindex("--electrumindex")
+                elo::config::SettingError::RequiresTxindex("electrumindex")
             ))
         );
 
@@ -7087,7 +7072,7 @@ peer = [
         assert_eq!(
             parse_result(&["mainnet", "--electrum", "50001"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresElectrumindex("--electrum")
+                elo::config::SettingError::RequiresElectrumindex("electrum")
             ))
         );
         assert_eq!(
@@ -7100,7 +7085,7 @@ peer = [
                 "50001",
             ]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresElectrumindex("--electrum")
+                elo::config::SettingError::RequiresElectrumindex("electrum")
             ))
         );
         assert_eq!(
@@ -7357,23 +7342,23 @@ peer = [
                 parse_result(&["--zmqpubrawblock", bad, "mainnet"]),
                 Err(super::ParseError::Setting(
                     elo::config::SettingError::InvalidZmqAddress {
-                        setting: "--zmqpubrawblock",
+                        setting: "zmqpubrawblock",
                         value: bad.to_owned(),
                     }
                 )),
                 "{bad}"
             );
         }
-        for (flag, value) in [
-            ("--metrics", "tcp://127.0.0.1:9090"),
-            ("--rpc", "tcp://127.0.0.1:8332"),
-            ("--electrum", "tcp://127.0.0.1:50001"),
+        for (flag, setting, value) in [
+            ("--metrics", "metrics", "tcp://127.0.0.1:9090"),
+            ("--rpc", "rpc", "tcp://127.0.0.1:8332"),
+            ("--electrum", "electrum", "tcp://127.0.0.1:50001"),
         ] {
             assert_eq!(
                 parse_result(&[flag, value, "mainnet"]),
                 Err(super::ParseError::Setting(
                     elo::config::SettingError::InvalidAddress {
-                        setting: flag,
+                        setting,
                         value: value.to_owned(),
                     }
                 )),
@@ -7545,11 +7530,14 @@ peer = [
     #[test]
     fn signet_reset_flags_reject_invalid_combinations_and_non_signet_networks() {
         for network in ["mainnet", "testnet4", "regtest"] {
-            for flag in ["--no-signetchallenge", "--no-signetseednode"] {
+            for (flag, setting) in [
+                ("--no-signetchallenge", "no-signetchallenge"),
+                ("--no-signetseednode", "no-signetseednode"),
+            ] {
                 let error = parse_result(&[network, flag]).unwrap_err();
                 assert_eq!(
                     error,
-                    super::ParseError::Setting(elo::config::SettingError::SignetOnly(flag))
+                    super::ParseError::Setting(elo::config::SettingError::SignetOnly(setting))
                 );
                 assert_eq!(
                     error.to_string(),
@@ -7647,17 +7635,13 @@ peer = [
         assert_eq!(
             parse_result(&["--no-rpc-whitelist-default", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RpcWhitelistDefaultRequiresRpc(
-                    "--no-rpc-whitelist-default"
-                )
+                elo::config::SettingError::RpcWhitelistDefaultRequiresRpc { enabled: false }
             ))
         );
         assert_eq!(
             parse_result(&["--rpc-whitelist-default", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RpcWhitelistDefaultRequiresRpc(
-                    "--rpc-whitelist-default"
-                )
+                elo::config::SettingError::RpcWhitelistDefaultRequiresRpc { enabled: true }
             ))
         );
         assert_eq!(
@@ -8015,7 +7999,7 @@ rpc-whitelist-default = true
         assert_eq!(
             parse_options(&["--no-conf", "--prune", "550", "mainnet"]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::RequiresDatadir("--prune")
+                elo::config::SettingError::RequiresDatadir("prune")
             ))
         );
         assert_eq!(
@@ -8065,7 +8049,7 @@ rpc-whitelist-default = true
                 "mainnet",
             ]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::IncompatibleWithPrune("--txindex")
+                elo::config::SettingError::IncompatibleWithPrune("txindex")
             ))
         );
         assert_eq!(
@@ -8079,7 +8063,7 @@ rpc-whitelist-default = true
                 "mainnet",
             ]),
             Err(super::ParseError::Setting(
-                elo::config::SettingError::IncompatibleWithPrune("--txindex")
+                elo::config::SettingError::IncompatibleWithPrune("txindex")
             ))
         );
         assert!(
