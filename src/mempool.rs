@@ -1227,10 +1227,28 @@ impl Mempool {
         saved: crate::fee_estimator::SavedFeeEstimator,
         connected_height: usize,
     ) -> crate::fee_estimator::RestoreOutcome {
-        let (estimator, outcome) =
-            crate::fee_estimator::FeeEstimator::from_saved(saved, connected_height);
-        self.estimator = estimator;
-        outcome
+        assert_eq!(self.entries.total.count, 0);
+        assert!(self.estimator.is_fresh());
+        match crate::fee_estimator::FeeEstimator::from_saved(saved, connected_height) {
+            crate::fee_estimator::RestoreResult::Loaded { estimator, report } => {
+                self.estimator = *estimator;
+                assert!(!self.estimator.is_fresh());
+                assert_eq!(self.estimator.best_height(), connected_height);
+                crate::fee_estimator::RestoreOutcome::Loaded(report)
+            }
+            crate::fee_estimator::RestoreResult::Empty => {
+                assert!(self.estimator.is_fresh());
+                crate::fee_estimator::RestoreOutcome::Empty
+            }
+            crate::fee_estimator::RestoreResult::Stale => {
+                assert!(self.estimator.is_fresh());
+                crate::fee_estimator::RestoreOutcome::Stale
+            }
+            crate::fee_estimator::RestoreResult::Rollback => {
+                assert!(self.estimator.is_fresh());
+                crate::fee_estimator::RestoreOutcome::Rollback
+            }
+        }
     }
 
     pub(crate) fn fee_estimator_snapshot(&self) -> crate::fee_estimator::SavedFeeEstimator {

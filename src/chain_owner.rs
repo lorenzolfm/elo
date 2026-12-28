@@ -2524,25 +2524,12 @@ fn open_chain_and_mempool<E>(
     let fee_outcome = match crate::fee_persist::load(dir, network)
         .map_err(|error| OpenChainProgressError::Open(OpenChainError::FeeEstimates(error)))?
     {
-        crate::fee_persist::LoadResult::Loaded(saved) => {
-            match mempool.restore_fee_estimator(saved, inner.connected_height()) {
-                crate::fee_estimator::RestoreOutcome::Loaded(report) => {
-                    crate::fee_persist::LoadOutcome::Loaded(report)
-                }
-                crate::fee_estimator::RestoreOutcome::Empty => {
-                    crate::fee_persist::LoadOutcome::Empty
-                }
-                crate::fee_estimator::RestoreOutcome::Stale => {
-                    crate::fee_persist::LoadOutcome::Stale
-                }
-                crate::fee_estimator::RestoreOutcome::Rollback => {
-                    crate::fee_persist::LoadOutcome::Rollback
-                }
-            }
-        }
+        crate::fee_persist::LoadResult::Loaded(saved) => mempool
+            .restore_fee_estimator(saved, inner.connected_height())
+            .into(),
         crate::fee_persist::LoadResult::Missing => crate::fee_persist::LoadOutcome::Missing,
         crate::fee_persist::LoadResult::Corrupt(error) => {
-            crate::fee_persist::LoadOutcome::Corrupt(error)
+            crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Corrupt(error))
         }
     };
     let mempool_outcome = match crate::mempool_persist::load(dir, network)
@@ -3992,10 +3979,13 @@ mod tests {
             let (owner, handle) = open().await.unwrap();
             assert_eq!(
                 handle.fee_estimates_load_outcome(),
-                crate::fee_persist::LoadOutcome::Loaded(crate::fee_persist::ReloadReport {
-                    best_height: 0,
-                    gap: 0,
-                })
+                crate::fee_persist::LoadOutcome::Loaded(
+                    crate::fee_persist::ReloadReport::new(0, 0).unwrap()
+                )
+            );
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                populated_zero_snapshot
             );
             owner.shutdown().await.unwrap();
 
@@ -4006,7 +3996,7 @@ mod tests {
             let (owner, handle) = open().await.unwrap();
             assert_eq!(
                 handle.fee_estimates_load_outcome(),
-                crate::fee_persist::LoadOutcome::Rollback
+                crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Rollback)
             );
             assert_eq!(
                 handle.fee_estimator_snapshot().await.unwrap(),
@@ -4018,7 +4008,13 @@ mod tests {
             let (owner, handle) = open().await.unwrap();
             assert_eq!(
                 handle.fee_estimates_load_outcome(),
-                crate::fee_persist::LoadOutcome::Corrupt(crate::fee_persist::DecodeError::TooShort)
+                crate::fee_persist::LoadOutcome::Reset(crate::fee_persist::ResetReason::Corrupt(
+                    crate::fee_persist::DecodeError::TooShort
+                ))
+            );
+            assert_eq!(
+                handle.fee_estimator_snapshot().await.unwrap(),
+                empty_snapshot
             );
             owner.shutdown().await.unwrap();
 

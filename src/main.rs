@@ -698,27 +698,9 @@ async fn run_opened(
             log(&elo::logging::Event::FeeEstimatesReload(report)).map_err(RunFailure::Stdout)?;
         }
         elo::fee_persist::LoadOutcome::Empty | elo::fee_persist::LoadOutcome::Missing => {}
-        elo::fee_persist::LoadOutcome::Stale => {
+        elo::fee_persist::LoadOutcome::Reset(reason) => {
             log(&elo::logging::Event::PeerCache(
-                elo::logging::PeerCacheWarning::FeeEstimatesReset(
-                    elo::logging::FeeEstimatesResetReason::Stale,
-                ),
-            ))
-            .map_err(RunFailure::Stdout)?;
-        }
-        elo::fee_persist::LoadOutcome::Rollback => {
-            log(&elo::logging::Event::PeerCache(
-                elo::logging::PeerCacheWarning::FeeEstimatesReset(
-                    elo::logging::FeeEstimatesResetReason::Rollback,
-                ),
-            ))
-            .map_err(RunFailure::Stdout)?;
-        }
-        elo::fee_persist::LoadOutcome::Corrupt(error) => {
-            log(&elo::logging::Event::PeerCache(
-                elo::logging::PeerCacheWarning::FeeEstimatesReset(
-                    elo::logging::FeeEstimatesResetReason::Corrupt(error),
-                ),
+                elo::logging::PeerCacheWarning::FeeEstimatesReset(reason),
             ))
             .map_err(RunFailure::Stdout)?;
         }

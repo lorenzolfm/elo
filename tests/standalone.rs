@@ -890,6 +890,27 @@ fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
         }),
         "{log:?}"
     );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("event=fee_estimates_reload")),
+        "{log:?}"
+    );
+
+    let elo = Elo::start(&datadir, &[]);
+    let after_empty = elo.result("estimatesmartfee", "[6]");
+    assert!(after_empty.contains("\"errors\":"), "{after_empty}");
+    assert!(!after_empty.contains("\"feerate\":"), "{after_empty}");
+    let log = elo.stop();
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("event=fee_estimates_reload")),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("file=fee_estimates.dat")),
+        "{log:?}"
+    );
 
     let rollback_dir = TempDir::new("fee-rollback");
     let rollback_regtest = rollback_dir.0.join("regtest");
@@ -911,6 +932,11 @@ fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
         }),
         "{log:?}"
     );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("event=fee_estimates_reload")),
+        "{log:?}"
+    );
 
     std::fs::write(&fee_path, b"corrupt-fee-estimates").unwrap();
     let elo = Elo::start(&datadir, &[]);
@@ -923,6 +949,11 @@ fn fee_estimates_persist_across_restart_and_warn_on_corrupt_file() {
             line
                 == "level=warn event=peer_cache file=fee_estimates.dat action=reset reason=too_short"
         }),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("event=fee_estimates_reload")),
         "{log:?}"
     );
 }
