@@ -206,6 +206,11 @@ pub enum Event<'a> {
     Electrum {
         address: std::net::SocketAddr,
     },
+    P2pListen {
+        address: std::net::SocketAddr,
+        inbound_slots: usize,
+        max_connections: std::num::NonZeroUsize,
+    },
     Index {
         name: &'static str,
         height: usize,
@@ -310,6 +315,7 @@ impl Event<'_> {
             Event::ZmqFailure { .. } => "zmq_failure",
             Event::ZmqSaturated { .. } => "zmq_saturated",
             Event::Electrum { .. } => "electrum",
+            Event::P2pListen { .. } => "p2p_listen",
             Event::Index { .. } => "index",
             Event::MempoolWipe { .. } => "mempool_wipe",
             Event::MempoolError { .. } => "mempool_error",
@@ -340,6 +346,7 @@ impl Event<'_> {
             | Event::Rpc { .. }
             | Event::Zmq { .. }
             | Event::Electrum { .. }
+            | Event::P2pListen { .. }
             | Event::Index { .. }
             | Event::MempoolReload(_)
             | Event::Migrate(_)
@@ -590,6 +597,16 @@ impl Event<'_> {
                 line.field("limit", limit);
             }
             Event::Electrum { address } => line.field("address", address),
+            Event::P2pListen {
+                address,
+                inbound_slots,
+                max_connections,
+            } => {
+                assert!(inbound_slots > 0);
+                line.field("address", address);
+                line.field("inbound_slots", inbound_slots);
+                line.field("max_connections", max_connections);
+            }
             Event::Index { name, height } => {
                 line.field("name", name);
                 line.field("height", height);
@@ -1999,5 +2016,19 @@ mod tests {
         assert!(escaped.ends_with("...\"\n"));
         assert_eq!(escaped.matches('\n').count(), 1);
         assert!(escaped.len() <= super::LINE_LENGTH_MAX);
+    }
+
+    #[test]
+    fn p2p_listen_event_formats_address_inbound_slots_and_max_connections() {
+        let rendered = line(super::Event::P2pListen {
+            address: "127.0.0.1:18444".parse().unwrap(),
+            inbound_slots: 127,
+            max_connections: std::num::NonZeroUsize::new(135).unwrap(),
+        });
+        assert_eq!(
+            rendered,
+            "level=info event=p2p_listen address=127.0.0.1:18444 inbound_slots=127 max_connections=135\n"
+        );
+        assert!(rendered.len() <= super::LINE_LENGTH_MAX);
     }
 }

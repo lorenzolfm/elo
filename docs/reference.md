@@ -197,6 +197,15 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
+`--listen` and `--bind <ip>[:<port>]` enable inbound P2P listening (`--bind`
+implies `--listen` unless `--no-listen` is set; default bind address is
+`0.0.0.0:<port>`). `--no-listen` disables inbound P2P listening and suppresses
+inherited `port` and `maxconnections` from configuration. `--port <port>`
+(`1..=65535`, default: network default port) and `--maxconnections <count>`
+(`1..=135`, default: `135`) require `--listen` or `--bind`. `--maxconnections`
+must leave at least one inbound slot after reserved outbound slots: at least
+`20` in automatic mode (19 outbound slots reserved), or at least `9` with
+`--connect` or standalone regtest (8 manual slots reserved).
 `--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
@@ -372,6 +381,14 @@ no-proxy = true
 distinct `ipv4`, `ipv6`, and/or `onion` strings; the active network section's
 `onlynet` replaces the global list, and CLI `--onlynet` replaces the configured set.
 
+`listen` takes a boolean, `bind` takes a quoted `<ip>[:<port>]` or `localhost[:<port>]`
+string, `port` takes an integer (`1..=65535`), and `maxconnections` takes an integer
+(`1..=135`). `port` and `maxconnections` require `listen = true` or `bind` (or CLI
+`--listen`/`--bind`), and `maxconnections` must be at least `20` in automatic mode or
+`9` with `connect` or standalone regtest. Setting `listen = false` in a network section
+(or passing CLI `--no-listen`) disables inbound listening and suppresses inherited
+global `port` and `maxconnections` keys.
+
 Use either `peer` or `connect` in each section. Each takes an array of up to 8
 distinct targets in the same format as its CLI flag. The loader checks every
 section, including inactive sections. Omitted ports use the network default,
@@ -485,6 +502,7 @@ level=info event=stop signal=SIGTERM
 | `zmq_failure` | `warn` | `kind`: a ZMQ listener `accept` error occurred, at most one line each 5 s |
 | `zmq_saturated` | `warn` | `connections` `limit`: open ZMQ peer connections reached the cap, once per saturation episode |
 | `electrum` | `info` | `address`: elo serves the Electrum 1.4 protocol there |
+| `p2p_listen` | `info` | `address` `inbound_slots` `max_connections`: elo accepts inbound P2P connections there with up to `inbound_slots` inbound peers out of `max_connections` total connections |
 | `index` | `info` | `name` `height`: background index progress (`name` is `blockfilter`, `txpos`, `txid`, or `electrum`), at most one line each 5 s per index while behind the header tip and immediately on catch-up or rewind |
 | `mempool_wipe` | `warn` | `evicted` `height` `reason`: the mempool wiped all transactions after an internal fault while following the chain at `height` |
 | `mempool_error` | `warn` | `kind` `reason`: an internal `storage` or `mempool` error occurred while accepting a peer transaction, at most one line each 5 s |

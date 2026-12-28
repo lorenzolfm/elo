@@ -676,3 +676,135 @@ fn invalid_rpc_allowip_and_whitelist_options_exit_with_code_2() {
         assert!(stderr.contains(expected), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn p2p_listen_validation_exits_with_code_2_and_active_listener_logs_event() {
+    for (args, expected) in [
+        (
+            &["--listen", "--maxconnections", "19", "mainnet"][..],
+            "'--maxconnections' value 19 leaves no inbound slots (expected 20..=135)",
+        ),
+        (
+            &[
+                "--listen",
+                "--maxconnections",
+                "8",
+                "--connect",
+                "127.0.0.1:8333",
+                "mainnet",
+            ][..],
+            "'--maxconnections' value 8 leaves no inbound slots (expected 9..=135)",
+        ),
+        (
+            &["--listen", "--maxconnections", "8", "regtest"][..],
+            "'--maxconnections' value 8 leaves no inbound slots (expected 9..=135)",
+        ),
+        (
+            &["--port", "8333", "mainnet"][..],
+            "'--port' requires '--listen' or '--bind'",
+        ),
+        (
+            &["--maxconnections", "50", "mainnet"][..],
+            "'--maxconnections' requires '--listen' or '--bind'",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args([
+            "--listen",
+            "--bind",
+            "127.0.0.1:0",
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(
+            read > 0,
+            "elo exited before emitting expected startup lines"
+        );
+        lines.push(line.trim_end().to_owned());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
+    assert!(lines[1].starts_with("level=info event=ready "), "{lines:?}");
+    assert!(
+        lines[2].starts_with("level=info event=p2p_listen address=127.0.0.1:"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[2].ends_with(" inbound_slots=127 max_connections=135"),
+        "{lines:?}"
+    );
+
+    let dir = temp_dir("no-listen-override");
+    let conf = dir.join("elo.toml");
+    std::fs::write(&conf, "listen = true\nport = 8333\nmaxconnections = 64\n").unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_elo"))
+        .args([
+            "--conf",
+            conf.to_str().unwrap(),
+            "--no-listen",
+            "--rpc",
+            "127.0.0.1:0",
+            "--rpc-cookie",
+            dir.join("cookie").to_str().unwrap(),
+            "--no-asmap",
+            "--script-threads",
+            "1",
+            "regtest",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).unwrap();
+        assert!(
+            read > 0,
+            "elo exited before emitting expected startup lines"
+        );
+        lines.push(line.trim_end().to_owned());
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(lines[0].starts_with("level=info event=start "), "{lines:?}");
+    assert!(lines[1].starts_with("level=info event=ready "), "{lines:?}");
+    assert!(lines[2].starts_with("level=info event=rpc "), "{lines:?}");
+    assert!(
+        !lines.iter().any(|l| l.contains("event=p2p_listen")),
+        "{lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
