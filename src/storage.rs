@@ -9809,6 +9809,78 @@ enum StoredFilterReadPlanInner {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoredFilterMeta {
+    pub(crate) filter_hash: [u8; 32],
+    pub(crate) filter_header: [u8; 32],
+}
+
+#[derive(Debug)]
+enum StoredFilterMetaReadPlanInner {
+    Buffered {
+        block_hash: [u8; 32],
+        filter_hash: [u8; 32],
+        filter_header: [u8; 32],
+    },
+    Persisted {
+        reader: IndexSectorReader,
+        meta: StoredFilterMetaSource,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner);
+
+impl StoredFilterMetaReadPlan {
+    pub(crate) fn read(
+        &self,
+        expected_block_hash: [u8; 32],
+    ) -> Result<Option<StoredFilterMeta>, StoredFilterReadError> {
+        match &self.0 {
+            StoredFilterMetaReadPlanInner::Buffered {
+                block_hash,
+                filter_hash,
+                filter_header,
+            } => {
+                if *block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                Ok(Some(StoredFilterMeta {
+                    filter_hash: *filter_hash,
+                    filter_header: *filter_header,
+                }))
+            }
+            StoredFilterMetaReadPlanInner::Persisted { reader, meta } => {
+                let meta = match *meta {
+                    StoredFilterMetaSource::Inline(meta) => meta,
+                    StoredFilterMetaSource::MetaSector {
+                        network,
+                        sector,
+                        slot,
+                    } => {
+                        let metas = sector
+                            .read::<FilterMeta>(FormatVersion::V6, network, |index, out| {
+                                reader.read_sector(FileId::FilterMeta, index, out)
+                            })
+                            .map_err(|error| match error {
+                                ReadBlockError::Io(error) => StoredFilterReadError::Io(error),
+                                ReadBlockError::Corrupt => StoredFilterReadError::CorruptMeta,
+                            })?;
+                        metas[slot]
+                    }
+                };
+                if meta.block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                Ok(Some(StoredFilterMeta {
+                    filter_hash: meta.filter_hash,
+                    filter_header: meta.filter_header,
+                }))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StoredFilterReadPlan(StoredFilterReadPlanInner);
 
@@ -13122,6 +13194,34 @@ impl HeaderStore {
             }
         };
         StoredFilterReadPlan(StoredFilterReadPlanInner::Persisted {
+            reader: self.storage.index_sector_reader(),
+            meta,
+        })
+    }
+
+    pub(crate) fn filter_meta_read_plan(&self, height: usize) -> StoredFilterMetaReadPlan {
+        assert!(height < self.filter_count());
+        let persisted_count = self.persisted_filter_count();
+        if height >= persisted_count {
+            let entry = self.filter_buffer.entry(height - persisted_count);
+            return StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner::Buffered {
+                block_hash: entry.block_hash,
+                filter_hash: entry.filter_hash,
+                filter_header: entry.filter_header,
+            });
+        }
+        let digests = FilterMeta::digests(self);
+        let full_count = digests.len() * FILTER_METAS_PER_SECTOR;
+        let meta = if height >= full_count {
+            StoredFilterMetaSource::Inline(self.filter_meta_tail[height - full_count])
+        } else {
+            StoredFilterMetaSource::MetaSector {
+                network: self.network,
+                sector: MetaSectorRead::new(digests, height / FILTER_METAS_PER_SECTOR),
+                slot: height % FILTER_METAS_PER_SECTOR,
+            }
+        };
+        StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner::Persisted {
             reader: self.storage.index_sector_reader(),
             meta,
         })

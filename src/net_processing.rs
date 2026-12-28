@@ -242,6 +242,7 @@ pub enum PeerError {
     CmpctBlock(crate::protocol::CmpctBlockError),
     GetBlockTxn(crate::protocol::GetBlockTxnError),
     BlockTxn(crate::protocol::BlockTxnError),
+    BlockFilter(crate::protocol::BlockFilterError),
     BlockTimeout,
     BlockStallTimeout(std::time::Duration),
     ChainSyncTimeout,
@@ -302,6 +303,7 @@ impl std::fmt::Display for PeerError {
             PeerError::CmpctBlock(error) => write!(f, "{error}"),
             PeerError::GetBlockTxn(error) => write!(f, "{error}"),
             PeerError::BlockTxn(error) => write!(f, "{error}"),
+            PeerError::BlockFilter(error) => write!(f, "{error}"),
             PeerError::BlockTimeout => {
                 write!(f, "no block within {} s", BLOCK_TIMEOUT.as_secs())
             }
@@ -577,6 +579,9 @@ pub(crate) enum PeerOutbound {
     NotFound(crate::protocol::NotFound),
     GetBlockTxn(crate::protocol::GetBlockTxn),
     BlockTxn(crate::protocol::BlockTxn),
+    CFilter(crate::protocol::CFilter),
+    CFHeaders(crate::protocol::CFHeaders),
+    CFCheckPt(crate::protocol::CFCheckPt),
     Relay(crate::tx_relay::Outbound),
 }
 

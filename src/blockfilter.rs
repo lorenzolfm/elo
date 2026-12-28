@@ -1,4 +1,3 @@
-#[cfg(test)]
 pub(crate) const BASIC_FILTER_TYPE: u8 = 0;
 
 pub(crate) const BASIC_FILTER_P: u8 = 19;

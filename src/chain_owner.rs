@@ -220,6 +220,18 @@ type NodeSyncedTickResult = Result<
     crate::net_processing::PeerError,
 >;
 
+#[derive(Debug)]
+pub(crate) enum ReadFilterHeadersError {
+    Range(crate::chain::FilterRangeError),
+    Index,
+}
+
+impl From<crate::index::IndexError> for ReadFilterHeadersError {
+    fn from(_: crate::index::IndexError) -> Self {
+        Self::Index
+    }
+}
+
 enum ChainCommand {
     BlockHash {
         height: usize,
@@ -331,6 +343,24 @@ enum ChainCommand {
     },
     FilterReadEpoch {
         reply: tokio::sync::oneshot::Sender<Option<crate::storage::FilterReadEpoch>>,
+    },
+    FilterRangeReadPlan {
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::chain::FilterRangeReadPlan>, crate::chain::FilterRangeError>,
+        >,
+    },
+    FilterHeadersReadPlan {
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<
+            Result<Option<crate::chain::FilterHeadersReadPlan>, crate::chain::FilterRangeError>,
+        >,
+    },
+    FilterCheckpointsReadPlan {
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+        reply: tokio::sync::oneshot::Sender<Option<crate::chain::FilterCheckpointsReadPlan>>,
     },
     TxIndexLookupPlan {
         txid: bitcoin_hashes::sha256d::Hash,
@@ -560,6 +590,9 @@ impl ChainCommand {
             | ChainCommand::ReadTransactionByTxid { .. }
             | ChainCommand::FilterReadPlan { .. }
             | ChainCommand::FilterReadEpoch { .. }
+            | ChainCommand::FilterRangeReadPlan { .. }
+            | ChainCommand::FilterHeadersReadPlan { .. }
+            | ChainCommand::FilterCheckpointsReadPlan { .. }
             | ChainCommand::TxIndexLookupPlan { .. }
             | ChainCommand::ElectrumLookupPlan { .. }
             | ChainCommand::BlockTxIndexLookupPlan { .. }
@@ -1177,6 +1210,89 @@ impl ChainHandle {
             };
             self.attempt_filter_read(plan, (), std::convert::identity)
                 .await
+        })
+        .await
+    }
+
+    pub(crate) async fn filter_read_plans_range(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Result<Option<crate::chain::FilterRangeReadPlan>, crate::chain::FilterRangeError>,
+        ChainCallError,
+    > {
+        self.call(|reply| ChainCommand::FilterRangeReadPlan {
+            start_height,
+            stop_hash,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn read_filter_headers(
+        &self,
+        start_height: u32,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Result<Option<crate::chain::FilterHeadersResult>, ReadFilterHeadersError>,
+        ChainCallError,
+    > {
+        retry_index_read(|| async {
+            let plan = match self
+                .call(|reply| ChainCommand::FilterHeadersReadPlan {
+                    start_height,
+                    stop_hash,
+                    reply,
+                })
+                .await?
+            {
+                Ok(Some(plan)) => plan,
+                Ok(None) => return Ok(IndexReadAttempt::Settled(Ok(None))),
+                Err(range_error) => {
+                    return Ok(IndexReadAttempt::Settled(Err(
+                        ReadFilterHeadersError::Range(range_error),
+                    )));
+                }
+            };
+            let epoch = plan.epoch();
+            let result = spawn_index_read((), move || plan.read()).await;
+            if let Err(error) = &result
+                && error.is_corrupt()
+                && self.filter_read_epoch().await? != Some(epoch)
+            {
+                return Ok(IndexReadAttempt::Stale);
+            }
+            Ok(IndexReadAttempt::Settled(
+                result.map_err(|_| ReadFilterHeadersError::Index),
+            ))
+        })
+        .await
+    }
+
+    pub(crate) async fn read_filter_checkpoints(
+        &self,
+        stop_hash: bitcoin_hashes::sha256d::Hash,
+    ) -> Result<
+        Result<Option<Vec<bitcoin_hashes::sha256d::Hash>>, crate::index::IndexError>,
+        ChainCallError,
+    > {
+        retry_index_read(|| async {
+            let Some(plan) = self
+                .call(|reply| ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply })
+                .await?
+            else {
+                return Ok(IndexReadAttempt::Settled(Ok(None)));
+            };
+            let epoch = plan.epoch();
+            let result = spawn_index_read((), move || plan.read()).await;
+            if let Err(error) = &result
+                && error.is_corrupt()
+                && self.filter_read_epoch().await? != Some(epoch)
+            {
+                return Ok(IndexReadAttempt::Stale);
+            }
+            Ok(IndexReadAttempt::Settled(result))
         })
         .await
     }
@@ -2884,6 +3000,23 @@ impl Owner {
             }
             ChainCommand::BlockFilterReadPlan { height, reply } => {
                 let _ = reply.send(inner.filter_read_plan_by_height(height));
+            }
+            ChainCommand::FilterRangeReadPlan {
+                start_height,
+                stop_hash,
+                reply,
+            } => {
+                let _ = reply.send(inner.filter_read_plans_range(start_height, stop_hash));
+            }
+            ChainCommand::FilterHeadersReadPlan {
+                start_height,
+                stop_hash,
+                reply,
+            } => {
+                let _ = reply.send(inner.filter_headers_read_plan(start_height, stop_hash));
+            }
+            ChainCommand::FilterCheckpointsReadPlan { stop_hash, reply } => {
+                let _ = reply.send(inner.filter_checkpoints_read_plan(stop_hash));
             }
             ChainCommand::UtxoScan { stop, reply } => {
                 let _ = reply.send(inner.utxo_scan(&stop));

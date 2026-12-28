@@ -23,6 +23,7 @@ pub enum Violation {
     InvalidCompactBlock,
     OversizedCompactBlockMessage,
     InvalidPackageRelay,
+    InvalidBlockFilterRequest,
 }
 
 impl std::fmt::Display for Violation {
@@ -41,6 +42,7 @@ impl std::fmt::Display for Violation {
             Violation::InvalidCompactBlock => "invalid compact block",
             Violation::OversizedCompactBlockMessage => "oversized compact block message",
             Violation::InvalidPackageRelay => "invalid package relay",
+            Violation::InvalidBlockFilterRequest => "invalid block filter request",
         };
         f.write_str(text)
     }
@@ -60,7 +62,8 @@ impl Violation {
             | Violation::OversizedInvMessage
             | Violation::InvalidCompactBlock
             | Violation::OversizedCompactBlockMessage
-            | Violation::InvalidPackageRelay => Penalty::DisconnectAndDiscourage,
+            | Violation::InvalidPackageRelay
+            | Violation::InvalidBlockFilterRequest => Penalty::DisconnectAndDiscourage,
             Violation::MutatedBlock => Penalty::Disconnect,
         }
     }
@@ -197,6 +200,9 @@ impl Violation {
             ) => Some(Violation::InvalidCompactBlock),
             crate::net_processing::PeerError::InvalidAncPkgInfo(_) => {
                 Some(Violation::InvalidPackageRelay)
+            }
+            crate::net_processing::PeerError::BlockFilter(_) => {
+                Some(Violation::InvalidBlockFilterRequest)
             }
             crate::net_processing::PeerError::Extend(
                 crate::chain::ExtendError::NotOnTip
@@ -580,6 +586,12 @@ mod tests {
                 ),
                 super::Violation::InvalidPackageRelay,
             ),
+            (
+                crate::net_processing::PeerError::BlockFilter(
+                    crate::protocol::BlockFilterError::UnsupportedFilterType(1),
+                ),
+                super::Violation::InvalidBlockFilterRequest,
+            ),
         ] {
             assert_eq!(
                 super::Violation::of_run(&crate::net::RunError::NetProcessing(error)),
@@ -631,6 +643,7 @@ mod tests {
             super::Violation::OversizedHeadersMessage,
             super::Violation::OversizedInvMessage,
             super::Violation::InvalidPackageRelay,
+            super::Violation::InvalidBlockFilterRequest,
         ];
         let mut texts = std::collections::BTreeSet::new();
         for violation in all {

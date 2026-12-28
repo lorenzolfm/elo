@@ -2997,6 +2997,21 @@ impl PeerSocket {
                     block_txn.encode(&mut payload);
                     (crate::protocol::BLOCKTXN, std::borrow::Cow::Owned(payload))
                 }
+                crate::net_processing::PeerOutbound::CFilter(cfilter) => {
+                    let mut payload = Vec::new();
+                    cfilter.encode(&mut payload);
+                    (crate::protocol::CFILTER, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::CFHeaders(cfheaders) => {
+                    let mut payload = Vec::new();
+                    cfheaders.encode(&mut payload);
+                    (crate::protocol::CFHEADERS, std::borrow::Cow::Owned(payload))
+                }
+                crate::net_processing::PeerOutbound::CFCheckPt(cfcheckpt) => {
+                    let mut payload = Vec::new();
+                    cfcheckpt.encode(&mut payload);
+                    (crate::protocol::CFCHECKPT, std::borrow::Cow::Owned(payload))
+                }
                 crate::net_processing::PeerOutbound::Relay(outbound) => {
                     let (msg_type, payload) = outbound.payload();
                     (msg_type, std::borrow::Cow::Owned(payload))
