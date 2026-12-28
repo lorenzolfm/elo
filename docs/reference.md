@@ -744,7 +744,7 @@ progress continue. Send the request again later.
 
 | Category | Synopsis | Summary |
 | --- | --- | --- |
-| `Blockchain` | `dumptxoutset "path" ( "type" options )` | Writes the serialized UTXO set to a file for use with loadtxoutset. Not available in a batch. |
+| `Blockchain` | `dumptxoutset "path" ( "type" options )` | Writes the serialized UTXO set to a new file inside --datadir for use with loadtxoutset; never overwrites existing files. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `getbestblockhash` | Returns the hash of the best (tip) block in the most-work fully-validated chain. |
 | `Blockchain` | `getblock "blockhash" ( verbosity )` | Returns a connected block as hex (verbosity 0) or a JSON object with the transaction ids (verbosity 1), the transactions and their fees (verbosity 2), or also the outputs that they spend (verbosity 3). Blocks other than genesis require --datadir. |
 | `Blockchain` | `getblockchaininfo` | Returns an object containing various state info regarding blockchain processing. |
@@ -768,7 +768,7 @@ progress continue. Send the request again later.
 | `Blockchain` | `gettxoutproof ["txid",...] ( "blockhash" )` | Returns a hex-encoded proof that "txid" was included in a block. Omitting blockhash requires --txindex. |
 | `Blockchain` | `gettxoutsetinfo ( "hash_type" hash_or_height use_index )` | Returns statistics about the set of unspent transaction outputs. It reads the full set, which can take minutes. Not available in a batch. |
 | `Blockchain` | `gettxspendingprevout [{"txid":"hex","vout":n},...]` | Returns the mempool transaction, if any, that spends each given output. |
-| `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch. |
+| `Blockchain` | `loadtxoutset "path"` | Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch. |
 | `Blockchain` | `pruneblockchain height` | Deletes block and undo files up to a specified height or timestamp. |
 | `Blockchain` | `verifytxoutproof "proof"` | Verifies that a proof points to a transaction in a block, returning the transaction it commits to and throwing an RPC error if the block is not in our best chain. |
 | `Blockchain` | `waitforblock "blockhash" ( timeout )` | Waits until a block is in the best chain, and returns the best block. Returns the current best block on timeout or shutdown. Not available in a batch. |
