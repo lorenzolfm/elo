@@ -8378,10 +8378,7 @@ enum KeyIndexKind {
 
 impl KeyIndexKind {
     const fn meta_file_id(self) -> FileId {
-        match self {
-            KeyIndexKind::Txid => FileId::TxidMeta,
-            KeyIndexKind::Electrum => FileId::ElectrumMeta,
-        }
+        self.meta_file().file_id()
     }
 
     const fn grid_file_id(self) -> FileId {
@@ -8392,10 +8389,7 @@ impl KeyIndexKind {
     }
 
     const fn meta_layout(self) -> ChainedSectorLayout<TxIndexHeightMeta> {
-        match self {
-            KeyIndexKind::Txid => TXID_META_SECTOR_LAYOUT,
-            KeyIndexKind::Electrum => ELECTRUM_META_SECTOR_LAYOUT,
-        }
+        self.meta_file().layout()
     }
 
     const fn meta_file(self) -> TxIndexMetaFile {
@@ -8659,8 +8653,16 @@ mod tx_index_buffer {
     }
 
     pub(super) struct KeptPayload {
+        persisted_tx_count: u64,
         end_tx_num: u64,
-        len: usize,
+    }
+
+    impl KeptPayload {
+        fn tx_count(&self) -> usize {
+            assert!(self.end_tx_num > self.persisted_tx_count);
+            usize::try_from(self.end_tx_num - self.persisted_tx_count)
+                .expect("kept buffered tx index entry count fits in usize")
+        }
     }
 
     pub(super) trait TxIndexPayload: Default {
@@ -8695,7 +8697,9 @@ mod tx_index_buffer {
         }
 
         fn truncate_to(&mut self, kept: &KeptPayload) {
-            self.truncate(kept.len);
+            let kept_len = kept.tx_count();
+            assert!(kept_len < self.len());
+            self.truncate(kept_len);
         }
     }
 
@@ -8839,17 +8843,15 @@ mod tx_index_buffer {
             self.metas.truncate(keep_metas);
             let end_tx_num = self.metas[keep_metas - 1].end_tx_num;
             assert!(end_tx_num > persisted_tx_count);
+            let old_payload_len = self.payload.len();
             let kept = KeptPayload {
+                persisted_tx_count,
                 end_tx_num,
-                len: usize::try_from(end_tx_num - persisted_tx_count)
-                    .expect("kept buffered tx index entry count fits in usize"),
             };
-            if P::ONE_ENTRY_PER_TX {
-                assert!(kept.len < self.payload.len());
-            }
             self.payload.truncate_to(&kept);
+            assert!(self.payload.len() < old_payload_len);
             if P::ONE_ENTRY_PER_TX {
-                assert_eq!(self.payload.len(), kept.len);
+                assert_eq!(self.payload.len(), kept.tx_count());
             }
             self.assert_invariants(persisted_tx_count);
         }
@@ -9029,8 +9031,11 @@ pub(crate) enum TxposAppendPhase {
     NeedsFlush(Box<TxposFlushSnapshot>),
 }
 
-pub(crate) struct KeyIndexFlushSnapshot {
-    kind: KeyIndexKind,
+pub(crate) enum TxidIndex {}
+
+pub(crate) enum ElectrumIndex {}
+
+pub(crate) struct KeyIndexFlushSnapshot<I> {
     network: crate::chainparams::Network,
     expected_cursor: TxidCursor,
     expected_buffer_metas_len: usize,
@@ -9039,65 +9044,158 @@ pub(crate) struct KeyIndexFlushSnapshot {
     all_keys: Vec<crate::txindex::TxidKey>,
     lsm: crate::txindex::TxidLsm,
     index_storage: Box<dyn Storage>,
+    _index: std::marker::PhantomData<fn() -> I>,
 }
 
-pub(crate) struct PreparedKeyIndexFlush {
-    kind: KeyIndexKind,
+pub(crate) struct PreparedKeyIndexFlush<I> {
     expected_cursor: TxidCursor,
     expected_buffer_metas_len: usize,
-    new_cursor: TxidCursor,
+    new_cursor: NonEmptyTxidCursor,
     new_meta_digests: Vec<[u8; DIGEST_SIZE]>,
     new_meta_tail: Vec<TxIndexHeightMeta>,
     lsm: crate::txindex::TxidLsm,
     prepared: crate::txindex::PreparedTxidUpdate,
+    _index: std::marker::PhantomData<fn() -> I>,
 }
 
-pub(crate) enum KeyIndexAppendPhase {
+pub(crate) enum KeyIndexAppendPhase<I> {
     Buffered,
-    NeedsFlush(Box<KeyIndexFlushSnapshot>),
+    NeedsFlush(Box<KeyIndexFlushSnapshot<I>>),
 }
 
-pub(crate) type TxidFlushSnapshot = KeyIndexFlushSnapshot;
-pub(crate) type PreparedTxidFlush = PreparedKeyIndexFlush;
-pub(crate) type TxidAppendPhase = KeyIndexAppendPhase;
-pub(crate) type ElectrumFlushSnapshot = KeyIndexFlushSnapshot;
-pub(crate) type PreparedElectrumFlush = PreparedKeyIndexFlush;
-pub(crate) type ElectrumAppendPhase = KeyIndexAppendPhase;
+pub(crate) type TxidFlushSnapshot = KeyIndexFlushSnapshot<TxidIndex>;
+pub(crate) type PreparedTxidFlush = PreparedKeyIndexFlush<TxidIndex>;
+pub(crate) type TxidAppendPhase = KeyIndexAppendPhase<TxidIndex>;
+pub(crate) type ElectrumFlushSnapshot = KeyIndexFlushSnapshot<ElectrumIndex>;
+pub(crate) type PreparedElectrumFlush = PreparedKeyIndexFlush<ElectrumIndex>;
+pub(crate) type ElectrumAppendPhase = KeyIndexAppendPhase<ElectrumIndex>;
 
 #[derive(Debug)]
-struct KeyIndexState<P> {
-    cursor: TxidCursor,
+struct PopulatedKeyIndex {
+    cursor: NonEmptyTxidCursor,
     meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     meta_tail: Vec<TxIndexHeightMeta>,
-    lsm: Option<crate::txindex::TxidLsm>,
-    buffer: TxIndexWriteBuffer<P>,
+    lsm: crate::txindex::TxidLsm,
 }
 
-impl<P: KeyIndexPayload> KeyIndexState<P> {
+impl PopulatedKeyIndex {
     fn new(
-        cursor: TxidCursor,
+        cursor: NonEmptyTxidCursor,
         meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
         meta_tail: Vec<TxIndexHeightMeta>,
-        lsm: Option<crate::txindex::TxidLsm>,
+        lsm: crate::txindex::TxidLsm,
     ) -> Self {
-        Self {
+        let populated = Self {
             cursor,
             meta_sector_digests,
             meta_tail,
             lsm,
+        };
+        populated.assert_invariants();
+        populated
+    }
+
+    fn assert_invariants(&self) {
+        let metas_per_sector = TX_INDEX_HEIGHT_METAS_PER_SECTOR as u64;
+        assert!(self.cursor.height_count.get() <= HEADER_COUNT_MAX);
+        assert!(self.cursor.tx_count.get() <= crate::txindex::TX_NUM_COUNT_MAX);
+        assert_eq!(
+            self.cursor.meta_full_sectors,
+            self.cursor.height_count.get() / metas_per_sector
+        );
+        assert_eq!(
+            self.meta_sector_digests.len() as u64,
+            self.cursor.meta_full_sectors
+        );
+        assert_eq!(
+            self.meta_sector_digests
+                .last()
+                .copied()
+                .unwrap_or([0; DIGEST_SIZE]),
+            self.cursor.meta_last_digest
+        );
+        assert_eq!(
+            self.meta_tail.len() as u64,
+            self.cursor.height_count.get() % metas_per_sector
+        );
+    }
+}
+
+#[derive(Debug)]
+enum PersistedKeyIndex {
+    Empty,
+    Populated(PopulatedKeyIndex),
+}
+
+impl PersistedKeyIndex {
+    fn cursor(&self) -> TxidCursor {
+        match self {
+            PersistedKeyIndex::Empty => TxidCursor::Empty,
+            PersistedKeyIndex::Populated(populated) => {
+                TxidCursor::Populated(populated.cursor.clone())
+            }
+        }
+    }
+
+    fn height_count(&self) -> u64 {
+        match self {
+            PersistedKeyIndex::Empty => 0,
+            PersistedKeyIndex::Populated(populated) => populated.cursor.height_count.get(),
+        }
+    }
+
+    fn tx_count(&self) -> u64 {
+        match self {
+            PersistedKeyIndex::Empty => 0,
+            PersistedKeyIndex::Populated(populated) => populated.cursor.tx_count.get(),
+        }
+    }
+
+    fn meta_full_sectors(&self) -> u64 {
+        match self {
+            PersistedKeyIndex::Empty => 0,
+            PersistedKeyIndex::Populated(populated) => populated.cursor.meta_full_sectors,
+        }
+    }
+
+    fn meta_sector_digests(&self) -> &[[u8; DIGEST_SIZE]] {
+        match self {
+            PersistedKeyIndex::Empty => &[],
+            PersistedKeyIndex::Populated(populated) => &populated.meta_sector_digests,
+        }
+    }
+
+    fn meta_tail(&self) -> &[TxIndexHeightMeta] {
+        match self {
+            PersistedKeyIndex::Empty => &[],
+            PersistedKeyIndex::Populated(populated) => &populated.meta_tail,
+        }
+    }
+
+    fn lsm(&self) -> Option<&crate::txindex::TxidLsm> {
+        match self {
+            PersistedKeyIndex::Empty => None,
+            PersistedKeyIndex::Populated(populated) => Some(&populated.lsm),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct KeyIndexState<P> {
+    persisted: PersistedKeyIndex,
+    buffer: TxIndexWriteBuffer<P>,
+}
+
+impl<P: KeyIndexPayload> KeyIndexState<P> {
+    fn new(persisted: PersistedKeyIndex) -> Self {
+        Self {
+            persisted,
             buffer: TxIndexWriteBuffer::default(),
         }
     }
 
     fn assert_buffer_invariants(&self) {
-        self.buffer.assert_invariants(self.cursor.tx_count());
-    }
-
-    fn assert_lsm_cursor_match(&self) {
-        assert_eq!(
-            self.lsm.is_some(),
-            matches!(self.cursor, TxidCursor::Populated(_))
-        );
+        self.buffer.assert_invariants(self.persisted.tx_count());
     }
 
     #[cfg(test)]
@@ -9107,17 +9205,19 @@ impl<P: KeyIndexPayload> KeyIndexState<P> {
     }
 
     fn persisted_count(&self) -> usize {
-        assert!(self.cursor.height_count() <= HEADER_COUNT_MAX);
-        usize::try_from(self.cursor.height_count()).expect("key index height count fits in usize")
+        let height_count = self.persisted.height_count();
+        assert!(height_count <= HEADER_COUNT_MAX);
+        usize::try_from(height_count).expect("key index height count fits in usize")
     }
 
     fn tx_count(&self) -> u64 {
         self.assert_buffer_invariants();
+        let persisted_tx_count = self.persisted.tx_count();
         let count = match self.buffer.last_meta() {
             Some(last) => last.end_tx_num,
-            None => self.cursor.tx_count(),
+            None => persisted_tx_count,
         };
-        assert!(count >= self.cursor.tx_count());
+        assert!(count >= persisted_tx_count);
         assert!(count <= crate::txindex::TX_NUM_COUNT_MAX);
         count
     }
@@ -9132,9 +9232,10 @@ impl<P: KeyIndexPayload> KeyIndexState<P> {
     }
 
     fn persisted_tip(&self) -> Option<TxIndexTip> {
-        match &self.cursor {
-            TxidCursor::Empty => None,
-            TxidCursor::Populated(cursor) => {
+        match &self.persisted {
+            PersistedKeyIndex::Empty => None,
+            PersistedKeyIndex::Populated(populated) => {
+                let cursor = &populated.cursor;
                 assert!(cursor.height_count.get() <= HEADER_COUNT_MAX);
                 let height = usize::try_from(cursor.height_count.get() - 1)
                     .expect("key index height fits in usize");
@@ -9165,11 +9266,11 @@ impl<P: KeyIndexPayload> KeyIndexState<P> {
 
     fn meta_view(&self) -> (u64, TxIndexMetaView<'_>) {
         (
-            self.cursor.meta_full_sectors(),
+            self.persisted.meta_full_sectors(),
             TxIndexMetaView {
                 persisted_count: self.persisted_count(),
-                sector_digests: &self.meta_sector_digests,
-                tail: &self.meta_tail,
+                sector_digests: self.persisted.meta_sector_digests(),
+                tail: self.persisted.meta_tail(),
                 buffered: self.buffer.metas(),
             },
         )
@@ -9181,7 +9282,7 @@ impl<P: KeyIndexPayload> KeyIndexState<P> {
 
     fn truncate_buffer_to(&mut self, keep_buffered: usize) {
         self.buffer
-            .truncate_to(keep_buffered, self.cursor.tx_count());
+            .truncate_to(keep_buffered, self.persisted.tx_count());
     }
 }
 
@@ -9192,6 +9293,9 @@ trait KeyIndexSpec {
 
     fn state(store: &HeaderStore) -> &KeyIndexState<Self::Payload>;
     fn state_mut(store: &mut HeaderStore) -> &mut KeyIndexState<Self::Payload>;
+    fn state_and_storage_mut(
+        store: &mut HeaderStore,
+    ) -> (&mut KeyIndexState<Self::Payload>, &mut dyn Storage);
     fn record_block_hash(record: &Self::Record<'_>) -> [u8; 32];
     fn record_entry_count(record: &Self::Record<'_>) -> usize;
     fn push_record_to_buffer(
@@ -9207,8 +9311,6 @@ trait KeyIndexSpec {
     ) -> u64;
 }
 
-struct TxidIndex;
-
 impl KeyIndexSpec for TxidIndex {
     const KIND: KeyIndexKind = KeyIndexKind::Txid;
     type Payload = std::collections::BTreeSet<crate::txindex::TxidKey>;
@@ -9220,6 +9322,12 @@ impl KeyIndexSpec for TxidIndex {
 
     fn state_mut(store: &mut HeaderStore) -> &mut KeyIndexState<Self::Payload> {
         &mut store.txid
+    }
+
+    fn state_and_storage_mut(
+        store: &mut HeaderStore,
+    ) -> (&mut KeyIndexState<Self::Payload>, &mut dyn Storage) {
+        (&mut store.txid, store.storage.as_mut())
     }
 
     fn record_block_hash(record: &Self::Record<'_>) -> [u8; 32] {
@@ -9260,8 +9368,6 @@ impl KeyIndexSpec for TxidIndex {
     }
 }
 
-struct ElectrumIndex;
-
 impl KeyIndexSpec for ElectrumIndex {
     const KIND: KeyIndexKind = KeyIndexKind::Electrum;
     type Payload = ElectrumKeys;
@@ -9273,6 +9379,12 @@ impl KeyIndexSpec for ElectrumIndex {
 
     fn state_mut(store: &mut HeaderStore) -> &mut KeyIndexState<Self::Payload> {
         &mut store.electrum
+    }
+
+    fn state_and_storage_mut(
+        store: &mut HeaderStore,
+    ) -> (&mut KeyIndexState<Self::Payload>, &mut dyn Storage) {
+        (&mut store.electrum, store.storage.as_mut())
     }
 
     fn record_block_hash(record: &Self::Record<'_>) -> [u8; 32] {
@@ -9305,7 +9417,8 @@ impl KeyIndexSpec for ElectrumIndex {
         assert!(tx_count <= crate::txindex::TX_NUM_COUNT_MAX);
         for &key in record.keys {
             let tx_num = key.tx_num().get();
-            assert!(tx_num >= start_tx_num && tx_num < tx_count);
+            assert!(tx_num >= start_tx_num);
+            assert!(tx_num < tx_count);
             all_keys.push(key);
         }
         buffered_metas.push(TxIndexHeightMeta {
@@ -10354,10 +10467,8 @@ struct VerifiedTxIndexFiles {
     txpos_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txpos_dir_sector_digests: Vec<[u8; DIGEST_SIZE]>,
     txpos_data_sector_digests: Vec<[u8; DIGEST_SIZE]>,
-    txid_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
-    txid_lsm: Option<crate::txindex::TxidLsm>,
-    electrum_meta_sector_digests: Vec<[u8; DIGEST_SIZE]>,
-    electrum_lsm: Option<crate::txindex::TxidLsm>,
+    txid: PersistedKeyIndex,
+    electrum: PersistedKeyIndex,
 }
 
 fn select_active_superblock(
@@ -10716,18 +10827,8 @@ impl HeaderStore {
             txpos_data_sector_digests: std::sync::Arc::new(tx_indexes.txpos_data_sector_digests),
             txpos_data_tail: std::sync::Arc::new(superblock.txpos_data_tail),
             txpos_buffer: TxposWriteBuffer::default(),
-            txid: KeyIndexState::new(
-                superblock.txid,
-                tx_indexes.txid_meta_sector_digests,
-                superblock.txid_meta_tail,
-                tx_indexes.txid_lsm,
-            ),
-            electrum: KeyIndexState::new(
-                superblock.electrum,
-                tx_indexes.electrum_meta_sector_digests,
-                superblock.electrum_meta_tail,
-                tx_indexes.electrum_lsm,
-            ),
+            txid: KeyIndexState::new(tx_indexes.txid),
+            electrum: KeyIndexState::new(tx_indexes.electrum),
             prune: superblock.prune,
             assumeutxo: superblock.assumeutxo,
             staged,
@@ -10916,7 +11017,7 @@ impl HeaderStore {
             }
         }
 
-        let (txid_meta_sector_digests, txid_lsm) = Self::load_verified_key_index(
+        let txid = Self::load_verified_key_index(
             storage,
             KeyIndexKind::Txid,
             network,
@@ -10924,7 +11025,7 @@ impl HeaderStore {
             &active.txid,
             &active.txid_meta_tail,
         )?;
-        let (electrum_meta_sector_digests, electrum_lsm) = Self::load_verified_key_index(
+        let electrum = Self::load_verified_key_index(
             storage,
             KeyIndexKind::Electrum,
             network,
@@ -10937,10 +11038,8 @@ impl HeaderStore {
             txpos_meta_sector_digests,
             txpos_dir_sector_digests,
             txpos_data_sector_digests,
-            txid_meta_sector_digests,
-            txid_lsm,
-            electrum_meta_sector_digests,
-            electrum_lsm,
+            txid,
+            electrum,
         })
     }
 
@@ -10951,7 +11050,7 @@ impl HeaderStore {
         genesis_hash_bytes: [u8; 32],
         cursor: &TxidCursor,
         meta_tail: &[TxIndexHeightMeta],
-    ) -> Result<(Vec<[u8; DIGEST_SIZE]>, Option<crate::txindex::TxidLsm>), OpenError> {
+    ) -> Result<PersistedKeyIndex, OpenError> {
         let meta_sector_digests = verify_and_truncate_tx_index_meta_file(
             storage,
             kind.meta_file_id(),
@@ -10967,20 +11066,22 @@ impl HeaderStore {
             kind.meta_truncated_reason(),
             kind.meta_sector_reason(),
         )?;
-        let lsm = match cursor.grid() {
-            None => {
+        match cursor {
+            TxidCursor::Empty => {
+                assert!(meta_sector_digests.is_empty());
+                assert!(meta_tail.is_empty());
                 let grid_file = kind.grid_file_id();
                 if storage.file_bytes(grid_file)? != 0 {
                     storage.truncate_sectors(grid_file, 0)?;
                     storage.sync(grid_file)?;
                 }
-                None
+                Ok(PersistedKeyIndex::Empty)
             }
-            Some(checkpoint) => {
+            TxidCursor::Populated(populated) => {
                 let lsm = crate::txindex::TxidLsm::open(
                     storage,
                     kind.grid_file_id(),
-                    checkpoint,
+                    &populated.grid,
                     crate::txindex::TxidLsmConfig::DEFAULT,
                 )
                 .map_err(|error| match error {
@@ -10989,17 +11090,22 @@ impl HeaderStore {
                     }
                     _ => OpenError::Corrupt(kind.grid_corrupt_reason()),
                 })?;
-                let expected_max_tx_num = cursor
-                    .tx_count()
+                let expected_max_tx_num = populated
+                    .tx_count
+                    .get()
                     .checked_sub(1)
                     .expect("populated key index cursor has nonzero tx_count");
                 if lsm.tx_num_bounds() != Some((0, expected_max_tx_num)) {
                     return Err(OpenError::Corrupt(kind.grid_corrupt_reason()));
                 }
-                Some(lsm)
+                Ok(PersistedKeyIndex::Populated(PopulatedKeyIndex::new(
+                    populated.clone(),
+                    meta_sector_digests,
+                    meta_tail.to_vec(),
+                    lsm,
+                )))
             }
-        };
-        Ok((meta_sector_digests, lsm))
+        }
     }
 
     fn open_with_segment_limit_or_migrate(
@@ -11366,10 +11472,10 @@ impl HeaderStore {
             txpos_meta_tail: self.txpos_meta_tail.clone(),
             txpos_dir_tail: (*self.txpos_dir_tail).clone(),
             txpos_data_tail: (*self.txpos_data_tail).clone(),
-            txid: self.txid.cursor.clone(),
-            txid_meta_tail: self.txid.meta_tail.clone(),
-            electrum: self.electrum.cursor.clone(),
-            electrum_meta_tail: self.electrum.meta_tail.clone(),
+            txid: self.txid.persisted.cursor(),
+            txid_meta_tail: self.txid.persisted.meta_tail().to_vec(),
+            electrum: self.electrum.persisted.cursor(),
+            electrum_meta_tail: self.electrum.persisted.meta_tail().to_vec(),
             prune: self.prune,
             assumeutxo: self.assumeutxo.clone(),
         }
@@ -13748,8 +13854,8 @@ impl HeaderStore {
         }
         let persisted_count = match file {
             TxIndexMetaFile::Txpos => self.persisted_txpos_count(),
-            TxIndexMetaFile::Txid => self.persisted_txid_count(),
-            TxIndexMetaFile::Electrum => self.persisted_electrum_count(),
+            TxIndexMetaFile::Txid => self.txid.persisted_count(),
+            TxIndexMetaFile::Electrum => self.electrum.persisted_count(),
         };
         if target_count < persisted_count {
             return Ok(BufferedTruncation::BelowBuffer);
@@ -14495,6 +14601,7 @@ impl HeaderStore {
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
         candidates_max: usize,
     ) -> Result<Option<StoredTxIndexLookupPlan>, CandidateLookupError> {
+        assert!(candidates_max >= 1);
         let Some(txpos_tip) = self.txpos_tip() else {
             return Ok(None);
         };
@@ -14511,7 +14618,7 @@ impl HeaderStore {
             .buffer
             .find_prefix(prefix, candidates_max, &mut buffered_txid_candidates)?;
         let reader = self.storage.index_sector_reader();
-        let txid_lsm = match &state.lsm {
+        let txid_lsm = match state.persisted.lsm() {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
                 Some(lsm.read_plan(I::KIND.grid_reader(reader.clone())))
@@ -14540,25 +14647,16 @@ impl HeaderStore {
         prefix: [u8; crate::txindex::TXID_PREFIX_BYTES],
         candidates_max: usize,
     ) -> Result<Vec<crate::txindex::TxNum>, CandidateLookupError> {
+        assert!(candidates_max >= 1);
         if self.needs_recovery {
             return Err(CandidateLookupError::Io(StorageError::needs_recovery()));
         }
         let state = I::state(self);
         state.assert_buffer_invariants();
-        let mut candidates = match &state.lsm {
+        let mut candidates = match state.persisted.lsm() {
             Some(lsm) => {
                 assert!(!lsm.needs_recovery());
-                match I::KIND {
-                    KeyIndexKind::Txid => {
-                        assert_eq!(candidates_max, crate::txindex::TXID_PREFIX_CANDIDATES_MAX);
-                        lsm.find_candidates(self.storage.as_ref(), prefix)?
-                    }
-                    KeyIndexKind::Electrum => lsm.find_candidates_with_limit(
-                        self.storage.as_ref(),
-                        prefix,
-                        candidates_max,
-                    )?,
-                }
+                lsm.find_candidates_with_limit(self.storage.as_ref(), prefix, candidates_max)?
             }
             None => Vec::new(),
         };
@@ -14573,11 +14671,10 @@ impl HeaderStore {
 
     fn begin_flush_key_index<I: KeyIndexSpec>(
         &self,
-    ) -> Result<Option<KeyIndexFlushSnapshot>, StorageError> {
+    ) -> Result<Option<KeyIndexFlushSnapshot<I>>, StorageError> {
         self.ensure_healthy()?;
         let state = I::state(self);
         state.assert_buffer_invariants();
-        state.assert_lsm_cursor_match();
         if state.buffer.is_empty() {
             return Ok(None);
         }
@@ -14589,9 +14686,11 @@ impl HeaderStore {
         &self,
         records: &[I::Record<'_>],
         total_buffered_keys: usize,
-    ) -> Result<KeyIndexFlushSnapshot, StorageError> {
+    ) -> Result<KeyIndexFlushSnapshot<I>, StorageError> {
         let _ = self.sequence.next()?;
         let state = I::state(self);
+        assert!(!records.is_empty() || !state.buffer.is_empty());
+        assert!(total_buffered_keys >= 1);
         let mut buffered_metas = Vec::with_capacity(state.buffer.metas_len() + records.len());
         buffered_metas.extend_from_slice(state.buffer.metas());
         let mut all_keys = Vec::with_capacity(total_buffered_keys);
@@ -14607,14 +14706,15 @@ impl HeaderStore {
             .expect("non-empty key index flush has last meta");
         assert_eq!(last_meta.end_tx_num, tx_count);
         assert_eq!(all_keys.len(), total_buffered_keys);
-        assert!(tx_count > state.cursor.tx_count());
+        let persisted_tx_count = state.persisted.tx_count();
+        assert!(tx_count > persisted_tx_count);
         if I::Payload::ONE_ENTRY_PER_TX {
             assert_eq!(
-                tx_count - state.cursor.tx_count(),
+                tx_count - persisted_tx_count,
                 u64::try_from(all_keys.len()).expect("flushed key index key count fits in u64")
             );
         }
-        let lsm = match &state.lsm {
+        let lsm = match state.persisted.lsm() {
             Some(existing) => existing.clone(),
             None => crate::txindex::TxidLsm::new_empty(
                 I::KIND.grid_file_id(),
@@ -14627,27 +14727,27 @@ impl HeaderStore {
             .index_storage(I::KIND.index_name())
             .expect("storage exposes index storage handle");
         Ok(KeyIndexFlushSnapshot {
-            kind: I::KIND,
             network: self.network,
-            expected_cursor: state.cursor.clone(),
+            expected_cursor: state.persisted.cursor(),
             expected_buffer_metas_len: state.buffer.metas_len(),
-            meta_tail: state.meta_tail.clone(),
+            meta_tail: state.persisted.meta_tail().to_vec(),
             buffered_metas,
             all_keys,
             lsm,
             index_storage,
+            _index: std::marker::PhantomData,
         })
     }
 
-    fn prepare_key_index_flush(
-        kind: KeyIndexKind,
-        mut snapshot: KeyIndexFlushSnapshot,
-    ) -> Result<PreparedKeyIndexFlush, StorageError> {
-        assert_eq!(snapshot.kind, kind);
+    fn prepare_key_index_flush<I: KeyIndexSpec>(
+        mut snapshot: KeyIndexFlushSnapshot<I>,
+    ) -> Result<PreparedKeyIndexFlush<I>, StorageError> {
+        assert!(!snapshot.buffered_metas.is_empty());
+        assert!(!snapshot.all_keys.is_empty());
         let prepared = snapshot
             .lsm
             .prepare_append(snapshot.index_storage.as_mut(), snapshot.all_keys)
-            .map_err(|error| key_index_error_to_storage(kind, error))?;
+            .map_err(|error| key_index_error_to_storage(I::KIND, error))?;
 
         let flushed_meta = TxIndexMetaAppend {
             network: snapshot.network,
@@ -14656,24 +14756,23 @@ impl HeaderStore {
             tail: &snapshot.meta_tail,
             buffered: &snapshot.buffered_metas,
         }
-        .flush(snapshot.index_storage.as_mut(), kind.meta_file())?;
+        .flush(snapshot.index_storage.as_mut(), I::KIND.meta_file())?;
         let tip = snapshot
             .buffered_metas
             .last()
             .expect("non-empty key index flush");
         let tx_count_nz = std::num::NonZeroU64::new(tip.end_tx_num)
             .expect("flushed key index tx count is nonzero");
-        let new_cursor = TxidCursor::Populated(NonEmptyTxidCursor {
+        let new_cursor = NonEmptyTxidCursor {
             height_count: flushed_meta.height_count,
             tx_count: tx_count_nz,
             meta_full_sectors: flushed_meta.meta_full_sectors,
             meta_last_digest: flushed_meta.meta_last_digest,
             tip_block_hash: tip.block_hash,
             grid: prepared.grid_checkpoint().clone(),
-        });
+        };
 
         Ok(PreparedKeyIndexFlush {
-            kind,
             expected_cursor: snapshot.expected_cursor,
             expected_buffer_metas_len: snapshot.expected_buffer_metas_len,
             new_cursor,
@@ -14681,19 +14780,19 @@ impl HeaderStore {
             new_meta_tail: flushed_meta.new_meta_tail,
             lsm: snapshot.lsm,
             prepared,
+            _index: std::marker::PhantomData,
         })
     }
 
     fn commit_prepared_key_index<I: KeyIndexSpec>(
         &mut self,
-        mut prepared: PreparedKeyIndexFlush,
+        mut prepared: PreparedKeyIndexFlush<I>,
     ) -> Result<(), StorageError> {
         self.ensure_healthy()?;
-        assert_eq!(prepared.kind, I::KIND);
         let state = I::state(self);
-        assert_eq!(state.cursor, prepared.expected_cursor);
+        assert_eq!(state.persisted.cursor(), prepared.expected_cursor);
         assert_eq!(state.buffer.metas_len(), prepared.expected_buffer_metas_len);
-        let new_height_count = prepared.new_cursor.height_count();
+        let new_height_count = prepared.new_cursor.height_count.get();
         let current_height_count = state.count() as u64;
         let connected_count = self.staged_blocks_height() as u64 + 1;
         assert!(new_height_count >= current_height_count);
@@ -14702,7 +14801,7 @@ impl HeaderStore {
 
         let superblock = I::KIND.apply_superblock(
             self.clean_superblock(next_sequence),
-            prepared.new_cursor.clone(),
+            TxidCursor::Populated(prepared.new_cursor.clone()),
             prepared.new_meta_tail.clone(),
         );
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
@@ -14714,12 +14813,18 @@ impl HeaderStore {
         prepared.lsm.finish_update(prepared.prepared);
         assert!(!prepared.lsm.needs_recovery());
         let state = I::state_mut(self);
-        state.lsm = Some(prepared.lsm);
-        state.cursor = prepared.new_cursor;
-        state
-            .meta_sector_digests
-            .extend_from_slice(&prepared.new_meta_digests);
-        state.meta_tail = prepared.new_meta_tail;
+        let mut meta_sector_digests =
+            match std::mem::replace(&mut state.persisted, PersistedKeyIndex::Empty) {
+                PersistedKeyIndex::Empty => Vec::new(),
+                PersistedKeyIndex::Populated(populated) => populated.meta_sector_digests,
+            };
+        meta_sector_digests.extend_from_slice(&prepared.new_meta_digests);
+        state.persisted = PersistedKeyIndex::Populated(PopulatedKeyIndex::new(
+            prepared.new_cursor,
+            meta_sector_digests,
+            prepared.new_meta_tail,
+            prepared.lsm,
+        ));
         state.buffer.clear();
         self.sequence = next_sequence;
         self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
@@ -14737,18 +14842,17 @@ impl HeaderStore {
         let Some(snapshot) = self.begin_flush_key_index::<I>()? else {
             return Ok(());
         };
-        let prepared = Self::prepare_key_index_flush(I::KIND, snapshot)?;
+        let prepared = Self::prepare_key_index_flush(snapshot)?;
         self.commit_prepared_key_index::<I>(prepared)
     }
 
     fn begin_append_key_index<I: KeyIndexSpec>(
         &mut self,
         records: &[I::Record<'_>],
-    ) -> Result<KeyIndexAppendPhase, StorageError> {
+    ) -> Result<KeyIndexAppendPhase<I>, StorageError> {
         self.ensure_healthy()?;
         let state = I::state(self);
         state.assert_buffer_invariants();
-        state.assert_lsm_cursor_match();
         let plan = self.plan_tx_index_append(
             I::KIND.meta_file(),
             records.iter().map(|record| TxIndexBatchBlock {
@@ -14760,13 +14864,14 @@ impl HeaderStore {
             TxIndexAppendPlan::Buffer {
                 new_height_count, ..
             } => {
-                let mut tx_count = I::state(self).tx_count();
                 let state = I::state_mut(self);
+                let mut tx_count = state.tx_count();
                 state.buffer.reserve_metas(records.len());
                 for record in records {
                     tx_count = I::push_record_to_buffer(&mut state.buffer, record, tx_count);
                 }
                 state.assert_buffer_invariants();
+                assert_eq!(state.tx_count(), tx_count);
                 assert!(state.buffer.payload_len() < state.buffer.budget());
                 let expected_count = usize::try_from(new_height_count)
                     .expect("key index height count fits in usize");
@@ -14788,7 +14893,7 @@ impl HeaderStore {
         match self.begin_append_key_index::<I>(records)? {
             KeyIndexAppendPhase::Buffered => Ok(()),
             KeyIndexAppendPhase::NeedsFlush(snapshot) => {
-                let prepared = Self::prepare_key_index_flush(I::KIND, *snapshot)?;
+                let prepared = Self::prepare_key_index_flush(*snapshot)?;
                 self.commit_prepared_key_index::<I>(prepared)
             }
         }
@@ -14803,10 +14908,10 @@ impl HeaderStore {
             BufferedTruncation::BelowBuffer => {}
         }
         let next_sequence = self.sequence.next()?;
-        let old_meta_full_sectors = I::state(self).cursor.meta_full_sectors();
+        let old_meta_full_sectors = I::state(self).persisted.meta_full_sectors();
 
-        let (new_cursor, new_meta_tail, prepared_lsm) = if target_count == 0 {
-            (TxidCursor::Empty, Vec::new(), None)
+        let rewind_plan = if target_count == 0 {
+            None
         } else {
             let target_count_nz =
                 std::num::NonZeroU64::new(target_count as u64).expect("target_count is nonzero");
@@ -14814,20 +14919,16 @@ impl HeaderStore {
             let target_tx_num = rewound.last_meta.end_tx_num;
             let target_tx_count_nz =
                 std::num::NonZeroU64::new(target_tx_num).expect("key index end_tx_num is nonzero");
-            let mut lsm = I::state_mut(self)
-                .lsm
-                .take()
-                .expect("populated key index cursor has open lsm");
-            let prepared = match lsm.prepare_rewind(self.storage.as_mut(), target_tx_num) {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    I::state_mut(self).lsm = Some(lsm);
-                    return Err(key_index_error_to_storage(I::KIND, error));
-                }
+            let (state, storage) = I::state_and_storage_mut(self);
+            let PersistedKeyIndex::Populated(populated) = &mut state.persisted else {
+                unreachable!("below-buffer key index truncation has populated persisted state");
             };
+            let prepared = populated
+                .lsm
+                .prepare_rewind(storage, target_tx_num)
+                .map_err(|error| key_index_error_to_storage(I::KIND, error))?;
             if prepared.grid_checkpoint().user_root.is_none() {
-                lsm.rollback_prepared();
-                I::state_mut(self).lsm = Some(lsm);
+                populated.lsm.rollback_prepared();
                 let io = std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     I::KIND.missing_retained_keys_message(),
@@ -14838,48 +14939,65 @@ impl HeaderStore {
                     &io,
                 ));
             }
-            let cursor = TxidCursor::Populated(NonEmptyTxidCursor {
+            let cursor = NonEmptyTxidCursor {
                 height_count: target_count_nz,
                 tx_count: target_tx_count_nz,
                 meta_full_sectors: rewound.meta_full_sectors,
                 meta_last_digest: rewound.meta_last_digest,
                 tip_block_hash: rewound.last_meta.block_hash,
                 grid: prepared.grid_checkpoint().clone(),
-            });
-            (cursor, rewound.new_meta_tail, Some((lsm, prepared)))
+            };
+            Some((cursor, rewound.new_meta_tail, prepared))
         };
 
+        let (superblock_cursor, superblock_meta_tail) = match &rewind_plan {
+            None => (TxidCursor::Empty, Vec::new()),
+            Some((cursor, meta_tail, _)) => {
+                (TxidCursor::Populated(cursor.clone()), meta_tail.clone())
+            }
+        };
         let superblock = I::KIND.apply_superblock(
             self.clean_superblock(next_sequence),
-            new_cursor.clone(),
-            new_meta_tail.clone(),
+            superblock_cursor,
+            superblock_meta_tail,
         );
         if let Err(error) = write_superblock_slot(self.storage.as_mut(), self.network, &superblock)
         {
             self.needs_recovery = true;
-            if let Some((mut lsm, _)) = prepared_lsm {
-                lsm.mark_needs_recovery();
-                I::state_mut(self).lsm = Some(lsm);
+            if rewind_plan.is_some()
+                && let PersistedKeyIndex::Populated(populated) = &mut I::state_mut(self).persisted
+            {
+                populated.lsm.mark_needs_recovery();
             }
             return Err(error);
         }
 
-        let new_meta_full_sectors = new_cursor.meta_full_sectors();
-        let new_meta_full_sectors_usize =
-            usize::try_from(new_meta_full_sectors).expect("key index meta full sectors fit usize");
-        let state = I::state_mut(self);
-        if let Some((mut lsm, prepared)) = prepared_lsm {
-            lsm.finish_update(prepared);
-            state.lsm = Some(lsm);
-        } else {
-            state.lsm = None;
-        }
-        state.cursor = new_cursor;
-        state
-            .meta_sector_digests
-            .truncate(new_meta_full_sectors_usize);
-        state.meta_tail = new_meta_tail;
-        state.buffer.clear();
+        let new_meta_full_sectors = match rewind_plan {
+            None => {
+                let state = I::state_mut(self);
+                state.persisted = PersistedKeyIndex::Empty;
+                state.buffer.clear();
+                0
+            }
+            Some((cursor, new_meta_tail, prepared)) => {
+                let new_meta_full_sectors = cursor.meta_full_sectors;
+                let new_meta_full_sectors_usize = usize::try_from(new_meta_full_sectors)
+                    .expect("key index meta full sectors fit usize");
+                let state = I::state_mut(self);
+                let PersistedKeyIndex::Populated(populated) = &mut state.persisted else {
+                    unreachable!("rewound key index has populated persisted state");
+                };
+                populated.lsm.finish_update(prepared);
+                populated.cursor = cursor;
+                populated
+                    .meta_sector_digests
+                    .truncate(new_meta_full_sectors_usize);
+                populated.meta_tail = new_meta_tail;
+                populated.assert_invariants();
+                state.buffer.clear();
+                new_meta_full_sectors
+            }
+        };
         self.sequence = next_sequence;
         self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
         assert!(I::state(self).buffer.is_empty());
@@ -14911,10 +15029,6 @@ impl HeaderStore {
 
     pub(crate) fn txid_buffer_is_empty(&self) -> bool {
         self.txid.buffer.is_empty()
-    }
-
-    fn persisted_txid_count(&self) -> usize {
-        self.txid.persisted_count()
     }
 
     pub(crate) fn txid_count(&self) -> usize {
@@ -14959,7 +15073,7 @@ impl HeaderStore {
     pub(crate) fn prepare_txid_flush(
         snapshot: TxidFlushSnapshot,
     ) -> Result<PreparedTxidFlush, StorageError> {
-        Self::prepare_key_index_flush(KeyIndexKind::Txid, snapshot)
+        Self::prepare_key_index_flush(snapshot)
     }
 
     pub(crate) fn commit_prepared_txid(
@@ -15000,10 +15114,6 @@ impl HeaderStore {
 
     pub(crate) fn electrum_buffer_is_empty(&self) -> bool {
         self.electrum.buffer.is_empty()
-    }
-
-    fn persisted_electrum_count(&self) -> usize {
-        self.electrum.persisted_count()
     }
 
     pub(crate) fn electrum_count(&self) -> usize {
@@ -15048,7 +15158,7 @@ impl HeaderStore {
     pub(crate) fn prepare_electrum_flush(
         snapshot: ElectrumFlushSnapshot,
     ) -> Result<PreparedElectrumFlush, StorageError> {
-        Self::prepare_key_index_flush(KeyIndexKind::Electrum, snapshot)
+        Self::prepare_key_index_flush(snapshot)
     }
 
     pub(crate) fn commit_prepared_electrum(
@@ -31376,7 +31486,7 @@ mod tests {
                 .is_err()
         );
         assert!(append_sb_store.needs_recovery());
-        assert!(append_sb_store.txid.lsm.is_none());
+        assert!(append_sb_store.txid.persisted.lsm().is_none());
         assert_eq!(append_sb_store.txid_count(), 1);
         assert_eq!(append_sb_store.txid_tip(), expected_tip_before_fail);
 
@@ -33248,8 +33358,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reopened.electrum_tip().unwrap().height, 3);
+        let electrum_cursor = reopened.electrum.persisted.cursor();
         assert_eq!(
-            reopened.electrum.cursor.grid().unwrap().block_count_max,
+            electrum_cursor.grid().unwrap().block_count_max,
             crate::txindex::ELECTRUM_GRID_BLOCKS_MAX
         );
         assert_eq!(
@@ -35188,86 +35299,5 @@ mod tests {
             ),
             Err(super::ReadBlockError::Corrupt)
         ));
-    }
-
-    #[test]
-    #[should_panic]
-    fn prepare_electrum_flush_rejects_txid_snapshot() {
-        let network = crate::chainparams::Network::Regtest;
-        let headers = regtest_chain_headers(2);
-        let shared =
-            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
-        let (mut store, _) =
-            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 64).unwrap();
-        store
-            .commit(
-                0,
-                &[],
-                &headers[0],
-                &headers[1..],
-                headers.last().unwrap().hash(),
-                work_of_chain(network, &headers),
-            )
-            .unwrap();
-        let genesis_hash = *headers[0].hash().as_byte_array();
-        store
-            .append_blocks(&[super::BlockRecord {
-                raw_block: &[0x42; 16],
-                raw_undo: &[],
-                tx_count: 1,
-                out_count: 1,
-            }])
-            .unwrap();
-        let key = crate::txindex::TxidKey::new([0x11; 8], crate::txindex::TxNum::new(0).unwrap());
-        let keys = [key];
-        store
-            .append_txid(&[super::TxidBlockRecord {
-                block_hash: genesis_hash,
-                keys: &keys,
-            }])
-            .unwrap();
-        let snapshot = store.begin_flush_txid().unwrap().unwrap();
-        let _ = super::HeaderStore::prepare_electrum_flush(snapshot);
-    }
-
-    #[test]
-    #[should_panic]
-    fn commit_prepared_electrum_rejects_txid_prepared_flush() {
-        let network = crate::chainparams::Network::Regtest;
-        let headers = regtest_chain_headers(2);
-        let shared =
-            super::test_support::SharedSimStorage::new(super::test_support::SimDisk::new());
-        let (mut store, _) =
-            super::HeaderStore::open_with_segment_limit(Box::new(shared), network, 64).unwrap();
-        store
-            .commit(
-                0,
-                &[],
-                &headers[0],
-                &headers[1..],
-                headers.last().unwrap().hash(),
-                work_of_chain(network, &headers),
-            )
-            .unwrap();
-        let genesis_hash = *headers[0].hash().as_byte_array();
-        store
-            .append_blocks(&[super::BlockRecord {
-                raw_block: &[0x42; 16],
-                raw_undo: &[],
-                tx_count: 1,
-                out_count: 1,
-            }])
-            .unwrap();
-        let key = crate::txindex::TxidKey::new([0x11; 8], crate::txindex::TxNum::new(0).unwrap());
-        let keys = [key];
-        store
-            .append_txid(&[super::TxidBlockRecord {
-                block_hash: genesis_hash,
-                keys: &keys,
-            }])
-            .unwrap();
-        let snapshot = store.begin_flush_txid().unwrap().unwrap();
-        let prepared = super::HeaderStore::prepare_txid_flush(snapshot).unwrap();
-        let _ = store.commit_prepared_electrum(prepared);
     }
 }
