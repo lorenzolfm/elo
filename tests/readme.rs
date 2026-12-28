@@ -720,6 +720,7 @@ const RESET_SETTINGS: &[&str] = &[
     "no-proxy = true",
     "no-onion = true",
     "no-rpc-auth = true",
+    "no-electrum = true",
     "no-zmqpubrawblock = true",
     "no-zmqpubhashblock = true",
     "no-zmqpubrawtx = true",

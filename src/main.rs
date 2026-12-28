@@ -112,6 +112,10 @@ Options:
   --electrum [<ip>:]<port>
       Serve the Electrum 1.4 JSON-RPC protocol over plain TCP. Port alone binds
       127.0.0.1:<port>. Requires --electrumindex.
+      Mutually exclusive with --no-electrum.
+  --no-electrum
+      Clear the configured Electrum server address (overrides config).
+      Mutually exclusive with --electrum.
   --zmqpubrawblock [[tcp://]<ip>:]<port>
       Publish connected raw blocks over ZMQ (ZMTP 3.1 PUB). Port alone binds
       127.0.0.1:<port>. Also accepts tcp://<ip>:<port> and tcp://localhost:<port>.
@@ -244,17 +248,17 @@ Configuration files use TOML with top-level global keys and optional [main],
 [testnet4], [signet], and [regtest] sections. Supported keys match the runtime
 flags (datadir, blockfilterindex, txindex, electrumindex, nursery-bytes, prune,
 mempool-bytes, metrics, rpc, rpc-cookie, rpc-auth, no-rpc-auth, rpc-allowip,
-rpc-whitelist, rpc-whitelist-default, rest, electrum, zmqpubrawblock,
+rpc-whitelist, rpc-whitelist-default, rest, electrum, no-electrum, zmqpubrawblock,
 no-zmqpubrawblock, zmqpubhashblock, no-zmqpubhashblock, zmqpubrawtx,
 no-zmqpubrawtx, zmqpubhashtx, no-zmqpubhashtx, zmqpubsequence,
 no-zmqpubsequence, v1, listen, bind, port, maxconnections, script-threads,
 asmap, no-asmap, proxy, no-proxy, onion, no-onion, onlynet, peer, connect,
 signetchallenge, signetseednode). Set no-asmap = false to restore the embedded
 ASMap (the TOML equivalent of --embedded-asmap). Set no-proxy = true,
-no-onion = true, no-rpc-auth = true, no-zmqpubrawblock = true,
+no-onion = true, no-rpc-auth = true, no-electrum = true, no-zmqpubrawblock = true,
 no-zmqpubhashblock = true, no-zmqpubrawtx = true, no-zmqpubhashtx = true, or
 no-zmqpubsequence = true to clear an inherited proxy address, onion address,
-rpc-auth list, or ZMQ endpoint (false is an error). Use a
+rpc-auth list, electrum address, or ZMQ endpoint (false is an error). Use a
 single-line or multi-line string array for onlynet (non-empty, distinct ipv4,
 ipv6, or onion values), for rpc-auth (1 to 16 entries), for rpc-allowip or
 rpc-whitelist (up to 64 entries; an empty array clears inherited entries), and
@@ -1578,6 +1582,40 @@ fn parse_zmq_address(
         })
 }
 
+fn parse_electrum_setting(
+    name: &[u8],
+    inline: Option<&std::ffi::OsStr>,
+    previous: Option<elo::config::ElectrumSetting>,
+    args: &[std::ffi::OsString],
+    index: &mut usize,
+) -> Result<elo::config::ElectrumSetting, ParseError> {
+    use elo::config::ElectrumSetting;
+
+    if name == b"--no-electrum" {
+        if inline.is_some() {
+            return Err(ParseError::UnexpectedValue("--no-electrum"));
+        }
+        return match previous {
+            None => Ok(ElectrumSetting::Disabled),
+            Some(ElectrumSetting::Disabled) => Err(ParseError::DuplicateFlag("--no-electrum")),
+            Some(ElectrumSetting::Address(_)) => {
+                Err(ParseError::ConflictingFlags("--electrum", "--no-electrum"))
+            }
+        };
+    }
+    assert_eq!(name, b"--electrum");
+    match previous {
+        None => {
+            let value = take_value("--electrum", inline, args, index)?;
+            parse_bind_address("electrum", value).map(ElectrumSetting::Address)
+        }
+        Some(ElectrumSetting::Address(_)) => Err(ParseError::DuplicateFlag("--electrum")),
+        Some(ElectrumSetting::Disabled) => {
+            Err(ParseError::ConflictingFlags("--electrum", "--no-electrum"))
+        }
+    }
+}
+
 fn parse_zmq_setting(
     name: &[u8],
     inline: Option<&std::ffi::OsStr>,
@@ -1919,7 +1957,8 @@ fn cookie_overwrites_config(
 
 fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     use elo::config::{
-        AsmapConfig, ConfigErrorKind, ProxySetting, RpcAuthSetting, ZmqEndpointSetting,
+        AsmapConfig, ConfigErrorKind, ElectrumSetting, ProxySetting, RpcAuthSetting,
+        ZmqEndpointSetting,
     };
     use std::os::unix::ffi::OsStrExt;
 
@@ -2253,12 +2292,10 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     b"--rest" | b"--no-rest" => {
                         rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
                     }
-                    b"--electrum" => {
-                        if electrum.is_some() {
-                            return Err(ParseError::DuplicateFlag("--electrum"));
-                        }
-                        let value = take_value("--electrum", inline, args, &mut index)?;
-                        electrum = Some(parse_bind_address("electrum", value)?);
+                    b"--electrum" | b"--no-electrum" => {
+                        electrum = Some(parse_electrum_setting(
+                            name, inline, electrum, args, &mut index,
+                        )?);
                     }
                     b"--zmqpubrawblock" | b"--no-zmqpubrawblock" => {
                         zmqpubrawblock = Some(parse_zmq_setting(
@@ -2898,14 +2935,14 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     };
     let storage = storage.map(|(storage, _)| storage);
     let electrum = match electrum {
-        Some((address, source)) => {
+        Some((ElectrumSetting::Address(address), source)) => {
             if !storage.as_ref().is_some_and(|s| s.electrumindex) {
                 return Err(source
                     .setting_error(elo::config::SettingError::RequiresElectrumindex("electrum")));
             }
             Some(address)
         }
-        None => None,
+        Some((ElectrumSetting::Disabled, _)) | None => None,
     };
     let (peers, peers_source) = match peer_flag {
         Some((PeerFlagKind::Peer, raw)) => {
@@ -7107,6 +7144,126 @@ peer = [
             ]),
             Err(super::ParseError::DuplicateFlag("--electrum"))
         );
+
+        let no_electrum_alone = parse_options(&["mainnet", "--no-electrum"]).unwrap();
+        assert_eq!(no_electrum_alone.electrum, None);
+
+        assert_eq!(
+            parse_result(&["mainnet", "--no-electrum", "--no-electrum"]),
+            Err(super::ParseError::DuplicateFlag("--no-electrum"))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--no-electrum=true"]),
+            Err(super::ParseError::UnexpectedValue("--no-electrum"))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--no-electrum="]),
+            Err(super::ParseError::UnexpectedValue("--no-electrum"))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--electrum", "50001", "--no-electrum"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum",
+                "--no-electrum"
+            ))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--no-electrum", "--electrum", "50001"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum",
+                "--no-electrum"
+            ))
+        );
+
+        let dir = temp_dir("electrum-cli");
+        let conf_path = dir.join("elo.toml");
+        std::fs::write(
+            &conf_path,
+            "datadir = '/tmp/elo-electrum-test'\ntxindex = true\nelectrumindex = true\nelectrum = 50001\n",
+        )
+        .unwrap();
+        let conf = conf_path.to_str().unwrap();
+
+        let from_config = parse_options(&["--conf", conf, "mainnet"]).unwrap();
+        assert_eq!(
+            from_config.electrum,
+            Some("127.0.0.1:50001".parse().unwrap())
+        );
+
+        let disabled_with_no_index = parse_options(&[
+            "--conf",
+            conf,
+            "--no-electrumindex",
+            "--no-electrum",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(disabled_with_no_index.electrum, None);
+        assert!(
+            !disabled_with_no_index
+                .storage
+                .as_ref()
+                .unwrap()
+                .electrumindex
+        );
+
+        let disabled_with_prune = parse_options(&[
+            "--conf",
+            conf,
+            "--no-txindex",
+            "--no-electrumindex",
+            "--prune",
+            "550",
+            "--no-electrum",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(disabled_with_prune.electrum, None);
+        assert!(
+            disabled_with_prune
+                .storage
+                .as_ref()
+                .unwrap()
+                .prune
+                .is_enabled()
+        );
+
+        let section_disabled_path = dir.join("section-disabled.toml");
+        std::fs::write(
+            &section_disabled_path,
+            "electrum = 50001\n\n[main]\nno-electrum = true\n",
+        )
+        .unwrap();
+        let section_disabled = section_disabled_path.to_str().unwrap();
+
+        let cleared_by_section = parse_options(&["--conf", section_disabled, "mainnet"]).unwrap();
+        assert_eq!(cleared_by_section.electrum, None);
+
+        let reenabled_by_cli = parse_options(&[
+            "--conf",
+            section_disabled,
+            "--datadir",
+            "/tmp/elo-electrum-test",
+            "--txindex",
+            "--electrumindex",
+            "--electrum",
+            "50002",
+            "mainnet",
+        ])
+        .unwrap();
+        assert_eq!(
+            reenabled_by_cli.electrum,
+            Some("127.0.0.1:50002".parse().unwrap())
+        );
+
+        assert_eq!(
+            parse_result(&["--conf", section_disabled, "--electrum", "50002", "mainnet"]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresElectrumindex("electrum")
+            ))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
