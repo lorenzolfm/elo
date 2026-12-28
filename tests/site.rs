@@ -266,9 +266,16 @@ fn check_limits_parity(html: &str, sources: &Sources) -> Result<(), String> {
     Ok(())
 }
 
-fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> Result<(), String> {
+fn check_transport_and_status_parity(
+    html: &str,
+    main_rs: &str,
+    help: &str,
+    rpc_methods: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!main_rs.is_empty());
+    assert!(!help.is_empty());
+    assert!(!rpc_methods.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
     if !parse.contains("let mut force_v1 = None;")
         || !parse.contains("Some(false) | None => elo::net::Transport::V2FallbackV1")
@@ -279,35 +286,67 @@ fn check_transport_and_status_parity(html: &str, main_rs: &str, help: &str) -> R
     let built = extract_tag_inner(html, "<h2>What it does</h2>", "</div>")?;
     let unbuilt = extract_tag_inner(html, "<h2>What it doesn’t do yet</h2>", "</div>")?;
     require(built, "Encrypted connections")?;
-    let features = [
-        ("Tor", "--onion"),
-        ("block filters", "--blockfilterindex"),
-        ("a transaction index", "--txindex"),
-        ("JSON-RPC", "--rpc"),
-        ("Prometheus metrics", "--metrics"),
-    ];
-    let flags = extract_main_parse_flags(main_rs);
-    for (feature, flag) in features {
-        require(built, feature)?;
-        if !flags.contains(flag) || !help.contains(flag) {
-            return Err(format!(
-                "elo has no '{flag}', but the site lists '{feature}'"
-            ));
-        }
-        if unbuilt.contains(feature) {
-            return Err(format!(
-                "the site lists wired feature '{feature}' as not built"
-            ));
-        }
-    }
-    for wired in ["BIP324", "Encrypted", "UTXO Coin Forest", "BIP158", "ASMap"] {
-        if unbuilt.contains(wired) {
-            return Err(format!(
-                "the site lists wired feature '{wired}' as not built"
-            ));
-        }
-    }
-    Ok(())
+    let copy = StatusCopy {
+        source_name: "the site",
+        built,
+        unbuilt,
+    };
+    let sources = StatusSources {
+        main_rs,
+        help,
+        rpc_methods,
+    };
+    check_status_features(
+        &copy,
+        &sources,
+        &[
+            (
+                "inbound P2P connections",
+                FeatureBacking::CliFlag("--listen"),
+            ),
+            ("Tor", FeatureBacking::CliFlag("--onion")),
+            ("pruning", FeatureBacking::CliFlag("--prune")),
+            (
+                "block filters",
+                FeatureBacking::CliFlag("--blockfilterindex"),
+            ),
+            ("a transaction index", FeatureBacking::CliFlag("--txindex")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrum")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrumindex")),
+            (
+                "ZMQ notifications",
+                FeatureBacking::CliFlag("--zmqpubrawblock"),
+            ),
+            ("JSON-RPC", FeatureBacking::CliFlag("--rpc")),
+            ("Prometheus metrics", FeatureBacking::CliFlag("--metrics")),
+            (
+                "mining block templates",
+                FeatureBacking::RpcMethod("getblocktemplate"),
+            ),
+            (
+                "AssumeUTXO snapshots",
+                FeatureBacking::RpcMethod("loadtxoutset"),
+            ),
+            (
+                "AssumeUTXO snapshots",
+                FeatureBacking::RpcMethod("dumptxoutset"),
+            ),
+        ],
+        &[
+            "bip324",
+            "encrypted",
+            "utxo coin forest",
+            "bip158",
+            "asmap",
+            "incoming peers",
+            "inbound p2p",
+            "block templates",
+            "electrum",
+            "zmq",
+            "pruning",
+            "assumeutxo",
+        ],
+    )
 }
 
 fn find_from<'a>(source: &'a str, marker: &str) -> Result<&'a str, String> {
@@ -2584,6 +2623,299 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     )
 }
 
+const LIVE_PORTRAIT_MEDIA: &str = STILL_HERO_MEDIA;
+const LIVE_COLUMN_MAX_WIDTH: &str = "min(50vw, 1080px)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiveCssScope {
+    Base,
+    PortraitMedia,
+    OtherConditional,
+}
+
+#[derive(Clone, Copy)]
+struct LiveCssBlock<'a> {
+    scope: LiveCssScope,
+    selector_owner: Option<&'a str>,
+    body: &'a str,
+    depth: usize,
+}
+
+fn css_selector_matches(selector_list: &str, selector: &str) -> bool {
+    assert!(!selector.is_empty());
+    assert_eq!(selector, selector.trim());
+    selector_list
+        .split(',')
+        .any(|candidate| candidate.trim() == selector)
+}
+
+fn scan_live_css_declarations<'a>(
+    css: &'a str,
+    mut on_declaration: impl FnMut(LiveCssScope, &'a str, &'a str, &'a str) -> Result<(), String>,
+) -> Result<(), String> {
+    assert!(!css.is_empty());
+    const { assert!(CSS_BLOCKS_MAX > 0) };
+    const { assert!(CSS_NESTING_MAX > 0) };
+
+    let mut stack = vec![LiveCssBlock {
+        scope: LiveCssScope::Base,
+        selector_owner: None,
+        body: css,
+        depth: 0,
+    }];
+    let mut blocks_checked = 0usize;
+
+    while let Some(block) = stack.pop() {
+        let mut remaining = block.body;
+        let mut children = Vec::new();
+        while let Some((before_open, after_open)) = remaining.split_once('{') {
+            blocks_checked += 1;
+            if blocks_checked > CSS_BLOCKS_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS block bound {CSS_BLOCKS_MAX}"
+                ));
+            }
+            let nested_body = find_block(remaining, "{");
+            assert!(nested_body.len() < after_open.len());
+            assert_eq!(after_open.as_bytes()[nested_body.len()], b'}');
+            let after_close = &after_open[nested_body.len() + 1..];
+
+            let (leading_decls, raw_prelude) = match before_open.rsplit_once(';') {
+                Some((decls, prelude)) => (decls, prelude.trim()),
+                None => ("", before_open.trim()),
+            };
+            if let Some(owner) = block.selector_owner {
+                for declaration in leading_decls.split(';') {
+                    let Some((name, value)) = declaration.split_once(':') else {
+                        continue;
+                    };
+                    on_declaration(block.scope, owner, name.trim(), value.trim())?;
+                }
+            }
+
+            let next_depth = block.depth + 1;
+            if next_depth > CSS_NESTING_MAX {
+                return Err(format!(
+                    "site/styles.css exceeds CSS nesting bound {CSS_NESTING_MAX}"
+                ));
+            }
+
+            let (next_scope, next_owner) = if raw_prelude.starts_with('@') {
+                let next_scope = if block.scope == LiveCssScope::Base
+                    && block.selector_owner.is_none()
+                    && raw_prelude == LIVE_PORTRAIT_MEDIA
+                {
+                    LiveCssScope::PortraitMedia
+                } else {
+                    LiveCssScope::OtherConditional
+                };
+                (next_scope, block.selector_owner)
+            } else if block.selector_owner.is_some() {
+                (LiveCssScope::OtherConditional, Some(raw_prelude))
+            } else {
+                (block.scope, Some(raw_prelude))
+            };
+
+            children.push(LiveCssBlock {
+                scope: next_scope,
+                selector_owner: next_owner,
+                body: nested_body,
+                depth: next_depth,
+            });
+            remaining = after_close;
+        }
+
+        if let Some(owner) = block.selector_owner {
+            for declaration in remaining.split(';') {
+                let Some((name, value)) = declaration.split_once(':') else {
+                    continue;
+                };
+                on_declaration(block.scope, owner, name.trim(), value.trim())?;
+            }
+        }
+
+        stack.extend(children.into_iter().rev());
+    }
+
+    Ok(())
+}
+
+fn check_live_html_zones(html: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+
+    let status = extract_tag_inner(html, "<section id=\"status\"", "</section>")?;
+    let stage_start = status
+        .find("<div class=\"stage\">")
+        .ok_or("site/index.html #status is missing .stage")?;
+    let status_stage = &status[stage_start..];
+    let built_pos = status_stage
+        .find("<div class=\"built\">")
+        .ok_or("site/index.html #status .stage is missing .built")?;
+    let unbuilt_pos = status_stage
+        .find("<div class=\"unbuilt\">")
+        .ok_or("site/index.html #status .stage is missing .unbuilt")?;
+    if built_pos >= unbuilt_pos {
+        return Err("site/index.html #status .built must precede .unbuilt".to_owned());
+    }
+
+    let limits = extract_tag_inner(html, "<section id=\"limits\"", "</section>")?;
+    if !limits.contains("<dl class=\"steps\">") {
+        return Err("site/index.html #limits is missing .steps".to_owned());
+    }
+
+    let install = extract_tag_inner(html, "<section id=\"install\"", "</section>")?;
+    if !install.contains("<div class=\"inside\">") {
+        return Err("site/index.html #install is missing .inside".to_owned());
+    }
+    if !install.contains("<footer>") {
+        return Err("site/index.html #install is missing <footer>".to_owned());
+    }
+
+    Ok(())
+}
+
+fn check_live_contrast_layout(html: &str, css: &str) -> Result<(), String> {
+    assert!(!html.is_empty());
+    assert!(!css.is_empty());
+    const { assert!(!LIVE_COLUMN_MAX_WIDTH.is_empty()) };
+    const { assert!(!LIVE_PORTRAIT_MEDIA.is_empty()) };
+
+    check_live_html_zones(html)?;
+
+    let required_base = [
+        (".live .home", "background", "var(--over)"),
+        (".live .top nav", "background", "var(--over)"),
+        (".live #status .stage", "justify-content", "space-between"),
+        (".live #status .stage", "gap", "24px"),
+        ("#status .stage > div", "max-width", "min(62vw, 1080px)"),
+        (".live .install .inside", "max-width", LIVE_COLUMN_MAX_WIDTH),
+        (".live .install footer", "max-width", LIVE_COLUMN_MAX_WIDTH),
+    ];
+    let required_portrait = [
+        (".live .install", "padding-top", "34svh"),
+        (".live .install .inside", "max-width", "none"),
+        (".live .install footer", "max-width", "none"),
+        ("#status .stage > div", "max-width", "100%"),
+    ];
+    let forbidden_anywhere = [
+        (".live .home", "background-color"),
+        (".live .top nav", "background-color"),
+        (".live #status .stage", "row-gap"),
+        (".live #status .stage > div", "background"),
+        (".live #status .stage > div", "background-color"),
+        (".live #status .stage > div", "background-image"),
+        ("#status .stage > div", "max-inline-size"),
+        (".live .install", "padding"),
+        (".live .install", "padding-block"),
+        (".live .install", "padding-block-start"),
+        (".live .install .inside", "background"),
+        (".live .install .inside", "background-color"),
+        (".live .install .inside", "background-image"),
+        (".live .install .inside", "max-inline-size"),
+        (".live .install footer", "background"),
+        (".live .install footer", "background-color"),
+        (".live .install footer", "background-image"),
+        (".live .install footer", "max-inline-size"),
+    ];
+    let forbidden_outside_base = [
+        (".live .home", "background"),
+        (".live .top nav", "background"),
+        (".live #status .stage", "justify-content"),
+        (".live #status .stage", "gap"),
+    ];
+    let forbidden_in_other_conditional = [
+        (".live .install", "padding-top"),
+        (".live .install .inside", "max-width"),
+        (".live .install footer", "max-width"),
+        ("#status .stage > div", "max-width"),
+    ];
+
+    let mut base_actual: [Option<&str>; 7] = [None; 7];
+    let mut portrait_actual: [Option<&str>; 4] = [None; 4];
+    assert_eq!(base_actual.len(), required_base.len());
+    assert_eq!(portrait_actual.len(), required_portrait.len());
+
+    scan_live_css_declarations(css, |scope, selector_list, name, value| {
+        for &(selector, property) in &forbidden_anywhere {
+            if css_selector_matches(selector_list, selector) && css_property_matches(name, property)
+            {
+                return Err(format!(
+                    "site/styles.css {selector} must not declare '{property}', got '{value}'"
+                ));
+            }
+        }
+        match scope {
+            LiveCssScope::Base => {
+                for (index, &(selector, property, _)) in required_base.iter().enumerate() {
+                    if css_selector_matches(selector_list, selector)
+                        && css_property_matches(name, property)
+                    {
+                        base_actual[index] = Some(value);
+                    }
+                }
+            }
+            LiveCssScope::PortraitMedia => {
+                for &(selector, property) in &forbidden_outside_base {
+                    if css_selector_matches(selector_list, selector)
+                        && css_property_matches(name, property)
+                    {
+                        return Err(format!(
+                            "site/styles.css {LIVE_PORTRAIT_MEDIA} {selector} must not declare '{property}', got '{value}'"
+                        ));
+                    }
+                }
+                for (index, &(selector, property, _)) in required_portrait.iter().enumerate() {
+                    if css_selector_matches(selector_list, selector)
+                        && css_property_matches(name, property)
+                    {
+                        portrait_actual[index] = Some(value);
+                    }
+                }
+            }
+            LiveCssScope::OtherConditional => {
+                for &(selector, property) in &forbidden_outside_base {
+                    if css_selector_matches(selector_list, selector)
+                        && css_property_matches(name, property)
+                    {
+                        return Err(format!(
+                            "site/styles.css conditional {selector} must not declare '{property}', got '{value}'"
+                        ));
+                    }
+                }
+                for &(selector, property) in &forbidden_in_other_conditional {
+                    if css_selector_matches(selector_list, selector)
+                        && css_property_matches(name, property)
+                    {
+                        return Err(format!(
+                            "site/styles.css conditional {selector} must not declare '{property}', got '{value}'"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+
+    for (index, &(selector, property, expected)) in required_base.iter().enumerate() {
+        let actual = base_actual[index];
+        if actual != Some(expected) {
+            return Err(format!(
+                "site/styles.css {selector} expected '{property}: {expected}', got {actual:?}"
+            ));
+        }
+    }
+    for (index, &(selector, property, expected)) in required_portrait.iter().enumerate() {
+        let actual = portrait_actual[index];
+        if actual != Some(expected) {
+            return Err(format!(
+                "site/styles.css {LIVE_PORTRAIT_MEDIA} {selector} expected '{property}: {expected}', got {actual:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -2604,7 +2936,8 @@ fn site_fuzz_schedule_matches_ci() {
 fn site_transport_and_status_match_main() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
-    check_transport_and_status_parity(&html, &main_rs, &run_help()).unwrap();
+    let rpc_methods = scrape_live_rpc_method_names();
+    check_transport_and_status_parity(&html, &main_rs, &run_help(), &rpc_methods).unwrap();
 }
 
 #[test]
@@ -3130,6 +3463,131 @@ fn site_still_contrast_layout_detects_drift() {
 }
 
 #[test]
+fn site_live_separates_text_and_chain() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+    check_live_contrast_layout(&html, &css).unwrap();
+}
+
+#[test]
+fn site_live_contrast_layout_detects_drift() {
+    let html = manifest_file("site/index.html");
+    let css = manifest_file("site/styles.css");
+    check_live_contrast_layout(&html, &css).unwrap();
+
+    for (from, to) in [
+        ("<div class=\"built\">", "<div>"),
+        ("<div class=\"unbuilt\">", "<div>"),
+        ("<dl class=\"steps\">", "<dl>"),
+        ("<div class=\"inside\">", "<div>"),
+        ("<footer>", "<div class=\"foot\">"),
+    ] {
+        let drifted = mutated(&html, from, to);
+        assert!(
+            check_live_contrast_layout(&drifted, &css).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for (from, to) in [
+        (
+            ".live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }",
+            ".live .install .inside { min-height: 100vh; }",
+        ),
+        (
+            ".live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }",
+            ".live .install .inside { min-height: 100vh; max-width: 1100px; }",
+        ),
+        (
+            ".live .install footer { max-width: min(50vw, 1080px); }",
+            "",
+        ),
+        (
+            ".live .install footer { max-width: min(50vw, 1080px); }",
+            ".live .install footer { max-width: 1100px; }",
+        ),
+        (
+            ".live .install .inside, .live .install footer { max-width: none; }",
+            "",
+        ),
+        (".live .install { padding-top: 34svh; }", ""),
+        (
+            ".live #status .stage { justify-content: space-between; gap: 24px; }",
+            ".live #status .stage { justify-content: space-between; }",
+        ),
+        (
+            ".live #status .stage { justify-content: space-between; gap: 24px; }",
+            ".live #status .stage { gap: 24px; }",
+        ),
+        (
+            "#status .stage > div { max-width: min(62vw, 1080px); display: grid; gap: 16px; }",
+            "#status .stage > div { max-width: 80vw; display: grid; gap: 16px; }",
+        ),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_live_contrast_layout(&html, &drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        ".live .install .inside { max-width: 1100px; }",
+        ".live .install .inside { MAX-WIDTH: 1100px; }",
+        ".live .install .inside { max-inline-size: 1100px; }",
+        ".live .install .inside { background: var(--orange); }",
+        ".live .install .inside { BACKGROUND: var(--orange); }",
+        ".live .install .inside { background-color: var(--orange); }",
+        ".live .install .inside { background-image: linear-gradient(var(--orange), var(--orange)); }",
+        ".live .install footer { max-width: 1100px; }",
+        ".live .install footer { max-inline-size: 1100px; }",
+        ".live .install footer { background: var(--orange); }",
+        ".live .install footer { background-color: var(--orange); }",
+        ".live .install { padding: 0; }",
+        ".live .install { padding-block-start: 0; }",
+        ".live .home { background-color: transparent; }",
+        ".live .top nav { background-color: transparent; }",
+        ".live #status .stage { row-gap: 0; }",
+        ".live #status .stage { GAP: 0; }",
+        ".live #status .stage > div { background: var(--blue); }",
+        ".live #status .stage > div { BACKGROUND-COLOR: var(--blue); }",
+        "#status .stage > div { max-inline-size: 90vw; }",
+        "@media (max-width: 1024px) { .live .install .inside { max-width: 100%; } }",
+        "@media (max-width: 1024px) { .live .install footer { max-width: 100%; } }",
+        "@media (max-height: 719px) { .live #status .stage { gap: 0; } }",
+        "@media (max-width: 345px) { .live .install { padding-top: 0; } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install .inside { max-width: min(50vw, 1100px); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install footer { max-width: min(50vw, 1100px); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install .inside { background: var(--orange); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install footer { background-color: var(--orange); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live #status .stage > div { background-color: var(--blue); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { @supports (gap: 1px) { .live .install .inside { max-width: 50vw; } } }",
+        ".live .install .inside { @media all { max-width: 100%; } }",
+        ".live .install footer { @media all { max-width: 100%; } }",
+    ] {
+        let overridden = format!("{css}\n{extra}");
+        assert!(
+            check_live_contrast_layout(&html, &overridden).is_err(),
+            "{extra}"
+        );
+    }
+
+    let too_many_blocks = format!(
+        "{css}\n{}",
+        ".unused { color: red; }\n".repeat(CSS_BLOCKS_MAX)
+    );
+    assert!(check_live_contrast_layout(&html, &too_many_blocks).is_err());
+
+    let deep_nesting = format!(
+        "{css}\n{}{}{}",
+        "@media all { ".repeat(CSS_NESTING_MAX + 1),
+        ".unused { color: red; }",
+        " }".repeat(CSS_NESTING_MAX + 1),
+    );
+    assert!(check_live_contrast_layout(&html, &deep_nesting).is_err());
+}
+
+#[test]
 fn site_fact_checks_detect_stale_claims() {
     let html = manifest_file("site/index.html");
     let sources = Sources::read();
@@ -3231,6 +3689,7 @@ fn site_status_checks_detect_stale_claims() {
     let html = manifest_file("site/index.html");
     let main_rs = manifest_file("src/main.rs");
     let help = run_help();
+    let rpc_methods = scrape_live_rpc_method_names();
     for (from, to) in [
         (
             "elo::net::Transport::V2FallbackV1",
@@ -3242,20 +3701,55 @@ fn site_status_checks_detect_stale_claims() {
         ),
     ] {
         let stale = mutated(&main_rs, from, to);
-        assert!(check_transport_and_status_parity(&html, &stale, &help).is_err());
+        assert!(check_transport_and_status_parity(&html, &stale, &help, &rpc_methods).is_err());
     }
-    let unlisted = help.replace("--txindex", "--other");
-    assert_ne!(unlisted, help);
-    assert!(check_transport_and_status_parity(&html, &main_rs, &unlisted).is_err());
+    for flag in [
+        "--txindex",
+        "--listen",
+        "--rpc",
+        "--electrum",
+        "--electrumindex",
+        "--prune",
+        "--zmqpubrawblock",
+    ] {
+        let unlisted = replace_help_option_flag(&help, flag);
+        assert!(
+            check_transport_and_status_parity(&html, &main_rs, &unlisted, &rpc_methods).is_err(),
+            "{flag}"
+        );
+    }
+    for rpc in ["getblocktemplate", "loadtxoutset", "dumptxoutset"] {
+        let mut missing_rpc = rpc_methods.clone();
+        assert!(missing_rpc.remove(rpc));
+        assert!(
+            check_transport_and_status_parity(&html, &main_rs, &help, &missing_rpc).is_err(),
+            "{rpc}"
+        );
+    }
+    let descriptor_wallet = mutated(&html, "No wallet yet.", "No descriptor wallet yet.");
+    check_transport_and_status_parity(&descriptor_wallet, &main_rs, &help, &rpc_methods).unwrap();
     for (from, to) in [
         ("Encrypted connections", "Plain connections"),
+        ("inbound P2P connections", "outbound-only peers"),
+        ("pruning", "archival storage"),
+        ("AssumeUTXO snapshots", "full sync only"),
+        ("mining block templates", "header relay"),
+        ("Electrum 1.4", "custom index"),
+        ("ZMQ notifications", "webhooks"),
         ("JSON-RPC", "REST"),
-        ("No wallet,", "No wallet, no UTXO Coin Forest,"),
-        ("No wallet,", "No wallet, no Tor,"),
+        ("No wallet yet.", "No wallet yet, no UTXO Coin Forest."),
+        ("No wallet yet.", "No wallet yet, no Tor."),
+        ("No wallet yet.", "No wallet yet, no incoming peers."),
+        ("No wallet yet.", "No wallet yet, no inbound P2P."),
+        ("No wallet yet.", "No wallet yet, no block templates."),
+        ("No wallet yet.", "No wallet yet, no Electrum."),
+        ("No wallet yet.", "No wallet yet, no ZMQ."),
+        ("No wallet yet.", "No wallet yet, no pruning."),
+        ("No wallet yet.", "No wallet yet, no AssumeUTXO."),
     ] {
         let stale = mutated(&html, from, to);
         assert!(
-            check_transport_and_status_parity(&stale, &main_rs, &help).is_err(),
+            check_transport_and_status_parity(&stale, &main_rs, &help, &rpc_methods).is_err(),
             "{to}"
         );
     }

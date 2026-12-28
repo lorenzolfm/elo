@@ -10,12 +10,14 @@ performance second, developer experience third — on top of a **purpose-built s
 inspired by TigerBeetle rather than a generic embedded key-value store.
 
 > **Status:** Active development, not a drop-in replacement for Bitcoin Core. `elo` syncs
-> headers, validates full witness and Taproot blocks into a persistent UTXO set, relays
-> transactions through a fee-ordered mempool, and serves chain, network, mempool, and
-> submission JSON-RPC, Prometheus metrics, and structured logs
-> across `mainnet`, `testnet4`, `signet`, and `regtest`. Standalone `regtest`
-> (for example `elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest`) requires `--rpc`,
-> runs without peers, and generates its own blocks. Inbound P2P, wallet, and block templates are not built yet.
+> headers, validates full witness and Taproot blocks into a persistent UTXO set with
+> pruning and AssumeUTXO snapshots, accepts inbound P2P connections, relays transactions
+> through a fee-ordered mempool, serves mining block templates, Electrum 1.4, ZMQ
+> notifications, chain, network, mempool, and submission JSON-RPC, Prometheus metrics,
+> and structured logs across `mainnet`, `testnet4`, `signet`, and `regtest`. Standalone
+> `regtest` (for example `elo --datadir /tmp/elo-data --rpc 127.0.0.1:18443 regtest`)
+> requires `--rpc`, runs without peers, and generates its own blocks. Wallet support is
+> not built yet.
 
 ## Quickstart
 
@@ -117,11 +119,11 @@ Consensus software earns trust through verification, not promises:
 
 | Layer | Responsibility |
 | --- | --- |
-| **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
-| **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), atomic reorgs |
-| **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates |
-| **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, automatic and manual `--prune`, optional BIP158 `--blockfilterindex` and `--txindex`, CoW block Grid |
-| **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, JSON-RPC with a cookie or `--rpc-auth` users (`POST /`), optional read-only REST (`GET /rest/`) |
+| **P2P & Peers** | 8 full + 2 block-relay-only outbound slots, optional inbound P2P (`--listen`, `--bind`, `--port`, `--maxconnections`), BIP324 v2/v1 transport, embedded ASMap, Tor v3 / SOCKS5 proxy, persistent `addrman.dat` and `anchors.dat` |
+| **Sync & Validation** | Two-pass anti-DoS header sync, parallel block download, full consensus & Taproot script validation of every block (`--script-threads`), AssumeUTXO snapshots (`loadtxoutset`, `dumptxoutset`), atomic reorgs |
+| **Mempool & Relay** | Cluster mempool with Bitcoin Core 31.1 policy, fee rate diagram replacement, `wtxid` relay with bounded per-peer queues, block-confirmation fee estimates, mining block templates (`getblocktemplate`) |
+| **Storage Engine** | 4 KiB-aligned checksummed sectors, mirrored A/B superblock, persistent UTXO Coin Forest, automatic and manual `--prune`, optional BIP158 `--blockfilterindex`, `--txindex`, and `--electrumindex`, CoW block Grid |
+| **Observability & RPC** | Bounded `logfmt` stdout, Prometheus `GET /metrics`, JSON-RPC with a cookie or `--rpc-auth` users (`POST /`), optional read-only REST (`GET /rest/`), Electrum 1.4 (`--electrum`), ZMQ notifications (`--zmqpub*`) |
 
 ## Reference
 

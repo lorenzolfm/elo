@@ -8590,3 +8590,66 @@ fn compact_block_relay_negotiates_v2_and_reconstructs_block_with_mempool_txs() {
         "expected getblocktxn/blocktxn exchange for missing tx: {peer_info}"
     );
 }
+
+#[test]
+fn bitcoind_reconstructs_block_served_by_elo_via_cmpctblock_and_blocktxn() {
+    let mut pair = RelayPair::start(2);
+
+    let (known_hex, known_txid, _) = pair.spend(&[pair.coins[0]], 2_000);
+    pair.elo_cli(&["sendrawtransaction", &known_hex]);
+    pair.wait_for_mempools(&[&known_txid]);
+
+    let (missing_hex, _missing_txid, _) = pair.spend(&[pair.coins[1]], 2_000);
+    let transactions = format!(r#"["{known_txid}","{missing_hex}"]"#);
+    let generated = pair
+        .bitcoind
+        .cli(&["generateblock", WITNESS_OP_TRUE, &transactions, "false"]);
+    let block_hex = string_field(&generated, "hex");
+    let block_hash = string_field(&generated, "hash");
+
+    let submit_result = pair.elo_cli_stdin("submitblock", block_hex);
+    assert_eq!(submit_result.trim(), "");
+
+    pair.elo.process.signal("SIGTERM");
+    assert_eq!(pair.elo.process.exit_code(), Some(0));
+
+    let elo = Elo::start_with(&[
+        "--datadir",
+        pair.elo_datadir.0.to_str().unwrap(),
+        "--rpc",
+        "127.0.0.1:0",
+        "--bind",
+        "127.0.0.1:0",
+        "--peer",
+        &pair.bitcoind.peer.to_string(),
+        "regtest",
+    ]);
+    pair.elo_port = rpc_address(&elo).port();
+    pair.elo = elo;
+
+    let wait_start = std::time::Instant::now();
+    loop {
+        if pair.bitcoind.cli(&["getbestblockhash"]).trim_end() == block_hash {
+            break;
+        }
+        assert!(
+            wait_start.elapsed() < std::time::Duration::from_secs(10),
+            "bitcoind did not sync block {block_hash}; peer_info={}",
+            pair.bitcoind.cli(&["getpeerinfo"])
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    pair.assert_same(&["getblock", block_hash, "0"]);
+
+    let peer_info = pair.bitcoind.cli(&["getpeerinfo"]);
+    let sent = object_text(&peer_info, "bytessent_per_msg");
+    let received = object_text(&peer_info, "bytesrecv_per_msg");
+    assert!(
+        received.contains("\"cmpctblock\""),
+        "bitcoind did not receive cmpctblock from elo: {peer_info}"
+    );
+    assert!(
+        sent.contains("\"getblocktxn\"") && received.contains("\"blocktxn\""),
+        "expected bitcoind getblocktxn -> elo blocktxn exchange for missing tx: {peer_info}"
+    );
+}
