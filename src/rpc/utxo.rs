@@ -885,25 +885,28 @@ impl super::Server {
         }))
     }
 
-    async fn answer_utxo_wait<'a, T, Output, Error, Operation, Run, Format, MapError>(
+    async fn answer_utxo_wait<'a, Input, Output, Error, Operation>(
         &'a self,
-        parsed: Result<T, super::RpcError>,
+        parsed: Result<Input, super::RpcError>,
         reply: super::ReplyMode,
-        run: Run,
-        format: Format,
-        map_error: MapError,
+        run: impl FnOnce(Input) -> Operation + 'a,
+        format: impl FnOnce(&Output) -> crate::json::Value + 'a,
+        map_error: impl FnOnce(Error) -> super::RpcError + 'a,
     ) -> crate::http::Answer<'a>
     where
-        T: 'a,
+        Input: 'a,
         Output: 'a,
         Error: 'a,
         Operation:
             Future<Output = Result<Result<Output, Error>, crate::chain_owner::ChainCallError>> + 'a,
-        Run: FnOnce(T) -> Operation + 'a,
-        Format: FnOnce(&Output) -> crate::json::Value + 'a,
-        MapError: FnOnce(Error) -> super::RpcError + 'a,
     {
-        let started = parsed.and_then(|input| Ok((input, self.wait_permit()?)));
+        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+        let started = parsed.and_then(|input| {
+            if self.is_stopping() {
+                return Err(shutting_down());
+            }
+            Ok((input, self.wait_permit()?))
+        });
         match started {
             Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
                 .await
@@ -911,8 +914,6 @@ impl super::Server {
             Ok((input, permit)) => crate::http::Answer::Wait(crate::http::Wait {
                 permit,
                 reply: Box::pin(super::reply_singleton(reply, async move |target| {
-                    let shutting_down =
-                        || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
                     if self.is_stopping() {
                         return Err(shutting_down().into());
                     }
@@ -920,7 +921,12 @@ impl super::Server {
                     let stopped = stop.wait_for(|stopping| *stopping);
                     let value = crate::http::unless(run(input), stopped)
                         .await
-                        .map_err(|_| shutting_down())?
+                        .map_err(|stopped| {
+                            let stopping =
+                                stopped.expect("stop channel stays open while server lives");
+                            assert!(*stopping);
+                            shutting_down()
+                        })?
                         .map_err(super::chain_unavailable)?
                         .map(|output| format(&output))
                         .map_err(map_error)?;
@@ -1254,6 +1260,16 @@ mod tests {
             );
 
             server.stop();
+            let assert_stopped_reply = async |answer| {
+                let crate::http::Answer::Reply(response) = answer else {
+                    panic!("stopping never enters a wait");
+                };
+                assert_eq!(
+                    field(&ok_json(response), "error").to_json(),
+                    r#"{"code":-32603,"message":"Shutting down"}"#
+                );
+            };
+            assert_stopped_reply(start(&body("[]")).await).await;
             let assert_refused = async |answer| {
                 let error = field(&ok_json(finish(answer).await), "error").to_json();
                 assert_eq!(error, r#"{"code":-32603,"message":"Shutting down"}"#);
@@ -1262,7 +1278,45 @@ mod tests {
                 assert_refused(crate::http::Answer::Wait(wait)).await;
             }
             drop(scan_slot);
-            assert_refused(start(&body("[]")).await).await;
+            assert_stopped_reply(start(&body("[]")).await).await;
+            server.finish_waits().await;
+        });
+    }
+
+    #[test]
+    fn utxo_wait_skips_operation_when_stopped_before_first_poll() {
+        let (chain, _) = chain_with_connected_block();
+        let server = start_server(&chain, temp_cookie("utxo-wait-stop-before-poll")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let started = std::cell::Cell::new(false);
+            let answer = server
+                .answer_utxo_wait(
+                    Ok(()),
+                    super::super::ReplyMode::V2 {
+                        id: crate::json::Value::unsigned(1),
+                    },
+                    |()| {
+                        started.set(true);
+                        async { Ok::<Result<(), ()>, crate::chain_owner::ChainCallError>(Ok(())) }
+                    },
+                    |()| crate::json::Value::Null,
+                    |()| super::super::RpcError::new(super::super::RPC_MISC_ERROR, "unused"),
+                )
+                .await;
+            let crate::http::Answer::Wait(wait) = answer else {
+                panic!("an active server enters a wait");
+            };
+            server.stop();
+            let reply = ok_json(wait.reply.await);
+            drop(wait.permit);
+            assert!(!started.get());
+            assert_eq!(
+                field(&reply, "error").to_json(),
+                r#"{"code":-32603,"message":"Shutting down"}"#
+            );
             server.finish_waits().await;
         });
     }
