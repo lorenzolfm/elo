@@ -2584,6 +2584,52 @@ fn check_still_contrast_layout(html: &str, css: &str) -> Result<(), String> {
     )
 }
 
+const LIVE_COLUMN_MAX_WIDTH: &str = "min(50vw, 1080px)";
+
+fn check_live_contrast_layout(css: &str) -> Result<(), String> {
+    assert!(!css.is_empty());
+
+    check_css_base_declarations_bounded(
+        css,
+        &[
+            (".live .home", "background", "var(--over)"),
+            (".live .top nav", "background", "var(--over)"),
+            (".live #status .stage", "justify-content", "space-between"),
+            (".live #status .stage", "gap", "24px"),
+            (".live .install .inside", "max-width", LIVE_COLUMN_MAX_WIDTH),
+        ],
+    )?;
+    check_css_base_absent(
+        css,
+        &[
+            (".live #status .stage > div", "background"),
+            (".live #status .stage > div", "background-color"),
+            (".live .install .inside", "background"),
+            (".live .install .inside", "background-color"),
+        ],
+    )?;
+
+    check_css_media_declarations(
+        css,
+        STILL_HERO_MEDIA,
+        &[
+            (".live .install", "padding-top", "34svh"),
+            (".live .install .inside", "max-width", "none"),
+            ("#status .stage > div", "max-width", "100%"),
+        ],
+    )?;
+    check_css_media_absent(
+        css,
+        STILL_HERO_MEDIA,
+        &[
+            (".live #status .stage > div", "background"),
+            (".live #status .stage > div", "background-color"),
+            (".live .install .inside", "background"),
+            (".live .install .inside", "background-color"),
+        ],
+    )
+}
+
 #[test]
 fn site_facts_and_claims_match_repo() {
     let html = manifest_file("site/index.html");
@@ -3127,6 +3173,65 @@ fn site_still_contrast_layout_detects_drift() {
         " }".repeat(CSS_NESTING_MAX + 1),
     );
     assert!(check_still_contrast_layout(&html, &deep_nesting).is_err());
+}
+
+#[test]
+fn site_live_separates_text_and_chain() {
+    let css = manifest_file("site/styles.css");
+    check_live_contrast_layout(&css).unwrap();
+}
+
+#[test]
+fn site_live_contrast_layout_detects_drift() {
+    let css = manifest_file("site/styles.css");
+    check_live_contrast_layout(&css).unwrap();
+
+    for (from, to) in [
+        (
+            ".live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }",
+            ".live .install .inside { min-height: 100vh; }",
+        ),
+        (
+            ".live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }",
+            ".live .install .inside { min-height: 100vh; max-width: 1100px; }",
+        ),
+        (".live .install .inside { max-width: none; }", ""),
+        (".live .install { padding-top: 34svh; }", ""),
+        (
+            ".live #status .stage { justify-content: space-between; gap: 24px; }",
+            ".live #status .stage { justify-content: space-between; }",
+        ),
+        (
+            ".live #status .stage { justify-content: space-between; gap: 24px; }",
+            ".live #status .stage { gap: 24px; }",
+        ),
+    ] {
+        let drifted = mutated(&css, from, to);
+        assert!(
+            check_live_contrast_layout(&drifted).is_err(),
+            "'{from}' to '{to}'"
+        );
+    }
+
+    for extra in [
+        ".live .install .inside { max-width: 1100px; }",
+        ".live .install .inside { background: var(--orange); }",
+        ".live .install .inside { background-color: var(--orange); }",
+        ".live #status .stage > div { background: var(--blue); }",
+        ".live #status .stage > div { background-color: var(--blue); }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install .inside { max-width: min(50vw, 1100px); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live .install .inside { background: var(--orange); } }",
+        "@media (max-width: 759px), (max-aspect-ratio: 86/100) { .live #status .stage > div { background-color: var(--blue); } }",
+    ] {
+        let overridden = format!("{css}\n{extra}");
+        assert!(check_live_contrast_layout(&overridden).is_err(), "{extra}");
+    }
+
+    let too_many_blocks = format!(
+        "{css}\n{}",
+        ".unused { color: red; }\n".repeat(CSS_BLOCKS_MAX)
+    );
+    assert!(check_live_contrast_layout(&too_many_blocks).is_err());
 }
 
 #[test]
