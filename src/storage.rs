@@ -12510,21 +12510,6 @@ impl HeaderStore {
         })
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "until undo readers call it"))]
-    pub(crate) fn read_undo(
-        &self,
-        height: std::num::NonZeroUsize,
-    ) -> Result<Vec<u8>, ReadBlockError> {
-        let meta = self.block_meta_including_staged(height)?;
-        read_payload_verified(
-            self.storage.as_ref(),
-            FileId::UndoSegment(meta.undo_segment),
-            meta.undo_sector,
-            meta.undo_len,
-            meta.undo_digest,
-        )
-    }
-
     #[cfg(test)]
     pub(crate) fn truncate_blocks_to(&mut self, target_height: usize) -> Result<(), StorageError> {
         self.ensure_healthy()?;
@@ -19460,8 +19445,10 @@ mod tests {
             expected_tx += u64::from(*tx_count);
             expected_out += u64::from(*out_count);
 
-            assert_eq!(reopened.read_block(h).unwrap(), *raw_blk);
-            assert_eq!(reopened.read_undo(h).unwrap(), *raw_undo);
+            let (read_meta, read_blk, read_undo) = reopened.read_block_and_undo(h).unwrap();
+            assert_eq!(read_meta, meta);
+            assert_eq!(read_blk, *raw_blk);
+            assert_eq!(read_undo, *raw_undo);
 
             assert_eq!(reopened.read_block_part(h, 0, 0).unwrap(), Vec::<u8>::new());
             assert_eq!(
@@ -19723,18 +19710,11 @@ mod tests {
                 .len(),
             (last_kept_meta.undo_end_sector() as usize) * super::SECTOR_SIZE
         );
-        assert_eq!(
-            after_trunc
-                .read_block(std::num::NonZeroUsize::new(20).unwrap())
-                .unwrap(),
-            payloads[19].0
-        );
-        assert_eq!(
-            after_trunc
-                .read_undo(std::num::NonZeroUsize::new(20).unwrap())
-                .unwrap(),
-            payloads[19].1
-        );
+        let (_, read_blk, read_undo) = after_trunc
+            .read_block_and_undo(std::num::NonZeroUsize::new(20).unwrap())
+            .unwrap();
+        assert_eq!(read_blk, payloads[19].0);
+        assert_eq!(read_undo, payloads[19].1);
         assert!(
             trunc_shared
                 .disk()
@@ -20178,8 +20158,9 @@ mod tests {
             assert!(dir.join("blocks").join("blk00004.dat").exists());
             for (index, (raw_blk, raw_undo)) in payloads.iter().enumerate() {
                 let h = std::num::NonZeroUsize::new(index + 1).unwrap();
-                assert_eq!(store.read_block(h).unwrap(), *raw_blk);
-                assert_eq!(store.read_undo(h).unwrap(), *raw_undo);
+                let (_, read_blk, read_undo) = store.read_block_and_undo(h).unwrap();
+                assert_eq!(read_blk, *raw_blk);
+                assert_eq!(read_undo, *raw_undo);
                 assert_eq!(
                     store.read_block_part(h, 4_000, 200).unwrap(),
                     raw_blk[4_000..4_200].to_vec()
@@ -22664,11 +22645,9 @@ mod tests {
                 let height = recovered.blocks_height();
                 assert!(height == 29 || height == 40);
                 let tip_nz = std::num::NonZeroUsize::new(height).unwrap();
-                assert_eq!(
-                    recovered.read_block(tip_nz).unwrap(),
-                    payloads[height - 1].0
-                );
-                assert_eq!(recovered.read_undo(tip_nz).unwrap(), payloads[height - 1].1);
+                let (_, read_blk, read_undo) = recovered.read_block_and_undo(tip_nz).unwrap();
+                assert_eq!(read_blk, payloads[height - 1].0);
+                assert_eq!(read_undo, payloads[height - 1].1);
             }
         }
 
