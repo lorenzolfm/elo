@@ -44,7 +44,7 @@ On `git commit`, `.githooks/pre-commit` runs:
 4. `RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings` and `RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings` when `src/`, `fuzz/`, `tests/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `.cargo/`, or `rust-toolchain.toml` changes
 5. `alejandra --check` on staged `.nix` files
 6. `actionlint` with `shellcheck` (with `SHELLCHECK_OPTS` unset) on staged files under `.github/workflows/`
-7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/` and `ci/*.sh`
+7. `shellcheck --norc --shell=bash` (with `SHELLCHECK_OPTS` unset) on staged files under `.githooks/`, `ci/*.sh`, and `fuzz/*.sh` (with `--exclude=SC2329` for `fuzz/garimpo-job-run.sh`, matching `flake.nix`)
 8. `nix build --no-link .#elo-garimpo` for staged additions, copies, modifications, or renames to `ci.toml`, `garimpo.toml` or `fuzz/Cargo.toml` (skipped with a stderr warning if `nix` is not on `PATH`)
 
 Steps 7 and 8 read a temporary checkout of the Git index so partial commits check the staged contents.
@@ -63,7 +63,8 @@ RUSTFLAGS="--cfg fuzzing" cargo clippy --locked --all-targets -- --deny warnings
 RUSTFLAGS="--cfg fuzzing" cargo clippy --manifest-path fuzz/Cargo.toml --locked -- --deny warnings
 alejandra --check flake.nix ci/*.nix
 actionlint -shellcheck "$(command -v shellcheck)" -- .github/workflows/*
-shellcheck --norc --shell=bash -- .githooks/* ci/*.sh
+shellcheck --norc --shell=bash -- .githooks/* ci/*.sh fuzz/entrypoint.sh fuzz/session.sh
+shellcheck --norc --shell=bash --exclude=SC2329 -- fuzz/garimpo-job-run.sh
 ```
 
 Run the PR flake checks or individual gates locally. On x86_64 Linux, flake checks also smoke-test the elo image and the site container. Pull requests that change a file in the `when.paths` of `elo-fuzz-image` or `elo-mutants-image` in `ci.toml` build and smoke-test that image. When an image starts to use another file to build, add it there. `flake.nix` is not in the lists: each pull request evaluates both images, and the parts that only they use are in `ci/batch.nix`, `ci/fuzz.nix` and `ci/mutants.nix`. `.#elo-fuzz-image.check` and `.#elo-mutants-image.check` smoke-test the same images without the commit. Building the fuzz image runs the full elo-fuzz gate. The gate does not run the unit tests, because `elo-test` runs the same code: `elo-fuzz` fails if `fuzzing` is in a `cfg` of `src/` in any form but `any(test, fuzzing)`.

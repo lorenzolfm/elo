@@ -56,7 +56,7 @@ if (( ${#staged_workflows[@]} > 0 )); then
   actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}"
 fi
 
-mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ 'ci/*.sh' 'fuzz/*.sh')
+mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ ':(glob)ci/*.sh' ':(glob)fuzz/*.sh')
 wait $!
 mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- ci.toml garimpo.toml fuzz/Cargo.toml)
 wait $!
@@ -76,20 +76,25 @@ fi
 if (( ${#staged_shell_scripts[@]} > 0 )); then
   require_cmd shellcheck
   unset SHELLCHECK_OPTS
+  garimpo_job_run_script="fuzz/garimpo-job-run.sh"
   standard_shell_scripts=()
-  garimpo_job_run_scripts=()
+  garimpo_job_run_staged=0
   for script in "${staged_shell_scripts[@]}"; do
-    if [[ "$script" == "fuzz/garimpo-job-run.sh" ]]; then
-      garimpo_job_run_scripts+=("$script")
+    if [[ "$script" == "$garimpo_job_run_script" ]]; then
+      garimpo_job_run_staged=1
     else
       standard_shell_scripts+=("$script")
     fi
   done
+  (( ${#standard_shell_scripts[@]} + garimpo_job_run_staged == ${#staged_shell_scripts[@]} )) || {
+    echo "pre-commit: internal error partitioning staged shell scripts" >&2
+    exit 1
+  }
   if (( ${#standard_shell_scripts[@]} > 0 )); then
     (cd "$staged_tree" && shellcheck --norc --shell=bash -- "${standard_shell_scripts[@]}")
   fi
-  if (( ${#garimpo_job_run_scripts[@]} > 0 )); then
-    (cd "$staged_tree" && shellcheck --norc --shell=bash --exclude=SC2329 -- "${garimpo_job_run_scripts[@]}")
+  if (( garimpo_job_run_staged == 1 )); then
+    (cd "$staged_tree" && shellcheck --norc --shell=bash --exclude=SC2329 -- "$garimpo_job_run_script")
   fi
 fi
 
