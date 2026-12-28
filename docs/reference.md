@@ -802,7 +802,7 @@ progress continue. Send the request again later.
 | `Control` | `uptime` | Returns the total uptime of the server in seconds. |
 | `Generating` | `generateblock "output" ["rawtx",...] ( submit )` | Mine a block with the given raw transactions, in order. The coinbase takes the subsidy and the fees. Regtest only. |
 | `Generating` | `generatetoaddress nblocks "address" ( maxtries )` | Mine blocks and connect them, with each coinbase paid to an address. Regtest only. |
-| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". |
+| `Mining` | `getblocktemplate ( "template_request" )` | Returns data needed to construct a block to work on, or validates a block proposal when mode is "proposal". Requests with longpollid are not available in a batch. |
 | `Mining` | `getmininginfo` | Returns a json object containing mining-related information. |
 | `Mining` | `getnetworkhashps ( nblocks height )` | Returns the estimated network hashes per second based on the last n blocks. |
 | `Mining` | `getprioritisedtransactions` | Returns a map of all user-created (see prioritisetransaction) fee deltas by txid, and whether the tx is present in mempool. |
