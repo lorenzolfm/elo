@@ -4,6 +4,7 @@ use std::future::Future;
 use tokio::io::AsyncWriteExt;
 
 use crate::json::{Value, hex_lower};
+use crate::rpc::{hex_bytes, hex_lower_reversed, hex_reversed_32};
 use crate::serialize::{Decode, Encode};
 
 pub const CONNECTIONS_MAX: usize = 64;
@@ -1359,7 +1360,10 @@ fn parse_raw_transaction(
             format!("{} must be a hex string", field()),
         ));
     };
-    let Some(raw) = decode_hex_bytes(raw_hex, crate::transaction::BLOCK_WEIGHT_MAX) else {
+    let Some(raw) = (raw_hex.len() <= crate::transaction::BLOCK_WEIGHT_MAX * 2)
+        .then(|| hex_bytes(raw_hex))
+        .flatten()
+    else {
         return Err(RpcError::new(
             ERR_INVALID_PARAMS,
             format!("{} is not valid hex", field()),
@@ -1385,17 +1389,11 @@ fn parse_raw_transaction(
     Ok(transaction)
 }
 
-fn format_reversed_hash(bytes: [u8; 32]) -> String {
-    let mut reversed = bytes;
-    reversed.reverse();
-    hex_lower(&reversed)
-}
-
 fn merkle_branch_json(siblings: &[[u8; 32]]) -> Value {
     Value::Array(
         siblings
             .iter()
-            .map(|&hash| Value::String(format_reversed_hash(hash)))
+            .map(|hash| Value::String(hex_lower_reversed(hash)))
             .collect(),
     )
 }
@@ -1451,7 +1449,7 @@ async fn handle_block_header(
         (String::from("header"), Value::String(header_hex)),
         (
             String::from("root"),
-            Value::String(format_reversed_hash(branch.root)),
+            Value::String(hex_lower_reversed(&branch.root)),
         ),
     ]))
 }
@@ -1514,62 +1512,25 @@ async fn handle_block_headers(
         let branch = compute_merkle_branch_off_thread(server, hashes, last_height).await?;
         fields.push((
             String::from("root"),
-            Value::String(format_reversed_hash(branch.root)),
+            Value::String(hex_lower_reversed(&branch.root)),
         ));
         fields.push((String::from("branch"), merkle_branch_json(&branch.siblings)));
     }
     Ok(Value::Object(fields))
 }
 
-fn decode_hex_bytes(hex: &str, bytes_max: usize) -> Option<Vec<u8>> {
-    let raw = hex.as_bytes();
-    if !raw.len().is_multiple_of(2) || raw.len() / 2 > bytes_max {
-        return None;
-    }
-    let mut out = Vec::with_capacity(raw.len() / 2);
-    let (pairs, remainder) = raw.as_chunks::<2>();
-    assert!(remainder.is_empty());
-    for &[high, low] in pairs {
-        let hi = hex_nibble(high)?;
-        let lo = hex_nibble(low)?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn parse_reversed_32(value: &Value, name: &str) -> Result<[u8; 32], RpcError> {
-    let Some(hex) = value.as_str() else {
+    let Some(hex) = value
+        .as_str()
+        .and_then(|text| <&[u8; 64]>::try_from(text.as_bytes()).ok())
+    else {
         return Err(RpcError::new(
             ERR_INVALID_PARAMS,
             format!("{name} must be a 64-character hex string"),
         ));
     };
-    if hex.len() != 64 {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} must be a 64-character hex string"),
-        ));
-    }
-    let Some(mut bytes) = decode_hex_bytes(hex, 32) else {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} contains invalid hex"),
-        ));
-    };
-    assert_eq!(bytes.len(), 32);
-    bytes.reverse();
-    let mut array = [0u8; 32];
-    array.copy_from_slice(&bytes);
-    Ok(array)
+    hex_reversed_32(hex)
+        .ok_or_else(|| RpcError::new(ERR_INVALID_PARAMS, format!("{name} contains invalid hex")))
 }
 
 fn parse_script_hash(value: &Value) -> Result<crate::mempool::ScriptHash, RpcError> {
@@ -1578,7 +1539,7 @@ fn parse_script_hash(value: &Value) -> Result<crate::mempool::ScriptHash, RpcErr
 }
 
 fn format_script_hash(hash: crate::mempool::ScriptHash) -> String {
-    format_reversed_hash(hash.to_byte_array())
+    hex_lower_reversed(hash.as_byte_array())
 }
 
 fn parse_txid(value: &Value) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
@@ -2000,7 +1961,7 @@ async fn handle_transaction_id_from_pos(
         Ok((txid_bytes, branch))
     })
     .await?;
-    let tx_hash = format_reversed_hash(txid_bytes);
+    let tx_hash = hex_lower_reversed(&txid_bytes);
     match branch {
         None => Ok(Value::String(tx_hash)),
         Some(branch) => Ok(Value::Object(vec![
@@ -3447,5 +3408,80 @@ mod tests {
                 .unwrap();
             owner.shutdown_without_flush().await.unwrap();
         });
+    }
+
+    #[test]
+    fn hex_and_reversed_hash_codecs_enforce_bounds_and_errors() {
+        let odd_hex = parse_raw_transaction(&Value::String(String::from("abc")), None).unwrap_err();
+        assert_eq!(odd_hex.code, ERR_INVALID_PARAMS);
+        assert_eq!(odd_hex.message, "raw_tx is not valid hex");
+
+        let odd_pkg_hex =
+            parse_raw_transaction(&Value::String(String::from("abc")), Some(2)).unwrap_err();
+        assert_eq!(odd_pkg_hex.code, ERR_INVALID_PARAMS);
+        assert_eq!(odd_pkg_hex.message, "raw_txs[2] is not valid hex");
+
+        let at_limit = parse_raw_transaction(
+            &Value::String("00".repeat(crate::transaction::BLOCK_WEIGHT_MAX)),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(at_limit.code, ERR_ELECTRUM);
+        assert_eq!(at_limit.message, "trailing bytes after transaction");
+
+        let oversized = parse_raw_transaction(
+            &Value::String("00".repeat(crate::transaction::BLOCK_WEIGHT_MAX + 1)),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(oversized.code, ERR_INVALID_PARAMS);
+        assert_eq!(oversized.message, "raw_tx is not valid hex");
+
+        let short_hash =
+            parse_reversed_32(&Value::String(String::from("abcd")), "scripthash").unwrap_err();
+        assert_eq!(short_hash.code, ERR_INVALID_PARAMS);
+        assert_eq!(
+            short_hash.message,
+            "scripthash must be a 64-character hex string"
+        );
+
+        let non_string = parse_reversed_32(&Value::unsigned(1), "tx_hash").unwrap_err();
+        assert_eq!(non_string.code, ERR_INVALID_PARAMS);
+        assert_eq!(
+            non_string.message,
+            "tx_hash must be a 64-character hex string"
+        );
+
+        let invalid_high_nibble =
+            parse_reversed_32(&Value::String(format!("{}z0", "00".repeat(31))), "tx_hash")
+                .unwrap_err();
+        assert_eq!(invalid_high_nibble.code, ERR_INVALID_PARAMS);
+        assert_eq!(invalid_high_nibble.message, "tx_hash contains invalid hex");
+
+        let invalid_low_nibble =
+            parse_reversed_32(&Value::String(format!("{}0z", "00".repeat(31))), "tx_hash")
+                .unwrap_err();
+        assert_eq!(invalid_low_nibble.code, ERR_INVALID_PARAMS);
+        assert_eq!(invalid_low_nibble.message, "tx_hash contains invalid hex");
+
+        let expected: [u8; 32] = std::array::from_fn(|index| u8::try_from(index).unwrap());
+        let formatted_lower = hex_lower_reversed(&expected);
+        assert_eq!(
+            formatted_lower,
+            "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"
+        );
+        let parsed = parse_reversed_32(
+            &Value::String(formatted_lower.to_ascii_uppercase()),
+            "scripthash",
+        )
+        .unwrap();
+        assert_eq!(parsed, expected);
+
+        let script_hash = bitcoin_hashes::sha256::Hash::from_byte_array(expected);
+        assert_eq!(format_script_hash(script_hash), formatted_lower);
+        assert_eq!(
+            merkle_branch_json(&[expected]),
+            Value::Array(vec![Value::String(formatted_lower)])
+        );
     }
 }

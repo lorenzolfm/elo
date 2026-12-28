@@ -5966,32 +5966,32 @@ pub(crate) fn display_hash(text: &str) -> Option<bitcoin_hashes::sha256d::Hash> 
 }
 
 fn parse_hash_argument(name: &str, text: &str) -> Result<bitcoin_hashes::sha256d::Hash, RpcError> {
-    if text.len() != 64 {
+    let Ok(hex): Result<&[u8; 64], _> = text.as_bytes().try_into() else {
         return Err(RpcError::new(
             RPC_INVALID_PARAMETER,
             format!("{name} must be of length 64 (not {})", text.len()),
         ));
-    }
-    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    };
+    let Some(out) = hex_reversed_32(hex) else {
+        return Err(RpcError::new(
+            RPC_INVALID_PARAMETER,
+            format!("{name} must be hexadecimal string"),
+        ));
+    };
+    Ok(bitcoin_hashes::sha256d::Hash::from_byte_array(out))
+}
+
+pub(crate) fn hex_reversed_32(hex: &[u8; 64]) -> Option<[u8; 32]> {
+    let (pairs, remainder) = hex.as_chunks::<2>();
     assert_eq!(remainder.len(), 0);
     assert_eq!(pairs.len(), 32);
     let mut out = [0_u8; 32];
     for (&[high_byte, low_byte], slot) in pairs.iter().zip(out.iter_mut().rev()) {
-        let high = hex_nibble(high_byte).ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!("{name} must be hexadecimal string"),
-            )
-        })?;
-        let low = hex_nibble(low_byte).ok_or_else(|| {
-            RpcError::new(
-                RPC_INVALID_PARAMETER,
-                format!("{name} must be hexadecimal string"),
-            )
-        })?;
+        let high = hex_nibble(high_byte)?;
+        let low = hex_nibble(low_byte)?;
         *slot = (high << 4) + low;
     }
-    Ok(bitcoin_hashes::sha256d::Hash::from_byte_array(out))
+    Some(out)
 }
 
 pub(crate) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
@@ -6127,7 +6127,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
+pub(crate) fn hex_lower_reversed(bytes: &[u8; 32]) -> String {
     let mut reversed = *bytes;
     reversed.reverse();
     hex_lower(&reversed)
