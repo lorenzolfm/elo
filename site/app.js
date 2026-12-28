@@ -20,6 +20,9 @@ const CAPTION_GAP = 0.005;
 const LINK_REACH = BEND + WIRE;
 const STATUS_GAP = 12;
 const STATUS_R_MIN = 0.022;
+const STATUS_PARK_MARGIN = 0.25;
+const KEYLINE_PORTRAIT = 2.4;
+const KEYLINE_WIDE = 4;
 const FOCUS_GAP = 40;
 const LOWEST = -1.06;
 const DEPTH = 0;
@@ -405,6 +408,7 @@ const light = unit([-0.55, 0.62, 0.62]);
 const rest = [0, 0, 0, 1];
 
 let forge = null;
+let observer = null;
 let layout = null;
 let here = null;
 let pending = 0;
@@ -432,6 +436,8 @@ const wear = (look) => {
 
 const goStill = () => {
   if (!forge) return;
+  observer?.disconnect();
+  observer = null;
   forge = null;
   fence = null;
   wear("still");
@@ -472,6 +478,8 @@ const captionEnd = () => {
   return Math.max(...[...steps.querySelectorAll("dd")].map((line) => steps.offsetTop + line.offsetTop + line.offsetHeight));
 };
 
+const keylineWidth = (portrait) => (portrait ? KEYLINE_PORTRAIT : KEYLINE_WIDE);
+
 const statusBand = () => {
   const stage = document.querySelector("#status .stage");
   const built = stage.querySelector(".built");
@@ -496,20 +504,23 @@ const measure = () => {
     (wide[id] || []).map((key) => ({ ...key, ...(portrait ? tall[id] : {}), ...(height < 720 ? (portrait ? lowTall : low)[id] : {}), scroll: top + key.at * length })),
   );
   const clearance = 1 - 2 * (captionEnd() / height + CHAIN_RISE + CAPTION_GAP);
+  const canvasHeight = canvas.clientHeight || height;
   const band = statusBand();
-  const line = portrait ? 2.4 : 4;
+  const swell = keylineWidth(portrait) / height;
   const availHalf = (band.bottom - band.top) / 2 - STATUS_GAP;
-  const frac = (availHalf - line) / height;
-  const maxStatusR = frac > 0 ? (frac * CAMERA) / (LINK_REACH * (CAMERA + frac)) : 0;
+  const availFrac = availHalf > 0 ? availHalf / canvasHeight : 0;
+  const maxReach = availFrac > 0 ? (availFrac * CAMERA) / Math.hypot(CAMERA, availFrac) : 0;
+  const maxStatusR = maxReach > swell ? (maxReach - swell) / LINK_REACH : 0;
   for (const key of keys) {
     if (key.under) key.y = Math.max(Math.min(key.y, clearance), LOWEST);
     if (key.between) {
       if (!band.overflows && maxStatusR >= STATUS_R_MIN) {
         key.r = Math.min(key.r, maxStatusR);
-        key.y = 1 - (band.top + band.bottom) / height;
+        key.y = 1 - (band.top + band.bottom) / canvasHeight;
       } else {
-        const halfFrac = (LINK_REACH * key.r * CAMERA) / (CAMERA - LINK_REACH * key.r) + line / height;
-        key.y = -1 - 2 * halfFrac - 0.1;
+        const reach = LINK_REACH * key.r + swell;
+        const halfFrac = reach < CAMERA ? (reach * CAMERA) / Math.sqrt(CAMERA * CAMERA - reach * reach) : 1;
+        key.y = 1 + 2 * halfFrac + STATUS_PARK_MARGIN;
       }
     }
   }
@@ -777,7 +788,7 @@ const draw = () => {
     edges: [edge(visible[0]), edge(visible[1])],
     ghosts: visible.map(({ id }) => (id === "headers" ? 1 : id === "status" ? 2 : 0)),
     proof: mix(-0.02, 1.02, ramp(headers, 0.52, 0.86)) * canvas.height,
-    line: layout.portrait ? 2.4 : 4,
+    line: keylineWidth(layout.portrait),
     breaking: broken > 0 && scroll < layout.spans.find(({ id }) => id === "plug").top,
     fly: broken < 0.3 ? 0 : (broken - 0.3) / 0.45,
     close: ramp(broken, 0.5, 0.64),
@@ -800,9 +811,10 @@ const draw = () => {
   gl.depthMask(true);
   gl.clear(gl.DEPTH_BUFFER_BIT);
 
+  const statusTop = layout.spans.find(({ id }) => id === "status").top;
   const twin = progressOf("code", scroll);
-  const apart = ramp(twin, 0.42, 0.6);
-  if (apart > 0 && scroll < layout.spans.find(({ id }) => id === "status").top) {
+  const apart = ramp(twin, 0.42, 0.6) * (1 - ramp(scroll, statusTop - height * 0.75, statusTop - height * 0.26));
+  if (apart > 0) {
     const gap = apart * (layout.portrait ? 0 : 0.19);
     const lift = apart * (layout.portrait ? 0.17 : 0);
     drawChain({ ...pose, y: pose.y + lift }, state, -gap);
@@ -862,8 +874,8 @@ const begin = () => {
   addEventListener("resize", remeasure);
   document.fonts.ready.then(remeasure);
   if (typeof ResizeObserver === "function") {
-    const observer = new ResizeObserver(remeasure);
-    document.querySelectorAll("#status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
+    observer = new ResizeObserver(remeasure);
+    document.querySelectorAll("#status .stage, #status .built, #status .unbuilt, #limits .steps").forEach((element) => observer.observe(element));
   }
   canvas.addEventListener("webglcontextlost", goStill);
 };

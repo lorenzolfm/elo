@@ -234,6 +234,7 @@ dd { margin: 0.9em 0 0; }
 .live #status .unbuilt { align-self: flex-end; }
 
 .live .install .inside { min-height: 100vh; max-width: min(50vw, 1080px); }
+.live .install footer { max-width: min(50vw, 1080px); }
 .dark .stage .log { box-shadow: 0 0 0 2px var(--white); }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
@@ -252,7 +253,7 @@ dd { margin: 0.9em 0 0; }
   .live #limits .steps { margin-top: 5vh; }
   #status .stage > div, .still #status .stage > div, .still #limits h2 { max-width: 100%; }
   .live .install { padding-top: 34svh; }
-  .live .install .inside { max-width: none; }
+  .live .install .inside, .live .install footer { max-width: none; }
   .live #status .stage { padding-top: 96px; }
 }
 
