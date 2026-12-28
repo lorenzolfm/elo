@@ -952,6 +952,25 @@ async fn run_opened(
             None => std::future::pending().await,
         }
     };
+    let mut prune_events = chain.watch_prune_events();
+    let prune_serve = async {
+        loop {
+            match prune_events.recv().await {
+                Ok(event) => {
+                    log(&elo::logging::Event::Prune(event))?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    return std::future::pending().await;
+                }
+            }
+        }
+    };
+    let zmq_and_prune_serve = async {
+        match either(zmq_serve, prune_serve).await {
+            Either::First(result) | Either::Second(result) => result,
+        }
+    };
     let index_chain = chain.clone();
     let index_serve = async {
         match &mut index_runner {
@@ -1034,7 +1053,7 @@ async fn run_opened(
             beside(
                 stop_rpc,
                 either(
-                    zmq_serve,
+                    zmq_and_prune_serve,
                     either(
                         index_serve,
                         either(rpc_serve.as_mut(), signals.unless(node.run(log))),
@@ -2826,18 +2845,23 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let txindex = txindex.and_then(|(enabled, source)| enabled.then_some(source));
     let electrumindex = electrumindex.and_then(|(enabled, source)| enabled.then_some(source));
     let storage = if let Some((datadir, source)) = datadir {
+        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
+        if prune_mode.is_enabled() {
+            if let Some(txindex_source) = txindex {
+                return Err(txindex_source
+                    .setting_error(elo::config::SettingError::IncompatibleWithPrune("txindex")));
+            }
+            if let Some(electrum_source) = electrumindex {
+                return Err(electrum_source.setting_error(
+                    elo::config::SettingError::IncompatibleWithPrune("electrumindex"),
+                ));
+            }
+        }
         if let Some(electrum_source) = electrumindex
             && txindex.is_none()
         {
             return Err(electrum_source
                 .setting_error(elo::config::SettingError::RequiresTxindex("electrumindex")));
-        }
-        let prune_mode = prune.map_or(elo::chain::PruneMode::Disabled, |(mode, _)| mode);
-        if prune_mode.is_enabled()
-            && let Some(txindex_source) = txindex
-        {
-            return Err(txindex_source
-                .setting_error(elo::config::SettingError::IncompatibleWithPrune("txindex")));
         }
         Some((
             StorageOptions {
@@ -8294,6 +8318,75 @@ rpc-whitelist-default = true
             Err(super::ParseError::Setting(
                 elo::config::SettingError::IncompatibleWithPrune("txindex")
             ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("electrumindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "1",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("electrumindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "550",
+                "--txindex",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::IncompatibleWithPrune("txindex")
+            ))
+        );
+        assert_eq!(
+            parse_options(&[
+                "--no-conf",
+                "--datadir",
+                "/tmp/elo",
+                "--prune",
+                "0",
+                "--electrumindex",
+                "mainnet",
+            ]),
+            Err(super::ParseError::Setting(
+                elo::config::SettingError::RequiresTxindex("electrumindex")
+            ))
+        );
+        let prune_electrum_conf = dir.join("prune-electrum.toml");
+        std::fs::write(
+            &prune_electrum_conf,
+            "datadir = '/tmp/elo'\nprune = 550\nelectrumindex = true\n",
+        )
+        .unwrap();
+        let prune_electrum_str = prune_electrum_conf.to_str().unwrap();
+        let conf_err = parse_options(&["--conf", prune_electrum_str, "mainnet"]).unwrap_err();
+        assert_eq!(
+            conf_err.to_string(),
+            format!("{prune_electrum_str}:3: 'electrumindex' cannot be used with 'prune'")
         );
         assert!(
             parse_options(&[
