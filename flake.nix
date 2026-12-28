@@ -300,6 +300,7 @@
                 printf 'thread main panicked at src/lib.rs:1:1\n'
                 printf 'boom-input' > "''${artifact_prefix}crash-1234"
                 printf 'kept-on-crash' > "$work_corpus/discovered-crash"
+                chmod 0666 "$work_corpus/discovered-crash"
                 exit 77
               fi
               if [ "''${MOCK_MODE:-}" = "sigterm" ]; then
@@ -357,13 +358,15 @@
               fi
               case "''${MOCK_MODE:-nested}" in
                 nested)
-                  mkdir --parents "$out_dir/mutants.out/diff"
+                  mkdir --parents "$out_dir/mutants.out/diff/a/b/c"
+                  printf 'deep diff\n' > "$out_dir/mutants.out/diff/a/b/c/deep.diff"
                   printf '[{}]\n' > "$out_dir/mutants.out/mutants.json"
                   printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
                     > "$out_dir/mutants.out/outcomes.json"
                   printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
                     > "$out_dir/mutants.out/diff/0001.diff"
                   printf 'src/lib.rs:10: missed\n' > "$out_dir/mutants.out/missed.txt"
+                  chmod 0666 "$out_dir/mutants.out/missed.txt"
                   exit 2
                   ;;
                 flat)
@@ -440,6 +443,7 @@
             '';
           in
             pkgs.runCommand "elo-garimpo-run" {
+              passthru = {inherit mockFuzz mockMutants;};
               nativeBuildInputs = [pkgs.coreutils pkgs.findutils garimpoJobRun fuzzEntrypoint];
             } ''
               root="$(mktemp --directory)"
@@ -480,6 +484,16 @@
 
               beta_sha="$(printf 'corpus-beta' | sha256sum | cut --delimiter=' ' --fields=1)"
               test -f "$data/projects/elo/corpus/frame/$beta_sha"
+
+              for invalid_uid in 0 01 1:rwx 4294967295 10000000000; do
+                status=0
+                TMPDIR="$tmp" GARIMPO_DATA_DIR="$data" GARIMPO_RUN_ID=invalid-uid \
+                GARIMPO_PROJECT=elo GARIMPO_TARGET=frame GARIMPO_KIND=fuzz \
+                GARIMPO_COMMIT_SHA=a1b2c3d GARIMPO_TIME_BUDGET_SECONDS=5 \
+                GARIMPO_WORKER_UID="$invalid_uid" \
+                  garimpo-job-run ${mockFuzz} >/dev/null 2>&1 || status=$?
+                test "$status" -eq 64
+              done
 
               crash_status=0
               TMPDIR="$tmp" \
@@ -649,6 +663,16 @@
               test -f "$data/projects/elo/reports/mut-1/outcomes.json"
               test -f "$data/projects/elo/reports/mut-1/missed.txt"
               test -f "$data/projects/elo/reports/mut-1/diff/0001.diff"
+
+              mkdir --parents "$root/outside/b/c" "$data/projects/elo/reports/mut-link/diff"
+              ln --symbolic "$root/outside" "$data/projects/elo/reports/mut-link/diff/a"
+              status=0
+              TMPDIR="$tmp" GARIMPO_DATA_DIR="$data" GARIMPO_RUN_ID=mut-link \
+              GARIMPO_PROJECT=elo GARIMPO_TARGET=elo-mutants GARIMPO_KIND=mutation \
+              GARIMPO_COMMIT_SHA=main MOCK_MODE=nested \
+                garimpo-job-run ${mockMutants} >/dev/null 2>&1 || status=$?
+              test "$status" -eq 1
+              test ! -e "$root/outside/b/c/deep.diff"
 
               mut_direct_status=0
               mut_direct_args_log="$root/mut-direct-args.log"
@@ -823,7 +847,7 @@
 
         garimpoJobRun = pkgs.writeShellApplication {
           name = "garimpo-job-run";
-          runtimeInputs = [pkgs.coreutils pkgs.findutils pkgs.gnugrep];
+          runtimeInputs = [pkgs.acl pkgs.coreutils pkgs.findutils pkgs.gnugrep];
           excludeShellChecks = ["SC2329"];
           text = builtins.readFile ./fuzz/garimpo-job-run.sh;
         };
@@ -834,7 +858,10 @@
           text = builtins.readFile ./fuzz/entrypoint.sh;
         };
 
-        batchImage = import ./ci/batch.nix {inherit pkgs revision revisionOfChecks;};
+        batchImage = import ./ci/batch.nix {
+          inherit pkgs revision revisionOfChecks;
+          inherit (prGates.elo-garimpo-run) mockFuzz mockMutants;
+        };
 
         inherit
           (import ./ci/fuzz.nix {

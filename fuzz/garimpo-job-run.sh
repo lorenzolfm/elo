@@ -8,6 +8,7 @@ readonly LOG_TAIL_BYTES_MAX=1048576
 readonly CRASH_ARTIFACTS_MAX=4096
 readonly CORPUS_FILES_MAX=100000
 readonly MUTATION_DIFFS_MAX=100000
+readonly MUTATION_DIFF_DEPTH_MAX=4
 readonly WAIT_INTERRUPTS_MAX=1024
 readonly HELPER_WAIT_POLLS_MAX=50
 readonly RUN_NONCE_BYTES=16
@@ -183,6 +184,27 @@ verify_no_symlink_ancestors() {
   done
 }
 
+ensure_diff_dir() {
+  local dir="$1" relative="$2" depth
+  [ -d "$dir" ] && [ ! -L "$dir" ] || die 1 "invalid report directory: $dir"
+  [[ "$relative" == diff/* ]] || die 1 "invalid diff path: $relative"
+  for ((depth = 0; depth < MUTATION_DIFF_DEPTH_MAX; depth++)); do
+    dir="$dir/${relative%%/*}"
+    relative="${relative#*/}"
+    if [ -L "$dir" ]; then
+      die 1 "refusing symlink output directory: $dir"
+    fi
+    if [ ! -d "$dir" ]; then
+      mkdir -- "$dir"
+      if [ -n "$worker_uid" ]; then
+        setfacl -P --set "u::rwx,u:$worker_uid:--x,g::---,o::---" -- "$dir"
+      fi
+    fi
+    [[ "$relative" == */* ]] || return 0
+  done
+  die 1 "mutation diff path exceeds depth limit"
+}
+
 ATOMIC_COPY_SEQ=0
 run_nonce=""
 active_tmp_dst=""
@@ -202,12 +224,14 @@ atomic_copy() {
   fi
   dst_dir="${dst%/*}"
   [ -n "$dst_dir" ] || die 1 "internal invariant: atomic_copy destination has no parent directory: $dst"
-  if [ ! -d "$dst_dir" ]; then
-    mkdir --parents -- "$dst_dir"
-  fi
+  [ -d "$dst_dir" ] && [ ! -L "$dst_dir" ] || die 1 "invalid output directory: $dst_dir"
+  case "$3" in
+    worker | private) ;;
+    *) die 1 "invalid output access: $3" ;;
+  esac
   ATOMIC_COPY_SEQ=$((ATOMIC_COPY_SEQ + 1))
   tmp_dst="$dst_dir/.tmp.${run_nonce}.$$.$ATOMIC_COPY_SEQ"
-  if [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
+  if [ -n "$worker_uid" ] || [ -e "$tmp_dst" ] || [ -L "$tmp_dst" ]; then
     tmp_dst="$(mktemp "$dst_dir/.tmp.XXXXXX")"
   fi
   active_tmp_dst="$tmp_dst"
@@ -220,6 +244,11 @@ atomic_copy() {
     rm --force -- "$tmp_dst"
     active_tmp_dst=""
     die 1 "refusing symlink or non-regular file after copy: $src"
+  fi
+  if [ -n "$worker_uid" ] && [ "$3" = worker ]; then
+    if ! setfacl -P --set "u::rw-,u:$worker_uid:r--,g::---,o::---" -- "$tmp_dst"; then
+      die 1 "cannot grant worker read access to $dst"
+    fi
   fi
   if ! mv --force --no-target-directory -- "$tmp_dst" "$dst"; then
     rm --force -- "$tmp_dst"
@@ -334,7 +363,7 @@ harvest_crashes() {
         die 1 "destination path is not a regular file: $dest_path"
       fi
       if [ ! -f "$dest_path" ]; then
-        atomic_copy "$artifact" "$dest_path"
+        atomic_copy "$artifact" "$dest_path" worker
       fi
     done < "$hashes_file"
     if [ "$count" -ne "$entry_count" ]; then
@@ -395,7 +424,7 @@ merge_corpus() {
         die 1 "destination path is not a regular file: $dest_path"
       fi
       if [ ! -f "$dest_path" ]; then
-        atomic_copy "$input" "$dest_path"
+        atomic_copy "$input" "$dest_path" private
       fi
     done < "$hashes_file"
     if [ "$count" -ne "$entry_count" ]; then
@@ -408,7 +437,7 @@ merge_corpus() {
 copy_mutation_outputs() {
   local LC_ALL=C
   local out_root="$1" report_dir="$2"
-  local src_dir="" diff_file rel_path rel_parent list_file entry_count=0 count=0 total_count=0
+  local src_dir="" diff_file rel_path list_file entry_count=0 count=0 total_count=0
   local -a pipe_rc
   [ -d "$out_root" ] && [ ! -L "$out_root" ] ||
     die 1 "internal invariant: invalid mutants out_root: $out_root"
@@ -434,7 +463,7 @@ copy_mutation_outputs() {
     die 1 "refusing symlink or non-regular mutation inventory: $src_dir/mutants.json"
   fi
   if [ -f "$src_dir/mutants.json" ]; then
-    atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
+    atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json" worker
   fi
   if [ -L "$src_dir/diff" ] ||
     { [ -e "$src_dir/diff" ] && [ ! -d "$src_dir/diff" ]; }; then
@@ -443,7 +472,8 @@ copy_mutation_outputs() {
   if [ -d "$src_dir/diff" ]; then
     list_file="$(mktemp "$run_tmp/diff-list.XXXXXX")"
     set +o errexit
-    find -P "$src_dir/diff" -mindepth 1 -maxdepth 4 \( -name '.*' -prune \) \
+    find -P "$src_dir/diff" -mindepth 1 -maxdepth "$MUTATION_DIFF_DEPTH_MAX" \
+      \( -name '.*' -prune \) \
       -o \( -type f -print0 \) |
       head --zero-terminated --lines="$((MUTATION_DIFFS_MAX + 1))" |
       LC_ALL=C sort --zero-terminated > "$list_file"
@@ -474,11 +504,8 @@ copy_mutation_outputs() {
         [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
         die 1 "internal invariant: unsafe diff relative path: $rel_path"
       fi
-      rel_parent="${rel_path%/*}"
-      if [ -n "$rel_parent" ] && [ "$rel_parent" != "$rel_path" ]; then
-        verify_no_symlink_ancestors "$report_dir" "$rel_parent"
-      fi
-      atomic_copy "$diff_file" "$report_dir/$rel_path"
+      ensure_diff_dir "$report_dir" "$rel_path"
+      atomic_copy "$diff_file" "$report_dir/$rel_path" worker
     done < "$list_file"
     if [ "$count" -ne "$entry_count" ]; then
       die 1 "internal invariant: diff copy count ($count) != listed ($entry_count)"
@@ -518,7 +545,7 @@ copy_mutation_outputs() {
       [[ "$rel_path" == /* ]] || [[ "$rel_path" == *".."* ]]; then
       die 1 "internal invariant: unsafe top-level diff path: $rel_path"
     fi
-    atomic_copy "$diff_file" "$report_dir/$rel_path"
+    atomic_copy "$diff_file" "$report_dir/$rel_path" worker
   done < "$list_file"
   if [ "$count" -ne "$entry_count" ]; then
     die 1 "internal invariant: top-level diff copy count ($count) != listed ($entry_count)"
@@ -530,14 +557,14 @@ copy_mutation_outputs() {
     die 1 "refusing symlink or non-regular mutation output: $src_dir/missed.txt"
   fi
   if [ -f "$src_dir/missed.txt" ]; then
-    atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt"
+    atomic_copy "$src_dir/missed.txt" "$report_dir/missed.txt" private
   fi
   if [ -L "$src_dir/outcomes.json" ] ||
     { [ -e "$src_dir/outcomes.json" ] && [ ! -f "$src_dir/outcomes.json" ]; }; then
     die 1 "refusing symlink or non-regular mutation output: $src_dir/outcomes.json"
   fi
   if [ -f "$src_dir/outcomes.json" ]; then
-    atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+    atomic_copy "$src_dir/outcomes.json" "$report_dir/outcomes.json" worker
   fi
 }
 
@@ -564,6 +591,16 @@ kind="${GARIMPO_KIND:-}"
 commit_raw="${GARIMPO_COMMIT_SHA:-${GARIMPO_COMMIT_REF:-}}"
 budget="${GARIMPO_TIME_BUDGET_SECONDS:-}"
 seed_corpus_raw="${GARIMPO_SEED_CORPUS_DIR:-}"
+
+worker_uid="${GARIMPO_WORKER_UID:-}"
+if [ -n "$worker_uid" ]; then
+  if [[ ! "$worker_uid" =~ ^[1-9][0-9]{0,9}$ ]] || ((worker_uid >= 4294967295)); then
+    die 64 "invalid GARIMPO_WORKER_UID"
+  fi
+  if [ "$worker_uid" = "$EUID" ]; then
+    worker_uid=""
+  fi
+fi
 
 validate_segment "GARIMPO_RUN_ID" "$run_id"
 validate_segment "GARIMPO_PROJECT" "$project"
