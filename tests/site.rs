@@ -1,5 +1,4 @@
 mod parity;
-mod rpc_auth;
 
 use parity::*;
 
@@ -275,6 +274,8 @@ fn check_transport_and_status_parity(
 ) -> Result<(), String> {
     assert!(!html.is_empty());
     assert!(!main_rs.is_empty());
+    assert!(!help.is_empty());
+    assert!(!rpc_methods.is_empty());
     let parse = find_block(main_rs, "fn parse(args:");
     if !parse.contains("let mut force_v1 = None;")
         || !parse.contains("Some(false) | None => elo::net::Transport::V2FallbackV1")
@@ -284,72 +285,68 @@ fn check_transport_and_status_parity(
 
     let built = extract_tag_inner(html, "<h2>What it does</h2>", "</div>")?;
     let unbuilt = extract_tag_inner(html, "<h2>What it doesn’t do yet</h2>", "</div>")?;
-    let unbuilt_lower = unbuilt.to_ascii_lowercase();
     require(built, "Encrypted connections")?;
-    let features = [
-        ("inbound P2P connections", "--listen"),
-        ("Tor", "--onion"),
-        ("pruning", "--prune"),
-        ("block filters", "--blockfilterindex"),
-        ("a transaction index", "--txindex"),
-        ("Electrum 1.4", "--electrum"),
-        ("Electrum 1.4", "--electrumindex"),
-        ("ZMQ notifications", "--zmqpubrawblock"),
-        ("JSON-RPC", "--rpc"),
-        ("Prometheus metrics", "--metrics"),
-    ];
-    let flags = extract_main_parse_flags(main_rs);
-    for (feature, flag) in features {
-        require(built, feature)?;
-        if !flags.contains(flag) || !help.contains(flag) {
-            return Err(format!(
-                "elo has no '{flag}', but the site lists '{feature}'"
-            ));
-        }
-        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
-            return Err(format!(
-                "the site lists wired feature '{feature}' as not built"
-            ));
-        }
-    }
-    let rpc_features = [
-        ("mining block templates", "getblocktemplate"),
-        ("AssumeUTXO snapshots", "loadtxoutset"),
-    ];
-    for (feature, rpc) in rpc_features {
-        require(built, feature)?;
-        if !rpc_methods.contains(rpc) {
-            return Err(format!(
-                "elo has no '{rpc}' RPC, but the site lists '{feature}'"
-            ));
-        }
-        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
-            return Err(format!(
-                "the site lists wired feature '{feature}' as not built"
-            ));
-        }
-    }
-    for wired in [
-        "bip324",
-        "encrypted",
-        "utxo coin forest",
-        "bip158",
-        "asmap",
-        "incoming peers",
-        "inbound p2p",
-        "block templates",
-        "electrum",
-        "zmq",
-        "pruning",
-        "assumeutxo",
-    ] {
-        if unbuilt_lower.contains(wired) {
-            return Err(format!(
-                "the site lists wired feature '{wired}' as not built"
-            ));
-        }
-    }
-    Ok(())
+    let copy = StatusCopy {
+        source_name: "the site",
+        built,
+        unbuilt,
+    };
+    let sources = StatusSources {
+        main_rs,
+        help,
+        rpc_methods,
+    };
+    check_status_features(
+        &copy,
+        &sources,
+        &[
+            (
+                "inbound P2P connections",
+                FeatureBacking::CliFlag("--listen"),
+            ),
+            ("Tor", FeatureBacking::CliFlag("--onion")),
+            ("pruning", FeatureBacking::CliFlag("--prune")),
+            (
+                "block filters",
+                FeatureBacking::CliFlag("--blockfilterindex"),
+            ),
+            ("a transaction index", FeatureBacking::CliFlag("--txindex")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrum")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrumindex")),
+            (
+                "ZMQ notifications",
+                FeatureBacking::CliFlag("--zmqpubrawblock"),
+            ),
+            ("JSON-RPC", FeatureBacking::CliFlag("--rpc")),
+            ("Prometheus metrics", FeatureBacking::CliFlag("--metrics")),
+            (
+                "mining block templates",
+                FeatureBacking::RpcMethod("getblocktemplate"),
+            ),
+            (
+                "AssumeUTXO snapshots",
+                FeatureBacking::RpcMethod("loadtxoutset"),
+            ),
+            (
+                "AssumeUTXO snapshots",
+                FeatureBacking::RpcMethod("dumptxoutset"),
+            ),
+        ],
+        &[
+            "bip324",
+            "encrypted",
+            "utxo coin forest",
+            "bip158",
+            "asmap",
+            "incoming peers",
+            "inbound p2p",
+            "block templates",
+            "electrum",
+            "zmq",
+            "pruning",
+            "assumeutxo",
+        ],
+    )
 }
 
 fn find_from<'a>(source: &'a str, marker: &str) -> Result<&'a str, String> {
@@ -3709,19 +3706,19 @@ fn site_status_checks_detect_stale_claims() {
     for flag in [
         "--txindex",
         "--listen",
+        "--rpc",
         "--electrum",
         "--electrumindex",
         "--prune",
         "--zmqpubrawblock",
     ] {
-        let unlisted = help.replace(flag, "--other");
-        assert_ne!(unlisted, help);
+        let unlisted = replace_help_option_flag(&help, flag);
         assert!(
             check_transport_and_status_parity(&html, &main_rs, &unlisted, &rpc_methods).is_err(),
             "{flag}"
         );
     }
-    for rpc in ["getblocktemplate", "loadtxoutset"] {
+    for rpc in ["getblocktemplate", "loadtxoutset", "dumptxoutset"] {
         let mut missing_rpc = rpc_methods.clone();
         assert!(missing_rpc.remove(rpc));
         assert!(
@@ -3729,6 +3726,8 @@ fn site_status_checks_detect_stale_claims() {
             "{rpc}"
         );
     }
+    let descriptor_wallet = mutated(&html, "No wallet yet.", "No descriptor wallet yet.");
+    check_transport_and_status_parity(&descriptor_wallet, &main_rs, &help, &rpc_methods).unwrap();
     for (from, to) in [
         ("Encrypted connections", "Plain connections"),
         ("inbound P2P connections", "outbound-only peers"),

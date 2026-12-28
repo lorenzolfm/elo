@@ -1,5 +1,4 @@
 mod parity;
-mod rpc_auth;
 
 use parity::*;
 
@@ -35,50 +34,6 @@ fn help_positionals(help: &str) -> &str {
         .unwrap_or_else(|| panic!("unexpected usage line in --help: {usage}"));
     assert!(!positionals.is_empty(), "no positionals in --help usage");
     positionals
-}
-
-fn extract_long_flags(text: &str) -> std::collections::BTreeSet<String> {
-    let mut flags = std::collections::BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index + 2 < bytes.len() {
-        if bytes[index] == b'-'
-            && bytes[index + 1] == b'-'
-            && bytes[index + 2].is_ascii_lowercase()
-            && (index == 0
-                || !matches!(
-                    bytes[index - 1],
-                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
-                ))
-        {
-            let start = index;
-            index += 2;
-            while index < bytes.len() && matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-') {
-                index += 1;
-            }
-            flags.insert(text[start..index].to_owned());
-        } else {
-            index += 1;
-        }
-    }
-    flags
-}
-
-fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
-    let options_start = help
-        .find("\nOptions:\n")
-        .expect("Options section in --help");
-    let options_end = help[options_start..]
-        .find("\n\n")
-        .map(|offset| options_start + offset)
-        .unwrap_or(help.len());
-    let mut flags = std::collections::BTreeSet::new();
-    for line in help[options_start..options_end].lines() {
-        if line.starts_with("  -") {
-            flags.extend(extract_long_flags(line));
-        }
-    }
-    flags
 }
 
 struct LiveMetrics {
@@ -299,32 +254,69 @@ fn extract_markdown_links(markdown: &str) -> Vec<String> {
     links
 }
 
-fn extract_readme_status_callout(readme: &str) -> Result<String, String> {
+struct ReadmeStatus {
+    built: String,
+    unbuilt: String,
+}
+
+fn is_unbuilt_status_sentence(sentence_lower: &str) -> bool {
+    sentence_lower.contains("not built")
+        || sentence_lower.contains("not yet")
+        || sentence_lower.contains("unbuilt")
+        || sentence_lower.contains("not implemented")
+        || sentence_lower.contains("not supported")
+        || sentence_lower.starts_with("no ")
+        || sentence_lower.contains(", no ")
+}
+
+fn extract_readme_status_callout(readme: &str) -> Result<ReadmeStatus, String> {
+    assert!(!readme.is_empty());
     let mut lines = Vec::new();
     let mut in_status = false;
+    let mut found_status = false;
     for line in readme.lines() {
         let trimmed = line.trim();
         if !in_status {
             if let Some(rest) = trimmed.strip_prefix("> **Status:**") {
+                if found_status {
+                    return Err("README.md has duplicate '> **Status:**' callouts".to_owned());
+                }
                 in_status = true;
-                lines.push(format!("**Status:**{rest}"));
+                found_status = true;
+                lines.push(rest.trim().to_owned());
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix('>') {
             lines.push(rest.trim().to_owned());
         } else {
-            break;
+            in_status = false;
         }
     }
-    if lines.is_empty() {
+    if !found_status {
         return Err("README.md has no '> **Status:**' callout".to_owned());
     }
     let joined = lines.join(" ");
-    Ok(joined
+    let callout = joined
         .split_ascii_whitespace()
         .collect::<Vec<_>>()
-        .join(" "))
+        .join(" ");
+    let mut built_sentences = Vec::new();
+    let mut unbuilt_sentences = Vec::new();
+    for sentence in callout.split(". ") {
+        let lower = sentence.to_ascii_lowercase();
+        if is_unbuilt_status_sentence(&lower) {
+            unbuilt_sentences.push(sentence);
+        } else {
+            built_sentences.push(sentence);
+        }
+    }
+    let built = built_sentences.join(". ");
+    if built.is_empty() {
+        return Err("README.md status callout has no shipped-feature description".to_owned());
+    }
+    let unbuilt = unbuilt_sentences.join(". ");
+    Ok(ReadmeStatus { built, unbuilt })
 }
 
 fn check_readme_status_parity(
@@ -333,81 +325,53 @@ fn check_readme_status_parity(
     help: &str,
     rpc_methods: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
-    let callout = extract_readme_status_callout(readme)?;
-    let mut built_sentences = Vec::new();
-    let mut unbuilt_sentences = Vec::new();
-    for sentence in callout.split(". ") {
-        let lower = sentence.to_ascii_lowercase();
-        if lower.contains("not built") || lower.contains("unbuilt") {
-            unbuilt_sentences.push(sentence);
-        } else {
-            built_sentences.push(sentence);
-        }
-    }
-    let built = built_sentences.join(". ");
-    let unbuilt_lower = unbuilt_sentences.join(". ").to_ascii_lowercase();
-    let flags = extract_main_parse_flags(main_rs);
-    for (feature, flag) in [
-        ("inbound P2P", "--listen"),
-        ("pruning", "--prune"),
-        ("Electrum 1.4", "--electrum"),
-        ("Electrum 1.4", "--electrumindex"),
-        ("ZMQ", "--zmqpubrawblock"),
-        ("JSON-RPC", "--rpc"),
-        ("Prometheus metrics", "--metrics"),
-    ] {
-        if !built.contains(feature) {
-            return Err(format!(
-                "README.md status callout does not list shipped feature '{feature}'"
-            ));
-        }
-        if !flags.contains(flag) || !help.contains(flag) {
-            return Err(format!(
-                "elo has no '{flag}', but README.md status callout lists '{feature}'"
-            ));
-        }
-        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
-            return Err(format!(
-                "README.md status callout marks shipped feature '{feature}' as not built"
-            ));
-        }
-    }
-    for (feature, rpc) in [
-        ("block templates", "getblocktemplate"),
-        ("AssumeUTXO", "loadtxoutset"),
-    ] {
-        if !built.contains(feature) {
-            return Err(format!(
-                "README.md status callout does not list shipped feature '{feature}'"
-            ));
-        }
-        if !rpc_methods.contains(rpc) {
-            return Err(format!(
-                "elo has no '{rpc}' RPC, but README.md status callout lists '{feature}'"
-            ));
-        }
-        if unbuilt_lower.contains(&feature.to_ascii_lowercase()) {
-            return Err(format!(
-                "README.md status callout marks shipped feature '{feature}' as not built"
-            ));
-        }
-    }
-    for wired in [
-        "inbound p2p",
-        "incoming peers",
-        "block templates",
-        "electrum",
-        "zmq",
-        "pruning",
-        "assumeutxo",
-    ] {
-        if unbuilt_lower.contains(wired) {
-            return Err(format!(
-                "README.md status callout marks shipped feature '{wired}' as not built"
-            ));
-        }
-    }
+    assert!(!readme.is_empty());
+    assert!(!main_rs.is_empty());
+    assert!(!help.is_empty());
+    assert!(!rpc_methods.is_empty());
 
+    let status = extract_readme_status_callout(readme)?;
+    let copy = StatusCopy {
+        source_name: "README.md status callout",
+        built: &status.built,
+        unbuilt: &status.unbuilt,
+    };
+    let status_sources = StatusSources {
+        main_rs,
+        help,
+        rpc_methods,
+    };
+    check_status_features(
+        &copy,
+        &status_sources,
+        &[
+            ("inbound P2P", FeatureBacking::CliFlag("--listen")),
+            ("pruning", FeatureBacking::CliFlag("--prune")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrum")),
+            ("Electrum 1.4", FeatureBacking::CliFlag("--electrumindex")),
+            ("ZMQ", FeatureBacking::CliFlag("--zmqpubrawblock")),
+            ("JSON-RPC", FeatureBacking::CliFlag("--rpc")),
+            ("Prometheus metrics", FeatureBacking::CliFlag("--metrics")),
+            (
+                "block templates",
+                FeatureBacking::RpcMethod("getblocktemplate"),
+            ),
+            ("AssumeUTXO", FeatureBacking::RpcMethod("loadtxoutset")),
+            ("AssumeUTXO", FeatureBacking::RpcMethod("dumptxoutset")),
+        ],
+        &[
+            "inbound p2p",
+            "incoming peers",
+            "block templates",
+            "electrum",
+            "zmq",
+            "pruning",
+            "assumeutxo",
+        ],
+    )?;
+
+    let flags = extract_main_parse_flags(main_rs);
+    let help_flags = extract_help_flags(help);
     let architecture = markdown_section(readme, "Architecture at a glance");
     for (doc_token, flag) in [
         ("`--listen`", "--listen"),
@@ -420,13 +384,17 @@ fn check_readme_status_parity(
         ("`--electrumindex`", "--electrumindex"),
         ("`--electrum`", "--electrum"),
         ("`--zmqpub*`", "--zmqpubrawblock"),
+        ("`--zmqpub*`", "--zmqpubhashblock"),
+        ("`--zmqpub*`", "--zmqpubrawtx"),
+        ("`--zmqpub*`", "--zmqpubhashtx"),
+        ("`--zmqpub*`", "--zmqpubsequence"),
     ] {
         if !architecture.contains(doc_token) {
             return Err(format!(
                 "README.md Architecture table is missing '{doc_token}'"
             ));
         }
-        if !flags.contains(flag) || !help.contains(flag) {
+        if !flags.contains(flag) || !help_flags.contains(flag) {
             return Err(format!(
                 "elo has no '{flag}', but README.md Architecture table lists '{doc_token}'"
             ));
@@ -1922,6 +1890,11 @@ fn drift_checks_detect_removed_interfaces() {
         ("Wallet support is", "ZMQ and wallet support are"),
         ("Wallet support is", "Pruning and wallet support are"),
         ("Wallet support is", "AssumeUTXO and wallet support are"),
+        (
+            "Wallet support is\n> not built yet.",
+            "Inbound P2P is\n> not yet built.",
+        ),
+        ("Wallet support is\n> not built yet.", "No inbound P2P yet."),
         ("`--listen`", "`--other`"),
         ("`--bind`", "`--other`"),
         ("`--port`", "`--other`"),
@@ -1940,18 +1913,25 @@ fn drift_checks_detect_removed_interfaces() {
         );
     }
 
+    let duplicate_status = format!("{readme}\n> **Status:** Duplicate status.\n");
+    assert!(check_readme_parity(&duplicate_status, &reference, &sources).is_err());
+
     for flag in [
         "--listen",
         "--bind",
         "--port",
         "--maxconnections",
         "--prune",
+        "--rpc",
         "--electrum",
         "--electrumindex",
         "--zmqpubrawblock",
+        "--zmqpubhashblock",
+        "--zmqpubrawtx",
+        "--zmqpubhashtx",
+        "--zmqpubsequence",
     ] {
-        let unlisted = help.replace(flag, "--other");
-        assert_ne!(unlisted, help);
+        let unlisted = replace_help_option_flag(&help, flag);
         let stale_sources = ReadmeSources {
             help: &unlisted,
             ..sources

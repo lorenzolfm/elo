@@ -1,3 +1,6 @@
+#[path = "../rpc_auth/mod.rs"]
+mod rpc_auth;
+
 fn path_from_environment(name: &str) -> std::path::PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("run this test with cargo or nextest, which set {name}"))
@@ -113,6 +116,179 @@ pub(super) fn extract_main_parse_flags(main_rs: &str) -> std::collections::BTree
         rest = &rest[quote + 1..];
     }
     flags
+}
+
+pub(super) fn extract_long_flags(text: &str) -> std::collections::BTreeSet<String> {
+    let mut flags = std::collections::BTreeSet::new();
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] == b'-'
+            && bytes[index + 1] == b'-'
+            && bytes[index + 2].is_ascii_lowercase()
+            && (index == 0
+                || !matches!(
+                    bytes[index - 1],
+                    b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_'
+                ))
+        {
+            let start = index;
+            index += 2;
+            while index < bytes.len() && matches!(bytes[index], b'a'..=b'z' | b'0'..=b'9' | b'-') {
+                index += 1;
+            }
+            flags.insert(text[start..index].to_owned());
+        } else {
+            index += 1;
+        }
+    }
+    flags
+}
+
+pub(super) fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
+    assert!(!help.is_empty());
+    let options_start = help
+        .find("\nOptions:\n")
+        .expect("Options section in --help");
+    let options_end = help[options_start..]
+        .find("\n\n")
+        .map(|offset| options_start + offset)
+        .unwrap_or(help.len());
+    let mut flags = std::collections::BTreeSet::new();
+    for line in help[options_start..options_end].lines() {
+        if line.starts_with("  -") {
+            flags.extend(extract_long_flags(line));
+        }
+    }
+    assert!(!flags.is_empty(), "no flags parsed from --help");
+    flags
+}
+
+pub(super) fn replace_help_option_flag(help: &str, flag: &str) -> String {
+    assert!(!help.is_empty());
+    assert!(flag.starts_with("--"));
+    let before = extract_help_flags(help);
+    assert!(before.contains(flag), "flag '{flag}' not present in --help");
+    let with_space = format!("\n  {flag} ");
+    let with_newline = format!("\n  {flag}\n");
+    let changed = if help.contains(&with_space) {
+        help.replacen(&with_space, "\n  --other ", 1)
+    } else if help.contains(&with_newline) {
+        help.replacen(&with_newline, "\n  --other\n", 1)
+    } else {
+        panic!("could not find option entry for '{flag}' in --help");
+    };
+    let after = extract_help_flags(&changed);
+    let removed: Vec<&String> = before.difference(&after).collect();
+    assert_eq!(removed, vec![flag], "expected to remove only '{flag}'");
+    changed
+}
+
+pub(super) fn contains_phrase_case_insensitive(text: &str, phrase: &str) -> bool {
+    assert!(!phrase.is_empty());
+    assert!(phrase.is_ascii());
+    let text_lower = text.to_ascii_lowercase();
+    let phrase_lower = phrase.to_ascii_lowercase();
+    let text_bytes = text_lower.as_bytes();
+    let mut search_start = 0usize;
+    while let Some(relative_offset) = text_lower[search_start..].find(&phrase_lower) {
+        let match_start = search_start + relative_offset;
+        let match_end = match_start + phrase_lower.len();
+        let boundary_before =
+            match_start == 0 || !text_bytes[match_start - 1].is_ascii_alphanumeric();
+        let boundary_after =
+            match_end == text_bytes.len() || !text_bytes[match_end].is_ascii_alphanumeric();
+        if boundary_before && boundary_after {
+            return true;
+        }
+        let step = text_lower[match_start..]
+            .chars()
+            .next()
+            .expect("matched phrase starts with a character")
+            .len_utf8();
+        search_start = match_start + step;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FeatureBacking {
+    CliFlag(&'static str),
+    RpcMethod(&'static str),
+}
+
+pub(super) struct StatusCopy<'a> {
+    pub(super) source_name: &'a str,
+    pub(super) built: &'a str,
+    pub(super) unbuilt: &'a str,
+}
+
+pub(super) struct StatusSources<'a> {
+    pub(super) main_rs: &'a str,
+    pub(super) help: &'a str,
+    pub(super) rpc_methods: &'a std::collections::BTreeSet<String>,
+}
+
+pub(super) fn check_status_features(
+    copy: &StatusCopy<'_>,
+    sources: &StatusSources<'_>,
+    features: &[(&str, FeatureBacking)],
+    wired_unbuilt_terms: &[&str],
+) -> Result<(), String> {
+    assert!(!copy.source_name.is_empty());
+    assert!(!sources.main_rs.is_empty());
+    assert!(!sources.help.is_empty());
+    assert!(!sources.rpc_methods.is_empty());
+    assert!(!features.is_empty());
+    assert!(!wired_unbuilt_terms.is_empty());
+
+    let parse_flags = extract_main_parse_flags(sources.main_rs);
+    let help_flags = extract_help_flags(sources.help);
+    for &(feature, backing) in features {
+        assert!(!feature.is_empty());
+        if !copy.built.contains(feature) {
+            return Err(format!(
+                "{} does not list shipped feature '{feature}'",
+                copy.source_name
+            ));
+        }
+        match backing {
+            FeatureBacking::CliFlag(flag) => {
+                assert!(flag.starts_with("--"));
+                if !parse_flags.contains(flag) || !help_flags.contains(flag) {
+                    return Err(format!(
+                        "elo has no '{flag}', but {} lists '{feature}'",
+                        copy.source_name
+                    ));
+                }
+            }
+            FeatureBacking::RpcMethod(rpc) => {
+                assert!(!rpc.is_empty());
+                if !sources.rpc_methods.contains(rpc) {
+                    return Err(format!(
+                        "elo has no '{rpc}' RPC, but {} lists '{feature}'",
+                        copy.source_name
+                    ));
+                }
+            }
+        }
+        if contains_phrase_case_insensitive(copy.unbuilt, feature) {
+            return Err(format!(
+                "{} marks shipped feature '{feature}' as not built",
+                copy.source_name
+            ));
+        }
+    }
+    for &wired in wired_unbuilt_terms {
+        assert!(!wired.is_empty());
+        if contains_phrase_case_insensitive(copy.unbuilt, wired) {
+            return Err(format!(
+                "{} marks shipped feature '{wired}' as not built",
+                copy.source_name
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run_help() -> String {
@@ -285,7 +461,13 @@ fn parse_json_result_string(payload: &str) -> String {
 pub(super) async fn rpc_help(bound: std::net::SocketAddr, auth: &str, params: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const RESPONSE_BYTES_MAX: u64 = 32 * 1024;
+    assert!(!auth.is_empty());
+    assert!(params.starts_with('['));
+    assert!(params.ends_with(']'));
+
+    const RESPONSE_BYTES_MAX: usize = 32 * 1024;
+    let response_limit =
+        u64::try_from(RESPONSE_BYTES_MAX + 1).expect("response byte limit fits in u64");
     let rpc_body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"help","params":{params}}}"#);
     let request = format!(
         "POST / HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rpc_body}",
@@ -300,11 +482,11 @@ pub(super) async fn rpc_help(bound: std::net::SocketAddr, auth: &str, params: &s
         .expect("write rpc request");
     let mut response = Vec::new();
     stream
-        .take(RESPONSE_BYTES_MAX + 1)
+        .take(response_limit)
         .read_to_end(&mut response)
         .await
         .expect("read rpc response");
-    assert!(response.len() as u64 <= RESPONSE_BYTES_MAX);
+    assert!(response.len() <= RESPONSE_BYTES_MAX);
     let body = String::from_utf8(response).expect("UTF-8 rpc response");
     let (head, payload) = body
         .split_once("\r\n\r\n")
@@ -316,12 +498,12 @@ pub(super) async fn rpc_help(bound: std::net::SocketAddr, auth: &str, params: &s
     parse_json_result_string(payload)
 }
 
-pub(super) fn with_live_rpc_server<T, F, Fut>(client_fn: F) -> T
+pub(super) fn with_live_rpc_server<T, F, Fut>(client: F) -> T
 where
     F: FnOnce(std::net::SocketAddr, String) -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    static COOKIE_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static COOKIE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()
@@ -350,12 +532,12 @@ where
         )
         .expect("start rpc server");
         let credentials = std::fs::read_to_string(&cookie_path).expect("read rpc cookie");
-        let auth = crate::rpc_auth::base64_encode(credentials.as_bytes());
+        let auth = rpc_auth::base64_encode(credentials.as_bytes());
         let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         let listener = elo::rpc::Server::listen(addr).expect("bind rpc listener");
         let bound = listener.local_addr().expect("local_addr");
 
-        let client = client_fn(bound, auth);
+        let client = client(bound, auth);
         let serve = server.serve(
             listener,
             |_| Ok::<(), std::convert::Infallible>(()),
@@ -398,7 +580,10 @@ pub(super) fn scrape_live_rpc_method_names() -> std::collections::BTreeSet<Strin
                 .next()
                 .expect("RPC method name in synopsis");
             assert!(name.bytes().all(|byte| byte.is_ascii_alphanumeric()));
-            names.insert(name.to_owned());
+            assert!(
+                names.insert(name.to_owned()),
+                "duplicate RPC method '{name}' in help"
+            );
         }
         assert!(!names.is_empty(), "scraped zero RPC methods");
         names
