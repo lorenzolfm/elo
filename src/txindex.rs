@@ -1960,6 +1960,7 @@ impl TxidLsm {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn find_candidates(
         &self,
         storage: &dyn crate::storage::Storage,
