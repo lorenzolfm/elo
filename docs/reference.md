@@ -1010,7 +1010,8 @@ must pass `{"rules": ["segwit"]}` when SegWit is active. On non-regtest networks
 `-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
 set to the value returned by a previous template, the request uses one of the 16 slots in the
 [wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
-timeout) until a new tip connects or the mempool changes. With `mode` set to `"proposal"` and `data`
+timeout) until a new tip connects or the mempool changes. A `getblocktemplate` template request
+with `longpollid` in a batch gets error `-32600`. With `mode` set to `"proposal"` and `data`
 set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
 work) without connecting it and returns `null` when valid or a reject reason string otherwise.
 

@@ -8,12 +8,18 @@ const NETWORK_HASH_PS_NBLOCKS_DEFAULT: std::num::NonZeroUsize =
 
 const TEMPLATE_RULES_MAX: usize = 64;
 const TEMPLATE_CAPABILITIES_MAX: usize = 64;
-const LONGPOLLID_LENGTH_MAX: usize = 64 + 20;
+const LONGPOLLID_HASH_HEX_BYTES: usize = 64;
+const LONGPOLLID_SEQUENCE_DIGITS_MAX: usize = 20;
+const LONGPOLLID_LENGTH_MIN: usize = LONGPOLLID_HASH_HEX_BYTES + 1;
+const LONGPOLLID_LENGTH_MAX: usize = LONGPOLLID_HASH_HEX_BYTES + LONGPOLLID_SEQUENCE_DIGITS_MAX;
 
 const TAPROOT_HEIGHT_MAINNET: usize = 709_632;
 
 const _: () = assert!(TEMPLATE_RULES_MAX >= 1);
 const _: () = assert!(TEMPLATE_CAPABILITIES_MAX >= 1);
+const _: () = assert!(LONGPOLLID_HASH_HEX_BYTES == 64);
+const _: () = assert!(LONGPOLLID_SEQUENCE_DIGITS_MAX == 20);
+const _: () = assert!(LONGPOLLID_LENGTH_MIN == 65);
 const _: () = assert!(LONGPOLLID_LENGTH_MAX == 84);
 const _: () =
     assert!(TAPROOT_HEIGHT_MAINNET > crate::chainparams::Network::Mainnet.segwit_height());
@@ -480,6 +486,8 @@ impl super::Server {
 
         let prev_hash_hex = crate::chain::hash_display(base.prev_hash).to_string();
         let longpollid = format!("{prev_hash_hex}{}", selection.updates);
+        assert!(longpollid.is_ascii());
+        assert!((LONGPOLLID_LENGTH_MIN..=LONGPOLLID_LENGTH_MAX).contains(&longpollid.len()));
 
         let mut fields = vec![
             (
@@ -911,48 +919,57 @@ fn parse_hash_rate_height(height: i32) -> crate::chain::HashRateHeight {
     }
 }
 
+fn internal_mining_error(prefix: &str, error: &dyn std::fmt::Display) -> super::RpcError {
+    assert!(!prefix.is_empty());
+    let message = format!("{prefix}: {error}");
+    assert!(message.len() > prefix.len() + 2);
+    super::RpcError::new(super::RPC_INTERNAL_ERROR, message)
+}
+
 fn proposal_storage_error(error: &crate::storage::StorageError) -> super::RpcError {
-    super::RpcError::new(
-        super::RPC_INTERNAL_ERROR,
-        format!("Block proposal check failed due to storage error: {error}"),
-    )
+    internal_mining_error("Block proposal check failed due to storage error", error)
 }
 
 fn template_assembly_error(error: &crate::mempool::Error) -> super::RpcError {
-    super::RpcError::new(
-        super::RPC_INTERNAL_ERROR,
-        format!("Failed to assemble block template: {error}"),
-    )
+    internal_mining_error("Failed to assemble block template", error)
 }
 
 fn prioritise_graph_error(error: &crate::txgraph::Error) -> super::RpcError {
-    super::RpcError::new(
-        super::RPC_INTERNAL_ERROR,
-        format!("Failed to update mempool fee delta: {error}"),
-    )
+    internal_mining_error("Failed to update mempool fee delta", error)
 }
 
 fn invalid_longpollid() -> super::RpcError {
     super::RpcError::new(
         super::RPC_INVALID_PARAMETER,
         format!(
-            "Invalid longpollid: expected 64 hex digits followed by an unsigned 64-bit decimal sequence number (at most {LONGPOLLID_LENGTH_MAX} ASCII bytes)"
+            "Invalid longpollid: expected {LONGPOLLID_HASH_HEX_BYTES} hex digits followed by an unsigned 64-bit decimal sequence number (at most {LONGPOLLID_LENGTH_MAX} ASCII bytes)"
         ),
     )
 }
 
 fn parse_longpollid(text: &str) -> Result<LongPollTarget, super::RpcError> {
-    if !text.is_ascii() || !(65..=LONGPOLLID_LENGTH_MAX).contains(&text.len()) {
+    if !text.is_ascii() {
         return Err(invalid_longpollid());
     }
-    let (hash_hex, seq_str) = text.split_at(64);
-    assert_eq!(hash_hex.len(), 64);
-    assert!(!seq_str.is_empty());
-    if !seq_str.bytes().all(|byte| byte.is_ascii_digit()) {
+    if !(LONGPOLLID_LENGTH_MIN..=LONGPOLLID_LENGTH_MAX).contains(&text.len()) {
         return Err(invalid_longpollid());
     }
-    let prev_hash = super::parse_hash_argument("longpollid", hash_hex)?;
-    let mempool_updates = seq_str.parse::<u64>().map_err(|_| invalid_longpollid())?;
+    let (hash_bytes, sequence_bytes) = text
+        .as_bytes()
+        .split_first_chunk::<LONGPOLLID_HASH_HEX_BYTES>()
+        .expect("longpollid is at least LONGPOLLID_LENGTH_MIN ASCII bytes");
+    assert!(!sequence_bytes.is_empty());
+    assert!(sequence_bytes.len() <= LONGPOLLID_SEQUENCE_DIGITS_MAX);
+    if !sequence_bytes.iter().all(u8::is_ascii_digit) {
+        return Err(invalid_longpollid());
+    }
+    let prev_bytes = super::hex_reversed_32(hash_bytes).ok_or_else(invalid_longpollid)?;
+    let prev_hash = bitcoin_hashes::sha256d::Hash::from_byte_array(prev_bytes);
+    let sequence_text =
+        std::str::from_utf8(sequence_bytes).expect("ASCII sequence digits are valid UTF-8");
+    let mempool_updates = sequence_text
+        .parse::<u64>()
+        .map_err(|_| invalid_longpollid())?;
     Ok(LongPollTarget {
         prev_hash,
         mempool_updates,
@@ -1526,13 +1543,13 @@ mod tests {
         let initial = rpc_result(&server, "getblocktemplate", r#"[{"rules":["segwit"]}]"#);
         let longpollid = field(&initial, "longpollid").as_str().unwrap();
         let batch_body = format!(
-            r#"[{{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{longpollid}"}}]}}]"#
+            r#"[{{"jsonrpc":"2.0","id":1,"method":"getblocktemplate","params":[{{"rules":["segwit"],"longpollid":"{longpollid}"}}]}},{{"jsonrpc":"2.0","id":2,"method":"getblocktemplate","params":[{{"rules":["segwit"]}}]}}]"#
         );
         let batch_reply = ok_json(post(&server, Some(&basic_auth(&server)), &batch_body));
         let crate::json::Value::Array(items) = &batch_reply else {
             panic!("expected batch array reply");
         };
-        assert_eq!(items.len(), 1);
+        assert_eq!(items.len(), 2);
         let error = field(&items[0], "error");
         assert_eq!(
             field(error, "code").as_i64(),
@@ -1541,6 +1558,11 @@ mod tests {
         assert_eq!(
             field(error, "message").as_str(),
             Some("getblocktemplate with longpollid is not available in a batch")
+        );
+        assert!(!has_field(&items[1], "error"), "{:?}", items[1]);
+        assert_eq!(
+            field(field(&items[1], "result"), "longpollid").as_str(),
+            Some(longpollid)
         );
     }
 
@@ -1617,36 +1639,65 @@ mod tests {
         let plus_seq = format!("{}+0", "0".repeat(64));
         let u64_overflow = format!("{}18446744073709551616", "0".repeat(64));
         assert_eq!(u64_overflow.len(), super::LONGPOLLID_LENGTH_MAX);
+        let non_hex_prefix = format!("{}0", "g".repeat(64));
+        let non_hex_tail = format!("{}z0", "0".repeat(63));
 
-        for invalid in [too_short, too_long, utf8_boundary, plus_seq, u64_overflow] {
+        for invalid in [
+            too_short,
+            too_long,
+            utf8_boundary,
+            plus_seq,
+            u64_overflow,
+            non_hex_prefix,
+            non_hex_tail,
+        ] {
             let error = super::parse_longpollid(&invalid).unwrap_err();
             assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
             assert_eq!(error.message, expected_longpoll);
         }
 
-        let max_u64 = format!("{}{}", "0".repeat(64), u64::MAX);
+        let max_u64 = format!("01{}{}", "00".repeat(31), u64::MAX);
         assert_eq!(max_u64.len(), super::LONGPOLLID_LENGTH_MAX);
         let parsed = super::parse_longpollid(&max_u64).unwrap();
+        let mut expected_prev = [0_u8; 32];
+        expected_prev[31] = 0x01;
+        assert_eq!(
+            parsed.prev_hash,
+            bitcoin_hashes::sha256d::Hash::from_byte_array(expected_prev)
+        );
         assert_eq!(parsed.mempool_updates, u64::MAX);
     }
 
     #[test]
     fn internal_mining_errors_preserve_underlying_display_causes() {
-        let storage_err = crate::storage::StorageError::needs_recovery();
-        let rpc_err = super::proposal_storage_error(&storage_err);
-        assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
-        assert_eq!(
-            rpc_err.message,
-            format!("Block proposal check failed due to storage error: {storage_err}")
-        );
+        let io_err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        for storage_err in [
+            crate::storage::StorageError::needs_recovery(),
+            crate::storage::StorageError::from_io(
+                crate::storage::FileId::BlockMeta,
+                crate::storage::Operation::Read,
+                &io_err,
+            ),
+        ] {
+            let rpc_err = super::proposal_storage_error(&storage_err);
+            assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
+            assert_eq!(
+                rpc_err.message,
+                format!("Block proposal check failed due to storage error: {storage_err}")
+            );
+        }
 
-        let mempool_err = crate::mempool::Error::Oversized;
-        let rpc_err = super::template_assembly_error(&mempool_err);
-        assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
-        assert_eq!(
-            rpc_err.message,
-            format!("Failed to assemble block template: {mempool_err}")
-        );
+        for mempool_err in [
+            crate::mempool::Error::Oversized,
+            crate::mempool::Error::Graph(crate::txgraph::Error::UnknownTransaction),
+        ] {
+            let rpc_err = super::template_assembly_error(&mempool_err);
+            assert_eq!(rpc_err.code, super::super::RPC_INTERNAL_ERROR);
+            assert_eq!(
+                rpc_err.message,
+                format!("Failed to assemble block template: {mempool_err}")
+            );
+        }
 
         let graph_err = crate::txgraph::Error::UnknownTransaction;
         let rpc_err = super::prioritise_graph_error(&graph_err);
