@@ -822,22 +822,36 @@ impl std::fmt::Display for NotFoundError {
 impl std::error::Error for NotFoundError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockInvKind {
+    Legacy,
+    Witness,
+    Compact,
+}
+
+impl BlockInvKind {
+    pub(crate) const fn inv_type(self) -> u32 {
+        match self {
+            Self::Legacy => INV_TYPE_BLOCK,
+            Self::Witness => INV_TYPE_WITNESS_BLOCK,
+            Self::Compact => INV_TYPE_CMPCT_BLOCK,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InvItem {
     pub(crate) inv_type: u32,
     pub(crate) hash: bitcoin_hashes::sha256d::Hash,
 }
 
 impl InvItem {
-    pub(crate) const fn is_legacy_block(self) -> bool {
-        self.inv_type == INV_TYPE_BLOCK
-    }
-
-    pub(crate) const fn is_witness_block(self) -> bool {
-        self.inv_type == INV_TYPE_WITNESS_BLOCK
-    }
-
-    pub(crate) const fn is_block(self) -> bool {
-        self.is_legacy_block() || self.is_witness_block()
+    pub(crate) const fn block_kind(self) -> Option<BlockInvKind> {
+        match self.inv_type {
+            INV_TYPE_BLOCK => Some(BlockInvKind::Legacy),
+            INV_TYPE_WITNESS_BLOCK => Some(BlockInvKind::Witness),
+            INV_TYPE_CMPCT_BLOCK => Some(BlockInvKind::Compact),
+            _ => None,
+        }
     }
 
     pub(crate) const fn is_tx(self) -> bool {
@@ -1042,7 +1056,6 @@ pub(crate) struct PrefilledTransaction {
 }
 
 impl PrefilledTransaction {
-    #[cfg(test)]
     pub(crate) fn new(index: usize, transaction: crate::transaction::Transaction) -> Self {
         assert!(index < crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
         Self { index, transaction }
@@ -1110,7 +1123,6 @@ pub(crate) struct CmpctBlock {
 }
 
 impl CmpctBlock {
-    #[cfg(test)]
     pub(crate) fn new(
         header: crate::block::BlockHeader,
         nonce: u64,
@@ -1240,7 +1252,6 @@ impl CmpctBlock {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl Encode for CmpctBlock {
     fn encode(&self, out: &mut Vec<u8>) {
         let total_txs = self.total_tx_count();
@@ -1270,7 +1281,6 @@ impl Encode for CmpctBlock {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GetBlockTxnError {
     Payload(crate::serialize::Error),
@@ -1280,7 +1290,6 @@ pub enum GetBlockTxnError {
     TrailingBytes(usize),
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::fmt::Display for GetBlockTxnError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1301,7 +1310,6 @@ impl std::fmt::Display for GetBlockTxnError {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl std::error::Error for GetBlockTxnError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1330,17 +1338,14 @@ impl GetBlockTxn {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
         self.block_hash
     }
 
-    #[cfg(test)]
     pub(crate) fn indexes(&self) -> &[usize] {
         &self.indexes
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, GetBlockTxnError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(GetBlockTxnError::Payload)?;
@@ -1373,7 +1378,6 @@ impl GetBlockTxn {
         })
     }
 
-    #[cfg(any(test, fuzzing))]
     pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, GetBlockTxnError> {
         let mut input = bytes;
         let request = Self::decode(&mut input)?;
@@ -1438,11 +1442,31 @@ impl std::error::Error for BlockTxnError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockTxn {
-    pub(crate) block_hash: bitcoin_hashes::sha256d::Hash,
-    pub(crate) transactions: Vec<crate::transaction::Transaction>,
+    block_hash: bitcoin_hashes::sha256d::Hash,
+    transactions: Vec<crate::transaction::Transaction>,
 }
 
 impl BlockTxn {
+    pub(crate) fn new(
+        block_hash: bitcoin_hashes::sha256d::Hash,
+        transactions: Vec<crate::transaction::Transaction>,
+    ) -> Self {
+        assert!(transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        Self {
+            block_hash,
+            transactions,
+        }
+    }
+
+    pub(crate) fn block_hash(&self) -> bitcoin_hashes::sha256d::Hash {
+        self.block_hash
+    }
+
+    pub(crate) fn transactions(&self) -> &[crate::transaction::Transaction] {
+        assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
+        &self.transactions
+    }
+
     pub(crate) fn decode(input: &mut &[u8]) -> Result<Self, BlockTxnError> {
         let block_hash =
             bitcoin_hashes::sha256d::Hash::decode(input).map_err(BlockTxnError::Payload)?;
@@ -1473,7 +1497,6 @@ impl BlockTxn {
     }
 }
 
-#[cfg(any(test, fuzzing))]
 impl Encode for BlockTxn {
     fn encode(&self, out: &mut Vec<u8>) {
         assert!(self.transactions.len() <= crate::p2p_bounds::COMPACT_BLOCK_TXN_MAX);
@@ -3192,5 +3215,36 @@ mod tests {
         assert!(super::ServiceFlags::UTREEXO_ARCHIVE.has(super::ServiceFlags::UTREEXO_ARCHIVE));
         assert_eq!(super::ServiceFlags::UTREEXO.bits(), 1 << 12);
         assert_eq!(super::ServiceFlags::UTREEXO_ARCHIVE.bits(), 1 << 13);
+    }
+
+    #[test]
+    fn inv_item_distinguishes_compact_block_from_full_blocks() {
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x33; 32]);
+        let legacy = super::InvItem {
+            inv_type: super::INV_TYPE_BLOCK,
+            hash,
+        };
+        let witness = super::InvItem {
+            inv_type: super::INV_TYPE_WITNESS_BLOCK,
+            hash,
+        };
+        let compact = super::InvItem {
+            inv_type: super::INV_TYPE_CMPCT_BLOCK,
+            hash,
+        };
+        let tx = super::InvItem {
+            inv_type: super::INV_TYPE_WTX,
+            hash,
+        };
+
+        assert_eq!(legacy.block_kind(), Some(super::BlockInvKind::Legacy));
+        assert_eq!(super::BlockInvKind::Legacy.inv_type(), legacy.inv_type);
+        assert_eq!(witness.block_kind(), Some(super::BlockInvKind::Witness));
+        assert_eq!(super::BlockInvKind::Witness.inv_type(), witness.inv_type);
+        assert_eq!(compact.block_kind(), Some(super::BlockInvKind::Compact));
+        assert_eq!(super::BlockInvKind::Compact.inv_type(), compact.inv_type);
+        assert!(!compact.is_tx());
+        assert_eq!(tx.block_kind(), None);
+        assert!(tx.is_tx());
     }
 }
