@@ -1866,6 +1866,7 @@ pub struct Server {
     last_template: std::sync::Mutex<Option<mining::LastTemplateStats>>,
     submitter: Option<crate::submission::BlockSubmitter>,
     peer_controller: Option<crate::peer_control::PeerController>,
+    snapshot_dir: Option<std::path::PathBuf>,
     standalone: bool,
     rest: bool,
 }
@@ -1935,6 +1936,7 @@ impl Server {
             last_template: std::sync::Mutex::new(None),
             submitter: None,
             peer_controller: None,
+            snapshot_dir: None,
             standalone: false,
             rest: false,
         })
@@ -1998,6 +2000,12 @@ impl Server {
     #[must_use]
     pub fn with_whitelist(mut self, whitelist: RpcWhitelist) -> Self {
         self.whitelist = whitelist;
+        self
+    }
+
+    #[must_use]
+    pub fn with_snapshot_dir(mut self, snapshot_dir: std::path::PathBuf) -> Self {
+        self.snapshot_dir = Some(snapshot_dir);
         self
     }
 
@@ -6243,6 +6251,7 @@ pub(crate) mod fuzz {
                 last_template: std::sync::Mutex::new(None),
                 submitter: None,
                 peer_controller: None,
+                snapshot_dir: None,
                 standalone: true,
                 rest: true,
                 allow_list: super::RpcAllowList::default(),

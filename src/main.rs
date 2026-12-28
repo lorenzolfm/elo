@@ -860,22 +860,21 @@ async fn run_opened(
                 .as_ref()
                 .map(elo::zmq::Publisher::notifications)
                 .unwrap_or_default();
-            Some((
-                server
-                    .with_indexes(index_config)
-                    .with_zmq_notifications(zmq_notifications)
-                    .with_submitter(submitter)
-                    .with_peer_controller(peer_controller)
-                    .with_allow_list(rpc_options.allow_list.clone())
-                    .with_whitelist(rpc_options.whitelist.clone())
-                    .with_rest(rpc_options.rest)
-                    .with_standalone(options.peers.is_standalone())
-                    .with_local_services(local_services)
-                    .with_local_addresses(local_addresses.clone()),
-                rpc_listener,
-                address,
-                rpc_options,
-            ))
+            let mut server = server
+                .with_indexes(index_config)
+                .with_zmq_notifications(zmq_notifications)
+                .with_submitter(submitter)
+                .with_peer_controller(peer_controller)
+                .with_allow_list(rpc_options.allow_list.clone())
+                .with_whitelist(rpc_options.whitelist.clone())
+                .with_rest(rpc_options.rest)
+                .with_standalone(options.peers.is_standalone())
+                .with_local_services(local_services)
+                .with_local_addresses(local_addresses.clone());
+            if let Some(storage) = &options.storage {
+                server = server.with_snapshot_dir(storage.datadir.clone());
+            }
+            Some((server, rpc_listener, address, rpc_options))
         }
     };
     let listener = match metrics_listener {

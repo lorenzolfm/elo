@@ -364,6 +364,8 @@ impl UtxoScan {
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<DumpTxOutSetInfo, DumpSnapshotError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
         if dest_path.exists() {
             return Err(DumpSnapshotError::FileExists);
         }
@@ -371,9 +373,12 @@ impl UtxoScan {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&tmp_path)
             .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let mut guard = TempSnapshotFile::new(tmp_path.clone());
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let header =
             crate::swiftsync::SnapshotHeader::new(network, self.best_block, self.coins_count)
                 .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;

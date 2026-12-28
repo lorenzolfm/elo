@@ -297,6 +297,7 @@ enum ChainCommand {
     },
     LoadTxOutSet {
         path: std::path::PathBuf,
+        file: std::fs::File,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::chain::LoadTxOutSetInfo, crate::chain::LoadSnapshotError>,
         >,
@@ -1294,7 +1295,20 @@ impl ChainHandle {
         ChainCallError,
     > {
         let _slot = std::sync::Arc::clone(&self.utxo_scans).lock_owned().await;
-        self.call(|reply| ChainCommand::LoadTxOutSet { path, reply })
+        let open_path = path.clone();
+        let file =
+            match tokio::task::spawn_blocking(move || crate::chain::open_snapshot_file(&open_path))
+                .await
+            {
+                Ok(Ok(file)) => file,
+                Ok(Err(error)) => return Ok(Err(crate::chain::LoadSnapshotError::Io(error))),
+                Err(_) => {
+                    return Ok(Err(crate::chain::LoadSnapshotError::Io(
+                        std::io::Error::other("snapshot open task failed"),
+                    )));
+                }
+            };
+        self.call(|reply| ChainCommand::LoadTxOutSet { path, file, reply })
             .await
     }
 
@@ -2876,8 +2890,8 @@ impl Owner {
             ChainCommand::ChainStates { clock, reply } => {
                 let _ = reply.send(inner.chain_states(clock));
             }
-            ChainCommand::LoadTxOutSet { path, reply } => {
-                let result = inner.load_utxo_snapshot(&path);
+            ChainCommand::LoadTxOutSet { path, file, reply } => {
+                let result = inner.load_utxo_snapshot_file(&path, file);
                 if result.is_ok()
                     && let Some(wipe) = self.desk.on_snapshot_loaded(inner, crate::net::clock())
                 {
