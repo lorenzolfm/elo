@@ -2602,16 +2602,6 @@ struct LiveCssBlock<'a> {
     depth: usize,
 }
 
-fn css_property_matches(name: &str, property: &str) -> bool {
-    assert!(!property.is_empty());
-    assert_eq!(property, property.trim());
-    if property.starts_with("--") {
-        name == property
-    } else {
-        name.eq_ignore_ascii_case(property)
-    }
-}
-
 fn css_selector_matches(selector_list: &str, selector: &str) -> bool {
     assert!(!selector.is_empty());
     assert_eq!(selector, selector.trim());
