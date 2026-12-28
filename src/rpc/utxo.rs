@@ -885,22 +885,49 @@ impl super::Server {
         }))
     }
 
-    async fn scan_utxo_set(
-        &self,
-        hash: crate::utxo::UtxoSetHash,
-    ) -> Result<crate::json::Value, super::RpcError> {
-        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
-        if self.is_stopping() {
-            return Err(shutting_down());
+    async fn answer_utxo_wait<'a, T, Output, Error, Operation, Run, Format, MapError>(
+        &'a self,
+        parsed: Result<T, super::RpcError>,
+        reply: super::ReplyMode,
+        run: Run,
+        format: Format,
+        map_error: MapError,
+    ) -> crate::http::Answer<'a>
+    where
+        T: 'a,
+        Output: 'a,
+        Error: 'a,
+        Operation:
+            Future<Output = Result<Result<Output, Error>, crate::chain_owner::ChainCallError>> + 'a,
+        Run: FnOnce(T) -> Operation + 'a,
+        Format: FnOnce(&Output) -> crate::json::Value + 'a,
+        MapError: FnOnce(Error) -> super::RpcError + 'a,
+    {
+        let started = parsed.and_then(|input| Ok((input, self.wait_permit()?)));
+        match started {
+            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
+                .await
+                .into(),
+            Ok((input, permit)) => crate::http::Answer::Wait(crate::http::Wait {
+                permit,
+                reply: Box::pin(super::reply_singleton(reply, async move |target| {
+                    let shutting_down =
+                        || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
+                    if self.is_stopping() {
+                        return Err(shutting_down().into());
+                    }
+                    let mut stop = self.stop.subscribe();
+                    let stopped = stop.wait_for(|stopping| *stopping);
+                    let value = crate::http::unless(run(input), stopped)
+                        .await
+                        .map_err(|_| shutting_down())?
+                        .map_err(super::chain_unavailable)?
+                        .map(|output| format(&output))
+                        .map_err(map_error)?;
+                    super::encode_reply(&value, target)
+                })),
+            }),
         }
-        let mut stop = self.stop.subscribe();
-        let stopped = stop.wait_for(|stopping| *stopping);
-        crate::http::unless(self.chain.utxo_stats(hash), stopped)
-            .await
-            .map_err(|_| shutting_down())?
-            .map_err(super::chain_unavailable)?
-            .map(|stats| stats_json(&stats))
-            .map_err(read_error)
     }
 
     pub(super) async fn answer_tx_out_set_info(
@@ -908,36 +935,14 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
-        let started = set_info_params(params).and_then(|hash| Ok((hash, self.wait_permit()?)));
-        match started {
-            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
-                .await
-                .into(),
-            Ok((hash, permit)) => crate::http::Answer::Wait(crate::http::Wait {
-                permit,
-                reply: Box::pin(super::reply_singleton(reply, async move |target| {
-                    super::encode_reply(&self.scan_utxo_set(hash).await?, target)
-                })),
-            }),
-        }
-    }
-
-    async fn dump_utxo_set(
-        &self,
-        path: std::path::PathBuf,
-    ) -> Result<crate::json::Value, super::RpcError> {
-        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
-        if self.is_stopping() {
-            return Err(shutting_down());
-        }
-        let mut stop = self.stop.subscribe();
-        let stopped = stop.wait_for(|stopping| *stopping);
-        crate::http::unless(self.chain.dump_tx_out_set(path), stopped)
-            .await
-            .map_err(|_| shutting_down())?
-            .map_err(super::chain_unavailable)?
-            .map(|info| dump_info_json(&info))
-            .map_err(dump_error)
+        self.answer_utxo_wait(
+            set_info_params(params),
+            reply,
+            |hash| self.chain.utxo_stats(hash),
+            stats_json,
+            read_error,
+        )
+        .await
     }
 
     pub(super) async fn answer_dump_tx_out_set(
@@ -945,37 +950,14 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
-        let started =
-            dump_tx_out_set_params(params).and_then(|path| Ok((path, self.wait_permit()?)));
-        match started {
-            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
-                .await
-                .into(),
-            Ok((path, permit)) => crate::http::Answer::Wait(crate::http::Wait {
-                permit,
-                reply: Box::pin(super::reply_singleton(reply, async move |target| {
-                    super::encode_reply(&self.dump_utxo_set(path).await?, target)
-                })),
-            }),
-        }
-    }
-
-    async fn load_utxo_set(
-        &self,
-        path: std::path::PathBuf,
-    ) -> Result<crate::json::Value, super::RpcError> {
-        let shutting_down = || super::RpcError::new(super::RPC_INTERNAL_ERROR, "Shutting down");
-        if self.is_stopping() {
-            return Err(shutting_down());
-        }
-        let mut stop = self.stop.subscribe();
-        let stopped = stop.wait_for(|stopping| *stopping);
-        crate::http::unless(self.chain.load_tx_out_set(path), stopped)
-            .await
-            .map_err(|_| shutting_down())?
-            .map_err(super::chain_unavailable)?
-            .map(|info| load_info_json(&info))
-            .map_err(load_error)
+        self.answer_utxo_wait(
+            dump_tx_out_set_params(params),
+            reply,
+            |path| self.chain.dump_tx_out_set(path),
+            dump_info_json,
+            dump_error,
+        )
+        .await
     }
 
     pub(super) async fn answer_load_tx_out_set(
@@ -983,19 +965,14 @@ impl super::Server {
         params: super::Params,
         reply: super::ReplyMode,
     ) -> crate::http::Answer<'_> {
-        let started =
-            load_tx_out_set_params(params).and_then(|path| Ok((path, self.wait_permit()?)));
-        match started {
-            Err(error) => super::reply_singleton(reply, async |_| Err(error.into()))
-                .await
-                .into(),
-            Ok((path, permit)) => crate::http::Answer::Wait(crate::http::Wait {
-                permit,
-                reply: Box::pin(super::reply_singleton(reply, async move |target| {
-                    super::encode_reply(&self.load_utxo_set(path).await?, target)
-                })),
-            }),
-        }
+        self.answer_utxo_wait(
+            load_tx_out_set_params(params),
+            reply,
+            |path| self.chain.load_tx_out_set(path),
+            load_info_json,
+            load_error,
+        )
+        .await
     }
 
     pub(super) async fn get_chain_states(&self) -> Result<crate::json::Value, super::RpcError> {
@@ -1737,6 +1714,25 @@ mod tests {
             assert_eq!(field(field(&missing_load, "error"), "code").as_i64(), Some(-1));
 
             server.stop();
+            let stopped_dump_path = dir.join("stopped-snapshot.dat");
+            let stopped_dump_str = stopped_dump_path.to_str().unwrap();
+            for (method, path) in [
+                ("dumptxoutset", stopped_dump_str),
+                ("loadtxoutset", snapshot_str),
+            ] {
+                let stopped_reply = ok_json(
+                    call(&format!(
+                        r#"{{"jsonrpc":"2.0","id":7,"method":"{method}","params":["{path}"]}}"#
+                    ))
+                    .await,
+                );
+                assert_eq!(
+                    field(&stopped_reply, "error").to_json(),
+                    r#"{"code":-32603,"message":"Shutting down"}"#,
+                    "{method}"
+                );
+            }
+            assert!(!stopped_dump_path.exists());
             server.finish_waits().await;
         });
         let _ = std::fs::remove_dir_all(&dir);
