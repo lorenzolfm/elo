@@ -128,10 +128,10 @@ the minimum work starts again from genesis.
 Inbound P2P connections are off by default unless `--listen` or `--bind` is set (and `--no-listen`
 is not set). When listening with available inbound slots within `--maxconnections` (default `135`),
 elo accepts incoming connections, rejects banned, discouraged, or duplicate addresses, and evicts
-an existing inbound peer when inbound slots are full. A listening node with unpruned persistent
-storage (`--datadir` without `--prune`) advertises `NODE_NETWORK` and `NODE_WITNESS`, and also
-advertises `NODE_P2P_V2` unless `--v1` is set. Inbound peers appear with `role="inbound"` in
-metrics and logs.
+an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
+unless `--v1` is set, and with unpruned persistent storage (`--datadir` without `--prune`) also
+advertises `NODE_NETWORK` and `NODE_WITNESS`. Inbound peers appear with `role="inbound"` in metrics
+and `role=inbound` in logs.
 
 ## CLI
 
