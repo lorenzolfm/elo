@@ -241,6 +241,7 @@ async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ElectrumSnapshotState {
+    txpos_height: Option<usize>,
     electrum_height: Option<usize>,
     best_block_hash: bitcoin_hashes::sha256d::Hash,
 }
@@ -248,6 +249,7 @@ struct ElectrumSnapshotState {
 impl ElectrumSnapshotState {
     fn from_snapshot(snapshot: crate::chain::ChainSnapshot) -> Self {
         Self {
+            txpos_height: snapshot.indexes.txpos,
             electrum_height: snapshot.indexes.electrum,
             best_block_hash: snapshot.best_block_hash(),
         }
@@ -582,7 +584,10 @@ async fn compute_script_hash_status_for_notify(
         .await
     {
         Ok(Ok(confirmed)) => confirmed,
-        Ok(Err(crate::chain::ReadIndexError::CommitInFlight)) => {
+        Ok(Err(
+            crate::chain::ReadIndexError::CommitInFlight
+            | crate::chain::ReadIndexError::ElectrumIndexSyncing,
+        )) => {
             return Err(StatusFailure::Transient);
         }
         Ok(Err(_)) => return Err(StatusFailure::Permanent),
@@ -1732,6 +1737,9 @@ fn map_index_error(error: crate::chain::ReadIndexError) -> RpcError {
         crate::chain::ReadIndexError::CommitInFlight => {
             RpcError::new(ERR_INTERNAL, "index busy during storage commit")
         }
+        crate::chain::ReadIndexError::ElectrumIndexSyncing => {
+            RpcError::new(ERR_INTERNAL, "electrum index is syncing")
+        }
         crate::chain::ReadIndexError::TransactionNotFound => {
             RpcError::new(ERR_ELECTRUM, "transaction not found")
         }
@@ -1981,6 +1989,7 @@ async fn handle_scripthash_subscribe(
     deltas_rx: &mut Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>>,
     script_hash: crate::mempool::ScriptHash,
 ) -> Result<Value, RpcError> {
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     if !state.script_subscriptions.contains_key(&script_hash)
         && state.script_subscriptions.len() >= server.subscriptions_max
     {
@@ -1989,11 +1998,21 @@ async fn handle_scripthash_subscribe(
             "subscription limit reached for connection",
         ));
     }
-    if deltas_rx.is_none() {
+    let installed_deltas = deltas_rx.is_none();
+    if installed_deltas {
         *deltas_rx = Some(server.chain.watch_mempool_deltas());
     }
     let snapshot_before = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
-    let combined = load_combined_script_hash(server, script_hash).await?;
+    let combined = match load_combined_script_hash(server, script_hash).await {
+        Ok(combined) => combined,
+        Err(error) => {
+            if installed_deltas {
+                *deltas_rx = None;
+            }
+            assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
+            return Err(error);
+        }
+    };
     let status = script_hash_status(&combined);
     state.script_subscriptions.insert(script_hash, status);
     state.dirty_scripts.remove(&script_hash);
@@ -2001,6 +2020,7 @@ async fn handle_scripthash_subscribe(
         state.last_electrum_state = Some(snapshot_before);
     }
     assert!(state.script_subscriptions.len() <= server.subscriptions_max);
+    assert_eq!(state.script_subscriptions.is_empty(), deltas_rx.is_none());
     Ok(status_to_json(status))
 }
 
@@ -3793,5 +3813,460 @@ mod tests {
             merkle_branch_json(&[expected]),
             Value::Array(vec![Value::String(formatted_lower)])
         );
+    }
+
+    #[test]
+    fn failed_scripthash_subscribe_while_syncing_does_not_leak_mempool_delta_receiver() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let script_a = vec![0x51, 0x01, 0xaa];
+            let sh_a_hash = crate::txindex::script_hash(&script_a);
+            let (_, raw1) = mine_regtest_coinbase_block(genesis, 1, script_a, 1);
+
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            handle
+                .submit_block(raw1, u64::from(genesis.time) + 600)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let server = Server::new(handle, test_clock);
+            let mut state = ConnectionState::default();
+            let mut deltas_rx = None;
+            let error = handle_scripthash_subscribe(&server, &mut state, &mut deltas_rx, sh_a_hash)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, ERR_INTERNAL);
+            assert_eq!(error.message, "electrum index is syncing");
+            assert!(state.script_subscriptions.is_empty());
+            assert!(deltas_rx.is_none());
+
+            owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn map_index_error_maps_electrum_index_syncing() {
+        let error = map_index_error(crate::chain::ReadIndexError::ElectrumIndexSyncing);
+        assert_eq!(error.code, ERR_INTERNAL);
+        assert_eq!(error.message, "electrum index is syncing");
+    }
+
+    fn mine_regtest_coinbase_block(
+        prev: crate::block::BlockHeader,
+        height: usize,
+        script_pubkey: Vec<u8>,
+        extra_nonce: u8,
+    ) -> (crate::block::Block, Vec<u8>) {
+        let mut script_sig =
+            crate::block::encode_bip34_height(std::num::NonZeroUsize::new(height).unwrap())
+                .as_slice()
+                .to_vec();
+        script_sig.extend_from_slice(&[0x42, extra_nonce]);
+        let coinbase = crate::transaction::Transaction::new(
+            1,
+            vec![crate::transaction::TxIn {
+                previous_output: crate::transaction::OutPoint {
+                    txid: bitcoin_hashes::sha256d::Hash::from_byte_array([0; 32]),
+                    vout: u32::MAX,
+                },
+                script_sig,
+                sequence: u32::MAX,
+                witness: crate::transaction::Witness::default(),
+            }],
+            vec![crate::transaction::TxOut {
+                value: 5_000_000_000,
+                script_pubkey,
+            }],
+            0,
+        )
+        .unwrap();
+        let merkle_root = *coinbase.txid().as_byte_array();
+        let header = crate::pow::mined_for_regtest(crate::block::BlockHeader {
+            version: crate::fixtures::HEADER_VERSION,
+            prev: prev.hash(),
+            merkle_root,
+            time: prev.time + 20,
+            ..prev
+        });
+        let block = crate::block::Block {
+            header,
+            transactions: Some(crate::block::Transactions {
+                first: coinbase,
+                rest: Vec::new(),
+            }),
+        };
+        let mut raw = Vec::new();
+        block.encode(&mut raw);
+        (block, raw)
+    }
+
+    #[test]
+    fn electrum_server_gates_scripthash_queries_while_electrumindex_syncs_and_recovers() {
+        use tokio::io::AsyncBufReadExt;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let network = crate::chainparams::Network::Regtest;
+            let genesis = network.genesis();
+            let script_a = vec![0x51, 0x01, 0xaa];
+            let script_b = vec![0x51, 0x01, 0xbb];
+            let sh_a_hash = crate::txindex::script_hash(&script_a);
+            let sh_b_hash = crate::txindex::script_hash(&script_b);
+            let sh_a = format_script_hash(sh_a_hash);
+            let sh_b = format_script_hash(sh_b_hash);
+
+            let (block1, raw1) = mine_regtest_coinbase_block(genesis, 1, script_a.clone(), 1);
+            let (block2, raw2) = mine_regtest_coinbase_block(block1.header, 2, script_b.clone(), 2);
+            let (_block3, raw3) = mine_regtest_coinbase_block(block2.header, 3, script_a.clone(), 3);
+            let (alt3, raw_alt3) =
+                mine_regtest_coinbase_block(block2.header, 3, script_b.clone(), 0x13);
+            let (_alt4, raw_alt4) =
+                mine_regtest_coinbase_block(alt3.header, 4, script_b.clone(), 0x14);
+
+            let shared = crate::storage::test_support::SharedSimStorage::new(
+                crate::storage::test_support::SimDisk::new(),
+            );
+            let chain = crate::chain::Chain::open_with_storage(
+                network,
+                Box::new(shared),
+                crate::fixtures::CLOCK,
+            )
+            .unwrap();
+            let (owner, handle) = crate::chain::ChainOwner::spawn_from_chain(chain);
+            let submit_clock = u64::from(genesis.time) + 600;
+            handle
+                .submit_block(raw1, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let indexes = crate::index::IndexConfig {
+                blockfilterindex: false,
+                txindex: true,
+                electrumindex: true,
+            };
+            let mut runner = crate::index::IndexRunner::open_handle(handle.clone(), indexes)
+                .await
+                .unwrap();
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+            let serve_task = tokio::spawn(server.serve(listener, shutdown_rx));
+
+            let stream = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let (read_half, mut writer) = stream.into_split();
+            let mut reader = tokio::io::BufReader::new(read_half);
+
+            let assert_syncing = |response: &Value| {
+                assert_eq!(
+                    field(field(response, "error"), "code").as_i64(),
+                    Some(ERR_INTERNAL)
+                );
+                assert_eq!(
+                    field(field(response, "error"), "message").as_str(),
+                    Some("electrum index is syncing")
+                );
+            };
+
+            for (id, method) in [
+                (1, "blockchain.scripthash.get_history"),
+                (2, "blockchain.scripthash.get_balance"),
+                (3, "blockchain.scripthash.listunspent"),
+                (4, "blockchain.scripthash.subscribe"),
+            ] {
+                let response = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":["{sh_a}"]}}"#
+                    ),
+                )
+                .await;
+                assert_syncing(&response);
+            }
+
+            let version = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":5,"method":"server.version","params":["wallet","1.4"]}"#,
+            )
+            .await;
+            assert!(matches!(field(&version, "result"), Value::Array(_)));
+
+            let ping = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":6,"method":"server.ping","params":[]}"#,
+            )
+            .await;
+            assert!(field(&ping, "result").is_null());
+
+            let headers_sub = send_rpc(
+                &mut reader,
+                &mut writer,
+                r#"{"jsonrpc":"2.0","id":7,"method":"blockchain.headers.subscribe","params":[]}"#,
+            )
+            .await;
+            assert_eq!(field(field(&headers_sub, "result"), "height").as_i64(), Some(1));
+
+            let mempool = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":8,"method":"blockchain.scripthash.get_mempool","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(field(&mempool, "result"), &Value::Array(Vec::new()));
+
+            runner.run_all_to_height(indexes, 1).await;
+            handle
+                .submit_block(raw2, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut header2_notif_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut header2_notif_line),
+            )
+            .await
+            .expect("header 2 notification timed out")
+            .unwrap();
+            let header2_notif = crate::json::parse(header2_notif_line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&header2_notif, "method").as_str(),
+                Some("blockchain.headers.subscribe")
+            );
+
+            for (id, method) in [
+                (9, "blockchain.scripthash.get_history"),
+                (10, "blockchain.scripthash.get_balance"),
+                (11, "blockchain.scripthash.listunspent"),
+                (12, "blockchain.scripthash.subscribe"),
+            ] {
+                let response = send_rpc(
+                    &mut reader,
+                    &mut writer,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":["{sh_a}"]}}"#
+                    ),
+                )
+                .await;
+                assert_syncing(&response);
+            }
+
+            runner.run_all_to_height(indexes, 2).await;
+
+            let bal_a = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":13,"method":"blockchain.scripthash.get_balance","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(
+                field(field(&bal_a, "result"), "confirmed").as_i64(),
+                Some(5_000_000_000)
+            );
+            assert_eq!(field(field(&bal_a, "result"), "unconfirmed").as_i64(), Some(0));
+
+            let hist_a = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":14,"method":"blockchain.scripthash.get_history","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(ref hist_items) = *field(&hist_a, "result") else {
+                panic!("expected history array");
+            };
+            assert_eq!(hist_items.len(), 1);
+            assert_eq!(field(&hist_items[0], "height").as_i64(), Some(1));
+
+            let utxos_a = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":15,"method":"blockchain.scripthash.listunspent","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            let Value::Array(ref utxo_items) = *field(&utxos_a, "result") else {
+                panic!("expected utxo array");
+            };
+            assert_eq!(utxo_items.len(), 1);
+            assert_eq!(field(&utxo_items[0], "value").as_i64(), Some(5_000_000_000));
+
+            let sub_a = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":16,"method":"blockchain.scripthash.subscribe","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            let initial_status = field(&sub_a, "result").as_str().unwrap().to_owned();
+
+            handle
+                .submit_block(raw3, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut header_notif_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut header_notif_line),
+            )
+            .await
+            .expect("header notification timed out")
+            .unwrap();
+            let header_notif = crate::json::parse(header_notif_line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&header_notif, "method").as_str(),
+                Some("blockchain.headers.subscribe")
+            );
+            let Value::Array(ref header_params) = *field(&header_notif, "params") else {
+                panic!("expected header notification params");
+            };
+            assert_eq!(field(&header_params[0], "height").as_i64(), Some(3));
+
+            let bal_during_gap = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":17,"method":"blockchain.scripthash.get_balance","params":["{sh_a}"]}}"#
+                ),
+            )
+            .await;
+            assert_syncing(&bal_during_gap);
+
+            runner.run_all_to_height(indexes, 3).await;
+
+            let mut script_notif_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut script_notif_line),
+            )
+            .await
+            .expect("scripthash notification after catch-up timed out")
+            .unwrap();
+            let script_notif = crate::json::parse(script_notif_line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&script_notif, "method").as_str(),
+                Some("blockchain.scripthash.subscribe")
+            );
+            let Value::Array(ref script_params) = *field(&script_notif, "params") else {
+                panic!("expected scripthash notification params");
+            };
+            assert_eq!(script_params[0].as_str(), Some(sh_a.as_str()));
+            let height3_status = script_params[1].as_str().unwrap().to_owned();
+            assert_ne!(height3_status, initial_status);
+
+            assert_eq!(
+                handle.submit_block(raw_alt3, submit_clock).await.unwrap(),
+                Err(crate::submission::SubmitError::Reject(
+                    crate::submission::Reject::Inconclusive
+                ))
+            );
+            handle
+                .submit_block(raw_alt4, submit_clock)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let mut reorg_header_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut reorg_header_line),
+            )
+            .await
+            .expect("reorg header notification timed out")
+            .unwrap();
+            let reorg_header = crate::json::parse(reorg_header_line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&reorg_header, "method").as_str(),
+                Some("blockchain.headers.subscribe")
+            );
+
+            let bal_during_reorg = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":18,"method":"blockchain.scripthash.get_balance","params":["{sh_b}"]}}"#
+                ),
+            )
+            .await;
+            assert_syncing(&bal_during_reorg);
+
+            runner.run_all_to_height(indexes, 4).await;
+
+            let mut reorg_script_line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                reader.read_line(&mut reorg_script_line),
+            )
+            .await
+            .expect("scripthash notification after reorg catch-up timed out")
+            .unwrap();
+            let reorg_script = crate::json::parse(reorg_script_line.trim_end().as_bytes()).unwrap();
+            assert_eq!(
+                field(&reorg_script, "method").as_str(),
+                Some("blockchain.scripthash.subscribe")
+            );
+            let Value::Array(ref reorg_params) = *field(&reorg_script, "params") else {
+                panic!("expected reorg scripthash notification params");
+            };
+            assert_eq!(reorg_params[0].as_str(), Some(sh_a.as_str()));
+            assert_eq!(reorg_params[1].as_str(), Some(initial_status.as_str()));
+
+            let bal_b_after_reorg = send_rpc(
+                &mut reader,
+                &mut writer,
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":19,"method":"blockchain.scripthash.get_balance","params":["{sh_b}"]}}"#
+                ),
+            )
+            .await;
+            assert_eq!(
+                field(field(&bal_b_after_reorg, "result"), "confirmed").as_i64(),
+                Some(15_000_000_000)
+            );
+
+            let _ = shutdown_tx.send(true);
+            tokio::time::timeout(std::time::Duration::from_secs(2), serve_task)
+                .await
+                .expect("server shutdown timed out")
+                .unwrap();
+            drop(reader);
+            drop(writer);
+            owner.shutdown_without_flush().await.unwrap();
+        });
     }
 }
