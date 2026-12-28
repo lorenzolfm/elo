@@ -18,6 +18,46 @@ const UTXO_GRID_BLOCKS_MAX: u64 = 2 * crate::grid::FREE_SET_CHUNK_BITS_MAX;
 
 const COMPACTION_STEPS_PER_CHECKPOINT_MAX: usize = 16;
 
+const O_NONBLOCK: i32 = 0o4000;
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+const O_NOFOLLOW: i32 = 0o400000;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const O_NOFOLLOW: i32 = 0o100000;
+
+const _: () = assert!(O_NONBLOCK != 0);
+const _: () = assert!(O_NOFOLLOW != 0);
+const _: () = assert!((O_NONBLOCK & O_NOFOLLOW) == 0);
+
+#[derive(Debug)]
+pub(crate) struct SnapshotFile(std::fs::File);
+
+impl SnapshotFile {
+    pub(crate) fn open(path: &std::path::Path) -> std::io::Result<SnapshotFile> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        assert!(!path.as_os_str().is_empty());
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK | O_NOFOLLOW)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_type().is_file() {
+            Ok(SnapshotFile(file))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "UTXO snapshot path must be a regular file",
+            ))
+        }
+    }
+
+    fn into_file(self) -> std::fs::File {
+        self.0
+    }
+}
+
 const _: () = assert!(UTXO_GRID_BLOCKS_MAX >= crate::grid::GRID_BLOCKS_MIN);
 const _: () = assert!(UTXO_GRID_BLOCKS_MAX <= crate::grid::GRID_BLOCKS_MAX);
 const _: () = assert!(COMPACTION_STEPS_PER_CHECKPOINT_MAX >= 1);
@@ -5314,6 +5354,7 @@ impl ChainInner {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn load_utxo_snapshot(
         &mut self,
         path: &std::path::Path,
@@ -5324,8 +5365,22 @@ impl ChainInner {
         if self.mode.is_snapshot_backed() {
             return Err(LoadSnapshotError::SnapshotAlreadyActive);
         }
-        let file = std::fs::File::open(path).map_err(LoadSnapshotError::Io)?;
-        let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+        let file = SnapshotFile::open(path).map_err(LoadSnapshotError::Io)?;
+        self.load_utxo_snapshot_file(path, file)
+    }
+
+    pub(crate) fn load_utxo_snapshot_file(
+        &mut self,
+        path: &std::path::Path,
+        file: SnapshotFile,
+    ) -> Result<LoadTxOutSetInfo, LoadSnapshotError> {
+        if self.is_commit_in_flight() {
+            return Err(LoadSnapshotError::CommitInFlight);
+        }
+        if self.mode.is_snapshot_backed() {
+            return Err(LoadSnapshotError::SnapshotAlreadyActive);
+        }
+        let reader = std::io::BufReader::with_capacity(64 * 1024, file.into_file());
         let mut snapshot_reader = crate::swiftsync::SnapshotFileReader::open(reader)
             .map_err(LoadSnapshotError::Snapshot)?;
         let header = snapshot_reader.header();
@@ -20755,5 +20810,58 @@ mod tests {
             inner.headers_for_locator(&[headers[0].hash()], headers[1].hash(), 2000),
             vec![headers[1]]
         );
+    }
+
+    #[test]
+    fn open_snapshot_file_rejects_fifo_symlink_and_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "elo-open-snapshot-file-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("regular.dat");
+        std::fs::write(&regular, b"snapshot").unwrap();
+        assert!(super::SnapshotFile::open(&regular).is_ok());
+
+        let symlink = dir.join("link.dat");
+        std::os::unix::fs::symlink(&regular, &symlink).unwrap();
+        assert!(super::SnapshotFile::open(&symlink).is_err());
+
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let dir_err = super::SnapshotFile::open(&subdir).unwrap_err();
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let fifo = dir.join("test.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let fifo_err = super::SnapshotFile::open(&fifo).unwrap_err();
+        assert_eq!(fifo_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let chain = super::Chain::new(crate::chainparams::Network::Regtest);
+        assert!(matches!(
+            chain.inner.borrow_mut().load_utxo_snapshot(&fifo),
+            Err(super::LoadSnapshotError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+
+        let dangling = dir.join("dangling.dat");
+        std::os::unix::fs::symlink(dir.join("missing.dat"), &dangling).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let scan = chain.inner.borrow().utxo_scan(&stop).unwrap();
+        assert!(matches!(
+            scan.dump_snapshot(crate::chainparams::Network::Regtest, 1, &dangling, &stop),
+            Err(crate::utxo::DumpSnapshotError::FileExists)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

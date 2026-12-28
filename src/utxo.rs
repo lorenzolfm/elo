@@ -320,6 +320,9 @@ impl Drop for TempSnapshotFile {
     }
 }
 
+const SNAPSHOT_FILE_MODE: u32 = 0o600;
+const _: () = assert!(SNAPSHOT_FILE_MODE == 0o600);
+
 static DUMP_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn temp_snapshot_path(dest: &std::path::Path) -> std::path::PathBuf {
@@ -364,16 +367,25 @@ impl UtxoScan {
         dest_path: &std::path::Path,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<DumpTxOutSetInfo, DumpSnapshotError> {
-        if dest_path.exists() {
-            return Err(DumpSnapshotError::FileExists);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        assert!(!dest_path.as_os_str().is_empty());
+        match std::fs::symlink_metadata(dest_path) {
+            Ok(_) => return Err(DumpSnapshotError::FileExists),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(DumpSnapshotError::Snapshot(error.into())),
         }
         let tmp_path = temp_snapshot_path(dest_path);
+        assert_ne!(tmp_path, dest_path);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(SNAPSHOT_FILE_MODE)
             .open(&tmp_path)
             .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let mut guard = TempSnapshotFile::new(tmp_path.clone());
+        file.set_permissions(std::fs::Permissions::from_mode(SNAPSHOT_FILE_MODE))
+            .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
         let header =
             crate::swiftsync::SnapshotHeader::new(network, self.best_block, self.coins_count)
                 .map_err(|error| DumpSnapshotError::Snapshot(error.into()))?;
