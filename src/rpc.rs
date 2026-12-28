@@ -2952,6 +2952,29 @@ impl Server {
         self.with_block_in_slot(hash, read_slot, execute).await
     }
 
+    async fn with_block_by_height(
+        &self,
+        height: usize,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
+        let read_slot = self.block_read_slot().await;
+        let plan = self
+            .chain
+            .block_read_plan_by_height(height)
+            .await
+            .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
+            .map_err(|error| match error {
+                crate::chain::ReadStoredBlockError::NotFound => {
+                    RpcError::new(RPC_INVALID_PARAMETER, "Block height out of range")
+                }
+                other => read_stored_block_error(other),
+            })?;
+        assert_eq!(plan.info().height, height);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
     async fn with_block_in_slot(
         &self,
         hash: bitcoin_hashes::sha256d::Hash,
@@ -2966,6 +2989,17 @@ impl Server {
             .await
             .map_err(|_| RpcError::new(RPC_INTERNAL_ERROR, "Chain service unavailable"))?
             .map_err(read_stored_block_error)?;
+        assert_eq!(plan.info().hash, hash);
+        Self::run_block_plan(plan, read_slot, execute).await
+    }
+
+    async fn run_block_plan(
+        plan: crate::chain::BlockReadPlan,
+        read_slot: std::sync::Arc<tokio::sync::OwnedSemaphorePermit>,
+        execute: impl FnOnce(crate::chain::BlockReadPlan) -> Result<DispatchReply, DispatchError>
+        + Send
+        + 'static,
+    ) -> Result<DispatchReply, DispatchError> {
         tokio::task::spawn_blocking(move || {
             let _read_slot = read_slot;
             execute(plan)

@@ -1,15 +1,19 @@
-const UNDO_LENGTH_MAX: u32 = 4 * 1024 * 1024;
-
-const GENESIS_SUBSIDY: i64 = 50 * crate::transaction::COIN;
-
 const PER_UTXO_OVERHEAD: usize = 41;
 
-const TXOUT_VALUE_BYTES: usize = 8;
+const TXOUT_VALUE_BYTES: usize = size_of::<i64>();
 
-const PERCENTILE_FRACTIONS: [(u128, u128); 5] = [(1, 10), (1, 4), (1, 2), (3, 4), (9, 10)];
+const UTXO_SIZE_BYTES_MIN: i64 = (TXOUT_VALUE_BYTES + 1 + PER_UTXO_OVERHEAD) as i64;
 
-const _: () = assert!(GENESIS_SUBSIDY == 5_000_000_000);
-const _: () = assert!(GENESIS_SUBSIDY <= crate::transaction::MONEY_MAX);
+const PERCENTILE_COUNT: usize = 5;
+
+const PERCENTILE_FRACTIONS: [(u128, u128); PERCENTILE_COUNT] =
+    [(1, 10), (1, 4), (1, 2), (3, 4), (9, 10)];
+
+const _: () = assert!(PER_UTXO_OVERHEAD == 41);
+const _: () = assert!(TXOUT_VALUE_BYTES == 8);
+const _: () = assert!(UTXO_SIZE_BYTES_MIN == 50);
+const _: () = assert!(crate::utxo::BLOCK_SUBSIDY_INITIAL == 5_000_000_000);
+const _: () = assert!(crate::utxo::BLOCK_SUBSIDY_INITIAL <= crate::transaction::MONEY_MAX);
 
 const GET_BLOCK_STATS_ARGS: [super::HelpArg; 2] = [
     super::HelpArg {
@@ -79,7 +83,7 @@ pub(super) const GET_BLOCK_STATS_HELP: super::HelpEntry = super::HelpEntry {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
+#[repr(u8)]
 enum StatKey {
     AvgFee = 0,
     AvgFeeRate = 1,
@@ -116,6 +120,20 @@ enum StatKey {
 
 const STAT_KEY_COUNT: usize = 31;
 
+const STAT_SELECTION_ALL_BITS: u32 = (1_u32 << STAT_KEY_COUNT) - 1;
+
+const _: () = assert!(STAT_KEY_COUNT < u32::BITS as usize);
+const _: () = assert!(STAT_KEY_COUNT == StatKey::ALL.len());
+const _: () = assert!(STAT_SELECTION_ALL_BITS != 0);
+const _: () = assert!(STAT_SELECTION_ALL_BITS.count_ones() as usize == STAT_KEY_COUNT);
+const _: () = {
+    let mut index = 0;
+    while index < STAT_KEY_COUNT {
+        assert!(StatKey::ALL[index].bit_index() == index as u32);
+        index += 1;
+    }
+};
+
 impl StatKey {
     const ALL: [StatKey; STAT_KEY_COUNT] = [
         StatKey::AvgFee,
@@ -151,8 +169,18 @@ impl StatKey {
         StatKey::UtxoSizeIncActual,
     ];
 
+    const fn bit_index(self) -> u32 {
+        self as u8 as u32
+    }
+
+    const fn mask(self) -> u32 {
+        let index = self.bit_index();
+        assert!((index as usize) < STAT_KEY_COUNT);
+        1_u32 << index
+    }
+
     fn parse(name: &str) -> Option<StatKey> {
-        match name {
+        let parsed = match name {
             "avgfee" => Some(StatKey::AvgFee),
             "avgfeerate" => Some(StatKey::AvgFeeRate),
             "avgtxsize" => Some(StatKey::AvgTxSize),
@@ -185,7 +213,11 @@ impl StatKey {
             "utxo_increase_actual" => Some(StatKey::UtxoIncreaseActual),
             "utxo_size_inc_actual" => Some(StatKey::UtxoSizeIncActual),
             _ => None,
+        };
+        if let Some(key) = parsed {
+            assert_eq!(key.as_str(), name);
         }
+        parsed
     }
 
     const fn as_str(self) -> &'static str {
@@ -226,10 +258,12 @@ impl StatKey {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StatSelection([bool; STAT_KEY_COUNT]);
+struct StatSelection(std::num::NonZeroU32);
 
 impl StatSelection {
-    const ALL: StatSelection = StatSelection([true; STAT_KEY_COUNT]);
+    const ALL: StatSelection = StatSelection(
+        std::num::NonZeroU32::new(STAT_SELECTION_ALL_BITS).expect("all-stats mask is non-zero"),
+    );
 
     fn parse(value: Option<&crate::json::Value>) -> Result<StatSelection, super::RpcError> {
         let Some(value) = value.filter(|value| !value.is_null()) else {
@@ -244,7 +278,8 @@ impl StatSelection {
         if items.is_empty() {
             return Ok(StatSelection::ALL);
         }
-        let mut mask = [false; STAT_KEY_COUNT];
+        assert!(items.len() <= super::BODY_LENGTH_MAX);
+        let mut bits = 0_u32;
         for item in items {
             let Some(name) = item.as_str() else {
                 return Err(super::RpcError::new(
@@ -258,13 +293,28 @@ impl StatSelection {
                     format!("Invalid selected statistic {name}"),
                 ));
             };
-            mask[key as usize] = true;
+            bits |= key.mask();
         }
-        Ok(StatSelection(mask))
+        assert_eq!(bits & !STAT_SELECTION_ALL_BITS, 0);
+        let selection = StatSelection(
+            std::num::NonZeroU32::new(bits)
+                .expect("non-empty stats array selects at least one key"),
+        );
+        assert!(selection.count() <= items.len());
+        Ok(selection)
     }
 
     fn contains(self, key: StatKey) -> bool {
-        self.0[key as usize]
+        assert_eq!(self.0.get() & !STAT_SELECTION_ALL_BITS, 0);
+        (self.0.get() & key.mask()) != 0
+    }
+
+    fn count(self) -> usize {
+        assert_eq!(self.0.get() & !STAT_SELECTION_ALL_BITS, 0);
+        let count = usize::try_from(self.0.count_ones().get()).expect("stat count fits in usize");
+        assert!(count >= 1);
+        assert!(count <= STAT_KEY_COUNT);
+        count
     }
 }
 
@@ -299,82 +349,202 @@ fn parse_hash_or_height(
     ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct BlockStats {
-    avgfee: i64,
-    avgfeerate: i64,
-    avgtxsize: i64,
-    blockhash: String,
-    feerate_percentiles: [i64; 5],
-    height: u64,
-    ins: i64,
-    maxfee: i64,
-    maxfeerate: i64,
-    maxtxsize: i64,
-    medianfee: i64,
-    mediantime: u64,
-    mediantxsize: i64,
-    minfee: i64,
-    minfeerate: i64,
-    mintxsize: i64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MinMax {
+    min: i64,
+    max: i64,
+}
+
+impl MinMax {
+    fn single(value: i64) -> MinMax {
+        MinMax {
+            min: value,
+            max: value,
+        }
+    }
+
+    fn observe(&mut self, value: i64) {
+        assert!(self.min <= self.max);
+        self.min = self.min.min(value);
+        self.max = self.max.max(value);
+        assert!(self.min <= self.max);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct UtxoDeltas {
     outs: i64,
-    subsidy: i64,
-    swtotal_size: i64,
-    swtotal_weight: i64,
-    swtxs: i64,
-    time: u64,
-    total_out: i64,
-    total_size: i64,
-    total_weight: i64,
-    totalfee: i64,
-    txs: i64,
     utxo_increase: i64,
     utxo_size_inc: i64,
     utxo_increase_actual: i64,
     utxo_size_inc_actual: i64,
 }
 
+impl UtxoDeltas {
+    fn add_output(&mut self, utxo_size: i64, is_spendable: bool) -> Result<(), &'static str> {
+        assert!(utxo_size >= UTXO_SIZE_BYTES_MIN);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
+        self.outs = self.outs.checked_add(1).ok_or("Output count overflow")?;
+        self.utxo_increase = self
+            .utxo_increase
+            .checked_add(1)
+            .ok_or("UTXO increase overflow")?;
+        self.utxo_size_inc = self
+            .utxo_size_inc
+            .checked_add(utxo_size)
+            .ok_or("UTXO size delta overflow")?;
+        if is_spendable {
+            self.utxo_increase_actual = self
+                .utxo_increase_actual
+                .checked_add(1)
+                .ok_or("UTXO actual increase overflow")?;
+            self.utxo_size_inc_actual = self
+                .utxo_size_inc_actual
+                .checked_add(utxo_size)
+                .ok_or("UTXO actual size delta overflow")?;
+        }
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
+        Ok(())
+    }
+
+    fn spend_output(&mut self, utxo_size: i64) -> Result<(), &'static str> {
+        assert!(utxo_size >= UTXO_SIZE_BYTES_MIN);
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
+        self.utxo_increase = self
+            .utxo_increase
+            .checked_sub(1)
+            .ok_or("UTXO increase underflow")?;
+        self.utxo_size_inc = self
+            .utxo_size_inc
+            .checked_sub(utxo_size)
+            .ok_or("UTXO size delta underflow")?;
+        self.utxo_increase_actual = self
+            .utxo_increase_actual
+            .checked_sub(1)
+            .ok_or("UTXO actual increase underflow")?;
+        self.utxo_size_inc_actual = self
+            .utxo_size_inc_actual
+            .checked_sub(utxo_size)
+            .ok_or("UTXO actual size delta underflow")?;
+        assert!(self.utxo_increase_actual <= self.utxo_increase);
+        assert!(self.utxo_size_inc_actual <= self.utxo_size_inc);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NonCoinbaseStats {
+    avgfee: i64,
+    avgfeerate: i64,
+    avgtxsize: i64,
+    feerate_percentiles: [i64; PERCENTILE_COUNT],
+    ins: i64,
+    maxfee: i64,
+    maxfeerate: i64,
+    maxtxsize: i64,
+    medianfee: i64,
+    mediantxsize: i64,
+    minfee: i64,
+    minfeerate: i64,
+    mintxsize: i64,
+    swtotal_size: i64,
+    swtotal_weight: i64,
+    swtxs: i64,
+    total_out: i64,
+    total_size: i64,
+    total_weight: i64,
+    totalfee: i64,
+}
+
+impl NonCoinbaseStats {
+    const ZERO: NonCoinbaseStats = NonCoinbaseStats {
+        avgfee: 0,
+        avgfeerate: 0,
+        avgtxsize: 0,
+        feerate_percentiles: [0; PERCENTILE_COUNT],
+        ins: 0,
+        maxfee: 0,
+        maxfeerate: 0,
+        maxtxsize: 0,
+        medianfee: 0,
+        mediantxsize: 0,
+        minfee: 0,
+        minfeerate: 0,
+        mintxsize: 0,
+        swtotal_size: 0,
+        swtotal_weight: 0,
+        swtxs: 0,
+        total_out: 0,
+        total_size: 0,
+        total_weight: 0,
+        totalfee: 0,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BlockStats {
+    blockhash: bitcoin_hashes::sha256d::Hash,
+    height: u64,
+    mediantime: u64,
+    outs: i64,
+    subsidy: i64,
+    time: u64,
+    txs: i64,
+    utxo_increase: i64,
+    utxo_size_inc: i64,
+    utxo_increase_actual: i64,
+    utxo_size_inc_actual: i64,
+    non_coinbase: NonCoinbaseStats,
+}
+
 impl BlockStats {
     fn to_json_value(&self, selection: StatSelection) -> crate::json::Value {
         use crate::json::Value;
 
-        let mut fields = Vec::with_capacity(STAT_KEY_COUNT);
+        let expected_fields = selection.count();
+        let mut fields = Vec::with_capacity(expected_fields);
         for key in StatKey::ALL {
             if !selection.contains(key) {
                 continue;
             }
             let value = match key {
-                StatKey::AvgFee => Value::integer(self.avgfee),
-                StatKey::AvgFeeRate => Value::integer(self.avgfeerate),
-                StatKey::AvgTxSize => Value::integer(self.avgtxsize),
-                StatKey::BlockHash => Value::String(self.blockhash.clone()),
+                StatKey::AvgFee => Value::integer(self.non_coinbase.avgfee),
+                StatKey::AvgFeeRate => Value::integer(self.non_coinbase.avgfeerate),
+                StatKey::AvgTxSize => Value::integer(self.non_coinbase.avgtxsize),
+                StatKey::BlockHash => {
+                    Value::String(crate::chain::hash_display(self.blockhash).to_string())
+                }
                 StatKey::FeeRatePercentiles => Value::Array(
-                    self.feerate_percentiles
+                    self.non_coinbase
+                        .feerate_percentiles
                         .into_iter()
                         .map(Value::integer)
                         .collect(),
                 ),
                 StatKey::Height => Value::unsigned(self.height),
-                StatKey::Ins => Value::integer(self.ins),
-                StatKey::MaxFee => Value::integer(self.maxfee),
-                StatKey::MaxFeeRate => Value::integer(self.maxfeerate),
-                StatKey::MaxTxSize => Value::integer(self.maxtxsize),
-                StatKey::MedianFee => Value::integer(self.medianfee),
+                StatKey::Ins => Value::integer(self.non_coinbase.ins),
+                StatKey::MaxFee => Value::integer(self.non_coinbase.maxfee),
+                StatKey::MaxFeeRate => Value::integer(self.non_coinbase.maxfeerate),
+                StatKey::MaxTxSize => Value::integer(self.non_coinbase.maxtxsize),
+                StatKey::MedianFee => Value::integer(self.non_coinbase.medianfee),
                 StatKey::MedianTime => Value::unsigned(self.mediantime),
-                StatKey::MedianTxSize => Value::integer(self.mediantxsize),
-                StatKey::MinFee => Value::integer(self.minfee),
-                StatKey::MinFeeRate => Value::integer(self.minfeerate),
-                StatKey::MinTxSize => Value::integer(self.mintxsize),
+                StatKey::MedianTxSize => Value::integer(self.non_coinbase.mediantxsize),
+                StatKey::MinFee => Value::integer(self.non_coinbase.minfee),
+                StatKey::MinFeeRate => Value::integer(self.non_coinbase.minfeerate),
+                StatKey::MinTxSize => Value::integer(self.non_coinbase.mintxsize),
                 StatKey::Outs => Value::integer(self.outs),
                 StatKey::Subsidy => Value::integer(self.subsidy),
-                StatKey::SwTotalSize => Value::integer(self.swtotal_size),
-                StatKey::SwTotalWeight => Value::integer(self.swtotal_weight),
-                StatKey::SwTxs => Value::integer(self.swtxs),
+                StatKey::SwTotalSize => Value::integer(self.non_coinbase.swtotal_size),
+                StatKey::SwTotalWeight => Value::integer(self.non_coinbase.swtotal_weight),
+                StatKey::SwTxs => Value::integer(self.non_coinbase.swtxs),
                 StatKey::Time => Value::unsigned(self.time),
-                StatKey::TotalOut => Value::integer(self.total_out),
-                StatKey::TotalSize => Value::integer(self.total_size),
-                StatKey::TotalWeight => Value::integer(self.total_weight),
-                StatKey::TotalFee => Value::integer(self.totalfee),
+                StatKey::TotalOut => Value::integer(self.non_coinbase.total_out),
+                StatKey::TotalSize => Value::integer(self.non_coinbase.total_size),
+                StatKey::TotalWeight => Value::integer(self.non_coinbase.total_weight),
+                StatKey::TotalFee => Value::integer(self.non_coinbase.totalfee),
                 StatKey::Txs => Value::integer(self.txs),
                 StatKey::UtxoIncrease => Value::integer(self.utxo_increase),
                 StatKey::UtxoSizeInc => Value::integer(self.utxo_size_inc),
@@ -383,13 +553,24 @@ impl BlockStats {
             };
             fields.push((String::from(key.as_str()), value));
         }
+        assert_eq!(fields.len(), expected_fields);
+        assert!(!fields.is_empty());
         Value::Object(fields)
     }
 }
 
+#[derive(Clone, Copy, Debug)]
 struct SpentOutput {
-    value: i64,
+    value: crate::transaction::Amount,
     utxo_size: i64,
+}
+
+type SpentCoins = std::collections::BTreeMap<crate::transaction::OutPoint, SpentOutput>;
+
+struct ScannedBlockTransactions<'a> {
+    first: crate::transaction::HashedTransaction,
+    rest: Vec<crate::transaction::IdentifiedRawTransaction<'a>>,
+    intra_block_spent: std::collections::HashSet<crate::transaction::OutPoint>,
 }
 
 fn txout_utxo_size(script_len: usize) -> Result<i64, &'static str> {
@@ -398,26 +579,19 @@ fn txout_utxo_size(script_len: usize) -> Result<i64, &'static str> {
         .and_then(|size| size.checked_add(script_len))
         .and_then(|size| size.checked_add(PER_UTXO_OVERHEAD))
         .ok_or("UTXO size overflow")?;
-    i64::try_from(serialized).map_err(|_| "UTXO size overflow")
+    let size = i64::try_from(serialized).map_err(|_| "UTXO size overflow")?;
+    assert!(size >= UTXO_SIZE_BYTES_MIN);
+    Ok(size)
 }
 
 fn block_subsidy_satoshis(network: crate::chainparams::Network, height: usize) -> i64 {
-    match std::num::NonZeroUsize::new(height) {
+    let subsidy = match std::num::NonZeroUsize::new(height) {
         Some(height) => crate::utxo::block_subsidy(network, height).satoshis(),
-        None => GENESIS_SUBSIDY,
-    }
-}
-
-fn check_tx_count(status: crate::chain::HeaderStatus, count: usize) -> Result<(), &'static str> {
-    if let crate::chain::HeaderStatus::Connected {
-        tx_count: Some(tx_count),
-        ..
-    } = status
-        && super::usize_to_u64(count) != u64::from(tx_count.get())
-    {
-        return Err("Block data transaction count mismatch");
-    }
-    Ok(())
+        None => crate::utxo::BLOCK_SUBSIDY_INITIAL,
+    };
+    assert!(subsidy >= 0);
+    assert!(subsidy <= crate::utxo::BLOCK_SUBSIDY_INITIAL);
+    subsidy
 }
 
 fn calculate_truncated_median(values: &mut [i64]) -> Result<i64, &'static str> {
@@ -425,34 +599,45 @@ fn calculate_truncated_median(values: &mut [i64]) -> Result<i64, &'static str> {
         return Ok(0);
     }
     values.sort_unstable();
+    assert!(values.is_sorted());
     let mid = values.len() / 2;
-    if values.len().is_multiple_of(2) {
+    let median = if values.len().is_multiple_of(2) {
         let sum = i128::from(values[mid - 1])
             .checked_add(i128::from(values[mid]))
             .ok_or("Median sum overflow")?;
-        i64::try_from(sum / 2).map_err(|_| "Median overflow")
+        i64::try_from(sum / 2).map_err(|_| "Median overflow")?
     } else {
-        Ok(values[mid])
-    }
+        values[mid]
+    };
+    assert!(median >= values[0]);
+    assert!(median <= values[values.len() - 1]);
+    Ok(median)
 }
 
 fn calculate_percentiles_by_weight(
-    scores: &mut [(i64, i64)],
-    total_weight: i64,
-) -> Result<[i64; 5], &'static str> {
-    let mut result = [0_i64; 5];
+    scores: &mut [(i64, std::num::NonZeroU64)],
+) -> Result<[i64; PERCENTILE_COUNT], &'static str> {
+    let mut result = [0_i64; PERCENTILE_COUNT];
     if scores.is_empty() {
         return Ok(result);
     }
-    let total_weight = u128::try_from(total_weight).map_err(|_| "Invalid total weight")?;
+    assert!(scores.len() <= crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
     scores.sort_unstable();
+    assert!(scores.is_sorted());
+
+    let mut total_weight = 0_u128;
+    for &(_, weight) in scores.iter() {
+        total_weight = total_weight
+            .checked_add(u128::from(weight.get()))
+            .ok_or("Total weight overflow")?;
+    }
+    assert!(total_weight > 0);
 
     let mut next_percentile = 0_usize;
     let mut cumulative_weight = 0_u128;
     for &(feerate, weight) in scores.iter() {
-        let weight = u128::try_from(weight).map_err(|_| "Invalid transaction weight")?;
         cumulative_weight = cumulative_weight
-            .checked_add(weight)
+            .checked_add(u128::from(weight.get()))
             .ok_or("Cumulative weight overflow")?;
         while next_percentile < PERCENTILE_FRACTIONS.len() {
             let (num, den) = PERCENTILE_FRACTIONS[next_percentile];
@@ -470,19 +655,21 @@ fn calculate_percentiles_by_weight(
             }
         }
     }
+    assert_eq!(cumulative_weight, total_weight);
     let last_feerate = scores.last().expect("non-empty scores").0;
     for slot in &mut result[next_percentile..] {
         *slot = last_feerate;
     }
+    assert!(result.is_sorted());
+    assert!(result[0] >= scores[0].0);
+    assert!(result[PERCENTILE_COUNT - 1] <= last_feerate);
     Ok(result)
 }
 
-fn compute_block_stats(
-    raw: &[u8],
-    spent: crate::undo::UndoCoins,
+fn scan_block_transactions<'a>(
+    raw: &'a [u8],
     info: crate::chain::HeaderInfo,
-    network: crate::chainparams::Network,
-) -> Result<BlockStats, &'static str> {
+) -> Result<ScannedBlockTransactions<'a>, &'static str> {
     let mut input = raw;
     let header = <crate::block::BlockHeader as crate::serialize::Decode>::decode(&mut input)
         .map_err(|_| "Block data could not be decoded")?;
@@ -496,6 +683,9 @@ fn compute_block_stats(
             return Err("Block data hash mismatch");
         }
         return Err("Block data has no transactions");
+    }
+    if count > crate::block::BLOCK_TRANSACTIONS_COUNT_MAX {
+        return Err("Block data has too many transactions");
     }
     let capacity = count.min(
         input.len() / <crate::transaction::Transaction as crate::transaction::SizeMin>::SIZE_MIN,
@@ -529,29 +719,91 @@ fn compute_block_stats(
     if header.hash() != info.hash {
         return Err("Block data hash mismatch");
     }
-    check_tx_count(info.status, count)?;
+    super::block_details::check_tx_count(info.status, count)?;
 
-    let first_hashed = first_identified.decode();
-    if first_hashed.transaction().coinbase_input().is_none() {
+    let first = first_identified.decode();
+    assert_eq!(first.txid(), first_identified.txid());
+    if first.transaction().coinbase_input().is_none() {
         return Err("Block data has no coinbase input");
     }
+    Ok(ScannedBlockTransactions {
+        first,
+        rest,
+        intra_block_spent,
+    })
+}
 
-    let mut coins: std::collections::BTreeMap<crate::transaction::OutPoint, SpentOutput> =
-        std::collections::BTreeMap::new();
+fn collect_spent_coins(spent: crate::undo::UndoCoins) -> Result<SpentCoins, &'static str> {
+    let expected = spent.len();
+    let mut coins = SpentCoins::new();
     for (outpoint, coin) in spent {
         let utxo_size = txout_utxo_size(coin.script_pubkey().as_slice().len())?;
-        coins.insert(
-            outpoint.outpoint(),
-            SpentOutput {
-                value: coin.value().satoshis(),
-                utxo_size,
-            },
-        );
+        if coins
+            .insert(
+                outpoint.outpoint(),
+                SpentOutput {
+                    value: coin.value(),
+                    utxo_size,
+                },
+            )
+            .is_some()
+        {
+            return Err("Undo data contains a duplicate spent output");
+        }
     }
+    assert_eq!(coins.len(), expected);
+    Ok(coins)
+}
 
-    let is_genesis = info.height == 0;
+fn apply_coinbase_outputs(
+    first: &crate::transaction::HashedTransaction,
+    is_genesis: bool,
+    intra_block_spent: &std::collections::HashSet<crate::transaction::OutPoint>,
+    coins: &mut SpentCoins,
+    deltas: &mut UtxoDeltas,
+) -> Result<(), &'static str> {
+    assert!(first.transaction().coinbase_input().is_some());
+    assert_eq!(deltas.outs, 0);
+    let txid = first.txid();
+    let outputs = first.transaction().outputs();
+    for (vout, output) in (0_u32..).zip(outputs) {
+        let value = crate::transaction::Amount::from_satoshis(output.value)
+            .map_err(|_| "Transaction output amount is out of range")?;
+        let utxo_size = txout_utxo_size(output.script_pubkey.len())?;
+        let is_spendable =
+            !is_genesis && crate::transaction::is_spendable_script(&output.script_pubkey);
+        deltas.add_output(utxo_size, is_spendable)?;
+        if is_spendable {
+            let outpoint = crate::transaction::OutPoint { txid, vout };
+            if intra_block_spent.contains(&outpoint)
+                && coins
+                    .insert(outpoint, SpentOutput { value, utxo_size })
+                    .is_some()
+            {
+                return Err("Duplicate intra-block spent output");
+            }
+        }
+    }
+    assert_eq!(
+        usize::try_from(deltas.outs).expect("coinbase output count fits in usize"),
+        outputs.len()
+    );
+    Ok(())
+}
+
+fn compute_non_coinbase_stats(
+    rest: Vec<crate::transaction::IdentifiedRawTransaction<'_>>,
+    intra_block_spent: &std::collections::HashSet<crate::transaction::OutPoint>,
+    coins: &mut SpentCoins,
+    deltas: &mut UtxoDeltas,
+) -> Result<NonCoinbaseStats, &'static str> {
+    assert!(!rest.is_empty());
+    assert!(rest.len() < crate::block::BLOCK_TRANSACTIONS_COUNT_MAX);
+
+    let witness_scale =
+        i64::try_from(crate::transaction::WITNESS_SCALE_FACTOR).expect("witness scale fits in i64");
+    let non_coinbase_count = rest.len();
     let mut ins = 0_i64;
-    let mut outs = 0_i64;
     let mut total_out = 0_i64;
     let mut total_size = 0_i64;
     let mut total_weight = 0_i64;
@@ -559,53 +811,9 @@ fn compute_block_stats(
     let mut swtxs = 0_i64;
     let mut swtotal_size = 0_i64;
     let mut swtotal_weight = 0_i64;
-    let mut utxo_increase = 0_i64;
-    let mut utxo_size_inc = 0_i64;
-    let mut utxo_increase_actual = 0_i64;
-    let mut utxo_size_inc_actual = 0_i64;
-    let mut minfee: Option<i64> = None;
-    let mut maxfee = 0_i64;
-    let mut minfeerate: Option<i64> = None;
-    let mut maxfeerate = 0_i64;
-    let mut mintxsize: Option<i64> = None;
-    let mut maxtxsize = 0_i64;
-
-    let first_txid = first_hashed.txid();
-    for (vout, output) in (0_u32..).zip(first_hashed.transaction().outputs()) {
-        outs = outs.checked_add(1).ok_or("Output count overflow")?;
-        let out_utxo_size = txout_utxo_size(output.script_pubkey.len())?;
-        utxo_increase = utxo_increase
-            .checked_add(1)
-            .ok_or("UTXO increase overflow")?;
-        utxo_size_inc = utxo_size_inc
-            .checked_add(out_utxo_size)
-            .ok_or("UTXO size delta overflow")?;
-        if !is_genesis && crate::transaction::is_spendable_script(&output.script_pubkey) {
-            utxo_increase_actual = utxo_increase_actual
-                .checked_add(1)
-                .ok_or("UTXO actual increase overflow")?;
-            utxo_size_inc_actual = utxo_size_inc_actual
-                .checked_add(out_utxo_size)
-                .ok_or("UTXO actual size delta overflow")?;
-        }
-        let outpoint = crate::transaction::OutPoint {
-            txid: first_txid,
-            vout,
-        };
-        if intra_block_spent.contains(&outpoint) {
-            coins.insert(
-                outpoint,
-                SpentOutput {
-                    value: output.value,
-                    utxo_size: out_utxo_size,
-                },
-            );
-        }
-    }
-
-    let witness_scale =
-        i64::try_from(crate::transaction::WITNESS_SCALE_FACTOR).expect("witness scale fits in i64");
-    let non_coinbase_count = rest.len();
+    let mut fee_range: Option<MinMax> = None;
+    let mut feerate_range: Option<MinMax> = None;
+    let mut txsize_range: Option<MinMax> = None;
     let mut fee_array = Vec::with_capacity(non_coinbase_count);
     let mut txsize_array = Vec::with_capacity(non_coinbase_count);
     let mut feerate_array = Vec::with_capacity(non_coinbase_count);
@@ -613,6 +821,11 @@ fn compute_block_stats(
     for raw_tx in rest {
         let tx_size_usize = raw_tx.raw().len();
         let hashed = raw_tx.decode();
+        assert_eq!(hashed.txid(), raw_tx.txid());
+        assert_eq!(
+            hashed.size_without_witness() + hashed.witness_bytes(),
+            tx_size_usize
+        );
         let tx = hashed.transaction();
         let tx_size = i64::try_from(tx_size_usize).map_err(|_| "Transaction size overflow")?;
         let tx_weight_usize = hashed
@@ -622,9 +835,10 @@ fn compute_block_stats(
             .ok_or("Transaction weight overflow")?;
         let tx_weight =
             i64::try_from(tx_weight_usize).map_err(|_| "Transaction weight overflow")?;
-        if tx_weight <= 0 {
-            return Err("Transaction weight is non-positive");
-        }
+        let tx_weight_nonzero = u64::try_from(tx_weight)
+            .ok()
+            .and_then(std::num::NonZeroU64::new)
+            .ok_or("Transaction weight is non-positive")?;
 
         total_size = total_size
             .checked_add(tx_size)
@@ -633,7 +847,7 @@ fn compute_block_stats(
             .checked_add(tx_weight)
             .ok_or("Total weight overflow")?;
 
-        if tx.has_witness() {
+        if hashed.has_witness() {
             swtxs = swtxs.checked_add(1).ok_or("Segwit tx count overflow")?;
             swtotal_size = swtotal_size
                 .checked_add(tx_size)
@@ -650,53 +864,31 @@ fn compute_block_stats(
                 .remove(&tx_in.previous_output)
                 .ok_or("Undo data does not have a spent output")?;
             tx_in_total = tx_in_total
-                .checked_add(spent_coin.value)
+                .checked_add(spent_coin.value.satoshis())
                 .ok_or("Input value sum overflow")?;
-            utxo_increase = utxo_increase
-                .checked_sub(1)
-                .ok_or("UTXO increase underflow")?;
-            utxo_size_inc = utxo_size_inc
-                .checked_sub(spent_coin.utxo_size)
-                .ok_or("UTXO size delta underflow")?;
-            utxo_increase_actual = utxo_increase_actual
-                .checked_sub(1)
-                .ok_or("UTXO actual increase underflow")?;
-            utxo_size_inc_actual = utxo_size_inc_actual
-                .checked_sub(spent_coin.utxo_size)
-                .ok_or("UTXO actual size delta underflow")?;
+            deltas.spend_output(spent_coin.utxo_size)?;
         }
 
         let txid = hashed.txid();
         let mut tx_out_total = 0_i64;
         for (vout, output) in (0_u32..).zip(tx.outputs()) {
-            outs = outs.checked_add(1).ok_or("Output count overflow")?;
+            let value = crate::transaction::Amount::from_satoshis(output.value)
+                .map_err(|_| "Transaction output amount is out of range")?;
             tx_out_total = tx_out_total
-                .checked_add(output.value)
+                .checked_add(value.satoshis())
                 .ok_or("Output value sum overflow")?;
-            let out_utxo_size = txout_utxo_size(output.script_pubkey.len())?;
-            utxo_increase = utxo_increase
-                .checked_add(1)
-                .ok_or("UTXO increase overflow")?;
-            utxo_size_inc = utxo_size_inc
-                .checked_add(out_utxo_size)
-                .ok_or("UTXO size delta overflow")?;
-            if crate::transaction::is_spendable_script(&output.script_pubkey) {
-                utxo_increase_actual = utxo_increase_actual
-                    .checked_add(1)
-                    .ok_or("UTXO actual increase overflow")?;
-                utxo_size_inc_actual = utxo_size_inc_actual
-                    .checked_add(out_utxo_size)
-                    .ok_or("UTXO actual size delta overflow")?;
-            }
-            let outpoint = crate::transaction::OutPoint { txid, vout };
-            if intra_block_spent.contains(&outpoint) {
-                coins.insert(
-                    outpoint,
-                    SpentOutput {
-                        value: output.value,
-                        utxo_size: out_utxo_size,
-                    },
-                );
+            let utxo_size = txout_utxo_size(output.script_pubkey.len())?;
+            let is_spendable = crate::transaction::is_spendable_script(&output.script_pubkey);
+            deltas.add_output(utxo_size, is_spendable)?;
+            if is_spendable {
+                let outpoint = crate::transaction::OutPoint { txid, vout };
+                if intra_block_spent.contains(&outpoint)
+                    && coins
+                        .insert(outpoint, SpentOutput { value, utxo_size })
+                        .is_some()
+                {
+                    return Err("Duplicate intra-block spent output");
+                }
             }
         }
 
@@ -718,79 +910,141 @@ fn compute_block_stats(
             .and_then(|scaled| scaled.checked_div(tx_weight))
             .ok_or("Transaction feerate overflow")?;
 
-        minfee = Some(minfee.map_or(tx_fee, |current| current.min(tx_fee)));
-        maxfee = maxfee.max(tx_fee);
-        minfeerate = Some(minfeerate.map_or(feerate, |current| current.min(feerate)));
-        maxfeerate = maxfeerate.max(feerate);
-        mintxsize = Some(mintxsize.map_or(tx_size, |current| current.min(tx_size)));
-        maxtxsize = maxtxsize.max(tx_size);
+        match &mut fee_range {
+            Some(range) => range.observe(tx_fee),
+            None => fee_range = Some(MinMax::single(tx_fee)),
+        }
+        match &mut feerate_range {
+            Some(range) => range.observe(feerate),
+            None => feerate_range = Some(MinMax::single(feerate)),
+        }
+        match &mut txsize_range {
+            Some(range) => range.observe(tx_size),
+            None => txsize_range = Some(MinMax::single(tx_size)),
+        }
 
         fee_array.push(tx_fee);
         txsize_array.push(tx_size);
-        feerate_array.push((feerate, tx_weight));
+        feerate_array.push((feerate, tx_weight_nonzero));
     }
 
-    let txs = i64::try_from(count).map_err(|_| "Transaction count overflow")?;
+    assert_eq!(fee_array.len(), non_coinbase_count);
+    assert_eq!(txsize_array.len(), non_coinbase_count);
+    assert_eq!(feerate_array.len(), non_coinbase_count);
+    assert!(total_weight > 0);
+    assert!(swtxs <= i64::try_from(non_coinbase_count).expect("count fits in i64"));
+    assert!(swtotal_size <= total_size);
+    assert!(swtotal_weight <= total_weight);
+
     let non_coinbase_i64 =
         i64::try_from(non_coinbase_count).map_err(|_| "Transaction count overflow")?;
-    let avgfee = if non_coinbase_i64 > 0 {
-        totalfee
-            .checked_div(non_coinbase_i64)
-            .ok_or("Average fee overflow")?
-    } else {
-        0
-    };
-    let avgtxsize = if non_coinbase_i64 > 0 {
-        total_size
-            .checked_div(non_coinbase_i64)
-            .ok_or("Average tx size overflow")?
-    } else {
-        0
-    };
-    let avgfeerate = if total_weight > 0 {
-        totalfee
-            .checked_mul(witness_scale)
-            .and_then(|scaled| scaled.checked_div(total_weight))
-            .ok_or("Average feerate overflow")?
-    } else {
-        0
-    };
+    let avgfee = totalfee
+        .checked_div(non_coinbase_i64)
+        .ok_or("Average fee overflow")?;
+    let avgtxsize = total_size
+        .checked_div(non_coinbase_i64)
+        .ok_or("Average tx size overflow")?;
+    let avgfeerate = totalfee
+        .checked_mul(witness_scale)
+        .and_then(|scaled| scaled.checked_div(total_weight))
+        .ok_or("Average feerate overflow")?;
     let medianfee = calculate_truncated_median(&mut fee_array)?;
     let mediantxsize = calculate_truncated_median(&mut txsize_array)?;
-    let feerate_percentiles = calculate_percentiles_by_weight(&mut feerate_array, total_weight)?;
+    let feerate_percentiles = calculate_percentiles_by_weight(&mut feerate_array)?;
 
-    Ok(BlockStats {
+    let fee_range = fee_range.expect("non-empty rest populates fee range");
+    let feerate_range = feerate_range.expect("non-empty rest populates feerate range");
+    let txsize_range = txsize_range.expect("non-empty rest populates txsize range");
+
+    assert!(fee_range.min <= avgfee);
+    assert!(avgfee <= fee_range.max);
+    assert!(fee_range.min <= medianfee);
+    assert!(medianfee <= fee_range.max);
+    assert!(feerate_range.min <= avgfeerate);
+    assert!(avgfeerate <= feerate_range.max);
+    assert!(feerate_range.min <= feerate_percentiles[0]);
+    assert!(feerate_percentiles[PERCENTILE_COUNT - 1] <= feerate_range.max);
+    assert!(txsize_range.min <= avgtxsize);
+    assert!(avgtxsize <= txsize_range.max);
+    assert!(txsize_range.min <= mediantxsize);
+    assert!(mediantxsize <= txsize_range.max);
+
+    Ok(NonCoinbaseStats {
         avgfee,
         avgfeerate,
         avgtxsize,
-        blockhash: crate::chain::hash_display(info.hash).to_string(),
         feerate_percentiles,
-        height: super::usize_to_u64(info.height),
         ins,
-        maxfee,
-        maxfeerate,
-        maxtxsize,
+        maxfee: fee_range.max,
+        maxfeerate: feerate_range.max,
+        maxtxsize: txsize_range.max,
         medianfee,
-        mediantime: u64::from(info.median_time),
         mediantxsize,
-        minfee: minfee.unwrap_or(0),
-        minfeerate: minfeerate.unwrap_or(0),
-        mintxsize: mintxsize.unwrap_or(0),
-        outs,
-        subsidy: block_subsidy_satoshis(network, info.height),
+        minfee: fee_range.min,
+        minfeerate: feerate_range.min,
+        mintxsize: txsize_range.min,
         swtotal_size,
         swtotal_weight,
         swtxs,
-        time: u64::from(info.header.time),
         total_out,
         total_size,
         total_weight,
         totalfee,
+    })
+}
+
+fn compute_block_stats(
+    raw: &[u8],
+    spent: crate::undo::UndoCoins,
+    info: crate::chain::HeaderInfo,
+    network: crate::chainparams::Network,
+) -> Result<BlockStats, &'static str> {
+    let scanned = scan_block_transactions(raw, info)?;
+    let count = scanned.rest.len() + 1;
+    let txs = i64::try_from(count).map_err(|_| "Transaction count overflow")?;
+
+    let mut coins = collect_spent_coins(spent)?;
+    let mut deltas = UtxoDeltas::default();
+    let is_genesis = info.height == 0;
+    apply_coinbase_outputs(
+        &scanned.first,
+        is_genesis,
+        &scanned.intra_block_spent,
+        &mut coins,
+        &mut deltas,
+    )?;
+
+    let non_coinbase = if scanned.rest.is_empty() {
+        NonCoinbaseStats::ZERO
+    } else {
+        compute_non_coinbase_stats(
+            scanned.rest,
+            &scanned.intra_block_spent,
+            &mut coins,
+            &mut deltas,
+        )?
+    };
+
+    if !coins.is_empty() {
+        return Err("Undo data has unspent outputs");
+    }
+    assert!(txs >= 1);
+    assert!(deltas.utxo_increase_actual <= deltas.utxo_increase);
+    assert!(deltas.utxo_size_inc_actual <= deltas.utxo_size_inc);
+
+    Ok(BlockStats {
+        blockhash: info.hash,
+        height: super::usize_to_u64(info.height),
+        mediantime: u64::from(info.median_time),
+        outs: deltas.outs,
+        subsidy: block_subsidy_satoshis(network, info.height),
+        time: u64::from(info.header.time),
         txs,
-        utxo_increase,
-        utxo_size_inc,
-        utxo_increase_actual,
-        utxo_size_inc_actual,
+        utxo_increase: deltas.utxo_increase,
+        utxo_size_inc: deltas.utxo_size_inc,
+        utxo_increase_actual: deltas.utxo_increase_actual,
+        utxo_size_inc_actual: deltas.utxo_size_inc_actual,
+        non_coinbase,
     })
 }
 
@@ -801,7 +1055,7 @@ fn execute_get_block_stats(
     target: super::ReplyTarget,
 ) -> Result<super::DispatchReply, super::DispatchError> {
     let Some((raw, spent)) = plan
-        .read_raw_and_spent(UNDO_LENGTH_MAX)
+        .read_raw_and_spent(super::block_details::UNDO_LENGTH_MAX)
         .map_err(super::read_stored_block_error)?
     else {
         return Err(super::RpcError::new(
@@ -810,8 +1064,11 @@ fn execute_get_block_stats(
         )
         .into());
     };
-    let stats = compute_block_stats(&raw, spent, plan.info(), network)
+    let info = plan.info();
+    assert_eq!(info.header.hash(), info.hash);
+    let stats = compute_block_stats(&raw, spent, info, network)
         .map_err(|message| super::RpcError::new(super::RPC_INTERNAL_ERROR, message))?;
+    assert_eq!(stats.blockhash, info.hash);
     let value = stats.to_json_value(selection);
     super::encode_reply(&value, target)
 }
@@ -826,24 +1083,21 @@ impl super::Server {
             super::take_params(params, &GET_BLOCK_STATS_ARGS)?;
         let hash_or_height = parse_hash_or_height(hash_or_height_value.as_ref())?;
         let selection = StatSelection::parse(stats_value.as_ref())?;
-        let hash = match hash_or_height {
-            HashOrHeight::Hash(hash) => hash,
-            HashOrHeight::Height(height) => self
-                .chain
-                .block_hash(height)
-                .await
-                .map_err(|_| {
-                    super::RpcError::new(super::RPC_INTERNAL_ERROR, "Chain service unavailable")
-                })?
-                .ok_or_else(|| {
-                    super::RpcError::new(super::RPC_INVALID_PARAMETER, "Block height out of range")
-                })?,
-        };
         let network = self.chain.network();
-        self.with_block(hash, move |plan| {
-            execute_get_block_stats(&plan, network, selection, target)
-        })
-        .await
+        match hash_or_height {
+            HashOrHeight::Hash(hash) => {
+                self.with_block(hash, move |plan| {
+                    execute_get_block_stats(&plan, network, selection, target)
+                })
+                .await
+            }
+            HashOrHeight::Height(height) => {
+                self.with_block_by_height(height, move |plan| {
+                    execute_get_block_stats(&plan, network, selection, target)
+                })
+                .await
+            }
+        }
     }
 }
 
@@ -977,35 +1231,35 @@ mod tests {
 
         let stats = super::compute_block_stats(&raw, Vec::new(), info, network).unwrap();
 
-        assert_eq!(stats.avgfee, 0);
-        assert_eq!(stats.avgfeerate, 0);
-        assert_eq!(stats.avgtxsize, 0);
+        assert_eq!(stats.non_coinbase.avgfee, 0);
+        assert_eq!(stats.non_coinbase.avgfeerate, 0);
+        assert_eq!(stats.non_coinbase.avgtxsize, 0);
         assert_eq!(
-            stats.blockhash,
+            crate::chain::hash_display(stats.blockhash).to_string(),
             "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"
         );
-        assert_eq!(stats.feerate_percentiles, [0, 0, 0, 0, 0]);
+        assert_eq!(stats.non_coinbase.feerate_percentiles, [0, 0, 0, 0, 0]);
         assert_eq!(stats.height, 0);
-        assert_eq!(stats.ins, 0);
-        assert_eq!(stats.maxfee, 0);
-        assert_eq!(stats.maxfeerate, 0);
-        assert_eq!(stats.maxtxsize, 0);
-        assert_eq!(stats.medianfee, 0);
+        assert_eq!(stats.non_coinbase.ins, 0);
+        assert_eq!(stats.non_coinbase.maxfee, 0);
+        assert_eq!(stats.non_coinbase.maxfeerate, 0);
+        assert_eq!(stats.non_coinbase.maxtxsize, 0);
+        assert_eq!(stats.non_coinbase.medianfee, 0);
         assert_eq!(stats.mediantime, 1_231_006_505);
-        assert_eq!(stats.mediantxsize, 0);
-        assert_eq!(stats.minfee, 0);
-        assert_eq!(stats.minfeerate, 0);
-        assert_eq!(stats.mintxsize, 0);
+        assert_eq!(stats.non_coinbase.mediantxsize, 0);
+        assert_eq!(stats.non_coinbase.minfee, 0);
+        assert_eq!(stats.non_coinbase.minfeerate, 0);
+        assert_eq!(stats.non_coinbase.mintxsize, 0);
         assert_eq!(stats.outs, 1);
         assert_eq!(stats.subsidy, 5_000_000_000);
-        assert_eq!(stats.swtotal_size, 0);
-        assert_eq!(stats.swtotal_weight, 0);
-        assert_eq!(stats.swtxs, 0);
+        assert_eq!(stats.non_coinbase.swtotal_size, 0);
+        assert_eq!(stats.non_coinbase.swtotal_weight, 0);
+        assert_eq!(stats.non_coinbase.swtxs, 0);
         assert_eq!(stats.time, 1_231_006_505);
-        assert_eq!(stats.total_out, 0);
-        assert_eq!(stats.total_size, 0);
-        assert_eq!(stats.total_weight, 0);
-        assert_eq!(stats.totalfee, 0);
+        assert_eq!(stats.non_coinbase.total_out, 0);
+        assert_eq!(stats.non_coinbase.total_size, 0);
+        assert_eq!(stats.non_coinbase.total_weight, 0);
+        assert_eq!(stats.non_coinbase.totalfee, 0);
         assert_eq!(stats.txs, 1);
         assert_eq!(stats.utxo_increase, 1);
         assert_eq!(stats.utxo_size_inc, 117);
@@ -1033,15 +1287,15 @@ mod tests {
         assert_eq!(stats.height, 150);
         assert_eq!(stats.subsidy, 2_500_000_000);
         assert_eq!(stats.txs, 1);
-        assert_eq!(stats.ins, 0);
+        assert_eq!(stats.non_coinbase.ins, 0);
         assert_eq!(stats.outs, 2);
-        assert_eq!(stats.total_out, 0);
-        assert_eq!(stats.totalfee, 0);
+        assert_eq!(stats.non_coinbase.total_out, 0);
+        assert_eq!(stats.non_coinbase.totalfee, 0);
         assert_eq!(stats.utxo_increase, 2);
         assert_eq!(stats.utxo_size_inc, spendable_size + unspendable_size);
         assert_eq!(stats.utxo_increase_actual, 1);
         assert_eq!(stats.utxo_size_inc_actual, spendable_size);
-        assert_eq!(stats.feerate_percentiles, [0, 0, 0, 0, 0]);
+        assert_eq!(stats.non_coinbase.feerate_percentiles, [0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1106,27 +1360,30 @@ mod tests {
         let tx2_feerate = tx2_fee * 4 / tx2_weight;
 
         assert_eq!(stats.txs, 3);
-        assert_eq!(stats.ins, 3);
+        assert_eq!(stats.non_coinbase.ins, 3);
         assert_eq!(stats.outs, 5);
         assert_eq!(stats.subsidy, 5_000_000_000);
-        assert_eq!(stats.total_out, 14_500);
-        assert_eq!(stats.totalfee, 3_500);
-        assert_eq!(stats.avgfee, 1_750);
-        assert_eq!(stats.minfee, 1_000);
-        assert_eq!(stats.maxfee, 2_500);
-        assert_eq!(stats.medianfee, 1_750);
-        assert_eq!(stats.total_size, tx1_size + tx2_size);
-        assert_eq!(stats.total_weight, tx1_weight + tx2_weight);
-        assert_eq!(stats.avgtxsize, (tx1_size + tx2_size) / 2);
-        assert_eq!(stats.mintxsize, tx1_size.min(tx2_size));
-        assert_eq!(stats.maxtxsize, tx1_size.max(tx2_size));
-        assert_eq!(stats.mediantxsize, (tx1_size + tx2_size) / 2);
-        assert_eq!(stats.swtxs, 1);
-        assert_eq!(stats.swtotal_size, tx2_size);
-        assert_eq!(stats.swtotal_weight, tx2_weight);
-        assert_eq!(stats.avgfeerate, 3_500 * 4 / (tx1_weight + tx2_weight));
-        assert_eq!(stats.minfeerate, tx1_feerate.min(tx2_feerate));
-        assert_eq!(stats.maxfeerate, tx1_feerate.max(tx2_feerate));
+        assert_eq!(stats.non_coinbase.total_out, 14_500);
+        assert_eq!(stats.non_coinbase.totalfee, 3_500);
+        assert_eq!(stats.non_coinbase.avgfee, 1_750);
+        assert_eq!(stats.non_coinbase.minfee, 1_000);
+        assert_eq!(stats.non_coinbase.maxfee, 2_500);
+        assert_eq!(stats.non_coinbase.medianfee, 1_750);
+        assert_eq!(stats.non_coinbase.total_size, tx1_size + tx2_size);
+        assert_eq!(stats.non_coinbase.total_weight, tx1_weight + tx2_weight);
+        assert_eq!(stats.non_coinbase.avgtxsize, (tx1_size + tx2_size) / 2);
+        assert_eq!(stats.non_coinbase.mintxsize, tx1_size.min(tx2_size));
+        assert_eq!(stats.non_coinbase.maxtxsize, tx1_size.max(tx2_size));
+        assert_eq!(stats.non_coinbase.mediantxsize, (tx1_size + tx2_size) / 2);
+        assert_eq!(stats.non_coinbase.swtxs, 1);
+        assert_eq!(stats.non_coinbase.swtotal_size, tx2_size);
+        assert_eq!(stats.non_coinbase.swtotal_weight, tx2_weight);
+        assert_eq!(
+            stats.non_coinbase.avgfeerate,
+            3_500 * 4 / (tx1_weight + tx2_weight)
+        );
+        assert_eq!(stats.non_coinbase.minfeerate, tx1_feerate.min(tx2_feerate));
+        assert_eq!(stats.non_coinbase.maxfeerate, tx1_feerate.max(tx2_feerate));
 
         let p2pkh_utxo = super::txout_utxo_size(p2pkh.len()).unwrap();
         let p2wpkh_utxo = super::txout_utxo_size(p2wpkh.len()).unwrap();
@@ -1151,17 +1408,24 @@ mod tests {
 
     #[test]
     fn feerate_percentiles_and_truncated_median_match_bitcoind() {
-        let mut scores = vec![(100, 100), (10, 400), (50, 300), (20, 200)];
-        let percentiles = super::calculate_percentiles_by_weight(&mut scores, 1_000).unwrap();
+        let nz = |value: u64| std::num::NonZeroU64::new(value).unwrap();
+        let mut scores = vec![(100, nz(100)), (10, nz(400)), (50, nz(300)), (20, nz(200))];
+        let percentiles = super::calculate_percentiles_by_weight(&mut scores).unwrap();
         assert_eq!(percentiles, [10, 10, 20, 50, 50]);
 
-        let mut single = vec![(42, 333)];
-        let single_percentiles = super::calculate_percentiles_by_weight(&mut single, 333).unwrap();
+        let mut single = vec![(42, nz(333))];
+        let single_percentiles = super::calculate_percentiles_by_weight(&mut single).unwrap();
         assert_eq!(single_percentiles, [42, 42, 42, 42, 42]);
 
-        let mut uneven = vec![(5, 1), (15, 2)];
-        let uneven_percentiles = super::calculate_percentiles_by_weight(&mut uneven, 3).unwrap();
+        let mut uneven = vec![(5, nz(1)), (15, nz(2))];
+        let uneven_percentiles = super::calculate_percentiles_by_weight(&mut uneven).unwrap();
         assert_eq!(uneven_percentiles, [5, 5, 15, 15, 15]);
+
+        let mut empty_scores = Vec::new();
+        assert_eq!(
+            super::calculate_percentiles_by_weight(&mut empty_scores).unwrap(),
+            [0, 0, 0, 0, 0]
+        );
 
         let mut even_vals = vec![10, 1, 2, 100];
         assert_eq!(
@@ -1181,8 +1445,13 @@ mod tests {
 
     #[test]
     fn stat_selection_filtering_and_validation() {
+        for key in super::StatKey::ALL {
+            assert_eq!(super::StatKey::parse(key.as_str()), Some(key));
+        }
+
         let all = super::StatSelection::parse(None).unwrap();
         assert_eq!(all, super::StatSelection::ALL);
+        assert_eq!(all.count(), super::STAT_KEY_COUNT);
 
         let null_sel = super::StatSelection::parse(Some(&crate::json::Value::Null)).unwrap();
         assert_eq!(null_sel, super::StatSelection::ALL);
@@ -1197,6 +1466,7 @@ mod tests {
             crate::json::Value::String(String::from("totalfee")),
         ])))
         .unwrap();
+        assert_eq!(subset.count(), 2);
         assert!(subset.contains(super::StatKey::TotalFee));
         assert!(subset.contains(super::StatKey::AvgFeeRate));
         assert!(!subset.contains(super::StatKey::Height));
@@ -1219,11 +1489,12 @@ mod tests {
     }
 
     #[test]
-    fn compute_block_stats_rejects_missing_undo_and_negative_fee() {
+    fn compute_block_stats_rejects_corrupt_undo_amounts_and_unspendable_spends() {
         let network = crate::chainparams::Network::Regtest;
         let p2pkh = p2pkh_script();
         let coinbase = coinbase_tx(vec![tx_out(5_000_000_000, p2pkh.clone())]);
         let prev = outpoint(bitcoin_hashes::sha256d::Hash::hash(b"prev"), 0);
+        let extra = outpoint(bitcoin_hashes::sha256d::Hash::hash(b"extra"), 0);
         let tx = crate::transaction::Transaction::new(
             2,
             vec![tx_in(prev)],
@@ -1232,7 +1503,7 @@ mod tests {
         )
         .unwrap();
         let header = network.genesis();
-        let raw = build_raw_block(header, &[coinbase, tx]);
+        let raw = build_raw_block(header, &[coinbase.clone(), tx]);
         let info = header_info(header, 1, header.time, 2);
 
         assert_eq!(
@@ -1242,11 +1513,79 @@ mod tests {
 
         let underfunded = vec![(
             crate::transaction::NonNullOutPoint::new(prev).unwrap(),
-            forest_coin(1_000, p2pkh),
+            forest_coin(1_000, p2pkh.clone()),
         )];
         assert_eq!(
             super::compute_block_stats(&raw, underfunded, info, network),
             Err("Transaction fee is negative")
+        );
+
+        let duplicate_undo = vec![
+            (
+                crate::transaction::NonNullOutPoint::new(prev).unwrap(),
+                forest_coin(3_000, p2pkh.clone()),
+            ),
+            (
+                crate::transaction::NonNullOutPoint::new(prev).unwrap(),
+                forest_coin(3_000, p2pkh.clone()),
+            ),
+        ];
+        assert_eq!(
+            super::compute_block_stats(&raw, duplicate_undo, info, network),
+            Err("Undo data contains a duplicate spent output")
+        );
+
+        let leftover_undo = vec![
+            (
+                crate::transaction::NonNullOutPoint::new(prev).unwrap(),
+                forest_coin(3_000, p2pkh.clone()),
+            ),
+            (
+                crate::transaction::NonNullOutPoint::new(extra).unwrap(),
+                forest_coin(1_000, p2pkh.clone()),
+            ),
+        ];
+        assert_eq!(
+            super::compute_block_stats(&raw, leftover_undo, info, network),
+            Err("Undo data has unspent outputs")
+        );
+
+        let negative_output_tx = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(prev)],
+            vec![tx_out(-100, p2pkh.clone()), tx_out(2_000, p2pkh.clone())],
+            0,
+        )
+        .unwrap();
+        let neg_raw = build_raw_block(header, &[coinbase.clone(), negative_output_tx]);
+        let valid_undo = vec![(
+            crate::transaction::NonNullOutPoint::new(prev).unwrap(),
+            forest_coin(3_000, p2pkh.clone()),
+        )];
+        assert_eq!(
+            super::compute_block_stats(&neg_raw, valid_undo.clone(), info, network),
+            Err("Transaction output amount is out of range")
+        );
+
+        let op_ret_tx = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(prev)],
+            vec![tx_out(1_000, op_return_script(b"burn"))],
+            0,
+        )
+        .unwrap();
+        let spend_op_ret = crate::transaction::Transaction::new(
+            2,
+            vec![tx_in(outpoint(op_ret_tx.txid(), 0))],
+            vec![tx_out(500, p2pkh.clone())],
+            0,
+        )
+        .unwrap();
+        let burn_raw = build_raw_block(header, &[coinbase, op_ret_tx, spend_op_ret]);
+        let burn_info = header_info(header, 1, header.time, 3);
+        assert_eq!(
+            super::compute_block_stats(&burn_raw, valid_undo, burn_info, network),
+            Err("Undo data does not have a spent output")
         );
     }
 

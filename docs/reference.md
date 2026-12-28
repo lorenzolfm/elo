@@ -868,6 +868,10 @@ Blocks that spend only standard outputs stay below the limit, and verbosity 0 an
 the block. Another verbosity gets error `-8`. The coinbase transaction has no `fee` and no
 `prevout`.
 
+`getblockstats` computes per-block statistics on demand from the stored block and undo data. Blocks
+other than genesis require `--datadir`, and the same 4 MiB undo data limit applies (returning error
+`-1`, which Bitcoin Core does not do).
+
 In `getnetworkinfo`, `version` is always `230000`, the number of Bitcoin Core 23.0.0, because clients
 such as Core Lightning stop when the number is lower. `subversion` has the version of elo.
 
