@@ -817,12 +817,22 @@ progress continue. Send the request again later.
 | `Network` | `getpeerinfo` | Returns data about each connected network peer as a JSON array of objects. |
 | `Network` | `listbanned` | Returns the bans of setban. The addresses that elo discourages for misbehavior are not in the list. |
 | `Network` | `setban "subnet" "command" ( bantime absolute )` | Bans an address or a subnet, or lifts the ban. A ban disconnects the peers in the subnet and stops all dials to it. Bans are lost on a restart. |
+| `Rawtransactions` | `analyzepsbt "psbt"` | Analyzes and provides information about the current status of a PSBT and its inputs. |
+| `Rawtransactions` | `combinepsbt ["psbt",...]` | Combine multiple partially signed Bitcoin transactions into one transaction. |
+| `Rawtransactions` | `combinerawtransaction ["hexstring",...]` | Combine multiple partially signed transactions into one transaction. |
+| `Rawtransactions` | `converttopsbt "hexstring" ( permitsigdata iswitness )` | Converts a network serialized transaction to a PSBT. |
+| `Rawtransactions` | `createpsbt [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Creates a transaction in the Partially Signed Transaction format. |
+| `Rawtransactions` | `createrawtransaction [{"txid":"hex","vout":n,"sequence":n},...] [{"address":amount},{"data":"hex"},...] ( locktime replaceable )` | Create a transaction spending the given inputs and creating new outputs. |
+| `Rawtransactions` | `decodepsbt "psbt"` | Return a JSON object representing the serialized, base64-encoded partially signed Bitcoin transaction. |
 | `Rawtransactions` | `decoderawtransaction "hexstring" ( iswitness )` | Return a JSON object representing the serialized, hex-encoded transaction. |
 | `Rawtransactions` | `decodescript "hexstring"` | Decode a hex-encoded script. |
+| `Rawtransactions` | `finalizepsbt "psbt" ( extract )` | Finalize the inputs of a PSBT. If the transaction is fully signed, it will produce a network serialized transaction which can be broadcast with sendrawtransaction. |
 | `Rawtransactions` | `getrawtransaction "txid" ( verbosity "blockhash" )` | Return the raw transaction data as hex (verbosity 0), a JSON object (verbosity 1), or a JSON object with fee and prevout details (verbosity 2). A confirmed transaction requires --txindex or blockhash. |
+| `Rawtransactions` | `joinpsbts ["psbt",...]` | Joins multiple distinct PSBTs with different inputs and outputs into one PSBT with inputs and outputs from all of the PSBTs. |
 | `Rawtransactions` | `sendrawtransaction "hexstring" ( maxfeerate maxburnamount )` | Submits a raw transaction to the mempool and announces it to the peers that relay transactions. |
 | `Rawtransactions` | `submitpackage ["rawtx",...] ( maxfeerate maxburnamount )` | Submits a package of raw transactions to the mempool and announces accepted transactions to peers. |
 | `Rawtransactions` | `testmempoolaccept ["rawtx",...] ( maxfeerate )` | Returns whether the mempool would accept the raw transactions. The mempool does not change. |
+| `Rawtransactions` | `utxoupdatepsbt "psbt" ( ["",{"desc":"str","range":n or [n,n]},...] )` | Updates all segwit inputs and outputs in a PSBT with data from output descriptors, the UTXO set, txindex, or the mempool. |
 | `Util` | `estimatesmartfee conf_target ( "estimate_mode" )` | Estimates the fee rate that a transaction needs to begin confirmation within conf_target blocks. |
 | `Util` | `validateaddress "address"` | Return information about the given bitcoin address. |
 | `Zmq` | `getzmqnotifications` | Returns information about the active ZeroMQ notifications. |

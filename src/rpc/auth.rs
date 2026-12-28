@@ -17,7 +17,7 @@ const HASH_BYTES: usize = 32;
 
 const _: () = assert!(RPC_ALLOWIP_MAX > 0);
 const _: () = assert!(RPC_WHITELIST_MAX > 0);
-const _: () = assert!(super::RpcMethod::ALL.len() <= u64::BITS as usize);
+const _: () = assert!(super::RpcMethod::ALL.len() <= u128::BITS as usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RpcAllowIp(crate::ban::Subnet);
@@ -105,17 +105,17 @@ impl Default for RpcAllowList {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MethodSet(u64);
+struct MethodSet(u128);
 
 impl MethodSet {
     const EMPTY: MethodSet = MethodSet(0);
 
-    fn bit(method: super::RpcMethod) -> u64 {
+    fn bit(method: super::RpcMethod) -> u128 {
         let index = super::RpcMethod::ALL
             .iter()
             .position(|known| *known == method)
             .expect("RpcMethod::ALL has each method");
-        1_u64 << index
+        1_u128 << index
     }
 
     fn insert(&mut self, method: super::RpcMethod) {
