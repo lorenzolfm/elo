@@ -141,7 +141,7 @@ pub(super) const GET_TX_OUT_PROOF_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "gettxoutproof",
     synopsis: "gettxoutproof [\"txid\",...] ( \"blockhash\" )",
-    description: "Returns a hex-encoded proof that \"txid\" was included in a block.",
+    description: "Returns a hex-encoded proof that \"txid\" was included in a block. Omitting blockhash requires --txindex.",
     args: &GET_TX_OUT_PROOF_ARGS,
     result: "\"data\"    (string) A string that is a serialized, hex-encoded data for the proof.",
 };
@@ -479,8 +479,12 @@ fn parse_tx_out_proof(
             format!("argument must be hexadecimal string (not '{proof_hex}')"),
         )
     })?;
-    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw)
-        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "MerkleBlock decode failed"))?;
+    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw).ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_DESERIALIZATION_ERROR,
+            "MerkleBlock decode failed",
+        )
+    })?;
     let Some(extracted) = merkle_block.partial_tree.extract_matches() else {
         return Ok(ParsedTxOutProof::Invalid);
     };
@@ -965,7 +969,7 @@ impl super::Server {
                 if !self.indexes.txindex {
                     return Err(super::RpcError::new(
                         super::RPC_INVALID_ADDRESS_OR_KEY,
-                        "Transaction not yet in block",
+                        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash.",
                     ));
                 }
                 self.chain
@@ -1652,7 +1656,12 @@ mod tests {
                 "gettxoutproof",
                 &format!(r#"[["{spend0_txid}"]]"#)
             )),
-            (-5, String::from("Transaction not yet in block"))
+            (
+                -5,
+                String::from(
+                    "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash."
+                )
+            )
         );
         assert_eq!(
             err(&call(
@@ -1692,7 +1701,7 @@ mod tests {
                 "verifytxoutproof",
                 &format!(r#"["{with_trailing}"]"#)
             )),
-            (-1, String::from("MerkleBlock decode failed"))
+            (-22, String::from("MerkleBlock decode failed"))
         );
         assert_eq!(
             err(&call(&plain, "verifytxoutproof", r#"["zz"]"#)),
