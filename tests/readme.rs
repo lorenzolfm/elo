@@ -81,7 +81,13 @@ fn extract_help_flags(help: &str) -> std::collections::BTreeSet<String> {
     flags
 }
 
-fn scrape_live_metrics_families() -> Vec<(String, String)> {
+struct LiveMetrics {
+    families: Vec<(String, String)>,
+    connected_peer_roles: Vec<String>,
+    received_message_commands: Vec<String>,
+}
+
+fn scrape_live_metrics() -> LiveMetrics {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -151,16 +157,50 @@ fn scrape_live_metrics_families() -> Vec<(String, String)> {
         .split_once("\r\n\r\n")
         .expect("HTTP response separator in metrics scrape");
     let mut families = Vec::new();
+    let mut connected_peer_roles = Vec::new();
+    let mut received_message_commands = Vec::new();
     for line in payload.lines() {
         if let Some(rest) = line.strip_prefix("# TYPE ") {
             let mut parts = rest.split_whitespace();
             let name = parts.next().expect("metric name in # TYPE").to_owned();
             let kind = parts.next().expect("metric type in # TYPE").to_owned();
             families.push((name, kind));
+        } else if line.starts_with("elo_peers_connected{") {
+            let rest = line
+                .strip_prefix("elo_peers_connected{role=\"")
+                .unwrap_or_else(|| panic!("unexpected elo_peers_connected sample: {line}"));
+            let (role, _) = rest
+                .split_once("\"} ")
+                .unwrap_or_else(|| panic!("unterminated elo_peers_connected role label: {line}"));
+            assert!(!role.is_empty());
+            connected_peer_roles.push(role.to_owned());
+        } else if line.starts_with("elo_peer_received_messages_total{") {
+            let rest = line
+                .strip_prefix("elo_peer_received_messages_total{command=\"")
+                .unwrap_or_else(|| {
+                    panic!("unexpected elo_peer_received_messages_total sample: {line}")
+                });
+            let (command, _) = rest.split_once("\"} ").unwrap_or_else(|| {
+                panic!("unterminated elo_peer_received_messages_total command label: {line}")
+            });
+            assert!(!command.is_empty());
+            received_message_commands.push(command.to_owned());
         }
     }
     assert!(!families.is_empty(), "scraped zero metric families");
-    families
+    assert!(
+        !connected_peer_roles.is_empty(),
+        "scraped zero connected peer role labels"
+    );
+    assert!(
+        !received_message_commands.is_empty(),
+        "scraped zero received message command labels"
+    );
+    LiveMetrics {
+        families,
+        connected_peer_roles,
+        received_message_commands,
+    }
 }
 
 fn markdown_section<'a>(markdown: &'a str, heading: &str) -> &'a str {
@@ -653,31 +693,48 @@ fn backtick_tokens(text: &str) -> Vec<&str> {
     tokens
 }
 
-fn parse_table_rows(section: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut in_table = false;
-    let mut saw_separator = false;
+fn parse_section_tables(section: &str) -> Vec<Vec<Vec<String>>> {
+    assert!(!section.is_empty());
+    let mut tables = Vec::new();
+    let mut current: Option<(bool, Vec<Vec<String>>)> = None;
     for line in section.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            if !in_table {
-                in_table = true;
-                continue;
+            match &mut current {
+                None => {
+                    current = Some((false, Vec::new()));
+                }
+                Some((saw_separator, _)) if !*saw_separator => {
+                    *saw_separator = true;
+                }
+                Some((_, rows)) => {
+                    let cells: Vec<String> = trimmed[1..trimmed.len() - 1]
+                        .split('|')
+                        .map(|cell| cell.trim().to_owned())
+                        .collect();
+                    assert!(!cells.is_empty());
+                    rows.push(cells);
+                }
             }
-            if !saw_separator {
-                saw_separator = true;
-                continue;
-            }
-            let cells: Vec<String> = trimmed[1..trimmed.len() - 1]
-                .split('|')
-                .map(|cell| cell.trim().to_owned())
-                .collect();
-            rows.push(cells);
-        } else if in_table {
-            break;
+        } else if let Some((saw_separator, rows)) = current.take()
+            && saw_separator
+        {
+            tables.push(rows);
         }
     }
-    rows
+    if let Some((saw_separator, rows)) = current
+        && saw_separator
+    {
+        tables.push(rows);
+    }
+    tables
+}
+
+fn parse_table_rows(section: &str) -> Vec<Vec<String>> {
+    parse_section_tables(section)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 fn field_key_from_token(token: &str) -> Option<String> {
@@ -971,20 +1028,20 @@ fn check_exact_backtick_names(
     let mut actual = std::collections::BTreeSet::new();
     for token in backtick_tokens(clause) {
         if !actual.insert(token) {
-            return Err(format!("{context} lists duplicate index name '{token}'"));
+            return Err(format!("{context} lists duplicate name '{token}'"));
         }
     }
     let expected: std::collections::BTreeSet<&str> = expected_names.iter().copied().collect();
     assert_eq!(expected.len(), expected_names.len());
     if actual != expected {
         return Err(format!(
-            "{context} drifted from expected index names:\nexpected: {expected:#?}\nactual: {actual:#?}"
+            "{context} drifted from expected names:\nexpected: {expected:#?}\nactual: {actual:#?}"
         ));
     }
     Ok(())
 }
 
-fn check_table_row_index_names(
+fn check_table_row_label_names(
     reference: &str,
     section_name: &str,
     row_key: &str,
@@ -1023,7 +1080,7 @@ fn check_log_parity(reference: &str, logging_rs: &str) -> Result<(), String> {
         ));
     }
     let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
-    check_table_row_index_names(reference, "Log", "index", "(`name` is ", ")", &index_names)?;
+    check_table_row_label_names(reference, "Log", "index", "(`name` is ", ")", &index_names)?;
     Ok(())
 }
 
@@ -1055,15 +1112,19 @@ fn parse_reference_metrics_table(reference: &str) -> Result<Vec<(String, String)
     Ok(metrics)
 }
 
-fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<(), String> {
+fn check_metrics_parity(reference: &str, live: &LiveMetrics) -> Result<(), String> {
+    assert!(!live.families.is_empty());
+    assert!(!live.connected_peer_roles.is_empty());
+    assert!(!live.received_message_commands.is_empty());
     let documented = parse_reference_metrics_table(reference)?;
-    if documented != live {
+    if documented != live.families {
         return Err(format!(
-            "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {live:#?}\nactual: {documented:#?}"
+            "docs/reference.md Metrics table drifted from elo::metrics::Metrics:\nexpected: {:#?}\nactual: {documented:#?}",
+            live.families
         ));
     }
     let index_names = elo::index::IndexName::ALL.map(elo::index::IndexName::name);
-    check_table_row_index_names(
+    check_table_row_label_names(
         reference,
         "Metrics",
         "elo_index_enabled",
@@ -1071,6 +1132,239 @@ fn check_metrics_parity(reference: &str, live: &[(String, String)]) -> Result<()
         ")",
         &index_names,
     )?;
+    let role_names = elo::peer_manager::PeerRole::ALL.map(elo::peer_manager::PeerRole::name);
+    let scraped_roles: Vec<&str> = live
+        .connected_peer_roles
+        .iter()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(scraped_roles.as_slice(), role_names.as_slice());
+    check_table_row_label_names(
+        reference,
+        "Metrics",
+        "elo_peers_connected",
+        "by `role` (",
+        ")",
+        &role_names,
+    )?;
+    let command_names: Vec<&str> = live
+        .received_message_commands
+        .iter()
+        .map(String::as_str)
+        .collect();
+    check_table_row_label_names(
+        reference,
+        "Metrics",
+        "elo_peer_received_messages_total",
+        "The `command` label is ",
+        " for each other command",
+        &command_names,
+    )?;
+    Ok(())
+}
+
+fn format_grouped_usize(value: usize) -> String {
+    let digits = value.to_string();
+    assert!(!digits.is_empty());
+    let mut grouped = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        let remaining = digits.len() - index;
+        if index > 0 && remaining.is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    assert!(grouped.len() >= digits.len());
+    assert!(!grouped.starts_with(','));
+    grouped
+}
+
+fn format_exact_mib(bytes: usize) -> String {
+    const MIB: usize = 1024 * 1024;
+    assert!(bytes > 0);
+    assert!(bytes.is_multiple_of(MIB));
+    format!("`{} MiB`", bytes / MIB)
+}
+
+fn format_exact_secs(duration: std::time::Duration) -> String {
+    assert!(!duration.is_zero());
+    assert_eq!(duration.subsec_nanos(), 0);
+    format!("`{} s`", duration.as_secs())
+}
+
+fn electrum_family_matches(family: &str, method: &str) -> bool {
+    assert!(!family.is_empty());
+    assert!(!method.is_empty());
+    match family.strip_suffix(".*") {
+        Some(prefix) => {
+            method.starts_with(prefix) && method.as_bytes().get(prefix.len()) == Some(&b'.')
+        }
+        None => method == family,
+    }
+}
+
+fn check_electrum_methods_table(rows: &[Vec<String>]) -> Result<(), String> {
+    if rows.is_empty() {
+        return Err("docs/reference.md Electrum methods table is empty".to_owned());
+    }
+    for method in elo::electrum::Method::ALL {
+        assert_eq!(elo::electrum::Method::parse(method.name()), Some(method));
+    }
+    let mut documented = std::collections::BTreeSet::new();
+    for row in rows {
+        if row.len() != 2 {
+            return Err(format!(
+                "expected 2 columns in Electrum methods table row: {row:?}"
+            ));
+        }
+        let families = backtick_tokens(&row[0]);
+        if families.len() != 1 {
+            return Err(format!(
+                "expected a single backtick family name in Electrum methods row: {row:?}"
+            ));
+        }
+        let family = families[0];
+        let methods = backtick_tokens(&row[1]);
+        if methods.is_empty() {
+            return Err(format!("Electrum methods row '{family}' lists no methods"));
+        }
+        for method in methods {
+            if !electrum_family_matches(family, method) {
+                return Err(format!(
+                    "Electrum method '{method}' does not belong to family '{family}'"
+                ));
+            }
+            if !documented.insert(method) {
+                return Err(format!(
+                    "docs/reference.md Electrum methods table lists duplicate method '{method}'"
+                ));
+            }
+        }
+    }
+    let expected: std::collections::BTreeSet<&str> = elo::electrum::Method::ALL
+        .iter()
+        .map(|method| method.name())
+        .collect();
+    assert_eq!(expected.len(), elo::electrum::Method::ALL.len());
+    if documented != expected {
+        return Err(format!(
+            "docs/reference.md Electrum methods table drifted from elo::electrum::Method:\nexpected: {expected:#?}\nactual: {documented:#?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_electrum_limits_table(rows: &[Vec<String>]) -> Result<(), String> {
+    let expected = vec![
+        (
+            "Concurrent connections".to_owned(),
+            format!("`{}`", format_grouped_usize(elo::electrum::CONNECTIONS_MAX)),
+        ),
+        (
+            "Subscriptions per connection".to_owned(),
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::SUBSCRIPTIONS_PER_CONNECTION_MAX)
+            ),
+        ),
+        (
+            "Batch requests per JSON-RPC batch".to_owned(),
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::BATCH_REQUESTS_MAX)
+            ),
+        ),
+        (
+            "Request line cap".to_owned(),
+            format_exact_mib(elo::electrum::REQUEST_LINE_BYTES_MAX),
+        ),
+        (
+            "Response cap".to_owned(),
+            format_exact_mib(elo::electrum::RESPONSE_BYTES_MAX),
+        ),
+        (
+            "Headers per `blockchain.block.headers` call".to_owned(),
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::BLOCK_HEADERS_COUNT_MAX)
+            ),
+        ),
+        (
+            "Script hash candidates".to_owned(),
+            format!(
+                "`{}`",
+                format_grouped_usize(elo::electrum::SCRIPT_HASH_CANDIDATES_MAX)
+            ),
+        ),
+        (
+            "Unsubscribed idle timeout".to_owned(),
+            format_exact_secs(elo::electrum::IDLE_TIMEOUT_UNSUBSCRIBED),
+        ),
+        (
+            "Subscribed idle timeout".to_owned(),
+            format_exact_secs(elo::electrum::IDLE_TIMEOUT_SUBSCRIBED),
+        ),
+        (
+            "Write timeout".to_owned(),
+            format_exact_secs(elo::electrum::WRITE_TIMEOUT),
+        ),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut actual = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.len() != 2 {
+            return Err(format!(
+                "expected 2 columns in Electrum limits table row: {row:?}"
+            ));
+        }
+        if !seen.insert(row[0].as_str()) {
+            return Err(format!(
+                "duplicate limit '{}' in docs/reference.md Electrum limits table",
+                row[0]
+            ));
+        }
+        actual.push((row[0].clone(), row[1].clone()));
+    }
+    assert_eq!(seen.len(), actual.len());
+    if actual != expected {
+        return Err(format!(
+            "docs/reference.md Electrum limits table drifted from elo::electrum:\nexpected: {expected:#?}\nactual: {actual:#?}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_electrum_parity(reference: &str) -> Result<(), String> {
+    assert!(!reference.is_empty());
+    let section = markdown_section(reference, "Electrum");
+    let protocol_version = format!("protocol version `{}`", elo::electrum::PROTOCOL_VERSION);
+    let negotiated_version = format!(
+        "negotiates protocol `{}` only",
+        elo::electrum::PROTOCOL_VERSION
+    );
+    for required in [
+        protocol_version.as_str(),
+        negotiated_version.as_str(),
+        "`--electrum",
+        "`--electrumindex`",
+        "`--txindex`",
+        "`--datadir`",
+    ] {
+        if !section.contains(required) {
+            return Err(format!(
+                "docs/reference.md Electrum section missing '{required}'"
+            ));
+        }
+    }
+    let tables = parse_section_tables(section);
+    if tables.len() != 2 {
+        return Err(format!(
+            "docs/reference.md Electrum section expected 2 tables, found {}",
+            tables.len()
+        ));
+    }
+    check_electrum_methods_table(&tables[0])?;
+    check_electrum_limits_table(&tables[1])?;
     Ok(())
 }
 
@@ -1490,8 +1784,14 @@ fn reference_log_table_matches_logging() {
 #[test]
 fn reference_metrics_table_matches_metrics() {
     let reference = manifest_file("docs/reference.md");
-    let live = scrape_live_metrics_families();
+    let live = scrape_live_metrics();
     check_metrics_parity(&reference, &live).unwrap();
+}
+
+#[test]
+fn reference_electrum_limits_match_electrum() {
+    let reference = manifest_file("docs/reference.md");
+    check_electrum_parity(&reference).unwrap();
 }
 
 #[test]
@@ -1512,7 +1812,7 @@ fn drift_checks_detect_removed_interfaces() {
     let config_rs = manifest_file("src/config.rs");
     let logging_rs = manifest_file("src/logging.rs");
     let help = run_help();
-    let live = scrape_live_metrics_families();
+    let live = scrape_live_metrics();
     let live_rpc = scrape_live_rpc_methods();
 
     let broken_anchor = readme.replacen("(docs/reference.md#log)", "(docs/reference.md#logs)", 1);
@@ -1741,5 +2041,105 @@ fn drift_checks_detect_removed_interfaces() {
         let mutated = reference.replacen(getindexinfo_paragraph, &mutated_paragraph, 1);
         assert_ne!(mutated, reference);
         assert!(check_rpc_parity(&mutated, &live_rpc).is_err());
+    }
+
+    let peers_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_peers_connected` |"))
+        .expect("missing elo_peers_connected metric row in docs/reference.md");
+    for role in elo::peer_manager::PeerRole::ALL {
+        let token = format!("`{}`", role.name());
+        let mutated_row = peers_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, peers_metric_row);
+        let mutated = reference.replacen(peers_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+    for replacement in ["`inbound`, `stale`", "`inbound`, `inbound`"] {
+        let mutated_row = peers_metric_row.replacen("`inbound`", replacement, 1);
+        assert_ne!(mutated_row, peers_metric_row);
+        let mutated = reference.replacen(peers_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    let messages_metric_row = reference
+        .lines()
+        .find(|line| line.starts_with("| `elo_peer_received_messages_total` |"))
+        .expect("missing elo_peer_received_messages_total metric row in docs/reference.md");
+    for command in ["sendcmpct", "cmpctblock", "getblocktxn", "blocktxn"] {
+        let token = format!("`{command}`");
+        let mutated_row = messages_metric_row.replacen(&token, "`omitted`", 1);
+        assert_ne!(mutated_row, messages_metric_row);
+        let mutated = reference.replacen(messages_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+    for replacement in ["`blocktxn`, `stale`", "`blocktxn`, `blocktxn`"] {
+        let mutated_row = messages_metric_row.replacen("`blocktxn`", replacement, 1);
+        assert_ne!(mutated_row, messages_metric_row);
+        let mutated = reference.replacen(messages_metric_row, &mutated_row, 1);
+        assert_ne!(mutated, reference);
+        assert!(check_metrics_parity(&mutated, &live).is_err());
+    }
+
+    for (from, to) in [
+        ("protocol version `1.4`", "protocol version `1.5`"),
+        (
+            "negotiates protocol `1.4` only",
+            "negotiates protocol `1.5` only",
+        ),
+        (", `server.features`", ""),
+        ("`server.features`", "`server.features`, `server.stale`"),
+        ("`server.features`", "`server.features`, `server.features`"),
+        (
+            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |",
+            "| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features`, `blockchain.relayfee` |\n| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee` |",
+        ),
+        (
+            "| Concurrent connections | `64` |",
+            "| Concurrent connections | `32` |",
+        ),
+        (
+            "| Subscriptions per connection | `4,096` |",
+            "| Subscriptions per connection | `2,048` |",
+        ),
+        (
+            "| Batch requests per JSON-RPC batch | `4,096` |",
+            "| Batch requests per JSON-RPC batch | `2,048` |",
+        ),
+        (
+            "| Request line cap | `1 MiB` |",
+            "| Request line cap | `2 MiB` |",
+        ),
+        ("| Response cap | `4 MiB` |", "| Response cap | `8 MiB` |"),
+        (
+            "| Headers per `blockchain.block.headers` call | `2,016` |",
+            "| Headers per `blockchain.block.headers` call | `1,008` |",
+        ),
+        (
+            "| Script hash candidates | `10,000` |",
+            "| Script hash candidates | `5,000` |",
+        ),
+        (
+            "| Unsubscribed idle timeout | `30 s` |",
+            "| Unsubscribed idle timeout | `15 s` |",
+        ),
+        (
+            "| Subscribed idle timeout | `600 s` |",
+            "| Subscribed idle timeout | `300 s` |",
+        ),
+        ("| Write timeout | `30 s` |", "| Write timeout | `15 s` |"),
+        (
+            "| Write timeout | `30 s` |",
+            "| Write timeout | `30 s` |\n| Extra limit | `1` |",
+        ),
+        (
+            "| Write timeout | `30 s` |",
+            "| Write timeout | `30 s` |\n| Write timeout | `30 s` |",
+        ),
+    ] {
+        let mutated = mutated(&reference, from, to);
+        assert!(check_electrum_parity(&mutated).is_err(), "{from} -> {to}");
     }
 }

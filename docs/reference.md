@@ -125,6 +125,14 @@ chain stays across connections (and on disk with `--datadir`), so the next
 connection syncs from its tip. A chain below
 the minimum work starts again from genesis.
 
+Inbound P2P connections are off by default unless `--listen` or `--bind` is set (and `--no-listen`
+is not set). When listening with available inbound slots within `--maxconnections` (default `135`),
+elo accepts incoming connections, rejects banned, discouraged, or duplicate addresses, and evicts
+an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
+unless `--v1` is set, and with unpruned persistent storage (`--datadir` without `--prune`) also
+advertises `NODE_NETWORK` and `NODE_WITNESS`. Inbound peers appear with `role="inbound"` in metrics
+and `role=inbound` in logs.
+
 ## CLI
 
 ```sh
@@ -175,8 +183,8 @@ while `--rpc-whitelist-default` restores the default of allowing all methods (ov
 configuration; both require `--rpc`). See [Access control](#access-control).
 `--rest` serves the [REST interface](#rest) on the RPC address and requires `--rpc`, while
 `--no-rest` turns it off when `rest = true` is set in configuration.
-`--electrum [<ip>:]<port>` serves the Electrum 1.4 JSON-RPC protocol over plain TCP and requires
-`--electrumindex`. Terminate TLS in front of it with a reverse proxy when remote access is needed.
+`--electrum [<ip>:]<port>` serves the [Electrum 1.4](#electrum) JSON-RPC protocol over plain TCP and requires
+`--electrumindex` (which requires `--txindex` and `--datadir`). Terminate TLS in front of it with a reverse proxy when remote access is needed.
 `--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
 `--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
 `--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
@@ -197,6 +205,15 @@ sequence of a topic shows how many messages a subscriber lost.
 elo verifies every script of every block. `--v1` forces the
 v1 P2P transport instead of trying BIP324 v2 with v1 fallback, while `--no-v1`
 restores BIP324 v2 with v1 fallback when `v1 = true` is set in configuration.
+`--listen` enables inbound P2P connections (off by default unless `--listen` or `--bind` is set),
+while `--no-listen` disables them when enabled in configuration (mutually exclusive with `--listen`).
+`--bind <ip>[:<port>]` sets the bind address for inbound P2P connections (implies `--listen` unless
+`--no-listen` is set; default `0.0.0.0:<port>`). `--port <port>` sets the default TCP port for
+inbound P2P connections (`1..=65535`; defaults to the network port: `8333` on `mainnet`, `48333` on
+`testnet4`, `38333` on `signet`, and `18444` on `regtest`). `--maxconnections <count>` sets the
+maximum total P2P connections including inbound slots (`1..=135`, default `135`). Inbound slots equal
+`--maxconnections` minus the reserved outbound and manual slots (within the `135` total cap); if no
+inbound slots remain, elo does not start a P2P listener.
 `--blockfilterindex`, `--txindex`, `--electrumindex`, `--nursery-bytes <bytes>`, and `--prune <MiB>` require `--datadir`, and `--electrumindex` also requires `--txindex`. `--prune` accepts `0` (disabled, default), `1` (manual pruning via `pruneblockchain`), or an integer `>= 550` (automatic pruning target in MiB), and cannot be combined with `--txindex` or `--electrumindex`.
 `--mempool-bytes <bytes>` bounds the memory of the mempool, 300 MB by default.
 With `--datadir`, the mempool stays across a restart. See [Transaction relay](#transaction-relay).
@@ -549,7 +566,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_v2_fallbacks_total` | counter | Plaintext v1 retries after a BIP324 v2 handshake, including failed retries |
 | `elo_peer_stall_seconds` | gauge | The age in seconds of the longest active peer stall warning, or 0 when no stall is active |
 | `elo_reconnects_total` | counter | Each failed lookup, dial or handshake and each connection that ended, after which elo waits and dials again |
-| `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, or `manual`) |
+| `elo_peers_connected` | gauge | The connected peers, by `role` (`outbound_full`, `block_relay_only`, `feeler`, `manual`, or `inbound`) |
 | `elo_peer_outbound_groups` | gauge | The distinct network groups among automatic outbound peers |
 | `elo_peer_outbound_asns` | gauge | The distinct ASNs mapped by ASMap among automatic outbound peers |
 | `elo_peers_discouraged` | gauge | The distinct peer IP addresses currently discouraged for misbehavior |
@@ -558,7 +575,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `notfound`, `feefilter`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
@@ -723,13 +740,14 @@ return HTTP `200` with an `error` object. JSON-RPC 1.0 errors use legacy HTTP st
 
 Missing or invalid credentials return `401` regardless of body length. Request bodies are capped at
 1 MiB, so that the largest standard transaction fits in hex, or at 9,048,576 bytes for a single
-`submitblock` or `generateblock` request, so that a block of maximum weight fits in hex. A longer
+`submitblock`, `generateblock`, or `getblocktemplate` (block proposal) request, so that a block of maximum weight fits in hex. A longer
 body gets `413`. A body has a `Content-Length` or, in HTTP/1.1,
 `Transfer-Encoding: chunked`. A chunked body has at most 65,536 chunks, chunk size lines of at most 256 bytes
 and trailers of at most 4 KiB, and elo ignores its chunk extensions and trailers. A malformed chunk, or a request
 with both headers, gets `400`, and another transfer coding gets `501`. Batches exceeding 4,096 requests or 16 MiB of serialized replies
 return HTTP `400`. Each request/response exchange times out after 30 s, except while a
-[wait request](#waiting-for-blocks) waits or [`gettxoutsetinfo`](#unspent-outputs) reads. Call `help "<command>"`
+[wait request](#waiting-for-blocks) (`wait*`) waits, [`gettxoutsetinfo`, `dumptxoutset`, or `loadtxoutset`](#unspent-outputs) runs, or
+`getblocktemplate` waits on `longpollid`. Call `help "<command>"`
 for argument types, defaults, parameter aliases, and return schemas.
 
 An HTTP/1.1 connection stays open after its reply for the next request, up to 128 requests, unless the
@@ -854,7 +872,7 @@ A reorganization is also a change of the best block: the reply comes when the ne
 more work than the old one, not while elo disconnects blocks. `waitforblock` returns when the block is anywhere
 in the best chain, while Bitcoin Core returns only while that block is the tip.
 
-At most 16 requests wait at a time, `gettxoutsetinfo` requests included, apart from the 32 connections that serve other requests. One more
+At most 16 requests wait at a time — covering `wait*` (`waitfornewblock`, `waitforblock`, `waitforblockheight`), `gettxoutsetinfo`, `dumptxoutset`, `loadtxoutset`, and `getblocktemplate` with `longpollid` — apart from the 32 connections that serve other requests. One more
 gets error `-1`. elo closes the connection after a request that waited, and ends the wait when the
 client closes its side of the connection. It also closes the connection when the client keeps sending
 data during the wait. A wait method in a batch gets error `-32600`.
@@ -880,6 +898,13 @@ elo makes one scan at a time, and the next request waits for it. A scan uses one
 the connection or elo stops. A `gettxoutsetinfo` in a batch gets error `-32600`. During the initial sync, elo can
 write over the part of the set that a scan reads. elo then starts the scan again one time, and a second
 failure gives error `-32603`. Send the request again when the sync is complete.
+
+`dumptxoutset` and `loadtxoutset` write and load AssumeUTXO snapshots. Both require `--datadir` and
+confine snapshot files inside the node data directory: relative paths resolve under `--datadir`, and
+absolute paths must lie inside `--datadir`. Both reject `..` path traversal, symlinks (and parent
+paths escaping `--datadir`), directories, trailing `/`, empty paths, and NUL bytes. Like
+`gettxoutsetinfo`, both use one of the 16 slots in the [wait pool](#waiting-for-blocks), are exempt
+from the 30 s exchange timeout, and are not available in a batch (returning error `-32600`).
 
 ### Peer control
 
@@ -978,7 +1003,8 @@ indexes as they were.
 `getblocktemplate` implements BIP 22, BIP 23, BIP 9, and BIP 145 block template assembly. Callers
 must pass `{"rules": ["segwit"]}` when SegWit is active. On non-regtest networks, it returns error
 `-9` when no peers are connected and error `-10` during initial block download. With `longpollid`
-set to the value returned by a previous template, the request waits (exempt from the 30 s exchange
+set to the value returned by a previous template, the request uses one of the 16 slots in the
+[wait pool](#waiting-for-blocks) and waits (exempt from the 30 s exchange
 timeout) until a new tip connects or the mempool changes. With `mode` set to `"proposal"` and `data`
 set to a serialized block in hex, elo checks the block against consensus rules (excluding proof of
 work) without connecting it and returns `null` when valid or a reject reason string otherwise.
@@ -1035,6 +1061,46 @@ includes the JSON of a block, which has its confirmations and the next block.
 
 elo does not have the other REST paths of Bitcoin Core: `tx`, `getutxos`, `mempool`,
 `blockfilter`, `blockfilterheaders`, `spenttxouts` and `deploymentinfo`.
+
+## Electrum
+
+With `--electrum [<ip>:]<port>`, elo serves the Electrum protocol version `1.4` over plain TCP as
+newline-delimited JSON-RPC 2.0. A port alone or `localhost:<port>` binds `127.0.0.1:<port>` without
+a DNS lookup. Before it dials, elo logs an `electrum` line with the bound `address`.
+
+`--electrum` requires `--electrumindex`, which in turn requires `--txindex` and `--datadir` (and
+cannot be combined with `--prune`). For example:
+
+```sh
+elo --datadir /path/to/datadir --txindex --electrumindex --electrum 127.0.0.1:50001 mainnet
+```
+
+The listener speaks plain TCP only and has no built-in TLS. Keep `--electrum` on loopback and
+terminate TLS in front of it with a reverse proxy when remote access is needed.
+
+`server.version` negotiates protocol `1.4` only and rejects other versions. elo implements these
+Electrum 1.4 method families:
+
+| Family | Methods |
+| --- | --- |
+| `server.*` | `server.version`, `server.banner`, `server.donation_address`, `server.peers.subscribe`, `server.ping`, `server.features` |
+| `blockchain.*` | `blockchain.headers.subscribe`, `blockchain.block.header`, `blockchain.block.headers`, `blockchain.scripthash.get_history`, `blockchain.scripthash.get_balance`, `blockchain.scripthash.listunspent`, `blockchain.scripthash.get_mempool`, `blockchain.scripthash.subscribe`, `blockchain.scripthash.unsubscribe`, `blockchain.transaction.get`, `blockchain.transaction.get_merkle`, `blockchain.transaction.id_from_pos`, `blockchain.transaction.broadcast`, `blockchain.transaction.broadcast_package`, `blockchain.estimatefee`, `blockchain.relayfee` |
+| `mempool.get_fee_histogram` | `mempool.get_fee_histogram` |
+
+These operational limits are fixed at compile time:
+
+| Limit | Value |
+| --- | --- |
+| Concurrent connections | `64` |
+| Subscriptions per connection | `4,096` |
+| Batch requests per JSON-RPC batch | `4,096` |
+| Request line cap | `1 MiB` |
+| Response cap | `4 MiB` |
+| Headers per `blockchain.block.headers` call | `2,016` |
+| Script hash candidates | `10,000` |
+| Unsubscribed idle timeout | `30 s` |
+| Subscribed idle timeout | `600 s` |
+| Write timeout | `30 s` |
 
 ## Transaction relay
 
