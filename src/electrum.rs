@@ -9,6 +9,9 @@ use crate::serialize::{Decode, Encode};
 
 pub const CONNECTIONS_MAX: usize = 64;
 
+const CONNECTIONS_MAX_NON_ZERO: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(CONNECTIONS_MAX).unwrap();
+
 const LISTEN_BACKLOG: u32 = 64;
 
 pub const SUBSCRIPTIONS_PER_CONNECTION_MAX: usize = 4_096;
@@ -38,6 +41,8 @@ pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::
 pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
 
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+const FAILURE_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -103,9 +108,194 @@ const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
 const _: () = assert!(IDLE_TIMEOUT_UNSUBSCRIBED.subsec_nanos() == 0);
 const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.subsec_nanos() == 0);
 const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.as_nanos() > IDLE_TIMEOUT_UNSUBSCRIBED.as_nanos());
+const _: () = assert!(!FAILURE_LOG_INTERVAL.is_zero());
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
 const _: () = assert!(crate::policy::MIN_RELAY_FEE_SAT_PER_KVB <= i64::MAX as u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Accept,
+    Io,
+    Timeout,
+    Busy,
+}
+
+impl Failure {
+    pub(crate) const ALL: [Failure; 4] = [
+        Failure::Accept,
+        Failure::Io,
+        Failure::Timeout,
+        Failure::Busy,
+    ];
+
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Failure::Accept => "accept",
+            Failure::Io => "io",
+            Failure::Timeout => "timeout",
+            Failure::Busy => "busy",
+        }
+    }
+
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Failure::Accept => 0,
+            Failure::Io => 1,
+            Failure::Timeout => 2,
+            Failure::Busy => 3,
+        }
+    }
+}
+
+#[derive(Default)]
+struct FailureLogThrottle {
+    last: Option<tokio::time::Instant>,
+}
+
+impl FailureLogThrottle {
+    fn should_emit(&mut self, now: tokio::time::Instant) -> bool {
+        assert!(!FAILURE_LOG_INTERVAL.is_zero());
+        let emit = self.last.is_none_or(|last_time| {
+            now.saturating_duration_since(last_time) >= FAILURE_LOG_INTERVAL
+        });
+        if emit {
+            self.last = Some(now);
+        }
+        assert!(self.last.is_some());
+        emit
+    }
+}
+
+trait Telemetry {
+    type Error;
+
+    fn set_connections(&self, count: usize);
+
+    fn record_failure(&self, failure: Failure);
+
+    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error>;
+}
+
+struct NoopTelemetry;
+
+impl Telemetry for NoopTelemetry {
+    type Error = std::convert::Infallible;
+
+    fn set_connections(&self, _count: usize) {}
+
+    fn record_failure(&self, _failure: Failure) {}
+
+    fn log(&mut self, _event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct LiveTelemetry<'a, F> {
+    metrics: &'a crate::metrics::Metrics,
+    on_log: F,
+}
+
+impl<E, F> Telemetry for LiveTelemetry<'_, F>
+where
+    F: FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+{
+    type Error = E;
+
+    fn set_connections(&self, count: usize) {
+        self.metrics.set_electrum_connections(count);
+    }
+
+    fn record_failure(&self, failure: Failure) {
+        self.metrics.electrum_failed(failure);
+    }
+
+    fn log(&mut self, event: &crate::logging::Event<'_>) -> Result<(), Self::Error> {
+        (self.on_log)(event)
+    }
+}
+
+fn record_accept_error<T: Telemetry>(
+    throttle: &mut FailureLogThrottle,
+    telemetry: &mut T,
+    now: tokio::time::Instant,
+) -> Result<(), T::Error> {
+    telemetry.record_failure(Failure::Accept);
+    if throttle.should_emit(now) {
+        telemetry.log(&crate::logging::Event::ElectrumFailure {
+            kind: Failure::Accept,
+        })?;
+    }
+    Ok(())
+}
+
+fn handle_joined<T: Telemetry>(
+    joined: Result<Option<Failure>, tokio::task::JoinError>,
+    active_len: usize,
+    is_saturated: &mut bool,
+    telemetry: &T,
+) {
+    assert!(active_len <= CONNECTIONS_MAX);
+    match joined {
+        Ok(Some(failure)) => telemetry.record_failure(failure),
+        Ok(None) => {}
+        Err(error) => {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
+    }
+    telemetry.set_connections(active_len);
+    if active_len < CONNECTIONS_MAX {
+        *is_saturated = false;
+    }
+}
+
+fn classify_write_error(error: &std::io::Error) -> Failure {
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        Failure::Timeout
+    } else {
+        Failure::Io
+    }
+}
+
+enum ServeEvent {
+    Shutdown,
+    Joined(Result<Option<Failure>, tokio::task::JoinError>),
+    AcceptWaitDone,
+    Accepted(Result<(tokio::net::TcpStream, std::net::SocketAddr), std::io::Error>),
+}
+
+async fn next_serve_event(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    listener: &tokio::net::TcpListener,
+    active: &mut tokio::task::JoinSet<Option<Failure>>,
+    accept_wait: &mut Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+) -> ServeEvent {
+    let stop = wait_for_shutdown(shutdown);
+    let mut stop = std::pin::pin!(stop);
+    std::future::poll_fn(|context| {
+        if stop.as_mut().poll(context).is_ready() {
+            return std::task::Poll::Ready(ServeEvent::Shutdown);
+        }
+        if !active.is_empty()
+            && let std::task::Poll::Ready(Some(joined)) = active.poll_join_next(context)
+        {
+            return std::task::Poll::Ready(ServeEvent::Joined(joined));
+        }
+        if let Some(wait) = accept_wait.as_mut() {
+            if wait.as_mut().poll(context).is_ready() {
+                return std::task::Poll::Ready(ServeEvent::AcceptWaitDone);
+            }
+            return std::task::Poll::Pending;
+        }
+        match listener.poll_accept(context) {
+            std::task::Poll::Ready(result) => std::task::Poll::Ready(ServeEvent::Accepted(result)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
 
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("usize fits in u64")
@@ -171,34 +361,97 @@ impl Server {
     pub async fn serve(
         self,
         listener: tokio::net::TcpListener,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(CONNECTIONS_MAX));
-        let mut active = tokio::task::JoinSet::new();
+        let Ok(()) = self.serve_with(listener, shutdown, NoopTelemetry).await;
+    }
+
+    pub async fn serve_with_telemetry<E>(
+        self,
+        listener: tokio::net::TcpListener,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        metrics: &crate::metrics::Metrics,
+        on_log: impl FnMut(&crate::logging::Event<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.serve_with(listener, shutdown, LiveTelemetry { metrics, on_log })
+            .await
+    }
+
+    async fn serve_with<T: Telemetry>(
+        self,
+        listener: tokio::net::TcpListener,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        mut telemetry: T,
+    ) -> Result<(), T::Error> {
+        let mut active: tokio::task::JoinSet<Option<Failure>> = tokio::task::JoinSet::new();
+        let mut accept_wait: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+        let mut accept_failure_throttle = FailureLogThrottle::default();
+        let mut is_saturated = false;
+        let mut loop_error = None;
+        telemetry.set_connections(0);
         loop {
-            while active.try_join_next().is_some() {}
-            let accepted = race_shutdown(&mut shutdown, listener.accept()).await;
-            let Some(result) = accepted else {
-                break;
-            };
-            let Ok((stream, _peer)) = result else {
-                if race_shutdown(&mut shutdown, tokio::time::sleep(ACCEPT_ERROR_BACKOFF))
-                    .await
-                    .is_none()
-                {
-                    break;
+            while let Some(joined) = active.try_join_next() {
+                handle_joined(joined, active.len(), &mut is_saturated, &telemetry);
+            }
+            match next_serve_event(&mut shutdown, &listener, &mut active, &mut accept_wait).await {
+                ServeEvent::Shutdown => break,
+                ServeEvent::Joined(joined) => {
+                    handle_joined(joined, active.len(), &mut is_saturated, &telemetry);
                 }
-                continue;
-            };
-            let Ok(permit) = std::sync::Arc::clone(&connections).try_acquire_owned() else {
-                drop(stream);
-                continue;
-            };
-            let server = self.clone();
-            let conn_shutdown = shutdown.clone();
-            active.spawn(serve_connection(server, stream, conn_shutdown, permit));
+                ServeEvent::AcceptWaitDone => {
+                    accept_wait = None;
+                }
+                ServeEvent::Accepted(Err(_)) => {
+                    if let Err(error) = record_accept_error(
+                        &mut accept_failure_throttle,
+                        &mut telemetry,
+                        tokio::time::Instant::now(),
+                    ) {
+                        loop_error = Some(error);
+                        break;
+                    }
+                    accept_wait = Some(Box::pin(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)));
+                }
+                ServeEvent::Accepted(Ok((stream, _peer))) => {
+                    while let Some(joined) = active.try_join_next() {
+                        handle_joined(joined, active.len(), &mut is_saturated, &telemetry);
+                    }
+                    if active.len() >= CONNECTIONS_MAX {
+                        assert_eq!(active.len(), CONNECTIONS_MAX);
+                        drop(stream);
+                        telemetry.record_failure(Failure::Busy);
+                        if !is_saturated {
+                            is_saturated = true;
+                            if let Err(error) =
+                                telemetry.log(&crate::logging::Event::ElectrumSaturated {
+                                    limit: CONNECTIONS_MAX_NON_ZERO,
+                                })
+                            {
+                                loop_error = Some(error);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let server = self.clone();
+                    let conn_shutdown = shutdown.clone();
+                    active.spawn(serve_connection(server, stream, conn_shutdown));
+                    assert!(active.len() <= CONNECTIONS_MAX);
+                    telemetry.set_connections(active.len());
+                }
+            }
         }
-        let drain = async { while active.join_next().await.is_some() {} };
+        if let Some(error) = loop_error {
+            active.abort_all();
+            while active.join_next().await.is_some() {}
+            telemetry.set_connections(0);
+            return Err(error);
+        }
+        let drain = async {
+            while let Some(joined) = active.join_next().await {
+                handle_joined(joined, active.len(), &mut is_saturated, &telemetry);
+            }
+        };
         if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, drain)
             .await
             .is_err()
@@ -206,6 +459,8 @@ impl Server {
             active.abort_all();
             while active.join_next().await.is_some() {}
         }
+        telemetry.set_connections(0);
+        Ok(())
     }
 }
 
@@ -290,7 +545,7 @@ enum ConnectionEvent {
 }
 
 enum LineProcessOutcome {
-    Close,
+    Close(Option<Failure>),
     NoRequest,
     Processed,
 }
@@ -299,13 +554,14 @@ async fn serve_connection(
     server: Server,
     mut stream: tokio::net::TcpStream,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-) {
+) -> Option<Failure> {
     let _ = stream.set_nodelay(true);
-    let _ = race_shutdown(&mut shutdown, run_connection(&server, &mut stream)).await;
+    race_shutdown(&mut shutdown, run_connection(&server, &mut stream))
+        .await
+        .flatten()
 }
 
-async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
+async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) -> Option<Failure> {
     let mut snapshot_rx = server.chain.watch_receiver();
     let mut deltas_rx: Option<tokio::sync::broadcast::Receiver<crate::mempool::ScriptDelta>> = None;
     let mut state = ConnectionState::default();
@@ -324,9 +580,10 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
         .await;
 
         match event {
-            ConnectionEvent::SnapshotClosed | ConnectionEvent::IdleTimeout => break,
+            ConnectionEvent::SnapshotClosed => return None,
+            ConnectionEvent::IdleTimeout => return Some(Failure::Timeout),
             ConnectionEvent::Readable => match stream.try_read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => return None,
                 Ok(n) => {
                     assert!(n <= chunk.len());
                     assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
@@ -342,7 +599,7 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     )
                     .await
                     {
-                        LineProcessOutcome::Close => break,
+                        LineProcessOutcome::Close(failure) => return failure,
                         LineProcessOutcome::NoRequest => {
                             assert_eq!(state.has_subscriptions(), was_subscribed);
                         }
@@ -356,16 +613,17 @@ async fn run_connection(server: &Server, stream: &mut tokio::net::TcpStream) {
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
+                Err(_) => return Some(Failure::Io),
             },
             ConnectionEvent::SnapshotChanged => {
-                if !handle_snapshot_change(server, &mut state, stream).await {
-                    break;
+                if let Err(failure) = handle_snapshot_change(server, &mut state, stream).await {
+                    return failure;
                 }
             }
             ConnectionEvent::MempoolDelta(delta) => {
-                if !handle_mempool_delta(server, &mut state, stream, delta).await {
-                    break;
+                if let Err(failure) = handle_mempool_delta(server, &mut state, stream, delta).await
+                {
+                    return failure;
                 }
             }
         }
@@ -433,15 +691,18 @@ async fn process_buffered_lines(
                 "request line exceeds maximum length",
                 server.response_bytes_max,
             );
-            let _ = write_line(stream, &error).await;
-            return LineProcessOutcome::Close;
+            let failure = write_line(stream, &error)
+                .await
+                .err()
+                .map(|err| classify_write_error(&err));
+            return LineProcessOutcome::Close(failure);
         }
         if line.iter().all(|byte| byte.is_ascii_whitespace()) {
             continue;
         }
         let reply = handle_request_line(server, state, deltas_rx, &line).await;
-        if write_line(stream, &reply).await.is_err() {
-            return LineProcessOutcome::Close;
+        if let Err(error) = write_line(stream, &reply).await {
+            return LineProcessOutcome::Close(Some(classify_write_error(&error)));
         }
         processed = true;
     }
@@ -457,8 +718,11 @@ async fn process_buffered_lines(
             "request line exceeds maximum length",
             server.response_bytes_max,
         );
-        let _ = write_line(stream, &error).await;
-        return LineProcessOutcome::Close;
+        let failure = write_line(stream, &error)
+            .await
+            .err()
+            .map(|err| classify_write_error(&err));
+        return LineProcessOutcome::Close(failure);
     }
     assert!(buffer.len() <= REQUEST_LINE_BYTES_MAX + 1);
     if processed {
@@ -491,10 +755,10 @@ async fn handle_snapshot_change(
     server: &Server,
     state: &mut ConnectionState,
     stream: &mut tokio::net::TcpStream,
-) -> bool {
+) -> Result<(), Option<Failure>> {
     if let Some(last_tip) = state.header_subscription {
         let Ok((tip_height, header)) = server.chain.connected_tip_header().await else {
-            return false;
+            return Err(None);
         };
         let tip_hash = header.hash();
         if last_tip != (tip_height, tip_hash) {
@@ -505,32 +769,30 @@ async fn handle_snapshot_change(
                 server.response_bytes_max,
             );
             if let Some(line) = notification
-                && write_line(stream, &line).await.is_err()
+                && let Err(error) = write_line(stream, &line).await
             {
-                return false;
+                return Err(Some(classify_write_error(&error)));
             }
         }
     }
     if state.script_subscriptions.is_empty() {
-        return true;
+        return Ok(());
     }
     let electrum_state = ElectrumSnapshotState::from_snapshot(server.chain.snapshot());
     if state.last_electrum_state != Some(electrum_state) {
         let subscribed: Vec<crate::mempool::ScriptHash> =
             state.script_subscriptions.keys().copied().collect();
-        if !notify_script_hashes(server, state, stream, &subscribed).await {
-            return false;
-        }
+        notify_script_hashes(server, state, stream, &subscribed).await?;
         if state.dirty_scripts.is_empty() {
             state.last_electrum_state = Some(electrum_state);
         }
-        return true;
+        return Ok(());
     }
     if !state.dirty_scripts.is_empty() {
         let dirty: Vec<crate::mempool::ScriptHash> = state.dirty_scripts.iter().copied().collect();
         return notify_script_hashes(server, state, stream, &dirty).await;
     }
-    true
+    Ok(())
 }
 
 async fn handle_mempool_delta(
@@ -538,9 +800,9 @@ async fn handle_mempool_delta(
     state: &mut ConnectionState,
     stream: &mut tokio::net::TcpStream,
     delta: Result<crate::mempool::ScriptDelta, tokio::sync::broadcast::error::RecvError>,
-) -> bool {
+) -> Result<(), Option<Failure>> {
     if state.script_subscriptions.is_empty() {
-        return true;
+        return Ok(());
     }
     let targets: Vec<crate::mempool::ScriptHash> = match delta {
         Ok(crate::mempool::ScriptDelta::Affected(affected)) => affected
@@ -552,7 +814,7 @@ async fn handle_mempool_delta(
         | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
             state.script_subscriptions.keys().copied().collect()
         }
-        Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(None),
     };
     notify_script_hashes(server, state, stream, &targets).await
 }
@@ -602,7 +864,7 @@ async fn notify_script_hashes(
     state: &mut ConnectionState,
     stream: &mut tokio::net::TcpStream,
     targets: &[crate::mempool::ScriptHash],
-) -> bool {
+) -> Result<(), Option<Failure>> {
     assert!(targets.len() <= server.subscriptions_max);
     for &script_hash in targets {
         let status = match compute_script_hash_status_for_notify(server, script_hash).await {
@@ -610,7 +872,7 @@ async fn notify_script_hashes(
                 state.dirty_scripts.remove(&script_hash);
                 status
             }
-            Err(StatusFailure::ChainClosed) => return false,
+            Err(StatusFailure::ChainClosed) => return Err(None),
             Err(StatusFailure::Transient) => {
                 state.dirty_scripts.insert(script_hash);
                 continue;
@@ -635,12 +897,12 @@ async fn notify_script_hashes(
             server.response_bytes_max,
         );
         if let Some(line) = notification
-            && write_line(stream, &line).await.is_err()
+            && let Err(error) = write_line(stream, &line).await
         {
-            return false;
+            return Err(Some(classify_write_error(&error)));
         }
     }
-    true
+    Ok(())
 }
 
 fn status_to_json(status: Option<bitcoin_hashes::sha256::Hash>) -> Value {
@@ -4267,6 +4529,335 @@ mod tests {
             drop(reader);
             drop(writer);
             owner.shutdown_without_flush().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn electrum_accept_error_throttle_and_write_error_classification() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::pause();
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (_owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let metrics = crate::metrics::Metrics::from_handle(&handle);
+            let mut logs = Vec::new();
+            let mut telemetry = LiveTelemetry {
+                metrics: &metrics,
+                on_log: |event: &crate::logging::Event<'_>| -> Result<(), std::io::Error> {
+                    let mut out = Vec::new();
+                    event.write(&mut out)?;
+                    logs.push(String::from_utf8(out).unwrap());
+                    Ok(())
+                },
+            };
+            let mut throttle = FailureLogThrottle::default();
+            let start = tokio::time::Instant::now();
+
+            record_accept_error(&mut throttle, &mut telemetry, start).unwrap();
+            record_accept_error(
+                &mut throttle,
+                &mut telemetry,
+                start + std::time::Duration::from_secs(4),
+            )
+            .unwrap();
+            record_accept_error(&mut throttle, &mut telemetry, start + FAILURE_LOG_INTERVAL)
+                .unwrap();
+
+            assert_eq!(
+                logs,
+                [
+                    "level=warn event=electrum_failure kind=accept\n",
+                    "level=warn event=electrum_failure kind=accept\n",
+                ]
+            );
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"accept\"} 3\n"),
+                "{text}"
+            );
+        });
+
+        assert_eq!(
+            classify_write_error(&std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out",
+            )),
+            Failure::Timeout
+        );
+        assert_eq!(
+            classify_write_error(&std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe",
+            )),
+            Failure::Io
+        );
+    }
+
+    #[test]
+    fn electrum_saturation_busy_and_clean_disconnect_telemetry() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (_owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+            let logs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+
+            let serve_metrics = std::rc::Rc::clone(&metrics);
+            let serve_logs = std::rc::Rc::clone(&logs);
+            let serve_task = tokio::task::spawn_local(async move {
+                server
+                    .serve_with_telemetry(listener, shutdown_rx, &serve_metrics, |event| {
+                        let mut out = Vec::new();
+                        event.write(&mut out)?;
+                        serve_logs
+                            .borrow_mut()
+                            .push(String::from_utf8(out).unwrap());
+                        Ok::<(), std::io::Error>(())
+                    })
+                    .await
+                    .unwrap();
+            });
+
+            let mut clients = Vec::with_capacity(CONNECTIONS_MAX);
+            for _ in 0..CONNECTIONS_MAX {
+                clients.push(tokio::net::TcpStream::connect(bound).await.unwrap());
+            }
+            for _ in 0..100 {
+                if metrics.text().contains("elo_electrum_connections 64\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 64\n"), "{text}");
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"busy\"} 0\n"),
+                "{text}"
+            );
+            assert!(logs.borrow().is_empty());
+
+            for _ in 0..2 {
+                let mut excess = tokio::net::TcpStream::connect(bound).await.unwrap();
+                let mut buf = [0u8; 1];
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::io::AsyncReadExt::read(&mut excess, &mut buf),
+                )
+                .await;
+            }
+            for _ in 0..100 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"busy\"} 2\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 64\n"), "{text}");
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"busy\"} 2\n"),
+                "{text}"
+            );
+            assert_eq!(
+                logs.borrow().as_slice(),
+                ["level=warn event=electrum_saturated connections=64 limit=64\n"]
+            );
+
+            drop(clients.pop());
+            for _ in 0..100 {
+                if metrics.text().contains("elo_electrum_connections 63\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 63\n"), "{text}");
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"io\"} 0\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"timeout\"} 0\n"),
+                "{text}"
+            );
+
+            clients.push(tokio::net::TcpStream::connect(bound).await.unwrap());
+            for _ in 0..100 {
+                if metrics.text().contains("elo_electrum_connections 64\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let mut excess = tokio::net::TcpStream::connect(bound).await.unwrap();
+            let mut buf = [0u8; 1];
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut excess, &mut buf),
+            )
+            .await;
+            for _ in 0..100 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"busy\"} 3\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                logs.borrow().as_slice(),
+                [
+                    "level=warn event=electrum_saturated connections=64 limit=64\n",
+                    "level=warn event=electrum_saturated connections=64 limit=64\n",
+                ]
+            );
+
+            drop(clients);
+            let _ = shutdown_tx.send(true);
+            serve_task.await.unwrap();
+            let text = metrics.text();
+            assert!(text.contains("elo_electrum_connections 0\n"), "{text}");
+        });
+    }
+
+    #[test]
+    fn electrum_idle_timeout_and_io_error_increment_failure_counters() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let script_pool = crate::script_pool::ScriptPool::new(
+                crate::script_pool::ScriptThreads::new(1).unwrap(),
+            )
+            .unwrap();
+            let (_owner, handle) = crate::chain::ChainOwner::spawn_with_config(
+                crate::chainparams::Network::Regtest,
+                crate::chain::DEFAULT_MEMPOOL_BYTES,
+                script_pool,
+            )
+            .unwrap();
+            let metrics = std::rc::Rc::new(crate::metrics::Metrics::from_handle(&handle));
+
+            let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+            let (listener, bound) = listen(addr).unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server = Server::new(handle.clone(), test_clock);
+
+            let serve_metrics = std::rc::Rc::clone(&metrics);
+            let serve_task = tokio::task::spawn_local(async move {
+                server
+                    .serve_with_telemetry(listener, shutdown_rx, &serve_metrics, |_| {
+                        Ok::<(), std::io::Error>(())
+                    })
+                    .await
+                    .unwrap();
+            });
+
+            let mut idle_client = tokio::net::TcpStream::connect(bound).await.unwrap();
+            for _ in 0..100 {
+                if metrics.text().contains("elo_electrum_connections 1\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+
+            tokio::time::pause();
+            tokio::time::advance(IDLE_TIMEOUT_UNSUBSCRIBED + std::time::Duration::from_secs(1))
+                .await;
+            tokio::time::resume();
+
+            let mut buf = [0u8; 1];
+            assert_eq!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    tokio::io::AsyncReadExt::read(&mut idle_client, &mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+                0
+            );
+            for _ in 0..100 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"timeout\"} 1\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"timeout\"} 1\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"io\"} 0\n"),
+                "{text}"
+            );
+
+            let reset_client = tokio::net::TcpStream::connect(bound).await.unwrap();
+            reset_client.set_zero_linger().unwrap();
+            for _ in 0..100 {
+                if metrics.text().contains("elo_electrum_connections 1\n") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            drop(reset_client);
+
+            for _ in 0..100 {
+                if metrics
+                    .text()
+                    .contains("elo_electrum_failures_total{kind=\"io\"} 1\n")
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let text = metrics.text();
+            assert!(
+                text.contains("elo_electrum_failures_total{kind=\"io\"} 1\n"),
+                "{text}"
+            );
+            assert!(text.contains("elo_electrum_connections 0\n"), "{text}");
+
+            let _ = shutdown_tx.send(true);
+            serve_task.await.unwrap();
         });
     }
 }

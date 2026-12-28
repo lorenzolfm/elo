@@ -931,12 +931,15 @@ async fn run_opened(
         }
     }
     let (electrum_shutdown_tx, electrum_shutdown_rx) = tokio::sync::watch::channel(false);
-    let electrum_task = match electrum_listener {
+    let electrum = match electrum_listener {
         None => None,
         Some((listener, address)) => {
             log(&elo::logging::Event::Electrum { address }).map_err(RunFailure::Stdout)?;
+            if let Some(event) = electrum_exposed_event(address) {
+                log(&event).map_err(RunFailure::Stdout)?;
+            }
             let server = elo::electrum::Server::new(chain.clone(), clock);
-            Some(tokio::spawn(server.serve(listener, electrum_shutdown_rx)))
+            Some((server, listener))
         }
     };
     let metrics = elo::metrics::Metrics::from_handle_with_indexes(&chain, index_config);
@@ -1048,22 +1051,36 @@ async fn run_opened(
                 None => std::future::pending().await,
             }
         });
+        let has_electrum = electrum.is_some();
+        let mut electrum_serve = Box::pin(async {
+            match electrum {
+                Some((server, listener)) => {
+                    server
+                        .serve_with_telemetry(listener, electrum_shutdown_rx, &metrics, log)
+                        .await
+                }
+                None => std::future::pending().await,
+            }
+        });
         let done = beside(
             serve,
             beside(
                 stop_rpc,
                 either(
-                    zmq_and_prune_serve,
+                    electrum_serve.as_mut(),
                     either(
-                        index_serve,
-                        either(rpc_serve.as_mut(), signals.unless(node.run(log))),
+                        Box::pin(zmq_and_prune_serve),
+                        either(
+                            Box::pin(index_serve),
+                            either(rpc_serve.as_mut(), Box::pin(signals.unless(node.run(log)))),
+                        ),
                     ),
                 ),
             ),
         )
         .await;
         let _ = electrum_shutdown_tx.send(true);
-        if let Either::Second(Either::Second(Either::Second(Err(signal)))) = &done {
+        if let Either::Second(Either::Second(Either::Second(Either::Second(Err(signal))))) = &done {
             stopping.begin(Stopped::Signal(*signal), first_phase);
             if let Some(server) = &rpc_server {
                 let finish = either(rpc_serve, server.finish_waits());
@@ -1071,31 +1088,38 @@ async fn run_opened(
                 let _ = signals.during(stopping, finish).await;
             }
         }
-        if let Some(task) = electrum_task {
-            let _ = signals.during(stopping, task).await;
+        if has_electrum && !matches!(&done, Either::First(_)) {
+            let _ = signals.during(stopping, electrum_serve).await;
         }
         done
     };
     let mut outcome = match done {
-        Either::First(Ok(never)) | Either::Second(Either::First(Ok(never))) => match never {},
+        Either::First(Ok(())) => unreachable!("electrum shutdown only fires after main loop"),
+        Either::Second(Either::First(Ok(never)))
+        | Either::Second(Either::Second(Either::First(Ok(never)))) => match never {},
         Either::First(Err(error))
-        | Either::Second(Either::First(Err(elo::index::RunError::Stdout(error))))
-        | Either::Second(Either::Second(Either::First(Err(error)))) => {
+        | Either::Second(Either::First(Err(error)))
+        | Either::Second(Either::Second(Either::First(Err(elo::index::RunError::Stdout(error)))))
+        | Either::Second(Either::Second(Either::Second(Either::First(Err(error))))) => {
             Err(RunFailure::Stdout(error))
         }
-        Either::Second(Either::First(Err(elo::index::RunError::Index(error)))) => {
+        Either::Second(Either::Second(Either::First(Err(elo::index::RunError::Index(error))))) => {
             Err(RunFailure::index(error))
         }
-        Either::Second(Either::Second(Either::First(Ok(())))) => {
+        Either::Second(Either::Second(Either::Second(Either::First(Ok(()))))) => {
             stopping.begin(Stopped::Rpc, first_phase);
             Ok(Stopped::Rpc)
         }
-        Either::Second(Either::Second(Either::Second(Err(signal)))) => Ok(Stopped::Signal(signal)),
-        Either::Second(Either::Second(Either::Second(Ok(error)))) => Err(match error {
-            elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
-            elo::node::RunStop::Fatal(reason) => RunFailure::Fatal(reason),
-            elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
-        }),
+        Either::Second(Either::Second(Either::Second(Either::Second(Err(signal))))) => {
+            Ok(Stopped::Signal(signal))
+        }
+        Either::Second(Either::Second(Either::Second(Either::Second(Ok(error))))) => {
+            Err(match error {
+                elo::node::RunStop::Storage(reason) => RunFailure::Storage(reason),
+                elo::node::RunStop::Fatal(reason) => RunFailure::Fatal(reason),
+                elo::node::RunStop::Stdout(error) => RunFailure::Stdout(error),
+            })
+        }
     };
     stopping.enter(first_phase);
     if let Some(runner) = &mut index_runner
@@ -1439,6 +1463,14 @@ fn zmq_exposed_events(
         .into_iter()
         .map(|address| elo::logging::Event::ZmqExposed { address })
         .collect()
+}
+
+fn electrum_exposed_event(address: std::net::SocketAddr) -> Option<elo::logging::Event<'static>> {
+    assert_ne!(address.port(), 0);
+    if address.ip().to_canonical().is_loopback() {
+        return None;
+    }
+    Some(elo::logging::Event::ElectrumExposed { address })
 }
 
 fn bootstrap_warning(
@@ -4540,6 +4572,31 @@ mod tests {
             })
             .collect();
         assert_eq!(addresses, [first, second, mapped]);
+    }
+
+    #[test]
+    fn electrum_exposure_warning_excludes_loopback_and_warns_non_loopback() {
+        for loopback in ["127.0.0.1:50001", "[::1]:50001", "[::ffff:127.0.0.1]:50001"] {
+            let address = loopback.parse().unwrap();
+            assert!(
+                super::electrum_exposed_event(address).is_none(),
+                "{loopback}"
+            );
+        }
+        for exposed in [
+            "0.0.0.0:50001",
+            "[::]:50001",
+            "192.0.2.1:50001",
+            "[::ffff:192.0.2.1]:50001",
+        ] {
+            let expected = exposed.parse().unwrap();
+            let Some(elo::logging::Event::ElectrumExposed { address }) =
+                super::electrum_exposed_event(expected)
+            else {
+                panic!("no warning for {exposed}");
+            };
+            assert_eq!(address, expected);
+        }
     }
 
     #[test]
