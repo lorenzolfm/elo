@@ -901,12 +901,33 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
                 .unwrap_or(COMMANDS.len());
             expected[index] += bytes;
         }
-        for (command, bytes) in COMMANDS.iter().chain(&["other"]).zip(expected) {
+        for (command, &bytes) in COMMANDS.iter().zip(&expected[..COMMANDS.len()]) {
             let line =
                 format!("elo_peer_{direction}_bytes_total{{command=\"{command}\"}} {bytes}\n");
             assert!(metrics.contains(&line), "{line}: {metrics}");
         }
+        let actual_other: u64 = ["sendpackages", "ancpkginfo", "other"]
+            .into_iter()
+            .map(|command| {
+                metric_u64(
+                    &metrics,
+                    &format!("elo_peer_{direction}_bytes_total{{command=\"{command}\"}}"),
+                )
+            })
+            .sum();
+        assert_eq!(
+            actual_other,
+            expected[COMMANDS.len()],
+            "{direction}: {metrics}"
+        );
     }
+    assert!(
+        metric_u64(
+            &metrics,
+            "elo_peer_sent_bytes_total{command=\"sendpackages\"}"
+        ) > 0,
+        "{metrics}"
+    );
     for line in [
         "elo_block_height 2001\n",
         "elo_blocks_connected_total 2001\n",
@@ -915,6 +936,7 @@ fn metrics_of_elo_have_its_tip_its_chain_its_step_each_reconnect_and_the_bytes_o
         "elo_peer_received_messages_total{command=\"verack\"} 1\n",
         "elo_peer_sent_messages_total{command=\"version\"} 1\n",
         "elo_peer_sent_messages_total{command=\"verack\"} 1\n",
+        "elo_peer_sent_messages_total{command=\"sendpackages\"} 1\n",
         "elo_peer_sent_messages_total{command=\"sendheaders\"} 1\n",
     ] {
         assert!(metrics.contains(line), "{line}: {metrics}");
@@ -6851,6 +6873,10 @@ struct RelayPair {
 
 impl RelayPair {
     fn start(coins_count: u32) -> Self {
+        Self::start_with(coins_count, &[])
+    }
+
+    fn start_with(coins_count: u32, extra_elo_args: &[&str]) -> Self {
         let bitcoind = Bitcoind::start_with(&["-whitelist=noban@127.0.0.1", "-txindex=1"]);
         let blocks_count = (coins_count + 100).to_string();
         bitcoind.cli(&["generatetodescriptor", &blocks_count, WITNESS_OP_TRUE]);
@@ -6874,15 +6900,18 @@ impl RelayPair {
             )),
         );
         std::fs::create_dir(&elo_datadir.0).unwrap();
-        let elo = Elo::start_with(&[
+        let peer_arg = bitcoind.peer.to_string();
+        let mut args = vec![
             "--datadir",
             elo_datadir.0.to_str().unwrap(),
             "--rpc",
             "127.0.0.1:0",
             "--peer",
-            &bitcoind.peer.to_string(),
-            "regtest",
-        ]);
+            &peer_arg,
+        ];
+        args.extend_from_slice(extra_elo_args);
+        args.push("regtest");
+        let elo = Elo::start_with(&args);
         let elo_port = rpc_address(&elo).port();
         let pair = Self {
             elo,
@@ -8652,4 +8681,230 @@ fn bitcoind_reconstructs_block_served_by_elo_via_cmpctblock_and_blocktxn() {
         sent.contains("\"getblocktxn\"") && received.contains("\"blocktxn\""),
         "expected bitcoind getblocktxn -> elo blocktxn exchange for missing tx: {peer_info}"
     );
+}
+
+#[test]
+fn bip331_1p1c_package_relays_both_ways_with_bitcoind() {
+    let pair = RelayPair::start_with(2, &["--listen", "--bind", "127.0.0.1:0"]);
+    pair.wait_for_mempools(&[]);
+
+    let (parent1_hex, parent1, parent1_coin) = pair.spend(&[pair.coins[0]], 0);
+    let (child1_hex, child1, _) = pair.spend(&[parent1_coin], 2_000);
+    let package1 = format!(r#"["{parent1_hex}","{child1_hex}"]"#);
+    let bitcoind_submit = pair.bitcoind.cli(&["submitpackage", &package1]);
+    assert!(
+        bitcoind_submit.contains(r#""package_msg": "success""#),
+        "{bitcoind_submit}"
+    );
+    pair.wait_for_mempools(&[&parent1, &child1]);
+
+    let (parent2_hex, parent2, parent2_coin) = pair.spend(&[pair.coins[1]], 0);
+    let (child2_hex, child2, _) = pair.spend(&[parent2_coin], 2_000);
+    let package2 = format!(r#"["{parent2_hex}","{child2_hex}"]"#);
+    let elo_submit = pair.elo_cli(&["submitpackage", &package2]);
+    assert!(
+        elo_submit.contains(r#""package_msg": "success""#),
+        "{elo_submit}"
+    );
+    pair.wait_for_mempools(&[&parent1, &child1, &parent2, &child2]);
+}
+
+#[test]
+fn bip157_p2p_filters_match_bitcoind() {
+    use std::io::{Read, Write};
+
+    const REGTEST_MAGIC: [u8; 4] = [0xfa, 0xbf, 0xb5, 0xda];
+    const NODE_COMPACT_FILTERS: u64 = 1 << 6;
+
+    fn frame_v1(command: &str, payload: &[u8]) -> Vec<u8> {
+        let mut cmd = [0u8; 12];
+        cmd[..command.len()].copy_from_slice(command.as_bytes());
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(payload);
+        let mut out = Vec::with_capacity(24 + payload.len());
+        out.extend_from_slice(&REGTEST_MAGIC);
+        out.extend_from_slice(&cmd);
+        out.extend_from_slice(&(u32::try_from(payload.len()).unwrap()).to_le_bytes());
+        out.extend_from_slice(&checksum.as_byte_array()[..4]);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn read_v1(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut header = [0u8; 24];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(&header[..4], &REGTEST_MAGIC);
+        let cmd_end = header[4..16].iter().position(|&b| b == 0).unwrap_or(12);
+        let command = std::str::from_utf8(&header[4..4 + cmd_end])
+            .unwrap()
+            .to_owned();
+        let len = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        let checksum = bitcoin_hashes::sha256d::Hash::hash(&payload);
+        assert_eq!(&header[20..24], &checksum.as_byte_array()[..4]);
+        (command, payload)
+    }
+
+    fn parse_hash_le(hex: &str) -> [u8; 32] {
+        let hex = hex.trim();
+        assert_eq!(hex.len(), 64);
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let offset = 62 - i * 2;
+            *slot = u8::from_str_radix(&hex[offset..offset + 2], 16).unwrap();
+        }
+        out
+    }
+
+    fn handshake_v1(addr: std::net::SocketAddr, nonce: u64) -> (std::net::TcpStream, u64) {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(READY_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(READY_TIMEOUT)).unwrap();
+        let mut ver = Vec::new();
+        ver.extend_from_slice(&70016i32.to_le_bytes());
+        ver.extend_from_slice(&0u64.to_le_bytes());
+        ver.extend_from_slice(&0i64.to_le_bytes());
+        ver.extend_from_slice(&[0u8; 26]);
+        ver.extend_from_slice(&[0u8; 26]);
+        ver.extend_from_slice(&nonce.to_le_bytes());
+        ver.push(0);
+        ver.extend_from_slice(&0i32.to_le_bytes());
+        ver.push(0);
+        stream.write_all(&frame_v1("version", &ver)).unwrap();
+
+        let mut peer_services = None;
+        let mut got_verack = false;
+        while peer_services.is_none() || !got_verack {
+            let (cmd, payload) = read_v1(&mut stream);
+            if cmd == "version" {
+                peer_services = Some(u64::from_le_bytes(payload[4..12].try_into().unwrap()));
+                stream.write_all(&frame_v1("verack", &[])).unwrap();
+            } else if cmd == "verack" {
+                got_verack = true;
+            }
+        }
+        (stream, peer_services.unwrap())
+    }
+
+    fn read_until_command(stream: &mut std::net::TcpStream, target: &str) -> Vec<u8> {
+        loop {
+            let (cmd, payload) = read_v1(stream);
+            if cmd == "ping" {
+                stream.write_all(&frame_v1("pong", &payload)).unwrap();
+                continue;
+            }
+            if cmd == target {
+                return payload;
+            }
+        }
+    }
+
+    let bitcoind = Bitcoind::start_with(&["-blockfilterindex=1", "-peerblockfilters=1"]);
+    let peer = bitcoind.peer.to_string();
+
+    bitcoind.cli(&["generatetodescriptor", "102", "raw(51)"]);
+    let hash_1 = bitcoind.cli(&["getblockhash", "1"]);
+    let block_1 = bitcoind.cli(&["getblock", hash_1.trim_end()]);
+    let cb1_txid = array_string(&block_1, "tx", 0);
+
+    let desc_info = bitcoind.cli(&[
+        "getdescriptorinfo",
+        "wpkh(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)",
+    ]);
+    let descriptor = string_field(&desc_info, "descriptor");
+    let derived = bitcoind.cli(&["deriveaddresses", descriptor]);
+    let (_, rest) = derived.split_once('"').unwrap();
+    let spend_address = rest.split_once('"').unwrap().0;
+    let inputs = format!("[{{\"txid\":\"{cb1_txid}\",\"vout\":0}}]");
+    let outputs = format!("[{{\"data\":\"deadbeef\"}},{{\"{spend_address}\":49.999}}]");
+    let raw_tx = bitcoind.cli(&["createrawtransaction", &inputs, &outputs]);
+    let txs_arg = format!("[\"{}\"]", raw_tx.trim_end());
+    bitcoind.cli(&["generateblock", "raw(53)", &txs_arg]);
+    bitcoind.cli(&["generatetodescriptor", "2", "raw(54)"]);
+    let hash_105_hex = bitcoind.cli(&["getblockhash", "105"]);
+    let hash_105_hex = hash_105_hex.trim_end();
+    let hash_105 = parse_hash_le(hash_105_hex);
+
+    let datadir = TempDir(
+        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "elo-bip157-{}-{}",
+            std::process::id(),
+            bitcoind.peer.port()
+        )),
+    );
+    let datadir_arg = datadir.0.to_str().unwrap();
+
+    let elo_p2p_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let elo_p2p_addr: std::net::SocketAddr = format!("127.0.0.1:{elo_p2p_port}").parse().unwrap();
+
+    let mut elo = Elo::start_with(&[
+        "--datadir",
+        datadir_arg,
+        "--blockfilterindex",
+        "--bind",
+        &elo_p2p_addr.to_string(),
+        "--peer",
+        &peer,
+        "regtest",
+    ]);
+    let _ = elo.tip_at(bitcoind.peer, 105, hash_105_hex);
+    let _ = elo.index_at("blockfilter", 105);
+
+    let (mut btc_stream, btc_services) = handshake_v1(bitcoind.peer, 0x1001);
+    let (mut elo_stream, elo_services) = handshake_v1(elo_p2p_addr, 0x1002);
+    assert_ne!(btc_services & NODE_COMPACT_FILTERS, 0);
+    assert_ne!(elo_services & NODE_COMPACT_FILTERS, 0);
+
+    let mut getcfcheckpt = Vec::with_capacity(33);
+    getcfcheckpt.push(0);
+    getcfcheckpt.extend_from_slice(&hash_105);
+    btc_stream
+        .write_all(&frame_v1("getcfcheckpt", &getcfcheckpt))
+        .unwrap();
+    elo_stream
+        .write_all(&frame_v1("getcfcheckpt", &getcfcheckpt))
+        .unwrap();
+    let btc_checkpt = read_until_command(&mut btc_stream, "cfcheckpt");
+    let elo_checkpt = read_until_command(&mut elo_stream, "cfcheckpt");
+    assert_eq!(elo_checkpt, btc_checkpt);
+
+    for start_height in [0u32, 50u32, 102u32] {
+        let mut getcfheaders = Vec::with_capacity(37);
+        getcfheaders.push(0);
+        getcfheaders.extend_from_slice(&start_height.to_le_bytes());
+        getcfheaders.extend_from_slice(&hash_105);
+        btc_stream
+            .write_all(&frame_v1("getcfheaders", &getcfheaders))
+            .unwrap();
+        elo_stream
+            .write_all(&frame_v1("getcfheaders", &getcfheaders))
+            .unwrap();
+        let btc_cfheaders = read_until_command(&mut btc_stream, "cfheaders");
+        let elo_cfheaders = read_until_command(&mut elo_stream, "cfheaders");
+        assert_eq!(elo_cfheaders, btc_cfheaders, "start_height={start_height}");
+    }
+
+    let mut getcfilters = Vec::with_capacity(37);
+    getcfilters.push(0);
+    getcfilters.extend_from_slice(&100u32.to_le_bytes());
+    getcfilters.extend_from_slice(&hash_105);
+    btc_stream
+        .write_all(&frame_v1("getcfilters", &getcfilters))
+        .unwrap();
+    elo_stream
+        .write_all(&frame_v1("getcfilters", &getcfilters))
+        .unwrap();
+    for height in 100..=105 {
+        let btc_cfilter = read_until_command(&mut btc_stream, "cfilter");
+        let elo_cfilter = read_until_command(&mut elo_stream, "cfilter");
+        assert_eq!(elo_cfilter, btc_cfilter, "height={height}");
+    }
+
+    drop(btc_stream);
+    drop(elo_stream);
+    elo.process.signal("TERM");
+    assert_eq!(elo.process.exit_code(), Some(0));
 }

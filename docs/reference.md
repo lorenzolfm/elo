@@ -129,14 +129,15 @@ Inbound P2P connections are off by default unless `--listen` or `--bind` is set 
 is not set). When listening with available inbound slots within `--maxconnections` (default `135`),
 elo accepts incoming connections, rejects banned, discouraged, or duplicate addresses, and evicts
 an existing inbound peer when inbound slots are full. A listening node advertises `NODE_P2P_V2`
-unless `--v1` is set, and with unpruned persistent storage (`--datadir` without `--prune`) also
-advertises `NODE_NETWORK` and `NODE_WITNESS`. Inbound peers appear with `role="inbound"` in metrics
+unless `--v1` is set, with unpruned persistent storage (`--datadir` without `--prune`) also
+advertises `NODE_NETWORK` and `NODE_WITNESS`, and with `--blockfilterindex` also advertises
+`NODE_COMPACT_FILTERS`. Inbound peers appear with `role="inbound"` in metrics
 and `role=inbound` in logs.
 
 ## CLI
 
 ```sh
-elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port>] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
+elo [--conf <path> | --no-conf] [--datadir <path>] [--blockfilterindex | --no-blockfilterindex] [--txindex | --no-txindex] [--electrumindex | --no-electrumindex] [--nursery-bytes <bytes>] [--prune <MiB>] [--mempool-bytes <bytes>] [--metrics [<ip>:]<port>] [--rpc [<ip>:]<port>] [--rpc-cookie <path>] [--rpc-auth <user>:<salt>$<hash> | --no-rpc-auth] [--rpc-allowip <ip|cidr> | --no-rpc-allowip] [--rpc-whitelist <user>:<methods> | --no-rpc-whitelist] [--rpc-whitelist-default | --no-rpc-whitelist-default] [--rest | --no-rest] [--electrum [<ip>:]<port> | --no-electrum] [--zmqpubrawblock [[tcp://]<ip>:]<port> | --no-zmqpubrawblock] [--zmqpubhashblock [[tcp://]<ip>:]<port> | --no-zmqpubhashblock] [--zmqpubrawtx [[tcp://]<ip>:]<port> | --no-zmqpubrawtx] [--zmqpubhashtx [[tcp://]<ip>:]<port> | --no-zmqpubhashtx] [--zmqpubsequence [[tcp://]<ip>:]<port> | --no-zmqpubsequence] [--v1 | --no-v1] [--listen | --no-listen] [--bind <ip>[:<port>]] [--port <port>] [--maxconnections <count>] [--script-threads <count>] [--asmap <path> | --no-asmap | --embedded-asmap] [--proxy <ip:port> | --no-proxy] [--onion <ip:port> | --no-onion] [--onlynet <ipv4|ipv6|onion>] [--peer <host[:port]> | --connect <host[:port]>] [--signetchallenge <hex> | --no-signetchallenge] [--signetseednode <host[:port]> | --no-signetseednode] <mainnet|testnet4|signet|regtest>    # IPv6 as [::1]:8333
 ```
 
 With `--datadir <path>`, elo stores the header chain, raw blocks, undo data,
@@ -185,6 +186,7 @@ configuration; both require `--rpc`). See [Access control](#access-control).
 `--no-rest` turns it off when `rest = true` is set in configuration.
 `--electrum [<ip>:]<port>` serves the [Electrum 1.4](#electrum) JSON-RPC protocol over plain TCP and requires
 `--electrumindex` (which requires `--txindex` and `--datadir`). Terminate TLS in front of it with a reverse proxy when remote access is needed.
+`--no-electrum` clears `electrum` set in configuration (mutually exclusive with `--electrum`).
 `--zmqpubrawblock [[tcp://]<ip>:]<port>`, `--zmqpubhashblock [[tcp://]<ip>:]<port>`,
 `--zmqpubrawtx [[tcp://]<ip>:]<port>`, `--zmqpubhashtx [[tcp://]<ip>:]<port>`, and
 `--zmqpubsequence [[tcp://]<ip>:]<port>` publish connected blocks, block disconnects, and mempool
@@ -342,10 +344,10 @@ With `--conf <path>`, elo loads runtime options from a TOML configuration file
 (at most 64 KiB). When `--conf` is omitted and `--datadir <path>` is set, elo
 automatically loads `<path>/elo.toml` if present and ignores a missing file.
 Pass `--no-conf` to disable automatic loading.
-Supported TOML keys match the 44 runtime flags (`datadir`, `blockfilterindex`,
+Supported TOML keys match the 45 runtime flags (`datadir`, `blockfilterindex`,
 `txindex`, `electrumindex`, `nursery-bytes`, `prune`, `mempool-bytes`, `metrics`, `rpc`,
 `rpc-cookie`, `rpc-auth`, `no-rpc-auth`, `rpc-allowip`, `rpc-whitelist`,
-`rpc-whitelist-default`, `rest`, `electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
+`rpc-whitelist-default`, `rest`, `electrum`, `no-electrum`, `zmqpubrawblock`, `no-zmqpubrawblock`,
 `zmqpubhashblock`, `no-zmqpubhashblock`, `zmqpubrawtx`, `no-zmqpubrawtx`,
 `zmqpubhashtx`, `no-zmqpubhashtx`, `zmqpubsequence`, `no-zmqpubsequence`, `v1`,
 `listen`, `bind`, `port`, `maxconnections`,
@@ -363,7 +365,9 @@ comments. Quote paths and addresses that include a host. Use integers
 for `nursery-bytes`, `prune`, `mempool-bytes` and `script-threads`. A port alone can be an integer
 for `metrics`, `rpc`, `electrum`, `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence`.
 `zmqpubrawblock`, `zmqpubhashblock`, `zmqpubrawtx`, `zmqpubhashtx`, and `zmqpubsequence` also accept
-`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-zmqpubrawblock = true`,
+`tcp://<ip>:<port>` and `tcp://localhost:<port>` strings. Set `no-electrum = true` in a section
+to clear the global Electrum address (the TOML equivalent of `--no-electrum`); `false` is an error,
+as is pairing `electrum` with `no-electrum` in the same section. Set `no-zmqpubrawblock = true`,
 `no-zmqpubhashblock = true`, `no-zmqpubrawtx = true`, `no-zmqpubhashtx = true`, or
 `no-zmqpubsequence = true` in a section to clear the global ZMQ endpoint (the TOML equivalent of
 `--no-zmqpubrawblock`, `--no-zmqpubhashblock`, `--no-zmqpubrawtx`, `--no-zmqpubhashtx`, and
@@ -587,7 +591,7 @@ container. Port 0 takes a free port. elo logs the address in a `metrics` line be
 | `elo_peer_misbehavior_total` | counter | The misbehavior violations recorded against peers |
 | `elo_peer_stale_tip_evictions_total` | counter | The automatic outbound peers evicted during stale-tip recovery |
 | `elo_peer_block_stall_disconnects_total` | counter | The peers disconnected for stalling block downloads |
-| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, or `other` for each other command |
+| `elo_peer_received_messages_total` | counter | The messages from the peer, for each command. The `command` label is `version`, `verack`, `ping`, `pong`, `getheaders`, `headers`, `wtxidrelay`, `sendaddrv2`, `sendpackages`, `sendheaders`, `inv`, `getdata`, `block`, `addr`, `addrv2`, `getaddr`, `tx`, `ancpkginfo`, `notfound`, `feefilter`, `sendcmpct`, `cmpctblock`, `getblocktxn`, `blocktxn`, `getcfilters`, `cfilter`, `getcfheaders`, `cfheaders`, `getcfcheckpt`, `cfcheckpt`, or `other` for each other command |
 | `elo_peer_received_bytes_total` | counter | The bytes of the messages from the peer, with their headers, for each command |
 | `elo_peer_sent_messages_total` | counter | The messages to the peer, for each command |
 | `elo_peer_sent_bytes_total` | counter | The bytes of the messages to the peer, with their headers, for each command |
@@ -1180,7 +1184,14 @@ than 336 h. The others keep their time of entry, and elo announces those that no
 A missing, torn, corrupt or too large file gives an empty mempool, and elo logs a `peer_cache` warning
 unless the file is missing. Without `--datadir`, a restart empties the mempool.
 
-elo does not negotiate BIP331 P2P package relay messages (`sendpackages`, `ancpkginfo`, `getpkgtxns`).
+On transaction-relay connections, elo negotiates BIP331 version 1 package relay by sending
+`sendpackages` (version 1) before `verack` alongside `wtxidrelay` (BIP339) and rejects
+`sendpackages` received after `verack`. Block-relay-only connections do not negotiate or send
+`sendpackages`. When both `wtxidrelay` and `sendpackages` version 1 are negotiated, elo accepts
+`ancpkginfo` announcements (bounded per peer) to fetch unknown 1p1c children and their missing
+parents via `getdata` and submit matched 1p1c pairs through `accept_package`, and emits `ancpkginfo`
+for local 1p1c packages whose parent alone falls below the peer's fee filter. Multi-transaction
+BIP331 messages (`getpkgtxns`, `pkgtxns`, `pckginfo`) are not supported.
 
 ## Build
 

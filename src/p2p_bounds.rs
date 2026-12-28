@@ -47,6 +47,12 @@ pub(crate) const ORPHAN_RESERVED_WEIGHT_PER_PEER: usize = 404_000;
 
 pub(crate) const ORPHAN_LATENCY_SCORE_MAX: usize = 3_000;
 
+pub(crate) const PACKAGE_ANNOUNCE_QUEUE_MAX: usize = 64;
+
+pub(crate) const PACKAGE_INFO_REQUESTS_MAX: usize = 64;
+
+pub(crate) const PACKAGE_ACCEPT_QUEUE_MAX: usize = 64;
+
 pub(crate) const COMPACT_BLOCK_SHORT_ID_BYTES: usize = 6;
 
 pub(crate) const COMPACT_BLOCK_TXN_MAX: usize = (u16::MAX as usize) + 1;
@@ -70,6 +76,16 @@ pub(crate) const COMPACT_BLOCK_TXN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
 pub(crate) const HEADERS_COUNT_MAX: usize = 2_000;
+
+pub(crate) const CFILTERS_COUNT_MAX: usize = 1_000;
+
+pub(crate) const CFHEADERS_COUNT_MAX: usize = 2_000;
+
+pub(crate) const CFCHECKPT_INTERVAL: usize = 1_000;
+
+pub(crate) const CFILTER_BYTES_MAX: usize = PAYLOAD_LENGTH_MAX as usize - 1 - 32 - 5;
+
+pub(crate) const CFCHECKPT_COUNT_MAX: usize = (PAYLOAD_LENGTH_MAX as usize - 1 - 32 - 5) / 32;
 
 pub(crate) const PEERS_COUNT_MAX: usize = 135;
 
@@ -152,6 +168,14 @@ const _: () = assert!(
         .checked_mul(PEERS_COUNT_MAX)
         .is_some()
 );
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX == 64);
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX >= 1);
+const _: () = assert!(PACKAGE_ANNOUNCE_QUEUE_MAX <= TX_ANNOUNCE_QUEUE_MAX);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX == 64);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX >= 1);
+const _: () = assert!(PACKAGE_INFO_REQUESTS_MAX <= TX_OFFERS_MAX);
+const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX == 64);
+const _: () = assert!(PACKAGE_ACCEPT_QUEUE_MAX >= 1);
 
 const _: () = assert!(COMPACT_BLOCK_SHORT_ID_BYTES == 6);
 const _: () = assert!(COMPACT_BLOCK_TXN_MAX == (u16::MAX as usize) + 1);
@@ -191,6 +215,17 @@ const _: () = assert!(HEADERS_COUNT_MAX == 2_000);
 const _: () = assert!(HEADERS_COUNT_MAX >= 1);
 const _: () = assert!(HEADER_ENTRY_BYTES == 81);
 const _: () = assert!(3 + HEADERS_COUNT_MAX * HEADER_ENTRY_BYTES <= PAYLOAD_LENGTH_MAX as usize);
+
+const _: () = assert!(CFILTERS_COUNT_MAX == 1_000);
+const _: () = assert!(CFILTERS_COUNT_MAX >= 1);
+const _: () = assert!(CFHEADERS_COUNT_MAX == 2_000);
+const _: () = assert!(CFHEADERS_COUNT_MAX >= 1);
+const _: () = assert!(CFCHECKPT_INTERVAL == 1_000);
+const _: () = assert!(CFCHECKPT_INTERVAL >= 1);
+const _: () = assert!(1 + 32 + 32 + 3 + CFHEADERS_COUNT_MAX * 32 <= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(1 + 32 + 5 + CFILTER_BYTES_MAX == PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(1 + 32 + 5 + CFCHECKPT_COUNT_MAX * 32 <= PAYLOAD_LENGTH_MAX as usize);
+const _: () = assert!(1 + 32 + 5 + (CFCHECKPT_COUNT_MAX + 1) * 32 > PAYLOAD_LENGTH_MAX as usize);
 
 const _: () = assert!(PEERS_COUNT_MAX == 135);
 const _: () = assert!(PEERS_COUNT_MAX >= 12);
@@ -308,6 +343,10 @@ pub(crate) enum MessageBoundViolation {
     CompactBlockShortIds { count: usize },
     CompactBlockPrefilled { count: usize },
     CompactBlockTxn { count: usize },
+    CFilters { count: usize },
+    CFHeaders { count: usize },
+    CFCheckPt { count: usize },
+    CFilterBytes { length: usize },
 }
 
 impl std::fmt::Display for MessageBoundViolation {
@@ -347,6 +386,27 @@ impl std::fmt::Display for MessageBoundViolation {
                 write!(
                     f,
                     "{count} compact block transactions exceeds {COMPACT_BLOCK_TXN_MAX}"
+                )
+            }
+            MessageBoundViolation::CFilters { count } => {
+                write!(f, "{count} compact filters exceeds {CFILTERS_COUNT_MAX}")
+            }
+            MessageBoundViolation::CFHeaders { count } => {
+                write!(
+                    f,
+                    "{count} compact filter headers exceeds {CFHEADERS_COUNT_MAX}"
+                )
+            }
+            MessageBoundViolation::CFCheckPt { count } => {
+                write!(
+                    f,
+                    "{count} compact filter checkpoints exceeds {CFCHECKPT_COUNT_MAX}"
+                )
+            }
+            MessageBoundViolation::CFilterBytes { length } => {
+                write!(
+                    f,
+                    "{length} compact filter bytes exceeds {CFILTER_BYTES_MAX}"
                 )
             }
         }
@@ -406,6 +466,38 @@ pub(crate) const fn check_compact_block_txn_count(
         Ok(())
     } else {
         Err(MessageBoundViolation::CompactBlockTxn { count })
+    }
+}
+
+pub(crate) const fn check_cfilters_count(count: usize) -> Result<(), MessageBoundViolation> {
+    if count <= CFILTERS_COUNT_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CFilters { count })
+    }
+}
+
+pub(crate) const fn check_cfheaders_count(count: usize) -> Result<(), MessageBoundViolation> {
+    if count <= CFHEADERS_COUNT_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CFHeaders { count })
+    }
+}
+
+pub(crate) const fn check_cfcheckpt_count(count: usize) -> Result<(), MessageBoundViolation> {
+    if count <= CFCHECKPT_COUNT_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CFCheckPt { count })
+    }
+}
+
+pub(crate) const fn check_cfilter_bytes(length: usize) -> Result<(), MessageBoundViolation> {
+    if length <= CFILTER_BYTES_MAX {
+        Ok(())
+    } else {
+        Err(MessageBoundViolation::CFilterBytes { length })
     }
 }
 
@@ -748,6 +840,51 @@ mod tests {
             super::check_headers_count(super::HEADERS_COUNT_MAX + 1),
             Err(super::MessageBoundViolation::Headers {
                 count: super::HEADERS_COUNT_MAX + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn check_bip157_bounds_accept_limits_and_reject_excess() {
+        assert_eq!(super::check_cfilters_count(0), Ok(()));
+        assert_eq!(
+            super::check_cfilters_count(super::CFILTERS_COUNT_MAX),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_cfilters_count(super::CFILTERS_COUNT_MAX + 1),
+            Err(super::MessageBoundViolation::CFilters {
+                count: super::CFILTERS_COUNT_MAX + 1,
+            })
+        );
+        assert_eq!(super::check_cfheaders_count(0), Ok(()));
+        assert_eq!(
+            super::check_cfheaders_count(super::CFHEADERS_COUNT_MAX),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_cfheaders_count(super::CFHEADERS_COUNT_MAX + 1),
+            Err(super::MessageBoundViolation::CFHeaders {
+                count: super::CFHEADERS_COUNT_MAX + 1,
+            })
+        );
+        assert_eq!(super::check_cfcheckpt_count(0), Ok(()));
+        assert_eq!(
+            super::check_cfcheckpt_count(super::CFCHECKPT_COUNT_MAX),
+            Ok(())
+        );
+        assert_eq!(
+            super::check_cfcheckpt_count(super::CFCHECKPT_COUNT_MAX + 1),
+            Err(super::MessageBoundViolation::CFCheckPt {
+                count: super::CFCHECKPT_COUNT_MAX + 1,
+            })
+        );
+        assert_eq!(super::check_cfilter_bytes(0), Ok(()));
+        assert_eq!(super::check_cfilter_bytes(super::CFILTER_BYTES_MAX), Ok(()));
+        assert_eq!(
+            super::check_cfilter_bytes(super::CFILTER_BYTES_MAX + 1),
+            Err(super::MessageBoundViolation::CFilterBytes {
+                length: super::CFILTER_BYTES_MAX + 1,
             })
         );
     }

@@ -9497,7 +9497,7 @@ impl MetaSectorRow for FilterMeta {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MetaSectorRead {
     index: u64,
     prev_digest: [u8; DIGEST_SIZE],
@@ -9809,13 +9809,137 @@ enum StoredFilterReadPlanInner {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredFilterMetaReadError {
+    Io(StorageError),
+    CorruptMeta,
+}
+
+impl From<StoredFilterMetaReadError> for StoredFilterReadError {
+    fn from(error: StoredFilterMetaReadError) -> Self {
+        match error {
+            StoredFilterMetaReadError::Io(error) => Self::Io(error),
+            StoredFilterMetaReadError::CorruptMeta => Self::CorruptMeta,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct StoredFilterMetaSectorCache {
+    cached: Option<(crate::chainparams::Network, MetaSectorRead, Vec<FilterMeta>)>,
+}
+
+impl StoredFilterMetaSectorCache {
+    fn resolve(
+        &mut self,
+        reader: &IndexSectorReader,
+        source: StoredFilterMetaSource,
+    ) -> Result<FilterMeta, StoredFilterMetaReadError> {
+        match source {
+            StoredFilterMetaSource::Inline(meta) => Ok(meta),
+            StoredFilterMetaSource::MetaSector {
+                network,
+                sector,
+                slot,
+            } => {
+                assert!(slot < FILTER_METAS_PER_SECTOR);
+                if let Some((cached_network, cached_sector, metas)) = &self.cached
+                    && *cached_network == network
+                    && *cached_sector == sector
+                {
+                    assert_eq!(metas.len(), FILTER_METAS_PER_SECTOR);
+                    return Ok(metas[slot]);
+                }
+                let metas = sector
+                    .read::<FilterMeta>(FormatVersion::V6, network, |index, out| {
+                        reader.read_sector(FileId::FilterMeta, index, out)
+                    })
+                    .map_err(|error| match error {
+                        ReadBlockError::Io(error) => StoredFilterMetaReadError::Io(error),
+                        ReadBlockError::Corrupt => StoredFilterMetaReadError::CorruptMeta,
+                    })?;
+                assert_eq!(metas.len(), FILTER_METAS_PER_SECTOR);
+                let meta = metas[slot];
+                self.cached = Some((network, sector, metas));
+                Ok(meta)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StoredFilterMeta {
+    pub(crate) filter_hash: [u8; 32],
+    pub(crate) filter_header: [u8; 32],
+}
+
+#[derive(Debug)]
+enum StoredFilterMetaReadPlanInner {
+    Buffered {
+        block_hash: [u8; 32],
+        filter_hash: [u8; 32],
+        filter_header: [u8; 32],
+    },
+    Persisted {
+        reader: IndexSectorReader,
+        meta: StoredFilterMetaSource,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner);
+
+impl StoredFilterMetaReadPlan {
+    pub(crate) fn read_cached(
+        &self,
+        expected_block_hash: [u8; 32],
+        cache: &mut StoredFilterMetaSectorCache,
+    ) -> Result<Option<StoredFilterMeta>, StoredFilterMetaReadError> {
+        match &self.0 {
+            StoredFilterMetaReadPlanInner::Buffered {
+                block_hash,
+                filter_hash,
+                filter_header,
+            } => {
+                if *block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                Ok(Some(StoredFilterMeta {
+                    filter_hash: *filter_hash,
+                    filter_header: *filter_header,
+                }))
+            }
+            StoredFilterMetaReadPlanInner::Persisted { reader, meta } => {
+                let meta = cache.resolve(reader, *meta)?;
+                if meta.block_hash != expected_block_hash {
+                    return Ok(None);
+                }
+                Ok(Some(StoredFilterMeta {
+                    filter_hash: meta.filter_hash,
+                    filter_header: meta.filter_header,
+                }))
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct StoredFilterReadPlan(StoredFilterReadPlanInner);
 
 impl StoredFilterReadPlan {
+    #[cfg(test)]
     pub(crate) fn read(
         &self,
         expected_block_hash: [u8; 32],
+    ) -> Result<Option<StoredFilterData>, StoredFilterReadError> {
+        let mut cache = StoredFilterMetaSectorCache::default();
+        self.read_cached(expected_block_hash, &mut cache)
+    }
+
+    pub(crate) fn read_cached(
+        &self,
+        expected_block_hash: [u8; 32],
+        cache: &mut StoredFilterMetaSectorCache,
     ) -> Result<Option<StoredFilterData>, StoredFilterReadError> {
         match &self.0 {
             StoredFilterReadPlanInner::Buffered {
@@ -9834,24 +9958,7 @@ impl StoredFilterReadPlan {
                 }))
             }
             StoredFilterReadPlanInner::Persisted { reader, meta } => {
-                let meta = match *meta {
-                    StoredFilterMetaSource::Inline(meta) => meta,
-                    StoredFilterMetaSource::MetaSector {
-                        network,
-                        sector,
-                        slot,
-                    } => {
-                        let metas = sector
-                            .read::<FilterMeta>(FormatVersion::V6, network, |index, out| {
-                                reader.read_sector(FileId::FilterMeta, index, out)
-                            })
-                            .map_err(|error| match error {
-                                ReadBlockError::Io(error) => StoredFilterReadError::Io(error),
-                                ReadBlockError::Corrupt => StoredFilterReadError::CorruptMeta,
-                            })?;
-                        metas[slot]
-                    }
-                };
+                let meta = cache.resolve(reader, *meta)?;
                 if meta.block_hash != expected_block_hash {
                     return Ok(None);
                 }
@@ -13098,6 +13205,21 @@ impl HeaderStore {
         self.persisted_filter_tip()
     }
 
+    fn persisted_filter_meta_source(&self, height: usize) -> StoredFilterMetaSource {
+        assert!(height < self.persisted_filter_count());
+        let digests = FilterMeta::digests(self);
+        let full_count = digests.len() * FILTER_METAS_PER_SECTOR;
+        if height >= full_count {
+            StoredFilterMetaSource::Inline(self.filter_meta_tail[height - full_count])
+        } else {
+            StoredFilterMetaSource::MetaSector {
+                network: self.network,
+                sector: MetaSectorRead::new(digests, height / FILTER_METAS_PER_SECTOR),
+                slot: height % FILTER_METAS_PER_SECTOR,
+            }
+        }
+    }
+
     pub(crate) fn filter_read_plan(&self, height: usize) -> StoredFilterReadPlan {
         assert!(height < self.filter_count());
         let persisted_count = self.persisted_filter_count();
@@ -13110,18 +13232,26 @@ impl HeaderStore {
                 bytes: entry.raw_filter.clone(),
             });
         }
-        let digests = FilterMeta::digests(self);
-        let full_count = digests.len() * FILTER_METAS_PER_SECTOR;
-        let meta = if height >= full_count {
-            StoredFilterMetaSource::Inline(self.filter_meta_tail[height - full_count])
-        } else {
-            StoredFilterMetaSource::MetaSector {
-                network: self.network,
-                sector: MetaSectorRead::new(digests, height / FILTER_METAS_PER_SECTOR),
-                slot: height % FILTER_METAS_PER_SECTOR,
-            }
-        };
+        let meta = self.persisted_filter_meta_source(height);
         StoredFilterReadPlan(StoredFilterReadPlanInner::Persisted {
+            reader: self.storage.index_sector_reader(),
+            meta,
+        })
+    }
+
+    pub(crate) fn filter_meta_read_plan(&self, height: usize) -> StoredFilterMetaReadPlan {
+        assert!(height < self.filter_count());
+        let persisted_count = self.persisted_filter_count();
+        if height >= persisted_count {
+            let entry = self.filter_buffer.entry(height - persisted_count);
+            return StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner::Buffered {
+                block_hash: entry.block_hash,
+                filter_hash: entry.filter_hash,
+                filter_header: entry.filter_header,
+            });
+        }
+        let meta = self.persisted_filter_meta_source(height);
+        StoredFilterMetaReadPlan(StoredFilterMetaReadPlanInner::Persisted {
             reader: self.storage.index_sector_reader(),
             meta,
         })
