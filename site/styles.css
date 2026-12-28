@@ -259,14 +259,14 @@ dd { margin: 0.9em 0 0; }
 .still .lede { position: relative; z-index: 1; }
 .still .top nav { background: var(--orange); box-shadow: 0 0 0 10px var(--orange); }
 .still .stage { min-height: 100vh; display: flex; flex-direction: column; gap: 7vh; }
-.still .hero .stage { min-height: 0; overflow: clip; padding-top: 5.63vw; padding-bottom: 12vh; }
+.still .hero .stage { min-height: 0; overflow: clip; padding-top: max(74px, 5.63vw); padding-bottom: 12vh; }
 .still .stage > *, .still .inside, .still #limits .stage > *, .still #limits h2, .still #status .stage > div { max-width: min(50vw, 1100px); }
 .still .hero h1 { max-width: none; }
 .still .steps { display: grid; gap: clamp(48px, 9vh, 96px); }
 .still .steps > * { min-width: 0; }
 .still .mark { display: grid; gap: 6px; }
 .still .tally { display: grid; gap: 28px; margin-top: auto; }
-.still #plug article:nth-child(2) { background: var(--black); padding: 5vh 32px; margin-left: -32px; }
+.still #plug article:nth-child(2) { --bleed: min(32px, var(--edge)); background: var(--black); padding: 5vh var(--bleed); margin-left: calc(-1 * var(--bleed)); }
 .still #plug article:nth-child(2) .log { box-shadow: 0 0 0 2px var(--white); }
 .still #status .stage { justify-content: center; }
 .still .threaded { display: block; position: absolute; left: 55%; top: -14.84%; width: 45%; }
@@ -295,7 +295,7 @@ dd { margin: 0.9em 0 0; }
 }
 
 @media (max-width: 759px), (max-aspect-ratio: 86/100) {
-  .still .hero .stage { padding-top: 22.56vw; min-height: 100svh; }
+  .still .hero .stage { padding-top: max(74px, 22.56vw); min-height: 100svh; }
   .still .threaded { top: -60.7%; left: 44%; width: calc(56% + var(--edge)); }
   .still .top nav { box-shadow: 0 0 0 5px var(--orange); }
   .still .lede { margin-top: auto; max-width: 64%; }
