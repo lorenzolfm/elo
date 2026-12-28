@@ -4,7 +4,7 @@ use std::future::Future;
 use tokio::io::AsyncWriteExt;
 
 use crate::json::{Value, hex_lower};
-use crate::rpc::{hex_bytes, hex_lower_reversed};
+use crate::rpc::{hex_bytes, hex_lower_reversed, hex_reversed_32};
 use crate::serialize::{Decode, Encode};
 
 pub const CONNECTIONS_MAX: usize = 64;
@@ -1520,29 +1520,17 @@ async fn handle_block_headers(
 }
 
 fn parse_reversed_32(value: &Value, name: &str) -> Result<[u8; 32], RpcError> {
-    let Some(hex) = value.as_str() else {
+    let Some(hex) = value
+        .as_str()
+        .and_then(|text| <&[u8; 64]>::try_from(text.as_bytes()).ok())
+    else {
         return Err(RpcError::new(
             ERR_INVALID_PARAMS,
             format!("{name} must be a 64-character hex string"),
         ));
     };
-    if hex.len() != 64 {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} must be a 64-character hex string"),
-        ));
-    }
-    let Some(mut bytes) = hex_bytes(hex) else {
-        return Err(RpcError::new(
-            ERR_INVALID_PARAMS,
-            format!("{name} contains invalid hex"),
-        ));
-    };
-    assert_eq!(bytes.len(), 32);
-    bytes.reverse();
-    let mut array = [0u8; 32];
-    array.copy_from_slice(&bytes);
-    Ok(array)
+    hex_reversed_32(hex)
+        .ok_or_else(|| RpcError::new(ERR_INVALID_PARAMS, format!("{name} contains invalid hex")))
 }
 
 fn parse_script_hash(value: &Value) -> Result<crate::mempool::ScriptHash, RpcError> {
@@ -3464,16 +3452,19 @@ mod tests {
             "tx_hash must be a 64-character hex string"
         );
 
-        let invalid_hex =
-            parse_reversed_32(&Value::String(format!("{}zz", "00".repeat(31))), "tx_hash")
+        let invalid_high_nibble =
+            parse_reversed_32(&Value::String(format!("{}z0", "00".repeat(31))), "tx_hash")
                 .unwrap_err();
-        assert_eq!(invalid_hex.code, ERR_INVALID_PARAMS);
-        assert_eq!(invalid_hex.message, "tx_hash contains invalid hex");
+        assert_eq!(invalid_high_nibble.code, ERR_INVALID_PARAMS);
+        assert_eq!(invalid_high_nibble.message, "tx_hash contains invalid hex");
 
-        let mut expected = [0u8; 32];
-        for (index, byte) in expected.iter_mut().enumerate() {
-            *byte = index as u8;
-        }
+        let invalid_low_nibble =
+            parse_reversed_32(&Value::String(format!("{}0z", "00".repeat(31))), "tx_hash")
+                .unwrap_err();
+        assert_eq!(invalid_low_nibble.code, ERR_INVALID_PARAMS);
+        assert_eq!(invalid_low_nibble.message, "tx_hash contains invalid hex");
+
+        let expected: [u8; 32] = std::array::from_fn(|index| u8::try_from(index).unwrap());
         let formatted_lower = hex_lower_reversed(&expected);
         assert_eq!(
             formatted_lower,
