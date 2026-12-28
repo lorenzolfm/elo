@@ -1963,7 +1963,7 @@ fn apply_key(
             set_once(&mut section.rest, "rest", flag, line)
         }
         "electrum" => {
-            let address = expect_address("electrum", value)?;
+            let address = expect_address(ELECTRUM_KEYS.positive, value)?;
             set_negatable(
                 &mut section.electrum,
                 ELECTRUM_KEYS,
@@ -1973,7 +1973,7 @@ fn apply_key(
             )
         }
         "no-electrum" => {
-            expect_negation_true("no-electrum", value)?;
+            expect_negation_true(ELECTRUM_KEYS.negative, value)?;
             set_negatable(
                 &mut section.electrum,
                 ELECTRUM_KEYS,
@@ -2943,6 +2943,10 @@ pub(crate) mod fuzz {
                             .or(config.global.rpc_whitelist_default)
                     );
                     assert_eq!(resolved.rest, specific.rest.or(config.global.rest));
+                    assert_eq!(
+                        resolved.electrum,
+                        specific.electrum.or(config.global.electrum)
+                    );
                     assert_eq!(
                         resolved.zmqpubrawblock,
                         specific.zmqpubrawblock.or(config.global.zmqpubrawblock)
@@ -4756,6 +4760,23 @@ no-onion = true
             Some(ElectrumSetting::Disabled)
         );
         assert_eq!(signet.electrum.and_then(|s| s.value.address()), None);
+        let global_disabled = "no-electrum = true\n\n[main]\nelectrum = 50001\n";
+        super::fuzz::config_toml(global_disabled.as_bytes());
+        let parsed_disabled = parse(global_disabled).unwrap();
+        assert_eq!(
+            parsed_disabled
+                .for_network(Network::Mainnet)
+                .electrum
+                .map(|s| s.value),
+            Some(ElectrumSetting::Address("127.0.0.1:50001".parse().unwrap()))
+        );
+        assert_eq!(
+            parsed_disabled
+                .for_network(Network::Regtest)
+                .electrum
+                .map(|s| s.value),
+            Some(ElectrumSetting::Disabled)
+        );
         let dup = parse("electrum = 50001\nelectrum = 50002\n").unwrap_err();
         assert_eq!(
             (dup.line, dup.kind),

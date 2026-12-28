@@ -1582,8 +1582,14 @@ fn parse_zmq_address(
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagPolarity {
+    Positive,
+    Negative,
+}
+
 fn parse_electrum_setting(
-    name: &[u8],
+    polarity: FlagPolarity,
     inline: Option<&std::ffi::OsStr>,
     previous: Option<elo::config::ElectrumSetting>,
     args: &[std::ffi::OsString],
@@ -1591,29 +1597,38 @@ fn parse_electrum_setting(
 ) -> Result<elo::config::ElectrumSetting, ParseError> {
     use elo::config::ElectrumSetting;
 
-    if name == b"--no-electrum" {
-        if inline.is_some() {
-            return Err(ParseError::UnexpectedValue("--no-electrum"));
+    let start_index = *index;
+    assert!(start_index <= args.len());
+    let result = match polarity {
+        FlagPolarity::Negative => {
+            if inline.is_some() {
+                Err(ParseError::UnexpectedValue("--no-electrum"))
+            } else {
+                match previous {
+                    None => Ok(ElectrumSetting::Disabled),
+                    Some(ElectrumSetting::Disabled) => {
+                        Err(ParseError::DuplicateFlag("--no-electrum"))
+                    }
+                    Some(ElectrumSetting::Address(_)) => {
+                        Err(ParseError::ConflictingFlags("--electrum", "--no-electrum"))
+                    }
+                }
+            }
         }
-        return match previous {
-            None => Ok(ElectrumSetting::Disabled),
-            Some(ElectrumSetting::Disabled) => Err(ParseError::DuplicateFlag("--no-electrum")),
-            Some(ElectrumSetting::Address(_)) => {
+        FlagPolarity::Positive => match previous {
+            None => {
+                let value = take_value("--electrum", inline, args, index)?;
+                parse_bind_address("electrum", value).map(ElectrumSetting::Address)
+            }
+            Some(ElectrumSetting::Address(_)) => Err(ParseError::DuplicateFlag("--electrum")),
+            Some(ElectrumSetting::Disabled) => {
                 Err(ParseError::ConflictingFlags("--electrum", "--no-electrum"))
             }
-        };
-    }
-    assert_eq!(name, b"--electrum");
-    match previous {
-        None => {
-            let value = take_value("--electrum", inline, args, index)?;
-            parse_bind_address("electrum", value).map(ElectrumSetting::Address)
-        }
-        Some(ElectrumSetting::Address(_)) => Err(ParseError::DuplicateFlag("--electrum")),
-        Some(ElectrumSetting::Disabled) => {
-            Err(ParseError::ConflictingFlags("--electrum", "--no-electrum"))
-        }
-    }
+        },
+    };
+    assert!(*index >= start_index);
+    assert!(*index <= args.len());
+    result
 }
 
 fn parse_zmq_setting(
@@ -2292,9 +2307,22 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
                     b"--rest" | b"--no-rest" => {
                         rest = Some(parse_switch(name, inline, rest, ["--rest", "--no-rest"])?);
                     }
-                    b"--electrum" | b"--no-electrum" => {
+                    b"--electrum" => {
                         electrum = Some(parse_electrum_setting(
-                            name, inline, electrum, args, &mut index,
+                            FlagPolarity::Positive,
+                            inline,
+                            electrum,
+                            args,
+                            &mut index,
+                        )?);
+                    }
+                    b"--no-electrum" => {
+                        electrum = Some(parse_electrum_setting(
+                            FlagPolarity::Negative,
+                            inline,
+                            electrum,
+                            args,
+                            &mut index,
                         )?);
                     }
                     b"--zmqpubrawblock" | b"--no-zmqpubrawblock" => {
@@ -2648,7 +2676,7 @@ fn parse(args: &[std::ffi::OsString]) -> Result<CliAction, ParseError> {
     let mut rpc_whitelist = rpc_whitelist.map(|entries| (entries, OptionSource::Cli));
     let mut rpc_whitelist_default = rpc_whitelist_default.map(|flag| (flag, OptionSource::Cli));
     let mut rest = rest.map(|flag| (flag, OptionSource::Cli));
-    let mut electrum = electrum.map(|address| (address, OptionSource::Cli));
+    let mut electrum = electrum.map(|setting| (setting, OptionSource::Cli));
     let mut onlynet = onlynet.map(|networks| (networks, OptionSource::Cli));
     let mut signet_challenge = signet_challenge.map(|signet| (signet, OptionSource::Cli));
     let mut signet_seed_nodes = signet_seed_nodes.map(|seeds| (seeds, OptionSource::Cli));
@@ -7174,6 +7202,21 @@ peer = [
                 "--no-electrum"
             ))
         );
+        assert_eq!(
+            parse_result(&["mainnet", "--no-electrum", "--electrum"]),
+            Err(super::ParseError::ConflictingFlags(
+                "--electrum",
+                "--no-electrum"
+            ))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--electrum", "--no-electrum"]),
+            Err(super::ParseError::MissingValue("--electrum"))
+        );
+        assert_eq!(
+            parse_result(&["mainnet", "--electrum", "50001", "--no-electrum=true"]),
+            Err(super::ParseError::UnexpectedValue("--no-electrum"))
+        );
 
         let dir = temp_dir("electrum-cli");
         let conf_path = dir.join("elo.toml");
@@ -7188,6 +7231,13 @@ peer = [
         assert_eq!(
             from_config.electrum,
             Some("127.0.0.1:50001".parse().unwrap())
+        );
+
+        let overridden_by_cli =
+            parse_options(&["--conf", conf, "--electrum", "50002", "mainnet"]).unwrap();
+        assert_eq!(
+            overridden_by_cli.electrum,
+            Some("127.0.0.1:50002".parse().unwrap())
         );
 
         let disabled_with_no_index = parse_options(&[
@@ -7262,8 +7312,18 @@ peer = [
                 elo::config::SettingError::RequiresElectrumindex("electrum")
             ))
         );
+        assert_eq!(
+            parse_result(&["--conf", section_disabled, "testnet4"]),
+            Err(super::ParseError::Config(elo::config::ConfigError {
+                path: section_disabled_path.clone(),
+                line: Some(1),
+                kind: elo::config::ConfigErrorKind::Setting(
+                    elo::config::SettingError::RequiresElectrumindex("electrum")
+                ),
+            }))
+        );
 
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
