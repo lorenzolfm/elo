@@ -9124,7 +9124,7 @@ impl PopulatedKeyIndex {
 #[derive(Debug)]
 enum PersistedKeyIndex {
     Empty,
-    Populated(PopulatedKeyIndex),
+    Populated(Box<PopulatedKeyIndex>),
 }
 
 impl PersistedKeyIndex {
@@ -11098,11 +11098,13 @@ impl HeaderStore {
                 if lsm.tx_num_bounds() != Some((0, expected_max_tx_num)) {
                     return Err(OpenError::Corrupt(kind.grid_corrupt_reason()));
                 }
-                Ok(PersistedKeyIndex::Populated(PopulatedKeyIndex::new(
-                    populated.clone(),
-                    meta_sector_digests,
-                    meta_tail.to_vec(),
-                    lsm,
+                Ok(PersistedKeyIndex::Populated(Box::new(
+                    PopulatedKeyIndex::new(
+                        populated.clone(),
+                        meta_sector_digests,
+                        meta_tail.to_vec(),
+                        lsm,
+                    ),
                 )))
             }
         }
@@ -12065,10 +12067,10 @@ impl HeaderStore {
                 txpos_meta_tail: self.txpos_meta_tail.clone(),
                 txpos_dir_tail: (*self.txpos_dir_tail).clone(),
                 txpos_data_tail: (*self.txpos_data_tail).clone(),
-                txid: self.txid.cursor.clone(),
-                txid_meta_tail: self.txid.meta_tail.clone(),
-                electrum: self.electrum.cursor.clone(),
-                electrum_meta_tail: self.electrum.meta_tail.clone(),
+                txid: self.txid.persisted.cursor(),
+                txid_meta_tail: self.txid.persisted.meta_tail().to_vec(),
+                electrum: self.electrum.persisted.cursor(),
+                electrum_meta_tail: self.electrum.persisted.meta_tail().to_vec(),
                 prune: new_prune,
                 assumeutxo: self.assumeutxo.clone(),
             }
@@ -14819,12 +14821,12 @@ impl HeaderStore {
                 PersistedKeyIndex::Populated(populated) => populated.meta_sector_digests,
             };
         meta_sector_digests.extend_from_slice(&prepared.new_meta_digests);
-        state.persisted = PersistedKeyIndex::Populated(PopulatedKeyIndex::new(
+        state.persisted = PersistedKeyIndex::Populated(Box::new(PopulatedKeyIndex::new(
             prepared.new_cursor,
             meta_sector_digests,
             prepared.new_meta_tail,
             prepared.lsm,
-        ));
+        )));
         state.buffer.clear();
         self.sequence = next_sequence;
         self.tx_index_epoch = self.tx_index_epoch.wrapping_add(1);
