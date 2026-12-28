@@ -56,7 +56,7 @@ if (( ${#staged_workflows[@]} > 0 )); then
   actionlint -shellcheck "$shellcheck_bin" -- "${staged_workflows[@]}"
 fi
 
-mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ 'ci/*.sh')
+mapfile -d "" staged_shell_scripts < <(git diff --cached --name-only --diff-filter=ACMRT -z -- .githooks/ 'ci/*.sh' 'fuzz/*.sh')
 wait $!
 mapfile -d "" staged_garimpo < <(git diff --cached --name-only --diff-filter=ACMR -z -- ci.toml garimpo.toml fuzz/Cargo.toml)
 wait $!
@@ -76,7 +76,21 @@ fi
 if (( ${#staged_shell_scripts[@]} > 0 )); then
   require_cmd shellcheck
   unset SHELLCHECK_OPTS
-  (cd "$staged_tree" && shellcheck --norc --shell=bash -- "${staged_shell_scripts[@]}")
+  standard_shell_scripts=()
+  garimpo_job_run_scripts=()
+  for script in "${staged_shell_scripts[@]}"; do
+    if [[ "$script" == "fuzz/garimpo-job-run.sh" ]]; then
+      garimpo_job_run_scripts+=("$script")
+    else
+      standard_shell_scripts+=("$script")
+    fi
+  done
+  if (( ${#standard_shell_scripts[@]} > 0 )); then
+    (cd "$staged_tree" && shellcheck --norc --shell=bash -- "${standard_shell_scripts[@]}")
+  fi
+  if (( ${#garimpo_job_run_scripts[@]} > 0 )); then
+    (cd "$staged_tree" && shellcheck --norc --shell=bash --exclude=SC2329 -- "${garimpo_job_run_scripts[@]}")
+  fi
 fi
 
 if (( ${#staged_garimpo[@]} > 0 )); then
