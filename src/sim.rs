@@ -4228,8 +4228,18 @@ pub(crate) mod fuzz {
         let mut relay = crate::tx_relay::TxRelay::new(now);
         let peer_a = crate::p2p_bounds::PeerId::new(1);
         let peer_b = crate::p2p_bounds::PeerId::new(2);
-        relay.add_peer(peer_a, crate::tx_relay::PeerProtocol::WtxidPackagesV1, now);
-        relay.add_peer(peer_b, crate::tx_relay::PeerProtocol::Wtxid, now);
+        relay.add_peer(
+            peer_a,
+            crate::tx_relay::PeerProtocol::WtxidPackagesV1,
+            crate::tx_relay::PeerDirection::Outbound,
+            now,
+        );
+        relay.add_peer(
+            peer_b,
+            crate::tx_relay::PeerProtocol::Wtxid,
+            crate::tx_relay::PeerDirection::Outbound,
+            now,
+        );
 
         if let Ok(msg) = crate::protocol::SendPackages::from_bytes(data) {
             let mut encoded = Vec::new();
@@ -12302,7 +12312,12 @@ mod tests {
         let second_flooder = crate::p2p_bounds::PeerId::new(3);
         let third_flooder = crate::p2p_bounds::PeerId::new(4);
         for peer in [honest, flooder, second_flooder, third_flooder] {
-            relay.add_peer(peer, crate::tx_relay::PeerProtocol::Wtxid, now);
+            relay.add_peer(
+                peer,
+                crate::tx_relay::PeerProtocol::Wtxid,
+                crate::tx_relay::PeerDirection::Outbound,
+                now,
+            );
         }
 
         let make_orphan = |seed: u32, vout: u32, script_len: usize| {

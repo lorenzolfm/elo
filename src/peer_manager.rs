@@ -84,10 +84,10 @@ impl PeerRole {
 
     pub(crate) const fn relay(self) -> crate::tx_relay::Relay {
         match self {
-            Self::OutboundFull | Self::Manual => crate::tx_relay::Relay::Transactions,
-            Self::BlockRelayOnly | Self::Feeler | Self::Inbound => {
-                crate::tx_relay::Relay::BlocksOnly
+            Self::OutboundFull | Self::Manual | Self::Inbound => {
+                crate::tx_relay::Relay::Transactions
             }
+            Self::BlockRelayOnly | Self::Feeler => crate::tx_relay::Relay::BlocksOnly,
         }
     }
 }

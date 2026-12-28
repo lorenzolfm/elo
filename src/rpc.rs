@@ -1302,8 +1302,10 @@ impl ConnectionType {
 
     const fn relays_transactions(self) -> bool {
         match self {
-            ConnectionType::BlockRelayOnly | ConnectionType::Inbound => false,
-            ConnectionType::OutboundFullRelay | ConnectionType::Manual => true,
+            ConnectionType::BlockRelayOnly => false,
+            ConnectionType::OutboundFullRelay
+            | ConnectionType::Manual
+            | ConnectionType::Inbound => true,
         }
     }
 
@@ -14979,11 +14981,27 @@ mod tests {
             crate::protocol::ServiceFlags::NETWORK_WITNESS,
             12,
         );
+        let version_blocks_only = crate::net_processing::our_version(
+            crate::net::RemoteAddr::Socket("127.0.0.1:18444".parse().unwrap()),
+            1_700_000_000,
+            43,
+            crate::tx_relay::Relay::BlocksOnly,
+            crate::protocol::ServiceFlags::NETWORK_WITNESS,
+            12,
+        );
         let inbound_peer = super::PeerInfo::inbound(
             1,
             crate::net::RemoteAddr::Socket("127.0.0.1:41000".parse().unwrap()),
             &version,
             1_700_000_001,
+            None,
+            None,
+        );
+        let inbound_blocks_only = super::PeerInfo::inbound(
+            3,
+            crate::net::RemoteAddr::Socket("127.0.0.1:41001".parse().unwrap()),
+            &version_blocks_only,
+            1_700_000_003,
             None,
             None,
         );
@@ -14996,7 +15014,7 @@ mod tests {
             super::ConnectionType::OutboundFullRelay,
             None,
         );
-        let peers = vec![inbound_peer, outbound_peer];
+        let peers = vec![inbound_peer, inbound_blocks_only, outbound_peer];
         let local_services = crate::protocol::ServiceFlags::NETWORK_WITNESS
             .with(crate::protocol::ServiceFlags::P2P_V2);
         let listen_addr: std::net::SocketAddr = "127.0.0.1:18444".parse().unwrap();
@@ -15013,8 +15031,8 @@ mod tests {
         .with_local_addresses(vec![listen_addr]);
 
         let net_info = server.get_network_info();
-        assert_eq!(field(&net_info, "connections").as_i64(), Some(2));
-        assert_eq!(field(&net_info, "connections_in").as_i64(), Some(1));
+        assert_eq!(field(&net_info, "connections").as_i64(), Some(3));
+        assert_eq!(field(&net_info, "connections_in").as_i64(), Some(2));
         assert_eq!(field(&net_info, "connections_out").as_i64(), Some(1));
         assert_eq!(
             field(&net_info, "localservices").as_str(),
@@ -15039,15 +15057,23 @@ mod tests {
         let crate::json::Value::Array(ref entries) = peer_info else {
             panic!("expected array");
         };
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(field(&entries[0], "inbound").as_bool(), Some(true));
+        assert_eq!(field(&entries[0], "relaytxes").as_bool(), Some(true));
         assert_eq!(
             field(&entries[0], "connection_type").as_str(),
             Some("inbound")
         );
-        assert_eq!(field(&entries[1], "inbound").as_bool(), Some(false));
+        assert_eq!(field(&entries[1], "inbound").as_bool(), Some(true));
+        assert_eq!(field(&entries[1], "relaytxes").as_bool(), Some(false));
         assert_eq!(
             field(&entries[1], "connection_type").as_str(),
+            Some("inbound")
+        );
+        assert_eq!(field(&entries[2], "inbound").as_bool(), Some(false));
+        assert_eq!(field(&entries[2], "relaytxes").as_bool(), Some(true));
+        assert_eq!(
+            field(&entries[2], "connection_type").as_str(),
             Some("outbound-full-relay")
         );
 
