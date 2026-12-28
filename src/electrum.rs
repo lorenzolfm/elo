@@ -31,11 +31,11 @@ const READ_CHUNK_BYTES: usize = 8_192;
 
 const READ_BUFFER_BYTES_MAX: usize = REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES;
 
-const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(30);
+pub const IDLE_TIMEOUT_UNSUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(30);
 
-const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
+pub const IDLE_TIMEOUT_SUBSCRIBED: std::time::Duration = std::time::Duration::from_secs(600);
 
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -47,7 +47,7 @@ const FEE_HISTOGRAM_BIN_VSIZE: usize = 50_000;
 
 const SERVER_VERSION: &str = concat!("elo ", env!("CARGO_PKG_VERSION"));
 
-const PROTOCOL_VERSION: &str = "1.4";
+pub const PROTOCOL_VERSION: &str = "1.4";
 
 const PROTOCOL_VERSION_TUPLE: (u32, u32, u32) = (1, 4, 0);
 
@@ -97,7 +97,11 @@ const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX >= 1);
 const _: () = assert!(BLOCK_READ_CONCURRENCY_MAX <= CONNECTIONS_MAX);
 const _: () = assert!(READ_CHUNK_BYTES <= REQUEST_LINE_BYTES_MAX);
 const _: () = assert!(READ_BUFFER_BYTES_MAX == REQUEST_LINE_BYTES_MAX + 1 + READ_CHUNK_BYTES);
+const _: () = assert!(!WRITE_TIMEOUT.is_zero());
+const _: () = assert!(WRITE_TIMEOUT.subsec_nanos() == 0);
 const _: () = assert!(!IDLE_TIMEOUT_UNSUBSCRIBED.is_zero());
+const _: () = assert!(IDLE_TIMEOUT_UNSUBSCRIBED.subsec_nanos() == 0);
+const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.subsec_nanos() == 0);
 const _: () = assert!(IDLE_TIMEOUT_SUBSCRIBED.as_nanos() > IDLE_TIMEOUT_UNSUBSCRIBED.as_nanos());
 const _: () = assert!(FEE_HISTOGRAM_BIN_VSIZE >= 1);
 const _: () = assert!(usize::BITS <= u64::BITS);
@@ -785,9 +789,141 @@ fn parse_request(value: &Value) -> Result<(&Value, Request), (Value, RpcError)> 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Method {
+    ServerVersion,
+    ServerBanner,
+    ServerDonationAddress,
+    ServerPeersSubscribe,
+    ServerPing,
+    ServerFeatures,
+    BlockchainHeadersSubscribe,
+    BlockchainBlockHeader,
+    BlockchainBlockHeaders,
+    BlockchainScriptHashGetHistory,
+    BlockchainScriptHashGetBalance,
+    BlockchainScriptHashListUnspent,
+    BlockchainScriptHashGetMempool,
+    BlockchainScriptHashSubscribe,
+    BlockchainScriptHashUnsubscribe,
+    BlockchainTransactionGet,
+    BlockchainTransactionGetMerkle,
+    BlockchainTransactionIdFromPos,
+    BlockchainTransactionBroadcast,
+    BlockchainTransactionBroadcastPackage,
+    BlockchainEstimateFee,
+    BlockchainRelayFee,
+    MempoolGetFeeHistogram,
+}
+
+impl Method {
+    pub const ALL: [Self; 23] = [
+        Self::ServerVersion,
+        Self::ServerBanner,
+        Self::ServerDonationAddress,
+        Self::ServerPeersSubscribe,
+        Self::ServerPing,
+        Self::ServerFeatures,
+        Self::BlockchainHeadersSubscribe,
+        Self::BlockchainBlockHeader,
+        Self::BlockchainBlockHeaders,
+        Self::BlockchainScriptHashGetHistory,
+        Self::BlockchainScriptHashGetBalance,
+        Self::BlockchainScriptHashListUnspent,
+        Self::BlockchainScriptHashGetMempool,
+        Self::BlockchainScriptHashSubscribe,
+        Self::BlockchainScriptHashUnsubscribe,
+        Self::BlockchainTransactionGet,
+        Self::BlockchainTransactionGetMerkle,
+        Self::BlockchainTransactionIdFromPos,
+        Self::BlockchainTransactionBroadcast,
+        Self::BlockchainTransactionBroadcastPackage,
+        Self::BlockchainEstimateFee,
+        Self::BlockchainRelayFee,
+        Self::MempoolGetFeeHistogram,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ServerVersion => "server.version",
+            Self::ServerBanner => "server.banner",
+            Self::ServerDonationAddress => "server.donation_address",
+            Self::ServerPeersSubscribe => "server.peers.subscribe",
+            Self::ServerPing => "server.ping",
+            Self::ServerFeatures => "server.features",
+            Self::BlockchainHeadersSubscribe => "blockchain.headers.subscribe",
+            Self::BlockchainBlockHeader => "blockchain.block.header",
+            Self::BlockchainBlockHeaders => "blockchain.block.headers",
+            Self::BlockchainScriptHashGetHistory => "blockchain.scripthash.get_history",
+            Self::BlockchainScriptHashGetBalance => "blockchain.scripthash.get_balance",
+            Self::BlockchainScriptHashListUnspent => "blockchain.scripthash.listunspent",
+            Self::BlockchainScriptHashGetMempool => "blockchain.scripthash.get_mempool",
+            Self::BlockchainScriptHashSubscribe => "blockchain.scripthash.subscribe",
+            Self::BlockchainScriptHashUnsubscribe => "blockchain.scripthash.unsubscribe",
+            Self::BlockchainTransactionGet => "blockchain.transaction.get",
+            Self::BlockchainTransactionGetMerkle => "blockchain.transaction.get_merkle",
+            Self::BlockchainTransactionIdFromPos => "blockchain.transaction.id_from_pos",
+            Self::BlockchainTransactionBroadcast => "blockchain.transaction.broadcast",
+            Self::BlockchainTransactionBroadcastPackage => {
+                "blockchain.transaction.broadcast_package"
+            }
+            Self::BlockchainEstimateFee => "blockchain.estimatefee",
+            Self::BlockchainRelayFee => "blockchain.relayfee",
+            Self::MempoolGetFeeHistogram => "mempool.get_fee_histogram",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "server.version" => Some(Self::ServerVersion),
+            "server.banner" => Some(Self::ServerBanner),
+            "server.donation_address" => Some(Self::ServerDonationAddress),
+            "server.peers.subscribe" => Some(Self::ServerPeersSubscribe),
+            "server.ping" => Some(Self::ServerPing),
+            "server.features" => Some(Self::ServerFeatures),
+            "blockchain.headers.subscribe" => Some(Self::BlockchainHeadersSubscribe),
+            "blockchain.block.header" => Some(Self::BlockchainBlockHeader),
+            "blockchain.block.headers" => Some(Self::BlockchainBlockHeaders),
+            "blockchain.scripthash.get_history" => Some(Self::BlockchainScriptHashGetHistory),
+            "blockchain.scripthash.get_balance" => Some(Self::BlockchainScriptHashGetBalance),
+            "blockchain.scripthash.listunspent" => Some(Self::BlockchainScriptHashListUnspent),
+            "blockchain.scripthash.get_mempool" => Some(Self::BlockchainScriptHashGetMempool),
+            "blockchain.scripthash.subscribe" => Some(Self::BlockchainScriptHashSubscribe),
+            "blockchain.scripthash.unsubscribe" => Some(Self::BlockchainScriptHashUnsubscribe),
+            "blockchain.transaction.get" => Some(Self::BlockchainTransactionGet),
+            "blockchain.transaction.get_merkle" => Some(Self::BlockchainTransactionGetMerkle),
+            "blockchain.transaction.id_from_pos" => Some(Self::BlockchainTransactionIdFromPos),
+            "blockchain.transaction.broadcast" => Some(Self::BlockchainTransactionBroadcast),
+            "blockchain.transaction.broadcast_package" => {
+                Some(Self::BlockchainTransactionBroadcastPackage)
+            }
+            "blockchain.estimatefee" => Some(Self::BlockchainEstimateFee),
+            "blockchain.relayfee" => Some(Self::BlockchainRelayFee),
+            "mempool.get_fee_histogram" => Some(Self::MempoolGetFeeHistogram),
+            _ => None,
+        }
+    }
+}
+
+const _: () = {
+    let mut left = 0;
+    while left < Method::ALL.len() {
+        assert!(!Method::ALL[left].name().is_empty());
+        let mut right = left + 1;
+        while right < Method::ALL.len() {
+            assert!(Method::ALL[left] as usize != Method::ALL[right] as usize);
+            right += 1;
+        }
+        left += 1;
+    }
+};
+
 fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcError> {
+    let Some(method) = Method::parse(method) else {
+        return Err(RpcError::new(ERR_METHOD_NOT_FOUND, "unknown method"));
+    };
     match method {
-        "server.version" => {
+        Method::ServerVersion => {
             check_params_range(params, 0, 2)?;
             if let Some(client) = params.first()
                 && client.as_str().is_none()
@@ -807,31 +943,31 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             }
             Ok(Request::ServerVersion)
         }
-        "server.banner" => {
+        Method::ServerBanner => {
             check_params_range(params, 0, 0)?;
             Ok(Request::ServerBanner)
         }
-        "server.donation_address" => {
+        Method::ServerDonationAddress => {
             check_params_range(params, 0, 0)?;
             Ok(Request::ServerDonationAddress)
         }
-        "server.peers.subscribe" => {
+        Method::ServerPeersSubscribe => {
             check_params_range(params, 0, 0)?;
             Ok(Request::ServerPeersSubscribe)
         }
-        "server.ping" => {
+        Method::ServerPing => {
             check_params_range(params, 0, 0)?;
             Ok(Request::ServerPing)
         }
-        "server.features" => {
+        Method::ServerFeatures => {
             check_params_range(params, 0, 0)?;
             Ok(Request::ServerFeatures)
         }
-        "blockchain.headers.subscribe" => {
+        Method::BlockchainHeadersSubscribe => {
             check_params_range(params, 0, 0)?;
             Ok(Request::HeadersSubscribe)
         }
-        "blockchain.block.header" => {
+        Method::BlockchainBlockHeader => {
             check_params_range(params, 1, 2)?;
             let height = parse_usize_param(&params[0], "height")?;
             let checkpoint = parse_optional_checkpoint(params.get(1))?;
@@ -845,7 +981,7 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             }
             Ok(Request::BlockHeader { height, checkpoint })
         }
-        "blockchain.block.headers" => {
+        Method::BlockchainBlockHeaders => {
             check_params_range(params, 2, 3)?;
             let start_height = parse_usize_param(&params[0], "start_height")?;
             let count = parse_usize_param(&params[1], "count")?.min(BLOCK_HEADERS_COUNT_MAX);
@@ -870,41 +1006,41 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                 checkpoint,
             })
         }
-        "blockchain.scripthash.get_history" => {
+        Method::BlockchainScriptHashGetHistory => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashGetHistory(parse_script_hash(
                 &params[0],
             )?))
         }
-        "blockchain.scripthash.get_balance" => {
+        Method::BlockchainScriptHashGetBalance => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashGetBalance(parse_script_hash(
                 &params[0],
             )?))
         }
-        "blockchain.scripthash.listunspent" => {
+        Method::BlockchainScriptHashListUnspent => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashListUnspent(parse_script_hash(
                 &params[0],
             )?))
         }
-        "blockchain.scripthash.get_mempool" => {
+        Method::BlockchainScriptHashGetMempool => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashGetMempool(parse_script_hash(
                 &params[0],
             )?))
         }
-        "blockchain.scripthash.subscribe" => {
+        Method::BlockchainScriptHashSubscribe => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashSubscribe(parse_script_hash(&params[0])?))
         }
-        "blockchain.scripthash.unsubscribe" => {
+        Method::BlockchainScriptHashUnsubscribe => {
             check_params_range(params, 1, 1)?;
             Ok(Request::ScriptHashUnsubscribe(parse_script_hash(
                 &params[0],
             )?))
         }
-        "blockchain.transaction.get" => {
+        Method::BlockchainTransactionGet => {
             check_params_range(params, 1, 2)?;
             let txid = parse_txid(&params[0])?;
             let verbose = match params.get(1) {
@@ -913,13 +1049,13 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             };
             Ok(Request::TransactionGet { txid, verbose })
         }
-        "blockchain.transaction.get_merkle" => {
+        Method::BlockchainTransactionGetMerkle => {
             check_params_range(params, 2, 2)?;
             let txid = parse_txid(&params[0])?;
             let height = parse_usize_param(&params[1], "height")?;
             Ok(Request::TransactionGetMerkle { txid, height })
         }
-        "blockchain.transaction.id_from_pos" => {
+        Method::BlockchainTransactionIdFromPos => {
             check_params_range(params, 2, 3)?;
             let height = parse_usize_param(&params[0], "height")?;
             let tx_pos = parse_usize_param(&params[1], "tx_pos")?;
@@ -933,12 +1069,12 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
                 merkle,
             })
         }
-        "blockchain.transaction.broadcast" => {
+        Method::BlockchainTransactionBroadcast => {
             check_params_range(params, 1, 1)?;
             let transaction = parse_raw_transaction(&params[0], None)?;
             Ok(Request::TransactionBroadcast(Box::new(transaction)))
         }
-        "blockchain.transaction.broadcast_package" => {
+        Method::BlockchainTransactionBroadcastPackage => {
             check_params_range(params, 1, 2)?;
             let verbose = match params.get(1) {
                 Some(value) => parse_bool_param(value, "verbose")?,
@@ -947,20 +1083,19 @@ fn parse_method_request(method: &str, params: &[Value]) -> Result<Request, RpcEr
             let package = parse_transaction_package(&params[0])?;
             Ok(Request::TransactionBroadcastPackage { package, verbose })
         }
-        "blockchain.estimatefee" => {
+        Method::BlockchainEstimateFee => {
             check_params_range(params, 1, 1)?;
             let target = parse_usize_param(&params[0], "number")?;
             Ok(Request::EstimateFee { target })
         }
-        "blockchain.relayfee" => {
+        Method::BlockchainRelayFee => {
             check_params_range(params, 0, 0)?;
             Ok(Request::RelayFee)
         }
-        "mempool.get_fee_histogram" => {
+        Method::MempoolGetFeeHistogram => {
             check_params_range(params, 0, 0)?;
             Ok(Request::MempoolGetFeeHistogram)
         }
-        _ => Err(RpcError::new(ERR_METHOD_NOT_FOUND, "unknown method")),
     }
 }
 

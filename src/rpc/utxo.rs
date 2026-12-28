@@ -56,7 +56,7 @@ const DUMP_TX_OUT_SET_ARGS: [super::HelpArg; 3] = [
         aliases: &[],
         arg_type: "string",
         requirement: super::Requirement::Required,
-        description: "Path to the output snapshot file",
+        description: "Path to the output snapshot file inside --datadir (relative or absolute, without '..' components or symlinks; refuses to overwrite existing files)",
     },
     super::HelpArg {
         name: "type",
@@ -81,7 +81,7 @@ const LOAD_TX_OUT_SET_ARGS: [super::HelpArg; 1] = [super::HelpArg {
     aliases: &[],
     arg_type: "string",
     requirement: super::Requirement::Required,
-    description: "Path to the UTXO snapshot file to load",
+    description: "Path to the UTXO snapshot file inside --datadir (relative or absolute, without '..' components or symlinks)",
 }];
 
 pub(super) const GET_TX_OUT_HELP: super::HelpEntry = super::HelpEntry {
@@ -141,7 +141,7 @@ pub(super) const GET_TX_OUT_PROOF_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "gettxoutproof",
     synopsis: "gettxoutproof [\"txid\",...] ( \"blockhash\" )",
-    description: "Returns a hex-encoded proof that \"txid\" was included in a block.",
+    description: "Returns a hex-encoded proof that \"txid\" was included in a block. Omitting blockhash requires --txindex.",
     args: &GET_TX_OUT_PROOF_ARGS,
     result: "\"data\"    (string) A string that is a serialized, hex-encoded data for the proof.",
 };
@@ -181,7 +181,7 @@ pub(super) const DUMP_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "dumptxoutset",
     synopsis: "dumptxoutset \"path\" ( \"type\" options )",
-    description: "Writes the serialized UTXO set to a file for use with loadtxoutset. Not available in a batch.",
+    description: "Writes the serialized UTXO set to a new file inside --datadir for use with loadtxoutset; never overwrites existing files. Requires --datadir. Not available in a batch.",
     args: &DUMP_TX_OUT_SET_ARGS,
     result: "\
 {
@@ -198,7 +198,7 @@ pub(super) const LOAD_TX_OUT_SET_HELP: super::HelpEntry = super::HelpEntry {
     category: super::HelpCategory::Blockchain,
     name: "loadtxoutset",
     synopsis: "loadtxoutset \"path\"",
-    description: "Loads a serialized UTXO snapshot from disk and starts background validation from genesis. Not available in a batch.",
+    description: "Loads a serialized UTXO snapshot from a file inside --datadir and starts background validation from genesis. Requires --datadir. Not available in a batch.",
     args: &LOAD_TX_OUT_SET_ARGS,
     result: "\
 {
@@ -460,6 +460,33 @@ fn build_tx_out_proof(
     Ok(crate::json::hex_lower(&encoded))
 }
 
+enum TxOutProofTarget {
+    Block(bitcoin_hashes::sha256d::Hash),
+    IndexedTransaction(bitcoin_hashes::sha256d::Hash),
+}
+
+fn tx_out_proof_target(
+    blockhash_value: Option<&crate::json::Value>,
+    requested: &RequestedTxids,
+    txindex_enabled: bool,
+) -> Result<TxOutProofTarget, super::RpcError> {
+    assert!(!requested.set.is_empty());
+    assert!(requested.set.contains(&requested.first));
+    if let Some(hash) = super::optional_str_param(blockhash_value)?
+        .map(super::parse_display_hash)
+        .transpose()?
+    {
+        return Ok(TxOutProofTarget::Block(hash));
+    }
+    if txindex_enabled {
+        return Ok(TxOutProofTarget::IndexedTransaction(requested.first));
+    }
+    Err(super::RpcError::new(
+        super::RPC_INVALID_ADDRESS_OR_KEY,
+        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash.",
+    ))
+}
+
 enum ParsedTxOutProof {
     Invalid,
     Verified {
@@ -479,8 +506,12 @@ fn parse_tx_out_proof(
             format!("argument must be hexadecimal string (not '{proof_hex}')"),
         )
     })?;
-    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw)
-        .ok_or_else(|| super::RpcError::new(super::RPC_MISC_ERROR, "MerkleBlock decode failed"))?;
+    let merkle_block = crate::merkle::MerkleBlock::decode_exact(&raw).ok_or_else(|| {
+        super::RpcError::new(
+            super::RPC_DESERIALIZATION_ERROR,
+            "MerkleBlock decode failed",
+        )
+    })?;
     let Some(extracted) = merkle_block.partial_tree.extract_matches() else {
         return Ok(ParsedTxOutProof::Invalid);
     };
@@ -876,6 +907,60 @@ fn dump_error(error: crate::chain_owner::DumpTxOutSetCallError) -> super::RpcErr
     }
 }
 
+struct LoadErrorNetworkMismatch {
+    expected: crate::chainparams::Network,
+    found: crate::chainparams::Network,
+}
+
+fn load_error_network_names(mismatch: LoadErrorNetworkMismatch) -> (&'static str, &'static str) {
+    assert_ne!(mismatch.expected, mismatch.found);
+    let expected_name = mismatch.expected.rpc_chain_name();
+    let found_name = mismatch.found.rpc_chain_name();
+    let names = if expected_name == found_name {
+        (mismatch.expected.dir_name(), mismatch.found.dir_name())
+    } else {
+        (expected_name, found_name)
+    };
+    assert!(!names.0.is_empty());
+    assert!(!names.1.is_empty());
+    if mismatch.expected.magic() != mismatch.found.magic() {
+        assert_ne!(names.0, names.1);
+    }
+    names
+}
+
+fn load_error_unknown_snapshot_block(
+    network: crate::chainparams::Network,
+    height: usize,
+    hash: bitcoin_hashes::sha256d::Hash,
+) -> String {
+    use std::fmt::Write;
+
+    assert!(
+        network
+            .assumeutxo_for_height(height)
+            .is_none_or(|data| data.block_hash != *hash.as_byte_array())
+    );
+    let mut message = format!(
+        "Assumeutxo parameters are not known for snapshot block {} at height {height}. ",
+        crate::chain::hash_display(hash)
+    );
+    let supported = network.assumeutxo_data();
+    if supported.is_empty() {
+        message.push_str("No assumeutxo heights are supported on this network");
+    } else {
+        message.push_str("Supported heights: ");
+        for (index, entry) in supported.iter().enumerate() {
+            assert!(entry.height > 0);
+            if index > 0 {
+                message.push_str(", ");
+            }
+            write!(&mut message, "{}", entry.height).expect("String formatting is infallible");
+        }
+    }
+    message
+}
+
 fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
     use crate::chain::LoadSnapshotError;
     match error {
@@ -894,10 +979,16 @@ fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
             super::RPC_DESERIALIZATION_ERROR,
             format!("Unable to parse UTXO snapshot: {error}"),
         ),
-        LoadSnapshotError::NetworkMismatch { expected, found } => super::RpcError::new(
-            super::RPC_INVALID_PARAMETER,
-            format!("Snapshot network magic mismatch: expected {expected:?}, found {found:?}"),
-        ),
+        LoadSnapshotError::NetworkMismatch { expected, found } => {
+            let (expected_name, found_name) =
+                load_error_network_names(LoadErrorNetworkMismatch { expected, found });
+            super::RpcError::new(
+                super::RPC_INVALID_PARAMETER,
+                format!(
+                    "Snapshot network magic mismatch: expected {expected_name}, found {found_name}"
+                ),
+            )
+        }
         LoadSnapshotError::BlockNotInHeaderChain(hash) => super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
             format!(
@@ -914,12 +1005,13 @@ fn load_error(error: crate::chain::LoadSnapshotError) -> super::RpcError {
                 "Snapshot height {snapshot_height} is not ahead of current chain tip height {connected_height}"
             ),
         ),
-        LoadSnapshotError::UnknownSnapshotBlock { height, hash } => super::RpcError::new(
+        LoadSnapshotError::UnknownSnapshotBlock {
+            network,
+            height,
+            hash,
+        } => super::RpcError::new(
             super::RPC_INVALID_PARAMETER,
-            format!(
-                "Assumeutxo parameters are not known for snapshot block {} at height {height}",
-                crate::chain::hash_display(hash)
-            ),
+            load_error_unknown_snapshot_block(network, height, hash),
         ),
         LoadSnapshotError::CoinHeightExceedsSnapshot {
             coin_height,
@@ -950,26 +1042,21 @@ impl super::Server {
     ) -> Result<crate::json::Value, super::RpcError> {
         let [txids_value, blockhash_value] = super::take_params(params, &GET_TX_OUT_PROOF_ARGS)?;
         let requested = txids_param(txids_value.as_ref())?;
-        let blockhash = super::optional_str_param(blockhash_value.as_ref())?
-            .map(super::parse_display_hash)
-            .transpose()?;
+        let target =
+            tx_out_proof_target(blockhash_value.as_ref(), &requested, self.indexes.txindex)?;
         let read_slot = self.block_read_slot().await;
-        let plan = match blockhash {
-            Some(hash) => self
+        let plan = match target {
+            TxOutProofTarget::Block(hash) => self
                 .chain
                 .block_read_plan(hash)
                 .await
                 .map_err(super::chain_unavailable)?
                 .map_err(super::read_stored_block_error)?,
-            None => {
-                if !self.indexes.txindex {
-                    return Err(super::RpcError::new(
-                        super::RPC_INVALID_ADDRESS_OR_KEY,
-                        "Transaction not yet in block",
-                    ));
-                }
+            TxOutProofTarget::IndexedTransaction(txid) => {
+                assert!(self.indexes.txindex);
+                assert_eq!(txid, requested.first);
                 self.chain
-                    .indexed_block_read_plan(requested.first, std::sync::Arc::clone(&read_slot))
+                    .indexed_block_read_plan(txid, std::sync::Arc::clone(&read_slot))
                     .await
                     .map_err(super::chain_unavailable)?
                     .map_err(|error| match error {
@@ -986,6 +1073,8 @@ impl super::Server {
             build_tx_out_proof(&plan, &requested)
         })
         .await??;
+        assert!(hex.len() > crate::block::BLOCK_HEADER_SIZE * 2);
+        assert!(hex.len().is_multiple_of(2));
         Ok(crate::json::Value::String(hex))
     }
 
@@ -1646,14 +1735,42 @@ mod tests {
             format!(r#"["{coinbase_txid}","{spend1_txid}"]"#)
         );
 
-        assert_eq!(
-            err(&call(
-                &plain,
-                "gettxoutproof",
-                &format!(r#"[["{spend0_txid}"]]"#)
-            )),
-            (-5, String::from("Transaction not yet in block"))
-        );
+        for params in [
+            format!(r#"[["{spend0_txid}"]]"#),
+            format!(r#"[["{spend0_txid}"],null]"#),
+        ] {
+            let slots = plain
+                .block_reads
+                .try_acquire_many(u32::try_from(super::super::BLOCK_READ_CONCURRENCY_MAX).unwrap())
+                .unwrap();
+            assert_eq!(plain.block_reads.available_permits(), 0);
+            let auth = basic_auth(&plain);
+            let body =
+                format!(r#"{{"jsonrpc":"2.0","id":1,"method":"gettxoutproof","params":{params}}}"#);
+            let mut answer = std::pin::pin!(plain.answer(crate::http::Request {
+                method: "POST",
+                target: "/",
+                authorization: Some(&auth),
+                body: body.as_bytes(),
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(crate::http::Answer::Reply(reply)) =
+                answer.as_mut().poll(&mut context)
+            else {
+                panic!("missing --txindex error must not wait for a block read slot");
+            };
+            drop(slots);
+            assert_eq!(
+                err(&ok_json(reply)),
+                (
+                    -5,
+                    String::from(
+                        "Omitting blockhash requires --txindex. Use --txindex or provide a blockhash."
+                    )
+                ),
+                "{params}"
+            );
+        }
         assert_eq!(
             err(&call(
                 &indexed,
@@ -1686,14 +1803,17 @@ mod tests {
         );
 
         let with_trailing = format!("{multi_proof_explicit}00");
-        assert_eq!(
-            err(&call(
-                &plain,
-                "verifytxoutproof",
-                &format!(r#"["{with_trailing}"]"#)
-            )),
-            (-1, String::from("MerkleBlock decode failed"))
-        );
+        for bad_proof in ["", "00", with_trailing.as_str()] {
+            assert_eq!(
+                err(&call(
+                    &plain,
+                    "verifytxoutproof",
+                    &format!(r#"["{bad_proof}"]"#)
+                )),
+                (-22, String::from("MerkleBlock decode failed")),
+                "{bad_proof}"
+            );
+        }
         assert_eq!(
             err(&call(&plain, "verifytxoutproof", r#"["zz"]"#)),
             (
@@ -2266,5 +2386,95 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_rpc_help_documents_datadir_confinement_and_overwrite_rules() {
+        let rpc = Rpc::new();
+        let dump_help = rpc.result("help", r#"["dumptxoutset"]"#);
+        assert!(dump_help.contains("--datadir"), "{dump_help}");
+        assert!(dump_help.contains("inside --datadir"), "{dump_help}");
+        assert!(dump_help.contains("'..'"), "{dump_help}");
+        assert!(dump_help.contains("symlinks"), "{dump_help}");
+        assert!(dump_help.contains("overwrite"), "{dump_help}");
+
+        let load_help = rpc.result("help", r#"["loadtxoutset"]"#);
+        assert!(load_help.contains("--datadir"), "{load_help}");
+        assert!(load_help.contains("inside --datadir"), "{load_help}");
+        assert!(load_help.contains("'..'"), "{load_help}");
+        assert!(load_help.contains("symlinks"), "{load_help}");
+    }
+
+    #[test]
+    fn load_error_formats_network_mismatch_with_standard_chain_names_and_signet_disambiguation() {
+        use crate::chain::LoadSnapshotError;
+        use crate::chainparams::{Network, SignetConfig};
+
+        let custom_a = SignetConfig::from_hex("51").unwrap().into_network();
+        let custom_b = SignetConfig::from_hex("52").unwrap().into_network();
+        let custom_a_dir = custom_a.dir_name();
+        let custom_b_dir = custom_b.dir_name();
+        assert_ne!(custom_a_dir, "signet");
+        assert_ne!(custom_b_dir, "signet");
+        assert_ne!(custom_a_dir, custom_b_dir);
+
+        for (expected, found, expected_label, found_label) in [
+            (Network::Mainnet, Network::Signet, "main", "signet"),
+            (Network::Testnet4, Network::Regtest, "testnet4", "regtest"),
+            (Network::Mainnet, custom_a, "main", "signet"),
+            (custom_a, Network::Mainnet, "signet", "main"),
+            (Network::Signet, custom_a, "signet", custom_a_dir),
+            (custom_a, Network::Signet, custom_a_dir, "signet"),
+            (custom_a, custom_b, custom_a_dir, custom_b_dir),
+        ] {
+            let error = super::load_error(LoadSnapshotError::NetworkMismatch { expected, found });
+            assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(
+                error.message,
+                format!(
+                    "Snapshot network magic mismatch: expected {expected_label}, found {found_label}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn load_error_lists_supported_assumeutxo_heights_or_states_none() {
+        use crate::chain::LoadSnapshotError;
+        use crate::chainparams::{Network, SignetConfig};
+
+        let hash = bitcoin_hashes::sha256d::Hash::from_byte_array([0x11; 32]);
+        let display = crate::chain::hash_display(hash);
+        let custom_signet = SignetConfig::from_hex("53").unwrap().into_network();
+
+        for (network, height, expected_suffix) in [
+            (Network::Mainnet, 42, "Supported heights: 840000"),
+            (Network::Signet, 42, "Supported heights: 160000"),
+            (Network::Regtest, 42, "Supported heights: 10, 110"),
+            (Network::Regtest, 10, "Supported heights: 10, 110"),
+            (
+                Network::Testnet4,
+                42,
+                "No assumeutxo heights are supported on this network",
+            ),
+            (
+                custom_signet,
+                42,
+                "No assumeutxo heights are supported on this network",
+            ),
+        ] {
+            let error = super::load_error(LoadSnapshotError::UnknownSnapshotBlock {
+                network,
+                height,
+                hash,
+            });
+            assert_eq!(error.code, super::super::RPC_INVALID_PARAMETER);
+            assert_eq!(
+                error.message,
+                format!(
+                    "Assumeutxo parameters are not known for snapshot block {display} at height {height}. {expected_suffix}"
+                )
+            );
+        }
     }
 }

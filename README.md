@@ -137,6 +137,7 @@ parity tests:
 - [Prometheus metrics](docs/reference.md#metrics)
 - [JSON-RPC methods & authentication](docs/reference.md#rpc)
 - [REST interface](docs/reference.md#rest)
+- [Electrum 1.4 server](docs/reference.md#electrum)
 - [Transaction relay & mempool](docs/reference.md#transaction-relay)
 - [Building, CI gates & git hooks](docs/reference.md#build)
 - [Container images & attestations](docs/reference.md#image)
